@@ -2990,6 +2990,17 @@ input, select, textarea { border: 1px solid; background: #ffffff; color: #000000
 input { min-width: 150px; }
 textarea { white-space: pre; }
 input[type="checkbox"], input[type="radio"], input[type="submit"], input[type="button"], input[type="reset"] { min-width: 0; }
+/* HTML spec: a hidden input takes no space — without this the
+   UA `input { min-width: 150px; }` above lays it out as a
+   152px-wide visible box. google.com's search row hides one
+   inside the magnifier div, inflating that div to 200px and
+   squeezing the textarea to 329px instead of ~480px. */
+input[type="hidden"] { display: none; }
+/* HTML spec: the boolean `hidden` attribute is `display: none`
+   (the `[hidden]` UA rule). google.com's search row hides a
+   `type="file"` input with `hidden=""` inside the magnifier div —
+   without this it lays out 152px wide and squeezes the textarea. */
+[hidden] { display: none; }
 img { display: inline; }
 /* Stage 15 (M7 Phase 1, Rec 2): `<svg>` and `<canvas>` are replaced
    elements — atomic leaves sized by their intrinsic dimensions, never

@@ -309,6 +309,22 @@ impl OverscrollBehavior {
     }
 }
 
+/// `pointer-events` (inherited, initial `auto`): `none` makes the
+/// element transparent to hit-testing — the click passes through
+/// to whatever is below it (google.com's search-box glow overlay
+/// is `pointer-events: none`; without this, it swallows every
+/// click meant for the textarea underneath). A descendant that
+/// re-declares `auto` becomes a hit target again; the other
+/// values (`visiblePainted`, `painted`, `fill`, …) behave as
+/// `auto` for HTML hit-testing here (their SVG paint-coverage
+/// semantics are not modelled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerEvents {
+    #[default]
+    Auto,
+    None,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
     Left,
@@ -435,6 +451,10 @@ pub struct ComputedStyle {
     /// scroll reaching this container's limit chains onward.
     pub overscroll_behavior_x: OverscrollBehavior,
     pub overscroll_behavior_y: OverscrollBehavior,
+    /// `pointer-events` (inherited, initial `auto`): `none`
+    /// removes the element from hit-testing (see [`PointerEvents`]).
+    /// Deliberately NOT reset in `resolve_style` — it inherits.
+    pub pointer_events: PointerEvents,
     pub position: PositionKind,
     pub box_sizing: BoxSizingKind,
     /// `border-radius` corners in px (percentages resolve against the
@@ -553,6 +573,7 @@ impl ComputedStyle {
             overflow_y: OverflowKind::Visible,
             overscroll_behavior_x: OverscrollBehavior::Auto,
             overscroll_behavior_y: OverscrollBehavior::Auto,
+            pointer_events: PointerEvents::Auto,
             position: PositionKind::Static,
             box_sizing: BoxSizingKind::ContentBox,
             border_radius: None,
@@ -745,6 +766,14 @@ impl ComputedStyle {
         add(
             "overscroll-behavior-y",
             overscroll(self.overscroll_behavior_y).to_string(),
+        );
+        add(
+            "pointer-events",
+            match self.pointer_events {
+                PointerEvents::Auto => "auto",
+                PointerEvents::None => "none",
+            }
+            .to_string(),
         );
         add(
             "box-sizing",
@@ -1618,8 +1647,8 @@ fn parse_view_box(value: Option<&str>) -> Option<(f32, f32)> {
 /// * `width`/`height` attributes win per axis; the other axis
 ///   follows the `viewBox` ratio when one is present, else the
 ///   300×150 replaced-element default on that axis.
-/// * No attributes but a `viewBox`: the 300×150 default size, with
-///   the viewBox ratio so a CSS-constrained axis keeps it.
+/// * No attributes but a `viewBox`: the viewBox size is the
+///   intrinsic size (SVG2) — not the 300×150 default.
 /// * Neither: 300×150, no ratio.
 /// * `preserveAspectRatio="none"` disables the ratio (the viewport
 ///   stretches); any other value — including absent — keeps it.
@@ -1638,7 +1667,16 @@ fn svg_intrinsic_size(dom: &Dom, id: DomId) -> (f32, f32, Option<f32>) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (w, ratio.map_or(150.0, |r| w / r)),
         (None, Some(h)) => (ratio.map_or(300.0, |r| h * r), h),
-        (None, None) => (300.0, 150.0),
+        // No width/height attributes: SVG2 gives a viewBox-only
+        // svg the viewBox as its intrinsic size — the 300x150
+        // default applies only when there is no viewBox either.
+        // (Was 300x150 unconditionally: google.com's waffle svg —
+        // viewBox 24x24, no attributes — laid out 300x150, so its
+        // 9 circles painted ~6x too big as black dots.)
+        (None, None) => match view_box {
+            Some((vw, vh)) => (vw, vh),
+            None => (300.0, 150.0),
+        },
     };
     // With both attributes the ratio is the attributes' own, not
     // the viewBox's — but `preserveAspectRatio="none"` still
@@ -2447,6 +2485,15 @@ impl LayoutTree {
         // viewport-fixed box lives in viewport coordinates — test
         // it against the point with the viewport scroll removed.
         let (vx, vy) = (x - self.viewport_scroll.0, y - self.viewport_scroll.1);
+        // Walk topmost-first (reverse paint order), but an
+        // ancestor NEVER wins over its own descendant: a
+        // positioned ancestor (`position: relative` wrappers are
+        // everywhere) paints after its in-flow descendants in
+        // `paint_order`, so the raw order would return the wrapper
+        // for a click on the control inside it. A later candidate
+        // only displaces the current best when it is a descendant
+        // of it; unrelated boxes keep paint order (first wins).
+        let mut best: Option<DomId> = None;
         for &i in order.iter().rev() {
             let b = &self.boxes[i];
             let Some(dom) = b.dom else {
@@ -2461,6 +2508,18 @@ impl LayoutTree {
             if !(lx >= b.x && lx < b.x + b.width && ly >= b.y && ly < b.y + b.height) {
                 continue;
             }
+            // `pointer-events: none` is transparent to
+            // hit-testing — the click falls through to whatever
+            // is below (the value on the box is already the
+            // effective one: the property inherits, so a
+            // descendant keeps `none` unless it re-declares
+            // `auto`). google.com's search-box glow overlay is
+            // `pointer-events: none` over the textarea; without
+            // this the overlay swallowed every click meant for
+            // the field and typing did nothing.
+            if b.style.pointer_events == PointerEvents::None {
+                continue;
+            }
             if let Some(clip) = b.clip
                 && !(lx >= clip[0]
                     && lx < clip[0] + clip[2]
@@ -2469,9 +2528,34 @@ impl LayoutTree {
             {
                 continue;
             }
-            return Some(dom);
+            match best {
+                None => best = Some(dom),
+                Some(cur) if self.is_descendant(dom, cur) => best = Some(dom),
+                Some(_) => {}
+            }
         }
-        None
+        best
+    }
+
+    /// Whether `dom` is a strict descendant of `ancestor` in the
+    /// box tree (walks the `parent` chain of the box for `dom`).
+    fn is_descendant(&self, dom: DomId, ancestor: DomId) -> bool {
+        let mut cur = self
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(dom))
+            .and_then(|b| b.parent);
+        while let Some(id) = cur {
+            if id == ancestor {
+                return true;
+            }
+            cur = self
+                .boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .and_then(|b| b.parent);
+        }
+        false
     }
 
     /// The stable wire key for a DOM id (M6 Phase 2, Rec 9): the
@@ -2900,6 +2984,17 @@ impl<'a, 't> Builder<'a, 't> {
             || is_video_element(self.dom, id)
             || is_audio_element(self.dom, id)
         {
+            let style = self.style_for(id, parent_style);
+            return self.build_atomic(id, &style);
+        }
+        // Form controls are replaced elements whatever their
+        // display: their leaf shows the LIVE value from the `Dom`
+        // form state, not their static children. Without this a
+        // control whose author CSS sets `display: flex` (google.com's
+        // search textarea is `.gLFyf { display: flex }`) takes the
+        // generic path below and builds a plain empty leaf — typed
+        // text never repaints, even though the value updates.
+        if matches!(self.dom.tag(id), Some("input" | "textarea" | "select")) {
             let style = self.style_for(id, parent_style);
             return self.build_atomic(id, &style);
         }
@@ -6324,6 +6419,19 @@ fn apply_decl(
                     style.overscroll_behavior_y = o;
                 }
         }
+        "pointer-events" => {
+            if let Value::Keyword(k) = value {
+                style.pointer_events = match k.as_str() {
+                    "none" => PointerEvents::None,
+                    // `auto` and every SVG paint-coverage value
+                    // (`visiblePainted`, `painted`, `fill`,
+                    // `stroke`, `visible`, `all`, …) hit-test as
+                    // `auto` here — the SVG coverage semantics are
+                    // not modelled.
+                    _ => PointerEvents::Auto,
+                };
+            }
+        }
         "box-sizing" => {
             if let Value::Keyword(k) = value {
                 style.box_sizing = match k.as_str() {
@@ -9357,6 +9465,163 @@ mod tests {
     }
 
     #[test]
+    fn hit_test_skips_pointer_events_none_overlay() {
+        // google.com (2026-11-28): a `pointer-events: none`
+        // glow overlay covers the search textarea — the click
+        // must fall through to the textarea, not stop on the
+        // overlay. Same for a plain overlay over a button.
+        let dom = parse_html(
+            r#"<div class="wrap"><button class="btn">Go</button><div class="veil"></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .wrap { position: relative; width: 200px; height: 100px; } \
+             .btn { position: absolute; left: 50px; top: 30px; width: 100px; height: 40px; } \
+             .veil { position: absolute; inset: 0; pointer-events: none; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let btn = find_by_class(&dom, root, "btn").unwrap();
+        let veil = find_by_class(&dom, root, "veil").unwrap();
+        // The veil still gets a box (it paints); it just never
+        // wins a hit-test.
+        assert!(tree.boxes.iter().any(|b| b.dom == Some(veil)));
+        assert_eq!(tree.hit_test(100.0, 50.0), Some(btn));
+        // Without the rule the same point hits the veil.
+        let sheet2 = Stylesheet::parse(
+            "body { margin: 0; } .wrap { position: relative; width: 200px; height: 100px; } \
+             .btn { position: absolute; left: 50px; top: 30px; width: 100px; height: 40px; } \
+             .veil { position: absolute; inset: 0; }",
+        );
+        let tree2 = LayoutTree::build(&dom, &sheet2, 800.0, 600.0, Theme::Light).expect("layout builds");
+        assert_eq!(tree2.hit_test(100.0, 50.0), Some(veil));
+    }
+
+    #[test]
+    fn pointer_events_none_inherits_but_auto_child_is_hittable() {
+        // `pointer-events` inherits: a child with no declaration
+        // keeps its parent's `none` and is skipped, while a child
+        // that re-declares `auto` becomes a hit target again.
+        let dom = parse_html(
+            r#"<div class="wrap"><div class="veil"><div class="ghost">G</div><div class="live">L</div></div><button class="btn">Go</button></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .wrap { position: relative; width: 200px; height: 100px; } \
+             .veil { position: absolute; inset: 0; pointer-events: none; } \
+             .ghost { position: absolute; left: 10px; top: 10px; width: 50px; height: 50px; } \
+             .live { position: absolute; left: 70px; top: 10px; width: 50px; height: 50px; pointer-events: auto; } \
+             .btn { position: absolute; left: 50px; top: 60px; width: 100px; height: 30px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let wrap = find_by_class(&dom, root, "wrap").unwrap();
+        let live = find_by_class(&dom, root, "live").unwrap();
+        let btn = find_by_class(&dom, root, "btn").unwrap();
+        // Over the ghost (inherited none): the click falls through
+        // the veil and the ghost to the wrap container itself.
+        assert_eq!(tree.hit_test(35.0, 35.0), Some(wrap));
+        // Over the live child (re-declared auto): it is hit.
+        assert_eq!(tree.hit_test(95.0, 35.0), Some(live));
+        // Over the button, under the veil: the button wins.
+        assert_eq!(tree.hit_test(100.0, 75.0), Some(btn));
+    }
+
+    #[test]
+    fn hidden_attribute_builds_no_box() {
+        // HTML spec: the boolean `hidden` attribute is `display:
+        // none`. google.com hides a `type="file"` input with
+        // `hidden=""` inside the search magnifier div; without the
+        // `[hidden]` UA rule it laid out 152px wide and squeezed
+        // the textarea to 329px instead of ~480px.
+        let dom = parse_html(
+            r#"<div class="row"><input type="file" hidden="" class="f"><textarea class="q" name="q"></textarea></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .row { display: flex; width: 400px; height: 60px; } .q { flex: 1; height: 50px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let file_input = find_by_class(&dom, root, "f").unwrap();
+        assert!(
+            tree.boxes.iter().all(|b| b.dom != Some(file_input)),
+            "hidden file input must build no box"
+        );
+        let ta = find_by_class(&dom, root, "q").unwrap();
+        let ta_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(ta))
+            .expect("textarea box");
+        assert!(
+            ta_box.width > 350.0,
+            "textarea must take the freed width, got {}",
+            ta_box.width
+        );
+    }
+
+    #[test]
+    fn hidden_input_builds_no_box() {
+        // HTML spec: `input[type=hidden]` takes no space — the
+        // UA `input { min-width: 150px; }` must not lay it out
+        // as a 152px box (google.com hides one inside the search
+        // icon div, which it inflated to 200px and squeezed the
+        // textarea to 329px).
+        let dom = parse_html(
+            r#"<form><div class="icon"><input type="hidden" name="x" value="1"></div><textarea name="q"></textarea></form>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } form { display: flex; } .icon { width: 48px; height: 48px; } textarea { flex: 1; height: 48px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let mut stack = vec![root];
+        let mut hidden = None;
+        while let Some(id) = stack.pop() {
+            if dom.tag(id) == Some("input") {
+                hidden = Some(id);
+                break;
+            }
+            stack.extend(dom.children(id));
+        }
+        let hidden = hidden.expect("hidden input in dom");
+        assert!(
+            tree.boxes.iter().all(|b| b.dom != Some(hidden)),
+            "hidden input must build no box"
+        );
+    }
+
+    #[test]
+    fn flex_display_textarea_paints_its_value() {
+        // google.com's search textarea is `.gLFyf { display: flex }`:
+        // a form control whose author CSS sets a block-level display
+        // must still paint its live value. Before the fix it took
+        // the generic build path and built a plain empty leaf, so
+        // typed text never appeared even though the value updated.
+        let mut dom = parse_html(
+            r#"<div class="row"><textarea class="q" name="q"></textarea></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .row { display: flex; width: 400px; height: 60px; } .q { display: flex; flex: 1; height: 50px; }",
+        );
+        let root = dom.root().unwrap();
+        let ta = find_by_class(&dom, root, "q").unwrap();
+        assert!(dom.set_form_value(ta, "hi"));
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let ta_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(ta))
+            .expect("textarea box");
+        assert_eq!(ta_box.glyphs.len(), 2, "typed value must paint");
+        assert!(
+            ta_box
+                .text
+                .as_ref()
+                .is_some_and(|t| t.spans.iter().any(|s| s.text == "hi")),
+            "textarea leaf holds the live value"
+        );
+    }
+
+    #[test]
     fn text_leaf_under_rotated_parent_is_not_double_rotated() {
         // A text leaf clones its parent element's computed style,
         // so without special handling it would compose the
@@ -10417,11 +10682,54 @@ mod tests {
     }
 
     #[test]
-    fn svg_view_box_only_defaults_to_300x150() {
+    fn svg_view_box_only_uses_view_box_size() {
+        // SVG2: a viewBox-only svg's intrinsic size is the viewBox,
+        // not the 300x150 default (google.com's waffle svg —
+        // viewBox 24x24 — laid out 300x150 and painted ~6x dots).
         let (dom, tree) = svg_tree(r#"<svg viewBox="0 0 100 50"></svg>"#, "");
+        let svg = box_for(&tree, &dom, "svg");
+        assert_eq!((svg.width, svg.height), (100.0, 50.0));
+        assert_eq!(svg.svg_canvas, Some(SvgCanvasKind::Svg));
+    }
+
+    #[test]
+    fn svg_no_attributes_no_view_box_defaults_to_300x150() {
+        let (dom, tree) = svg_tree(r#"<svg></svg>"#, "");
         let svg = box_for(&tree, &dom, "svg");
         assert_eq!((svg.width, svg.height), (300.0, 150.0));
         assert_eq!(svg.svg_canvas, Some(SvgCanvasKind::Svg));
+    }
+
+    #[test]
+    fn google_waffle_svg_is_view_box_sized() {
+        // google.com's apps waffle (2026-11-28): an inline svg
+        // with viewBox 24x24, no width/height attributes, styled
+        // only by `.gb_H { fill: currentColor; color: #444746 }`.
+        // At the old 300x150 intrinsic size its 9 circles painted
+        // ~6x too big as black dots top-right; at 24x24 they are
+        // the subtle gray waffle.
+        let (dom, tree) = svg_tree(
+            r##"<a class="gb_C" href="#"><svg class="gb_H" viewBox="0 0 24 24"><path d="M6,8c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM12,20c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM6,20c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM6,14c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM12,14c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM16,6c0,1.1 0.9,2 2,2s2,-0.9 2,-2 -0.9,-2 -2,-2 -2,0.9 -2,2zM12,8c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM18,14c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM18,20c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2z"></path></svg></a>"##,
+            ".gb_C { box-sizing: border-box; display: inline-block; width: 40px; height: 40px; padding: 4px; } .gb_H { fill: currentColor; color: #444746; }",
+        );
+        let svg = box_for(&tree, &dom, "svg");
+        assert_eq!((svg.width, svg.height), (24.0, 24.0));
+        // The path's computed fill is the svg's #444746 — the
+        // `fill: currentColor` resolves against `color` at
+        // cascade time, so the dots paint gray, not black.
+        let root = dom.root().unwrap();
+        let svg_id = find_by_class(&dom, root, "gb_H").unwrap();
+        let path_id = dom
+            .children(svg_id)
+            .iter()
+            .find(|&id| dom.tag(*id) == Some("path"))
+            .expect("path child");
+        let path_style = tree
+            .node_styles
+            .get(*path_id)
+            .expect("path has a resolved style");
+        assert_eq!(path_style.computed.fill, Paint::Color([0x44, 0x47, 0x46]));
+        assert_eq!(path_style.computed.color, [0x44, 0x47, 0x46]);
     }
 
     #[test]
@@ -10935,6 +11243,7 @@ mod tests {
             assert!(text.as_deref().is_some_and(|t| !t.is_empty()), "button has a label");
         }
     }
+
 
     /// The `wrap_height` float-boundary case: a two-word label
     /// whose text exactly fills its max-content width must stay

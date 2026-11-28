@@ -9334,6 +9334,157 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+    /// Click-through for a `pointer-events: none` overlay
+    /// (google.com 2026-11-28): a textarea covered by an
+    /// absolutely-positioned `pointer-events: none` div — the
+    /// click must focus the textarea (a caret item appears) and
+    /// the typed text must paint. Before the fix the overlay
+    /// swallowed the click and typing did nothing.
+    #[tokio::test]
+    async fn worker_click_through_pointer_events_none_overlay_types() {
+        let page = "<!doctype html><html><head><style>body{margin:0} .wrap{position:relative;width:400px;height:100px} textarea{width:300px;height:40px} .glow{position:absolute;inset:0;pointer-events:none}</style></head><body><div class=\"wrap\"><textarea id=\"q\" name=\"q\"></textarea><div class=\"glow\"></div></div><span>X</span></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        assert_eq!(load_and_count(&cmd_tx, &mut event_rx, url).await, 1);
+        let no_modifiers = pluto_ipc::Modifiers::default();
+        send_click(&cmd_tx, 150.0, 20.0);
+        let has_caret = wait_for_list(
+            &mut event_rx,
+            Duration::from_secs(5),
+            |list| {
+                list.0
+                    .iter()
+                    .any(|i| matches!(i, DisplayItem::Caret { .. }))
+            },
+        )
+        .await
+        .is_some();
+        assert!(has_caret, "click did not focus the textarea (no caret)");
+        send_key(&cmd_tx, "h", "KeyH", no_modifiers);
+        send_key(&cmd_tx, "i", "KeyI", no_modifiers);
+        assert!(
+            wait_for_glyphs(&mut event_rx, 3, Duration::from_secs(5)).await,
+            "typed text did not paint"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+
+    /// The REAL google.com page (fixture `/tmp/google.html`,
+    /// captured 2026-11-28; skipped when absent): click the
+    /// search textarea and type. The textarea is located through
+    /// the DevTools tree + its geometry, never by assumed
+    /// coordinates — Google's JS and the loaded doodle shift the
+    /// layout away from the static-HTML positions. Before the
+    /// `pointer-events` + hit-test fixes the click hit the glow
+    /// overlay (`div.tgPjse`) and typing did nothing.
+    #[tokio::test]
+    async fn worker_google_real_page_click_textarea_types() {
+        let Ok(html) = std::fs::read_to_string("/tmp/google.html") else {
+            eprintln!("SKIP: /tmp/google.html fixture absent");
+            return;
+        };
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            html,
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        // Default viewport is 1024x768; the live geometry comes
+        // from the inspector below, never from assumed positions.
+        let before = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        assert!(before > 50, "page did not render: {before} glyphs");
+        // BFS the inspector tree for the textareas (there are two
+        // in the page: the search field and a `display: none`
+        // `csi` beacon — the walk must not stop at the hidden
+        // one), then read the first one's live geometry.
+        let mut frontier: std::collections::VecDeque<Option<u64>> =
+            std::collections::VecDeque::from([None]);
+        let mut textareas: Vec<u64> = Vec::new();
+        while let Some(node) = frontier.pop_front() {
+            cmd_tx
+                .send(BrowserToRenderer::DevToolsDomChildren {
+                    node,
+                    epoch: 1,
+                })
+                .expect("worker takes DevToolsDomChildren");
+            let (_epoch, children) = wait_for_children(&mut event_rx, node).await;
+            for child in children {
+                if child.tag == "textarea" {
+                    textareas.push(child.id);
+                }
+                if child.has_children {
+                    frontier.push_back(Some(child.id));
+                }
+            }
+        }
+        assert!(!textareas.is_empty(), "a textarea in the page");
+        let mut geometry = None;
+        for id in textareas {
+            cmd_tx
+                .send(BrowserToRenderer::DevToolsInspectNode {
+                    node: id,
+                    epoch: 1,
+                })
+                .expect("worker takes DevToolsInspectNode");
+            let (tag, g) = match wait_for_node(&mut event_rx, id).await {
+                RendererToBrowser::DevToolsNode {
+                    tag, geometry, ..
+                } => (tag, geometry),
+                other => panic!("expected DevToolsNode, got {other:?}"),
+            };
+            let _ = tag;
+            if g.is_some() {
+                geometry = g;
+                break;
+            }
+        }
+        let geometry = geometry.expect("a visible textarea has a geometry");
+        let (cx, cy) = (
+            geometry.x + geometry.width / 2.0,
+            geometry.y + geometry.height / 2.0,
+        );
+        let no_modifiers = pluto_ipc::Modifiers::default();
+        send_click(&cmd_tx, cx, cy);
+        let has_caret = wait_for_list(
+            &mut event_rx,
+            Duration::from_secs(5),
+            |list| {
+                list.0
+                    .iter()
+                    .any(|i| matches!(i, DisplayItem::Caret { .. }))
+            },
+        )
+        .await
+        .is_some();
+        assert!(has_caret, "click did not focus the real textarea (no caret)");
+        send_key(&cmd_tx, "h", "KeyH", no_modifiers);
+        send_key(&cmd_tx, "i", "KeyI", no_modifiers);
+        assert!(
+            wait_for_glyphs(&mut event_rx, before + 2, Duration::from_secs(5)).await,
+            "typed text did not paint on the real page"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
     /// Stage 8 Rec 9: Tab moves keyboard focus between buttons
     /// (`:focus` recolors the focused one, lower on the page each
     /// Tab), and Enter activates the focused button (its click
