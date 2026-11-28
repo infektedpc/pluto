@@ -438,6 +438,23 @@ struct DevToolsPanel {
     network_selected: Option<(u64, u64)>,
 }
 
+impl DevToolsPanel {
+    /// Toggle the Network tab's selected row (Stage 20, M9
+    /// stage 5): clicking a row selects it, re-clicking the
+    /// same row deselects it, clicking another row moves the
+    /// selection. A free method on the panel (not inline in
+    /// `update()`) so the shell tests can drive the toggle
+    /// without constructing a whole browser.
+    fn toggle_network_selection(&mut self, tab_id: u64, request_id: u64) {
+        let selected = Some((tab_id, request_id));
+        self.network_selected = if self.network_selected == selected {
+            None
+        } else {
+            selected
+        };
+    }
+}
+
 /// Which bookmarks-bar context menu is open, if any
 /// (bookmarks round, 2026-11-28): the generic bar menu, or the
 /// menu for one bookmark chip / folder chip.
@@ -2381,23 +2398,7 @@ impl PlutoBrowser {
         };
         let earliest = earliest.unwrap_or_else(std::time::Instant::now);
         for record in &records {
-            let status = match &record.outcome {
-                crate::broker::NetworkOutcome::Done => record
-                    .status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "—".to_string()),
-                crate::broker::NetworkOutcome::InFlight => "…".to_string(),
-                crate::broker::NetworkOutcome::Error { .. } => "ERR".to_string(),
-                crate::broker::NetworkOutcome::Cancelled { .. } => "—".to_string(),
-            };
-            let summary = format!(
-                "{:<6} {:>4}  {}  ·  {}  ·  {}",
-                record.method,
-                status,
-                ellipsize(&record.url, 44),
-                fmt_bytes(record.bytes_received),
-                fmt_ms(record.total()),
-            );
+            let summary = network_row_summary(record);
             let selected = panel.network_selected == Some((tab_id, record.request_id));
             let row_button = widget::button::text(summary)
                 .class(small_button_style(SmallButtonBase::Text, selected))
@@ -2458,13 +2459,8 @@ impl PlutoBrowser {
         // the detail instead of showing the wrong tab's row,
         // and a selection whose row was evicted or cleared
         // falls back to the hint.
-        let selected_record = panel.network_selected.and_then(|(t, id)| {
-            if t == tab_id {
-                records.iter().find(|r| r.request_id == id)
-            } else {
-                None
-            }
-        });
+        let selected_record =
+            selected_network_record(&records, panel.network_selected, tab_id);
         if let Some(record) = selected_record {
             let mut detail: Vec<Element<'_, Message>> = Vec::new();
             detail.push(widget::text(record.url.clone()).size(12).into());
@@ -3571,6 +3567,51 @@ fn panel_container_style(theme: &cosmic::Theme) -> cosmic::iced::widget::contain
         },
         ..Default::default()
     }
+}
+
+/// One Network-tab row's summary line (Stage 20, M9 stage 5):
+/// method, status, truncated URL, bytes, total. A free function
+/// (not inline in the view) so the shell tests can assert what
+/// a row shows for each outcome without rendering widgets.
+fn network_row_summary(record: &crate::broker::NetworkRecord) -> String {
+    let status = match &record.outcome {
+        crate::broker::NetworkOutcome::Done => record
+            .status
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "—".to_string()),
+        crate::broker::NetworkOutcome::InFlight => "…".to_string(),
+        crate::broker::NetworkOutcome::Error { .. } => "ERR".to_string(),
+        crate::broker::NetworkOutcome::Cancelled { .. } => "—".to_string(),
+    };
+    format!(
+        "{:<6} {:>4}  {}  ·  {}  ·  {}",
+        record.method,
+        status,
+        ellipsize(&record.url, 44),
+        fmt_bytes(record.bytes_received),
+        fmt_ms(record.total()),
+    )
+}
+
+/// The Network tab's selected row, resolved against the rows
+/// the view is showing (Stage 20, M9 stage 5): the selection
+/// holds (tab, request), so a switch to another tab hides the
+/// detail instead of showing the wrong tab's row, and a
+/// selection whose row was evicted or cleared resolves to
+/// nothing (the view falls back to the hint). A free function
+/// so the shell tests can drive the lookup directly.
+fn selected_network_record(
+    records: &[crate::broker::NetworkRecord],
+    selected: Option<(u64, u64)>,
+    tab_id: u64,
+) -> Option<&crate::broker::NetworkRecord> {
+    selected.and_then(|(t, id)| {
+        if t == tab_id {
+            records.iter().find(|r| r.request_id == id)
+        } else {
+            None
+        }
+    })
 }
 
 
@@ -5847,17 +5888,11 @@ impl Application for PlutoBrowser {
             Message::DevToolsNetworkSelect(id) => {
                 // Stage 20 (M9 stage 5): toggle the Network
                 // tab's selected row — the detail below the list
-                // shows that request. The selection holds (tab,
-                // request): re-clicking the same row deselects
-                // it.
+                // shows that request. The toggle lives on the
+                // panel so the shell tests can drive it.
                 let tab_id = self.active().id;
                 if let Some(panel) = self.devtools_panel.as_mut() {
-                    let selected = Some((tab_id, id));
-                    panel.network_selected = if panel.network_selected == selected {
-                        None
-                    } else {
-                        selected
-                    };
+                    panel.toggle_network_selection(tab_id, id);
                 }
             }
             Message::DevToolsInputChanged(draft) => {
@@ -7801,6 +7836,314 @@ mod tests {
         assert_eq!(app.bookmark_dialog.as_ref().unwrap().tags, "rust");
         let _ = app.update(Message::BookmarkDialogTagToggle("rust".to_string()));
         assert_eq!(app.bookmark_dialog.as_ref().unwrap().tags, "");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // ---- Network waterfall (Stage 20, M9 stage 5) ----
+
+    /// A finished network record for the Network-view tests,
+    /// built the production way (`NetworkRecord::new` sanitises
+    /// request headers at construction) then closed as Done.
+    fn finished_network_record(
+        request_id: u64,
+        tab_id: u64,
+        url: &str,
+        destination: Destination,
+    ) -> crate::broker::NetworkRecord {
+        let mut req =
+            pluto_ipc::ResourceRequest::navigate(request_id, tab_id, 0, url);
+        req.destination = destination;
+        let mut record = crate::broker::NetworkRecord::new(&req);
+        record.status = Some(200);
+        record.bytes_received = 512;
+        record.outcome = crate::broker::NetworkOutcome::Done;
+        record.ended = Some(std::time::Duration::from_millis(12));
+        record
+    }
+
+    #[test]
+    fn network_seeded_records_land_in_the_view() {
+        // Stage 20 (M9 stage 5): records seeded into the
+        // shell's broker are what the Network tab renders — the
+        // view reads exactly `network_records(active_tab)`, so
+        // the seeded rows (finished + in-flight, this tab only,
+        // start order) are the rows the panel shows.
+        let (dir, home, mut app) = test_shell("network-seeded");
+        let tab_id = app.active().id;
+        let _ = app.update(Message::ShowDevTools);
+        let _ = app.update(Message::DevToolsView(DevToolsView::Network));
+        // The empty state builds without panicking.
+        let _ = app.devtools_network_view(app.devtools_panel.as_ref().unwrap());
+        app.broker.seed_network_record(finished_network_record(
+            1,
+            tab_id,
+            "https://example.com/app.js",
+            Destination::Script,
+        ));
+        app.broker.seed_network_record(finished_network_record(
+            2,
+            tab_id,
+            "https://example.com/style.css",
+            Destination::Stylesheet,
+        ));
+        app.broker.seed_network_record(finished_network_record(
+            3,
+            tab_id,
+            "https://example.com/tracker.js",
+            Destination::Script,
+        ));
+        // The in-flight row: built, never closed.
+        let mut in_flight_req =
+            pluto_ipc::ResourceRequest::navigate(4, tab_id, 0, "https://example.com/slow.png");
+        in_flight_req.destination = Destination::Image;
+        app.broker
+            .seed_network_record(crate::broker::NetworkRecord::new(&in_flight_req));
+        // And one row for another tab, which must not leak
+        // across.
+        app.broker.seed_network_record(finished_network_record(
+            1,
+            999,
+            "https://other.example/x.js",
+            Destination::Script,
+        ));
+        let rows = app.broker.network_records(tab_id);
+        assert_eq!(rows.len(), 4, "this tab's rows only: {rows:?}");
+        assert_eq!(rows[0].url, "https://example.com/app.js");
+        assert_eq!(rows[1].url, "https://example.com/style.css");
+        assert_eq!(rows[2].url, "https://example.com/tracker.js");
+        assert_eq!(rows[3].url, "https://example.com/slow.png");
+        assert!(matches!(
+            rows[3].outcome,
+            crate::broker::NetworkOutcome::InFlight
+        ));
+        assert_eq!(app.broker.network_records(999).len(), 1);
+        // The rows render: a Done row shows its status, an
+        // in-flight row shows the ellipsis, and nothing is
+        // selected before a click.
+        assert!(network_row_summary(&rows[0]).contains("200"));
+        assert!(network_row_summary(&rows[0]).contains("app.js"));
+        assert!(network_row_summary(&rows[3]).contains("…"));
+        assert!(
+            selected_network_record(&rows, None, tab_id).is_none(),
+            "no selection, no detail"
+        );
+        // The populated view builds without panicking, rows +
+        // timing bars + the click hint.
+        let _ = app.devtools_network_view(app.devtools_panel.as_ref().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn network_view_caps_at_200_oldest_evicted() {
+        // Stage 20 (M9 stage 5): the shell reads the broker's
+        // ring buffer, so seeding 205 finished rows through the
+        // seed hook must leave exactly the newest 200 in the
+        // view's data source.
+        let (dir, home, app) = test_shell("network-cap");
+        let tab_id = app.active().id;
+        for i in 0..crate::broker::NETWORK_RECORDS_CAP + 5 {
+            app.broker.seed_network_record(finished_network_record(
+                i as u64 + 1,
+                tab_id,
+                &format!("https://example.com/r{i}.js"),
+                Destination::Script,
+            ));
+        }
+        let rows = app.broker.network_records(tab_id);
+        assert_eq!(rows.len(), crate::broker::NETWORK_RECORDS_CAP);
+        assert_eq!(
+            rows.first().unwrap().url,
+            "https://example.com/r5.js",
+            "the oldest five are evicted first"
+        );
+        assert_eq!(
+            rows.last().unwrap().url,
+            format!(
+                "https://example.com/r{}.js",
+                crate::broker::NETWORK_RECORDS_CAP + 4
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn network_detail_view_never_shows_secrets() {
+        // Stage 20 (M9 stage 5): the detail view renders the
+        // stored record verbatim, so the sanitisation that
+        // matters is at record time — `NetworkRecord::new`
+        // redacts Cookie / Authorization values as the record
+        // is built, and the seeded row the view reads must
+        // carry no secret. (Response headers take the same path
+        // in `record_event`; that half is covered at the broker
+        // level by
+        // `log_sanitises_cookie_and_authorization_at_record_time`.)
+        let (dir, home, app) = test_shell("network-secrets");
+        let tab_id = app.active().id;
+        let mut req =
+            pluto_ipc::ResourceRequest::navigate(1, tab_id, 0, "https://example.com/api");
+        req.destination = Destination::Fetch;
+        req.headers = vec![
+            ("Cookie".to_string(), "session=abc123".to_string()),
+            ("AUTHORIZATION".to_string(), "Bearer secret".to_string()),
+            ("X-Custom".to_string(), "visible".to_string()),
+        ];
+        let mut record = crate::broker::NetworkRecord::new(&req);
+        record.outcome = crate::broker::NetworkOutcome::Done;
+        record.ended = Some(std::time::Duration::from_millis(5));
+        app.broker.seed_network_record(record);
+        let rows = app.broker.network_records(tab_id);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(
+            row.request_headers,
+            vec![
+                ("Cookie".to_string(), "(redacted)".to_string()),
+                ("AUTHORIZATION".to_string(), "(redacted)".to_string()),
+                ("X-Custom".to_string(), "visible".to_string()),
+            ]
+        );
+        assert!(
+            !row.request_headers
+                .iter()
+                .any(|(_, v)| v.contains("abc123") || v.contains("secret")),
+            "no secret value survives: {:?}",
+            row.request_headers
+        );
+        // And the detail lookup hands the view that same
+        // redacted row.
+        let selected =
+            selected_network_record(&rows, Some((tab_id, 1)), tab_id)
+                .expect("the selected row resolves");
+        assert_eq!(selected.request_id, 1);
+        assert!(selected.request_headers.iter().all(|(_, v)| !v
+            .contains("abc123")
+            && !v.contains("secret")));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn network_row_click_selects_and_deselects() {
+        // Stage 20 (M9 stage 5): the real click path — the
+        // `DevToolsNetworkSelect` message toggles the panel's
+        // selection, re-clicking deselects, another row moves
+        // it; the detail lookup then resolves only the selected
+        // row, only for this tab.
+        let (dir, home, mut app) = test_shell("network-select");
+        let tab_id = app.active().id;
+        let _ = app.update(Message::ShowDevTools);
+        let _ = app.update(Message::DevToolsView(DevToolsView::Network));
+        app.broker.seed_network_record(finished_network_record(
+            1,
+            tab_id,
+            "https://example.com/a.js",
+            Destination::Script,
+        ));
+        app.broker.seed_network_record(finished_network_record(
+            2,
+            tab_id,
+            "https://example.com/b.js",
+            Destination::Script,
+        ));
+        let _ = app.update(Message::DevToolsNetworkSelect(1));
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().network_selected,
+            Some((tab_id, 1))
+        );
+        let _ = app.update(Message::DevToolsNetworkSelect(1));
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().network_selected,
+            None,
+            "re-clicking the same row deselects it"
+        );
+        let _ = app.update(Message::DevToolsNetworkSelect(2));
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().network_selected,
+            Some((tab_id, 2))
+        );
+        let rows = app.broker.network_records(tab_id);
+        let detail = selected_network_record(
+            &rows,
+            app.devtools_panel.as_ref().unwrap().network_selected,
+            tab_id,
+        )
+        .expect("row 2 resolves");
+        assert_eq!(detail.url, "https://example.com/b.js");
+        assert!(
+            selected_network_record(&rows, Some((tab_id + 1, 2)), tab_id).is_none(),
+            "a selection stamped with another tab hides the detail"
+        );
+        assert!(
+            selected_network_record(&rows, Some((tab_id, 999)), tab_id).is_none(),
+            "an evicted/unknown id resolves to nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[tokio::test]
+    async fn network_list_clears_on_navigation() {
+        // Stage 20 (M9 stage 5): the list clears on navigation
+        // — the clear rides the tab's Document ask, so serving
+        // a real navigation through the shell's broker must
+        // leave only the new document row behind. The target is
+        // a refused local port, so the fetch fails fast and the
+        // row lands as an Error (the panel shows the failure,
+        // not a hole).
+        let (dir, home, app) = test_shell("network-clear");
+        let tab_id = app.active().id;
+        app.broker.seed_network_record(finished_network_record(
+            1,
+            tab_id,
+            "https://example.com/a.js",
+            Destination::Script,
+        ));
+        app.broker.seed_network_record(finished_network_record(
+            2,
+            tab_id,
+            "https://example.com/b.css",
+            Destination::Stylesheet,
+        ));
+        assert_eq!(app.broker.network_records(tab_id).len(), 2);
+        let req = pluto_ipc::ResourceRequest::navigate(
+            3,
+            tab_id,
+            0,
+            "http://127.0.0.1:9/unreachable",
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let serve = app.broker.serve(req, tx);
+        let drain = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                if matches!(
+                    event,
+                    pluto_ipc::ResourceEvent::Done { .. }
+                        | pluto_ipc::ResourceEvent::Error { .. }
+                        | pluto_ipc::ResourceEvent::Cancelled { .. }
+                ) {
+                    break;
+                }
+            }
+        });
+        serve.await;
+        let _ = drain.await;
+        let rows = app.broker.network_records(tab_id);
+        assert_eq!(
+            rows.len(),
+            1,
+            "only the new document row remains: {rows:?}"
+        );
+        assert_eq!(rows[0].request_id, 3);
+        assert!(
+            matches!(
+                rows[0].outcome,
+                crate::broker::NetworkOutcome::Error { .. }
+            ),
+            "the refused connect lands as an Error row"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

@@ -925,6 +925,61 @@ still reads as winning in its matched entry; editing a value
 replaces the details on the next answer, so the input loses
 focus after Enter (the draft is dropped with the refresh).
 
+**Stage 20 (M9 stage 5) — done 2026-11-28 (network
+waterfall; dock and structured stack frames still open):**
+no protocol change — protocol stays 16. The waterfall is
+broker-side only, no IPC: `NetworkBroker::serve` builds one
+`NetworkRecord` per ask from the `ResourceEvent` stream
+(`NetworkRecord` / `NetworkOutcome` / `NetworkLog` in
+`broker.rs`), and the shell's Network tab reads the per-tab
+log straight from the broker while rendering. A record
+carries method, URL, final URL after redirects, destination,
+status, content length, bytes received, sanitised request /
+response headers, broker-side timing (`started` at `serve`
+entry, `ttfb` at headers, `ended` at the terminal event),
+and an outcome — `InFlight`, `Done`, `Error { code, reason }`
+(a blocked request shows *why* it never hit the network),
+or `Cancelled { reason }`. The panel shows method, status,
+truncated URL, bytes, total, and a timing bar per row
+(waiting start → TTFB solid, body TTFB → end at 45%); the
+bar scale spans the earliest start to the latest end across
+the rows shown, floored at 1 ms. Clicking a row selects it
+(re-click deselects) and shows its detail below — full URL,
+timing breakdown, sanitised headers; the selection holds
+(tab, request), so switching tabs hides the detail instead
+of showing the wrong tab's row, and a selection whose row
+was evicted or cleared falls back to the click hint. **Interim
+choices (Joel's calls):** the list clears on navigation (the
+clear rides the tab's Document ask — a Document ask drops
+the tab's whole log, in-flight + finished, before opening
+its own fresh record, and a late event for a cleared key is
+ignored, never resurrecting a row) and the finished ring
+buffer caps at 200 rows per tab, oldest evicted. **Honest
+limits:** timing is broker-side only — DNS / connect / TLS
+are NOT split out (hyper hides them; the waiting phase is
+one block), and a cache hit is not flagged (the broker
+cannot tell a fresh-cache serve from a fast network fetch —
+same event shape; its TTFB ≈ 0 is the tell). The scheduler
+dedups globally, so a duplicate waiter aliases the first
+task's record: cross-tab dedup records under the FIRST tab
+only, and the second tab shows no row for its wait. Direct
+(in-process fallback) mode produces no records at all — the
+waterfall only sees broker-mode fetches. **Sanitisation
+(§6.5, applied at the source, not hidden in the view):**
+`Cookie`, `Authorization`, and `Set-Cookie` VALUES never
+reach the panel — the header name is kept with the value
+`(redacted)`, case-insensitive, on request headers at
+record construction and on response headers at the headers
+event (`Set-Cookie` is already stripped upstream; this is
+defence in depth). **Tests:** 10 broker tests (timing,
+200-cap, document-clear, dedup aliasing, sanitisation,
+error outcome, orphan finish, serve-level completed /
+failed / clear) + 5 shell tests driving the real shell
+(seeded records land in the view, 200-cap through the seed
+hook, detail view never shows secrets, click
+select/deselect + detail lookup, list clears on a real
+navigation serve).
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,

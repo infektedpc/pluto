@@ -71,6 +71,24 @@ impl NetworkBroker {
         self.network.lock().unwrap().records_for(tab_id)
     }
 
+    /// Test-only seed (Stage 20, M9 stage 5): push a record
+    /// straight into the tab's log, so the shell's Network-view
+    /// tests can exercise the read path without a live fetch.
+    /// Finished records go through the same ring buffer — and
+    /// its 200 cap — as production rows; an in-flight record
+    /// lands in the in-flight map instead, so `records_for`
+    /// merges it exactly as it would a live one.
+    #[cfg(test)]
+    pub(crate) fn seed_network_record(&self, record: NetworkRecord) {
+        let mut log = self.network.lock().unwrap();
+        if record.outcome == NetworkOutcome::InFlight {
+            log.in_flight
+                .insert((record.tab_id, record.request_id), record);
+        } else {
+            log.push_finished(record);
+        }
+    }
+
     pub fn loader(&self) -> &Arc<ResourceLoader> {
         &self.loader
     }
@@ -397,7 +415,11 @@ pub struct NetworkRecord {
 }
 
 impl NetworkRecord {
-    fn new(request: &ResourceRequest) -> Self {
+    /// Build a record for one ask. `pub(crate)` (not private)
+    /// so the shell's Network-view tests can construct records
+    /// the production way — request headers are sanitised here,
+    /// at record time — and seed them into the broker.
+    pub(crate) fn new(request: &ResourceRequest) -> Self {
         Self {
             request_id: request.request_id,
             tab_id: request.tab_id,
