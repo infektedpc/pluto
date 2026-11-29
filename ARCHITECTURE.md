@@ -1248,6 +1248,44 @@ title, and wraps all still need Joel's on-box proof with
 open `http://127.0.0.1:8000/box-shadow-probe.html` —
 `file:` URLs are disallowed in the address bar).
 
+**Stage 24 (Settings as a tab page) — done 2026-11-29,
+verified in the sandbox, NOT yet pushed (push waits for
+Joel's word; on-box proof owed):** Joel changed his mind
+(2026-11-28 23:11): Settings stops being the centered
+floating dialog (440px) and becomes a full page in a tab,
+opened from the hamburger menu entry. Same controls, same
+immediate-apply + persist behavior — just living in a tab;
+the dialog is gone entirely. Implementation is a chrome
+tab, not a web page: `TabKind::{Web, Settings}` on `Tab`
+(a settings tab has no worker, no renderer subscription —
+`subscription()` skips it — and no history; its homepage
+draft lives on the tab as `SettingsDraft`). The menu's
+"Settings" entry reuses the existing settings tab when
+there is one (`open_settings_tab`); `about:settings` is the
+tab's address — typed in a web tab's address bar it
+converts THAT tab (`commit_tab` intercepts the URL before
+any worker is involved), and navigating away from a
+settings tab converts it back to a web tab (the worker
+starts on the next subscription pass, `pending_url`
+holding the URL until `RendererReady`, exactly like a
+fresh tab's first load). Reload on a settings tab stays
+put. The page itself is the dialog's controls re-laid-out
+as a centered 640px column in a scrollable (`settings_page`,
+no Close button — the tab closes like any tab); the
+homepage input keeps its live validation (a valid value
+saves at once, an invalid one shows an error and saves
+nothing). No VPN section — that lands with M11, there is
+no VPN to configure yet. No settings, defaults, or file
+format changed (preferences.json v3 stays the store); no
+protocol bump (stays 17). **Tests:** 5 new + 1 rewritten
+(settings opens in a tab from the menu + reuse + close;
+reopens after close; `about:settings` in the address bar;
+navigating away converts to web; reload stays on
+settings). **Honest limits:** proven in the sandbox only —
+opening Settings from the menu, each control applying +
+persisting across restart, and the tab's address-bar
+behavior all still need Joel's on-box proof.
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,

@@ -105,9 +105,32 @@ struct InspectorNodeDetails {
     matched: Vec<pluto_ipc::DevToolsMatchedRule>,
 }
 
+/// Whether a tab is a web tab or a chrome tab
+/// (settings-as-a-tab-page, 2026-11-29): a settings tab has no
+/// worker, no renderer subscription, and no navigation history —
+/// its content is shell widgets, not a display list. Typing a
+/// URL in its address bar converts it to a web tab (see
+/// `commit_tab`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabKind {
+    /// A normal web tab, rendered by a worker.
+    Web,
+    /// The Settings page tab.
+    Settings,
+}
+
+/// The Settings page's address (settings-as-a-tab-page,
+/// 2026-11-29): typed in the address bar it opens the Settings
+/// tab; it is also what the settings tab shows in the address
+/// bar. It is not a fetchable URL — `commit_tab` intercepts it
+/// before any worker is involved.
+pub const SETTINGS_URL: &str = "about:settings";
+
 struct Tab {
     /// Shell-assigned id, echoed by the worker (never hardcoded 0).
     id: u64,
+    /// Web or chrome tab (see `TabKind`).
+    kind: TabKind,
     /// The tab's compositor holder (Stage 4 #3): the last-good
     /// display list, its resource table, and the scroll offset.
     compositor: Compositor,
@@ -173,6 +196,13 @@ struct Tab {
     /// finisher): `socket_id` → the broker pump's command sender.
     /// A socket's events are routed back to this tab's renderer.
     ws_commands: std::collections::HashMap<u64, tokio::sync::mpsc::Sender<crate::broker::WsCommand>>,
+    /// The Settings page's draft state (settings-as-a-tab-page,
+    /// 2026-11-29): `Some` only on a settings tab. Only the
+    /// homepage is a draft — it validates as it is typed; theme,
+    /// search provider, tab placement, and the bookmarks-bar
+    /// checkbox apply and persist immediately, so they read
+    /// straight off the shell.
+    settings_draft: Option<SettingsDraft>,
     /// The page title, from the worker's `TitleChanged` (Stage
     /// 11 Rec 8); the URL until the first title arrives. Shown
     /// in the tab strip and, for the active tab, the window title.
@@ -275,6 +305,7 @@ impl Tab {
     fn new(id: u64, url: String) -> Self {
         Self {
             id,
+            kind: TabKind::Web,
             compositor: Compositor::new(),
             renderer_tx: None,
             resources: Arc::new(ResourceTable::new()),
@@ -293,6 +324,7 @@ impl Tab {
             pending_url: Some(url),
             progress: None,
             console_lines: Vec::new(),
+            settings_draft: None,
             inspector_epoch: 0,
             nav_epoch: 0,
             title_epoch: 0,
@@ -308,6 +340,28 @@ impl Tab {
             crash_reason: String::new(),
             dead: false,
         }
+    }
+
+    /// A fresh Settings page tab (settings-as-a-tab-page,
+    /// 2026-11-29): titled "Settings", showing
+    /// `about:settings` in the address bar, with no worker to
+    /// start (`pending_url` is `None`, so no navigation is ever
+    /// flushed to it) and no history. The homepage draft is
+    /// prefilled with the saved homepage, like the old dialog
+    /// did when it opened.
+    fn new_settings(id: u64, homepage: &str) -> Self {
+        let mut tab = Self::new(id, SETTINGS_URL.to_string());
+        tab.kind = TabKind::Settings;
+        tab.title = "Settings".to_string();
+        tab.status = "Settings".to_string();
+        tab.pending_url = None;
+        tab.settings_draft = Some(SettingsDraft::new(homepage));
+        tab
+    }
+
+    /// Whether this tab is the Settings page tab.
+    fn is_settings(&self) -> bool {
+        self.kind == TabKind::Settings
     }
 
     /// Append console lines, evicting the oldest past
@@ -392,24 +446,26 @@ struct FolderDialog {
     name: String,
 }
 
-/// The settings dialog's draft state (settings round,
-/// 2026-11-28): only the homepage is a draft — it is typed
-/// free-form, so it validates as it is typed and only a valid
-/// value is saved. Theme, search provider, tab placement, and
-/// the bookmarks-bar checkbox apply and persist immediately
-/// when clicked, so they read straight off the shell.
+/// The Settings page's draft state (settings round,
+/// 2026-11-28; moved from the dialog onto the settings tab,
+/// settings-as-a-tab-page 2026-11-29): only the homepage is a
+/// draft — it is typed free-form, so it validates as it is
+/// typed and only a valid value is saved. Theme, search
+/// provider, tab placement, and the bookmarks-bar checkbox apply
+/// and persist immediately when clicked, so they read straight
+/// off the shell.
 #[derive(Debug, Clone)]
-struct SettingsDialog {
+struct SettingsDraft {
     /// The homepage field as typed, prefilled with the saved
-    /// homepage when the dialog opens.
+    /// homepage when the settings tab opens.
     homepage_draft: String,
     /// The validation error for the draft, if it is not a
-    /// usable homepage (shown in the dialog; the saved
+    /// usable homepage (shown on the page; the saved
     /// homepage is untouched until the draft validates).
     homepage_error: Option<String>,
 }
 
-impl SettingsDialog {
+impl SettingsDraft {
     fn new(homepage: &str) -> Self {
         Self {
             homepage_draft: homepage.to_string(),
@@ -681,10 +737,6 @@ pub struct PlutoBrowser {
     /// 2026-11-28): address-bar input that is a query rather
     /// than a URL goes to this provider. Persisted.
     search_provider: page::SearchProvider,
-    /// The open settings dialog, if any (settings round,
-    /// 2026-11-28): opened from the hamburger menu's
-    /// "Settings" entry.
-    settings_dialog: Option<SettingsDialog>,
     /// The open DevTools console panel, if any (Stage 17, M9
     /// stages 1–2): opened from the hamburger menu's
     /// "DevTools" entry. The panel follows the active tab.
@@ -836,8 +888,9 @@ pub enum Message {
     FolderDialogSave,
     /// The new-folder dialog's Cancel: close without creating.
     FolderDialogCancel,
-    /// Menu: open the settings dialog (settings round,
-    /// 2026-11-28).
+    /// Menu: open the Settings page in a tab
+    /// (settings-as-a-tab-page, 2026-11-29): reuses the existing
+    /// settings tab when there is one.
     ShowSettings,
     /// Menu: open the DevTools console panel (Stage 17, M9
     /// stages 1–2). The panel follows the active tab; its
@@ -938,19 +991,14 @@ pub enum Message {
     /// shell executes it through the same handler the terminal
     /// uses and answers on the envelope's channel.
     CliRequest(cli::CliEnvelope),
-    /// The settings dialog's Close button: close the dialog.
-    /// Everything in it already applied and persisted when it
-    /// changed, except an invalid homepage draft, which is
-    /// discarded — the saved homepage is untouched.
-    CloseSettings,
-    /// The settings dialog's theme choice: apply it at once
+    /// The Settings page's theme choice: apply it at once
     /// (shell chrome + workers) and persist it.
     SettingsThemeChanged(ThemePref),
-    /// The settings dialog's homepage field changed: the draft
+    /// The Settings page's homepage field changed: the draft
     /// validates as it is typed — a valid value is saved at
     /// once, an invalid one shows an error and saves nothing.
     SettingsHomepageChanged(String),
-    /// The settings dialog's search-provider choice: apply it
+    /// The Settings page's search-provider choice: apply it
     /// at once and persist it.
     SettingsSearchProviderChanged(page::SearchProvider),
     /// The hamburger button: open/close the menu.
@@ -975,7 +1023,7 @@ pub enum Message {
     /// Select the tab at this strip index (Stage 11 Rec 4):
     /// clicking its tab-strip button, plus Ctrl+Tab to cycle.
     SelectTab(usize),
-    /// The settings dialog: put the vertical strip on an edge (or
+    /// The Settings page: put the vertical strip on an edge (or
     /// both).
     SetTabPlacement(TabPlacement),
     /// A vertical tab's chip was hovered (mouse entered): start
@@ -1153,6 +1201,32 @@ impl PlutoBrowser {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(Tab::new(id, url));
+        self.active_tab = self.tabs.len() - 1;
+        self.sync_window_title();
+    }
+
+    /// Open the Settings page in a tab (settings-as-a-tab-page,
+    /// 2026-11-29): reuse the existing settings tab when there
+    /// is one — the menu's "Settings" entry never opens a second
+    /// copy — else open a new settings tab and make it active.
+    /// Typing `about:settings` in a web tab converts THAT tab
+    /// instead (see `commit_tab`), so a second settings tab can
+    /// still arise that way; each carries its own homepage
+    /// draft, and both save to the same shell homepage.
+    fn open_settings_tab(&mut self) {
+        self.menu_open = false;
+        self.close_bar_popups();
+        if let Some(index) = self.tabs.iter().position(|tab| tab.is_settings()) {
+            if index != self.active_tab {
+                self.active_tab = index;
+                self.sync_window_title();
+            }
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let homepage = self.homepage.clone();
+        self.tabs.push(Tab::new_settings(id, &homepage));
         self.active_tab = self.tabs.len() - 1;
         self.sync_window_title();
     }
@@ -1529,6 +1603,33 @@ impl PlutoBrowser {
                 "Renderer crashed repeatedly — press Reload to retry".to_string();
             return;
         }
+        // Settings-as-a-tab-page (2026-11-29): navigating to
+        // `about:settings` shows the Settings page in THIS tab —
+        // no worker, no fetch, no history entry — and any other
+        // navigation in a settings tab converts it to a web tab
+        // (the worker starts on the next subscription pass;
+        // `pending_url` holds the URL until `RendererReady`
+        // flushes it, exactly like a fresh tab's first load).
+        if url == SETTINGS_URL {
+            let homepage = self.homepage.clone();
+            {
+                let tab = &mut self.tabs[tab_index];
+                tab.kind = TabKind::Settings;
+                tab.title = "Settings".to_string();
+                tab.active_url = SETTINGS_URL.to_string();
+                tab.url_input = SETTINGS_URL.to_string();
+                tab.status = "Settings".to_string();
+                tab.pending_url = None;
+                tab.settings_draft = Some(SettingsDraft::new(&homepage));
+            }
+            self.sync_window_title();
+            return;
+        }
+        if self.tabs[tab_index].is_settings() {
+            let tab = &mut self.tabs[tab_index];
+            tab.kind = TabKind::Web;
+            tab.settings_draft = None;
+        }
         self.tabs[tab_index].crashed = false;
         // Stage 13 Rec 11: the page being left is the referrer
         // for the next navigation's document fetch (the broker's
@@ -1650,7 +1751,7 @@ impl PlutoBrowser {
     /// the half-screen column it was. Below the backend items,
     /// a divider, then the bookmarks-bar checkbox — the only view
     /// option left in the menu (tab placement moved out to the
-    /// settings dialog only, 2026-11-28).
+    /// Settings page only, 2026-11-28).
     fn menu_panel(&self) -> Element<'_, Message> {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         for label in menu_items() {
@@ -2466,20 +2567,19 @@ impl PlutoBrowser {
             .into()
     }
 
-    /// The settings dialog as a floating popup (settings round,
-    /// 2026-11-28): a centered overlay layer, like the bookmark
-    /// dialog — it hovers over the page without moving anything.
-    /// Every control applies and persists at once when it
-    /// changes; there is no Save, only Close. The homepage is
-    /// the exception: it validates as it is typed, and an
-    /// invalid draft shows an error and saves nothing (closing
-    /// discards it). There is no VPN section — there is no VPN
-    /// yet (that is M11), and a settings page for a VPN that
-    /// does not exist would be a dead control.
-    fn settings_dialog_overlay<'a>(
-        &'a self,
-        dialog: &'a SettingsDialog,
-    ) -> Element<'a, Message> {
+    /// The Settings page (settings-as-a-tab-page, 2026-11-29):
+    /// the same controls the floating dialog had, laid out as a
+    /// full page in the settings tab — a centered 640px column
+    /// in a scrollable, so a short window still reaches every
+    /// control. Every control applies and persists at once when
+    /// it changes; there is no Save and no Close — the tab
+    /// closes like any tab. The homepage is the exception: it
+    /// validates as it is typed, and an invalid draft shows an
+    /// error and saves nothing (closing the tab discards it).
+    /// There is no VPN section — there is no VPN yet (that is
+    /// M11), and a settings page for a VPN that does not exist
+    /// would be a dead control.
+    fn settings_page<'a>(&'a self, draft: &'a SettingsDraft) -> Element<'a, Message> {
         // One option button: a ✓ when it is the current value.
         let option = |label: String, selected: bool, message: Message| {
             widget::button::text(label)
@@ -2532,14 +2632,13 @@ impl PlutoBrowser {
             "Bookmarks bar"
         };
         let mut children: Vec<Element<'_, Message>> = vec![
-            widget::text("Settings").size(16).into(),
+            widget::text("Settings").size(20).into(),
             widget::text("Theme").size(12).into(),
             widget::row(theme_buttons).spacing(8).into(),
             widget::text("Default homepage").size(12).into(),
-            widget::text_input(page::DEFAULT_URL, &dialog.homepage_draft)
+            widget::text_input(page::DEFAULT_URL, &draft.homepage_draft)
                 .id("settings-homepage".into())
                 .on_input(Message::SettingsHomepageChanged)
-                .on_submit(|_| Message::CloseSettings)
                 .style(small_text_input_style())
                 .width(Length::Fill)
                 .into(),
@@ -2559,35 +2658,30 @@ impl PlutoBrowser {
                 Message::ToggleBookmarksBar,
             ),
         ];
-        if let Some(error) = &dialog.homepage_error {
+        if let Some(error) = &draft.homepage_error {
             children.push(widget::text(error.clone()).size(12).into());
         }
-        children.push(
-            widget::row([
-                cosmic::iced::widget::space().width(Length::Fill).into(),
-                widget::button::text("Close")
-                    .class(small_button_style(SmallButtonBase::Text, false))
-                    .on_press(Message::CloseSettings)
-                    .into(),
-            ])
-            .spacing(8)
-            .into(),
-        );
-        let panel = widget::column(children).spacing(8).padding(12);
-        let boxed = widget::container(panel)
-            .width(Length::Fixed(SETTINGS_DIALOG_WIDTH))
-            .style(panel_container_style);
-        widget::container(boxed)
+        // A page, not a dialog: a centered 640px column in a
+        // scrollable — no Close button, the tab itself closes.
+        let page = widget::column(children).spacing(12).width(Length::Fixed(640.0));
+        let scrolled = cosmic::iced::widget::scrollable(
+            widget::container(page)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill);
+        let page_el: Element<'_, Message> = widget::container(scrolled)
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
+            .padding(24)
+            .into();
+        page_el
     }
 
     /// The DevTools panel (Stage 17, M9 stages 1–2, extended in
     /// Stage 18, M9 stage 3): a floating overlay like the
-    /// settings dialog — a centered panel over the page, in the
+    /// bookmark dialog — a centered panel over the page, in the
     /// `view()` stack layers. A tab strip at the top switches
     /// between the Elements inspector and the Console; the
     /// console tab renders exactly as in stages 1–2 (the
@@ -3436,11 +3530,6 @@ pub const MENU_PANEL_WIDTH: f32 = 260.0;
 /// 2026-11-28, for the Firefox-style Name / URL / Tags /
 /// Keyword rows).
 pub const BOOKMARK_DIALOG_WIDTH: f32 = 400.0;
-
-/// The settings dialog's width (settings round, 2026-11-28):
-/// a little wider than the bookmark dialog — it holds rows of
-/// option buttons (theme, provider, placement).
-pub const SETTINGS_DIALOG_WIDTH: f32 = 440.0;
 
 /// The DevTools dropdown's background alpha (Stage 21, M9 stage
 /// 6): semi-transparent, fixed — the text and icons on top stay
@@ -4354,8 +4443,8 @@ fn selected_network_record(
 /// entry here names an action the shell really performs —
 /// History opens the session-history list, New Tab opens a tab
 /// in this window (Stage 11 Rec 4), New Window spawns a second
-/// Pluto process, Settings opens the settings dialog (settings
-/// round, 2026-11-28), DevTools opens the console panel (Stage
+/// Pluto process, Settings opens the Settings page in a tab
+/// (settings-as-a-tab-page, 2026-11-29), DevTools opens the console panel (Stage
 /// 17, M9 stages 1–2). Bookmarks used to open the bookmark list
 /// panel here; the entry was removed 2026-11-28 (Joel) and the
 /// panel with it — bookmarks live on the bookmarks bar and in
@@ -4402,7 +4491,7 @@ impl ThemePref {
         }
     }
 
-    /// The label the settings dialog shows.
+    /// The label the Settings page shows.
     pub fn label(self) -> &'static str {
         match self {
             ThemePref::System => "System default",
@@ -4862,11 +4951,10 @@ impl Application for PlutoBrowser {
             open_folder: None,
             folder_dialog: None,
             // Settings round (2026-11-28): the persisted
-            // preferences; the dialog itself starts closed.
+            // preferences.
             theme_pref: prefs.theme,
             homepage: prefs.homepage.clone(),
             search_provider: prefs.search_provider,
-            settings_dialog: None,
             devtools_panel: None,
             // Stage 21 (M9 stage 6): the window size starts at
             // the default and is corrected by `WindowResized`;
@@ -4962,6 +5050,11 @@ impl Application for PlutoBrowser {
     fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {        let mut subscriptions: Vec<cosmic::iced::Subscription<Self::Message>> = self
             .tabs
             .iter()
+            // Settings-as-a-tab-page (2026-11-29): a settings
+            // tab has no worker — never subscribe one for it.
+            // When the tab converts to a web tab the
+            // subscription re-evaluates and the worker starts.
+            .filter(|tab| !tab.is_settings())
             .map(|tab| renderer::renderer_subscription_for_tab(tab.id))
             .collect();
         subscriptions.push(cosmic::iced::event::listen_with(window_visibility));
@@ -5020,6 +5113,15 @@ impl Application for PlutoBrowser {
                 // one in the address bar opens that bookmark.
                 if let Some(bookmark) = self.bookmarks.find_by_keyword(&input) {
                     self.commit(bookmark.url.clone());
+                    return Task::none();
+                }
+                // Settings-as-a-tab-page (2026-11-29):
+                // `about:settings` opens the Settings page —
+                // handled here so it never reaches the scheme
+                // guard (which only allows about:blank) or the
+                // search provider.
+                if input.trim().eq_ignore_ascii_case(SETTINGS_URL) {
+                    self.commit(SETTINGS_URL.to_string());
                     return Task::none();
                 }
                 // Settings round (2026-11-28): an empty address
@@ -6510,7 +6612,7 @@ impl Application for PlutoBrowser {
             Message::SetTabPlacement(placement) => {
                 self.tab_placement = placement;
                 // Settings round (2026-11-28): placement is a
-                // persisted preference — the settings dialog is
+                // persisted preference — the Settings page is
                 // its only writer (the menu entries were removed
                 // 2026-11-28, Joel), so it cannot disagree with
                 // itself.
@@ -6694,10 +6796,7 @@ impl Application for PlutoBrowser {
                 self.folder_dialog = None;
             }
             Message::ShowSettings => {
-                self.menu_open = false;
-                self.close_bar_popups();
-                let homepage = self.homepage.clone();
-                self.settings_dialog = Some(SettingsDialog::new(&homepage));
+                self.open_settings_tab();
             }
             Message::ShowDevTools => {
                 // Stage 17 (M9 stages 1–2): the console panel,
@@ -7025,9 +7124,6 @@ impl Application for PlutoBrowser {
                 )]);
                 self.send_command(BrowserToRenderer::DevToolsEval { source });
             }
-            Message::CloseSettings => {
-                self.settings_dialog = None;
-            }
             Message::SettingsThemeChanged(theme) => {
                 if theme != self.theme_pref {
                     self.theme_pref = theme;
@@ -7036,24 +7132,33 @@ impl Application for PlutoBrowser {
                 }
             }
             Message::SettingsHomepageChanged(draft) => {
-                if let Some(dialog) = self.settings_dialog.as_mut() {
-                    dialog.homepage_draft = draft;
-                    // Validate as it is typed: a valid value is
-                    // saved at once (normalized — a bare host
-                    // gains `https://`); an invalid one shows an
-                    // error and saves nothing, so the saved
-                    // homepage is never a broken URL.
-                    match page::normalize_url(&dialog.homepage_draft) {
-                        Ok(normalized) => {
-                            dialog.homepage_error = None;
-                            if normalized != self.homepage {
-                                self.homepage = normalized;
-                                self.save_prefs();
-                            }
+                // The draft lives on the settings tab
+                // (settings-as-a-tab-page, 2026-11-29): the input
+                // only exists on that page, so a message with no
+                // draft on the active tab is stale and ignored.
+                let Some(state) = self
+                    .tabs
+                    .get_mut(self.active_tab)
+                    .and_then(|tab| tab.settings_draft.as_mut())
+                else {
+                    return Task::none();
+                };
+                state.homepage_draft = draft;
+                // Validate as it is typed: a valid value is
+                // saved at once (normalized — a bare host
+                // gains `https://`); an invalid one shows an
+                // error and saves nothing, so the saved
+                // homepage is never a broken URL.
+                match page::normalize_url(&state.homepage_draft) {
+                    Ok(normalized) => {
+                        state.homepage_error = None;
+                        if normalized != self.homepage {
+                            self.homepage = normalized;
+                            self.save_prefs();
                         }
-                        Err(reason) => {
-                            dialog.homepage_error = Some(reason);
-                        }
+                    }
+                    Err(reason) => {
+                        state.homepage_error = Some(reason);
                     }
                 }
             }
@@ -7143,7 +7248,9 @@ impl Application for PlutoBrowser {
         .padding(8)
         .align_y(Alignment::Center);
 
-        // The viewport draws whatever the compositor holder
+        // The content area: the Settings page for a settings
+        // tab (settings-as-a-tab-page, 2026-11-29), else the
+        // viewport, which draws whatever the compositor holder
         // currently holds; the worker updates it from its thread.
         // Stage 16 (M8 Phase 2, Rec 5): the viewport reads
         // the tab's LIVE resource table, not the compositor's
@@ -7152,15 +7259,25 @@ impl Application for PlutoBrowser {
         // table is insert-only, so the live table is always a
         // superset of the submitted one; the display list itself
         // still goes through pending/activate).
-        let web_view = cosmic::iced::widget::Shader::new(WebViewport {
-            clear_color: [1.0, 1.0, 1.0, 1.0],
-            display: active.compositor.display(),
-            resources: Arc::clone(&active.resources),
-            scroll: active.compositor.scroll(),
-            video_dirty: Arc::clone(&active.video_dirty),
-        })
-        .width(Length::Fill)
-        .height(Length::Fill);
+        let content: Element<'_, Message> = if active.is_settings() {
+            match active.settings_draft.as_ref() {
+                Some(draft) => self.settings_page(draft),
+                // A settings tab always carries its draft; this
+                // is only a totality fallback, never expected.
+                None => widget::text("Settings").size(20).into(),
+            }
+        } else {
+            cosmic::iced::widget::Shader::new(WebViewport {
+                clear_color: [1.0, 1.0, 1.0, 1.0],
+                display: active.compositor.display(),
+                resources: Arc::clone(&active.resources),
+                scroll: active.compositor.scroll(),
+                video_dirty: Arc::clone(&active.video_dirty),
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        };
 
         // The status line sits at the bottom of the window, below the
         // page — like a browser status bar — not under the nav bar.
@@ -7195,7 +7312,7 @@ impl Application for PlutoBrowser {
             children.push(self.list_panel(panel));
             children.push(widget::divider::horizontal::default().into());
         }
-        children.push(self.vertical_content(web_view.into()));
+        children.push(self.vertical_content(content));
         children.push(widget::divider::horizontal::default().into());
         // Stage 11 Rec 9: the load progress bar — a thin (~3px)
         // line at the bottom of the window, above the status line,
@@ -7253,13 +7370,8 @@ impl Application for PlutoBrowser {
         if let Some(dialog) = &self.bookmark_dialog {
             layers.push(self.bookmark_dialog_overlay(dialog));
         }
-        // Settings round (2026-11-28): the settings dialog
-        // rides on top too, above the bookmark dialog.
-        if let Some(dialog) = &self.settings_dialog {
-            layers.push(self.settings_dialog_overlay(dialog));
-        }
         // Stage 17 (M9 stages 1–2): the DevTools console panel
-        // rides on top too, above the settings dialog.
+        // rides on top too, above the bookmark dialog.
         if let Some(panel) = &self.devtools_panel {
             layers.push(self.devtools_panel_overlay(panel));
         }
@@ -7934,7 +8046,7 @@ mod tests {
     #[test]
     fn devtools_opens_from_menu_and_closes() {
         // Stage 17 (M9 stages 1–2): the DevTools panel opens
-        // from the hamburger menu (like the settings dialog)
+        // from the hamburger menu (like the Settings page)
         // and closes from its Close button — the panel follows
         // the active tab, and the tabs keep their console lines
         // while it is closed.
@@ -8632,18 +8744,97 @@ mod tests {
     }
 
     #[test]
-    fn settings_opens_from_menu_and_closes() {
+    fn settings_opens_in_a_tab_from_menu() {
         let (dir, home, mut app) = test_shell("settings-open");
-        assert!(app.settings_dialog.is_none());
+        assert_eq!(app.tabs.len(), 1);
         let _ = app.update(Message::ToggleMenu);
         assert!(app.menu_open);
         let _ = app.update(Message::ShowSettings);
         assert!(!app.menu_open);
-        let dialog = app.settings_dialog.as_ref().expect("settings opens");
-        assert_eq!(dialog.homepage_draft, app.homepage);
-        assert!(dialog.homepage_error.is_none());
-        let _ = app.update(Message::CloseSettings);
-        assert!(app.settings_dialog.is_none());
+        // A new tab, active, titled "Settings", showing
+        // about:settings — with no worker behind it.
+        assert_eq!(app.tabs.len(), 2);
+        let tab = app.active();
+        assert!(tab.is_settings());
+        assert_eq!(tab.title, "Settings");
+        assert_eq!(tab.active_url, SETTINGS_URL);
+        assert_eq!(tab.url_input, SETTINGS_URL);
+        assert!(tab.renderer_tx.is_none());
+        assert!(tab.pending_url.is_none());
+        let draft = tab.settings_draft.as_ref().expect("settings draft");
+        assert_eq!(draft.homepage_draft, app.homepage);
+        assert!(draft.homepage_error.is_none());
+        // Opening again reuses the tab — no second copy.
+        let _ = app.update(Message::ShowSettings);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.active().is_settings());
+        // The tab closes like any tab; the settings page is gone
+        // with it.
+        let _ = app.update(Message::CloseTab(app.active_tab));
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.active().is_settings());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn settings_tab_reopens_after_close() {
+        let (dir, home, mut app) = test_shell("settings-reopen");
+        let _ = app.update(Message::ShowSettings);
+        assert!(app.active().is_settings());
+        let _ = app.update(Message::CloseTab(app.active_tab));
+        assert!(!app.active().is_settings());
+        // And it opens again, fresh, from the menu.
+        let _ = app.update(Message::ShowSettings);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.active().is_settings());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn about_settings_in_address_bar_opens_settings_tab() {
+        let (dir, home, mut app) = test_shell("settings-about-url");
+        assert!(!app.active().is_settings());
+        app.active_mut().url_input = "about:settings".to_string();
+        let _ = app.update(Message::Navigate);
+        // The same tab converts — no new tab, no worker.
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.active().is_settings());
+        assert_eq!(app.active().active_url, SETTINGS_URL);
+        assert!(app.active().renderer_tx.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn settings_tab_navigating_away_converts_to_web() {
+        let (dir, home, mut app) = test_shell("settings-to-web");
+        let _ = app.update(Message::ShowSettings);
+        assert!(app.active().is_settings());
+        app.active_mut().url_input = "example.com".to_string();
+        let _ = app.update(Message::Navigate);
+        // The tab is a web tab now, holding the navigation until
+        // its worker starts (no worker runs in tests).
+        assert!(!app.active().is_settings());
+        assert_eq!(app.active().active_url, "https://example.com");
+        assert_eq!(
+            app.active().pending_url.as_deref(),
+            Some("https://example.com")
+        );
+        assert!(app.active().settings_draft.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn settings_tab_reload_stays_on_settings() {
+        let (dir, home, mut app) = test_shell("settings-reload");
+        let _ = app.update(Message::ShowSettings);
+        assert!(app.active().is_settings());
+        let _ = app.update(Message::Reload);
+        assert!(app.active().is_settings());
+        assert_eq!(app.active().active_url, SETTINGS_URL);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -8690,8 +8881,12 @@ mod tests {
         let _ = app.update(Message::SettingsHomepageChanged(
             "javascript:alert(1)".to_string(),
         ));
-        let dialog = app.settings_dialog.as_ref().expect("dialog stays open");
-        assert!(dialog.homepage_error.is_some());
+        let draft = app
+            .active()
+            .settings_draft
+            .as_ref()
+            .expect("settings tab stays open");
+        assert!(draft.homepage_error.is_some());
         assert_eq!(app.homepage, "https://example.org");
         assert_eq!(load_shell_prefs().homepage, "https://example.org");
         let _ = std::fs::remove_dir_all(&dir);
@@ -8795,8 +8990,8 @@ mod tests {
         let (dir, home, mut app) = test_shell("query-search");
         // The homepage is changed first so the empty-bar case
         // below proves the bar really went to it — through the
-        // dialog, like the real flow (the homepage draft lives
-        // in the dialog).
+        // Settings page, like the real flow (the homepage draft
+        // lives on the settings tab).
         let _ = app.update(Message::ShowSettings);
         let _ = app.update(Message::SettingsHomepageChanged(
             "example.org".to_string(),
@@ -8838,7 +9033,7 @@ mod tests {
     #[test]
     fn home_button_navigates_to_configured_homepage() {
         let (dir, home, mut app) = test_shell("home-button");
-        // Set the homepage through the settings dialog, like the
+        // Set the homepage through the Settings page, like the
         // real flow, then navigate away from it.
         let _ = app.update(Message::ShowSettings);
         let _ = app.update(Message::SettingsHomepageChanged(
