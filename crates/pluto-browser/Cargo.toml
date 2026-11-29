@@ -18,6 +18,8 @@ pluto-layout.workspace = true
 pluto-ipc.workspace = true
 pluto-js.workspace = true
 pluto-media.workspace = true
+pluto-cli-core.workspace = true
+serde_json.workspace = true
 slotmap.workspace = true
 # Stage 16 Phase 3 (Rec 11): the WebSocket pump — tokio-tungstenite
 # for the socket, futures-util for `SinkExt` / `StreamExt`.

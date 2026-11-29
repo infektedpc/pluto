@@ -4,6 +4,11 @@ mod bookmarks;
 /// so integration tests can drive a real broker against a
 /// no-socket renderer child.
 pub mod broker;
+/// The browser command line (Stage 21, M9 stage 6): the Unix
+/// socket listener the external `pluto` binary talks to, and the
+/// one shared execution handler the in-app terminal and the
+/// socket both run.
+mod cli;
 mod compositor;
 mod cookies;
 mod history;
@@ -400,9 +405,10 @@ impl SettingsDialog {
 }
 
 /// Which DevTools view is showing (Stage 18, M9 stage 3; the
-/// Network tab joins in Stage 20, M9 stage 5): the Elements
-/// inspector, the Console (stages 1–2), or the network
-/// waterfall. The console renders exactly as before.
+/// Network tab joins in Stage 20, M9 stage 5; the Terminal tab
+/// in Stage 21, M9 stage 6): the Elements inspector, the Console
+/// (stages 1–2), the network waterfall, or the browser-command
+/// terminal. The console renders exactly as before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DevToolsView {
     /// The Elements inspector (the default view).
@@ -412,6 +418,31 @@ pub enum DevToolsView {
     Console,
     /// The network waterfall (Stage 20, M9 stage 5).
     Network,
+    /// The browser-command terminal (Stage 21, M9 stage 6).
+    Terminal,
+}
+
+impl DevToolsView {
+    /// The persisted key for this view.
+    pub fn key(self) -> &'static str {
+        match self {
+            DevToolsView::Elements => "elements",
+            DevToolsView::Console => "console",
+            DevToolsView::Network => "network",
+            DevToolsView::Terminal => "terminal",
+        }
+    }
+
+    /// The view from a persisted key (`None` = unknown key).
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "elements" => Some(DevToolsView::Elements),
+            "console" => Some(DevToolsView::Console),
+            "network" => Some(DevToolsView::Network),
+            "terminal" => Some(DevToolsView::Terminal),
+            _ => None,
+        }
+    }
 }
 
 /// The DevTools console panel's draft state (Stage 17, M9
@@ -419,6 +450,12 @@ pub enum DevToolsView {
 /// lines themselves live per tab (see `Tab::console_lines`),
 /// and the panel follows the active tab, so switching tabs
 /// shows the new tab's lines with the same input draft.
+///
+/// Stage 21 (M9 stage 6) adds the dropdown state: the slide
+/// progress, the terminal tab's input/log/history, and the
+/// resize drag. The persisted height and view live on the shell
+/// (`devtools_height_frac`, `devtools_view`) and are handed in
+/// by `DevToolsPanel::new` on open.
 #[derive(Debug, Clone, Default)]
 struct DevToolsPanel {
     /// The REPL input as typed.
@@ -436,6 +473,82 @@ struct DevToolsPanel {
     /// hides the detail instead of showing the wrong tab's
     /// row. `None` means no row selected.
     network_selected: Option<(u64, u64)>,
+    /// The slide-down progress (Stage 21): 0.0 = fully hidden,
+    /// 1.0 = fully open at `height_frac` of the window height.
+    /// The panel is created at 0.0 and the `DevToolsTick`
+    /// ticker advances it toward `slide_target` (1.0).
+    slide_progress: f32,
+    /// The slide target (Stage 21): 1.0 while open. Closing is
+    /// instant (the panel is dropped at once, as before) — the
+    /// target exists so a reopen mid-slide can reverse it.
+    slide_target: f32,
+    /// The panel's height as a fraction of the window height
+    /// (Stage 21): the persisted value, changed by dragging the
+    /// bottom edge.
+    height_frac: f32,
+    /// A height-resize drag is in progress (Stage 21): the
+    /// pointer-move subscription runs only while this is true.
+    resizing: bool,
+    /// The terminal input as typed (Stage 21).
+    terminal_input: String,
+    /// The terminal's own output log (Stage 21): plain text
+    /// lines — the `$ command` echoes and the commands' output.
+    /// Capped at [`TERMINAL_LINES_CAP`], oldest evicted; the
+    /// tab's console lines are a separate buffer, untouched by
+    /// the terminal's Clear.
+    terminal_lines: Vec<String>,
+    /// The terminal's submitted lines, oldest first (Stage 21):
+    /// Up/Down walks them. In-memory only — never persisted.
+    terminal_history: Vec<String>,
+    /// The history entry being shown (Stage 21): `None` means
+    /// the draft, `Some(i)` the i-th history line.
+    terminal_history_index: Option<usize>,
+    /// The terminal input is the focused widget, as far as the
+    /// shell can tell (Stage 21): set when the user types in
+    /// it, cleared when they type anywhere else. Tab and
+    /// Up/Down complete / walk history only while this is true
+    /// — the shell has no focus-change message, so a click
+    /// away without typing leaves it stale (see the Stage 21
+    /// note in ARCHITECTURE.md).
+    terminal_focused: bool,
+}
+
+impl DevToolsPanel {
+    /// Open a panel at the persisted height and view (Stage 21):
+    /// the slide starts hidden and animates open.
+    fn new(height_frac: f32, view: DevToolsView) -> Self {
+        Self {
+            view,
+            slide_progress: 0.0,
+            slide_target: 1.0,
+            height_frac,
+            ..Default::default()
+        }
+    }
+
+    /// Append one terminal line, evicting the oldest past
+    /// [`TERMINAL_LINES_CAP`] (Stage 21).
+    fn push_terminal_line(&mut self, line: String) {
+        self.terminal_lines.push(line);
+        let excess = self
+            .terminal_lines
+            .len()
+            .saturating_sub(TERMINAL_LINES_CAP);
+        if excess > 0 {
+            self.terminal_lines.drain(..excess);
+        }
+    }
+
+    /// Append a command's (possibly multi-line) output, one
+    /// terminal line per line (Stage 21).
+    fn push_terminal_lines(&mut self, output: &str) {
+        for line in output.lines() {
+            self.push_terminal_line(line.to_string());
+        }
+        if output.is_empty() {
+            self.push_terminal_line(String::new());
+        }
+    }
 }
 
 impl DevToolsPanel {
@@ -562,6 +675,19 @@ pub struct PlutoBrowser {
     /// stages 1–2): opened from the hamburger menu's
     /// "DevTools" entry. The panel follows the active tab.
     devtools_panel: Option<DevToolsPanel>,
+    /// The window's size in logical px (Stage 21, M9 stage 6):
+    /// the DevTools dropdown anchors to the address bar, so it
+    /// needs the window width — the `viewport` field is the page
+    /// area only. Starts at the default window size; corrected
+    /// by `WindowResized`.
+    window_size: (f32, f32),
+    /// The DevTools panel's persisted height fraction (Stage
+    /// 21): 0.45 of the window height by default; dragging the
+    /// panel's bottom edge changes it and persists it.
+    devtools_height_frac: f32,
+    /// The DevTools panel's persisted view (Stage 21): reopening
+    /// restores the last view.
+    devtools_view: DevToolsView,
     /// Whether the hamburger menu is open. Opening a list panel
     /// closes the menu; the menu never shows alongside a panel.
     menu_open: bool,
@@ -707,6 +833,11 @@ pub enum Message {
     /// The tabs keep their console lines — reopening shows
     /// what was captured while it was closed.
     CloseDevTools,
+    /// F12 (Stage 21, M9 stage 6): toggle the DevTools panel —
+    /// the Guake-style drop-down. The same toggle the hamburger
+    /// menu's "DevTools" entry opens; closing is instant (the
+    /// slide animates on open only — see `DevToolsTick`).
+    ToggleDevTools,
     /// The DevTools REPL input changed (the draft lives in the
     /// panel, not per tab — the panel follows the active tab).
     DevToolsInputChanged(String),
@@ -715,7 +846,8 @@ pub enum Message {
     /// send it to that tab's worker as `DevToolsEval`.
     DevToolsSubmit,
     /// The DevTools panel's view switch (Stage 18, M9 stage 3):
-    /// Elements (inspector) or Console.
+    /// Elements, Console, Network (Stage 20), or Terminal
+    /// (Stage 21).
     DevToolsView(DevToolsView),
     /// The inspector's "Pick element" toggle (Stage 18): while
     /// on, the next `PointerDown` on the web view is a
@@ -751,6 +883,47 @@ pub enum Message {
     /// select the request (its detail shows below the list);
     /// clicking the selected row again deselects it.
     DevToolsNetworkSelect(u64),
+    /// One frame of the DevTools slide-down animation (Stage
+    /// 21, M9 stage 6): the same 16 ms ticker as the hover
+    /// flyout, running only while the panel is mid-slide.
+    DevToolsTick,
+    /// The window itself resized (Stage 21): the DevTools
+    /// dropdown anchors to the address bar, so it needs the
+    /// window size — distinct from `ViewportResized`, which is
+    /// the page area only.
+    WindowResized(f32, f32),
+    /// The DevTools panel's bottom-edge drag started (Stage 21):
+    /// a height resize is in progress until `DevToolsResizeEnd`
+    /// or `DevToolsPointerReleased`.
+    DevToolsResizeStart,
+    /// The DevTools panel's bottom-edge drag ended on the handle:
+    /// the height is persisted.
+    DevToolsResizeEnd,
+    /// A pointer move while a panel resize is in progress
+    /// (Stage 21): window coordinates — the new panel height is
+    /// the pointer's y. Only subscribed while resizing, so the
+    /// shell is not woken on every mouse move otherwise.
+    DevToolsPointerMoved(f32, f32),
+    /// Any mouse button released while a panel resize is in
+    /// progress (Stage 21): ends the resize even when the
+    /// release happens off the handle, where the handle's own
+    /// release message never fires.
+    DevToolsPointerReleased,
+    /// The DevTools terminal's input changed (Stage 21, M9
+    /// stage 6): the draft lives in the panel, like the REPL's.
+    TerminalInputChanged(String),
+    /// The DevTools terminal's submit (Stage 21): Enter or the
+    /// Run button — parse the line and run it through the one
+    /// shared command handler.
+    TerminalSubmit,
+    /// The DevTools terminal's Clear button (Stage 21): empty
+    /// the terminal log (the tab's console lines are untouched).
+    TerminalClear,
+    /// One command from the external `pluto` binary (Stage 21):
+    /// a socket request plus where to send the answer. The
+    /// shell executes it through the same handler the terminal
+    /// uses and answers on the envelope's channel.
+    CliRequest(cli::CliEnvelope),
     /// The settings dialog's Close button: close the dialog.
     /// Everything in it already applied and persisted when it
     /// changed, except an invalid homepage draft, which is
@@ -1003,6 +1176,164 @@ impl PlutoBrowser {
             && (self.flyout_progress - self.flyout_target).abs() > f32::EPSILON
     }
 
+    /// Whether the DevTools slide-down is mid-animation (Stage
+    /// 21, M9 stage 6): a panel is open and its progress has not
+    /// reached its target yet. The ticker subscription runs only
+    /// while this is true.
+    fn devtools_animating(&self) -> bool {
+        self.devtools_panel
+            .as_ref()
+            .is_some_and(|p| (p.slide_progress - p.slide_target).abs() > f32::EPSILON)
+    }
+
+    /// Whether a DevTools height-resize drag is in progress
+    /// (Stage 21): the pointer-move subscription runs only while
+    /// this is true.
+    fn devtools_resizing(&self) -> bool {
+        self.devtools_panel.as_ref().is_some_and(|p| p.resizing)
+    }
+
+    /// Focus a text input by id (Stage 21): the free
+    /// `text_input::focus` helper does not exist in this pin
+    /// (only `TextInput::focus(&mut self)`), so the operation
+    /// is built directly via `Task::widget`.
+    fn focus_text_input(id: &'static str) -> Task<Message> {
+        cosmic::iced::runtime::task::widget(
+            cosmic::iced::core::widget::operation::focusable::focus(id.into()),
+        )
+    }
+
+    /// Open the DevTools panel (Stage 21): the Guake-style
+    /// dropdown, at the persisted height and view, sliding down
+    /// from the address bar. The hamburger menu's "DevTools"
+    /// entry and F12 share this path. Returns the focus task
+    /// for the new view's input (Console → REPL, Terminal →
+    /// terminal input), or none when the view has no input.
+    fn open_devtools(&mut self) -> Task<Message> {
+        self.menu_open = false;
+        self.close_bar_popups();
+        let panel = DevToolsPanel::new(self.devtools_height_frac, self.devtools_view);
+        let view = panel.view;
+        self.devtools_panel = Some(panel);
+        let index = self.active_tab;
+        self.request_inspector_root(index);
+        match view {
+            DevToolsView::Console => {
+                Self::focus_text_input("devtools-repl")
+            }
+            DevToolsView::Terminal => {
+                Self::focus_text_input("devtools-terminal")
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Close the DevTools panel (Stage 21): the Stage 18
+    /// teardown — clear the inspector highlight and selection
+    /// so neither survives closing — and drop the panel at once.
+    /// Closing is instant; only opening animates.
+    fn close_devtools(&mut self) {
+        let index = self.active_tab;
+        self.send_inspector_highlight(index, None);
+        let tab = &mut self.tabs[index];
+        tab.inspector_selected = None;
+        tab.inspector_details = None;
+        tab.inspector_gone = false;
+        self.devtools_panel = None;
+    }
+
+    /// Toggle the DevTools panel (Stage 21): F12's path.
+    fn toggle_devtools(&mut self) -> Task<Message> {
+        if self.devtools_panel.is_some() {
+            self.close_devtools();
+            Task::none()
+        } else {
+            self.open_devtools()
+        }
+    }
+
+    /// End a DevTools height-resize drag (Stage 21): persist the
+    /// panel's height fraction (the shell's copy too) so the
+    /// next open restores it.
+    fn end_devtools_resize(&mut self) {
+        let mut save = false;
+        if let Some(panel) = self.devtools_panel.as_mut() && panel.resizing {
+            panel.resizing = false;
+            self.devtools_height_frac = panel.height_frac;
+            save = true;
+        }
+        if save {
+            self.save_prefs();
+        }
+    }
+
+    /// Complete the terminal input on Tab (Stage 21): one
+    /// candidate replaces the input (plus a space, so a group
+    /// name leaves the cursor ready for the subcommand);
+    /// several complete their longest common prefix and list
+    /// themselves; none does nothing. Returns the focus task —
+    /// iced moves focus to the next widget on Tab, so the input
+    /// is re-focused after completing.
+    fn terminal_complete_tab(&mut self) -> Task<Message> {
+        let Some(panel) = self.devtools_panel.as_mut() else {
+            return Task::none();
+        };
+        let input = panel.terminal_input.clone();
+        let candidates = pluto_cli_core::complete_command(&input);
+        if candidates.len() == 1 {
+            let mut completed = candidates[0].to_string();
+            completed.push(' ');
+            panel.terminal_input = completed;
+        } else if candidates.len() > 1 {
+            let common = pluto_cli_core::common_prefix(&candidates);
+            if common.len() > input.len() {
+                panel.terminal_input = common;
+            }
+            let list = candidates.join("  ");
+            panel.push_terminal_line(list);
+        }
+        Self::focus_text_input("devtools-terminal")
+    }
+
+    /// Walk the terminal history on Up/Down (Stage 21): -1 is
+    /// older, +1 newer; past the newest entry the input clears.
+    /// The input is replaced, never edited in place — a draft
+    /// in progress is lost when the user walks away from it.
+    fn terminal_history_step(&mut self, step: i32) {
+        let Some(panel) = self.devtools_panel.as_mut() else {
+            return;
+        };
+        if panel.terminal_history.is_empty() {
+            return;
+        }
+        let len = panel.terminal_history.len();
+        let next = match panel.terminal_history_index {
+            None => {
+                if step < 0 {
+                    Some(len - 1)
+                } else {
+                    return;
+                }
+            }
+            Some(i) => {
+                let next = i as i32 + step;
+                if next < 0 {
+                    Some(0)
+                } else if next as usize >= len {
+                    None
+                } else {
+                    Some(next as usize)
+                }
+            }
+        };
+        panel.terminal_history_index = next;
+        if let Some(i) = next {
+            panel.terminal_input = panel.terminal_history[i].clone();
+        } else {
+            panel.terminal_input.clear();
+        }
+    }
+
     /// Post one command to the active tab's worker, if it is
     /// running. A failed send means the worker is gone; the
     /// subscription restarts it and `RendererReady` re-syncs state.
@@ -1138,6 +1469,8 @@ impl PlutoBrowser {
             homepage: self.homepage.clone(),
             search_provider: self.search_provider,
             tab_placement: self.tab_placement,
+            devtools_height_frac: self.devtools_height_frac,
+            devtools_view: self.devtools_view,
         });
     }
 
@@ -2274,6 +2607,13 @@ impl PlutoBrowser {
                 ))
                 .on_press(Message::DevToolsView(DevToolsView::Network))
                 .into(),
+            widget::button::text("Terminal")
+                .class(small_button_style(
+                    SmallButtonBase::Text,
+                    panel.view == DevToolsView::Terminal,
+                ))
+                .on_press(Message::DevToolsView(DevToolsView::Terminal))
+                .into(),
             cosmic::iced::widget::space().width(Length::Fill).into(),
             widget::button::text("Close")
                 .class(small_button_style(SmallButtonBase::Text, false))
@@ -2281,33 +2621,89 @@ impl PlutoBrowser {
                 .into(),
         ])
         .spacing(8);
-        let body: Element<'_, Message> = match panel.view {
-            DevToolsView::Console => self.devtools_console_view(panel),
-            DevToolsView::Elements => self.devtools_elements_view(panel),
-            DevToolsView::Network => self.devtools_network_view(panel),
+        // Stage 21 (M9 stage 6): the Guake-style dropdown — exactly
+        // as wide as the address bar, dropped from the window's
+        // top, at `height_frac` of the window height times the
+        // slide progress. Below the minimum height the panel is a
+        // bare translucent strip (the header alone would overflow
+        // it); the body's rows tier in as the slide grows — see
+        // the view fns.
+        let (addr_left, addr_width) = address_bar_geometry(self.window_size.0);
+        let panel_h = self.window_size.1 * panel.height_frac * panel.slide_progress;
+        let body_h = (panel_h - DEVTOOLS_PANEL_CHROME).max(0.0);
+        let boxed = if panel_h < DEVTOOLS_PANEL_MIN_HEIGHT {
+            widget::container(cosmic::iced::widget::space())
+                .width(Length::Fixed(addr_width))
+                .height(Length::Fixed(panel_h))
+                .style(devtools_panel_style)
+        } else {
+            let body: Element<'_, Message> = match panel.view {
+                DevToolsView::Console => self.devtools_console_view(panel, body_h),
+                DevToolsView::Elements => self.devtools_elements_view(panel, body_h),
+                DevToolsView::Network => self.devtools_network_view(panel, body_h),
+                DevToolsView::Terminal => self.devtools_terminal_view(panel, body_h),
+            };
+            let children: Vec<Element<'_, Message>> = vec![
+                header.into(),
+                widget::container(body)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+                self.devtools_resize_handle(),
+            ];
+            widget::container(widget::column(children).spacing(8).padding(12))
+                .width(Length::Fixed(addr_width))
+                .height(Length::Fixed(panel_h))
+                .style(devtools_panel_style)
         };
-        let children: Vec<Element<'_, Message>> =
-            vec![header.into(), body];
-        let boxed = widget::container(widget::column(children).spacing(8).padding(12))
-            .width(Length::Fixed(DEVTOOLS_PANEL_WIDTH))
-            .style(panel_container_style);
         widget::container(boxed)
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
+            .padding(cosmic::iced::core::Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: addr_left,
+            })
+            .align_x(Alignment::Start)
+            .align_y(Alignment::Start)
+            .into()
+    }
+
+    /// The DevTools panel's bottom-edge resize handle (Stage 21,
+    /// M9 stage 6): a 6px grip strip — press starts the drag,
+    /// release ends it (a release off the handle ends it via the
+    /// pointer listener instead — see `DevToolsPointerReleased`).
+    fn devtools_resize_handle<'a>(&'a self) -> Element<'a, Message> {
+        let grip = widget::container(cosmic::iced::widget::space())
+            .width(Length::Fill)
+            .height(Length::Fixed(6.0))
+            .style(devtools_resize_handle_style);
+        cosmic::iced::widget::mouse_area(grip)
+            .on_press(Message::DevToolsResizeStart)
+            .on_release(Message::DevToolsResizeEnd)
             .into()
     }
 
     /// The DevTools Console tab (Stage 17, M9 stages 1–2): the
     /// ACTIVE tab's console lines and the REPL input, exactly
     /// as the whole panel rendered before the Stage 18 tab
-    /// strip.
+    /// strip. Stage 21 (M9 stage 6): the log's height flexes
+    /// with the dropdown — the input row and the hint tier in as
+    /// the slide grows — and JS exceptions render as structured
+    /// stack-frame rows (see `console_line_rows`).
     fn devtools_console_view<'a>(
         &'a self,
         panel: &'a DevToolsPanel,
+        body_h: f32,
     ) -> Element<'a, Message> {
         let tab = self.active();
+        let show_input = body_h >= 44.0;
+        let show_hint = body_h >= 68.0;
+        let log_h = (body_h
+            - if show_input { 44.0 } else { 0.0 }
+            - if show_hint { 24.0 } else { 0.0 })
+        .max(0.0);
         let mut line_elements: Vec<Element<'_, Message>> = Vec::new();
         if tab.console_lines.is_empty() {
             line_elements.push(
@@ -2317,44 +2713,116 @@ impl PlutoBrowser {
             );
         }
         for (level, message) in &tab.console_lines {
-            let shown = if level.is_empty() {
-                message.clone()
-            } else {
-                format!("{level}: {message}")
-            };
-            line_elements.push(widget::text(shown).size(12).into());
+            line_elements.extend(console_line_rows(level, message));
         }
         let log = cosmic::iced::widget::scrollable(
             widget::column(line_elements).spacing(2).width(Length::Fill),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(DEVTOOLS_PANEL_LOG_HEIGHT))
+        .height(Length::Fixed(log_h))
         .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
             Default::default(),
         ));
-        widget::column(vec![
-            log.into(),
-            widget::row([
-                widget::text_input("Evaluate in this page…", &panel.repl_input)
-                    .id("devtools-repl".into())
-                    .on_input(Message::DevToolsInputChanged)
-                    .on_submit(|_| Message::DevToolsSubmit)
-                    .style(small_text_input_style())
-                    .width(Length::Fill)
+        let mut children: Vec<Element<'_, Message>> = vec![log.into()];
+        if show_input {
+            children.push(
+                widget::row([
+                    widget::text_input("Evaluate in this page…", &panel.repl_input)
+                        .id("devtools-repl".into())
+                        .on_input(Message::DevToolsInputChanged)
+                        .on_submit(|_| Message::DevToolsSubmit)
+                        .style(small_text_input_style())
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::text("Run")
+                        .class(small_button_style(SmallButtonBase::Text, false))
+                        .on_press(Message::DevToolsSubmit)
+                        .into(),
+                ])
+                .spacing(8)
+                .into(),
+            );
+        }
+        if show_hint {
+            children.push(
+                widget::text("Runs with page privileges, like a script the page itself ran.")
+                    .size(12)
                     .into(),
-                widget::button::text("Run")
-                    .class(small_button_style(SmallButtonBase::Text, false))
-                    .on_press(Message::DevToolsSubmit)
+            );
+        }
+        widget::column(children).spacing(8).into()
+    }
+
+    /// The DevTools Terminal tab (Stage 21, M9 stage 6): the
+    /// browser-command terminal — an output log, an input, and a
+    /// hint. The log is the terminal's own buffer (see
+    /// `DevToolsPanel::terminal_lines`); the tab's console lines
+    /// are untouched. `help` lists the commands; `js` evaluates
+    /// in the page (the result appears in the Console tab).
+    fn devtools_terminal_view<'a>(
+        &'a self,
+        panel: &'a DevToolsPanel,
+        body_h: f32,
+    ) -> Element<'a, Message> {
+        let show_input = body_h >= 44.0;
+        let show_hint = body_h >= 68.0;
+        let log_h = (body_h
+            - if show_input { 44.0 } else { 0.0 }
+            - if show_hint { 24.0 } else { 0.0 })
+        .max(0.0);
+        let mut line_elements: Vec<Element<'_, Message>> = Vec::new();
+        if panel.terminal_lines.is_empty() {
+            line_elements.push(
+                widget::text("Terminal — browser commands. Type `help` to list them.")
+                    .size(12)
                     .into(),
-            ])
-            .spacing(8)
-            .into(),
-            widget::text("Runs with page privileges, like a script the page itself ran.")
+            );
+        }
+        for line in &panel.terminal_lines {
+            line_elements.push(widget::text(line.clone()).size(12).into());
+        }
+        let log = cosmic::iced::widget::scrollable(
+            widget::column(line_elements).spacing(2).width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(log_h))
+        .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
+            Default::default(),
+        ));
+        let mut children: Vec<Element<'_, Message>> = vec![log.into()];
+        if show_input {
+            children.push(
+                widget::row([
+                    widget::text_input("pluto> type a command…", &panel.terminal_input)
+                        .id("devtools-terminal".into())
+                        .on_input(Message::TerminalInputChanged)
+                        .on_submit(|_| Message::TerminalSubmit)
+                        .style(small_text_input_style())
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::text("Run")
+                        .class(small_button_style(SmallButtonBase::Text, false))
+                        .on_press(Message::TerminalSubmit)
+                        .into(),
+                    widget::button::text("Clear")
+                        .class(small_button_style(SmallButtonBase::Text, false))
+                        .on_press(Message::TerminalClear)
+                        .into(),
+                ])
+                .spacing(8)
+                .into(),
+            );
+        }
+        if show_hint {
+            children.push(
+                widget::text(
+                    "`help` lists the commands. `js` runs in the page — its result appears in the Console tab.",
+                )
                 .size(12)
                 .into(),
-        ])
-        .spacing(8)
-        .into()
+            );
+        }
+        widget::column(children).spacing(8).into()
     }
 
     /// The DevTools Network tab (Stage 20, M9 stage 5): the
@@ -2371,6 +2839,7 @@ impl PlutoBrowser {
     fn devtools_network_view<'a>(
         &'a self,
         panel: &'a DevToolsPanel,
+        body_h: f32,
     ) -> Element<'a, Message> {
         let tab_id = self.active().id;
         let records = self.broker.network_records(tab_id);
@@ -2444,11 +2913,24 @@ impl PlutoBrowser {
                     .into(),
             );
         }
+        // Stage 21: the list flexes with the dropdown — the
+        // detail shows only when there is room for it below the
+        // list.
+        let selected_record =
+            selected_network_record(&records, panel.network_selected, tab_id);
+        let show_detail = body_h >= 300.0 && selected_record.is_some();
+        let list_h = (body_h
+            - if show_detail {
+                DEVTOOLS_NETWORK_DETAIL_HEIGHT + 8.0
+            } else {
+                0.0
+            })
+        .max(0.0);
         let list = cosmic::iced::widget::scrollable(
             widget::column(row_elements).spacing(4).width(Length::Fill),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(DEVTOOLS_NETWORK_LIST_HEIGHT))
+        .height(Length::Fixed(list_h))
         .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
             Default::default(),
         ));
@@ -2458,10 +2940,11 @@ impl PlutoBrowser {
         // holds (tab, request) — a switch to another tab hides
         // the detail instead of showing the wrong tab's row,
         // and a selection whose row was evicted or cleared
-        // falls back to the hint.
-        let selected_record =
-            selected_network_record(&records, panel.network_selected, tab_id);
-        if let Some(record) = selected_record {
+        // falls back to the hint. Stage 21: the detail renders
+        // only when the panel is tall enough for it (see
+        // `show_detail` above) — otherwise the list takes the
+        // whole body.
+        if let Some(record) = show_detail.then_some(selected_record).flatten() {
             let mut detail: Vec<Element<'_, Message>> = Vec::new();
             detail.push(widget::text(record.url.clone()).size(12).into());
             let mut meta = format!(
@@ -2552,6 +3035,7 @@ impl PlutoBrowser {
     fn devtools_elements_view<'a>(
         &'a self,
         panel: &'a DevToolsPanel,
+        body_h: f32,
     ) -> Element<'a, Message> {
         let tab = self.active();
         let pick_label = if panel.pick_mode {
@@ -2579,11 +3063,15 @@ impl PlutoBrowser {
                 Self::inspector_tree_rows(tab, None, 0, &mut tree_rows);
             }
         }
+        // Stage 21: the tree and details flex with the dropdown
+        // — the pick row tiers in as the slide grows.
+        let show_pick = body_h >= 38.0;
+        let tree_h = (body_h - if show_pick { 38.0 } else { 0.0 }).max(0.0);
         let tree = cosmic::iced::widget::scrollable(
             widget::column(tree_rows).spacing(2).width(Length::Fill),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(DEVTOOLS_PANEL_LOG_HEIGHT))
+        .height(Length::Fixed(tree_h))
         .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
             Default::default(),
         ));
@@ -2593,21 +3081,20 @@ impl PlutoBrowser {
                 .width(Length::Fill),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(DEVTOOLS_PANEL_LOG_HEIGHT))
+        .height(Length::Fixed(tree_h))
         .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
             Default::default(),
         ));
-        widget::column(vec![
-            pick.into(),
-            widget::row([
-                tree.into(),
-                details.into(),
-            ])
-            .spacing(12)
-            .into(),
-        ])
-        .spacing(8)
-        .into()
+        let mut children: Vec<Element<'_, Message>> = Vec::new();
+        if show_pick {
+            children.push(pick.into());
+        }
+        children.push(
+            widget::row([tree.into(), details.into()])
+                .spacing(12)
+                .into(),
+        );
+        widget::column(children).spacing(8).into()
     }
 
     /// One inspector tree row's label (Stage 18, M9 stage 3):
@@ -2933,17 +3420,38 @@ pub const BOOKMARK_DIALOG_WIDTH: f32 = 400.0;
 /// option buttons (theme, provider, placement).
 pub const SETTINGS_DIALOG_WIDTH: f32 = 440.0;
 
-/// The DevTools console panel's width (Stage 17, M9 stages
-/// 1–2): wider than the settings dialog — console lines and a
-/// REPL input want room, and the panel floats over the page.
-pub const DEVTOOLS_PANEL_WIDTH: f32 = 640.0;
+/// The DevTools dropdown's background alpha (Stage 21, M9 stage
+/// 6): semi-transparent, fixed — the text and icons on top stay
+/// fully opaque.
+pub const DEVTOOLS_PANEL_ALPHA: f32 = 0.90;
 
-/// The DevTools console panel's log area height (Stage 17, M9
-/// stages 1–2): a fixed scrollable area, so the panel stays a
-/// floating dialog instead of growing with a chatty page.
-pub const DEVTOOLS_PANEL_LOG_HEIGHT: f32 = 320.0;
-/// The Network tab's request-list height (Stage 20, M9 stage 5).
-pub const DEVTOOLS_NETWORK_LIST_HEIGHT: f32 = 240.0;
+/// The DevTools panel's default height fraction (Stage 21):
+/// 45% of the window height.
+pub const DEVTOOLS_HEIGHT_DEFAULT_FRAC: f32 = 0.45;
+/// The DevTools panel's resize range (Stage 21): 15%–85% of the
+/// window height, by dragging its bottom edge.
+pub const DEVTOOLS_HEIGHT_MIN_FRAC: f32 = 0.15;
+pub const DEVTOOLS_HEIGHT_MAX_FRAC: f32 = 0.85;
+
+/// The panel column's chrome (Stage 21): header, resize handle,
+/// spacing and padding, with slack for the header's real height.
+/// Views size their scrollables against the panel height minus
+/// this, so nothing overflows the box mid-slide.
+pub const DEVTOOLS_PANEL_CHROME: f32 = 90.0;
+/// The smallest panel that shows chrome at all (Stage 21):
+/// below this the dropdown is a bare translucent strip.
+pub const DEVTOOLS_PANEL_MIN_HEIGHT: f32 = 92.0;
+
+/// The nav row's geometry (Stage 21): see
+/// `address_bar_geometry` — the dropdown is exactly as wide as
+/// the address bar.
+pub const NAV_BAR_PADDING: f32 = 8.0;
+pub const NAV_BAR_SPACING: f32 = 8.0;
+/// One round nav icon button's width (Stage 21): a 16px symbolic
+/// icon plus the theme's `space_xxs` padding on both sides (8px
+/// at the standard density — the shell never changes density).
+pub const NAV_ICON_BUTTON_WIDTH: f32 = 32.0;
+
 /// The Network tab's selected-row detail height (Stage 20).
 pub const DEVTOOLS_NETWORK_DETAIL_HEIGHT: f32 = 160.0;
 /// The waterfall bar's full-scale width in px (Stage 20): every
@@ -2956,6 +3464,11 @@ pub const NETWORK_BAR_WIDTH: f32 = 540.0;
 /// tab (oldest evicted), so a page that logs in a loop cannot
 /// grow the shell's buffer without bound.
 pub const CONSOLE_LINES_CAP: usize = 1000;
+
+/// The terminal log's cap (Stage 21, M9 stage 6): like the
+/// console's 1,000 — the terminal keeps its last 1,000 lines
+/// (oldest evicted).
+pub const TERMINAL_LINES_CAP: usize = 1000;
 
 /// The bookmarks-bar popups' (context menu, folder dropdown)
 /// top offset (bookmarks round, 2026-11-28): they hang just
@@ -3542,6 +4055,205 @@ fn bookmarks_bar_style(theme: &cosmic::Theme) -> cosmic::iced::widget::container
     }
 }
 
+/// The address bar's geometry (Stage 21, M9 stage 6): the
+/// DevTools dropdown is exactly as wide as the address bar and
+/// starts at its left edge — Joel's mockup direction, not the
+/// full page width. The nav row is `padding 8`, `spacing 8`,
+/// four round icon buttons (Back, Forward, Reload, Home), the
+/// Fill address bar, then two more icon buttons (star,
+/// hamburger) — so the bar starts after 4 buttons + 4 gaps and
+/// spans the window minus the padding, the 6 buttons, and the 6
+/// gaps. A pure function over layout constants: if the nav row
+/// or the theme density changes, this must change with it.
+fn address_bar_geometry(window_width: f32) -> (f32, f32) {
+    let left = NAV_BAR_PADDING + 4.0 * NAV_ICON_BUTTON_WIDTH + 4.0 * NAV_BAR_SPACING;
+    let width = window_width
+        - 2.0 * NAV_BAR_PADDING
+        - 6.0 * NAV_ICON_BUTTON_WIDTH
+        - 6.0 * NAV_BAR_SPACING;
+    (left, width.max(0.0))
+}
+
+/// The DevTools dropdown's container style (Stage 21): the menu
+/// panel's style with a semi-transparent background — the
+/// component colour at [`DEVTOOLS_PANEL_ALPHA`], the same 1px
+/// divider border and drop shadow. Only the background carries
+/// alpha: text and icons render fully opaque on top of it.
+fn devtools_panel_style(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    use cosmic::iced::core::{Background, Border, Color, Shadow, Vector, border::Radius};
+    let component = &theme.current_container().component;
+    let mut base = Color::from(component.base);
+    base.a = DEVTOOLS_PANEL_ALPHA;
+    cosmic::iced::widget::container::Style {
+        background: Some(Background::Color(base)),
+        border: Border {
+            radius: Radius::from(SHELL_RADIUS),
+            width: 1.0,
+            color: Color::from(component.divider),
+        },
+        shadow: Shadow {
+            color: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.30,
+            },
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 16.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// The DevTools resize handle's style (Stage 21): a divider
+/// bar, full width, 6px tall.
+fn devtools_resize_handle_style(
+    theme: &cosmic::Theme,
+) -> cosmic::iced::widget::container::Style {
+    use cosmic::iced::core::{Background, Color};
+    let component = &theme.current_container().component;
+    cosmic::iced::widget::container::Style {
+        background: Some(Background::Color(Color::from(component.divider))),
+        ..Default::default()
+    }
+}
+
+/// One parsed JS stack frame (Stage 21, M9 stage 6): the
+/// structured form of an `Exception::stack()` line — `at f
+/// (file:line:col)` or `at file:line:col`. rquickjs exposes only
+/// the formatted string, no frame API, so the shell parses it
+/// (the same frame shape `pluto-js`'s `parse_error_location`
+/// reads on the tab thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StackFrame {
+    function: Option<String>,
+    file: String,
+    line: u32,
+    col: u32,
+}
+
+/// Parse a JS exception string into its message and its stack
+/// frames (Stage 21): the first line is the message (a leading
+/// `JS exception: ` prefix is stripped); each following `at ...`
+/// line becomes a frame. Lines that do not parse as frames are
+/// dropped — the caller renders the raw string when no frames
+/// parse at all.
+fn parse_stack_frames(text: &str) -> (String, Vec<StackFrame>) {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    let message = first
+        .strip_prefix("JS exception: ")
+        .unwrap_or(first)
+        .to_string();
+    let mut frames = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        let Some(frame) = trimmed.strip_prefix("at ") else {
+            continue;
+        };
+        if let Some(parsed) = parse_stack_frame(frame) {
+            frames.push(parsed);
+        }
+    }
+    (message, frames)
+}
+
+/// Parse one `at ...` frame: `name (file:line:col)` or
+/// `file:line:col`. The location is the last `(...)` group, or
+/// the whole frame when there is none.
+fn parse_stack_frame(frame: &str) -> Option<StackFrame> {
+    let (function, loc) = if let Some(open) = frame.rfind('(')
+        && let Some(close) = frame.rfind(')')
+        && close > open
+    {
+        let name = frame[..open].trim();
+        (
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            },
+            &frame[open + 1..close],
+        )
+    } else {
+        (None, frame)
+    };
+    let (file, line, col) = parse_frame_location(loc)?;
+    Some(StackFrame {
+        function,
+        file,
+        line,
+        col,
+    })
+}
+
+/// Split a `file:line:col` location. The file may itself contain
+/// colons (a URL), so the line and column are the last two
+/// colon-separated parts, both numbers.
+fn parse_frame_location(loc: &str) -> Option<(String, u32, u32)> {
+    let mut parts = loc.rsplitn(3, ':');
+    let col: u32 = parts.next()?.parse().ok()?;
+    let line: u32 = parts.next()?.parse().ok()?;
+    let file = parts.next()?;
+    if file.is_empty() {
+        return None;
+    }
+    Some((file.to_string(), line, col))
+}
+
+/// One console line's rows (Stage 21, M9 stage 6): a plain line
+/// renders as one row per physical line; a JS exception renders
+/// as its message row plus one indented, smaller row per parsed
+/// stack frame — the structured view of `Exception::stack()`.
+/// A message whose stack does not parse falls back to the raw
+/// lines, as before. Render-only: the frames are not clickable
+/// (no source viewer exists yet).
+fn console_line_rows<'a>(level: &'a str, message: &'a str) -> Vec<Element<'a, Message>> {
+    let mut rows = Vec::new();
+    if message.contains('\n') {
+        let (text, frames) = parse_stack_frames(message);
+        if !frames.is_empty() {
+            let first = if level.is_empty() {
+                text
+            } else {
+                format!("{level}: {text}")
+            };
+            rows.push(widget::text(first).size(12).into());
+            for frame in frames {
+                let rendered = match &frame.function {
+                    Some(name) => {
+                        format!("at {name} ({}:{}:{})", frame.file, frame.line, frame.col)
+                    }
+                    None => format!("at {}:{}:{}", frame.file, frame.line, frame.col),
+                };
+                rows.push(
+                    widget::container(widget::text(rendered).size(11))
+                        .padding(cosmic::iced::core::Padding {
+                            top: 0.0,
+                            right: 0.0,
+                            bottom: 0.0,
+                            left: 16.0,
+                        })
+                        .into(),
+                );
+            }
+            return rows;
+        }
+    }
+    let shown = if level.is_empty() {
+        message.to_string()
+    } else {
+        format!("{level}: {message}")
+    };
+    for line in shown.lines() {
+        rows.push(widget::text(line.to_string()).size(12).into());
+    }
+    if rows.is_empty() {
+        rows.push(widget::text(String::new()).size(12).into());
+    }
+    rows
+}
+
 /// A menu / list panel's container style: the theme's component
 /// background, a 4.0px radius, a 1px divider border, and a drop
 /// shadow (UI round, 2026-11-27).
@@ -3702,13 +4414,18 @@ fn theme_pref_is_dark(pref: ThemePref) -> bool {
 /// changes; a missing or corrupt file means defaults, and a
 /// file from an older version (fewer keys) loads with defaults
 /// for the missing ones — never a failed launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ShellPrefs {
     show_bookmarks_bar: bool,
     theme: ThemePref,
     homepage: String,
     search_provider: page::SearchProvider,
     tab_placement: TabPlacement,
+    /// The DevTools panel's height fraction (Stage 21, M9
+    /// stage 6): 0.45 of the window height by default.
+    devtools_height_frac: f32,
+    /// The DevTools panel's last view (Stage 21).
+    devtools_view: DevToolsView,
 }
 
 impl Default for ShellPrefs {
@@ -3719,6 +4436,8 @@ impl Default for ShellPrefs {
             homepage: page::DEFAULT_URL.to_string(),
             search_provider: page::SearchProvider::default(),
             tab_placement: TabPlacement::default(),
+            devtools_height_frac: DEVTOOLS_HEIGHT_DEFAULT_FRAC,
+            devtools_view: DevToolsView::default(),
         }
     }
 }
@@ -3774,6 +4493,17 @@ fn load_shell_prefs() -> ShellPrefs {
     {
         prefs.tab_placement = placement;
     }
+    if let Some(JsonValue::Num(frac)) = parsed.get("devtools_height_frac") {
+        // Clamp to the resize range — a hand-edited value
+        // outside it would make the panel unusable.
+        prefs.devtools_height_frac = (*frac as f32)
+            .clamp(DEVTOOLS_HEIGHT_MIN_FRAC, DEVTOOLS_HEIGHT_MAX_FRAC);
+    }
+    if let Some(key) = parsed.get("devtools_view").and_then(JsonValue::as_str)
+        && let Some(view) = DevToolsView::from_key(key)
+    {
+        prefs.devtools_view = view;
+    }
     prefs
 }
 
@@ -3784,12 +4514,14 @@ fn save_shell_prefs(prefs: &ShellPrefs) {
         return;
     };
     let text = format!(
-        "{{\"version\":2,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"tab_placement\":{}}}",
+        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"tab_placement\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{}}}",
         prefs.show_bookmarks_bar,
         json_escape(prefs.theme.key()),
         json_escape(&prefs.homepage),
         json_escape(prefs.search_provider.key()),
         json_escape(prefs.tab_placement.key()),
+        prefs.devtools_height_frac,
+        json_escape(prefs.devtools_view.key()),
     );
     if let Err(e) = write_file_atomic(&dir, PREFS_FILE, &text) {
         eprintln!("[pluto] failed to save preferences ({e})");
@@ -3845,6 +4577,63 @@ fn window_visibility(
         cosmic::iced::event::Event::Window(cosmic::iced::window::Event::Unfocused) => {
             Some(Message::WindowFocused(false))
         }
+        // Stage 21 (M9 stage 6): the window size itself — the
+        // DevTools dropdown anchors to the address bar, so it
+        // needs the window width (the viewport message is the
+        // page area only).
+        cosmic::iced::event::Event::Window(cosmic::iced::window::Event::Resized(size)) => {
+            Some(Message::WindowResized(size.width, size.height))
+        }
+        _ => None,
+    }
+}
+
+/// The captured-key listener (Stage 21, M9 stage 6): F12 while
+/// a widget has the keyboard. The Ignored-only `keyboard_event`
+/// filter never sees a captured key, so without this listener
+/// F12 would fail exactly when the user is typing in the address
+/// bar or the REPL. Only F12 is intercepted here: Escape does
+/// nothing in the panel (Joel's call, research Q4) and stays
+/// with whatever captured it.
+fn captured_key_event(
+    event: cosmic::iced::event::Event,
+    status: cosmic::iced::event::Status,
+    _window: cosmic::iced::window::Id,
+) -> Option<Message> {
+    if !matches!(status, cosmic::iced::event::Status::Captured) {
+        return None;
+    }
+    match event {
+        cosmic::iced::event::Event::Keyboard(
+            cosmic::iced::keyboard::Event::KeyPressed {
+                key:
+                    cosmic::iced::keyboard::Key::Named(
+                        cosmic::iced::keyboard::key::Named::F12,
+                    ),
+                repeat: false,
+                ..
+            },
+        ) => Some(Message::ToggleDevTools),
+        _ => None,
+    }
+}
+
+/// The DevTools resize-drag pointer listener (Stage 21): cursor
+/// moves and button releases, in window coordinates. Only
+/// subscribed while a drag is in progress — see
+/// `subscription()`.
+fn devtools_pointer_event(
+    event: cosmic::iced::event::Event,
+    _status: cosmic::iced::event::Status,
+    _window: cosmic::iced::window::Id,
+) -> Option<Message> {
+    match event {
+        cosmic::iced::event::Event::Mouse(
+            cosmic::iced::core::mouse::Event::CursorMoved { position },
+        ) => Some(Message::DevToolsPointerMoved(position.x, position.y)),
+        cosmic::iced::event::Event::Mouse(
+            cosmic::iced::core::mouse::Event::ButtonReleased(_),
+        ) => Some(Message::DevToolsPointerReleased),
         _ => None,
     }
 }
@@ -3972,6 +4761,10 @@ impl Application for PlutoBrowser {
         let prefs = load_shell_prefs();
         let url = prefs.homepage.clone();
         eprintln!("[pluto] starting, loading {url}");
+        // Stage 21 (M9 stage 6): the CLI socket listener starts
+        // once per process — a second Pluto defers to the live
+        // owner, a stale socket is rebound.
+        cli::start_cli_listener();
         // No load task here: the worker subscription (Stage 4 #2)
         // starts the pipeline, and the first navigation is flushed
         // to it as `pending_url` when it reports ready.
@@ -4053,6 +4846,13 @@ impl Application for PlutoBrowser {
             search_provider: prefs.search_provider,
             settings_dialog: None,
             devtools_panel: None,
+            // Stage 21 (M9 stage 6): the window size starts at
+            // the default and is corrected by `WindowResized`;
+            // the DevTools height and view come from the
+            // persisted preferences.
+            window_size: page::DEFAULT_VIEWPORT,
+            devtools_height_frac: prefs.devtools_height_frac,
+            devtools_view: prefs.devtools_view,
             menu_open: false,
             panel: None,
             tab_placement: prefs.tab_placement,
@@ -4124,6 +4924,17 @@ impl Application for PlutoBrowser {
             .collect();
         subscriptions.push(cosmic::iced::event::listen_with(window_visibility));
         subscriptions.push(cosmic::iced::event::listen_with(keyboard_event));
+        // The captured-key listener (Stage 21, M9 stage 6): F12
+        // while a widget has the keyboard — see
+        // `captured_key_event`.
+        subscriptions.push(cosmic::iced::event::listen_with(captured_key_event));
+        // The external `pluto` CLI's socket commands (Stage 21):
+        // always subscribed — the socket works whether DevTools
+        // is open or not.
+        subscriptions.push(cosmic::iced::Subscription::run_with(
+            (),
+            |_| cli::cli_request_stream(),
+        ));
         // The hover slide-out's ticker (UI round, 2026-11-27):
         // only while a flyout is expanding or collapsing, so the
         // shell is not woken at 60 fps the rest of the time.
@@ -4132,12 +4943,34 @@ impl Application for PlutoBrowser {
                 cosmic::iced::time::every(HOVER_TICK).map(|_| Message::HoverTick),
             );
         }
+        // The DevTools slide-down's ticker (Stage 21): only while
+        // the panel is mid-slide — the same 16 ms step as the
+        // hover flyout, so the drop takes ~0.3 s.
+        if self.devtools_animating() {
+            subscriptions.push(
+                cosmic::iced::time::every(HOVER_TICK).map(|_| Message::DevToolsTick),
+            );
+        }
+        // The resize drag's pointer listener (Stage 21): only
+        // while a drag is in progress, so the shell is not woken
+        // on every mouse move otherwise.
+        if self.devtools_resizing() {
+            subscriptions.push(cosmic::iced::event::listen_with(devtools_pointer_event));
+        }
         cosmic::iced::Subscription::batch(subscriptions)
     }
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
-            Message::UrlChanged(val) => self.active_mut().url_input = val,
+            Message::UrlChanged(val) => {
+                self.active_mut().url_input = val;
+                // Stage 21: typing in the address bar means the
+                // terminal input is not focused — Tab / Up / Down
+                // go to the page again, not the terminal.
+                if let Some(panel) = self.devtools_panel.as_mut() {
+                    panel.terminal_focused = false;
+                }
+            }
             Message::Navigate => {
                 let input = self.active().url_input.clone();
                 // Bookmarks round (2026-11-28): a bookmark
@@ -5245,6 +6078,47 @@ impl Application for PlutoBrowser {
                 // shell's copy stays current for pointer/wheel
                 // events, which carry no modifiers of their own.
                 self.modifiers = modifiers;
+                // Stage 21 (M9 stage 6): F12 toggles the DevTools
+                // dropdown — on press only, never forwarded to the
+                // page (a page listening for F12 keydown stops
+                // receiving it while Pluto is focused — see the
+                // Stage 21 note in ARCHITECTURE.md). Escape does
+                // nothing in the panel (Joel's call, research
+                // Q4): it falls through to the page exactly as
+                // before, whether the panel is open or not.
+                if pressed && !repeat && key == "F12" {
+                    return self.toggle_devtools();
+                }
+                // Stage 21: Tab completion and Up/Down history in
+                // the DevTools terminal — only while the terminal
+                // input is focused (see `terminal_focused`), and
+                // never with Ctrl held (Ctrl+Tab still cycles
+                // tabs). The keys fall through to the page
+                // otherwise.
+                if pressed
+                    && !repeat
+                    && !modifiers.ctrl
+                    && !modifiers.meta
+                    && self
+                        .devtools_panel
+                        .as_ref()
+                        .is_some_and(|p| p.view == DevToolsView::Terminal && p.terminal_focused)
+                {
+                    match key.as_str() {
+                        "Tab" => {
+                            return self.terminal_complete_tab();
+                        }
+                        "ArrowUp" => {
+                            self.terminal_history_step(-1);
+                            return Task::none();
+                        }
+                        "ArrowDown" => {
+                            self.terminal_history_step(1);
+                            return Task::none();
+                        }
+                        _ => {}
+                    }
+                }
                 // Stage 11 Rec 4: tab shortcuts, intercepted here
                 // — never forwarded to the page. Ctrl+T opens a
                 // tab, Ctrl+W closes the active tab, Ctrl+Tab
@@ -5716,11 +6590,9 @@ impl Application for PlutoBrowser {
                 // Stage 18 (M9 stage 3): opening also asks the
                 // active tab's worker for the inspector's root
                 // children — the Elements view's first load.
-                self.menu_open = false;
-                self.close_bar_popups();
-                self.devtools_panel = Some(DevToolsPanel::default());
-                let index = self.active_tab;
-                self.request_inspector_root(index);
+                // Stage 21 (M9 stage 6): the open is the
+                // Guake-style dropdown — see `open_devtools`.
+                return self.open_devtools();
             }
             Message::CloseDevTools => {
                 // Stage 18 (M9 stage 3): closing clears the
@@ -5729,19 +6601,128 @@ impl Application for PlutoBrowser {
                 // selection — the highlight must never survive
                 // DevTools closing. The tree cache and expanded
                 // set stay, so reopening re-requests only the
-                // root and re-expands from the cache.
-                let index = self.active_tab;
-                self.send_inspector_highlight(index, None);
-                let tab = &mut self.tabs[index];
-                tab.inspector_selected = None;
-                tab.inspector_details = None;
-                tab.inspector_gone = false;
-                self.devtools_panel = None;
+                // root and re-expands from the cache. Stage 21:
+                // closing is instant — see `close_devtools`.
+                self.close_devtools();
+            }
+            Message::ToggleDevTools => {
+                // Stage 21 (M9 stage 6): F12's path — see
+                // `toggle_devtools`.
+                return self.toggle_devtools();
+            }
+            Message::DevToolsTick => {
+                // Stage 21: one slide frame — advance toward the
+                // target by the same 1/18 step as the hover
+                // flyout, so the drop takes ~0.3 s.
+                if let Some(panel) = self.devtools_panel.as_mut() {
+                    if panel.slide_progress < panel.slide_target {
+                        panel.slide_progress =
+                            (panel.slide_progress + HOVER_TICK_STEP).min(panel.slide_target);
+                    } else if panel.slide_progress > panel.slide_target {
+                        panel.slide_progress =
+                            (panel.slide_progress - HOVER_TICK_STEP).max(panel.slide_target);
+                    }
+                }
+            }
+            Message::WindowResized(width, height) => {
+                // Stage 21: degenerate sizes (minimised window)
+                // carry no layout; a real size arrives when the
+                // window is restored.
+                if width >= 1.0 && height >= 1.0 {
+                    self.window_size = (width, height);
+                }
+            }
+            Message::DevToolsResizeStart => {
+                if let Some(panel) = self.devtools_panel.as_mut() {
+                    panel.resizing = true;
+                }
+            }
+            Message::DevToolsResizeEnd => {
+                self.end_devtools_resize();
+            }
+            Message::DevToolsPointerMoved(_x, y) => {
+                // Stage 21: the drag — the panel's top is the
+                // window's top, so its height is the pointer's y,
+                // clamped to the resize range. Saved on release,
+                // not per move.
+                if let Some(panel) = self.devtools_panel.as_mut() && panel.resizing {
+                    panel.height_frac = (y / self.window_size.1)
+                        .clamp(DEVTOOLS_HEIGHT_MIN_FRAC, DEVTOOLS_HEIGHT_MAX_FRAC);
+                }
+            }
+            Message::DevToolsPointerReleased => {
+                self.end_devtools_resize();
+            }
+            Message::TerminalInputChanged(draft) => {
+                if let Some(panel) = self.devtools_panel.as_mut() {
+                    panel.terminal_input = draft;
+                    panel.terminal_focused = true;
+                }
+            }
+            Message::TerminalSubmit => {
+                // Stage 21: take the line out of the panel (the
+                // borrow ends here — the executor needs &mut
+                // self), echo it, and run it through the one
+                // shared command handler. A blank line is a
+                // no-op; a parse failure prints clap's usage /
+                // error text (or the help text for `help`).
+                let Some(line) = self.devtools_panel.as_mut().and_then(|panel| {
+                    let line = std::mem::take(&mut panel.terminal_input);
+                    if line.trim().is_empty() {
+                        None
+                    } else {
+                        panel.terminal_history.push(line.clone());
+                        panel.terminal_history_index = None;
+                        panel.push_terminal_line(format!("$ {line}"));
+                        Some(line)
+                    }
+                }) else {
+                    return Task::none();
+                };
+                return match pluto_cli_core::parse_command_line(&line) {
+                    Ok(cmd) => {
+                        let outcome = self.execute_cli_command(cmd);
+                        if let Some(panel) = self.devtools_panel.as_mut() {
+                            panel.push_terminal_lines(&outcome.output);
+                        }
+                        outcome.task
+                    }
+                    Err(text) => {
+                        if !text.is_empty()
+                            && let Some(panel) = self.devtools_panel.as_mut()
+                        {
+                            panel.push_terminal_lines(&text);
+                        }
+                        Task::none()
+                    }
+                };
+            }
+            Message::TerminalClear => {
+                if let Some(panel) = self.devtools_panel.as_mut() {
+                    panel.terminal_lines.clear();
+                }
+            }
+            Message::CliRequest(envelope) => {
+                // Stage 21: one socket command — the same
+                // handler the terminal uses, and the answer goes
+                // back on the envelope's channel.
+                let outcome = self.execute_cli_command(envelope.request.command);
+                let response = pluto_cli_core::CliResponse {
+                    id: envelope.request.id,
+                    ok: outcome.ok,
+                    output: outcome.output,
+                };
+                let _ = envelope.respond_to.send(response);
+                return outcome.task;
             }
             Message::DevToolsView(view) => {
                 if let Some(panel) = self.devtools_panel.as_mut() {
                     panel.view = view;
                 }
+                // Stage 21: the view persists — reopening
+                // restores the last view.
+                self.devtools_view = view;
+                self.save_prefs();
             }
             Message::DevToolsTogglePick => {
                 if let Some(panel) = self.devtools_panel.as_mut() {
@@ -5898,6 +6879,9 @@ impl Application for PlutoBrowser {
             Message::DevToolsInputChanged(draft) => {
                 if let Some(panel) = self.devtools_panel.as_mut() {
                     panel.repl_input = draft;
+                    // Stage 21: typing in the REPL means the
+                    // terminal input is not focused.
+                    panel.terminal_focused = false;
                 }
             }
             Message::DevToolsSubmit => {
@@ -7874,7 +8858,7 @@ mod tests {
         let _ = app.update(Message::ShowDevTools);
         let _ = app.update(Message::DevToolsView(DevToolsView::Network));
         // The empty state builds without panicking.
-        let _ = app.devtools_network_view(app.devtools_panel.as_ref().unwrap());
+        let _ = app.devtools_network_view(app.devtools_panel.as_ref().unwrap(), 400.0);
         app.broker.seed_network_record(finished_network_record(
             1,
             tab_id,
@@ -7930,7 +8914,7 @@ mod tests {
         );
         // The populated view builds without panicking, rows +
         // timing bars + the click hint.
-        let _ = app.devtools_network_view(app.devtools_panel.as_ref().unwrap());
+        let _ = app.devtools_network_view(app.devtools_panel.as_ref().unwrap(), 400.0);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -8144,6 +9128,549 @@ mod tests {
             ),
             "the refused connect lands as an Error row"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // ---- Stage 21 (M9 stage 6): Guake-style DevTools dropdown,
+    // terminal tab, and the shared CLI handler. ----
+
+    fn f12_key(pressed: bool, repeat: bool) -> Message {
+        Message::KeyEvent {
+            key: "F12".to_string(),
+            code: "F12".to_string(),
+            pressed,
+            repeat,
+            modifiers: pluto_ipc::Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn cli_request_envelope_answers_on_its_channel() {
+        // Stage 21: the socket's request path — an envelope
+        // arriving as `Message::CliRequest` is executed by the
+        // one shared handler and the response goes back on the
+        // envelope's channel. (The socket bytes around it are
+        // the listener's job; the `pluto` binary's side was
+        // verified by hand: --help renders, no-Pluto exits 1.)
+        let (dir, home, mut app) = test_shell("cli-envelope");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let envelope = crate::cli::CliEnvelope {
+            request: pluto_cli_core::CliRequest {
+                id: 7,
+                command: pluto_cli_core::CliCommand::Version,
+            },
+            respond_to: tx,
+        };
+        let _ = app.update(Message::CliRequest(envelope));
+        let response = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the handler answers on the envelope's channel");
+        assert_eq!(response.id, 7);
+        assert!(response.ok);
+        assert!(response.output.contains("pluto 0.1.0"));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn devtools_f12_toggles_panel_and_esc_does_nothing() {
+        // Stage 21: F12 opens the dropdown (slide starts at
+        // 0.0, target 1.0) and F12 again closes it instantly;
+        // a repeated F12 press does not toggle; Escape does
+        // nothing at all — Joel's call, research Q4 — the
+        // panel stays open and the key falls through to the
+        // page.
+        let (dir, home, mut app) = test_shell("devtools-f12");
+        assert!(app.devtools_panel.is_none());
+        let _ = app.update(f12_key(true, false));
+        let panel = app.devtools_panel.as_ref().expect("F12 opens");
+        assert_eq!(panel.slide_progress, 0.0);
+        assert_eq!(panel.slide_target, 1.0);
+        let _ = app.update(f12_key(true, true));
+        assert!(app.devtools_panel.is_some(), "repeat F12 ignored");
+        let _ = app.update(Message::KeyEvent {
+            key: "Escape".to_string(),
+            code: "Escape".to_string(),
+            pressed: true,
+            repeat: false,
+            modifiers: pluto_ipc::Modifiers::default(),
+        });
+        assert!(app.devtools_panel.is_some(), "Esc does nothing");
+        let _ = app.update(f12_key(true, false));
+        assert!(app.devtools_panel.is_none(), "F12 again closes");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn devtools_tick_advances_slide_to_open() {
+        // Stage 21: one tick is the same 1/18 step as the
+        // hover flyout, so the drop takes ~0.3 s (18 ticks)
+        // and then stops — the panel is animating until the
+        // progress reaches its target.
+        let (dir, home, mut app) = test_shell("devtools-tick");
+        let _ = app.update(Message::ShowDevTools);
+        assert!(app.devtools_animating());
+        for _ in 0..17 {
+            let _ = app.update(Message::DevToolsTick);
+        }
+        assert!(app.devtools_animating());
+        assert!(
+            app.devtools_panel.as_ref().unwrap().slide_progress < 1.0,
+            "17 of 18 ticks is not fully open"
+        );
+        let _ = app.update(Message::DevToolsTick);
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().slide_progress,
+            1.0
+        );
+        assert!(!app.devtools_animating());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn devtools_address_bar_geometry_matches_nav_row() {
+        // Stage 21: the dropdown is exactly as wide as the
+        // address bar — left = the nav row's padding + four
+        // icon buttons + their spacing, width = window −
+        // padding − six buttons − six spacings (see the
+        // `address_bar_geometry` comment).
+        assert_eq!(address_bar_geometry(1024.0), (168.0, 768.0));
+        assert_eq!(address_bar_geometry(800.0), (168.0, 544.0));
+    }
+
+    #[test]
+    fn devtools_window_resized_updates_window_size() {
+        // Stage 21: the shell tracks the window size for the
+        // panel geometry and the resize drag; degenerate
+        // sizes (a minimised window) carry no layout and are
+        // ignored.
+        let (dir, home, mut app) = test_shell("devtools-resize-win");
+        let _ = app.update(Message::WindowResized(1280.0, 800.0));
+        assert_eq!(app.window_size, (1280.0, 800.0));
+        let _ = app.update(Message::WindowResized(0.0, 0.0));
+        assert_eq!(app.window_size, (1280.0, 800.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn devtools_resize_drag_changes_height_and_persists() {
+        // Stage 21: a drag on the panel's bottom handle sets
+        // the height fraction from the pointer's y over the
+        // window height (clamped to the resize range), and
+        // releasing persists it — the next open restores it.
+        let (dir, home, mut app) = test_shell("devtools-drag");
+        let _ = app.update(Message::ShowDevTools);
+        let _ = app.update(Message::WindowResized(1024.0, 800.0));
+        let _ = app.update(Message::DevToolsResizeStart);
+        let _ = app.update(Message::DevToolsPointerMoved(512.0, 400.0));
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().height_frac,
+            0.5
+        );
+        let _ = app.update(Message::DevToolsPointerMoved(512.0, 80.0));
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().height_frac,
+            DEVTOOLS_HEIGHT_MIN_FRAC,
+            "below the range clamps to the minimum"
+        );
+        let _ = app.update(Message::DevToolsPointerReleased);
+        assert!(!app.devtools_panel.as_ref().unwrap().resizing);
+        assert_eq!(app.devtools_height_frac, DEVTOOLS_HEIGHT_MIN_FRAC);
+        assert_eq!(
+            load_shell_prefs().devtools_height_frac,
+            DEVTOOLS_HEIGHT_MIN_FRAC
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn devtools_view_persists_across_reopen() {
+        // Stage 21: the last DevTools view is remembered — a
+        // reopen restores the Terminal tab, not the default
+        // Elements view.
+        let (dir, home, mut app) = test_shell("devtools-view");
+        let _ = app.update(Message::ShowDevTools);
+        let _ = app.update(Message::DevToolsView(DevToolsView::Terminal));
+        assert_eq!(app.devtools_view, DevToolsView::Terminal);
+        let _ = app.update(Message::CloseDevTools);
+        let _ = app.update(Message::ShowDevTools);
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().view,
+            DevToolsView::Terminal
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn devtools_terminal_and_console_views_build_at_any_height() {
+        // Stage 21: the body views tier down as the panel
+        // shrinks — a 50 px body shows the terminal input
+        // without the hint, a 30 px console body hides its
+        // input row entirely — and none of it panics.
+        let (dir, home, mut app) = test_shell("devtools-view-build");
+        let _ = app.update(Message::ShowDevTools);
+        let _ = app.update(Message::DevToolsView(DevToolsView::Terminal));
+        let panel = app.devtools_panel.as_ref().unwrap();
+        let _ = app.devtools_terminal_view(panel, 50.0);
+        let _ = app.devtools_terminal_view(panel, 400.0);
+        let _ = app.devtools_console_view(panel, 30.0);
+        let _ = app.devtools_console_view(panel, 400.0);
+        let _ = app.devtools_elements_view(panel, 20.0);
+        let _ = app.devtools_network_view(panel, 50.0);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn terminal_theme_command_sets_pref_and_persists() {
+        // Stage 21: `theme` wraps `apply_theme_pref` — the
+        // preference changes and is saved, and the report
+        // names the new theme.
+        let (dir, home, mut app) = test_shell("terminal-theme");
+        let light = app.execute_cli_command(pluto_cli_core::CliCommand::Theme {
+            mode: pluto_cli_core::ThemeMode::Light,
+        });
+        assert!(light.ok);
+        assert!(light.output.contains("theme: light"));
+        let dark = app.execute_cli_command(pluto_cli_core::CliCommand::Theme {
+            mode: pluto_cli_core::ThemeMode::Dark,
+        });
+        assert!(dark.ok);
+        assert_eq!(dark.output, "theme: dark");
+        assert_eq!(app.theme_pref, ThemePref::Dark);
+        assert_eq!(load_shell_prefs().theme, ThemePref::Dark);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn terminal_tab_commands_list_switch_open_close() {
+        // Stage 21: `tab` operates on the real vertical rail
+        // — list, open, switch, close — and refuses the last
+        // tab, exactly like the shell's own close path.
+        let (dir, home, mut app) = test_shell("terminal-tab");
+        let list = app.execute_cli_command(pluto_cli_core::CliCommand::Tab {
+            action: pluto_cli_core::TabAction::List,
+        });
+        assert!(list.ok);
+        assert!(list.output.starts_with("*1. Example Domain"));
+        let opened = app.execute_cli_command(pluto_cli_core::CliCommand::Tab {
+            action: pluto_cli_core::TabAction::Open { url: None },
+        });
+        assert!(opened.ok);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 1);
+        let switched =
+            app.execute_cli_command(pluto_cli_core::CliCommand::Tab {
+                action: pluto_cli_core::TabAction::Switch {
+                    target: "1".to_string(),
+                },
+            });
+        assert!(switched.ok);
+        assert_eq!(app.active_tab, 0);
+        assert!(switched.output.contains("tab 1:"));
+        let closed = app.execute_cli_command(pluto_cli_core::CliCommand::Tab {
+            action: pluto_cli_core::TabAction::Close {
+                target: "2".to_string(),
+            },
+        });
+        assert!(closed.ok);
+        assert_eq!(app.tabs.len(), 1);
+        let last = app.execute_cli_command(pluto_cli_core::CliCommand::Tab {
+            action: pluto_cli_core::TabAction::Close {
+                target: "1".to_string(),
+            },
+        });
+        assert!(!last.ok);
+        assert_eq!(last.output, "cannot close the last tab");
+        let missing =
+            app.execute_cli_command(pluto_cli_core::CliCommand::Tab {
+                action: pluto_cli_core::TabAction::Switch {
+                    target: "99".to_string(),
+                },
+            });
+        assert!(!missing.ok);
+        assert_eq!(missing.output, "no tab '99'");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn terminal_bookmark_and_history_commands() {
+        // Stage 21: `bookmark add` bookmarks the current
+        // page, `bookmark list` shows it, `bookmark remove`
+        // drops it (twice is an error); `history` is empty
+        // in a fresh profile.
+        let (dir, home, mut app) = test_shell("terminal-bookmark");
+        let url = app.active().active_url.clone();
+        let added = app.execute_cli_command(pluto_cli_core::CliCommand::Bookmark {
+            action: pluto_cli_core::BookmarkAction::Add {
+                url: None,
+                title: vec![],
+            },
+        });
+        assert!(added.ok);
+        assert!(added.output.contains("bookmarked: Example Domain"));
+        let listed =
+            app.execute_cli_command(pluto_cli_core::CliCommand::Bookmark {
+                action: pluto_cli_core::BookmarkAction::List,
+            });
+        assert!(listed.ok);
+        assert!(listed.output.contains(&url));
+        let removed =
+            app.execute_cli_command(pluto_cli_core::CliCommand::Bookmark {
+                action: pluto_cli_core::BookmarkAction::Remove { url: url.clone() },
+            });
+        assert!(removed.ok);
+        let gone = app.execute_cli_command(pluto_cli_core::CliCommand::Bookmark {
+            action: pluto_cli_core::BookmarkAction::Remove { url: url.clone() },
+        });
+        assert!(!gone.ok);
+        assert_eq!(gone.output, format!("no bookmark for {url}"));
+        let history = app.execute_cli_command(pluto_cli_core::CliCommand::History {
+            n: None,
+        });
+        assert!(history.ok);
+        assert_eq!(history.output, "no history yet");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn terminal_network_and_console_clear() {
+        // Stage 21: `network clear` reports how many records
+        // it dropped and empties the tab's log; `console
+        // clear` empties the tab's console lines.
+        let (dir, home, mut app) = test_shell("terminal-clear");
+        let tab_id = app.active().id;
+        app.broker.seed_network_record(finished_network_record(
+            1,
+            tab_id,
+            "https://example.com/a.js",
+            Destination::Script,
+        ));
+        app.broker.seed_network_record(finished_network_record(
+            2,
+            tab_id,
+            "https://example.com/b.css",
+            Destination::Stylesheet,
+        ));
+        let cleared = app.execute_cli_command(pluto_cli_core::CliCommand::Network {
+            action: pluto_cli_core::NetworkAction::Clear,
+        });
+        assert!(cleared.ok);
+        assert_eq!(cleared.output, "network log cleared (2 records)");
+        assert!(app.broker.network_records(tab_id).is_empty());
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::ConsoleLines {
+                lines: vec![("log".to_string(), "hello".to_string())],
+            },
+        ));
+        assert_eq!(app.active().console_lines.len(), 1);
+        let console = app.execute_cli_command(pluto_cli_core::CliCommand::Console {
+            action: pluto_cli_core::ConsoleAction::Clear,
+        });
+        assert!(console.ok);
+        assert_eq!(console.output, "console cleared");
+        assert!(app.active().console_lines.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn terminal_js_echoes_to_console_and_version_reports() {
+        // Stage 21: `js` echoes `> source` into the tab's
+        // console lines (the result lands in the Console tab
+        // via `DevToolsEvalResult`, as for the REPL) and an
+        // empty `js` is an error; `version` names the crate
+        // version and the IPC protocol.
+        let (dir, home, mut app) = test_shell("terminal-js");
+        let js = app.execute_cli_command(pluto_cli_core::CliCommand::Js {
+            code: vec!["1".to_string(), "+".to_string(), "2".to_string()],
+        });
+        assert!(js.ok);
+        assert!(js.output.contains("Console tab"));
+        assert_eq!(
+            app.active().console_lines.last(),
+            Some(&(String::new(), "> 1 + 2".to_string()))
+        );
+        let empty = app.execute_cli_command(pluto_cli_core::CliCommand::Js {
+            code: vec![],
+        });
+        assert!(!empty.ok);
+        assert_eq!(empty.output, "js: nothing to evaluate");
+        let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
+        assert!(version.ok);
+        assert!(version.output.contains("0.1.0"));
+        assert!(version.output.contains("16"));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn terminal_go_navigates_like_the_address_bar() {
+        // Stage 21: `go` commits the navigation the address
+        // bar would — a URL sets the tab's URL and title, and
+        // the worker is not running in the test shell, so no
+        // fetch starts (the tab just reports Loading).
+        let (dir, home, mut app) = test_shell("terminal-go");
+        let outcome = app.execute_cli_command(pluto_cli_core::CliCommand::Go {
+            target: vec!["https://example.com".to_string()],
+        });
+        assert!(outcome.ok);
+        assert_eq!(outcome.output, "navigating to https://example.com");
+        assert_eq!(app.active().active_url, "https://example.com");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn terminal_submit_runs_version_help_and_unknown() {
+        // Stage 21: submitting in the terminal echoes `$ line`,
+        // clears the input, records history, and prints the
+        // command's output — clap's help for `help`, clap's
+        // error for an unknown command (`archive` is not one).
+        let (dir, home, mut app) = test_shell("terminal-submit");
+        let _ = app.update(Message::ShowDevTools);
+        let _ = app.update(Message::DevToolsView(DevToolsView::Terminal));
+        let _ = app.update(Message::TerminalInputChanged("version".to_string()));
+        let _ = app.update(Message::TerminalSubmit);
+        let panel = app.devtools_panel.as_ref().unwrap();
+        assert_eq!(panel.terminal_input, "");
+        assert_eq!(panel.terminal_history, vec!["version".to_string()]);
+        assert_eq!(panel.terminal_lines[0], "$ version");
+        assert!(panel.terminal_lines[1].contains("pluto 0.1.0"));
+        let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
+        let _ = app.update(Message::TerminalSubmit);
+        let lines = app
+            .devtools_panel
+            .as_ref()
+            .unwrap()
+            .terminal_lines
+            .join("\n");
+        assert!(
+            lines.contains("unrecognized subcommand 'archive'"),
+            "archive is not a command: {lines}"
+        );
+        let _ = app.update(Message::TerminalInputChanged("help".to_string()));
+        let _ = app.update(Message::TerminalSubmit);
+        let lines = app
+            .devtools_panel
+            .as_ref()
+            .unwrap()
+            .terminal_lines
+            .join("\n");
+        assert!(lines.contains("Usage:"), "help prints clap usage");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn terminal_tab_completion_and_history_walk() {
+        // Stage 21: Tab completes a single candidate (plus a
+        // space) and completes the common prefix of several
+        // while listing them; Up/Down walk the submitted
+        // history, and past the newest entry the input clears.
+        let (dir, home, mut app) = test_shell("terminal-complete");
+        let _ = app.update(Message::ShowDevTools);
+        let _ = app.update(Message::DevToolsView(DevToolsView::Terminal));
+        let _ = app.update(Message::TerminalInputChanged("th".to_string()));
+        let _ = app.terminal_complete_tab();
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().terminal_input,
+            "theme "
+        );
+        let _ = app.update(Message::TerminalInputChanged("ta".to_string()));
+        let _ = app.terminal_complete_tab();
+        let panel = app.devtools_panel.as_ref().unwrap();
+        assert_eq!(panel.terminal_input, "tab");
+        assert_eq!(
+            panel.terminal_lines.last().unwrap(),
+            "tab  tab close  tab list  tab open  tab switch"
+        );
+        let _ = app.update(Message::TerminalInputChanged("version".to_string()));
+        let _ = app.update(Message::TerminalSubmit);
+        let _ = app.update(Message::TerminalInputChanged("theme dark".to_string()));
+        let _ = app.update(Message::TerminalSubmit);
+        app.terminal_history_step(-1);
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().terminal_input,
+            "theme dark"
+        );
+        app.terminal_history_step(-1);
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().terminal_input,
+            "version"
+        );
+        app.terminal_history_step(1);
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().terminal_input,
+            "theme dark"
+        );
+        app.terminal_history_step(1);
+        assert_eq!(
+            app.devtools_panel.as_ref().unwrap().terminal_input,
+            ""
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn devtools_stack_frames_parse() {
+        // Stage 21: a JS exception string splits into its
+        // message and structured frames — named frames carry
+        // the function, bare `file:line:col` frames do not,
+        // and unparseable lines are dropped (the caller
+        // renders the raw string when no frame parses).
+        let (message, frames) = parse_stack_frames(
+            "JS exception: Error: boom\n at f (https://example.com/app.js:10:5)\n at g (https://example.com/app.js:20:3)",
+        );
+        assert_eq!(message, "Error: boom");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].function.as_deref(), Some("f"));
+        assert_eq!(frames[0].file, "https://example.com/app.js");
+        assert_eq!((frames[0].line, frames[0].col), (10, 5));
+        assert_eq!(frames[1].function.as_deref(), Some("g"));
+        assert_eq!((frames[1].line, frames[1].col), (20, 3));
+        let (message, frames) =
+            parse_stack_frames("Error: x\n at https://example.com/b.js:1:2");
+        assert_eq!(message, "Error: x");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].function, None);
+        assert_eq!(frames[0].file, "https://example.com/b.js");
+        let (message, frames) = parse_stack_frames("Error: x\n at ???");
+        assert_eq!(message, "Error: x");
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn prefs_devtools_height_and_view_round_trip() {
+        // Stage 21: preferences.json is version 3 — the
+        // DevTools height fraction and view round-trip, and
+        // the defaults are the 45% height and the Elements
+        // view.
+        let (dir, home, _app) = test_shell("prefs-devtools");
+        assert_eq!(
+            ShellPrefs::default().devtools_height_frac,
+            DEVTOOLS_HEIGHT_DEFAULT_FRAC
+        );
+        assert_eq!(ShellPrefs::default().devtools_view, DevToolsView::Elements);
+        save_shell_prefs(&ShellPrefs {
+            devtools_height_frac: 0.6,
+            devtools_view: DevToolsView::Terminal,
+            ..ShellPrefs::default()
+        });
+        let loaded = load_shell_prefs();
+        assert_eq!(loaded.devtools_height_frac, 0.6);
+        assert_eq!(loaded.devtools_view, DevToolsView::Terminal);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

@@ -10,6 +10,8 @@ members = [
     "crates/pluto-ipc",
     "crates/pluto-js",
     "crates/pluto-media",
+    "crates/pluto-cli-core",
+    "crates/pluto-cli",
 ]
 
 [workspace.package]
@@ -184,6 +186,14 @@ pluto-css = { path = "crates/pluto-css", version = "0.1.0" }
 pluto-layout = { path = "crates/pluto-layout", version = "0.1.0" }
 pluto-net = { path = "crates/pluto-net", version = "0.1.0" }
 pluto-js = { path = "crates/pluto-js", version = "0.1.0" }
+pluto-cli-core = { path = "crates/pluto-cli-core", version = "0.1.0" }
+# Stage 21 (M9 stage 6): clap for the shared CLI parser
+# (`pluto-cli-core`) — default features off, so no colour deps
+# (anstream/anstyle) and no terminal-size probing; `derive` for
+# the parser, `suggestions` for "did you mean" on typos. Pinned
+# to 4.5.31, which is in the offline registry cache with its
+# whole closure.
+clap = { version = "4.5.31", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 
 [workspace.dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic"

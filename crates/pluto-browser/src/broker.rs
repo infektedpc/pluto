@@ -71,6 +71,15 @@ impl NetworkBroker {
         self.network.lock().unwrap().records_for(tab_id)
     }
 
+    /// Drop one tab's whole network log (Stage 21, M9 stage 6):
+    /// the `network clear` terminal command. Takes `&self` — the
+    /// log sits behind the same std Mutex `network_records`
+    /// reads through, so the shell's synchronous `update()` can
+    /// clear it without an await.
+    pub fn clear_tab(&self, tab_id: u64) {
+        self.network.lock().unwrap().clear_tab(tab_id)
+    }
+
     /// Test-only seed (Stage 20, M9 stage 5): push a record
     /// straight into the tab's log, so the shell's Network-view
     /// tests can exercise the read path without a live fetch.

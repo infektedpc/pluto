@@ -1,0 +1,562 @@
+//! The browser command line, stage 21 (M9 stage 6): the Unix
+//! socket listener the external `pluto` binary talks to, plus the
+//! ONE shared execution handler the in-app DevTools terminal and
+//! the socket both run — so a command does the same thing however
+//! it arrives.
+//!
+//! Socket: `~/.pluto/pluto.sock` (never /tmp — wiped on reboot,
+//! instances collide). A second Pluto that finds a live socket
+//! owner logs and carries on without a listener; a stale socket
+//! (no owner) is unlinked and rebound. The listener is a plain
+//! std thread: it never touches shell state directly — it sends
+//! each request over a tokio mpsc channel, the shell's
+//! subscription turns it into `Message::CliRequest`, and the
+//! shell answers on the per-request std mpsc channel the
+//! envelope carries. The response channel is std (Clone), not a
+//! tokio oneshot (not Clone) — `Message` derives Clone, so a
+//! oneshot sender could not ride a message at all.
+//!
+//! The command list is an allow-list over things the shell
+//! already does (see `pluto_cli_core::CliCommand`). There is no
+//! arbitrary OS exec, no shell-out, and no `archive` command:
+//! capture needs the M10 capture-tab wiring, so it is omitted
+//! entirely rather than shipped as a dead stub.
+
+use crate::{Message, PlutoBrowser, ThemePref, page};
+use crate::bookmarks::save_bookmarks;
+use crate::history::load_history;
+use pluto_cli_core::{
+    BookmarkAction, CliCommand, CliRequest, CliResponse, ConsoleAction, DevToolsAction,
+    NetworkAction, TabAction, ThemeMode, cli_socket_path,
+};
+use cosmic::Application as _;
+use cosmic::app::Task;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// One command from the socket, plus where to send the answer.
+/// std mpsc: Clone, so it can ride `Message::CliRequest`.
+#[derive(Debug, Clone)]
+pub struct CliEnvelope {
+    pub request: CliRequest,
+    pub respond_to: std::sync::mpsc::Sender<CliResponse>,
+}
+
+/// The shell-side receiver for socket commands, created once in
+/// [`start_cli_listener`] and read by [`cli_request_stream`].
+/// A tokio Mutex: the stream holds it across `recv().await`, and
+/// there is only ever one consumer stream (subscription id `()`).
+static CLI_RX: std::sync::OnceLock<
+    Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<CliEnvelope>>>,
+> = std::sync::OnceLock::new();
+
+/// Start the CLI socket listener, once per process (idempotent —
+/// `init()` runs once per test shell too). A listener that cannot
+/// bind (a second Pluto, no HOME) logs and leaves the shell
+/// without a listener instead of failing startup.
+pub fn start_cli_listener() {
+    let _ = CLI_RX.get_or_init(|| {
+        let (tx, rx) = tokio::sync::mpsc::channel::<CliEnvelope>(32);
+        std::thread::spawn(move || cli_listener_loop(tx));
+        Arc::new(tokio::sync::Mutex::new(rx))
+    });
+}
+
+/// The subscription stream for socket commands: each envelope
+/// becomes one `Message::CliRequest` for the shell to execute.
+pub fn cli_request_stream(
+) -> impl cosmic::iced::futures::stream::Stream<Item = Message> {
+    use cosmic::iced::futures::SinkExt as _;
+    cosmic::iced::stream::channel(100, async move |mut output| {
+        let Some(rx) = CLI_RX.get() else {
+            return;
+        };
+        loop {
+            let envelope = {
+                let mut guard = rx.lock().await;
+                guard.recv().await
+            };
+            match envelope {
+                Some(envelope) => {
+                    if output.send(Message::CliRequest(envelope)).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+    })
+}
+
+/// Bind the socket (unlinking a stale one, deferring to a live
+/// owner) and serve one thread per connection, JSON-lines.
+fn cli_listener_loop(tx: tokio::sync::mpsc::Sender<CliEnvelope>) {
+    let Some(path) = cli_socket_path() else {
+        eprintln!("[pluto] no HOME: CLI socket disabled");
+        return;
+    };
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        eprintln!(
+            "[pluto] cannot create the CLI socket dir {} ({e})",
+            dir.display()
+        );
+        return;
+    }
+    // A live owner answers a connect — defer to it (a second
+    // Pluto). A refused connect means a stale socket file: unlink
+    // and bind. Any other connect error is treated as "no owner"
+    // too — the bind below is the real arbiter.
+    if UnixStream::connect(&path).is_ok() {
+        eprintln!(
+            "[pluto] another Pluto owns the CLI socket ({}); this instance listens on none",
+            path.display()
+        );
+        return;
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!(
+                "[pluto] cannot bind the CLI socket {} ({e}); the external CLI will not work",
+                path.display()
+            );
+            return;
+        }
+    };
+    eprintln!("[pluto] CLI socket listening on {}", path.display());
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let tx = tx.clone();
+                std::thread::spawn(move || cli_connection_loop(stream, tx));
+            }
+            Err(e) => {
+                eprintln!("[pluto] CLI accept failed ({e})");
+            }
+        }
+    }
+}
+
+/// One socket connection: read JSON-lines requests, forward each
+/// to the shell, write the answer back. A request the shell does
+/// not answer in 10 s gets an error instead of hanging the
+/// external binary forever.
+fn cli_connection_loop(
+    stream: UnixStream,
+    tx: tokio::sync::mpsc::Sender<CliEnvelope>,
+) {
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(stream) => stream,
+        Err(e) => {
+            eprintln!("[pluto] CLI connection: cannot clone the stream ({e})");
+            return;
+        }
+    });
+    let mut writer = stream;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("[pluto] CLI connection: read failed ({e})");
+                return;
+            }
+        }
+        let request: CliRequest = match serde_json::from_str(line.trim()) {
+            Ok(request) => request,
+            Err(e) => {
+                let _ = writer.write_all(
+                    CliResponse {
+                        id: 0,
+                        ok: false,
+                        output: format!("bad request: {e}\n"),
+                    }
+                    .to_line()
+                    .as_bytes(),
+                );
+                continue;
+            }
+        };
+        let (respond_tx, respond_rx) = std::sync::mpsc::channel::<CliResponse>();
+        let envelope = CliEnvelope {
+            request: request.clone(),
+            respond_to: respond_tx,
+        };
+        if tx.blocking_send(envelope).is_err() {
+            return;
+        }
+        let id = request.id;
+        match respond_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(response) => {
+                if writer.write_all(response.to_line().as_bytes()).is_err() {
+                    return;
+                }
+            }
+            Err(_) => {
+                let _ = writer.write_all(
+                    CliResponse {
+                        id,
+                        ok: false,
+                        output: "timed out waiting for the browser\n".to_string(),
+                    }
+                    .to_line()
+                    .as_bytes(),
+                );
+                return;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ executor
+
+/// One executed command's answer: whether it worked, the text to
+/// show (the terminal prints it either way; the socket maps
+/// `ok: false` to a failing exit), and any iced task the command
+/// produced (the theme command's `set_theme`, mostly).
+pub struct CliOutcome {
+    pub ok: bool,
+    pub output: String,
+    pub task: Task<Message>,
+}
+
+impl CliOutcome {
+    fn ok(output: String) -> Self {
+        Self {
+            ok: true,
+            output,
+            task: Task::none(),
+        }
+    }
+
+    fn err(output: String) -> Self {
+        Self {
+            ok: false,
+            output,
+            task: Task::none(),
+        }
+    }
+}
+
+impl PlutoBrowser {
+    /// Execute one CLI command, from either front-end. Every arm
+    /// wraps an existing shell method — the same code the buttons,
+    /// the menu, and the address bar run — so the terminal and the
+    /// socket can never do something the UI cannot.
+    pub fn execute_cli_command(&mut self, command: CliCommand) -> CliOutcome {
+        match command {
+            CliCommand::Theme { mode } => {
+                let pref = match mode {
+                    ThemeMode::Light => ThemePref::Light,
+                    ThemeMode::Dark => ThemePref::Dark,
+                    ThemeMode::System => ThemePref::System,
+                };
+                let changed = pref != self.theme_pref;
+                self.theme_pref = pref;
+                self.save_prefs();
+                let task = self.apply_theme_pref();
+                CliOutcome {
+                    ok: true,
+                    output: if changed {
+                        format!("theme: {}", pref.key())
+                    } else {
+                        format!("theme: {} (unchanged)", pref.key())
+                    },
+                    task,
+                }
+            }
+            CliCommand::Go { target } => {
+                let input = target.join(" ");
+                CliOutcome::ok(self.navigate_input(input))
+            }
+            CliCommand::Tab { action } => match action {
+                TabAction::List => CliOutcome::ok(self.tab_list()),
+                TabAction::Switch { target } => match self.resolve_tab(&target) {
+                    Some(index) => {
+                        if index == self.active_tab {
+                            CliOutcome::ok(format!(
+                                "already on tab {}: {}",
+                                index + 1,
+                                self.tabs[index].title
+                            ))
+                        } else {
+                            self.activate_tab(index);
+                            CliOutcome::ok(format!(
+                                "tab {}: {}",
+                                index + 1,
+                                self.tabs[index].title
+                            ))
+                        }
+                    }
+                    None => CliOutcome::err(format!("no tab '{target}'")),
+                },
+                TabAction::Close { target } => match self.resolve_tab(&target) {
+                    Some(index) => {
+                        if self.tabs.len() <= 1 {
+                            CliOutcome::err("cannot close the last tab".to_string())
+                        } else {
+                            let title = self.tabs[index].title.clone();
+                            self.close_tab(index);
+                            self.clear_flyout();
+                            CliOutcome::ok(format!("closed tab: {title}"))
+                        }
+                    }
+                    None => CliOutcome::err(format!("no tab '{target}'")),
+                },
+                TabAction::Open { url } => {
+                    let url = url.unwrap_or_else(|| self.homepage.clone());
+                    self.new_tab(url.clone());
+                    CliOutcome::ok(format!(
+                        "opened tab {}: {}",
+                        self.tabs.len(),
+                        self.tabs[self.active_tab].title
+                    ))
+                }
+            },
+            CliCommand::Bookmark { action } => match action {
+                BookmarkAction::List => {
+                    let bookmarks = self.bookmarks.bookmarks();
+                    if bookmarks.is_empty() {
+                        CliOutcome::ok("no bookmarks yet".to_string())
+                    } else {
+                        CliOutcome::ok(
+                            bookmarks
+                                .iter()
+                                .map(|b| format!("{} — {}", b.title, b.url))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        )
+                    }
+                }
+                BookmarkAction::Add { url, title } => {
+                    let active = self.active();
+                    let url = url.unwrap_or_else(|| active.active_url.clone());
+                    let title = {
+                        let joined = title.join(" ");
+                        if joined.is_empty() {
+                            active.title.clone()
+                        } else {
+                            joined
+                        }
+                    };
+                    if self.bookmarks.add(&url, &title) {
+                        save_bookmarks(&self.bookmarks);
+                        CliOutcome::ok(format!("bookmarked: {title} — {url}"))
+                    } else {
+                        CliOutcome::ok(format!("already bookmarked: {url}"))
+                    }
+                }
+                BookmarkAction::Remove { url } => {
+                    if self.bookmarks.remove(&url) {
+                        save_bookmarks(&self.bookmarks);
+                        CliOutcome::ok(format!("removed bookmark: {url}"))
+                    } else {
+                        CliOutcome::err(format!("no bookmark for {url}"))
+                    }
+                }
+            },
+            CliCommand::History { n } => {
+                let n = n.unwrap_or(10);
+                let history = load_history();
+                if history.is_empty() {
+                    CliOutcome::ok("no history yet".to_string())
+                } else {
+                    CliOutcome::ok(
+                        history
+                            .iter()
+                            .rev()
+                            .take(n)
+                            .enumerate()
+                            .map(|(i, url)| format!("{}. {url}", i + 1))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                }
+            }
+            CliCommand::Reload => {
+                let task = self.update(Message::Reload);
+                CliOutcome {
+                    ok: true,
+                    output: format!("reloading {}", self.active().active_url),
+                    task,
+                }
+            }
+            CliCommand::Back => {
+                let index = self.active().history_index;
+                if index > 0 {
+                    let task = self.update(Message::Back);
+                    CliOutcome {
+                        ok: true,
+                        output: format!("back to {}", self.active().active_url),
+                        task,
+                    }
+                } else {
+                    CliOutcome::err("already at the first history entry".to_string())
+                }
+            }
+            CliCommand::Forward => {
+                let tab = self.active();
+                let index = tab.history_index + 1;
+                if index < tab.history.len() {
+                    let task = self.update(Message::Forward);
+                    CliOutcome {
+                        ok: true,
+                        output: format!("forward to {}", self.active().active_url),
+                        task,
+                    }
+                } else {
+                    CliOutcome::err("already at the latest history entry".to_string())
+                }
+            }
+            CliCommand::Home => {
+                let task = self.update(Message::Home);
+                CliOutcome {
+                    ok: true,
+                    output: format!("home: {}", self.homepage),
+                    task,
+                }
+            }
+            CliCommand::Network {
+                action: NetworkAction::Clear,
+            } => {
+                let tab_id = self.active().id;
+                let count = self.broker.network_records(tab_id).len();
+                self.broker.clear_tab(tab_id);
+                CliOutcome::ok(format!("network log cleared ({count} records)"))
+            }
+            CliCommand::Console {
+                action: ConsoleAction::Clear,
+            } => {
+                self.active_mut().console_lines.clear();
+                CliOutcome::ok("console cleared".to_string())
+            }
+            CliCommand::DevTools {
+                action: DevToolsAction::Hide,
+            } => {
+                let task = self.update(Message::CloseDevTools);
+                CliOutcome {
+                    ok: true,
+                    output: "devtools hidden".to_string(),
+                    task,
+                }
+            }
+            CliCommand::Js { code } => {
+                let source = code.join(" ");
+                if source.trim().is_empty() {
+                    CliOutcome::err("js: nothing to evaluate".to_string())
+                } else {
+                    // The REPL's path exactly: echo into the tab's
+                    // console lines (level `""`, rendered as-is)
+                    // and send the snippet to the worker — the
+                    // answer lands as `DevToolsEvalResult` in the
+                    // Console tab, and the worker answers "no page
+                    // loaded" for a dead tab, as for the REPL.
+                    self.active_mut().push_console_lines(vec![(
+                        String::new(),
+                        format!("> {source}"),
+                    )]);
+                    self.send_command(pluto_ipc::BrowserToRenderer::DevToolsEval { source });
+                    CliOutcome::ok(
+                        "sent to the page — the result appears in the Console tab"
+                            .to_string(),
+                    )
+                }
+            }
+            CliCommand::Version => CliOutcome::ok(format!(
+                "pluto {} (IPC protocol {})",
+                env!("CARGO_PKG_VERSION"),
+                pluto_ipc::PROTOCOL_VERSION
+            )),
+        }
+    }
+
+    /// The tab list, one line per tab: 1-based index, `*` for
+    /// the active tab, title, URL.
+    fn tab_list(&self) -> String {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let mark = if i == self.active_tab { "*" } else { " " };
+                format!("{}{}. {} — {}", mark, i + 1, tab.title, tab.active_url)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Resolve a `tab` target: a 1-based rail index first, then
+    /// a tab id (the first tab's id is 0, so `0` means the first
+    /// tab by id, never by index).
+    fn resolve_tab(&self, target: &str) -> Option<usize> {
+        if let Ok(n) = target.parse::<usize>()
+            && n >= 1
+            && n <= self.tabs.len()
+        {
+            return Some(n - 1);
+        }
+        if let Ok(id) = target.parse::<u64>() {
+            return self.tabs.iter().position(|tab| tab.id == id);
+        }
+        None
+    }
+
+    /// Activate the tab at `index`: the Ctrl+Tab arm's steps —
+    /// swap the tab, convert its video frames, retitle the
+    /// window, and ask the worker for the inspector root when
+    /// DevTools is open (see `SelectTab` for the same).
+    fn activate_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        self.active_tab = index;
+        self.convert_stored_video_frames(index);
+        self.sync_window_title();
+        if self.devtools_panel.is_some()
+            && !self.tabs[index].inspector_children.contains_key(&None)
+        {
+            self.request_inspector_root(index);
+        }
+    }
+
+    /// Navigate like the address bar (the `Navigate` arm's
+    /// logic): a bookmark keyword wins, an empty input goes to
+    /// the homepage, words go to the default search provider,
+    /// anything else is normalized as a URL — and a disallowed
+    /// scheme is committed raw so the worker shows the error
+    /// page, never a fetch. Returns the one-line report.
+    fn navigate_input(&mut self, input: String) -> String {
+        if let Some(bookmark) = self.bookmarks.find_by_keyword(&input) {
+            let url = bookmark.url.clone();
+            self.commit(url.clone());
+            return format!("bookmark: {url}");
+        }
+        if input.trim().is_empty() {
+            let homepage = self.homepage.clone();
+            self.commit(homepage.clone());
+            return format!("home: {homepage}");
+        }
+        if page::is_search_query(&input) {
+            let url = self.search_provider.search_url(&input);
+            self.commit(url.clone());
+            return format!("search: {url}");
+        }
+        match page::normalize_url(&input) {
+            Ok(url) => {
+                self.commit(url.clone());
+                format!("navigating to {url}")
+            }
+            Err(reason) => {
+                eprintln!("[pluto] blocked navigation: {reason}");
+                self.commit(input.trim().to_string());
+                format!("blocked: {reason}")
+            }
+        }
+    }
+}

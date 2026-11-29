@@ -980,6 +980,94 @@ hook, detail view never shows secrets, click
 select/deselect + detail lookup, list clears on a real
 navigation serve).
 
+**Stage 21 (M9 stage 6) — done 2026-11-28 (Guake-style
+DevTools dropdown + terminal tab + external CLI):** no
+protocol change — protocol stays 16. The floating panel
+became a dropdown: it slides down out of the address bar
+(F12 drops it, F12 again hides it — the hamburger menu's
+"DevTools" entry shares the same path), exactly as wide as
+the address bar (`address_bar_geometry`, from the nav row's
+padding + four icon buttons + their spacing), 45% of the
+window height by default, resizable by dragging its bottom
+handle (15–85% of window height, saved on release, not per
+move), at a fixed 0.90 alpha with fully opaque text. Open
+animates (a 16 ms ticker, 1/18 steps, ~0.3 s); close is
+instant. A captured-key listener (`listen_with`, Captured
+status only) catches F12 while typing in the address bar or
+the REPL, where the Ignored-only `KeyEvent` path never
+fires; the ordinary `KeyEvent` arm is the second path, so
+F12 toggles from anywhere in the window. The panel has a
+fourth tab, Terminal, beside Elements / Console / Network:
+an input + output log (1,000-line cap), in-memory history
+(Up/Down), Tab-completion over the command spellings, and
+`clear`. Both the terminal and a thin external `pluto`
+binary speak the same language — a new `pluto-cli-core`
+crate (clap parser + `CliRequest` / `CliResponse`, JSON
+lines over a Unix socket at `~/.pluto/pluto.sock`, stale
+socket unlinked + rebound, a live owner deferred to) — and
+one shared handler in the shell (`execute_cli_command`,
+`cli.rs`) runs them: `theme`, `go` (address-bar logic:
+keyword → bookmark, empty → homepage, words → search,
+else URL), `tab list|switch|close|open` (the real vertical
+rail, 1-based index first, then id; the last tab cannot
+close), `bookmark list|add|remove` (persisted),
+`history [n]` (persisted file, newest first), `reload`
+/ `back` / `forward` / `home`, `network clear`,
+`console clear`, `devtools hide`, `js` (page-privilege,
+reuses the `DevToolsEval` path with the dead-tab guard —
+the result lands in the Console tab, as for the REPL),
+`version` (`pluto 0.1.0 (IPC protocol 16)`). The socket
+side is a std thread + tokio mpsc (no oneshot — `Message`
+must be `Clone`); each envelope carries its own
+`std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
+`> source` into the tab's console lines before sending.
+Structured stack frames: the shell parses the formatted
+exception string at render time (`parse_stack_frames` —
+`JS exception: ` prefix stripped, `at …` lines become
+`StackFrame { function, file, line, col }`, URLs with
+colons split from the right) and renders each frame as an
+indented size-11 row under the message; unparseable stacks
+fall back to the raw string. Height fraction and view
+persist in preferences.json, now version 3 (v2 files load
+with defaults). **Interim choices (Joel's calls):**
+address-bar width (his mockup overrules the research's
+full-width default); Esc does NOTHING in the panel — it
+does not close it, it falls through to the page (research
+Q4 correction, 2026-11-28 ~19:56); no hide-on-focus-loss;
+opacity is a fixed constant, not a setting; terminal
+history is in-memory only; `archive` is OMITTED entirely
+(no stub, no dead control — capture needs the M10
+capture-tab wiring, and the Vault is SQLite + zstd, not
+redb); no tab-grouping (there is no spatial canvas — tabs
+are the vertical rail). **Honest limits:** transparency
+is unproven in the sandbox (no GUI here — on-box
+screenshot proof of readability is owed); F12 is
+window-scoped — it will not summon DevTools while
+another app is focused — and pages listening for F12
+keydown stop receiving it while Pluto is focused;
+address-bar geometry is layout constants (a nav-row or
+density change breaks it — `NAV_ICON_BUTTON_WIDTH` is
+32 px at Standard density only); terminal focus tracking
+has a click-away hole (no focus-change message in this
+iced pin — Tab/Up/Down are gated on `terminal_focused`,
+set by input events); the history walk drops the
+in-progress draft; stack frames are render-only (no
+source viewer exists); the socket listener starts in
+`init` and is idempotent via `OnceLock`, so the first
+test's temp HOME owns it in test runs (harmless). The
+free `text_input::focus` helper does not exist in this
+pin (only `TextInput::focus(&mut self)`), so focusing
+goes through `Task::widget` + the focusable operation
+directly. **Tests:** 18 shell tests (F12 toggle + Esc
+no-op, slide ticks, geometry, window resize, resize drag
++ persistence, view persistence, view builds at small /
+large heights, theme / tab / bookmark / history /
+network+console clear / js / go / submit / completion+
+history / stack frames / prefs v3 round-trip, socket
+envelope answers on its channel) + 8 cli-core tests
+(parser, completion, `archive` is not a command);
+gate 1253, clippy clean across the workspace.
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,
