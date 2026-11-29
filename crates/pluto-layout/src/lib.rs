@@ -115,6 +115,7 @@ use rayon::prelude::*;
 use slotmap::Key as _;
 use slotmap::SparseSecondaryMap;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -148,12 +149,17 @@ pub use incremental::{
 /// pass evaluates `prefers-color-scheme` against (M6 Rec 12).
 pub use pluto_css::Theme;
 
-/// One styled run inside a text leaf.
+/// One styled run inside a text leaf. `dom` is the innermost
+/// inline element that produced the span (Stage 25 input-fix
+/// round: an inline `<a>` has no layout box of its own, so its
+/// text's glyphs are the only record that the link exists at that
+/// point) — `None` for text that is a direct child of the block.
 #[derive(Debug, Clone)]
 pub struct TextSpan {
     pub text: String,
     pub color: [u8; 3],
     pub bold: bool,
+    pub dom: Option<DomId>,
 }
 
 /// One word's advance, from pre-shaping: the width of the word's
@@ -1443,6 +1449,26 @@ pub struct ShapedGlyph {
     pub x: f32,
     pub y: f32,
     pub color: [u8; 3],
+    /// The inline element that owns this glyph, from the span it
+    /// was shaped from (Stage 25 input-fix round) — `None` for
+    /// glyphs from a direct-text span. Hit-testing resolves a
+    /// point inside a text leaf to a glyph and uses this to find
+    /// the inline owner (e.g. an `<a>` with no layout box).
+    pub dom: Option<DomId>,
+    /// The top of the glyph's line, in page coordinates — the
+    /// line's vertical span is `[line_top, line_top +
+    /// line_height)`, so a point's line is found by range. (The
+    /// glyph's own `y` is its BASELINE origin — paint's
+    /// convention — which sits below the line top by the font's
+    /// ascent, so it cannot serve as the line top.)
+    pub line_top: f32,
+    /// The glyph's advance width in page px: the x distance to
+    /// the next glyph in its line (the last glyph's advance runs
+    /// to the line's end). The caret needs exact advances
+    /// (Stage 25): the old left-edge + 7px-per-char guess drifted
+    /// ~16px on a 10-char proportional string and ignored
+    /// alignment entirely.
+    pub advance: f32,
 }
 
 /// What kind of replaced-element content a [`LayoutBox`] carries
@@ -1793,6 +1819,15 @@ pub struct LayoutTree {
     /// like any other style change. The retained `node_styles`
     /// stay underlying — overrides never persist there.
     pub animation_overrides: Vec<(DomId, Vec<(String, animation::AnimatedValue)>)>,
+}
+
+/// The outcome of a detailed hit-test (Stage 25): which DOM
+/// node the point hits, and whether the hit came from a text
+/// glyph rather than a box.
+#[derive(Debug, Clone, Copy)]
+struct HitDetail {
+    dom: DomId,
+    from_glyph: bool,
 }
 
 impl LayoutTree {
@@ -2505,17 +2540,89 @@ impl LayoutTree {
     /// Rec 4 — paint order and hit order must never disagree)
     /// whose rect contains `(x, y)`. Boxes already carry their
     /// scroll offsets (applied in `recollect`), so no offset
-    /// subtraction is needed here. Text leaves have no `DomId`
-    /// and never win. A transformed box is tested through the
-    /// inverse of its page transform (Rec 7/8): the point is
-    /// mapped back into the box's layout rect, so a click inside
-    /// the axis-aligned bounding box but outside the rotated rect
-    /// misses. A box whose transform is singular (e.g. a
-    /// `scale(0)`) has no inverse and is unhittable. The point
-    /// must also lie inside the box's effective clip (mapped back
-    /// to layout space the same way) — a point under a clipped
-    /// box's overflow region does not hit it.
+    /// subtraction is needed here. A transformed box is tested
+    /// through the inverse of its page transform (Rec 7/8): the
+    /// point is mapped back into the box's layout rect, so a click
+    /// inside the axis-aligned bounding box but outside the
+    /// rotated rect misses. A box whose transform is singular
+    /// (e.g. a `scale(0)`) has no inverse and is unhittable. The
+    /// point must also lie inside the box's effective clip (mapped
+    /// back to layout space the same way) — a point under a
+    /// clipped box's overflow region does not hit it.
+    ///
+    /// Anonymous text leaves have no `DomId`, but they can still
+    /// win — through their glyphs (Stage 25 input-fix round): a
+    /// point on a glyph resolves to the inline element that
+    /// produced the glyph's span, so an inline `<a>` (which has
+    /// no layout box of its own) is hittable through its text.
+    /// A point on a glyph from a direct-text span resolves to the
+    /// leaf's parent block, so plain text still hits its block.
+    /// A point on no glyph at all contributes nothing — the
+    /// block's own box decides.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<DomId> {
+        self.hit_test_detail(x, y).map(|d| d.dom)
+    }
+
+    /// Whether the point falls on a text glyph (Stage 25): the
+    /// cursor-shape query. True when the winning hit-test
+    /// candidate is a glyph — plain text or a link's text alike;
+    /// false when the point hits a box with no glyph under it,
+    /// or nothing at all.
+    pub fn glyph_at(&self, x: f32, y: f32) -> bool {
+        self.hit_test_detail(x, y).is_some_and(|d| d.from_glyph)
+    }
+
+    /// The page-x of the caret after `chars` characters of a
+    /// single-line text control's value (Stage 25 caret round),
+    /// read off the control's shaped glyphs — so the caret tracks
+    /// the real text: its alignment (the glyphs already carry the
+    /// `align_dx`) and its proportional widths (each glyph's
+    /// `advance`), instead of the old left-edge + 7px-per-char
+    /// guess. `None` when the control has no box, no glyphs, or
+    /// its text spans more than one visual line (wrapped or
+    /// multi-line — the caller falls back to the guess there, and
+    /// for a caret past the last line). The glyph/char mapping is
+    /// 1:1 for the ASCII text this serves; a ligature or combining
+    /// mark that collapses chars into one glyph makes `chars`
+    /// overshoot the glyph count and also returns `None`.
+    pub fn caret_x(&self, id: DomId, chars: usize) -> Option<f32> {
+        // The control's own box carries its value's glyphs
+        // (`control_text_leaf` shapes onto the control's box).
+        let b = self
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(id) && !b.glyphs.is_empty())?;
+        // Single visual line only: more than one distinct line
+        // top means wrapped or multi-line text, where a char
+        // count no longer maps to a glyph row.
+        let line_top = b
+            .glyphs
+            .iter()
+            .map(|g| g.line_top)
+            .fold(f32::INFINITY, f32::min);
+        if b.glyphs.iter().any(|g| g.line_top != line_top) {
+            return None;
+        }
+        let mut glyphs: Vec<&ShapedGlyph> = b.glyphs.iter().collect();
+        glyphs.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(Ordering::Equal));
+        let n = glyphs.len();
+        if chars == 0 {
+            return Some(glyphs[0].x);
+        }
+        if chars < n {
+            return Some(glyphs[chars].x);
+        }
+        if chars == n {
+            let last = glyphs[n - 1];
+            return Some(last.x + last.advance);
+        }
+        None
+    }
+
+    /// The outcome of a detailed hit-test: which DOM node the
+    /// point hits, and whether the hit came from a text glyph
+    /// rather than a box.
+    fn hit_test_detail(&self, x: f32, y: f32) -> Option<HitDetail> {
         let transforms = self.page_transforms();
         let order = self.paint_order();
         // M6 Phase 3 (Rec 1): the point arrives in page
@@ -2531,12 +2638,13 @@ impl LayoutTree {
         // for a click on the control inside it. A later candidate
         // only displaces the current best when it is a descendant
         // of it; unrelated boxes keep paint order (first wins).
-        let mut best: Option<DomId> = None;
+        // A glyph owner's anchor is its leaf's parent block — the
+        // owner is inline content inside that block — so a glyph
+        // candidate displaces the parent block (or any ancestor
+        // of it) even when the block was visited first.
+        let mut best: Option<HitDetail> = None;
         for &i in order.iter().rev() {
             let b = &self.boxes[i];
-            let Some(dom) = b.dom else {
-                continue;
-            };
             let (px, py) = if b.is_viewport_fixed { (vx, vy) } else { (x, y) };
             let inv = match transforms[i].invert() {
                 Some(inv) => inv,
@@ -2566,13 +2674,82 @@ impl LayoutTree {
             {
                 continue;
             }
+            // Resolve the candidate: a box's own dom, or — for an
+            // anonymous text leaf — the glyph owner at the point.
+            let (cand_dom, from_glyph, anchor) = match b.dom {
+                Some(dom) => (dom, false, dom),
+                None => {
+                    let Some(owner) = self.glyph_owner_in_leaf(b, lx, ly) else {
+                        continue;
+                    };
+                    let Some(parent) = b.parent else {
+                        continue;
+                    };
+                    (owner.unwrap_or(parent), true, parent)
+                }
+            };
             match best {
-                None => best = Some(dom),
-                Some(cur) if self.is_descendant(dom, cur) => best = Some(dom),
+                None => {
+                    best = Some(HitDetail {
+                        dom: cand_dom,
+                        from_glyph,
+                    });
+                }
+                Some(cur) if cand_dom == cur.dom => {
+                    // Same node hit twice — a text leaf and its own
+                    // parent box. The topmost hit stands, but a
+                    // glyph hit upgrades the flag: the point IS on
+                    // text, even when the block was visited first
+                    // (the plain-text case, where the glyph
+                    // resolves to the parent itself).
+                    if from_glyph {
+                        best = Some(HitDetail {
+                            dom: cur.dom,
+                            from_glyph: true,
+                        });
+                    }
+                }
+                Some(cur) if anchor == cur.dom || self.is_descendant(anchor, cur.dom) => {
+                    best = Some(HitDetail {
+                        dom: cand_dom,
+                        from_glyph,
+                    });
+                }
                 Some(_) => {}
             }
         }
         best
+    }
+
+    /// Resolve a point inside an anonymous text leaf to the glyph
+    /// owner at that point (Stage 25). Returns `Some(owner)` when
+    /// the point falls on a glyph — `owner` is the inline element
+    /// that produced the glyph's span, or `None` for a glyph from
+    /// a direct-text span — and `None` when the point is on no
+    /// glyph at all. The point is in the leaf's layout space
+    /// (glyph coordinates are layout-space); the line is the one
+    /// whose `[line_top, line_top + line_height)` contains the
+    /// point, and within it the glyph with the greatest x at or
+    /// left of the point, whose cell runs to the next glyph's x
+    /// (or the leaf's right edge for the last glyph on the line).
+    fn glyph_owner_in_leaf(&self, leaf: &LayoutBox, lx: f32, ly: f32) -> Option<Option<DomId>> {
+        let text = leaf.text.as_ref()?;
+        let line_height = text.line_height;
+        let mut best: Option<&ShapedGlyph> = None;
+        let mut next_x: Option<f32> = None;
+        for g in &leaf.glyphs {
+            if ly < g.line_top || ly >= g.line_top + line_height {
+                continue;
+            }
+            if g.x <= lx && best.is_none_or(|b| g.x >= b.x) {
+                best = Some(g);
+            } else if g.x > lx && next_x.is_none_or(|nx| g.x < nx) {
+                next_x = Some(g.x);
+            }
+        }
+        let g = best?;
+        let right = next_x.unwrap_or(leaf.x + leaf.width);
+        if lx < right { Some(g.dom) } else { None }
     }
 
     /// Whether `dom` is a strict descendant of `ancestor` in the
@@ -3088,10 +3265,13 @@ impl<'a, 't> Builder<'a, 't> {
                 if let Some(processed) =
                     process_text(text, parent_style.white_space)
                 {
+                    // A text node's own spans carry no inline owner
+                    // — the text is a direct child of the block.
                     spans.push(TextSpan {
                         text: processed,
                         color: parent_style.color,
                         bold: parent_style.bold,
+                        dom: None,
                     });
                 }
                 continue;
@@ -3105,6 +3285,7 @@ impl<'a, 't> Builder<'a, 't> {
                     text: "\n".to_string(),
                     color: parent_style.color,
                     bold: false,
+                    dom: None,
                 });
                 continue;
             }
@@ -3270,10 +3451,16 @@ impl<'a, 't> Builder<'a, 't> {
         for &child in self.dom.children(id) {
             if let Some(text) = self.dom.text(child) {
                 if let Some(processed) = process_text(text, style.white_space) {
+                    // `id` is the inline element being appended, so
+                    // its direct text belongs to it — the innermost
+                    // owner (recursion passes the child's own id
+                    // down, so a nested `<b>` inside an `<a>` wins
+                    // for its own text).
                     spans.push(TextSpan {
                         text: processed,
                         color: style.color,
                         bold: style.bold,
+                        dom: Some(id),
                     });
                 }
                 continue;
@@ -3286,6 +3473,7 @@ impl<'a, 't> Builder<'a, 't> {
                     text: "\n".to_string(),
                     color: style.color,
                     bold: false,
+                    dom: Some(id),
                 });
                 continue;
             }
@@ -3584,6 +3772,9 @@ impl<'a, 't> Builder<'a, 't> {
                             text: alt.to_string(),
                             color: style.color,
                             bold: style.bold,
+                            // The alt text stands in for the image
+                            // itself, so it belongs to the `<img>`.
+                            dom: Some(id),
                         }],
                         font_size: style.font_size,
                         line_height: style.line_height,
@@ -3897,6 +4088,9 @@ impl<'a, 't> Builder<'a, 't> {
                     text: text.to_string(),
                     color: style.color,
                     bold: style.bold,
+                    // The control's own live value belongs to the
+                    // control (its box already carries the same id).
+                    dom: Some(id),
                 }],
                 font_size: style.font_size,
                 line_height: style.line_height,
@@ -4395,11 +4589,12 @@ fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox, viewport: (f32, f32)
     // See `measure_text`: `layout_runs` does not shape on its own.
     buffer.shape_until_scroll(font_system, false);
 
-    // Byte ranges of each span in the concatenated text, for color lookup.
-    let mut ranges: Vec<(std::ops::Range<usize>, [u8; 3])> = Vec::new();
+    // Byte ranges of each span in the concatenated text, for color
+    // and owner lookup.
+    let mut ranges: Vec<(std::ops::Range<usize>, [u8; 3], Option<DomId>)> = Vec::new();
     let mut off = 0;
     for span in &leaf.spans {
-        ranges.push((off..off + span.text.len(), span.color));
+        ranges.push((off..off + span.text.len(), span.color, span.dom));
         off += span.text.len();
     }
     let full_text: String = leaf.spans.iter().map(|s| s.text.as_str()).collect();
@@ -4424,13 +4619,14 @@ fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox, viewport: (f32, f32)
             TextAlign::Right => content_w - run.line_w,
         };
         let line_start = line_starts.get(run.line_i).copied().unwrap_or(0);
+        let run_start = glyphs.len();
         for g in run.glyphs {
             let abs = line_start + g.start;
-            let color = ranges
+            let (color, dom) = ranges
                 .iter()
-                .find(|(r, _)| r.contains(&abs))
-                .map(|(_, c)| *c)
-                .unwrap_or([0, 0, 0]);
+                .find(|(r, _, _)| r.contains(&abs))
+                .map(|(_, c, d)| (*c, *d))
+                .unwrap_or(([0, 0, 0], None));
             let physical = g.physical(
                 (
                     bx.x + border_left + pad_left + align_dx,
@@ -4443,7 +4639,31 @@ fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox, viewport: (f32, f32)
                 x: physical.x as f32,
                 y: physical.y as f32,
                 color,
+                dom,
+                // cosmic-text's `run.line_y` is the BASELINE
+                // offset, not the line top — `run.line_top` is
+                // the top (using `line_y` here put every glyph's
+                // line ~one ascent too low, so hit-testing
+                // missed the line entirely).
+                line_top: bx.y + border_top + pad_top + run.line_top,
+                // Filled in by the advance pass below (it needs
+                // the next glyph's x, and the line's end for the
+                // last glyph).
+                advance: 0.0,
             });
+        }
+        // Advance pass: each glyph's advance is the x distance to
+        // the next glyph in its line; the last glyph's advance
+        // runs to the line's end (origin + alignment + line
+        // width). The caret reads these (Stage 25), so they must
+        // be exact — the old 7px-per-char guess is gone.
+        let line_end_x = bx.x + border_left + pad_left + align_dx + run.line_w;
+        for i in run_start..glyphs.len() {
+            glyphs[i].advance = if i + 1 < glyphs.len() {
+                glyphs[i + 1].x - glyphs[i].x
+            } else {
+                line_end_x - glyphs[i].x
+            };
         }
     }
     glyphs
@@ -9760,6 +9980,99 @@ mod tests {
     }
 
     #[test]
+    fn hit_test_returns_inline_anchor() {
+        // Stage 25 input-fix round: an INLINE <a> has no layout
+        // box of its own (its text lives in an anonymous text
+        // leaf), so a click on the link used to hit-test the
+        // enclosing <li> and `find_link_href` — which walks UP
+        // from the hit node — never found the anchor. The click
+        // died before Pluto even tried to navigate (Joel's box,
+        // 2026-11-29: clicking `box-shadow-probe.html` in a
+        // Python http.server directory listing did nothing).
+        // Hit-testing now resolves the point to the glyph owner,
+        // so the link's own text hits the anchor.
+        let dom = parse_html(
+            "<!doctype html><html><head><title>Directory listing for /</title></head>\
+             <body><h1>Directory listing for /</h1><hr><ul>\
+             <li><a href=\"box-shadow-probe.html\">box-shadow-probe.html</a></li>\
+             </ul><hr></body></html>",
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let a = find_element(&dom, root, "a").expect("anchor exists");
+        // The anchor itself has no box — that is the bug's root
+        // cause, and the reason the glyph path exists.
+        assert!(
+            tree.boxes.iter().all(|b| b.dom != Some(a)),
+            "inline anchor must have no layout box"
+        );
+        // Find a glyph the anchor owns, and hit-test on it.
+        let glyph = tree
+            .boxes
+            .iter()
+            .flat_map(|b| b.glyphs.iter())
+            .find(|g| g.dom == Some(a))
+            .expect("anchor owns glyphs");
+        let line_height = tree
+            .boxes
+            .iter()
+            .find(|b| b.glyphs.iter().any(|g| g.dom == Some(a)))
+            .and_then(|b| b.text.as_ref())
+            .expect("anchor leaf has text")
+            .line_height;
+        let hit = tree.hit_test(glyph.x + 1.0, glyph.line_top + line_height / 2.0);
+        assert_eq!(hit, Some(a), "click on the link text must hit the anchor");
+        assert!(
+            tree.glyph_at(glyph.x + 1.0, glyph.line_top + line_height / 2.0),
+            "link text is glyphs"
+        );
+    }
+
+    #[test]
+    fn hit_test_plain_text_returns_block_and_glyph_at() {
+        // Plain text (a direct child of the block, no inline
+        // owner) still hits its block — and `glyph_at` still
+        // reports a glyph there, so the cursor shows the I-beam.
+        let dom = parse_html(
+            "<!doctype html><html><head><title>Directory listing for /</title></head>\
+             <body><h1>Directory listing for /</h1><hr><ul>\
+             <li><a href=\"box-shadow-probe.html\">box-shadow-probe.html</a></li>\
+             </ul><hr></body></html>",
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let h1 = find_element(&dom, root, "h1").expect("h1 exists");
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| {
+                b.dom.is_none()
+                    && b.glyphs.iter().any(|g| g.dom.is_none())
+                    && b.parent == Some(h1)
+            })
+            .expect("h1 text leaf exists");
+        let glyph = leaf.glyphs.iter().find(|g| g.dom.is_none()).unwrap();
+        let line_height = leaf.text.as_ref().unwrap().line_height;
+        let hit = tree.hit_test(glyph.x + 1.0, glyph.line_top + line_height / 2.0);
+        assert_eq!(hit, Some(h1), "plain text must hit its block");
+        assert!(
+            tree.glyph_at(glyph.x + 1.0, glyph.line_top + line_height / 2.0),
+            "plain text is glyphs"
+        );
+        // Empty body area (below the listing, above the second
+        // rule — the document is only 125px tall): the body is
+        // hit, but no glyph is there — the cursor stays the
+        // default arrow.
+        let body = find_element(&dom, root, "body").expect("body exists");
+        assert_eq!(tree.hit_test(500.0, 110.0), Some(body));
+        assert!(!tree.glyph_at(500.0, 110.0), "empty area has no glyph");
+    }
+
+    #[test]
     fn pointer_events_none_inherits_but_auto_child_is_hittable() {
         // `pointer-events` inherits: a child with no declaration
         // keeps its parent's `none` and is skipped, while a child
@@ -9882,6 +10195,85 @@ mod tests {
                 .is_some_and(|t| t.spans.iter().any(|s| s.text == "hi")),
             "textarea leaf holds the live value"
         );
+    }
+
+    #[test]
+    fn input_value_ignores_inherited_center_text_align() {
+        // Stage 25 (caret round): google.com wraps its search box
+        // in `<center>` (UA: `text-align: center`), and the input
+        // inherited it — typed text shaped CENTERED while the caret
+        // (which assumes left-aligned text) sat at the left edge.
+        // Real browsers' UA defaults give text controls
+        // `text-align: initial` (start in LTR), which breaks the
+        // inheritance: the value paints left-aligned, with the
+        // caret.
+        let mut dom = parse_html(r#"<center><input class="q" name="q"></center>"#);
+        let sheet = Stylesheet::parse("body { margin: 0; } .q { width: 400px; height: 30px; }");
+        let root = dom.root().unwrap();
+        let input = find_by_class(&dom, root, "q").unwrap();
+        assert!(dom.set_form_value(input, "gdf"));
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+            .expect("layout builds");
+        let input_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(input))
+            .expect("input box");
+        assert!(!input_box.glyphs.is_empty(), "typed value must paint");
+        // Left-aligned: the first glyph starts near the box's left
+        // edge. Centered, it would start near the middle (~190px
+        // in for a 400px box).
+        let first_x = input_box
+            .glyphs
+            .iter()
+            .map(|g| g.x)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            first_x < input_box.x + input_box.width / 4.0,
+            "value must start at the left, first glyph x={first_x}, box x={}, width={}",
+            input_box.x,
+            input_box.width
+        );
+    }
+
+    #[test]
+    fn caret_x_follows_shaped_glyphs() {
+        // Stage 25 (caret round): the caret after N chars of a
+        // text control's value must sit at the shaped text, not at
+        // the old left-edge + 7px-per-char guess — the guess
+        // ignored alignment and proportional widths, so on
+        // "gdfgdggdgg" it lagged the real text end by ~16px.
+        let mut dom = parse_html(r#"<center><input class="q" name="q"></center>"#);
+        let sheet = Stylesheet::parse("body { margin: 0; } .q { width: 400px; height: 30px; }");
+        let root = dom.root().unwrap();
+        let input = find_by_class(&dom, root, "q").unwrap();
+        assert!(dom.set_form_value(input, "gdfgdggdgg"));
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+            .expect("layout builds");
+        let input_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(input))
+            .expect("input box");
+        let mut glyphs: Vec<&ShapedGlyph> = input_box.glyphs.iter().collect();
+        assert_eq!(glyphs.len(), 10, "one glyph per typed char");
+        glyphs.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(Ordering::Equal));
+        // Before any char: the first glyph's left edge.
+        assert_eq!(tree.caret_x(input, 0), Some(glyphs[0].x));
+        // After one char: the second glyph's left edge.
+        assert_eq!(tree.caret_x(input, 1), Some(glyphs[1].x));
+        // At the end: the last glyph's right edge.
+        let end = tree.caret_x(input, 10).expect("caret at end");
+        assert_eq!(end, glyphs[9].x + glyphs[9].advance);
+        // The guess would have said left + 2 + 10 * 7; the real
+        // proportional text ends well past it.
+        let guess = input_box.x + 2.0 + 10.0 * 7.0;
+        assert!(
+            (end - guess).abs() > 5.0,
+            "caret end {end} must differ from the 7px guess {guess}"
+        );
+        // Past the text: no glyph to anchor to.
+        assert_eq!(tree.caret_x(input, 11), None);
     }
 
     #[test]
@@ -10310,6 +10702,7 @@ mod tests {
                 text: "hello world".to_string(),
                 color: [0, 0, 0],
                 bold: false,
+                dom: None,
             }],
             font_size: 16.0,
             line_height: 19.2,

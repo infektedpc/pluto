@@ -42,6 +42,13 @@ pub struct WebViewport {
     /// `prepare()`, never copied: an id is advanced exactly
     /// once per conversion.
     pub video_dirty: Arc<std::sync::Mutex<HashSet<ResourceId>>>,
+    /// The cursor shape the worker last asked for (Stage 25):
+    /// the page's shape under the pointer — `None` (the arrow)
+    /// until the first `CursorChanged`. `mouse_interaction`
+    /// returns it when the cursor is over the viewport, so the
+    /// shape follows the page under the pointer instead of
+    /// staying the iced default arrow.
+    pub cursor: mouse::Interaction,
 }
 
 /// State the viewport widget keeps across frames: the last widget
@@ -149,6 +156,26 @@ impl Program<crate::Message> for WebViewport {
             resources: Arc::clone(&self.resources),
             scroll: self.scroll,
             video_dirty: Arc::clone(&self.video_dirty),
+        }
+    }
+
+    /// The cursor shape over the page (Stage 25): the worker's
+    /// shape when the cursor is over the viewport, the iced
+    /// default (arrow) otherwise. iced re-queries this on every
+    /// update cycle, so a stored shape applies without a mouse
+    /// move — and a shape for a tab that is no longer showing
+    /// never leaks onto another widget, because the bounds test
+    /// fails once the pointer leaves the viewport.
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if cursor.is_over(bounds) {
+            self.cursor
+        } else {
+            mouse::Interaction::default()
         }
     }
 }

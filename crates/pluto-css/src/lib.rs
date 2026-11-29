@@ -3092,6 +3092,14 @@ video, audio { display: inline-block; }
    `display: inline`, so google.com's submit buttons — wrapped in
    `<center>` — never center and never shrink to their labels. */
 center { display: block; text-align: center; }
+/* Stage 25 (caret round): text controls do NOT inherit
+   `text-align` — the browser default is `text-align: initial`
+   (start in LTR). Without this rule google.com's search box,
+   wrapped in `<center>`, inherited `center` and shaped its typed
+   text centered while the caret (which assumes left-aligned
+   text) sat at the left edge. Author rules still win over this
+   UA rule, so an author-centered input keeps centering. */
+input, select, textarea { text-align: initial; }
 "#;
 
 // ---- top-level parsing ----

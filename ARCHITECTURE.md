@@ -1286,6 +1286,60 @@ opening Settings from the menu, each control applying +
 persisting across restart, and the tab's address-bar
 behavior all still need Joel's on-box proof.
 
+**Stage 25 (Input-fix round: dead link clicks + missing
+cursor shapes) — done 2026-11-29, verified in the sandbox,
+NOT yet pushed (push waits for Joel's word; on-box proof
+owed):** Joel confirmed on his box (2026-11-29 ~02:43):
+clicking a link in a Python `http.server` directory listing
+did nothing at all — no navigation, no HTTP request — and
+the mouse cursor never changed shape over text or links.
+Two root causes, one shared path. **(1) Link clicks:**
+an inline `<a>` has no layout box of its own — its text
+lives in an anonymous text leaf (`dom: None`) — so
+hit-testing returned the enclosing `<li>`, and
+`find_link_href`, which walks UP from the hit node, never
+found the anchor. Fix: `TextSpan.dom` records the
+innermost inline element that produced the span
+(`append_inline` tags its direct text/br spans; block-level
+text and `<br>` stay `None`), `shape_leaf` carries that
+owner onto each `ShapedGlyph` (plus `line_top`, from
+cosmic-text's `run.line_top` — `run.line_y` is the
+BASELINE offset, and using it put every glyph's line one
+ascent too low so hit-testing missed the line entirely),
+and `LayoutTree::hit_test` resolves a point inside a text
+leaf to its glyph owner (same-line glyph with the greatest
+x at or left of the point; cell runs to the next glyph's x
+or the leaf's right edge; no glyph → the leaf contributes
+nothing and the block's own box decides). A glyph hit
+displaces its parent block or any ancestor of it; a plain-
+text glyph resolves to the parent block itself. **(2)
+Cursor shapes:** the shell never overrode iced's
+`Program::mouse_interaction`, which defaults to the arrow
+— the cursor could never change. Fix: the worker computes
+the shape on every pointer move (`handle_pointer_move`,
+before the hover-chain early return — the shape can change
+while the chain is unchanged) via hit-test + `find_link_href`
+(link → `Pointer`) and a new `LayoutJob::HitGlyph` /
+`LayoutTree::glyph_at` query (glyph → `Text`, else
+`Default`), sending `RendererToBrowser::CursorChanged`
+only when the shape changes (deduped on
+`TabState.last_cursor_kind`, reset on navigation); the
+shell stores it per tab (`Tab.cursor_kind`, reset on
+`DidCommit`) and the viewport mirrors it through a
+`mouse_interaction` override that returns the stored shape
+when the cursor is over the viewport bounds, else the
+default. **Protocol bump 17 → 18, forced:** the new
+`CursorChanged { kind: CursorKind }` variant (appended at
+the end of `RendererToBrowser`, `CursorKind` =
+`Default`/`Pointer`/`Text`) is a wire change. **Tests:** 6
+(layout 2, worker 2, shell 1, IPC 1) — the two temporary
+diagnostic tests became four regression tests (inline-link
+click navigates + plain-text/empty clicks don't; inline
+anchor hit + plain-text block hit + `glyph_at`), plus the
+pointer-move cursor kinds + dedup, the shell store/reset,
+and the IPC round-trip.
+**(3) Text-input glyph/caret mismatch (added to the round\n2026-11-29 ~05:37 from Joel's screen recording):** typing\n"gdf" / "gdfgdg" / "gdfgdggdgg" into the Google search box\npainted the text CENTERED while the caret stayed pinned at\nthe left edge. **Separate root cause from (1)/(2)** — a\nUA-stylesheet inheritance issue plus a caret approximation,\nnot hit-testing. The glyphs were centered because Pluto's\nUA sheet had no `text-align` rule for text controls, so the\ninput inherited `center` from Google's `<center>` wrapper\n(UA: `center { text-align: center; }`); the caret sat left\nbecause `caret_display_items` computed\n`geometry.x + 2 + chars * 7.0` — left-aligned by assumption,\nwith a fixed 7px char width. Fix, two layers: (a) UA sheet\n`input, select, textarea { text-align: initial; }` — the\nreal browsers' default, which breaks the inheritance (the\nvalue paints left-aligned, as the page intends; an author\n`text-align` on the control still wins); (b) a glyph-based\ncaret — `ShapedGlyph.advance` (x distance to the next glyph\nin its line; the last glyph's advance runs to the line's\nend) computed in `shape_leaf`, `LayoutTree::caret_x(id,\nchars)` reading the caret's page-x off the control's shaped\nglyphs (single visual line only; `None` for multi-line /\nwrapped text or past-the-end), a new `LayoutJob::CaretX`\nactor query, and `caret_display_items`/`with_caret` now\nasync, using the glyph x on the first line (selection ends\ntoo) and falling back to the old guess otherwise. **Tests:**\n+3 (layout 2 — input ignores inherited center; `caret_x`\nfollows glyphs and beats the 7px guess — worker 1 — typing\n10 chars puts the caret one advance past the last glyph).\n**Honest limits:** proven in the sandbox only — a real\nlink click, real cursor shapes, and real search-box typing\nwith the caret at the text end on Joel's box still need his\non-box proof. A `<button>` with no centered ancestor still\nleft-aligns its label (real browsers center it) — unreported,\nleft as a follow-up, not fixed here.
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,

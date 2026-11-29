@@ -141,7 +141,7 @@ pub mod transport;
 /// `SetFocused` and `ScrollViewport`. v2 bytes are rejected by
 /// [`decode_message`] — Pluto ships one binary, so a bump is a
 /// clean break, not a migration.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -604,6 +604,32 @@ pub enum RendererToBrowser {
     /// Appended at the end so existing variants keep their
     /// postcard discriminants.
     DevToolsPicked { epoch: u64, node: Option<u64> },
+    /// The mouse cursor shape the page wants under the pointer
+    /// (Stage 25 input-fix round): the worker recomputes it on
+    /// every pointer move from the hit-test (link → Pointer,
+    /// text glyph → Text, anything else → Default) and sends
+    /// it only when it changes, so the shell's viewport can
+    /// mirror it through `mouse_interaction`. Before this, the
+    /// shell never overrode iced's default arrow, so the cursor
+    /// never changed shape over text or links (Joel's box,
+    /// 2026-11-29). Appended at the end so existing variants
+    /// keep their postcard discriminants.
+    CursorChanged { kind: CursorKind },
+}
+
+/// The mouse cursor shape for the page area (Stage 25): the
+/// worker-side mirror of iced's `mouse::Interaction` for the
+/// three shapes Pluto shows — the shell maps each to the iced
+/// value. Kept minimal on purpose: no other cursor shape is
+/// produced anywhere in the browser today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorKind {
+    /// The default arrow (empty page area, chrome, controls).
+    Default,
+    /// The pointing hand, over a link.
+    Pointer,
+    /// The I-beam, over text.
+    Text,
 }
 
 /// One row of the inspector's lazy DOM tree (Stage 18, M9
@@ -1352,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_seventeen() {
+    fn protocol_version_is_eighteen() {
         // Bumped 5 -> 6 (Stage 13: ResourceRequest.body for form
         // POSTs), 6 -> 7 (Stage 13 Rec 12: SandboxReport +
         // Heartbeat), 7 -> 8 (Stage 14 Rec 9: CompositingUpdate),
@@ -1382,8 +1408,13 @@ mod tests {
         // their enum), and 16 -> 17 (Stage 23, Google fix round:
         // `DidCommit` and `TitleChanged` gain the worker's
         // navigation `epoch`, so a stale title can no longer
-        // overwrite the tab during a stalled fetch).
-        assert_eq!(PROTOCOL_VERSION, 17);
+        // overwrite the tab during a stalled fetch), and 17 -> 18
+        // (Stage 25, input-fix round:
+        // `RendererToBrowser::CursorChanged` with the new
+        // `CursorKind` enum, appended at the end of the enum, so
+        // the shell can show a pointer over links and an I-beam
+        // over text).
+        assert_eq!(PROTOCOL_VERSION, 18);
     }
 
     #[test]
@@ -1420,6 +1451,18 @@ mod tests {
         let empty = RendererToBrowser::ConsoleLines { lines: vec![] };
         let bytes = encode_message(&empty);
         assert_eq!(decode_message::<RendererToBrowser>(&bytes), Ok(empty));
+    }
+
+    #[test]
+    fn cursor_changed_round_trips_through_versioned_bytes() {
+        // Stage 25: the cursor-shape message survives the
+        // versioned envelope in all three shapes — the wire
+        // change that forced the 17 -> 18 protocol bump.
+        for kind in [CursorKind::Default, CursorKind::Pointer, CursorKind::Text] {
+            let msg = RendererToBrowser::CursorChanged { kind };
+            let bytes = encode_message(&msg);
+            assert_eq!(decode_message::<RendererToBrowser>(&bytes), Ok(msg));
+        }
     }
 
     #[test]

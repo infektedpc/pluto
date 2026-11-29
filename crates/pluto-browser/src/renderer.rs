@@ -64,9 +64,9 @@ use cosmic::iced::futures::channel::mpsc;
 use pluto_html::NodeId;
 use slotmap::Key as _;
 use pluto_ipc::{
-    BrowserToRenderer, CommandReceiver, CredentialsMode, DeltaMode, Destination, InputEvent,
-    Origin, PointerKind, Priority, RendererToBrowser, RequestMode, ResourceRequest, WheelPhase,
-    origin_of,
+    BrowserToRenderer, CommandReceiver, CredentialsMode, CursorKind, DeltaMode, Destination,
+    InputEvent, Origin, PointerKind, Priority, RendererToBrowser, RequestMode, ResourceRequest,
+    WheelPhase, origin_of,
 };
 use pluto_ipc::transport::{recv_browser_message, Transport};
 use pluto_js::DomHost;
@@ -575,6 +575,25 @@ pub(crate) enum LayoutJob {
         x: f32,
         y: f32,
         reply: oneshot::Sender<Option<String>>,
+    },
+    /// Whether a point falls on a text glyph (Stage 25): the
+    /// cursor-shape query — `true` when the winning hit-test
+    /// candidate is a glyph. `false` when the point hits a box
+    /// with no glyph under it, or nothing at all.
+    HitGlyph {
+        x: f32,
+        y: f32,
+        reply: oneshot::Sender<bool>,
+    },
+    /// The page-x of the caret after `chars` characters of a
+    /// text control's value (Stage 25 caret round — see
+    /// [`LayoutTree::caret_x`]): `None` when the control has no
+    /// box / no glyphs / multi-line text, and the caller falls
+    /// back to the left-edge + 7px-per-char guess.
+    CaretX {
+        id: NodeId,
+        chars: usize,
+        reply: oneshot::Sender<Option<f32>>,
     },
     /// The tree's scroll containers, excluding root/body (whose
     /// overflow propagates to the viewport instead).
@@ -1263,6 +1282,16 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     });
                 let _ = reply.send(target);
             }
+            LayoutJob::HitGlyph { x, y, reply } => {
+                let on_glyph = tree
+                    .as_ref()
+                    .is_some_and(|tree| tree.glyph_at(x, y));
+                let _ = reply.send(on_glyph);
+            }
+            LayoutJob::CaretX { id, chars, reply } => {
+                let x = tree.as_ref().and_then(|tree| tree.caret_x(id, chars));
+                let _ = reply.send(x);
+            }
             LayoutJob::ScrollContainers { reply } => {
                 let containers = tree
                     .as_ref()
@@ -1942,6 +1971,12 @@ struct TabState {
     /// inside a button highlights the button). Drives `:hover`
     /// restyle (Stage 8 Rec 9).
     hovered: Vec<NodeId>,
+    /// The cursor shape last sent to the shell (Stage 25): the
+    /// worker sends `RendererToBrowser::CursorChanged` only when
+    /// the shape changes, so this is the dedup state. Reset to
+    /// `Default` on navigation (the shell resets its copy on
+    /// `DidCommit`).
+    last_cursor_kind: CursorKind,
     /// The element under an active press (for `:active` restyle).
     active_element: Option<NodeId>,
     /// The element a pointer press started on: a left release over
@@ -2199,6 +2234,7 @@ impl TabState {
             visited_urls,
             scroll_offsets: HashMap::new(),
             hovered: Vec::new(),
+            last_cursor_kind: CursorKind::Default,
             active_element: None,
             pointer_down_target: None,
             focused: None,
@@ -2549,7 +2585,7 @@ async fn tab_main(
                     if phase != state.caret_blink_on {
                         state.caret_blink_on = phase;
                         if let Some(display) = state.last_display.clone() {
-                            let display = with_caret(&mut state, display);
+                            let display = with_caret(&mut state, display).await;
                             submit(&mut state, &events, display).await;
                         }
                     }
@@ -4370,12 +4406,15 @@ fn caret_blink_on(state: &TabState) -> bool {
 
 /// Caret + selection paint items for the focused text control
 /// (Stage 13 Rec 4), or `None` when no caret is shown (no focus,
-/// not a text control, window unfocused, blink off). Positions
-/// are estimated: ~7 px per char at the control's font size and
-/// ~16 px per line — the layout actor does not expose shaped
-/// text metrics to the tab thread, so an on-box check owns the
-/// exact placement.
-fn caret_display_items(state: &mut TabState) -> Vec<pluto_paint::DisplayItem> {
+/// not a text control, window unfocused, blink off). The caret's
+/// x is read off the control's shaped glyphs when the text is a
+/// single visual line (Stage 25): the glyphs carry the alignment
+/// and the proportional advances, so the caret sits at the real
+/// text end — the old left-edge + 7px-per-char guess lagged it by
+/// ~16px on a 10-char string and pinned it left under a centered
+/// ancestor. Multi-line text keeps the guess (the actor returns
+/// `None` there), as does a dead layout actor.
+async fn caret_display_items(state: &mut TabState) -> Vec<pluto_paint::DisplayItem> {
     let Some(focused) = state.focused else {
         return Vec::new();
     };
@@ -4387,29 +4426,45 @@ fn caret_display_items(state: &mut TabState) -> Vec<pluto_paint::DisplayItem> {
     if !is_text_control(host, focused) {
         return Vec::new();
     }
-    let mut host_mut = state.host.lock().unwrap();
-    let Some(geometry) = host_mut.geometry(focused) else {
-        return Vec::new();
+    // The host lock lives in a block: the guard must end before
+    // the actor round trips below (a `std::MutexGuard` held
+    // across an `await` would stall the worker).
+    let (geometry, value, sel_start, sel_end) = {
+        let mut host_mut = state.host.lock().unwrap();
+        let Some(geometry) = host_mut.geometry(focused) else {
+            return Vec::new();
+        };
+        let value = host_mut.form_value(focused).unwrap_or_default();
+        let (sel_start, sel_end) = host_mut.form_selection(focused).unwrap_or((0, 0));
+        (geometry, value, sel_start, sel_end)
     };
-    let value = host_mut.form_value(focused).unwrap_or_default();
-    let (sel_start, sel_end) = host_mut.form_selection(focused).unwrap_or((0, 0));
-    drop(host_mut);
     const CHAR_W: f32 = 7.0;
     const LINE_H: f32 = 16.0;
     const PAD_X: f32 = 2.0;
     const PAD_Y: f32 = 2.0;
     const CARET_H: f32 = 14.0;
-    let caret_chars = value.chars().count().min(sel_end);
-    let x = (geometry.x as f32 + PAD_X + caret_chars as f32 * CHAR_W)
-        .min(geometry.x as f32 + geometry.width as f32 - 3.0);
     // Single-line controls centre the caret vertically; a
     // textarea's caret walks lines (row = newlines before it).
     let is_textarea = {
         let shared = crate::js_host::SharedHost(Rc::clone(&state.host));
         shared.tag_name(focused).as_deref() == Some("textarea")
     };
+    // The glyph-based x applies only on the first line: a caret
+    // after a newline walks lines the actor cannot map a char
+    // count onto (wrapping breaks the row mapping), so a
+    // multi-line caret keeps the guess.
+    let row = value.chars().take(sel_end).filter(|&c| c == '\n').count();
+    let caret_chars = value.chars().count().min(sel_end);
+    let guess_x = geometry.x as f32 + PAD_X + caret_chars as f32 * CHAR_W;
+    let glyph_x = if row == 0 {
+        caret_x(state, focused, caret_chars).await
+    } else {
+        None
+    };
+    let x = glyph_x
+        .unwrap_or(guess_x)
+        .min(geometry.x as f32 + geometry.width as f32 - 3.0);
     let y = if is_textarea {
-        let row = value.chars().take(sel_end).filter(|&c| c == '\n').count();
         geometry.y as f32 + PAD_Y + row as f32 * LINE_H
     } else {
         geometry.y as f32 + ((geometry.height as f32 - CARET_H).max(0.0) / 2.0)
@@ -4418,8 +4473,16 @@ fn caret_display_items(state: &mut TabState) -> Vec<pluto_paint::DisplayItem> {
     // Selection first (under the caret): single-line only — a
     // multi-line selection rect is a follow-up, not a guess.
     if sel_start != sel_end && !is_textarea {
-        let sx = geometry.x as f32 + PAD_X + sel_start as f32 * CHAR_W;
-        let sw = (sel_end - sel_start) as f32 * CHAR_W;
+        let start_chars = value.chars().count().min(sel_start);
+        let start_guess_x = geometry.x as f32 + PAD_X + start_chars as f32 * CHAR_W;
+        let sx = if row == 0 {
+            caret_x(state, focused, start_chars)
+                .await
+                .unwrap_or(start_guess_x)
+        } else {
+            start_guess_x
+        };
+        let sw = (x - sx).max(0.0);
         items.push(pluto_paint::DisplayItem::SelectionRect {
             x: sx,
             y,
@@ -4437,11 +4500,31 @@ fn caret_display_items(state: &mut TabState) -> Vec<pluto_paint::DisplayItem> {
     items
 }
 
+/// The caret's page-x after `chars` characters of a text
+/// control's value, from the layout actor's shaped glyphs
+/// (Stage 25 — see [`LayoutTree::caret_x`]); `None` when the
+/// actor is gone or the text is not a single visual line.
+async fn caret_x(state: &TabState, id: NodeId, chars: usize) -> Option<f32> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if state
+        .layout_tx
+        .send(LayoutJob::CaretX {
+            id,
+            chars,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return None;
+    }
+    reply_rx.await.ok().flatten()
+}
+
 /// A display list with the caret items appended (Stage 13 Rec 4):
 /// the cached `last_display` stays caret-free, so the blink tick
 /// can re-derive it from the base each phase.
-fn with_caret(state: &mut TabState, base: Arc<DisplayList>) -> Arc<DisplayList> {
-    let items = caret_display_items(state);
+async fn with_caret(state: &mut TabState, base: Arc<DisplayList>) -> Arc<DisplayList> {
+    let items = caret_display_items(state).await;
     if items.is_empty() {
         return base;
     }
@@ -4535,6 +4618,7 @@ fn start_navigation_with_body(
     // focus chains and any in-flight wheel gesture belong to node
     // ids that no longer exist.
     state.hovered.clear();
+    state.last_cursor_kind = CursorKind::Default;
     state.active_element = None;
     state.pointer_down_target = None;
     state.focused = None;
@@ -5672,7 +5756,7 @@ async fn recollect_and_submit(
     match list_rx.await {
         Ok((display, blobs)) => {
             state.last_display = Some(Arc::clone(&display));
-            let display = with_caret(state, display);
+            let display = with_caret(state, display).await;
             if !announce_blobs(state, events, blobs).await {
                 return false;
             }
@@ -6176,7 +6260,7 @@ async fn layout_and_submit(
             // Stage 13 Rec 4: the caret + selection paint rides
             // on the submitted list, not the cached one — the
             // blink tick re-derives it from the caret-free base.
-            let display = with_caret(state, display);
+            let display = with_caret(state, display).await;
             state.caret_blink_on = caret_blink_on(state);
             // Stage 15 Rec 5: the fresh raster Blobs travel in
             // their own `ResourceReady` frames before the list
@@ -6465,6 +6549,51 @@ async fn click_target(state: &TabState, x: f32, y: f32) -> Option<String> {
         return None;
     }
     reply_rx.await.ok().flatten()
+}
+
+/// Whether the point falls on a text glyph (Stage 25): the
+/// cursor-shape query, asked of the layout actor. `false` when
+/// the actor is gone (no tree, no glyphs).
+async fn hit_glyph(state: &TabState, x: f32, y: f32) -> bool {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if state
+        .layout_tx
+        .send(LayoutJob::HitGlyph {
+            x,
+            y,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    reply_rx.await.unwrap_or(false)
+}
+
+/// The cursor shape for a pointer position (Stage 25): a link
+/// under the cursor is a hand, text under it is an I-beam,
+/// anything else (or nothing) is the default arrow. `target` is
+/// the hit-test result the caller already computed — the link
+/// check reuses it instead of hit-testing twice. The glyph check
+/// is a second actor round trip, but only when the point is not
+/// on a link (the common case is one extra round trip per move,
+/// on the same channel as the hover hit-test).
+async fn cursor_kind_for(state: &TabState, target: Option<NodeId>, x: f32, y: f32) -> CursorKind {
+    // No hit at all means no glyph either (both read the same
+    // walk) — skip the actor round trip.
+    let Some(id) = target else {
+        return CursorKind::Default;
+    };
+    if let Some(doc) = state.document.as_ref()
+        && page::find_link_href(doc, id).is_some()
+    {
+        return CursorKind::Pointer;
+    }
+    if hit_glyph(state, x, y).await {
+        CursorKind::Text
+    } else {
+        CursorKind::Default
+    }
 }
 
 /// Input handling (Stage 8 Rec 9, InputEvent v3): pointer
@@ -6763,7 +6892,18 @@ async fn handle_pointer_move(
     x: f32,
     y: f32,
 ) {
-    let Some(target) = hit_test(state, x, y).await else {
+    let target = hit_test(state, x, y).await;
+    // Stage 25: the cursor shape is computed on EVERY move,
+    // before the hover-chain early return below — it can change
+    // while the chain is unchanged (moving from link text to
+    // the empty part of the same block keeps the chain but
+    // leaves the link). Sent only when it changes.
+    let kind = cursor_kind_for(state, target, x, y).await;
+    if kind != state.last_cursor_kind {
+        state.last_cursor_kind = kind;
+        let _ = events.send(RendererToBrowser::CursorChanged { kind }).await;
+    }
+    let Some(target) = target else {
         if !state.hovered.is_empty() {
             let old = std::mem::take(&mut state.hovered);
             state.element_state.hover.clear();
@@ -7916,7 +8056,12 @@ mod tests {
                     // do the same.
                     | RendererToBrowser::DevToolsChildren { .. }
                     | RendererToBrowser::DevToolsNode { .. }
-                    | RendererToBrowser::DevToolsPicked { .. } => continue,
+                    | RendererToBrowser::DevToolsPicked { .. }
+                    // Stage 25: the cursor shape is out-of-band
+                    // the same way — a pointer move emits it, and
+                    // a test that moves the pointer must not trip
+                    // over it while waiting for a navigation event.
+                    | RendererToBrowser::CursorChanged { .. } => continue,
                     event => return event,
                 },
                 other => panic!("expected a RendererEvent, got {other:?}"),
@@ -8673,6 +8818,252 @@ mod tests {
                 .await
                 .is_err(),
             "click on blank area must not navigate"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Listing server for the inline-link click diagnostic: `/`
+    /// serves the exact HTML Python's `http.server` generates for
+    /// a directory with one file; `/box-shadow-probe.html` is the
+    /// target page.
+    async fn serve_listing(listener: TcpListener) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let body = if path == "/box-shadow-probe.html" {
+                    "<!doctype html><html><head><title>probe</title></head>\
+                     <body><p>probe page</p></body></html>"
+                } else {
+                    "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \
+                     \"http://www.w3.org/TR/html4/strict.dtd\">\n\
+                     <html>\n<head>\n\
+                     <meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\n\
+                     <title>Directory listing for /</title>\n</head>\n<body>\n\
+                     <h1>Directory listing for /</h1>\n<hr>\n<ul>\n\
+                     <li><a href=\"box-shadow-probe.html\">box-shadow-probe.html</a></li>\n\
+                     </ul>\n<hr>\n</body>\n</html>\n"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    }
+
+    /// Click at (x, y) and report whether a `DidCommit` arrives
+    /// within `timeout` (other events are skipped). A navigating
+    /// click needs the generous timeout: the press restyles
+    /// (:hover/:active) and resubmits first, and the navigation's
+    /// commit follows — in a debug build that is well over
+    /// 500 ms. A non-navigating click just burns the timeout.
+    async fn click_navigates(
+        cmd_tx: &pluto_ipc::CommandSender,
+        rx: &mut mpsc::Receiver<crate::Message>,
+        x: f32,
+        y: f32,
+        timeout: Duration,
+    ) -> bool {
+        send_click(cmd_tx, x, y);
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => return false,
+                ev = next_event(rx) => {
+                    if matches!(ev, RendererToBrowser::DidCommit { .. }) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Commit `url` and wait for its `DidCommit` + display list.
+    async fn commit_and_wait(
+        cmd_tx: &pluto_ipc::CommandSender,
+        rx: &mut mpsc::Receiver<crate::Message>,
+        url: &str,
+    ) {
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url: url.to_string(),
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+            })
+            .expect("worker takes the command");
+        assert!(matches!(
+            next_event(rx).await,
+            RendererToBrowser::DidCommit { .. }
+        ));
+        assert!(matches!(
+            next_event(rx).await,
+            RendererToBrowser::SubmitDisplayList { .. }
+        ));
+    }
+
+    /// Stage 25 input-fix round: click the INLINE link in a
+    /// Python `http.server` directory listing. On Joel's box the
+    /// click did nothing at all — the inline `<a>` has no layout
+    /// box, so hit-testing returned the `<li>` and the anchor was
+    /// never found. A click on the link text must now navigate
+    /// like the address bar does, while a click on plain text or
+    /// empty page area must not navigate.
+    #[tokio::test]
+    async fn worker_click_on_inline_link_in_listing_navigates() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_listing(listener));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let listing = format!("http://127.0.0.1:{}/", addr.port());
+        commit_and_wait(&cmd_tx, &mut event_rx, &listing).await;
+        // On the link text (the link row is y=80..99, the text
+        // starts at x=48): navigates to the probe page.
+        assert!(
+            click_navigates(&cmd_tx, &mut event_rx, 130.0, 89.0, Duration::from_secs(10)).await,
+            "click on the inline link text must navigate"
+        );
+        // The click's commit is followed by the probe page's
+        // display list (same pattern as
+        // worker_click_on_a_link_navigates) — consume it before
+        // navigating back, or `commit_and_wait` would read it as
+        // the listing's commit.
+        assert!(matches!(
+            next_event(&mut event_rx).await,
+            RendererToBrowser::SubmitDisplayList { .. }
+        ));
+        // Back to the listing for the no-navigation probes.
+        commit_and_wait(&cmd_tx, &mut event_rx, &listing).await;
+        // On the heading text (plain text, y=21..41): no navigation.
+        assert!(
+            !click_navigates(
+                &cmd_tx,
+                &mut event_rx,
+                100.0,
+                30.0,
+                Duration::from_millis(500)
+            )
+            .await,
+            "click on plain text must not navigate"
+        );
+        // On empty body area (below the listing, y=110): no navigation.
+        assert!(
+            !click_navigates(
+                &cmd_tx,
+                &mut event_rx,
+                500.0,
+                110.0,
+                Duration::from_millis(500)
+            )
+            .await,
+            "click on empty page area must not navigate"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Wait for a `CursorChanged` carrying `want` (Stage 25):
+    /// other events (display lists from hover restyles, late
+    /// titles) are skipped; `false` on timeout.
+    async fn wait_for_cursor_kind(
+        rx: &mut mpsc::Receiver<crate::Message>,
+        want: pluto_ipc::CursorKind,
+        timeout: Duration,
+    ) -> bool {
+        tokio::time::timeout(timeout, async {
+            loop {
+                match next_renderer_event(rx).await {
+                    Some(RendererToBrowser::CursorChanged { kind }) if kind == want => {
+                        return true;
+                    }
+                    Some(_) => continue,
+                    None => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Stage 25 input-fix round: a pointer move reports the
+    /// cursor shape for what's under the pointer — a hand over a
+    /// link, an I-beam over text, the default arrow over empty
+    /// page area — and reports nothing when the shape does not
+    /// change (the worker dedups on its last-sent kind).
+    #[tokio::test]
+    async fn worker_pointer_move_reports_cursor_kind() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_listing(listener));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let listing = format!("http://127.0.0.1:{}/", addr.port());
+        commit_and_wait(&cmd_tx, &mut event_rx, &listing).await;
+        // Over the link text: the pointing hand.
+        send_move(&cmd_tx, 130.0, 89.0);
+        assert!(
+            wait_for_cursor_kind(
+                &mut event_rx,
+                pluto_ipc::CursorKind::Pointer,
+                Duration::from_secs(10)
+            )
+            .await,
+            "move over the link must report Pointer"
+        );
+        // Over the heading text: the I-beam.
+        send_move(&cmd_tx, 100.0, 30.0);
+        assert!(
+            wait_for_cursor_kind(
+                &mut event_rx,
+                pluto_ipc::CursorKind::Text,
+                Duration::from_secs(10)
+            )
+            .await,
+            "move over plain text must report Text"
+        );
+        // Over empty body area: the default arrow.
+        send_move(&cmd_tx, 500.0, 110.0);
+        assert!(
+            wait_for_cursor_kind(
+                &mut event_rx,
+                pluto_ipc::CursorKind::Default,
+                Duration::from_secs(10)
+            )
+            .await,
+            "move over empty page area must report Default"
+        );
+        // A second move over the same empty area: no shape
+        // change, so no `CursorChanged` at all.
+        send_move(&cmd_tx, 510.0, 110.0);
+        assert!(
+            !wait_for_cursor_kind(
+                &mut event_rx,
+                pluto_ipc::CursorKind::Default,
+                Duration::from_secs(3)
+            )
+            .await,
+            "unchanged cursor shape must not re-report"
         );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
@@ -11595,6 +11986,102 @@ mod tests {
                 DisplayItem::Caret { .. }
             )),
             "caret bar is painted while focused"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Stage 25 (caret round): typing into a text control puts
+    /// the caret at the END of the shaped text — not at the old
+    /// left-edge + 7px-per-char guess. On Joel's box the typed
+    /// text painted centered (the `<center>` inheritance bug)
+    /// with the caret pinned left; the UA fix left-aligns the
+    /// text and this test pins the caret to the glyphs: after
+    /// "gdfgdggdgg" the caret x sits one advance past the last
+    /// glyph, well past the 10 * 7px guess.
+    #[tokio::test]
+    async fn worker_typing_caret_tracks_shaped_text() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><input id=\"q\"></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        // No glyphs on the empty page (the input is empty).
+        assert_eq!(load_and_count(&cmd_tx, &mut event_rx, url).await, 0);
+        let no_modifiers = pluto_ipc::Modifiers::default();
+        // Tab focuses the input; type "gdfgdggdgg" (press + release each).
+        send_key(&cmd_tx, "Tab", "Tab", no_modifiers);
+        for (key, code) in [
+            ("g", "KeyG"),
+            ("d", "KeyD"),
+            ("f", "KeyF"),
+            ("g", "KeyG"),
+            ("d", "KeyD"),
+            ("g", "KeyG"),
+            ("d", "KeyD"),
+            ("g", "KeyG"),
+            ("g", "KeyG"),
+            ("g", "KeyG"),
+        ] {
+            send_key(&cmd_tx, key, code, no_modifiers);
+            send_key_release(&cmd_tx, key, code, no_modifiers);
+        }
+        // 10 glyphs + a caret bar painted (blink just restarted,
+        // so it is on).
+        let list = wait_for_list(&mut event_rx, Duration::from_secs(5), |list| {
+            glyph_count(list) == 10
+                && list
+                    .0
+                    .iter()
+                    .any(|item| matches!(item, DisplayItem::Caret { .. }))
+        })
+        .await
+        .expect("typing did not paint 10 glyphs + caret");
+        // Every glyph in the list is the input's value (the page
+        // has no other text): the caret must sit one advance past
+        // the last glyph — past the left + 2 + 10 * 7 guess by a
+        // clear margin, and not wildly past the text.
+        let mut xs: Vec<f32> = list
+            .0
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyphs { glyphs, .. } => Some(glyphs.iter().map(|g| g.x)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(xs.len(), 10, "one glyph per typed char");
+        let caret_x = list
+            .0
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Caret { x, .. } => Some(*x),
+                _ => None,
+            })
+            .expect("caret bar in the list");
+        let last_x = xs[9];
+        assert!(
+            caret_x > last_x,
+            "caret {caret_x} must sit past the last glyph {last_x}"
+        );
+        assert!(
+            caret_x - last_x < 20.0,
+            "caret {caret_x} must sit ~one advance past the last glyph {last_x}"
+        );
+        // The old guess: first glyph x (= box left + 2) + 10 * 7.
+        let guess = xs[0] + 10.0 * 7.0;
+        assert!(
+            caret_x > guess + 5.0,
+            "caret {caret_x} must beat the 7px guess {guess}"
         );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)

@@ -296,6 +296,13 @@ struct Tab {
     /// Reload may navigate this tab; other navigations are
     /// blocked with a status message until the user reloads.
     dead: bool,
+    /// The cursor shape the worker last asked for (Stage 25):
+    /// the page's shape under the pointer — `Default` (arrow)
+    /// until the first `CursorChanged` arrives. The viewport
+    /// reads it on every `view()` and mirrors it through
+    /// `mouse_interaction`. Reset on `DidCommit` (a new
+    /// document has no hover yet).
+    cursor_kind: pluto_ipc::CursorKind,
 }
 
 impl Tab {
@@ -339,6 +346,7 @@ impl Tab {
             crash_times: Vec::new(),
             crash_reason: String::new(),
             dead: false,
+            cursor_kind: pluto_ipc::CursorKind::Default,
         }
     }
 
@@ -5327,6 +5335,12 @@ impl Application for PlutoBrowser {
                         // early return below — the crash page is
                         // a new document too.
                         self.clear_inspector(tab_index);
+                        // Stage 25: a commit is a new document —
+                        // the old page's cursor shape is stale.
+                        // Reset here, before the `about:crashed`
+                        // early return below, so the crash page
+                        // resets it too.
+                        self.tabs[tab_index].cursor_kind = pluto_ipc::CursorKind::Default;
                         if self.devtools_panel.is_some() {
                             self.request_inspector_root(tab_index);
                         }
@@ -5407,6 +5421,19 @@ impl Application for PlutoBrowser {
                         if is_active {
                             self.sync_window_title();
                         }
+                    }
+                    RendererToBrowser::CursorChanged { kind } => {
+                        // Stage 25: the worker's cursor shape for
+                        // the page under the pointer — stored on
+                        // the tab, so the viewport mirrors it on
+                        // the next `view()` (iced re-queries
+                        // `mouse_interaction` every update cycle).
+                        // The worker only sends on change, so this
+                        // is one store per shape change, not per
+                        // mouse move. No redraw is forced: the
+                        // viewport is rebuilt on every `view()`
+                        // anyway.
+                        self.tabs[tab_index].cursor_kind = kind;
                     }
                     RendererToBrowser::SubmitDisplayList {
                         epoch,
@@ -7273,6 +7300,14 @@ impl Application for PlutoBrowser {
                 resources: Arc::clone(&active.resources),
                 scroll: active.compositor.scroll(),
                 video_dirty: Arc::clone(&active.video_dirty),
+                // Stage 25: the worker's cursor shape for the
+                // page under the pointer — the viewport mirrors
+                // it through `mouse_interaction`.
+                cursor: match active.cursor_kind {
+                    pluto_ipc::CursorKind::Default => cosmic::iced::mouse::Interaction::None,
+                    pluto_ipc::CursorKind::Pointer => cosmic::iced::mouse::Interaction::Pointer,
+                    pluto_ipc::CursorKind::Text => cosmic::iced::mouse::Interaction::Text,
+                },
             })
             .width(Length::Fill)
             .height(Length::Fill)
@@ -8113,6 +8148,37 @@ mod tests {
             },
         ));
         assert_eq!(app.active().console_lines.len(), CONSOLE_LINES_CAP);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn cursor_changed_stores_kind_and_commit_resets_it() {
+        // Stage 25: a `CursorChanged` from the worker lands on
+        // the tab (the viewport mirrors it on the next `view()`),
+        // and a `DidCommit` resets it — a new document has no
+        // hover yet, so a stale hand must not survive a
+        // navigation.
+        let (dir, home, mut app) = test_shell("cursor-changed");
+        let tab_id = app.active().id;
+        assert_eq!(app.active().cursor_kind, pluto_ipc::CursorKind::Default);
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::CursorChanged {
+                kind: pluto_ipc::CursorKind::Pointer,
+            },
+        ));
+        assert_eq!(app.active().cursor_kind, pluto_ipc::CursorKind::Pointer);
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DidCommit {
+                url: "http://example.com/".to_string(),
+                status: "200 OK".to_string(),
+                replace: false,
+                epoch: 1,
+            },
+        ));
+        assert_eq!(app.active().cursor_kind, pluto_ipc::CursorKind::Default);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -9942,9 +10008,9 @@ mod tests {
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
         assert!(version.output.contains("0.1.0"));
-        // The IPC protocol version (Stage 23 bumped it 16 -> 17:
-        // DidCommit + TitleChanged gain the navigation epoch).
-        assert!(version.output.contains("17"));
+        // The IPC protocol version (Stage 25 bumped it 17 -> 18:
+        // RendererToBrowser gains CursorChanged + CursorKind).
+        assert!(version.output.contains("18"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
