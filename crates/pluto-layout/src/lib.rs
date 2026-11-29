@@ -9169,6 +9169,46 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("two")));
     }
 
+    #[test]
+    fn noscript_raw_text_never_paints_with_scripting_on() {
+        // Google search on-box 2026-11-29: the results page opens
+        // with a <noscript> block whose raw text is the enable-JS
+        // fallback markup (`<style>table,div,span,p{display:none}
+        // </style><meta ... refresh><div>Please click here ...`).
+        // Scripting is always on in Pluto, so the tokenizer keeps
+        // that markup as one raw-text child of <noscript> — and the
+        // element must never produce a box. Before the fix the UA
+        // sheet hid head/title/style/script/meta/link/base but NOT
+        // noscript, so all ~265 fallback chars painted as the
+        // page's only visible content.
+        let dom = parse_html(
+            r#"<!doctype html><html lang="en"><head><title>Google Search</title><style>body{background-color:#fff}</style></head><body><noscript><style>table,div,span,p{display:none}</style><meta content="0;url=/httpservice/retry/enablejs?sei=x" http-equiv="refresh"><div style="display:block">Please click <a href="/httpservice/retry/enablejs?sei=x">here</a> if you are not redirected within a few seconds.</div></noscript><p>real results</p></body></html>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let texts: Vec<String> = tree
+            .boxes
+            .iter()
+            .filter_map(|b| b.text.as_ref())
+            .flat_map(|t| t.spans.iter().map(|s| s.text.clone()))
+            .collect();
+        let all = texts.join("");
+        assert!(
+            !all.contains("Please click"),
+            "noscript fallback text painted: {all:?}"
+        );
+        assert!(
+            !all.contains("display:none"),
+            "noscript <style> text painted: {all:?}"
+        );
+        assert!(
+            !all.contains("<style>"),
+            "noscript markup painted as text: {all:?}"
+        );
+        assert!(all.contains("real results"), "real content missing: {all:?}");
+    }
+
     fn id_of_class(tree: &LayoutTree, dom: &Dom, class: &str) -> DomId {
         tree.boxes
             .iter()

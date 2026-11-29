@@ -1469,6 +1469,43 @@ test itself is untouched. The CI run itself is the
 regression check — no test can deterministically observe a
 race that didn't happen.
 
+**Google search noscript paint — done 2026-11-29, verified
+in the sandbox, NOT yet pushed:** after hitting Enter on a
+Google search, Joel's box showed the results page's leading
+`<noscript>` block as raw visible markup (`<style>table,div,
+span,p{display:none}</style><meta ... refresh><div>Please
+click here ...`) instead of rendering. Root cause was the UA
+sheet: it hid `head, title, style, script, meta, link, base`
+but NOT `noscript`. With scripting on (always, in Pluto) the
+tokenizer keeps noscript contents as one raw-text node, and
+nothing suppressed the element — so all ~265 fallback chars
+painted as the page's only visible content (repro tests fail
+with exactly that string before the fix). Fix is one rule in
+`crates/pluto-css/src/lib.rs` (`UA_CSS`: `noscript` joins the
+`display: none` list) + two regression tests
+(`noscript_raw_text_never_paints_with_scripting_on` in
+pluto-layout, `worker_google_search_noscript_text_does_not_paint`
+in pluto-browser). Caveat: the rule assumes scripting on — if a
+JS-off mode ever lands it must go with it, since scripting-off
+noscript contents are real elements that must render.
+**Honest remainder:** hiding the block does NOT make search
+results appear — the live results page is JS-rendered (zero
+server-rendered result links; five inline scripts, no `src`).
+A headless probe of the real saved search page paints 9 glyphs
+and stays there after 10 s, with zero console lines and no JS
+errors at all: the scripts run silently and render nothing.
+That silent JS-rendering gap is the next milestone, not this
+fix — and it throws no error to chase. Also still open from
+this screenshot: `<meta http-equiv="refresh">` is not
+implemented anywhere in Pluto (the meta here sits inside
+noscript so it is inert either way), and `LoadFailed` carries
+no epoch, so a stale failure can overwrite the status bar
+after a later commit (the `blocked_by_filter: EasyList:114:
+ /a/?ad=` line in the screenshot is a main-frame navigation
+failure, but the blocked URL itself is not in the screenshot
+and not in the page HTML — it needs Joel's console/network
+panel to identify).
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,

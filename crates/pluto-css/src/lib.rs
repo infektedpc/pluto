@@ -3016,10 +3016,17 @@ struct RuleCtx {
 /// follow the usual UA defaults: body margin 8px, `h1` 2em bold with
 /// 0.67em margins, `p`/`ul` 1em vertical margins, `ul` disc with
 /// 40px left padding, links `#0000EE` underlined, `head`/`title`/
-/// `style`/`script`/`meta`/`link`/`base` hidden, table/form defaults.
+/// `style`/`script`/`meta`/`link`/`base`/`noscript` hidden,
+/// table/form defaults.
 pub const UA_CSS: &str = r#"
 html { display: block; }
-head, title, style, script, meta, link, base { display: none; }
+/* Google search on-box 2026-11-29: with scripting on (always, in
+   Pluto) a <noscript> block's contents are one raw-text node, and
+   every real browser hides the element — without this its ~265
+   fallback chars painted as the page's only visible content. If a
+   JS-off mode ever lands, this rule must go with it: scripting-off
+   noscript contents are real elements and must render. */
+head, title, style, script, meta, link, base, noscript { display: none; }
 body { display: block; margin: 8px; }
 div, section, article, header, footer, nav, main, aside, figure, figcaption, blockquote, pre, hr, form, fieldset, address, dl, dt, dd, details, summary { display: block; }
 span, a, b, i, em, strong, small, code, sub, sup, u, s, mark, abbr, cite, q, time, kbd, samp, var, bdi, bdo, data, wbr, label, output { display: inline; }

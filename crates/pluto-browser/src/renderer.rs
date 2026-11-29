@@ -9941,6 +9941,40 @@ mod tests {
     }
 
 
+    /// Google search on-box 2026-11-29: after hitting Enter the
+    /// results page's leading `<noscript>` block painted as raw
+    /// markup text (`<style>table,div,span,p{display:none}</style>
+    /// <meta ... refresh><div>Please click here ...`) instead of
+    /// rendering. The block is raw text while scripting is on, so
+    /// with the UA sheet hiding `<noscript>` only the real content
+    /// paints: "real results" is 11-12 glyphs (space may not shape
+    /// to a glyph); the ~265 fallback chars must never reach the
+    /// display list. Serves the minimal page shape, not the live
+    /// 94 KB Google page (whose results are JS-rendered).
+    #[tokio::test]
+    async fn worker_google_search_noscript_text_does_not_paint() {
+        let page = "<!doctype html><html lang=\"en\"><head><title>Google Search</title><style>body{background-color:#fff}</style></head><body><noscript><style>table,div,span,p{display:none}</style><meta content=\"0;url=/httpservice/retry/enablejs?sei=x\" http-equiv=\"refresh\"><div style=\"display:block\">Please click <a href=\"/httpservice/retry/enablejs?sei=x\">here</a> if you are not redirected within a few seconds.</div></noscript><p>real results</p></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let count = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        assert!(
+            count > 0 && count < 50,
+            "expected only 'real results' to paint, got {count} glyphs"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
     /// The REAL google.com page (fixture `/tmp/google.html`,
     /// captured 2026-11-28; skipped when absent): click the
     /// search textarea and type. The textarea is located through
