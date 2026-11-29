@@ -1068,6 +1068,186 @@ envelope answers on its channel) + 8 cli-core tests
 (parser, completion, `archive` is not a command);
 gate 1253, clippy clean across the workspace.
 
+**Stage 22 (M10 Rec 1, security verification pass) — done
+2026-11-28:** no protocol change — protocol stays 16. The
+three Rec 1 items, verified rather than built: (1) the CORS
+preflight fires on live traffic — the stale comment at
+`service.rs:765` ("a preflight never fires on live traffic
+yet") is fixed, and a live-traffic test proves it end to end
+(a recording server sees OPTIONS then PUT, and the second
+identical fetch reuses the cached preflight, Max-Age 60).
+The test caught a real wire bug on its first run: the
+preflight classified the script-declared method, but the
+wire always sent GET (the server saw OPTIONS then GET, and
+the response check failed on the 404). `execute_fetch` now
+sends the script-declared method for CORS fetches
+(`request.method`, parsed — an unparseable method fails the
+fetch instead of silently becoming GET); other modes stay
+GET by construction, and the redirect hop logic already
+handled non-GET initials (301/302 POST→GET, 303
+non-GET/HEAD→GET). (2) CSP `Violation` records reach the
+console: the fetch gate records enforce + report-only
+violations into a per-scheduler sink
+(`Scheduler::csp_violations`, keyed by `tab_id`),
+`Violation::console_line()` formats them (`error` /
+"Refused to load…" for enforce, `warn` / "would violate…"
+for report-only), and both drains route them into the
+per-tab console (the M9 stage 1 drain, capped at 1,000
+lines): the shell drains the broker's shared loader on
+every `RendererEvent`, and the tab thread drains its own
+loader once per tick in in-process mode only
+(`broker_handle.is_none()` — the two drains never
+double-report). Enforcement itself is unchanged. (3)
+`Blocker::refresh` has production callers at last: the
+broker-mode twin of the in-process refresh in `tab_main`
+(load a fresh copy from the profile dir, refresh, swap
+behind the lock) lives as `broker::refresh_blocker`, run
+as a background task at startup (batched with the theme
+task, outcome as `BlockerRefreshDone`, logged) and on
+demand as `blocker refresh` in the terminal / external
+`pluto` binary (new `BlockerAction::Refresh` in
+`pluto-cli-core`; the answer is "refreshing…" and the
+per-list summary — `RefreshOutcome::summary()`, e.g.
+`EasyList: updated; EasyPrivacy: skipped (recent)` —
+lands in the log and the terminal panel when it
+completes; the socket answers synchronously, so an
+external binary gets the "refreshing…" line and the
+result in the log). The freshness gate (~4 h) still
+applies — there is no force flag. `RefreshOutcome` is
+re-exported from `pluto-net`. **Interim choices:** the
+shell drain rides `RendererEvent` (no new IPC variant, no
+new subscription — a violation surfaces within a tick of
+the refused fetch); the document URL on a violation is
+`request.top_level_site` (the request carries no full
+document URL — the origin, not the page URL); the broker
+owns the only refresh in broker mode, the tab thread only
+in in-process mode. **Honest limits:** proven in the
+sandbox by tests (live local servers, real fetches through
+the broker and the tab thread), NOT yet on Joel's box — a
+real CSP violation on a live page, and a real refresh
+against the EasyList servers, are still owed on-box; the
+inline CSP checks (`eval_allowed`,
+`inline_script_allowed` in `js_host.rs`) still return a
+bare bool and produce no `Violation` records — wiring
+them is Rec 2, not this slice; meta CSP, report sending,
+and the sandbox directive are untouched (Rec 2); the
+broker's scheduler — and therefore its CSP policy
+container — is still shared across tabs (a pre-existing
+design wart; violation routing by per-request `tab_id` is
+correct regardless). **Tests:** 7 new (preflight
+live-traffic + cached-preflight reuse; CSP enforce +
+report-only recording; broker drain with tab id +
+sink-emptying; shell CSP console line end to end; terminal
+`blocker refresh` + both `BlockerRefreshDone` shapes;
+in-process tab-thread drain end to end); gate 1259
+passed / 2 failed out of 1261 — the two failures are NOT
+Rec 1 regressions: the known flaky pluto-media clock test
+(passes alone on rerun) and the temporary live-Google
+probe (`probe_live_google_searchbox`, which panics by
+design after dumping events and is deleted when the
+Google diagnosis lands — it was added by the diagnosis
+work, not this slice); clippy clean across the workspace.
+
+**Stage 23 (Google fix round — search box, borders, title,
+wraps) — done 2026-11-28, verified in the sandbox, NOT yet
+pushed (push waits for Joel's word; on-box proof owed):**
+Joel reported on 2026-11-28 that the 7f386144 dots +
+untypeable-search fix did NOT hold on his box: google.com
+rendered with the logo but the search box ABSENT, "Google
+Search / I'm Feeling Lucky" as bare text, the tab still
+saying "Example Domain", mid-word wraps ("Image/s"), and
+"Sign in" off-center in its button. Diagnosis (read-only,
+same day) confirmed all five 7f386144 fixes present in the
+pushed head and named four root causes; this round fixes
+all four. (1) **Shadow cutoff:** nothing after the first
+`BoxShadow` painted on-box. No smoking gun in the shader
+math (erf closed-form is NaN-safe), the run machinery, or
+the vertex layout; one plausible mechanism is an
+out-of-range draw aborting the render pass mid-way, with
+the frame then sticking because the next identical frame
+is clean-skipped (`last_prepared` identity check). The
+round makes the shadow a self-contained draw and adds
+diagnostics instead of claiming a root cause: an
+`on_uncaptured_error` handler (always on, fires only on a
+real wgpu error), per-run tracing + a prepare summary
+behind `PLUTO_PAINT_DEBUG=1`, and end-of-`prepare` range
+validation that loudly logs and clamps any run whose
+range exceeds its buffer instead of submitting it.
+`fixtures/box-shadow-probe.html` is the minimal in-repo
+test page Joel opens on his box (Google-like shadowed
+search box, then "AI Mode" text, a second shadowed card,
+and a blue-bordered box — everything after the shadow
+must paint). (2) **Borders (the certain fix):** Pluto
+painted NO borders at all, so even a working render was
+nearly invisible. `pluto-css` now parses `border`,
+`border-width/style/color`, and the four `border-<side>`
+shorthands (`Value::Border` etc.; thin/medium/thick =
+1/3/5px; missing width → medium, missing style → none;
+`currentcolor` = current color; per-side styles/colors
+differing are dropped — v1 is uniform-only);
+`ComputedStyle.border` flows into taffy (`to_taffy_style`)
+and the inspector; `DisplayItem::Border` (outer-minus-
+inner ring, honoring radius, 30 floats = 120 bytes per
+vertex) is emitted after the background, and the renderer
+draws it with its own SDF pipeline (one self-contained
+draw, like the shadow). This activates the UA rules
+`input { border: 1px solid }` etc. — inputs grow 2px per
+dimension under content-box sizing. (3) **Title:**
+`start_navigation_with_body` reset `last_title` but not
+`state.document`, so a layout during the stalled first
+fetch re-read the OLD document's title. The worker now
+carries `document_epoch: Option<u64>` — cleared at
+navigation start, set where documents are installed in
+`handle_nav_outcome` — and the title read in
+`layout_and_submit` only trusts a document whose epoch
+matches `nav_epoch` (else the title is "" and nothing
+emits). `TitleChanged` and `DidCommit` both carry the
+worker's `epoch` (protocol 16 → 17 — the bump is forced:
+both messages changed shape); the shell keeps
+`nav_epoch`/`title_epoch` per tab, drops a `TitleChanged`
+whose epoch is older than the tab's navigation, and only
+lets `DidCommit` clobber the title with the URL when no
+title for that epoch has arrived. (4) **"Sign in":** an
+inline-block holding only text has NO separate anonymous
+text leaf — Taffy's `compute_child_layout` uses the
+measure function's returned size DIRECTLY as the node's
+border-box size (it adds no padding, unlike
+`compute_leaf_layout`), and Pluto's `measure_text`
+returned the CONTENT size only, so the `<a>` collapsed
+to 46×20 (padding only) with glyphs at the border-box
+origin. `measure_text` now takes the resolved
+padding+border sums and returns the BORDER-BOX size
+(known width stays border-box, definite space is
+border-box space, Min/MaxContent add padding); `shape_leaf`
+shapes at the content width and offsets glyph origins by
+border + padding (content-box origin). (5) **Wraps:**
+`shape_leaf` mirrors the measure path's 0.5px tolerance
+(`set_size(Some(content_w + 0.5), None)`) and sets
+`Wrap::Word` (overlong words overflow instead of
+splitting mid-word), `Wrap::None` for `nowrap`/`pre`.
+**Joel's correction, 2026-11-28 22:40: this is Pluto's
+shadow pipeline/submit bug, NOT a Haswell limitation —
+never frame it as hardware.** The no-copy rule was
+RELAXED the same evening (Joel 22:44): small snippets
+from Chromium/Firefox/WebKit are OK when needed to get
+something working, minimal reliance, prefer original
+code. **Cleanup:** the temporary
+`probe_live_google_searchbox` test is deleted in this
+round. **Tests:** 9 new (sign-in content-box origin; CSS border
+shorthand + longhands; layout border-in-box + UA input 1px;
+border vertices transform/opacity + degenerate inner;
+builder border ring + paint order; border prepare run;
+post-shadow prepare — refactored to share a `test_device`
+helper; worker stale-title stall test — verified to FAIL
+with the document-epoch gate disabled, so it genuinely
+catches the bug). **Honest limits:** proven in the
+sandbox only — the shadow cutoff, border visibility,
+title, and wraps all still need Joel's on-box proof with
+`fixtures/box-shadow-probe.html` (serve it with
+`python3 -m http.server 8000` from `fixtures/`, then
+open `http://127.0.0.1:8000/box-shadow-probe.html` —
+`file:` URLs are disallowed in the address bar).
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,

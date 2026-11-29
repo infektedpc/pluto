@@ -211,6 +211,18 @@ struct Tab {
     /// a link click — so the shell learns the new epoch from
     /// the answer, never from its own sends alone).
     inspector_epoch: u64,
+    /// The navigation epoch the tab's current document
+    /// belongs to (Google hunt 2026-11-28): adopted from
+    /// `DidCommit`. A `TitleChanged` whose epoch is older than
+    /// this is stale and dropped.
+    nav_epoch: u64,
+    /// The navigation epoch the tab's current title belongs
+    /// to (Google hunt 2026-11-28): set when a `TitleChanged`
+    /// for that epoch is accepted. `DidCommit` only clobbers
+    /// the title with the URL when no title for its epoch has
+    /// arrived yet — otherwise the commit would overwrite a
+    /// good title with the URL.
+    title_epoch: u64,
     /// The inspector's lazily loaded tree (Stage 18): the node
     /// asked for (`None` = root) → its children, one query per
     /// expansion. Only ever the current document's nodes —
@@ -282,6 +294,8 @@ impl Tab {
             progress: None,
             console_lines: Vec::new(),
             inspector_epoch: 0,
+            nav_epoch: 0,
+            title_epoch: 0,
             inspector_children: std::collections::HashMap::new(),
             inspector_expanded: HashSet::new(),
             inspector_selected: None,
@@ -986,6 +1000,14 @@ pub enum Message {
     /// events were already forwarded to the tab as they arrived;
     /// this is just the task's completion signal (no-op).
     BrokerServeDone,
+    /// A tracker-list refresh finished (M10 Rec 1): the startup
+    /// background refresh, or the `blocker refresh` terminal
+    /// command. `None` means there was no profile list dir to
+    /// refresh from; `Some` carries the per-list outcome whose
+    /// `summary()` is the terminal / log line. The lists are
+    /// already swapped in by the time this arrives — this only
+    /// reports.
+    BlockerRefreshDone(Option<pluto_net::RefreshOutcome>),
     /// A WebSocket pump finished (Stage 16 Phase 3, Rec 11 —
     /// finisher): the `socket_id`'s entry is removed from its
     /// tab's pump map. The pump's events were already forwarded
@@ -4876,7 +4898,27 @@ impl Application for PlutoBrowser {
             ThemePref::Light => cosmic::command::set_theme(cosmic::Theme::light()),
             ThemePref::Dark => cosmic::command::set_theme(cosmic::Theme::dark()),
         };
-        (app, theme_task)
+        // M10 Rec 1: the tracker lists refresh in the
+        // background at startup — the broker-mode twin of the
+        // in-process refresh in `tab_main` (which is skipped in
+        // broker mode, so without this the lists would load once
+        // and never update). The freshness gate inside
+        // `Blocker::refresh` (~4 h) makes this a no-op when the
+        // lists are fresh; the outcome lands as a
+        // `BlockerRefreshDone` message (logged, not shown — a
+        // startup refresh is housekeeping). The loader is cloned
+        // out of the broker before `app` moves it in — the task
+        // owns its own Arc.
+        let broker_loader = Arc::clone(app.broker.loader());
+        let refresh_task = Task::perform(
+            async move {
+                Message::BlockerRefreshDone(
+                    crate::broker::refresh_blocker(&broker_loader).await,
+                )
+            },
+            cosmic::Action::App,
+        );
+        (app, Task::batch(vec![theme_task, refresh_task]))
     }
 
     /// The OS theme mode changed (M6 Phase 3, Rec 12): libcosmic
@@ -5147,8 +5189,30 @@ impl Application for PlutoBrowser {
                     return Task::none();
                 };
                 let is_active = tab_index == self.active_tab;
+                // M10 Rec 1: CSP violations the shared loader
+                // recorded since the last event — route each into
+                // its own tab's console (a violation for a closed
+                // tab is dropped, like any event for a closed
+                // tab). The drain runs on every renderer event so
+                // a violation surfaces within a tick of the
+                // refused fetch, with no new IPC variant and no
+                // new subscription — the broker is the shared
+                // loader, and the shell already owns it. In
+                // broker mode (the default) the loader did the
+                // fetching, so this is where violations land; in
+                // in-process mode the broker's loader never
+                // fetches and the sink stays empty — the tab
+                // thread drains its own loader on its tick
+                // (`renderer.rs`).
+                for (violation_tab_id, violation) in self.broker.drain_csp_violations() {
+                    let Some(violation_tab_index) = self.tab_index(violation_tab_id) else {
+                        continue;
+                    };
+                    self.tabs[violation_tab_index]
+                        .push_console_lines(vec![violation.console_line()]);
+                }
                 match event {
-                    RendererToBrowser::DidCommit { url, status, replace } => {
+                    RendererToBrowser::DidCommit { url, status, replace, epoch } => {
                         eprintln!("[pluto] page loaded: {url}");
                         // Stage 18 (M9 stage 3): a commit is a
                         // new document — the inspector's tree,
@@ -5177,7 +5241,15 @@ impl Application for PlutoBrowser {
                         let tab = &mut self.tabs[tab_index];
                         tab.active_url = url.clone();
                         tab.url_input = url.clone();
-                        tab.title = url.clone();
+                        // Google hunt 2026-11-28: this commit
+                        // belongs to `epoch`. Only clobber the
+                        // title with the URL when no title for
+                        // this epoch has arrived yet — a title
+                        // read at commit time beats the URL.
+                        tab.nav_epoch = epoch;
+                        if tab.title_epoch != epoch {
+                            tab.title = url.clone();
+                        }
                         tab.status = status;
                         tab.progress = None;
                         tab.crashed = false;
@@ -5475,12 +5547,21 @@ impl Application for PlutoBrowser {
                             );
                         }
                     }
-                    RendererToBrowser::TitleChanged { title } => {
+                    RendererToBrowser::TitleChanged { title, epoch } => {
                         // Stage 11 Rec 8: the tab's title, shown
                         // in the tab strip — and the window title,
                         // when this is the active tab.
+                        // Google hunt 2026-11-28: a title whose
+                        // epoch is older than the tab's current
+                        // navigation is stale (a layout during a
+                        // stalled fetch re-reading the previous
+                        // page) and is dropped.
                         let tab = &mut self.tabs[tab_index];
+                        if epoch < tab.nav_epoch {
+                            return Task::none();
+                        }
                         tab.title = title;
+                        tab.title_epoch = epoch;
                         if is_active {
                             self.sync_window_title();
                         }
@@ -5927,6 +6008,43 @@ impl Application for PlutoBrowser {
                 }
             }
             Message::BrokerServeDone => {}
+            Message::BlockerRefreshDone(outcome) => {
+                // M10 Rec 1: the lists are already swapped in —
+                // this only reports. Always a log line; if the
+                // terminal panel happens to be open, the summary
+                // lands there too (the in-app command's
+                // "refreshing…" was printed when it ran, so this
+                // is its answer; a startup refresh is just
+                // housekeeping in the log).
+                match outcome {
+                    Some(outcome) => {
+                        let summary = outcome.summary();
+                        if summary.is_empty() {
+                            eprintln!("[pluto] blocker refresh: no lists configured");
+                        } else {
+                            eprintln!("[pluto] blocker refresh: {summary}");
+                        }
+                        if let Some(panel) = self.devtools_panel.as_mut() {
+                            panel.push_terminal_lines(&format!(
+                                "blocker refresh: {}",
+                                if summary.is_empty() {
+                                    "no lists configured".to_string()
+                                } else {
+                                    summary
+                                }
+                            ));
+                        }
+                    }
+                    None => {
+                        eprintln!("[pluto] blocker refresh: no profile list dir");
+                        if let Some(panel) = self.devtools_panel.as_mut() {
+                            panel.push_terminal_lines(
+                                "blocker refresh: no profile list dir",
+                            );
+                        }
+                    }
+                }
+            }
             Message::WebSocketDone(socket_id) => {
                 // The pump is gone: drop its command sender from
                 // whichever tab held it (a closed tab's map is
@@ -7887,6 +8005,125 @@ mod tests {
         restore_test_home(home);
     }
 
+    /// Local server for the CSP console test (M10 Rec 1):
+    /// `/csp-doc` answers with a policy forbidding every image;
+    /// every other path answers the plain hello.
+    async fn csp_local_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let response = if path == "/csp-doc" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: img-src 'none'\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndoc"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{}/", addr.port())
+    }
+
+    #[tokio::test]
+    async fn csp_violation_surfaces_in_tab_console() {
+        // M10 Rec 1: a CSP refusal on the shared loader drains
+        // into the tab's console on the next renderer event —
+        // the developer sees `CSP: Refused to load …` in the
+        // DevTools console, at error level, with the directive
+        // named. The fetch runs through the shell's own broker
+        // (the production path), not a seeded sink.
+        let (dir, home, mut app) = test_shell("csp-console");
+        let tab_id = app.active().id;
+        let base = csp_local_server().await;
+        // Document with `img-src 'none'`.
+        let doc =
+            pluto_ipc::ResourceRequest::navigate(1, tab_id, 0, &format!("{base}csp-doc"));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let serve = app.broker.serve(doc, tx);
+        let drain = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                if matches!(
+                    event,
+                    pluto_ipc::ResourceEvent::Done { .. }
+                        | pluto_ipc::ResourceEvent::Error { .. }
+                        | pluto_ipc::ResourceEvent::Cancelled { .. }
+                ) {
+                    break;
+                }
+            }
+        });
+        serve.await;
+        let _ = drain.await;
+        // The image fetch is refused by the policy (a classic
+        // subresource: NoCors, like the real renderer sends).
+        let mut img =
+            pluto_ipc::ResourceRequest::navigate(2, tab_id, 0, &format!("{base}ok"));
+        img.destination = Destination::Image;
+        img.mode = pluto_ipc::RequestMode::NoCors;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let serve = app.broker.serve(img, tx);
+        let drain = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                if matches!(
+                    event,
+                    pluto_ipc::ResourceEvent::Done { .. }
+                        | pluto_ipc::ResourceEvent::Error { .. }
+                        | pluto_ipc::ResourceEvent::Cancelled { .. }
+                ) {
+                    break;
+                }
+            }
+        });
+        serve.await;
+        let _ = drain.await;
+        // Any renderer event triggers the drain — a console
+        // drain with no lines is the cheapest probe.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::ConsoleLines { lines: vec![] },
+        ));
+        let lines = &app.active().console_lines;
+        assert_eq!(
+            lines.len(),
+            1,
+            "the violation lands as one console line: {lines:?}"
+        );
+        assert_eq!(lines[0].0, "error");
+        assert!(
+            lines[0].1.contains("img-src"),
+            "the line names the directive: {}",
+            lines[0].1
+        );
+        // A second event drains nothing new.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::ConsoleLines { lines: vec![] },
+        ));
+        assert_eq!(app.active().console_lines.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
     #[test]
     fn devtools_repl_submit_echoes_and_clears() {
         // Stage 17 (M9 stages 1–2): submitting the REPL echoes
@@ -8313,6 +8550,7 @@ mod tests {
                 url: "https://example.com/".to_string(),
                 status: "OK".to_string(),
                 replace: false,
+                epoch: 1,
             },
         ));
         assert!(app.active().inspector_children.is_empty());
@@ -9509,7 +9747,9 @@ mod tests {
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
         assert!(version.output.contains("0.1.0"));
-        assert!(version.output.contains("16"));
+        // The IPC protocol version (Stage 23 bumped it 16 -> 17:
+        // DidCommit + TitleChanged gain the navigation epoch).
+        assert!(version.output.contains("17"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -9568,6 +9808,74 @@ mod tests {
             .terminal_lines
             .join("\n");
         assert!(lines.contains("Usage:"), "help prints clap usage");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn terminal_blocker_refresh_reports_when_done() {
+        // M10 Rec 1: `blocker refresh` answers "refreshing…"
+        // at once (the fetch is async) and the completion
+        // message prints the per-list summary into the terminal
+        // — here simulated directly, since the test shell never
+        // runs the returned task.
+        let (dir, home, mut app) = test_shell("terminal-blocker");
+        let _ = app.update(Message::ShowDevTools);
+        let _ = app.update(Message::DevToolsView(DevToolsView::Terminal));
+        let _ = app.update(Message::TerminalInputChanged(
+            "blocker refresh".to_string(),
+        ));
+        let _ = app.update(Message::TerminalSubmit);
+        let lines = app
+            .devtools_panel
+            .as_ref()
+            .unwrap()
+            .terminal_lines
+            .join("\n");
+        assert!(lines.contains("$ blocker refresh"), "{lines}");
+        assert!(
+            lines.contains("refreshing tracker lists"),
+            "the async answer, not a result yet: {lines}"
+        );
+        // No profile list dir in the test home.
+        let _ = app.update(Message::BlockerRefreshDone(None));
+        let lines = app
+            .devtools_panel
+            .as_ref()
+            .unwrap()
+            .terminal_lines
+            .join("\n");
+        assert!(
+            lines.contains("blocker refresh: no profile list dir"),
+            "{lines}"
+        );
+        // A real outcome: one list updated, one skipped as
+        // recent — the summary line carries both.
+        let outcome = pluto_net::RefreshOutcome {
+            results: vec![
+                pluto_net::blocker::ListRefresh {
+                    source: pluto_net::blocker::ListSource::EasyList,
+                    status: pluto_net::blocker::RefreshStatus::Updated,
+                    reason: None,
+                },
+                pluto_net::blocker::ListRefresh {
+                    source: pluto_net::blocker::ListSource::EasyPrivacy,
+                    status: pluto_net::blocker::RefreshStatus::SkippedRecent,
+                    reason: None,
+                },
+            ],
+        };
+        let _ = app.update(Message::BlockerRefreshDone(Some(outcome)));
+        let lines = app
+            .devtools_panel
+            .as_ref()
+            .unwrap()
+            .terminal_lines
+            .join("\n");
+        assert!(
+            lines.contains("blocker refresh: EasyList: updated; EasyPrivacy: skipped (recent)"),
+            "{lines}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

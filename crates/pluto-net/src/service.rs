@@ -47,7 +47,7 @@ use crate::cors::{
     redirect_url_has_credentials, run_preflight, strip_request_body_headers,
     strip_sensitive_headers_on_redirect, tainting_for,
 };
-use crate::csp::{PolicySet, directive_for_destination};
+use crate::csp::{PolicySet, Violation, directive_for_destination};
 use crate::decode::Decoder;
 use crate::hsts::HstsStore;
 use crate::https_only::HttpsOnly;
@@ -231,6 +231,13 @@ pub struct Scheduler {
     // loaded from the profile list dir at construction and
     // refreshed in the background by the tab thread.
     blocker: Arc<std::sync::Mutex<Blocker>>,
+    // M10 Rec 1: CSP violations recorded by the fetch gate, per
+    // asking tab — drained by the loader's owner into the tab's
+    // console (the broker in broker mode, the tab thread
+    // in-process). A plain Vec behind a std Mutex: the gate runs
+    // on fetch tasks, the drain runs on the shell / tab thread,
+    // and neither side awaits while holding it.
+    csp_violations: Arc<std::sync::Mutex<Vec<(u64, Violation)>>>,
     // Stage 10 Rec 1: the in-memory partitioned HTTP cache
     // (`cache.rs`), shared across tabs via the `SharedLoader`
     // handle (Stage 11 Rec 5); the key already carries the
@@ -317,6 +324,7 @@ impl Scheduler {
             jar: Arc::clone(&shared.jar),
             csp: Arc::new(std::sync::Mutex::new(PolicySet::new())),
             blocker: Arc::clone(&shared.blocker),
+            csp_violations: Arc::new(std::sync::Mutex::new(Vec::new())),
             cache: Arc::clone(&shared.cache),
         }
     }
@@ -356,6 +364,22 @@ impl Scheduler {
     /// Round 1 basic).
     pub fn blocker(&self) -> Arc<std::sync::Mutex<Blocker>> {
         Arc::clone(&self.blocker)
+    }
+
+    /// CSP violations recorded by the fetch gate (M10 Rec 1):
+    /// `(tab_id, violation)` pairs, oldest first. The drain is
+    /// `ResourceLoader::drain_csp_violations`.
+    pub fn csp_violations(&self) -> Arc<std::sync::Mutex<Vec<(u64, Violation)>>> {
+        Arc::clone(&self.csp_violations)
+    }
+
+    /// Record one CSP violation against the tab that asked (M10
+    /// Rec 1): the fetch gate is the only place `Violation`
+    /// records are produced, and the loader's owner drains them
+    /// into the tab's console (see
+    /// `ResourceLoader::drain_csp_violations`).
+    pub(crate) fn record_csp_violation(&self, tab_id: u64, violation: Violation) {
+        self.csp_violations.lock().unwrap().push((tab_id, violation));
     }
 
     /// The in-memory partitioned HTTP cache for this loader
@@ -739,7 +763,27 @@ pub(crate) fn csp_pre_request_check(
     }
     // `request.origin` is the document origin — the `'self'`
     // against which source expressions match.
-    policies.check(directive, url, &Origin::from_url(&request.origin))
+    let origin = Origin::from_url(&request.origin);
+    // M10 Rec 1: record the violations before deciding — the
+    // enforce one when the fetch is refused, and the report-only
+    // ones either way (they never block, so they are recorded
+    // even when the fetch goes ahead). `document_url` is the
+    // document origin: the request does not carry the full
+    // document URL, so the origin stands in for it.
+    let document_url = request.top_level_site.as_str();
+    let mut allowed = true;
+    if let Some(violation) =
+        policies.check_violation(directive, url, &origin, document_url)
+    {
+        scheduler.record_csp_violation(request.tab_id, violation);
+        allowed = false;
+    }
+    for violation in
+        policies.report_only_violations(directive, url, &origin, document_url)
+    {
+        scheduler.record_csp_violation(request.tab_id, violation);
+    }
+    allowed
 }
 
 /// The CORS pre-request decision (Stage 9 Rec 2): runs before any
@@ -759,14 +803,13 @@ pub(crate) fn csp_pre_request_check(
 ///   (their response handling — including the opaque filter for a
 ///   `no-cors` fetch() — runs after the headers arrive).
 ///
-/// The effective request the wire can express today is method GET
-/// with no script headers (`ResourceRequest` carries neither — the
-/// wire shape is frozen and `PROTOCOL_VERSION` stays 3), which is
-/// always simple: a preflight never fires on live traffic yet.
-/// The classification + preflight path below takes the real method
-/// / headers as inputs, so it starts firing the moment the wire
-/// carries them; the preflight round-trip itself is proven by the
-/// `cors.rs` tests against a local server.
+/// The wire carries the real method and headers
+/// (`ResourceRequest.method` / `.headers`, threaded from
+/// `fetch()` `init` — Stage 9 Rec 2), so a script-set `PUT` /
+/// `Authorization` / `Content-Type: application/json`
+/// classifies as non-simple and fires a preflight on live
+/// traffic; the `service.rs` live-traffic test proves the
+/// OPTIONS round-trip end to end (M10 Rec 1).
 async fn cors_pre_request(
     scheduler: &Arc<Scheduler>,
     request: &ResourceRequest,
@@ -958,11 +1001,10 @@ async fn execute_fetch(
     // per the frozen order (HSTS/mixed → blocker → CSP → CORS →
     // cache → network). The blocker already ran above, so a
     // blocked resource is neither served from cache nor cached.
-    // Only `GET` asks consult the cache (the wire method is
-    // always GET today; `request.method` is the script-declared
-    // method, so a non-GET script fetch must not be served a
-    // cached GET response). A fresh hit is served here and
-    // returns — no network traffic, no re-layout, no style
+    // Only `GET` asks consult the cache (a non-GET script fetch
+    // must not be served a cached GET response — the wire method
+    // is the script-declared method for a CORS fetch, GET
+    // otherwise). A fresh hit is served here and returns — no network traffic, no re-layout, no style
     // re-resolution: the consumer sees the same event shape as
     // a network fetch. A stale entry with a validator becomes
     // the conditional request below; anything else fetches
@@ -999,7 +1041,23 @@ async fn execute_fetch(
             }
         }
     }
-    let mut method = Method::GET;
+    // M10 Rec 1: the wire sends the script-declared method for a
+    // CORS fetch — the preflight classified that method, so the
+    // real request must carry it. Before this fix the wire always
+    // sent GET, which made the preflight fire for a PUT that
+    // never arrived (the live-traffic test proved it: the server
+    // saw OPTIONS then GET). Other modes are GET by construction
+    // (navigations and classic subresources never set a method).
+    // An unparseable method fails the fetch instead of silently
+    // becoming GET — the CORS layer already rejected forbidden
+    // methods, so reaching here with one is a bug, not input.
+    let mut method = if request.mode == RequestMode::Cors {
+        request.method.parse().map_err(|_| {
+            NetError::CorsBlocked(format!("unparseable fetch method: {}", request.method))
+        })?
+    } else {
+        Method::GET
+    };
     // Whether the request body has been dropped by a redirect
     // method conversion (301/302 + POST → GET, 303 + non-GET/HEAD →
     // GET). Once dropped it stays dropped, and the request-body
@@ -2107,6 +2165,15 @@ mod tests {
                             .into(),
                         b"doc".to_vec(),
                     ),
+                    // M10 Rec 1: the same policy, report-only — a
+                    // fetch that would violate it goes ahead, but
+                    // the violation is still recorded.
+                    "/csp-doc-report" => (
+                        "200 OK",
+                        "Content-Type: text/html\r\nContent-Security-Policy-Report-Only: img-src 'none'"
+                            .into(),
+                        b"doc".to_vec(),
+                    ),
                     // A redirect to an explicit target: the test
                     // passes the absolute target URL as
                     // `/redir?to=<url>` so one server can redirect
@@ -2716,6 +2783,107 @@ mod tests {
         );
     }
 
+    /// Local server that records every request method + path, in
+    /// order (M10 Rec 1): the preflight proof needs to see the
+    /// OPTIONS round-trip before the real request. OPTIONS on
+    /// `/api` grants the preflight (PUT + Authorization, Max-Age
+    /// 60); PUT on `/api` answers 200 with the CORS grant.
+    async fn recording_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_task = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = Arc::clone(&seen_task);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = request.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    seen.lock()
+                        .unwrap()
+                        .push(format!("{method} {path}"));
+                    let response = if method == "OPTIONS" && path == "/api" {
+                        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: Authorization\r\nAccess-Control-Max-Age: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if method == "PUT" && path == "/api" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 6\r\nConnection: close\r\n\r\nput-ok"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}/", addr.port()), seen)
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_fires_on_live_cross_origin_fetch() {
+        // M10 Rec 1: the stale comment said a preflight never
+        // fires on live traffic — the wire now carries the real
+        // method + headers, so a script-set PUT with an
+        // Authorization header must send OPTIONS before the PUT,
+        // through the full fetch pipeline (not just the
+        // preflight builder).
+        let (base, seen) = recording_server().await;
+        let sched = scheduler();
+        let url = format!("{base}api");
+        let mut req = cors_request(
+            1,
+            &url,
+            "http://example.com",
+            pluto_ipc::RequestMode::Cors,
+            CredentialsMode::SameOrigin,
+            Destination::Fetch,
+        );
+        req.method = "PUT".to_string();
+        req.headers = vec![("Authorization".to_string(), "Bearer test".to_string())];
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (status, _, body, terminal) = collect(rx).await;
+        assert_eq!(status, 200, "terminal: {terminal:?}");
+        assert_eq!(body, b"put-ok");
+        assert!(terminal.is_none(), "preflighted fetch must succeed: {terminal:?}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["OPTIONS /api".to_string(), "PUT /api".to_string()],
+            "the preflight must fire before the real request"
+        );
+        // The second identical fetch hits the preflight cache
+        // (Max-Age 60): a PUT, no second OPTIONS.
+        let mut req2 = cors_request(
+            2,
+            &url,
+            "http://example.com",
+            pluto_ipc::RequestMode::Cors,
+            CredentialsMode::SameOrigin,
+            Destination::Fetch,
+        );
+        req2.method = "PUT".to_string();
+        req2.headers = vec![("Authorization".to_string(), "Bearer test".to_string())];
+        let rx2 = sched.submit(req2, CancellationToken::new()).await;
+        let (status2, _, body2, terminal2) = collect(rx2).await;
+        assert_eq!(status2, 200);
+        assert_eq!(body2, b"put-ok");
+        assert!(terminal2.is_none());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "OPTIONS /api".to_string(),
+                "PUT /api".to_string(),
+                "PUT /api".to_string(),
+            ],
+            "the second fetch must reuse the cached preflight"
+        );
+    }
+
     #[tokio::test]
     async fn cors_fetch_without_allow_origin_fails() {
         let base = test_server().await;
@@ -3322,6 +3490,100 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body, b"hello");
         assert!(terminal.is_none());
+    }
+
+    #[tokio::test]
+    async fn csp_blocked_fetch_records_violation_in_sink() {
+        // M10 Rec 1: the fetch gate refused the image — the
+        // violation must land in the sink (tab 0 here), not
+        // vanish with the bool.
+        let base = test_server().await;
+        let sched = scheduler();
+        let rx = sched
+            .submit(
+                request(
+                    1,
+                    &format!("{base}csp-doc"),
+                    Destination::Document,
+                    Priority::VeryHigh,
+                ),
+                CancellationToken::new(),
+            )
+            .await;
+        let (status, _, _, terminal) = collect(rx).await;
+        assert_eq!(status, 200);
+        assert!(terminal.is_none());
+        let rx = sched
+            .submit(
+                request(2, &format!("{base}ok"), Destination::Image, Priority::High),
+                CancellationToken::new(),
+            )
+            .await;
+        let (_, _, _, terminal) = collect(rx).await;
+        assert!(terminal.is_some(), "img-src 'none' blocks the image fetch");
+        let violations = sched.csp_violations().lock().unwrap().clone();
+        assert_eq!(violations.len(), 1, "one violation recorded: {violations:?}");
+        let (tab_id, violation) = &violations[0];
+        assert_eq!(*tab_id, 0);
+        assert_eq!(violation.effective_directive, "img-src");
+        assert_eq!(
+            violation.disposition,
+            crate::csp::Disposition::Enforce
+        );
+        let (level, message) = violation.console_line();
+        assert_eq!(level, "error");
+        assert!(
+            message.contains("img-src"),
+            "console line names the directive: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn csp_report_only_fetch_records_warning_and_succeeds() {
+        // M10 Rec 1: a report-only violation never blocks — the
+        // fetch goes ahead AND the violation is recorded as a
+        // warning.
+        let base = test_server().await;
+        let sched = scheduler();
+        let rx = sched
+            .submit(
+                request(
+                    1,
+                    &format!("{base}csp-doc-report"),
+                    Destination::Document,
+                    Priority::VeryHigh,
+                ),
+                CancellationToken::new(),
+            )
+            .await;
+        let (status, _, _, terminal) = collect(rx).await;
+        assert_eq!(status, 200);
+        assert!(terminal.is_none());
+        let rx = sched
+            .submit(
+                request(2, &format!("{base}ok"), Destination::Image, Priority::High),
+                CancellationToken::new(),
+            )
+            .await;
+        let (status, _, body, terminal) = collect(rx).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello");
+        assert!(terminal.is_none(), "report-only never blocks: {terminal:?}");
+        let violations = sched.csp_violations().lock().unwrap().clone();
+        assert_eq!(
+            violations.len(),
+            1,
+            "one report-only violation recorded: {violations:?}"
+        );
+        let (_, violation) = &violations[0];
+        assert_eq!(violation.effective_directive, "img-src");
+        assert_eq!(violation.disposition, crate::csp::Disposition::Report);
+        let (level, message) = violation.console_line();
+        assert_eq!(level, "warn");
+        assert!(
+            message.contains("report-only"),
+            "console line says it went ahead: {message}"
+        );
     }
 
     // Stage 9 Rec 12 (blocker, Round 1 basic): a loaded rule

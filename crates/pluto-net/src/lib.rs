@@ -54,8 +54,10 @@ use tokio_util::sync::CancellationToken;
 use service::Scheduler;
 
 pub use blocker::Blocker;
+pub use blocker::RefreshOutcome;
 pub use cache::{CacheStats, HttpCache, Lookup};
 pub use client::{HttpsClient, shared_client};
+pub use csp::Violation;
 pub use dns::{CachedResolver, DNS_NEGATIVE_TTL, DNS_POSITIVE_TTL, DnsCache};
 pub use cors::PreflightCache;
 pub use hsts::HstsStore;
@@ -371,10 +373,20 @@ impl ResourceLoader {
 
     /// The tracker blocker for this loader (Stage 9 Rec 12,
     /// Round 1 basic): loaded from the profile list dir at
-    /// construction, refreshed in the background by the tab
-    /// thread (see `renderer::tab_main`).
+    /// construction, refreshed in the background — by the tab
+    /// thread in-process (`renderer::tab_main`), by the shell
+    /// in broker mode (`broker::refresh_blocker`, M10 Rec 1).
     pub fn blocker(&self) -> Arc<std::sync::Mutex<Blocker>> {
         self.scheduler.blocker()
+    }
+
+    /// Drain the CSP violations the fetch gate recorded (M10
+    /// Rec 1): `(tab_id, violation)` pairs, oldest first; the
+    /// sink is empty afterwards. The broker drains it into the
+    /// tabs' consoles; the tab thread drains its own loader
+    /// in-process.
+    pub fn drain_csp_violations(&self) -> Vec<(u64, Violation)> {
+        std::mem::take(&mut self.scheduler.csp_violations().lock().unwrap())
     }
 
     /// The in-memory partitioned HTTP cache for this loader

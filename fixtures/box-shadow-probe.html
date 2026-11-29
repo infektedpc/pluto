@@ -1,0 +1,49 @@
+<!doctype html>
+<!-- Box-shadow probe page (Google hunt 2026-11-28).
+     On google.com, nothing after the first BoxShadow painted on-box
+     (the search box, "AI Mode" glyphs, and everything below it were
+     absent), while the same display list rendered fine in the
+     sandbox. This page reproduces the shape with local markup:
+     a shadowed search box, then text and boxes AFTER the shadow in
+     document order. If the page is healthy you see ALL of:
+       1. the search box with its faint shadow halo,
+       2. the black "AI Mode" line under it,
+       3. the second shadowed card,
+       4. the blue-bordered box and its label.
+     If anything after the first shadow is missing, the post-shadow
+     cutoff is still live — run Pluto with PLUTO_PAINT_DEBUG=1 and
+     paste the [pluto-paint] lines (run order + any "run out of
+     range" or "wgpu uncaptured error" line).
+     `file:` URLs are disallowed in Pluto's address bar, so serve
+     this directory over local HTTP first, e.g.:
+       python3 -m http.server 8000
+     then open http://127.0.0.1:8000/box-shadow-probe.html -->
+<html>
+<head><meta charset="utf-8"><title>Box-shadow probe</title>
+<style>
+  body { margin: 0; background: #fff; font: 16px/1.5 system-ui, sans-serif; color: #000; }
+  .search {
+    width: 580px; height: 46px; margin: 180px auto 0;
+    background: #fff; border-radius: 24px;
+    box-shadow: 0 1px 6px rgba(32, 33, 36, 0.28);
+  }
+  .aimode { width: 580px; margin: 12px auto 0; color: #000; }
+  .card {
+    width: 580px; height: 80px; margin: 24px auto 0;
+    background: #fff; border-radius: 12px;
+    box-shadow: 0 2px 8px rgba(32, 33, 36, 0.28);
+  }
+  .bordered {
+    width: 580px; height: 46px; margin: 24px auto 0;
+    border: 1px solid #1a73e8; border-radius: 8px;
+    color: #1a73e8;
+  }
+</style>
+</head>
+<body>
+  <div class="search"></div>
+  <div class="aimode">AI Mode — this line must paint after the shadow above</div>
+  <div class="card"></div>
+  <div class="bordered">Bordered box — this must paint too</div>
+</body>
+</html>

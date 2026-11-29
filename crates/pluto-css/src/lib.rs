@@ -54,6 +54,29 @@ pub enum Value {
     BorderRadius(BorderRadius),
     /// `box-shadow: <shadow>, ...` (`none` is the empty list).
     BoxShadow(Vec<BoxShadow>),
+    /// `border: <width> <style> <color>` — the full shorthand
+    /// (missing width is `medium`, missing style is `none`,
+    /// missing color is current color).
+    Border(Border),
+    /// `border-width: <1-4 widths>` (thin/medium/thick included).
+    BorderWidths([CssLength; 4]),
+    /// `border-style: <style>` — one uniform style (a 1-4 list
+    /// whose values differ is dropped at parse time, v1).
+    BorderStyle(BorderStyle),
+    /// `border-color: <color>` — one uniform color (`None` =
+    /// current color; a 1-4 list whose values differ is dropped).
+    BorderColor(Option<(u8, u8, u8, f32)>),
+    /// `border-top|right|bottom|left: <width> <style> <color>` —
+    /// one side's parts. `width`/`style` are `None` when not
+    /// given (keeps the current value); `color` is `None` when
+    /// not given, `Some(None)` for an explicit `currentcolor`.
+    /// The side's style/color collapse to the uniform ones, v1.
+    BorderSide {
+        side: usize,
+        width: Option<CssLength>,
+        style: Option<BorderStyle>,
+        color: Option<Option<(u8, u8, u8, f32)>>,
+    },
     /// `url(...)` — a resource reference, unquoted (Stage 11 Rec 3:
     /// `background-image`). The URL is stored verbatim; resolution
     /// against the document base is the caller's job.
@@ -1270,6 +1293,53 @@ pub struct BoxShadow {
     pub spread: CssLength,
     /// `(r, g, b, alpha)`; `None` means "current color".
     pub color: Option<(u8, u8, u8, f32)>,
+}
+
+/// A `border-style` keyword. Only `Solid` paints as its own
+/// pattern in v1 — the other visible styles render as a solid
+/// ring for now (documented approximation); `None`/`Hidden`
+/// paint nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderStyle {
+    None,
+    Hidden,
+    Dotted,
+    Dashed,
+    Solid,
+    Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
+}
+
+/// One element's border: per-side widths (top, right, bottom,
+/// left), one style, one color. `color: None` means current
+/// color (the element's `color`). Per-side styles/colors collapse
+/// to the uniform ones in v1 (last one wins — see `Value`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Border {
+    pub widths: [CssLength; 4],
+    pub style: BorderStyle,
+    pub color: Option<(u8, u8, u8, f32)>,
+}
+
+impl Border {
+    /// The initial border: no width, style `none`, current color.
+    pub fn none() -> Self {
+        Border {
+            widths: [CssLength::Px(0.0); 4],
+            style: BorderStyle::None,
+            color: None,
+        }
+    }
+
+    /// True when nothing paints (zero width on every side, or a
+    /// style that paints nothing).
+    pub fn is_empty(&self) -> bool {
+        matches!(self.style, BorderStyle::None | BorderStyle::Hidden)
+            || self.widths.iter().all(|w| matches!(w, CssLength::Px(v) if *v <= 0.0))
+    }
 }
 
 /// An `an+b` argument to `:nth-child()` and friends.
@@ -4355,6 +4425,44 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                     .declarations
                     .push(decl(prop, Value::Raw(raw.to_string()), important)),
             },
+            "border" => match parse_border(raw) {
+                Some(v) => rule.declarations.push(decl(prop, v, important)),
+                None => rule
+                    .declarations
+                    .push(decl(prop, Value::Raw(raw.to_string()), important)),
+            },
+            "border-width" => match parse_border_width(raw) {
+                Some(v) => rule.declarations.push(decl(prop, v, important)),
+                None => rule
+                    .declarations
+                    .push(decl(prop, Value::Raw(raw.to_string()), important)),
+            },
+            "border-style" => match parse_border_style(raw) {
+                Some(v) => rule.declarations.push(decl(prop, v, important)),
+                None => rule
+                    .declarations
+                    .push(decl(prop, Value::Raw(raw.to_string()), important)),
+            },
+            "border-color" => match parse_border_color(raw) {
+                Some(v) => rule.declarations.push(decl(prop, v, important)),
+                None => rule
+                    .declarations
+                    .push(decl(prop, Value::Raw(raw.to_string()), important)),
+            },
+            "border-top" | "border-right" | "border-bottom" | "border-left" => {
+                let side = match prop.as_str() {
+                    "border-top" => 0,
+                    "border-right" => 1,
+                    "border-bottom" => 2,
+                    _ => 3,
+                };
+                match parse_border_side(raw, side) {
+                    Some(v) => rule.declarations.push(decl(prop, v, important)),
+                    None => rule
+                        .declarations
+                        .push(decl(prop, Value::Raw(raw.to_string()), important)),
+                }
+            }
             // M6 Rec 10: transition / animation shorthands expand
             // to structured values; the longhands keep their
             // parsed single values and are zipped by the layout
@@ -4674,6 +4782,176 @@ fn parse_color_token(tok: &str) -> Option<(u8, u8, u8, f32)> {
         Value::ColorA(r, g, b, a) => Some((r, g, b, a)),
         _ => None,
     }
+}
+
+/// Parse one `border-style` keyword.
+fn parse_border_style_keyword(tok: &str) -> Option<BorderStyle> {
+    Some(match tok.to_ascii_lowercase().as_str() {
+        "none" => BorderStyle::None,
+        "hidden" => BorderStyle::Hidden,
+        "dotted" => BorderStyle::Dotted,
+        "dashed" => BorderStyle::Dashed,
+        "solid" => BorderStyle::Solid,
+        "double" => BorderStyle::Double,
+        "groove" => BorderStyle::Groove,
+        "ridge" => BorderStyle::Ridge,
+        "inset" => BorderStyle::Inset,
+        "outset" => BorderStyle::Outset,
+        _ => return None,
+    })
+}
+
+/// Parse one `border-width` token: a length, or the `thin` /
+/// `medium` / `thick` keywords (1px / 3px / 5px per spec).
+/// Percentages are invalid for border-width and rejected.
+fn parse_border_width_token(tok: &str) -> Option<CssLength> {
+    match tok.to_ascii_lowercase().as_str() {
+        "thin" => Some(CssLength::Px(1.0)),
+        "medium" => Some(CssLength::Px(3.0)),
+        "thick" => Some(CssLength::Px(5.0)),
+        _ => match CssLength::from_value(&parse_value(tok)) {
+            Some(CssLength::Percentage(_)) | None => None,
+            Some(l) => Some(l),
+        },
+    }
+}
+
+/// Parse a border color token: a color, `transparent`, or
+/// `currentcolor` (current color — `None`, not an error).
+fn parse_border_color_token(tok: &str) -> Option<Option<(u8, u8, u8, f32)>> {
+    if tok.eq_ignore_ascii_case("transparent") {
+        return Some(Some((0, 0, 0, 0.0)));
+    }
+    if tok.eq_ignore_ascii_case("currentcolor") {
+        return Some(None);
+    }
+    parse_color_token(tok).map(Some)
+}
+
+/// Parse `border: <width> <style> <color>` (any order, any subset).
+/// `None` keeps the `Raw` fallback.
+fn parse_border(raw: &str) -> Option<Value> {
+    let mut width = None;
+    let mut style = None;
+    let mut color = None;
+    let mut seen_color = false;
+    for tok in split_top_level_ws(raw) {
+        if width.is_none()
+            && let Some(w) = parse_border_width_token(tok)
+        {
+            width = Some(w);
+            continue;
+        }
+        if style.is_none()
+            && let Some(s) = parse_border_style_keyword(tok)
+        {
+            style = Some(s);
+            continue;
+        }
+        if !seen_color
+            && let Some(c) = parse_border_color_token(tok)
+        {
+            color = c;
+            seen_color = true;
+            continue;
+        }
+        return None;
+    }
+    if width.is_none() && style.is_none() && !seen_color {
+        return None;
+    }
+    Some(Value::Border(Border {
+        widths: [width.unwrap_or(CssLength::Px(3.0)); 4],
+        style: style.unwrap_or(BorderStyle::None),
+        color,
+    }))
+}
+
+/// Expand a 1-4 token list the `border-radius` way
+/// (1→all, 2→vertical/horizontal, 3→top/horizontal/bottom,
+/// 4→top/right/bottom/left). `None` keeps the `Raw` fallback.
+fn expand_four<T: Copy>(vals: Vec<T>) -> Option<[T; 4]> {
+    Some(match vals.len() {
+        1 => [vals[0]; 4],
+        2 => [vals[0], vals[1], vals[0], vals[1]],
+        3 => [vals[0], vals[1], vals[2], vals[1]],
+        4 => [vals[0], vals[1], vals[2], vals[3]],
+        _ => return None,
+    })
+}
+
+/// Parse `border-width: <1-4 widths>`.
+fn parse_border_width(raw: &str) -> Option<Value> {
+    let mut vals = Vec::new();
+    for tok in split_top_level_ws(raw) {
+        vals.push(parse_border_width_token(tok)?);
+    }
+    Some(Value::BorderWidths(expand_four(vals)?))
+}
+
+/// Parse `border-style: <1-4 styles>`. V1 keeps one uniform
+/// style: a list whose values differ is dropped (`None`).
+fn parse_border_style(raw: &str) -> Option<Value> {
+    let mut vals = Vec::new();
+    for tok in split_top_level_ws(raw) {
+        vals.push(parse_border_style_keyword(tok)?);
+    }
+    let expanded = expand_four(vals)?;
+    if !expanded.iter().all(|s| *s == expanded[0]) {
+        return None;
+    }
+    Some(Value::BorderStyle(expanded[0]))
+}
+
+/// Parse `border-color: <1-4 colors>`. V1 keeps one uniform
+/// color: a list whose values differ is dropped (`None`).
+fn parse_border_color(raw: &str) -> Option<Value> {
+    let mut vals = Vec::new();
+    for tok in split_top_level_ws(raw) {
+        vals.push(parse_border_color_token(tok)?);
+    }
+    let expanded = expand_four(vals)?;
+    if !expanded.iter().all(|c| *c == expanded[0]) {
+        return None;
+    }
+    Some(Value::BorderColor(expanded[0]))
+}
+
+/// Parse `border-top|right|bottom|left: <width> <style> <color>`.
+fn parse_border_side(raw: &str, side: usize) -> Option<Value> {
+    let mut width = None;
+    let mut style = None;
+    let mut color: Option<Option<(u8, u8, u8, f32)>> = None;
+    for tok in split_top_level_ws(raw) {
+        if width.is_none()
+            && let Some(w) = parse_border_width_token(tok)
+        {
+            width = Some(w);
+            continue;
+        }
+        if style.is_none()
+            && let Some(s) = parse_border_style_keyword(tok)
+        {
+            style = Some(s);
+            continue;
+        }
+        if color.is_none()
+            && let Some(c) = parse_border_color_token(tok)
+        {
+            color = Some(c);
+            continue;
+        }
+        return None;
+    }
+    if width.is_none() && style.is_none() && color.is_none() {
+        return None;
+    }
+    Some(Value::BorderSide {
+        side,
+        width,
+        style,
+        color,
+    })
 }
 
 // ---- values ----
@@ -5735,6 +6013,24 @@ fn named_color(name: &str) -> Option<(u8, u8, u8)> {
     })
 }
 
+impl fmt::Display for BorderStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            BorderStyle::None => "none",
+            BorderStyle::Hidden => "hidden",
+            BorderStyle::Dotted => "dotted",
+            BorderStyle::Dashed => "dashed",
+            BorderStyle::Solid => "solid",
+            BorderStyle::Double => "double",
+            BorderStyle::Groove => "groove",
+            BorderStyle::Ridge => "ridge",
+            BorderStyle::Inset => "inset",
+            BorderStyle::Outset => "outset",
+        };
+        write!(f, "{s}")
+    }
+}
+
 impl fmt::Display for CssLength {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -5807,6 +6103,79 @@ impl fmt::Display for Value {
                 Ok(())
             }
             Value::Url(url) => write!(f, "url({url})"),
+            Value::Border(b) => {
+                // Widths first (collapsed like border-radius),
+                // then the style, then the color.
+                let w = b.widths;
+                if w.iter().all(|x| *x == w[0]) {
+                    write!(f, "{}", w[0])?;
+                } else if w[0] == w[2] && w[1] == w[3] {
+                    write!(f, "{} {}", w[0], w[1])?;
+                } else if w[1] == w[3] {
+                    write!(f, "{} {} {}", w[0], w[1], w[2])?;
+                } else {
+                    write!(f, "{} {} {} {}", w[0], w[1], w[2], w[3])?;
+                }
+                write!(f, " {}", b.style)?;
+                if let Some((r, g, b2, a)) = b.color {
+                    if a >= 1.0 {
+                        write!(f, " rgb({r}, {g}, {b2})")?;
+                    } else {
+                        write!(f, " rgba({r}, {g}, {b2}, {a})")?;
+                    }
+                }
+                Ok(())
+            }
+            Value::BorderWidths(w) => {
+                if w.iter().all(|x| *x == w[0]) {
+                    write!(f, "{}", w[0])
+                } else if w[0] == w[2] && w[1] == w[3] {
+                    write!(f, "{} {}", w[0], w[1])
+                } else if w[1] == w[3] {
+                    write!(f, "{} {} {}", w[0], w[1], w[2])
+                } else {
+                    write!(f, "{} {} {} {}", w[0], w[1], w[2], w[3])
+                }
+            }
+            Value::BorderStyle(s) => write!(f, "{s}"),
+            Value::BorderColor(c) => match c {
+                Some((r, g, b, a)) => {
+                    if *a >= 1.0 {
+                        write!(f, "rgb({r}, {g}, {b})")
+                    } else {
+                        write!(f, "rgba({r}, {g}, {b}, {a})")
+                    }
+                }
+                None => write!(f, "currentcolor"),
+            },
+            Value::BorderSide {
+                side,
+                width,
+                style,
+                color,
+            } => {
+                let name = ["top", "right", "bottom", "left"][*side];
+                write!(f, "border-{name}:")?;
+                if let Some(w) = width {
+                    write!(f, " {w}")?;
+                }
+                if let Some(s) = style {
+                    write!(f, " {s}")?;
+                }
+                if let Some(c) = color {
+                    match c {
+                        Some((r, g, b, a)) => {
+                            if *a >= 1.0 {
+                                write!(f, " rgb({r}, {g}, {b})")?;
+                            } else {
+                                write!(f, " rgba({r}, {g}, {b}, {a})")?;
+                            }
+                        }
+                        None => write!(f, " currentcolor")?,
+                    }
+                }
+                Ok(())
+            }
             Value::Time(v) => write!(f, "{v}s"),
             Value::Angle(v) => write!(f, "{v}deg"),
             Value::Transform(list) => {
@@ -7072,6 +7441,84 @@ mod tests {
         assert!(bad.errors.is_empty());
         assert!(matches!(decl(&bad.rules[0], "border-radius"), Some(Value::Raw(_))));
         assert!(matches!(decl(&bad.rules[0], "box-shadow"), Some(Value::Raw(_))));
+    }
+
+    #[test]
+    fn border_shorthand_and_longhands_parse() {
+        let sheet = Stylesheet::parse(
+            "div { border: 1px solid #1a73e8; } \
+             input { border: 1px solid; } \
+             .w { border-width: 1px 2px 3px 4px; } \
+             .s { border-style: dashed; } \
+             .c { border-color: red; } \
+             .t { border-top: 2px dotted blue; }",
+        );
+        assert!(sheet.errors.is_empty(), "errors: {:?}", sheet.errors);
+        assert_eq!(
+            decl(&sheet.rules[0], "border"),
+            Some(&Value::Border(Border {
+                widths: [CssLength::Px(1.0); 4],
+                style: BorderStyle::Solid,
+                color: Some((26, 115, 232, 1.0)),
+            }))
+        );
+        // No color in the shorthand: current color.
+        assert_eq!(
+            decl(&sheet.rules[1], "border"),
+            Some(&Value::Border(Border {
+                widths: [CssLength::Px(1.0); 4],
+                style: BorderStyle::Solid,
+                color: None,
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[2], "border-width"),
+            Some(&Value::BorderWidths([
+                CssLength::Px(1.0),
+                CssLength::Px(2.0),
+                CssLength::Px(3.0),
+                CssLength::Px(4.0),
+            ]))
+        );
+        assert_eq!(
+            decl(&sheet.rules[3], "border-style"),
+            Some(&Value::BorderStyle(BorderStyle::Dashed))
+        );
+        assert_eq!(
+            decl(&sheet.rules[4], "border-color"),
+            Some(&Value::BorderColor(Some((255, 0, 0, 1.0))))
+        );
+        assert_eq!(
+            decl(&sheet.rules[5], "border-top"),
+            Some(&Value::BorderSide {
+                side: 0,
+                width: Some(CssLength::Px(2.0)),
+                style: Some(BorderStyle::Dotted),
+                color: Some(Some((0, 0, 255, 1.0))),
+            })
+        );
+        // Keywords thin/medium/thick; a percentage width is
+        // invalid and falls back to Raw; differing per-side
+        // styles/colors are dropped (v1 uniform-only).
+        let more = Stylesheet::parse(
+            "a { border-width: thin medium thick; } \
+             b { border-width: 5%; } \
+             c { border-style: solid dashed; } \
+             d { border-color: red blue; }",
+        );
+        assert!(more.errors.is_empty());
+        assert_eq!(
+            decl(&more.rules[0], "border-width"),
+            Some(&Value::BorderWidths([
+                CssLength::Px(1.0),
+                CssLength::Px(3.0),
+                CssLength::Px(5.0),
+                CssLength::Px(3.0),
+            ]))
+        );
+        assert!(matches!(decl(&more.rules[1], "border-width"), Some(Value::Raw(_))));
+        assert!(matches!(decl(&more.rules[2], "border-style"), Some(Value::Raw(_))));
+        assert!(matches!(decl(&more.rules[3], "border-color"), Some(Value::Raw(_))));
     }
 
     #[test]

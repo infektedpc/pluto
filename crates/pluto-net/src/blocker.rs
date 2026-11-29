@@ -189,6 +189,15 @@ pub enum ListSource {
 }
 
 impl ListSource {
+    /// Display name, for log / terminal lines (M10 Rec 1).
+    pub fn name(self) -> &'static str {
+        match self {
+            ListSource::EasyList => "EasyList",
+            ListSource::EasyPrivacy => "EasyPrivacy",
+            ListSource::User => "user filters",
+        }
+    }
+
     /// File name inside the profile dir.
     pub fn file_name(self) -> &'static str {
         match self {
@@ -254,6 +263,31 @@ pub struct ListRefresh {
 #[derive(Debug, Clone)]
 pub struct RefreshOutcome {
     pub results: Vec<ListRefresh>,
+}
+
+impl RefreshOutcome {
+    /// One line per list, for the terminal / log (M10 Rec 1):
+    /// `EasyList: updated; EasyPrivacy: not modified`, with the
+    /// failure reason when a list failed. No network is touched
+    /// here — this only formats an outcome already produced.
+    pub fn summary(&self) -> String {
+        self.results
+            .iter()
+            .map(|r| {
+                let status = match r.status {
+                    RefreshStatus::Updated => "updated".to_string(),
+                    RefreshStatus::NotModified => "not modified".to_string(),
+                    RefreshStatus::SkippedRecent => "skipped (recent)".to_string(),
+                    RefreshStatus::Failed => match &r.reason {
+                        Some(reason) => format!("failed: {reason}"),
+                        None => "failed".to_string(),
+                    },
+                };
+                format!("{}: {status}", r.source.name())
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
 }
 
 // ---------------------------------------------------------------------

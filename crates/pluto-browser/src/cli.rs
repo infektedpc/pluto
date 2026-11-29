@@ -26,8 +26,8 @@ use crate::{Message, PlutoBrowser, ThemePref, page};
 use crate::bookmarks::save_bookmarks;
 use crate::history::load_history;
 use pluto_cli_core::{
-    BookmarkAction, CliCommand, CliRequest, CliResponse, ConsoleAction, DevToolsAction,
-    NetworkAction, TabAction, ThemeMode, cli_socket_path,
+    BlockerAction, BookmarkAction, CliCommand, CliRequest, CliResponse, ConsoleAction,
+    DevToolsAction, NetworkAction, TabAction, ThemeMode, cli_socket_path,
 };
 use cosmic::Application as _;
 use cosmic::app::Task;
@@ -430,6 +430,35 @@ impl PlutoBrowser {
                 let count = self.broker.network_records(tab_id).len();
                 self.broker.clear_tab(tab_id);
                 CliOutcome::ok(format!("network log cleared ({count} records)"))
+            }
+            CliCommand::Blocker {
+                action: BlockerAction::Refresh,
+            } => {
+                // M10 Rec 1: refresh the tracker lists on the
+                // broker's shared loader — the manual trigger
+                // next to the startup background refresh. The
+                // fetch is async, so the answer here is only
+                // "refreshing…": the outcome lands as a
+                // `BlockerRefreshDone` message, which logs the
+                // summary and prints it into the terminal panel.
+                // An external `pluto` binary gets the same
+                // "refreshing…" answer and the result in the log
+                // — the socket answers synchronously, so it
+                // cannot wait for the fetch.
+                let loader = Arc::clone(self.broker.loader());
+                let task = Task::perform(
+                    async move {
+                        Message::BlockerRefreshDone(
+                            crate::broker::refresh_blocker(&loader).await,
+                        )
+                    },
+                    cosmic::Action::App,
+                );
+                CliOutcome {
+                    ok: true,
+                    output: "refreshing tracker lists…".to_string(),
+                    task,
+                }
             }
             CliCommand::Console {
                 action: ConsoleAction::Clear,

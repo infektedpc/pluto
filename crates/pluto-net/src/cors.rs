@@ -36,30 +36,21 @@
 //! survives as the `RequestMode::SameOrigin` behaviour —
 //! cross-origin under that mode fails before the network.
 //!
-//! Two deliberate limits, both forced by the frozen wire shape
-//! (`ResourceRequest` carries no method and no script headers, and
-//! `PROTOCOL_VERSION` stays 3 — the 3→4 bump belongs to the
-//! parallel process-split worker):
-//!
-//! * The live pipeline can only classify the effective request the
-//!   wire can express today: method GET with the UA's own headers,
-//!   which is always simple — so a preflight never fires on live
-//!   traffic yet. The preflight path is fully built, wired into
-//!   `service.rs` at the right gate-order point, and tested here
-//!   against a local server with synthetic methods / headers; it
-//!   starts firing the moment the wire carries a method and
-//!   headers.
-//! * `fetch()` `init.mode` / `init.credentials` are parsed and
-//!   discarded in `pluto-js` (`FetchRequest` carries neither), so
-//!   the browser-side gate uses the `fetch()` defaults — mode
-//!   `Cors`, credentials `SameOrigin`. `CredentialsMode::Include`
-//!   is fully honoured by this module for any request that carries
-//!   it; nothing today can ask for it through `fetch()`.
+//! The wire carries the real method and headers now (M10 Rec 1
+//! — the Stage 9 Rec 2 work landed after this doc was written):
+//! `ResourceRequest.method` / `.headers` ride from `fetch()`
+//! `init` through `pluto-js` (`FetchRequest`) to the gate, and
+//! `init.mode` / `init.credentials` ride with them, so the live
+//! pipeline classifies the actual request — a script-set `PUT` /
+//! `Authorization` / `Content-Type: application/json` is
+//! non-simple and fires a preflight on live traffic. The
+//! `service.rs` live-traffic test proves the OPTIONS round-trip
+//! end to end; the preflight tests here cover the round-trip
+//! itself against a local server.
 //!
 //! Gate order (frozen, Stage 5): HSTS/mixed → blocker → CSP fetch →
-//! CORS → cache → network. The blocker and the cache do not exist
-//! yet; the CSP pre-request check is a no-op hook in `service.rs`
-//! that slots in BEFORE CORS (see `csp_pre_request_check` there).
+//! CORS → cache → network. The CSP pre-request check slots in
+//! BEFORE CORS (see `csp_pre_request_check` in `service.rs`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;

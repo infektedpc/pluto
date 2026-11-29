@@ -141,7 +141,7 @@ pub mod transport;
 /// `SetFocused` and `ScrollViewport`. v2 bytes are rejected by
 /// [`decode_message`] — Pluto ships one binary, so a bump is a
 /// clean break, not a migration.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -356,13 +356,23 @@ pub enum RendererToBrowser {
         url: String,
         status: String,
         replace: bool,
+        /// The worker's navigation epoch this commit belongs to
+        /// (Google hunt 2026-11-28): the shell only lets a
+        /// `DidCommit` clobber the tab title when no title for
+        /// this epoch has arrived yet.
+        epoch: u64,
     },
     /// A load failed; the worker already rendered the error page and
     /// sent it as a `SubmitDisplayList` — this carries the reason
     /// for the status line.
     LoadFailed { url: String, reason: String },
-    /// The page `<title>` changed.
-    TitleChanged { title: String },
+    /// The page `<title>` changed. `epoch` is the worker's
+    /// navigation epoch the title belongs to (Google hunt
+    /// 2026-11-28): the shell ignores a title whose epoch is
+    /// older than the tab's current navigation, so a layout
+    /// during a stalled fetch can no longer re-emit the previous
+    /// page's title ("Example Domain" while on google.com).
+    TitleChanged { title: String, epoch: u64 },
     /// The worker died or gave up; the shell shows an error page.
     RendererCrashed { reason: String },
     /// The renderer needs a resource it may not fetch itself
@@ -1342,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_fifteen() {
+    fn protocol_version_is_seventeen() {
         // Bumped 5 -> 6 (Stage 13: ResourceRequest.body for form
         // POSTs), 6 -> 7 (Stage 13 Rec 12: SandboxReport +
         // Heartbeat), 7 -> 8 (Stage 14 Rec 9: CompositingUpdate),
@@ -1369,8 +1379,11 @@ mod tests {
         // (Stage 19, M9 stage 4: `DevToolsNode` gains the
         // matched rules, and `DevToolsStyleOverride` sets a
         // live-CSS override — both appended at the end of
-        // their enum).
-        assert_eq!(PROTOCOL_VERSION, 16);
+        // their enum), and 16 -> 17 (Stage 23, Google fix round:
+        // `DidCommit` and `TitleChanged` gain the worker's
+        // navigation `epoch`, so a stale title can no longer
+        // overwrite the tab during a stalled fetch).
+        assert_eq!(PROTOCOL_VERSION, 17);
     }
 
     #[test]
@@ -1710,6 +1723,7 @@ mod tests {
                 url: "https://example.com/".to_string(),
                 status: "Loaded https://example.com/".to_string(),
                 replace: false,
+                epoch: 1,
             },
             RendererToBrowser::LoadFailed {
                 url: "https://example.com".to_string(),
@@ -1717,6 +1731,7 @@ mod tests {
             },
             RendererToBrowser::TitleChanged {
                 title: "Example Domain".to_string(),
+                epoch: 1,
             },
             RendererToBrowser::RendererCrashed {
                 reason: "worker task ended".to_string(),

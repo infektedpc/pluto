@@ -102,6 +102,15 @@ impl NetworkBroker {
         &self.loader
     }
 
+    /// Drain the CSP violations the shared loader recorded
+    /// since the last call (M10 Rec 1): `(tab_id, violation)`
+    /// pairs, oldest first. The shell drains this in the
+    /// `RendererEvent` arm and pushes each violation into the
+    /// matching tab's console (see `Violation::console_line`).
+    pub fn drain_csp_violations(&self) -> Vec<(u64, pluto_net::Violation)> {
+        self.loader.drain_csp_violations()
+    }
+
     /// Serve one resource request: run the fetch on the shared
     /// loader and forward every `ResourceEvent` to `events`.
     /// The receiver closes when the fetch completes (or errors);
@@ -346,6 +355,27 @@ impl NetworkBroker {
         }
         cancel.cancel();
     }
+}
+
+/// Refresh the shared blocker's lists (M10 Rec 1): the
+/// broker-mode twin of the in-process refresh in `tab_main`
+/// (`renderer.rs`) — same shape (load a fresh copy from the
+/// profile dir, refresh it, swap it in behind the lock so page
+/// loads never see an empty blocker mid-refresh), but on the
+/// broker's shared loader, so every tab gets the new lists at
+/// once. Returns `None` when there is no profile list dir (no
+/// home / no profile) — the caller reports that instead of a
+/// refresh. The outcome's `summary()` is the terminal line.
+/// The freshness gate inside `Blocker::refresh` (~4 h) still
+/// applies, so a startup call that finds fresh lists is a
+/// no-op and the manual command is the way to force a check —
+/// `refresh` itself never forces; there is no force flag.
+pub async fn refresh_blocker(loader: &Arc<ResourceLoader>) -> Option<pluto_net::RefreshOutcome> {
+    let dir = pluto_net::blocker::profile_list_dir()?;
+    let mut fresh = pluto_net::blocker::Blocker::load_from_dir(&dir);
+    let outcome = fresh.refresh(&dir).await;
+    *loader.blocker().lock().unwrap() = fresh;
+    Some(outcome)
 }
 
 // ------------------------------------------------------------------ network log
@@ -1230,14 +1260,26 @@ mod tests {
                 };
                 tokio::spawn(async move {
                     let mut buf = [0u8; 8192];
-                    let Ok(_) = stream.read(&mut buf).await else {
+                    let Ok(n) = stream.read(&mut buf).await else {
                         return;
                     };
-                    let _ = stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
-                        )
-                        .await;
+                    // M10 Rec 1: the CSP drain test needs a
+                    // document whose policy forbids every image;
+                    // every other path answers the plain hello.
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let response = if path == "/csp-doc" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: img-src 'none'\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndoc"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
                 });
             }
         });
@@ -1350,5 +1392,51 @@ mod tests {
         assert_eq!(rows.len(), 1, "only the second navigation's row remains");
         assert_eq!(rows[0].request_id, 2);
         assert_eq!(rows[0].url, format!("{base}second"));
+    }
+
+    #[tokio::test]
+    async fn broker_drains_csp_violations_with_tab_id() {
+        // M10 Rec 1: a CSP refusal on the shared loader lands
+        // in the broker drain as a (tab_id, violation) pair —
+        // the shell's RendererEvent arm pushes it into the
+        // tab's console. The drain empties the sink: a second
+        // drain returns nothing.
+        let base = local_server().await;
+        let broker = NetworkBroker::new(Arc::new(ResourceLoader::new()));
+        // Document with `img-src 'none'` for tab 21.
+        let doc = request(1, 21, &format!("{base}csp-doc"), Destination::Document);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let serve = broker.serve(doc, tx);
+        let events = tokio::spawn(async move { drain(rx).await });
+        serve.await;
+        let _ = events.await.unwrap();
+        // The image fetch is refused by the policy (a classic
+        // subresource: NoCors, like the real renderer sends).
+        let mut img = request(2, 21, &format!("{base}ok"), Destination::Image);
+        img.mode = pluto_ipc::RequestMode::NoCors;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let serve = broker.serve(img, tx);
+        let events = tokio::spawn(async move { drain(rx).await });
+        serve.await;
+        let events = events.await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ResourceEvent::Error { .. })),
+            "the image fetch errors: {events:?}"
+        );
+        let violations = broker.drain_csp_violations();
+        assert_eq!(
+            violations.len(),
+            1,
+            "one violation drained: {violations:?}"
+        );
+        let (tab_id, violation) = &violations[0];
+        assert_eq!(*tab_id, 21);
+        assert_eq!(violation.effective_directive, "img-src");
+        assert!(
+            broker.drain_csp_violations().is_empty(),
+            "the drain empties the sink"
+        );
     }
 }

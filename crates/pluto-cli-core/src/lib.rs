@@ -77,6 +77,15 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: NetworkAction,
     },
+    /// Refresh the tracker-blocking lists (EasyList +
+    /// EasyPrivacy) on the broker's shared loader (M10 Rec 1).
+    /// The fetch is async: the answer is "refreshing…" and
+    /// the per-list outcome lands in the log (and the in-app
+    /// terminal panel) when it completes.
+    Blocker {
+        #[command(subcommand)]
+        action: BlockerAction,
+    },
     /// Clear the active tab's console lines.
     Console {
         #[command(subcommand)]
@@ -158,6 +167,18 @@ pub enum BookmarkAction {
 pub enum NetworkAction {
     /// Clear the active tab's network log.
     Clear,
+}
+
+/// The `blocker` subcommands (M10 Rec 1).
+#[derive(Subcommand, Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum BlockerAction {
+    /// Refresh the tracker lists now (EasyList + EasyPrivacy).
+    /// The freshness gate (~4 h) still applies — a recent
+    /// refresh is a no-op, reported as "skipped (recent)" per
+    /// list. There is no force flag: the lists are fetched from
+    /// their sources, and forcing a re-fetch would just
+    /// re-download the same bytes.
+    Refresh,
 }
 
 /// The `console` subcommands.

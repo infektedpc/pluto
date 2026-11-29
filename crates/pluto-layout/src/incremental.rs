@@ -1539,7 +1539,20 @@ impl LayoutTree {
                 width: AvailableSpace::Definite(viewport.0),
                 height: AvailableSpace::MaxContent,
             },
-            |input, _node, ctx, _style| measure_text(ctx, input),
+            |input, _node, ctx, style| {
+                // Same border-box accounting as the full-build path
+                // (see `measure_text`): the measure function returns
+                // the node's border-box size, padding/border included.
+                let padding =
+                    style.padding.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+                let border =
+                    style.border.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+                let pad_x =
+                    padding.left + padding.right + border.left + border.right;
+                let pad_y =
+                    padding.top + padding.bottom + border.top + border.bottom;
+                measure_text(ctx, input, pad_x, pad_y)
+            },
         )?;
         self.dom_to_taffy = self
             .meta

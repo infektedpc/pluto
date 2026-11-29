@@ -104,11 +104,11 @@
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Weight};
 use pluto_css::{
-    Affine, AnPlusB, Animation, AnimationDirection, AttrOp, BorderRadius, BoxShadow, CalcCtx,
-    CalcExpr, CalcNumber, CascadeKey, Combinator, Easing, FillMode, Gradient, IterationCount,
-    Keyframes, Origin, PlayState, PseudoClass, ResolvedCorners, Rule, Selector, SimpleSelector,
-    Stylesheet, SupportsCondition, TransformList, TransformListExt, Transition, Value,
-    parse_value,
+    Affine, AnPlusB, Animation, AnimationDirection, AttrOp, Border, BorderRadius,
+    BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, Combinator, Easing, FillMode, Gradient,
+    IterationCount, Keyframes, Origin, PlayState, PseudoClass, ResolvedCorners, Rule, Selector,
+    SimpleSelector, Stylesheet, SupportsCondition, TransformList, TransformListExt, Transition,
+    Value, parse_value,
 };
 use pluto_html::{Dom, NodeId as DomId};
 use rayon::prelude::*;
@@ -127,6 +127,7 @@ use taffy::{
 };
 use taffy::prelude::{AlignContentKeyword, AlignItemsKeyword};
 use taffy::GridPlacement;
+use taffy::ResolveOrZero;
 use taffy::prelude::{line as grid_line, span as grid_span};
 
 /// Stage 8 Recommendation 6 — dirty-subtree layout v1: damage
@@ -460,6 +461,10 @@ pub struct ComputedStyle {
     /// `border-radius` corners in px (percentages resolve against the
     /// box at paint time, so they are kept as `CssLength` here).
     pub border_radius: Option<BorderRadius>,
+    /// `border` (per-side widths, one style, one color — see
+    /// `pluto_css::Border`): paints the ring, and taffy counts
+    /// the widths in the box (see `to_taffy_style`).
+    pub border: Border,
     /// `box-shadow` layers, kept as parsed; geometry-neutral.
     pub box_shadow: Vec<BoxShadow>,
     pub flex_direction: FlexDirection,
@@ -577,6 +582,7 @@ impl ComputedStyle {
             position: PositionKind::Static,
             box_sizing: BoxSizingKind::ContentBox,
             border_radius: None,
+            border: Border::none(),
             box_shadow: Vec::new(),
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
@@ -812,6 +818,21 @@ impl ComputedStyle {
                 })
                 .collect();
             add("box-shadow", layers.join(", "));
+        }
+        if !self.border.is_empty() {
+            let b = &self.border;
+            let mut parts: Vec<String> = Vec::new();
+            let w = b.widths;
+            if w.iter().all(|x| *x == w[0]) {
+                parts.push(format!("{}", w[0]));
+            } else {
+                parts.push(format!("{} {} {} {}", w[0], w[1], w[2], w[3]));
+            }
+            parts.push(format!("{}", b.style));
+            if let Some((r, g, bl, _)) = b.color {
+                parts.push(fmt_rgb([r, g, bl]));
+            }
+            add("border", parts.join(" "));
         }
         if self.display == DisplayKind::Flex {
             add(
@@ -2024,7 +2045,24 @@ impl LayoutTree {
                 width: AvailableSpace::Definite(viewport_width),
                 height: AvailableSpace::MaxContent,
             },
-            |input, _node, ctx, _style| measure_text(ctx, input),
+            |input, _node, ctx, style| {
+                // The node's padding + border, resolved against
+                // the parent width (the basis taffy uses for its
+                // own padding resolution): measure_text must return
+                // the border-box size — see its doc comment.
+                // No calc values reach taffy padding/border
+                // (`spacing_value` evaluates them first), so the
+                // calc resolver is a constant zero.
+                let padding =
+                    style.padding.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+                let border =
+                    style.border.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+                let pad_x =
+                    padding.left + padding.right + border.left + border.right;
+                let pad_y =
+                    padding.top + padding.bottom + border.top + border.bottom;
+                measure_text(ctx, input, pad_x, pad_y)
+            },
         )?;
 
         let dom_to_taffy: HashMap<DomId, TaffyId> = meta
@@ -2095,7 +2133,7 @@ impl LayoutTree {
             .expect("LayoutTree holds a FontSystem outside a full rebuild");
         for bx in boxes.iter_mut() {
             if bx.text.is_some() {
-                bx.glyphs = shape_leaf(fs, bx);
+                bx.glyphs = shape_leaf(fs, bx, self.viewport);
             }
         }
         self.boxes = boxes;
@@ -4141,17 +4179,41 @@ fn preshape_leaves(
 /// Measure one text leaf from its pre-shaped data — pure arithmetic,
 /// no cosmic-text calls, no locks. Taffy calls this whenever it needs
 /// the leaf's size; wrapping is word-by-word at the available width.
-fn measure_text(ctx: Option<&mut NodeContext>, input: LayoutInput) -> LayoutOutput {
+/// Measure a text leaf for taffy. `pad_x` / `pad_y` are the node's
+/// resolved horizontal / vertical padding+border sums (from its
+/// taffy style, against the parent width — the same basis taffy
+/// uses for its own padding resolution).
+///
+/// Taffy calls the measure function for leaf nodes and uses its
+/// returned size DIRECTLY as the node's border-box size — it adds
+/// no padding of its own (unlike `compute_leaf_layout`, which adds
+/// the content-box inset to the measured content size). So a leaf
+/// whose style carries padding/border must return content +
+/// padding + border here, or its box collapses to padding-only:
+/// the flex algorithm floors the flex basis at the padding sum,
+/// the inner flex basis goes to zero, and the text paints at the
+/// border-box origin (google.com's "Sign in" button rendered
+/// 46x20 — padding only — with its baseline ~10px too high).
+/// Known dimensions and definite available space are already
+/// border-box widths; the text wraps at the content width inside
+/// them.
+fn measure_text(
+    ctx: Option<&mut NodeContext>,
+    input: LayoutInput,
+    pad_x: f32,
+    pad_y: f32,
+) -> LayoutOutput {
     let leaf = match ctx {
         Some(c) => c.as_ref(),
         None => None,
     };
     let Some(leaf) = leaf else {
-        // Non-text leaf (empty element): size from known dimensions, else 0.
+        // Non-text leaf (empty element): size from known dimensions,
+        // else its padding/border alone (a padding-only empty box).
         return LayoutOutput {
             size: Size {
-                width: input.known_dimensions.width.unwrap_or(0.0),
-                height: input.known_dimensions.height.unwrap_or(0.0),
+                width: input.known_dimensions.width.unwrap_or(pad_x),
+                height: input.known_dimensions.height.unwrap_or(pad_y),
             },
             ..LayoutOutput::HIDDEN
         };
@@ -4161,8 +4223,11 @@ fn measure_text(ctx: Option<&mut NodeContext>, input: LayoutInput) -> LayoutOutp
         // back to one strut line rather than failing layout.
         return LayoutOutput {
             size: Size {
-                width: input.known_dimensions.width.unwrap_or(0.0),
-                height: input.known_dimensions.height.unwrap_or(leaf.line_height),
+                width: input.known_dimensions.width.unwrap_or(pad_x),
+                height: input
+                    .known_dimensions
+                    .height
+                    .unwrap_or(leaf.line_height + pad_y),
             },
             ..LayoutOutput::HIDDEN
         };
@@ -4176,19 +4241,28 @@ fn measure_text(ctx: Option<&mut NodeContext>, input: LayoutInput) -> LayoutOutp
     // `height: 36px` submit button renders at one text line
     // (19px) instead of 36px, as google.com's buttons did.
     let (width, height) = match known_w {
-        Some(w) => (w, known_h.unwrap_or_else(|| wrap_height(shaped, w))),
+        Some(w) => (
+            w,
+            known_h.unwrap_or_else(|| wrap_height(shaped, (w - pad_x).max(0.0)) + pad_y),
+        ),
         None => match input.available_space.width {
             AvailableSpace::Definite(w) => {
-                (w, known_h.unwrap_or_else(|| wrap_height(shaped, w)))
+                let content_w = (w - pad_x).max(0.0);
+                (
+                    w,
+                    known_h.unwrap_or_else(|| wrap_height(shaped, content_w) + pad_y),
+                )
             }
             AvailableSpace::MinContent => (
-                shaped.min_content,
-                known_h.unwrap_or_else(|| wrap_height(shaped, shaped.min_content.max(1.0))),
+                shaped.min_content + pad_x,
+                known_h.unwrap_or_else(|| {
+                    wrap_height(shaped, shaped.min_content.max(1.0)) + pad_y
+                }),
             ),
             AvailableSpace::MaxContent => (
-                shaped.max_content,
+                shaped.max_content + pad_x,
                 known_h.unwrap_or_else(|| {
-                    shaped.segments.len() as f32 * shaped.line_height
+                    shaped.segments.len() as f32 * shaped.line_height + pad_y
                 }),
             ),
         },
@@ -4271,16 +4345,53 @@ fn set_buffer_text(buffer: &mut Buffer, leaf: &LeafText) {
 /// the pre-shape pass, so positions agree with layout. `text-align`
 /// is applied when *placing* lines (R10): each run is offset within
 /// the box width (center/right); `justify` renders as left in M2.
-fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox) -> Vec<ShapedGlyph> {
+fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox, viewport: (f32, f32)) -> Vec<ShapedGlyph> {
     let Some(leaf) = bx.text.as_ref() else {
         return Vec::new();
     };
+    // Text lives in the CONTENT box: the leaf's box is the border
+    // box, so shape at the content width and offset the glyph
+    // origins by the border + padding (google.com's "Sign in"
+    // painted its baseline ~10px too high because the glyphs sat
+    // at the border-box origin). `%` padding resolves against the
+    // containing-block width; the box's own width is the closest
+    // value available at glyph-shaping time (exact for `px`, the
+    // common case). Border widths resolve the same way the paint
+    // builder does (`%` → 0, `rem` against the 16px initial root
+    // size).
+    let resolve = |s: Spacing| -> f32 {
+        match s {
+            Spacing::Px(v) => v,
+            Spacing::Pct(f) => f * bx.width,
+            Spacing::Vh(f) => f / 100.0 * viewport.1,
+            Spacing::Vw(f) => f / 100.0 * viewport.0,
+            Spacing::Auto => 0.0,
+        }
+    };
+    let border_left = bx.style.border.widths[3].resolve_px(leaf.font_size, 16.0, viewport, 0.0);
+    let border_right = bx.style.border.widths[1].resolve_px(leaf.font_size, 16.0, viewport, 0.0);
+    let border_top = bx.style.border.widths[0].resolve_px(leaf.font_size, 16.0, viewport, 0.0);
+    let pad_left = resolve(bx.style.padding[3]);
+    let pad_right = resolve(bx.style.padding[1]);
+    let pad_top = resolve(bx.style.padding[0]);
+    let content_w = (bx.width - border_left - border_right - pad_left - pad_right).max(0.0);
     let mut buffer = Buffer::new(
         font_system,
         Metrics::new(leaf.font_size, leaf.line_height),
     );
     set_buffer_text(&mut buffer, leaf);
-    buffer.set_size(Some(bx.width), None);
+    // Mirror the measure path's 0.5px tolerance (see
+    // `wrap_height`): cosmic-text splits the final glyph of a line
+    // that measures exactly to the box width, so give the paint
+    // buffer the same half-pixel the measure path allows.
+    buffer.set_size(Some(content_w + 0.5), None);
+    // An overlong word must overflow, not split mid-word (the
+    // default `WordOrGlyph` split "Images" into "Image"/"s" on
+    // google.com); `nowrap`/`pre` never wrap at all.
+    buffer.set_wrap(match bx.style.white_space {
+        WhiteSpace::Nowrap | WhiteSpace::Pre => cosmic_text::Wrap::None,
+        _ => cosmic_text::Wrap::Word,
+    });
     // See `measure_text`: `layout_runs` does not shape on its own.
     buffer.shape_until_scroll(font_system, false);
 
@@ -4309,8 +4420,8 @@ fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox) -> Vec<ShapedGlyph> 
         // the glyph for its span color.
         let align_dx = match bx.style.text_align {
             TextAlign::Left | TextAlign::Justify => 0.0,
-            TextAlign::Center => (bx.width - run.line_w) / 2.0,
-            TextAlign::Right => bx.width - run.line_w,
+            TextAlign::Center => (content_w - run.line_w) / 2.0,
+            TextAlign::Right => content_w - run.line_w,
         };
         let line_start = line_starts.get(run.line_i).copied().unwrap_or(0);
         for g in run.glyphs {
@@ -4320,7 +4431,13 @@ fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox) -> Vec<ShapedGlyph> 
                 .find(|(r, _)| r.contains(&abs))
                 .map(|(_, c)| *c)
                 .unwrap_or([0, 0, 0]);
-            let physical = g.physical((bx.x + align_dx, bx.y + run.line_y), 1.0);
+            let physical = g.physical(
+                (
+                    bx.x + border_left + pad_left + align_dx,
+                    bx.y + border_top + pad_top + run.line_y,
+                ),
+                1.0,
+            );
             glyphs.push(ShapedGlyph {
                 cache_key: physical.cache_key,
                 x: physical.x as f32,
@@ -6450,6 +6567,45 @@ fn apply_decl(
                 style.box_shadow = shadows.clone();
             }
         }
+        "border" => {
+            if let Value::Border(b) = value {
+                style.border = *b;
+            }
+        }
+        "border-width" => {
+            if let Value::BorderWidths(w) = value {
+                style.border.widths = *w;
+            }
+        }
+        "border-style" => {
+            if let Value::BorderStyle(s) = value {
+                style.border.style = *s;
+            }
+        }
+        "border-color" => {
+            if let Value::BorderColor(c) = value {
+                style.border.color = *c;
+            }
+        }
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            if let Value::BorderSide {
+                side,
+                width,
+                style: s,
+                color,
+            } = value
+            {
+                if let Some(w) = width {
+                    style.border.widths[*side] = *w;
+                }
+                if let Some(s) = s {
+                    style.border.style = *s;
+                }
+                if let Some(c) = color {
+                    style.border.color = *c;
+                }
+            }
+        }
         "flex-direction" => {
             if let Value::Keyword(k) = value {
                 style.flex_direction = match k.as_str() {
@@ -7567,6 +7723,22 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
     s.padding.right = padding(style.padding[1]);
     s.padding.bottom = padding(style.padding[2]);
     s.padding.left = padding(style.padding[3]);
+    // Borders count in the box (content-box sizing grows the box
+    // by the widths; border-box sizing shrinks the content). A
+    // percentage width is invalid CSS and resolves to zero
+    // (`percent_base` 0.0); `rem` resolves against the 16px
+    // initial root size — `to_taffy_style` has no root font size
+    // in scope, and a non-default root size with a `rem` border
+    // is vanishingly rare.
+    let border_w = |w: pluto_css::CssLength| {
+        LengthPercentage::length(
+            w.resolve_px(style.font_size, 16.0, viewport, 0.0).max(0.0),
+        )
+    };
+    s.border.top = border_w(style.border.widths[0]);
+    s.border.right = border_w(style.border.widths[1]);
+    s.border.bottom = border_w(style.border.widths[2]);
+    s.border.left = border_w(style.border.widths[3]);
     let inset = |d: Option<Dim>| match d {
         Some(Dim::Px(v)) => LengthPercentageAuto::length(v),
         Some(Dim::Pct(f)) => LengthPercentageAuto::percent(f),
@@ -8926,6 +9098,97 @@ mod tests {
         assert_eq!(padbox.style.padding[0], Spacing::Vh(25.0));
         // 25vh of a 600px viewport = 150px of top padding.
         assert!((padbox.height - 150.0 - 16.0 * 1.2).abs() < 1.0, "pad height {}", padbox.height);
+    }
+
+    /// Regression test (Google hunt 2026-11-28): google.com's
+    /// "Sign in" button rendered its label ~10px too high. Root
+    /// cause: an inline-block element whose text is attached to its
+    /// own taffy leaf (see `build_atomic`) was measured at its
+    /// CONTENT size, but taffy uses the measure function's return
+    /// directly as the leaf's border-box size — so the box collapsed
+    /// to padding-only (46x20) and the glyphs sat at the border-box
+    /// origin. The box must be content + padding, and the glyphs
+    /// must sit inside the content box.
+    #[test]
+    fn sign_in_text_leaf_sits_in_content_box() {
+        let dom = parse_html(
+            r##"<a class="btn" href="#">Sign in</a>"##,
+        );
+        let sheet = Stylesheet::parse(
+            ".btn { display: inline-block; padding: 10px 23px; background: #0b57d0; color: #fff; border-radius: 20px; font-size: 14px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 1000.0, 800.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let btn = find_by_class(&dom, root, "btn").unwrap();
+        let btnbox = tree.boxes.iter().find(|b| b.dom == Some(btn)).unwrap();
+        let shaped = btnbox
+            .text
+            .as_ref()
+            .and_then(|t| t.shaped.as_ref())
+            .expect("button text is shaped");
+        // Border box = text content + padding (46 wide, 20 high).
+        assert!(
+            (btnbox.width - (shaped.max_content + 46.0)).abs() < 1.0,
+            "button width {} should be text {} + padding 46",
+            btnbox.width,
+            shaped.max_content
+        );
+        assert!(
+            (btnbox.height - (shaped.line_height + 20.0)).abs() < 1.0,
+            "button height {} should be line {} + padding 20",
+            btnbox.height,
+            shaped.line_height
+        );
+        // Glyphs sit inside the content box (border box + padding).
+        assert!(!btnbox.glyphs.is_empty(), "button has glyphs");
+        let content_x = btnbox.x + 23.0;
+        let content_top = btnbox.y + 10.0;
+        let content_bottom = content_top + shaped.line_height;
+        for g in &btnbox.glyphs {
+            assert!(
+                g.x >= content_x - 1.0,
+                "glyph x {} is left of the content box {content_x}",
+                g.x
+            );
+            assert!(
+                g.y >= content_top,
+                "glyph baseline y {} is above the content box top {content_top}",
+                g.y
+            );
+            assert!(
+                g.y <= content_bottom + 1.0,
+                "glyph baseline y {} is below the content box bottom {content_bottom}",
+                g.y
+            );
+        }
+    }
+
+    /// Borders count in the box (Google hunt 2026-11-28): a
+    /// content-box div with `border: 2px solid` grows by 2px a
+    /// side, and the UA stylesheet's `input { border: 1px solid }`
+    /// now takes effect (it was parsed but unmodelled before, so
+    /// inputs rendered borderless).
+    #[test]
+    fn border_counts_in_the_box_and_ua_input_has_one_px() {
+        let dom = parse_html(r#"<div class="b"></div><input class="i" type="text">"#);
+        let sheet = Stylesheet::parse(
+            ".b { width: 100px; height: 50px; border: 2px solid #000; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let div_id = find_by_class(&dom, root, "b").unwrap();
+        let bbox = tree.boxes.iter().find(|b| b.dom == Some(div_id)).unwrap();
+        assert_eq!(bbox.width, 104.0, "border grows the box: {bbox:?}");
+        assert_eq!(bbox.height, 54.0, "border grows the box: {bbox:?}");
+        let input_id = find_by_class(&dom, root, "i").unwrap();
+        let ibox = tree.boxes.iter().find(|b| b.dom == Some(input_id)).unwrap();
+        assert_eq!(
+            ibox.style.border.widths,
+            [pluto_css::CssLength::Px(1.0); 4],
+            "UA input border"
+        );
+        assert_eq!(ibox.style.border.style, pluto_css::BorderStyle::Solid);
     }
 
     /// The live example.com page as served 2026-11-23 (577 bytes):
@@ -11236,8 +11499,11 @@ mod tests {
         assert!(first.x < second.x, "search left of lucky");
         assert!(first.width > 50.0 && first.width < 200.0, "search w {}", first.width);
         assert!(second.width > 50.0 && second.width < 200.0, "lucky w {}", second.width);
-        assert_eq!(first.height, 36.0, "search h {}", first.height);
-        assert_eq!(second.height, 36.0, "lucky h {}", second.height);
+        // `height: 36px` is the content height (content-box
+        // sizing); the UA `input { border: 1px solid }` adds 2px
+        // to the border-box height (Stage 23, Google fix round).
+        assert_eq!(first.height, 38.0, "search h {}", first.height);
+        assert_eq!(second.height, 38.0, "lucky h {}", second.height);
         for b in boxes {
             let text = b.text.as_ref().map(|t| t.spans.iter().map(|s| s.text.clone()).collect::<String>());
             assert!(text.as_deref().is_some_and(|t| !t.is_empty()), "button has a label");

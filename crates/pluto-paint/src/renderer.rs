@@ -475,6 +475,85 @@ fn rounded_fs(in: RoundedOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Borders (Google hunt 2026-11-28): the ring is outer coverage
+/// minus inner coverage — the inner rect is the box shrunk by the
+/// per-side widths, the inner radii the outer radii shrunk by the
+/// adjacent widths (clamped at zero). Same 1px AA smoothstep and
+/// clip as the rounded fill; a degenerate inner rect (widths
+/// covering the whole box) collapses to a point, so the ring fills
+/// the box. Non-solid styles render as a solid ring in v1 — the
+/// fragment has no dash patterning.
+const BORDER_WGSL_BODY: &str = r#"
+@group(0) @binding(1)
+var<uniform> clip: ClipUniform;
+
+struct Uniforms {
+    viewport: vec2<f32>,
+    scroll: vec2<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> uniforms: Uniforms;
+
+struct BorderVertex {
+    @location(0) position: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) outer: vec4<f32>,
+    @location(3) outer_radii_a: vec4<f32>,
+    @location(4) outer_radii_b: vec4<f32>,
+    @location(5) inner: vec4<f32>,
+    @location(6) inner_radii_a: vec4<f32>,
+    @location(7) inner_radii_b: vec4<f32>,
+}
+
+struct BorderOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) page: vec2<f32>,
+    @location(2) outer: vec4<f32>,
+    @location(3) outer_radii_a: vec4<f32>,
+    @location(4) outer_radii_b: vec4<f32>,
+    @location(5) inner: vec4<f32>,
+    @location(6) inner_radii_a: vec4<f32>,
+    @location(7) inner_radii_b: vec4<f32>,
+}
+
+@vertex
+fn border_vs(v: BorderVertex) -> BorderOut {
+    var out: BorderOut;
+    let p = v.position - uniforms.scroll;
+    let ndc = vec2<f32>(
+        p.x / uniforms.viewport.x * 2.0 - 1.0,
+        1.0 - p.y / uniforms.viewport.y * 2.0,
+    );
+    out.pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.color = v.color;
+    out.page = v.position;
+    out.outer = v.outer;
+    out.outer_radii_a = v.outer_radii_a;
+    out.outer_radii_b = v.outer_radii_b;
+    out.inner = v.inner;
+    out.inner_radii_a = v.inner_radii_a;
+    out.inner_radii_b = v.inner_radii_b;
+    return out;
+}
+
+@fragment
+fn border_fs(in: BorderOut) -> @location(0) vec4<f32> {
+    let outer_half = in.outer.zw * 0.5;
+    let outer_center = in.outer.xy + outer_half;
+    let d_outer = rounded_box_sdf(in.page - outer_center, outer_half, in.outer_radii_a.xy, in.outer_radii_a.zw, in.outer_radii_b.xy, in.outer_radii_b.zw);
+    let inner_half = in.inner.zw * 0.5;
+    let inner_center = in.inner.xy + inner_half;
+    let d_inner = rounded_box_sdf(in.page - inner_center, inner_half, in.inner_radii_a.xy, in.inner_radii_a.zw, in.inner_radii_b.xy, in.inner_radii_b.zw);
+    let outer_cov = 1.0 - smoothstep(-0.5, 0.5, d_outer);
+    let inner_cov = 1.0 - smoothstep(-0.5, 0.5, d_inner);
+    let cov = (outer_cov - inner_cov) * clip_coverage(in.page);
+    if (cov <= 0.0) { discard; }
+    return vec4<f32>(in.color.rgb, in.color.a * cov);
+}
+"#;
+
 /// Box-shadow (Stage 8 Rec 4): one erf closed-form shader for both
 /// blurred and sharp shadows. The blur profile is the 1-D erf
 /// profile of the rounded-box SDF — on a straight edge it reduces
@@ -614,6 +693,24 @@ struct RoundedVertex {
     rect: [f32; 4],
     radii_a: [f32; 4],
     radii_b: [f32; 4],
+}
+
+/// One border vertex: the quad position, the colour, the outer
+/// rect + radii (the box's border box) and the inner rect + radii
+/// (the box shrunk by the per-side widths). The fragment draws
+/// outer coverage minus inner coverage, so the quad is the outer
+/// rect and the SDF fields do the ring. 30 floats = 120 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct BorderVertex {
+    pos: [f32; 2],
+    color: [f32; 4],
+    outer: [f32; 4],
+    outer_radii_a: [f32; 4],
+    outer_radii_b: [f32; 4],
+    inner: [f32; 4],
+    inner_radii_a: [f32; 4],
+    inner_radii_b: [f32; 4],
 }
 
 /// One box-shadow vertex: the quad position, the colour, the shadow
@@ -882,6 +979,119 @@ fn rounded_vertices_for(
     ]
 }
 
+/// The six vertices of a border ring: the outer rect's quad, with
+/// the outer rect + radii and the inner rect + radii riding per
+/// vertex. The inner rect is the box shrunk by the per-side widths
+/// (top, right, bottom, left); each inner radius is the outer
+/// radius shrunk by its two adjacent widths, clamped at zero. A
+/// degenerate inner rect (widths covering the whole box) collapses
+/// to a zero-area rect at the box origin, so the ring fills the
+/// box. Transform handling mirrors `rounded_vertices_for`.
+fn border_vertices_for(
+    item: &DisplayItem,
+    transform: &Affine,
+    opacity: f32,
+) -> Vec<BorderVertex> {
+    let DisplayItem::Border {
+        x,
+        y,
+        width,
+        height,
+        widths,
+        radii,
+        color,
+    } = item
+    else {
+        return Vec::new();
+    };
+    let (x0, y0, x1, y1) = (*x, *y, x + width, y + height);
+    let outer = transform_rect([*x, *y, *width, *height], transform);
+    let scaled = scale_radii(*radii, transform);
+    let outer_radii_a = [
+        scaled.top_left.0,
+        scaled.top_left.1,
+        scaled.top_right.0,
+        scaled.top_right.1,
+    ];
+    let outer_radii_b = [
+        scaled.bottom_right.0,
+        scaled.bottom_right.1,
+        scaled.bottom_left.0,
+        scaled.bottom_left.1,
+    ];
+    // Widths scale with the transform's per-axis stretch (the same
+    // approximation the radii use — see `scale_radii`); a zero
+    // width stays zero.
+    let sx = (transform.a * transform.a + transform.b * transform.b).sqrt();
+    let sy = (transform.c * transform.c + transform.d * transform.d).sqrt();
+    let (wt, wr, wb, wl) = (
+        widths[0] * sy,
+        widths[1] * sx,
+        widths[2] * sy,
+        widths[3] * sx,
+    );
+    let inner_local = [
+        x + wl,
+        y + wt,
+        (width - wl - wr).max(0.0),
+        (height - wt - wb).max(0.0),
+    ];
+    let (inner, inner_radii_a, inner_radii_b) =
+        if inner_local[2] <= 0.0 || inner_local[3] <= 0.0 {
+            // Degenerate: the ring fills the box.
+            (
+                transform_rect([*x, *y, 0.0, 0.0], transform),
+                [0.0; 4],
+                [0.0; 4],
+            )
+        } else {
+            let shrink = |r: (f32, f32), dw: f32, dh: f32| {
+                ((r.0 - dw).max(0.0), (r.1 - dh).max(0.0))
+            };
+            let inner_radii = ResolvedCorners {
+                top_left: shrink(radii.top_left, wl, wt),
+                top_right: shrink(radii.top_right, wr, wt),
+                bottom_right: shrink(radii.bottom_right, wr, wb),
+                bottom_left: shrink(radii.bottom_left, wl, wb),
+            };
+            let scaled_inner = scale_radii(inner_radii, transform);
+            (
+                transform_rect(inner_local, transform),
+                [
+                    scaled_inner.top_left.0,
+                    scaled_inner.top_left.1,
+                    scaled_inner.top_right.0,
+                    scaled_inner.top_right.1,
+                ],
+                [
+                    scaled_inner.bottom_right.0,
+                    scaled_inner.bottom_right.1,
+                    scaled_inner.bottom_left.0,
+                    scaled_inner.bottom_left.1,
+                ],
+            )
+        };
+    let c = dim(*color, opacity);
+    let quad = |pos: [f32; 2]| BorderVertex {
+        pos: xform(pos, transform),
+        color: c,
+        outer,
+        outer_radii_a,
+        outer_radii_b,
+        inner,
+        inner_radii_a,
+        inner_radii_b,
+    };
+    vec![
+        quad([x0, y0]),
+        quad([x1, y0]),
+        quad([x0, y1]),
+        quad([x1, y0]),
+        quad([x1, y1]),
+        quad([x0, y1]),
+    ]
+}
+
 /// The quad a shadow item draws, plus the shape + padding box the
 /// fragment evaluates against. Outer shadows cover the shape (the
 /// box expanded by spread, translated by the offset) inflated by
@@ -1044,6 +1254,8 @@ enum RunKind {
     Image,
     Rounded,
     Shadow,
+    /// Border rings: outer coverage minus inner coverage.
+    Border,
 }
 
 /// One maximal run of the display list: same pipeline, same clip
@@ -2210,6 +2422,9 @@ pub struct PaintRenderer {
     /// Box-shadow pipeline (Stage 8 Rec 4): the erf closed-form
     /// blur profile of the shape SDF (sharp branch at blur 0).
     shadow_pipeline: wgpu::RenderPipeline,
+    /// Border pipeline (Google hunt 2026-11-28): the fragment
+    /// draws outer rounded-rect coverage minus inner coverage.
+    border_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     /// The shared group-0 layout (binding 0: viewport/scroll
     /// uniform, vertex; binding 1: clip uniform, fragment): one
@@ -2246,6 +2461,7 @@ pub struct PaintRenderer {
     image_buffer: Option<wgpu::Buffer>,
     rounded_buffer: Option<wgpu::Buffer>,
     shadow_buffer: Option<wgpu::Buffer>,
+    border_buffer: Option<wgpu::Buffer>,
     /// The ordered draw runs of the last `prepare`, in list
     /// (paint) order. `render` walks these and nothing else.
     runs: Vec<DrawRun>,
@@ -2294,6 +2510,16 @@ pub struct PaintRenderer {
 
 impl PaintRenderer {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        // Surface wgpu validation errors on stderr instead of
+        // silently dropping the frame: on google.com (2026-11-28)
+        // nothing after the first BoxShadow painted on-box, and a
+        // validation error aborting the render pass mid-way is the
+        // prime suspect — without this handler it leaves no trace
+        // at all. The handler is per-device and idempotent (same
+        // handler on re-creation), and only fires on a real error.
+        device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
+            eprintln!("[pluto-paint] wgpu uncaptured error: {error:?}");
+        }));
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pluto viewport uniform"),
             contents: bytemuck::cast_slice(&[1.0f32, 1.0, 0.0, 0.0]),
@@ -2466,6 +2692,10 @@ impl PaintRenderer {
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pluto shadow shader"),
             source: wgpu::ShaderSource::Wgsl(format!("{CLIP_WGSL}{SHADOW_WGSL_BODY}").into()),
+        });
+        let border_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pluto border shader"),
+            source: wgpu::ShaderSource::Wgsl(format!("{CLIP_WGSL}{BORDER_WGSL_BODY}").into()),
         });
         let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pluto rect pipeline"),
@@ -2805,6 +3035,84 @@ impl PaintRenderer {
             multiview_mask: None,
             cache: None,
         });
+        // Borders (Google hunt 2026-11-28): the ring's outer +
+        // inner rect/radii ride per vertex (8 attributes, 144
+        // bytes); the fragment subtracts inner from outer coverage.
+        let border_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pluto border pipeline"),
+            layout: Some(&rect_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &border_shader,
+                entry_point: Some("border_vs"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<BorderVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 8,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 24,
+                            shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 40,
+                            shader_location: 3,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 56,
+                            shader_location: 4,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 72,
+                            shader_location: 5,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 88,
+                            shader_location: 6,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 104,
+                            shader_location: 7,
+                        },
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &border_shader,
+                entry_point: Some("border_fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         // Box shadows (Stage 8 Rec 4): one erf closed-form shader
         // for blurred and sharp shadows; the shape (already
         // expanded by spread and translated by the offset) rides
@@ -2904,6 +3212,7 @@ impl PaintRenderer {
             image_pipeline,
             rounded_pipeline,
             shadow_pipeline,
+            border_pipeline,
             uniform_buffer,
             uniform_clip_bind_group_layout: uniform_bind_group_layout,
             atlas_texture,
@@ -2923,6 +3232,7 @@ impl PaintRenderer {
             image_buffer: None,
             rounded_buffer: None,
             shadow_buffer: None,
+            border_buffer: None,
             runs: Vec::new(),
             clip_groups: Vec::new(),
             image_textures: HashMap::new(),
@@ -3011,6 +3321,7 @@ impl PaintRenderer {
             self.image_buffer = None;
             self.rounded_buffer = None;
             self.shadow_buffer = None;
+            self.border_buffer = None;
             if let Ok(mut counters) = perf::global().lock() {
                 counters.frames_clean_skipped += 1;
             }
@@ -3041,6 +3352,7 @@ impl PaintRenderer {
         let mut image_vertices: Vec<ImageVertex> = Vec::new();
         let mut rounded_vertices: Vec<RoundedVertex> = Vec::new();
         let mut shadow_vertices: Vec<ShadowVertex> = Vec::new();
+        let mut border_vertices: Vec<BorderVertex> = Vec::new();
         let mut runs: Vec<DrawRun> = Vec::new();
         let mut clip_groups: Vec<wgpu::BindGroup> = Vec::new();
         let mut clip_data: Vec<ClipUniformData> = Vec::new();
@@ -3399,6 +3711,23 @@ impl PaintRenderer {
                     extend_run(
                         &mut runs,
                         RunKind::Shadow,
+                        clip_index,
+                        scissor,
+                        first,
+                        count,
+                        None,
+                    );
+                }
+                DisplayItem::Border { .. } => {
+                    has_content = true;
+                    let first = border_vertices.len() as u32;
+                    let verts =
+                        border_vertices_for(item, &effective_transform, effective_opacity);
+                    let count = verts.len() as u32;
+                    border_vertices.extend(verts);
+                    extend_run(
+                        &mut runs,
+                        RunKind::Border,
                         clip_index,
                         scissor,
                         first,
@@ -3788,6 +4117,73 @@ impl PaintRenderer {
             }
         }
 
+        // The post-shadow cutoff (google.com 2026-11-28): a run
+        // whose vertex range exceeds its buffer aborts the render
+        // pass at that draw on some drivers, taking every later
+        // draw with it — and the frame then sticks, because the
+        // next identical frame is clean-skipped (see the identity
+        // check above). Validate every run's range here, loudly,
+        // and clamp it to the buffer instead of submitting an
+        // out-of-range draw.
+        let buffer_len = |kind: RunKind| -> u32 {
+            match kind {
+                RunKind::Rect => rect_vertices.len() as u32,
+                RunKind::Vector => vector_vertices.len() as u32,
+                RunKind::Glyph | RunKind::ColourGlyph => glyph_vertices.len() as u32,
+                RunKind::Image => image_vertices.len() as u32,
+                RunKind::Rounded => rounded_vertices.len() as u32,
+                RunKind::Shadow => shadow_vertices.len() as u32,
+                RunKind::Border => border_vertices.len() as u32,
+            }
+        };
+        for run in runs.iter_mut() {
+            let len = buffer_len(run.kind);
+            if run.first_vertex > len || run.first_vertex + run.vertex_count > len {
+                eprintln!(
+                    "[pluto-paint] run out of range: {:?} {}..{} exceeds buffer len {len} (clamped)",
+                    run.kind,
+                    run.first_vertex,
+                    run.first_vertex + run.vertex_count
+                );
+                run.vertex_count = len.saturating_sub(run.first_vertex);
+            }
+        }
+        if std::env::var_os("PLUTO_PAINT_DEBUG").is_some_and(|v| v == "1") {
+            let mut counts: [usize; 8] = [0; 8];
+            for run in &runs {
+                let slot = match run.kind {
+                    RunKind::Rect => 0,
+                    RunKind::Vector => 1,
+                    RunKind::Glyph => 2,
+                    RunKind::ColourGlyph => 3,
+                    RunKind::Image => 4,
+                    RunKind::Rounded => 5,
+                    RunKind::Shadow => 6,
+                    RunKind::Border => 7,
+                };
+                counts[slot] += 1;
+            }
+            eprintln!(
+                "[pluto-paint] prepare: {} runs (rect {} vector {} glyph {} colour-glyph {} image {} rounded {} shadow {} border {}), vertices rect {} vector {} glyph {} image {} rounded {} shadow {} border {}",
+                runs.len(),
+                counts[0],
+                counts[1],
+                counts[2],
+                counts[3],
+                counts[4],
+                counts[5],
+                counts[6],
+                counts[7],
+                rect_vertices.len(),
+                vector_vertices.len(),
+                glyph_vertices.len(),
+                image_vertices.len(),
+                rounded_vertices.len(),
+                shadow_vertices.len(),
+                border_vertices.len(),
+            );
+        }
+
         self.runs = runs;
         self.clip_groups = clip_groups;
         self.items_culled = culled;
@@ -3799,6 +4195,7 @@ impl PaintRenderer {
         self.rounded_buffer =
             make_buffer(device, "pluto rounded vertices", &rounded_vertices);
         self.shadow_buffer = make_buffer(device, "pluto shadow vertices", &shadow_vertices);
+        self.border_buffer = make_buffer(device, "pluto border vertices", &border_vertices);
 
         // Frame instrumentation (Stage 8 Rec 5, report §i).
         if let Ok(mut counters) = perf::global().lock() {
@@ -3846,7 +4243,23 @@ impl PaintRenderer {
         scale: f32,
     ) {
         let started = Instant::now();
-        for run in &self.runs {
+        // Opt-in per-run trace (`PLUTO_PAINT_DEBUG=1`): which
+        // draws execute, in order, with their vertex ranges and
+        // scissors — the evidence for the post-shadow cutoff
+        // (google.com 2026-11-28), where the draws after the first
+        // BoxShadow never appeared on-box.
+        let debug = std::env::var_os("PLUTO_PAINT_DEBUG").is_some_and(|v| v == "1");
+        for (run_i, run) in self.runs.iter().enumerate() {
+            if debug {
+                eprintln!(
+                    "[pluto-paint] run {run_i} {:?} verts {}..{} clip {} scissor {:?}",
+                    run.kind,
+                    run.first_vertex,
+                    run.first_vertex + run.vertex_count,
+                    run.clip,
+                    run.scissor
+                );
+            }
             // The run's page-space scissor to target pixels, or
             // the whole widget when the run has none. A scissor
             // that rounds to empty skips the run — never a
@@ -3926,6 +4339,15 @@ impl PaintRenderer {
                         continue;
                     };
                     pass.set_pipeline(&self.shadow_pipeline);
+                    pass.set_bind_group(0, &self.clip_groups[run.clip], &[]);
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(range, 0..1);
+                }
+                RunKind::Border => {
+                    let Some(buffer) = &self.border_buffer else {
+                        continue;
+                    };
+                    pass.set_pipeline(&self.border_pipeline);
                     pass.set_bind_group(0, &self.clip_groups[run.clip], &[]);
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     pass.draw(range, 0..1);
@@ -4472,6 +4894,75 @@ mod tests {
     }
 
     #[test]
+    fn border_vertices_apply_transform_and_opacity() {
+        // Google hunt 2026-11-28: a 2px ring on a 100x50 box at
+        // (10, 20) with 4px radii, translated (50, 60) at 0.5
+        // opacity. The outer rect is the box; the inner rect is
+        // the box shrunk by the widths; each inner radius is the
+        // outer radius shrunk by its two adjacent widths.
+        let radii = ResolvedCorners {
+            top_left: (4.0, 4.0),
+            top_right: (4.0, 4.0),
+            bottom_right: (4.0, 4.0),
+            bottom_left: (4.0, 4.0),
+        };
+        let verts = border_vertices_for(
+            &DisplayItem::Border {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 50.0,
+                widths: [2.0; 4],
+                radii,
+                color: [0.0, 0.0, 0.0, 0.8],
+            },
+            &Affine::translate(50.0, 60.0),
+            0.5,
+        );
+        assert_eq!(verts.len(), 6);
+        let pts: Vec<[f32; 2]> = verts.iter().map(|v| v.pos).collect();
+        // The quad is the box itself (no blur falloff inflation).
+        assert!(pts.iter().any(|p| (p[0] - 60.0).abs() < 0.01 && (p[1] - 80.0).abs() < 0.01));
+        assert!(pts.iter().any(|p| (p[0] - 160.0).abs() < 0.01 && (p[1] - 130.0).abs() < 0.01));
+        assert!(verts.iter().all(|v| v.outer == [60.0, 80.0, 100.0, 50.0]));
+        assert!(verts.iter().all(|v| v.inner == [62.0, 82.0, 96.0, 46.0]));
+        assert!(verts.iter().all(|v| v.outer_radii_a == [4.0, 4.0, 4.0, 4.0]));
+        assert!(verts.iter().all(|v| v.outer_radii_b == [4.0, 4.0, 4.0, 4.0]));
+        assert!(verts.iter().all(|v| v.inner_radii_a == [2.0, 2.0, 2.0, 2.0]));
+        assert!(verts.iter().all(|v| v.inner_radii_b == [2.0, 2.0, 2.0, 2.0]));
+        assert!(verts.iter().all(|v| v.color == [0.0, 0.0, 0.0, 0.4]));
+    }
+
+    #[test]
+    fn border_vertices_degenerate_inner_fills_the_box() {
+        // Widths covering the whole box: the inner rect collapses
+        // to zero area and the ring fills the box.
+        let radii = ResolvedCorners {
+            top_left: (4.0, 4.0),
+            top_right: (4.0, 4.0),
+            bottom_right: (4.0, 4.0),
+            bottom_left: (4.0, 4.0),
+        };
+        let verts = border_vertices_for(
+            &DisplayItem::Border {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+                widths: [6.0; 4],
+                radii,
+                color: [0.0, 0.0, 0.0, 1.0],
+            },
+            &Affine::identity(),
+            1.0,
+        );
+        assert_eq!(verts.len(), 6);
+        assert!(verts.iter().all(|v| v.inner == [0.0, 0.0, 0.0, 0.0]));
+        assert!(verts.iter().all(|v| v.inner_radii_a == [0.0; 4]));
+        assert!(verts.iter().all(|v| v.inner_radii_b == [0.0; 4]));
+    }
+
+    #[test]
     fn canvas_rect_stays_glued_to_the_viewport() {
         // Scrolled down 100px, the canvas moves down 100 in page
         // space — the shader's subtraction then leaves it exactly
@@ -4652,6 +5143,7 @@ mod tests {
             ("image", format!("{CLIP_WGSL}{IMAGE_WGSL_BODY}")),
             ("rounded", format!("{CLIP_WGSL}{ROUNDED_WGSL_BODY}")),
             ("shadow", format!("{CLIP_WGSL}{SHADOW_WGSL_BODY}")),
+            ("border", format!("{CLIP_WGSL}{BORDER_WGSL_BODY}")),
             ("vector", format!("{CLIP_WGSL}{VECTOR_WGSL_BODY}")),
         ];
         for (name, src) in sources {
@@ -4667,5 +5159,240 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A wgpu device for headless `prepare` tests, or `None`
+    /// (skip) on GPU-less machines.
+    fn test_device(label: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let adapter = match futures_executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+            },
+        )) {
+            Ok(adapter) => adapter,
+            Err(err) => {
+                eprintln!("{label}: SKIP — no wgpu adapter ({err:?})");
+                return None;
+            }
+        };
+        Some(
+            futures_executor::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some(label),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                },
+            ))
+            .unwrap_or_else(|e| panic!("{label}: request_device: {e:?}")),
+        )
+    }
+
+    /// Regression test (Google hunt 2026-11-28): on google.com,
+    /// nothing after the first BoxShadow painted on-box. The
+    /// display list itself was correct (shadow, then rect, then
+    /// glyphs, all in order), so `prepare` must keep the post-
+    /// shadow runs, in order, with vertex ranges inside their
+    /// buffers — an out-of-range draw aborts the render pass
+    /// mid-way on some drivers. Needs a wgpu adapter; skips (like
+    /// the raster spike) on GPU-less machines.
+    #[test]
+    fn post_shadow_runs_survive_prepare_in_order() {
+        let Some((device, queue)) = test_device("pluto post_shadow_runs") else {
+            return;
+        };
+        // google.com's search container: 24px radii, blur 6,
+        // rgba(32,33,36,0.28), followed by a fill and black glyphs.
+        let radii = ResolvedCorners {
+            top_left: (24.0, 24.0),
+            top_right: (24.0, 24.0),
+            bottom_right: (24.0, 24.0),
+            bottom_left: (24.0, 24.0),
+        };
+        let keys = shaped_keys();
+        let glyphs: Vec<crate::PaintGlyph> = keys
+            .iter()
+            .take(8)
+            .enumerate()
+            .map(|(i, key)| crate::PaintGlyph {
+                key: crate::GlyphKey::from(*key),
+                x: 140.0 + i as f32 * 10.0,
+                y: 300.0,
+            })
+            .collect();
+        let mut list = DisplayList::new();
+        // Item 0 is the canvas fill (DisplayList::build pushes it
+        // first; prepare treats it as the viewport background).
+        list.push(DisplayItem::FillRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 800.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+        list.push(DisplayItem::BoxShadow {
+            x: 140.0,
+            y: 181.0,
+            width: 580.0,
+            height: 46.0,
+            radii,
+            offset_x: 0.0,
+            offset_y: 1.0,
+            blur: 6.0,
+            spread: 0.0,
+            color: [32.0 / 255.0, 33.0 / 255.0, 36.0 / 255.0, 0.28],
+            inset: false,
+        });
+        list.push(DisplayItem::FillRect {
+            x: 140.0,
+            y: 181.0,
+            width: 580.0,
+            height: 46.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+        list.push(DisplayItem::Glyphs {
+            color: [0.0, 0.0, 0.0, 1.0],
+            glyphs,
+        });
+        let resources = ResourceTable::new();
+        let mut renderer =
+            PaintRenderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
+        renderer.prepare(&list, &resources, &device, &queue, (1000.0, 800.0), (0.0, 0.0));
+        let kinds: Vec<RunKind> = renderer.runs.iter().map(|r| r.kind).collect();
+        let shadow_pos = kinds
+            .iter()
+            .position(|k| *k == RunKind::Shadow)
+            .expect("a shadow run");
+        let glyph_pos = kinds
+            .iter()
+            .position(|k| *k == RunKind::Glyph)
+            .expect("a glyph run after the shadow");
+        assert!(
+            shadow_pos < glyph_pos,
+            "shadow run at {shadow_pos} must precede the glyph run at {glyph_pos} (runs: {kinds:?})"
+        );
+        // Every run's range inside its own buffer (6 vertices per
+        // shadow quad / rect, 6 per glyph): the prepare-time
+        // validation clamps violations, so a range here that is
+        // short of the item's vertices means the clamp fired.
+        for run in &renderer.runs {
+            // Buffer byte sizes divided by the vertex stride
+            // (Rect 24, Vector 24, Glyph/Image 32, Rounded 72,
+            // Shadow 128, Border 120 — the `#[repr(C)]` vertex
+            // structs above).
+            let buffer_len = match run.kind {
+                RunKind::Rect => renderer.rect_buffer.as_ref().map(|b| b.size() / 24),
+                RunKind::Vector => renderer.vector_buffer.as_ref().map(|b| b.size() / 24),
+                RunKind::Glyph | RunKind::ColourGlyph => {
+                    renderer.glyph_buffer.as_ref().map(|b| b.size() / 32)
+                }
+                RunKind::Image => renderer.image_buffer.as_ref().map(|b| b.size() / 32),
+                RunKind::Rounded => renderer.rounded_buffer.as_ref().map(|b| b.size() / 72),
+                RunKind::Shadow => renderer.shadow_buffer.as_ref().map(|b| b.size() / 128),
+                RunKind::Border => renderer.border_buffer.as_ref().map(|b| b.size() / 120),
+            };
+            let len = buffer_len.expect("run kind has a buffer") as u32;
+            assert!(
+                run.first_vertex + run.vertex_count <= len,
+                "{:?} run {}..{} exceeds buffer len {len}",
+                run.kind,
+                run.first_vertex,
+                run.first_vertex + run.vertex_count
+            );
+            assert!(run.vertex_count > 0, "{:?} run must draw vertices", run.kind);
+        }
+        assert_eq!(
+            renderer.runs[shadow_pos].vertex_count, 6,
+            "one shadow quad is 6 vertices"
+        );
+        assert_eq!(
+            renderer.runs[glyph_pos].vertex_count, 48,
+            "8 glyphs are 48 vertices"
+        );
+    }
+
+    /// Border round (Google hunt 2026-11-28): a 1px ring on a
+    /// 580x46 box prepares into one Border run of 6 vertices,
+    /// in range, and a glyph run after it survives — the search
+    /// box's ring and its text must both reach the frame.
+    #[test]
+    fn border_run_survives_prepare() {
+        let Some((device, queue)) = test_device("pluto border_run") else {
+            return;
+        };
+        let radii = ResolvedCorners {
+            top_left: (24.0, 24.0),
+            top_right: (24.0, 24.0),
+            bottom_right: (24.0, 24.0),
+            bottom_left: (24.0, 24.0),
+        };
+        let keys = shaped_keys();
+        let glyphs: Vec<crate::PaintGlyph> = keys
+            .iter()
+            .take(4)
+            .enumerate()
+            .map(|(i, key)| crate::PaintGlyph {
+                key: crate::GlyphKey::from(*key),
+                x: 150.0 + i as f32 * 10.0,
+                y: 200.0,
+            })
+            .collect();
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::FillRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 800.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+        list.push(DisplayItem::Border {
+            x: 140.0,
+            y: 181.0,
+            width: 580.0,
+            height: 46.0,
+            widths: [1.0; 4],
+            radii,
+            color: [0.1, 0.1, 0.1, 1.0],
+        });
+        list.push(DisplayItem::Glyphs {
+            color: [0.0, 0.0, 0.0, 1.0],
+            glyphs,
+        });
+        let resources = ResourceTable::new();
+        let mut renderer = PaintRenderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
+        renderer.prepare(&list, &resources, &device, &queue, (1000.0, 800.0), (0.0, 0.0));
+        let kinds: Vec<RunKind> = renderer.runs.iter().map(|r| r.kind).collect();
+        let border_pos = kinds
+            .iter()
+            .position(|k| *k == RunKind::Border)
+            .expect("a border run");
+        let glyph_pos = kinds
+            .iter()
+            .position(|k| *k == RunKind::Glyph)
+            .expect("a glyph run after the border");
+        assert!(
+            border_pos < glyph_pos,
+            "border run at {border_pos} must precede the glyph run at {glyph_pos} (runs: {kinds:?})"
+        );
+        assert_eq!(
+            renderer.runs[border_pos].vertex_count, 6,
+            "one border quad is 6 vertices"
+        );
+        let len = renderer.border_buffer.as_ref().unwrap().size() / 120;
+        let run = &renderer.runs[border_pos];
+        assert!(
+            run.first_vertex + run.vertex_count <= len as u32,
+            "border run {}..{} exceeds buffer len {len}",
+            run.first_vertex,
+            run.first_vertex + run.vertex_count
+        );
     }
 }

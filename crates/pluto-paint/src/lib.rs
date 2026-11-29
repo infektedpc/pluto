@@ -134,6 +134,26 @@ pub enum DisplayItem {
         color: [f32; 4],
         inset: bool,
     },
+    /// A border ring (Google hunt 2026-11-28): the box's border
+    /// box with per-side widths, the box's `border-radius`, and
+    /// one color. The renderer draws the ring as outer coverage
+    /// minus inner coverage (the inner rect is the box shrunk by
+    /// the widths, the inner radii the outer radii shrunk by the
+    /// widths, clamped at zero). Non-solid styles render as a
+    /// solid ring in v1; `none`/`hidden` and all-zero widths are
+    /// never emitted (see the builder). Emitted after the
+    /// background, before inset shadows — so content paints over
+    /// the ring's inner edge, like a browser.
+    Border {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        /// Per-side widths in px: top, right, bottom, left.
+        widths: [f32; 4],
+        radii: ResolvedCorners,
+        color: [f32; 4],
+    },
     /// Push a clip rect for a scroll container: every following item
     /// paints clipped to this rect until the matching `PopClip`.
     /// (R14, M2: the vocabulary gains the clip; the shader-side
@@ -316,6 +336,13 @@ impl DisplayItem {
                 ..
             }
             | DisplayItem::SelectionRect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | DisplayItem::Border {
                 x,
                 y,
                 width,
@@ -728,6 +755,29 @@ impl DisplayList {
                         return Err(ValidationError::ShadowBlurTooLarge(*blur));
                     }
                     check_size(*spread)?;
+                    for c in color {
+                        if !c.is_finite() || !(0.0..=1.0).contains(c) {
+                            return Err(ValidationError::BadColor(*c));
+                        }
+                    }
+                }
+                DisplayItem::Border {
+                    x,
+                    y,
+                    width,
+                    height,
+                    widths,
+                    radii,
+                    color,
+                } => {
+                    check_coord(*x)?;
+                    check_coord(*y)?;
+                    check_size(*width)?;
+                    check_size(*height)?;
+                    for w in widths {
+                        check_size(*w)?;
+                    }
+                    check_radii(*radii)?;
                     for c in color {
                         if !c.is_finite() || !(0.0..=1.0).contains(c) {
                             return Err(ValidationError::BadColor(*c));
@@ -1189,6 +1239,60 @@ impl DisplayList {
                             color: rgba(bg),
                         });
                     }
+                }
+                // The border ring: after the background (it paints
+                // over the background's edge), before inset shadows
+                // and content. Widths resolve like the shadow
+                // lengths (a percentage width is invalid and
+                // resolves to zero); the color is the border color
+                // or the element's `color` (currentColor). Boxes
+                // with no border paint nothing here.
+                if !bx.style.border.is_empty() {
+                    let b = &bx.style.border;
+                    let widths = [
+                        b.widths[0].resolve_px(
+                            bx.style.font_size,
+                            layout.root_font_size,
+                            layout.viewport,
+                            0.0,
+                        ),
+                        b.widths[1].resolve_px(
+                            bx.style.font_size,
+                            layout.root_font_size,
+                            layout.viewport,
+                            0.0,
+                        ),
+                        b.widths[2].resolve_px(
+                            bx.style.font_size,
+                            layout.root_font_size,
+                            layout.viewport,
+                            0.0,
+                        ),
+                        b.widths[3].resolve_px(
+                            bx.style.font_size,
+                            layout.root_font_size,
+                            layout.viewport,
+                            0.0,
+                        ),
+                    ];
+                    let color = match b.color {
+                        Some((r, g, bl, a)) => [
+                            r as f32 / 255.0,
+                            g as f32 / 255.0,
+                            bl as f32 / 255.0,
+                            a,
+                        ],
+                        None => rgba(bx.style.color),
+                    };
+                    list.0.push(DisplayItem::Border {
+                        x: bx.x,
+                        y: bx.y,
+                        width: bx.width,
+                        height: bx.height,
+                        widths,
+                        radii: bx.radii,
+                        color,
+                    });
                 }
                 for shadow in shadows.iter().rev().filter(|s| s.inset) {
                     list.0.push(shadow_item(bx, *shadow));
@@ -2421,6 +2525,67 @@ mod tests {
             .expect("layout builds");
         let list = DisplayList::build(&tree);
         (dom, tree, list)
+    }
+
+    /// Borders emit a ring item (Google hunt 2026-11-28): the
+    /// search container's only visible cue was its faint shadow,
+    /// because Pluto painted no borders at all. A bordered box
+    /// emits one `Border` item after its background, with the
+    /// resolved widths and color; an unbordered box emits none.
+    /// The UA `input { border: 1px solid }` emits a 1px ring in
+    /// the input's own color (black).
+    #[test]
+    fn bordered_box_emits_a_border_ring() {
+        let (dom, tree, list) = build_list(
+            r#"<div class="card"></div><input class="q" type="text">"#,
+            ".card { width: 100px; height: 50px; border: 2px solid #1a73e8; border-radius: 8px; }",
+        );
+        let root = dom.root().unwrap();
+        let card = find_by_class(&dom, root, "card").unwrap();
+        let card_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(card))
+            .unwrap();
+        let borders: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::Border { .. }))
+            .collect();
+        // One ring for the card, one for the input.
+        assert_eq!(borders.len(), 2, "borders: {borders:?}");
+        match borders[0] {
+            DisplayItem::Border {
+                x,
+                y,
+                width,
+                height,
+                widths,
+                color,
+                ..
+            } => {
+                assert_eq!((*x, *y), (card_box.x, card_box.y));
+                assert_eq!((*width, *height), (card_box.width, card_box.height));
+                assert_eq!(*widths, [2.0, 2.0, 2.0, 2.0]);
+                assert!((color[2] - 232.0 / 255.0).abs() < 0.001, "color: {color:?}");
+            }
+            other => panic!("expected a Border item, got {other:?}"),
+        }
+        match borders[1] {
+            DisplayItem::Border { widths, .. } => {
+                assert_eq!(*widths, [1.0, 1.0, 1.0, 1.0]);
+            }
+            other => panic!("expected the input Border item, got {other:?}"),
+        }
+        // The card's ring comes after its background in paint order.
+        let bg_pos = list.0.iter().position(|i| {
+            matches!(i, DisplayItem::RoundedRect { width, .. } if *width == card_box.width)
+        });
+        let border_pos = list
+            .0
+            .iter()
+            .position(|i| matches!(i, DisplayItem::Border { widths, .. } if *widths == [2.0; 4]));
+        assert!(bg_pos < border_pos, "border after background");
     }
 
     /// First element with this class, depth-first (mirrors the

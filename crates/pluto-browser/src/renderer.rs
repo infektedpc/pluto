@@ -1837,6 +1837,15 @@ struct TabState {
     /// `TitleChanged` fires at most once per submit, only when
     /// the title actually changed.
     last_title: String,
+    /// The navigation epoch the installed document belongs to
+    /// (Google hunt 2026-11-28): `None` while no document of
+    /// the current navigation is installed — set where
+    /// documents are installed in `handle_nav_outcome`, cleared
+    /// at navigation start. The title read in
+    /// `layout_and_submit` only trusts a document whose epoch
+    /// matches `nav_epoch`, so a layout during a stalled fetch
+    /// cannot re-emit the previous page's title.
+    document_epoch: Option<u64>,
     /// The favicon URL for the current page (Rec 7), if any.
     favicon_url: Option<String>,
     /// The favicon's resource id in the worker cache, once
@@ -2162,6 +2171,7 @@ impl TabState {
             devtools_highlight: None,
             devtools_overrides: HashMap::new(),
             last_title: String::new(),
+            document_epoch: None,
             favicon_url: None,
             favicon_resource: None,
             image_request_tx,
@@ -2441,6 +2451,26 @@ async fn tab_main(
                 // there when it opens (the shell caps its per-tab
                 // buffer).
                 drain_console_lines(&mut state, &events);
+                // M10 Rec 1: CSP violations — in-process mode
+                // only. The tab thread owns the fetch here (no
+                // broker), so its own loader recorded the
+                // violations; drain them into the same
+                // `ConsoleLines` shape the shell stores. In
+                // broker mode the shell drains the broker's
+                // loader instead (its `RendererEvent` arm), so
+                // this stays skipped there — the two drains never
+                // double-report. Nothing is sent when nothing was
+                // recorded since the last tick.
+                if state.broker_handle.is_none() {
+                    let violations = state.loader.drain_csp_violations();
+                    if !violations.is_empty() {
+                        let lines = violations
+                            .into_iter()
+                            .map(|(_, violation)| violation.console_line())
+                            .collect();
+                        let _ = events.try_send(RendererToBrowser::ConsoleLines { lines });
+                    }
+                }
                 // Stage 12 Rec 7: a script may have asked for a
                 // navigation (`location.assign` / `reload`) or an
                 // image load (`Image().src` / `<img>` src) — the
@@ -4518,6 +4548,7 @@ fn start_navigation_with_body(
     state.favicon_url = None;
     state.favicon_resource = None;
     state.last_title = String::new();
+    state.document_epoch = None;
     state.last_display = None;
     state.devtools_highlight = None;
     // Stage 19 (M9 stage 4): a navigation drops the old page's
@@ -4684,6 +4715,7 @@ async fn handle_nav_outcome(
                 .visited_urls
                 .insert(visited_key(&final_url).to_string());
             state.document = Some((*document).clone());
+            state.document_epoch = Some(epoch);
             // Stage 11 Rec 7: determine the favicon now that the
             // document is committed — link[rel=icon], else the
             // origin's /favicon.ico, once per origin per session.
@@ -4712,6 +4744,7 @@ async fn handle_nav_outcome(
                 // replaces the current entry in place on a
                 // `location.replace()` commit instead of pushing.
                 replace: state.nav_replace,
+                epoch,
             })
             .await
             {
@@ -4735,6 +4768,7 @@ async fn handle_nav_outcome(
             eprintln!("[pluto-worker] nav outcome failed epoch={} url={} reason={}", epoch, url, reason);
             let document = page::parse_document(&page::error_document(&url, &reason));
             state.document = Some(document.clone());
+            state.document_epoch = Some(epoch);
             state.scroll_offsets.clear();
             layout_and_submit(state, events, Some(document), false, std::time::Instant::now()).await;
             let _ = emit_tab(
@@ -5871,9 +5905,20 @@ async fn layout_and_submit(
     // `TitleChanged` fires at most once per submit, only when
     // the title actually changed (a title-setting loop cannot
     // spam IPC: one coalesced event per frame at most).
-    let title = document
-        .as_ref()
-        .or(state.document.as_ref())
+    // Google hunt 2026-11-28: neither the freshly-passed
+    // document nor the retained one is trusted unless its epoch
+    // matches the current navigation — during a stalled fetch
+    // both still hold the previous page, and reading its title
+    // is what made the tab say "Example Domain" on google.com.
+    // A tick whose host doc lags the install is covered the
+    // same way: the host swap precedes the install, so the
+    // epoch is not yet set and the title reads empty.
+    let title_doc = if state.document_epoch == Some(state.nav_epoch) {
+        document.as_ref().or(state.document.as_ref())
+    } else {
+        None
+    };
+    let title = title_doc
         .map(|doc| document_title(doc.dom()))
         .unwrap_or_default();
     // Perf (Stage 8 Rec 5): the whole build — layout tree,
@@ -6147,7 +6192,15 @@ async fn layout_and_submit(
             // most — only when it changed since the last submit.
             if submitted && title != state.last_title {
                 state.last_title = title.clone();
-                if !emit_tab(events, RendererToBrowser::TitleChanged { title }).await {
+                if !emit_tab(
+                    events,
+                    RendererToBrowser::TitleChanged {
+                        title,
+                        epoch: state.nav_epoch,
+                    },
+                )
+                .await
+                {
                     return false;
                 }
             }
@@ -7500,10 +7553,20 @@ mod tests {
 </body>
 </html>"#;
 
+    /// A second titled page for the stale-title test: its title
+    /// differs from `EXAMPLE_COM`'s, so a re-emission of the old
+    /// title during a stalled fetch is observable.
+    const OTHER_PAGE: &str = r#"<!doctype html>
+<html>
+<head><title>Other Page</title></head>
+<body><p>other</p></body>
+</html>"#;
+
     /// Local server returning the example document, same pattern as
     /// pluto-net's and page's tests. No internet needed (hyper has
     /// no proxy support). `/slow` answers after 500 ms, so a
-    /// navigation to it can be cancelled mid-flight.
+    /// navigation to it can be cancelled mid-flight. `/other`
+    /// serves a differently-titled page for the stale-title test.
     async fn serve(listener: TcpListener) {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -7525,7 +7588,13 @@ mod tests {
                 if path == "/slow" {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                let body = if path == "/svg" { SVG_PAGE } else { EXAMPLE_COM };
+                let body = if path == "/svg" {
+                    SVG_PAGE
+                } else if path == "/other" {
+                    OTHER_PAGE
+                } else {
+                    EXAMPLE_COM
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -7852,6 +7921,19 @@ mod tests {
                 },
                 other => panic!("expected a RendererEvent, got {other:?}"),
             }
+        }
+    }
+
+    /// Like `next_event`, but returns every `RendererEvent`
+    /// including the out-of-band ones `next_event` skips
+    /// (`TitleChanged`, `LoadProgress`, …). `None` on timeout or
+    /// a closed channel.
+    async fn next_renderer_event(
+        rx: &mut mpsc::Receiver<crate::Message>,
+    ) -> Option<RendererToBrowser> {
+        match tokio::time::timeout(Duration::from_secs(10), rx.next()).await {
+            Ok(Some(crate::Message::RendererEvent(_, event))) => Some(event),
+            _ => None,
         }
     }
 
@@ -8413,6 +8495,93 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+    /// Regression test (Google hunt 2026-11-28): navigating away
+    /// from a titled page to a slow page, then resizing mid-fetch,
+    /// re-emitted the OLD page's title — the tab said
+    /// "Example Domain" while loading google.com. The worker only
+    /// trusts a document whose epoch matches the current
+    /// navigation, so a layout during the stall reads no title at
+    /// all; the slow page's own title still arrives after it
+    /// commits.
+    #[tokio::test]
+    async fn worker_does_not_reemit_the_old_title_during_a_stalled_fetch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let first = format!("http://127.0.0.1:{}/other", addr.port());
+        let slow = format!("http://127.0.0.1:{}/slow", addr.port());
+        let nav = |url: String| BrowserToRenderer::CommitNavigation {
+            url,
+            state_json: None,
+            traversal: false,
+            scroll: (0.0, 0.0),
+        };
+        cmd_tx.send(nav(first)).expect("worker takes the command");
+        // Wait for the first page's title.
+        let mut first_titled = false;
+        for _ in 0..50 {
+            match next_renderer_event(&mut event_rx).await {
+                Some(RendererToBrowser::TitleChanged { title, .. })
+                    if title == "Other Page" =>
+                {
+                    first_titled = true;
+                    break;
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        assert!(first_titled, "the first page's title arrives");
+        // Start the slow navigation (500 ms), then resize
+        // mid-fetch — the stall's layout is the stale read.
+        cmd_tx.send(nav(slow.clone())).expect("worker takes the command");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cmd_tx
+            .send(BrowserToRenderer::Resize {
+                width: 900.0,
+                height: 700.0,
+            })
+            .expect("worker takes the resize");
+        // Drain until the slow page commits and titles: the old
+        // title must never re-appear, the slow page's own title
+        // must arrive.
+        let mut saw_old_title = false;
+        let mut committed = false;
+        let mut new_titled = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let Some(event) = next_renderer_event(&mut event_rx).await else {
+                break;
+            };
+            match event {
+                RendererToBrowser::TitleChanged { title, .. } if title == "Other Page" => {
+                    saw_old_title = true;
+                }
+                RendererToBrowser::TitleChanged { title, .. }
+                    if title == "Example Domain" =>
+                {
+                    new_titled = true;
+                }
+                RendererToBrowser::DidCommit { url, .. } if url == slow => committed = true,
+                _ => {}
+            }
+            if committed && new_titled {
+                break;
+            }
+        }
+        assert!(committed, "the slow page commits");
+        assert!(
+            !saw_old_title,
+            "the old title must not re-emit during the stall"
+        );
+        assert!(new_titled, "the slow page's own title still arrives");
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
     /// Two-page server for the click test: `/` is a page with one
     /// big block link to `/page2`; `/page2` is a different page.
     async fn serve_two_pages(listener: TcpListener) {
@@ -8521,7 +8690,7 @@ mod tests {
                 match rx.next().await.expect("worker emits an event") {
                     crate::Message::RendererEvent(
                         _,
-                        RendererToBrowser::TitleChanged { title },
+                        RendererToBrowser::TitleChanged { title, .. },
                     ) if title == want => return,
                     crate::Message::RendererEvent(_, _) => continue,
                     other => panic!("expected a RendererEvent, got {other:?}"),
@@ -8695,7 +8864,7 @@ mod tests {
                     }
                     crate::Message::RendererEvent(
                         _,
-                        RendererToBrowser::TitleChanged { title },
+                        RendererToBrowser::TitleChanged { title, .. },
                     ) if title == "hashed:#sec2" => titled = true,
                     crate::Message::RendererEvent(_, _) => continue,
                     other => panic!("expected a RendererEvent, got {other:?}"),
@@ -10179,6 +10348,94 @@ mod tests {
         })
         .await;
         assert!(found.is_ok(), "timed out waiting for the REPL result");
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// M10 Rec 1: a CSP refusal on the in-process tab thread
+    /// drains into the shell as a `ConsoleLines` error — the
+    /// tick drain in `tab_main`, the in-process twin of the
+    /// shell's broker drain. The page's policy forbids every
+    /// image; the `<img>` fetch is refused before any socket,
+    /// and the violation surfaces as `CSP: Refused to load …`
+    /// at error level, naming the directive.
+    #[tokio::test]
+    async fn worker_csp_violation_drains_to_console() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let body = if path == "/" {
+                        "<!doctype html><html><body><span>hi</span><img src=\"/pic\"></body></html>"
+                            .to_string()
+                    } else {
+                        "hello".to_string()
+                    };
+                    let headers = if path == "/" {
+                        "Content-Type: text/html\r\nContent-Security-Policy: img-src 'none'\r\n"
+                            .to_string()
+                    } else {
+                        "Content-Type: image/png\r\n".to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+            })
+            .expect("worker takes the command");
+        let found = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match event_rx.next().await.expect("worker emits an event") {
+                    crate::Message::RendererEvent(
+                        _,
+                        RendererToBrowser::ConsoleLines { lines },
+                    ) => {
+                        if lines.iter().any(|(level, message)| {
+                            level == "error" && message.contains("img-src")
+                        }) {
+                            return;
+                        }
+                    }
+                    crate::Message::RendererEvent(_, _) => {}
+                    other => panic!("expected a RendererEvent, got {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert!(
+            found.is_ok(),
+            "timed out waiting for the CSP violation console line"
+        );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");

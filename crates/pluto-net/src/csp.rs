@@ -573,6 +573,32 @@ impl Violation {
             sample: None,
         }
     }
+
+    /// The console line for this violation (M10 Rec 1): the
+    /// `(level, message)` pair the per-tab console drain stores,
+    /// same shape as the page's own console output. Enforce
+    /// violations are `error` — the fetch was refused;
+    /// report-only ones are `warn` — the fetch went ahead, and
+    /// the message says so (a "refused" line for a fetch that
+    /// succeeded would be a lie).
+    pub fn console_line(&self) -> (String, String) {
+        match self.disposition {
+            Disposition::Enforce => (
+                "error".to_string(),
+                format!(
+                    "CSP: Refused to load {} — violates {} (policy: {})",
+                    self.blocked_url, self.effective_directive, self.original_policy
+                ),
+            ),
+            Disposition::Report => (
+                "warn".to_string(),
+                format!(
+                    "CSP: {} would violate {} (report-only; policy: {})",
+                    self.blocked_url, self.effective_directive, self.original_policy
+                ),
+            ),
+        }
+    }
 }
 
 /// The document's policy container: enforced policies plus
