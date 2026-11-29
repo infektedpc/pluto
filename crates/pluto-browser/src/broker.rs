@@ -1306,7 +1306,23 @@ mod tests {
     }
 
     #[tokio::test]
+    // The lock is held across `serve.await` on purpose (see the
+    // note below): no task on this test's runtime takes the lock,
+    // other test threads only block on it, so the hold cannot
+    // deadlock the executor.
+    #[allow(clippy::await_holding_lock)]
     async fn serve_records_a_completed_fetch() {
+        // CI cookie failure (run 46268590321): `serve` persists
+        // the cookie jar to the profile dir resolved from ambient
+        // `HOME` at serve-completion time (broker.rs:160), so a
+        // serving broker test is a HOME-mutating test even though
+        // it never touches `HOME` itself — without this lock, its
+        // trailing save can land in another test's temp profile
+        // dir and clobber that test's `cookies.json` (see
+        // `TEST_HOME_LOCK`).
+        let _home_lock = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Stage 20 (M9 stage 5): a real fetch through a real
         // broker lands one finished row — status, bytes, TTFB,
         // end, Done — with no IPC involved in the recording.
@@ -1342,7 +1358,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // held across `serve.await` on purpose; see `serve_records_a_completed_fetch`.
     async fn serve_records_a_failed_fetch() {
+        // Same HOME hazard as `serve_records_a_completed_fetch`
+        // (CI run 46268590321): `serve`'s trailing cookie save
+        // resolves the profile dir from ambient `HOME`.
+        let _home_lock = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Stage 20 (M9 stage 5): a fetch that fails at connect
         // lands one finished row with the Error outcome — the
         // panel shows the failure, not a hole.
@@ -1371,7 +1394,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // held across `serve.await` on purpose; see `serve_records_a_completed_fetch`.
     async fn serve_document_request_clears_the_tab_log() {
+        // Same HOME hazard as `serve_records_a_completed_fetch`
+        // (CI run 46268590321): `serve`'s trailing cookie save
+        // resolves the profile dir from ambient `HOME`.
+        let _home_lock = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Stage 20 (M9 stage 5): a second Document serve for
         // the same tab replaces the log — the new navigation's
         // rows, not the old page's.
@@ -1395,7 +1425,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // held across `serve.await` on purpose; see `serve_records_a_completed_fetch`.
     async fn broker_drains_csp_violations_with_tab_id() {
+        // Same HOME hazard as `serve_records_a_completed_fetch`
+        // (CI run 46268590321): `serve`'s trailing cookie save
+        // resolves the profile dir from ambient `HOME`.
+        let _home_lock = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // M10 Rec 1: a CSP refusal on the shared loader lands
         // in the broker drain as a (tab_id, violation) pair —
         // the shell's RendererEvent arm pushes it into the

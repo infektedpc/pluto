@@ -120,11 +120,11 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use taffy::{
-    AlignContent, AlignItems, AvailableSpace, BoxSizing, Dimension, Display, FlexDirection,
-    FlexWrap, GridAutoFlow, GridTemplateComponent, JustifyContent, LayoutInput, LayoutOutput,
-    LengthPercentage, LengthPercentageAuto, Line, MaxTrackSizingFunction, MinTrackSizingFunction,
-    NodeId as TaffyId, Overflow, Position, Size, Style, TaffyError, TaffyTree,
-    TrackSizingFunction,
+    AlignContent, AlignItems, AvailableSpace, BoxSizing, Clear, Dimension, Display, FlexDirection,
+    FlexWrap, Float, GridAutoFlow, GridTemplateArea, GridTemplateAreas, GridTemplateComponent,
+    GridTemplateRepetition, JustifyContent, LayoutInput, LayoutOutput, LengthPercentage,
+    LengthPercentageAuto, Line, MaxTrackSizingFunction, MinTrackSizingFunction, NodeId as TaffyId,
+    Overflow, Position, RepetitionCount, Size, Style, TaffyError, TaffyTree, TrackSizingFunction,
 };
 use taffy::prelude::{AlignContentKeyword, AlignItemsKeyword};
 use taffy::GridPlacement;
@@ -274,6 +274,12 @@ pub enum DisplayKind {
     Grid,
     Inline,
     InlineBlock,
+    /// `inline-flex`: a flex container that is itself an atomic
+    /// inline-level box (shrink-to-fit, like `inline-block`).
+    InlineFlex,
+    /// `inline-grid`: a grid container that is itself an atomic
+    /// inline-level box.
+    InlineGrid,
     FlowRoot,
     None,
 }
@@ -375,12 +381,41 @@ pub enum FontStyle {
     Oblique,
 }
 
-/// One grid track from `grid-template-columns` / `-rows`.
+/// One end of a `minmax()` track sizing function.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackSize {
+    Fixed(Dim),
+    Fraction(f32),
+    Auto,
+    MinContent,
+    MaxContent,
+}
+
+/// A `repeat()` count in a grid track list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatCount {
+    Count(u16),
+    AutoFill,
+    AutoFit,
+}
+
+/// One grid track from `grid-template-columns` / `-rows` (Stage 26:
+/// `repeat()` and `minmax()` expand here instead of collapsing to
+/// `auto` — `repeat(3, 1fr)` used to become `[Auto, 1fr]`, the wrong
+/// track count and the wrong sizes).
+#[derive(Debug, Clone, PartialEq)]
 pub enum GridTrack {
     Fixed(Dim),
     Fraction(f32),
     Auto,
+    MinMax {
+        min: TrackSize,
+        max: TrackSize,
+    },
+    Repeat {
+        count: RepeatCount,
+        tracks: Vec<GridTrack>,
+    },
 }
 
 /// One end of a `grid-column` / `grid-row` placement.
@@ -492,8 +527,37 @@ pub struct ComputedStyle {
     /// `align-content` (initial `normal`): cross-axis packing of
     /// a flex/grid container's lines.
     pub align_content: AlignContent,
+    /// `align-self` (initial `auto` = `None`): cross-axis alignment
+    /// of one flex/grid item, overriding `align-items`.
+    pub align_self: Option<AlignItems>,
+    /// `justify-self` (initial `auto` = `None`): inline-axis
+    /// alignment of one grid item, overriding `justify-items`.
+    pub justify_self: Option<AlignItems>,
+    /// `order` (initial 0): visual order of a flex/grid item —
+    /// taffy has no `order`, so Pluto sorts the container's
+    /// children by it at build time (Stage 26).
+    pub order: i32,
+    /// `float` (initial `none`): taffy 0.15 implements float layout
+    /// natively — Pluto only maps the property (Stage 26).
+    pub float: Float,
+    /// `clear` (initial `none`): clearance below preceding floats.
+    pub clear: Clear,
     pub grid_template_columns: Vec<GridTrack>,
     pub grid_template_rows: Vec<GridTrack>,
+    /// `grid-auto-rows` / `grid-auto-columns` (initial `auto`):
+    /// sizing of implicit tracks.
+    pub grid_auto_rows: Vec<GridTrack>,
+    pub grid_auto_columns: Vec<GridTrack>,
+    /// `grid-template-areas` (initial empty): rows of area names
+    /// (empty string = `.` null cell), in row-major order.
+    pub grid_template_areas: Vec<Vec<String>>,
+    /// `grid-area` name (initial `None`): resolved against the
+    /// parent's `grid-template-areas` at build time; a numeric
+    /// `grid-area` form is applied straight to `grid_row` /
+    /// `grid_column` instead.
+    pub grid_area: Option<String>,
+    /// `aspect-ratio` (initial `None`): (width, height) ratio.
+    pub aspect_ratio: Option<(f32, f32)>,
     pub grid_gap: (Dim, Dim), // (row, column)
     /// (start, end) placement per axis; `Auto` = auto-placement.
     pub grid_column: (GridPlace, GridPlace),
@@ -599,8 +663,18 @@ impl ComputedStyle {
             align_items: AlignItems::NORMAL,
             justify_items: AlignItems::NORMAL,
             align_content: AlignContent::NORMAL,
+            align_self: None,
+            justify_self: None,
+            order: 0,
+            float: Float::None,
+            clear: Clear::None,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_auto_rows: Vec::new(),
+            grid_auto_columns: Vec::new(),
+            grid_template_areas: Vec::new(),
+            grid_area: None,
+            aspect_ratio: None,
             grid_gap: (Dim::Px(0.0), Dim::Px(0.0)),
             grid_column: (GridPlace::Auto, GridPlace::Auto),
             grid_row: (GridPlace::Auto, GridPlace::Auto),
@@ -627,6 +701,58 @@ impl ComputedStyle {
     }
 }
 
+/// One grid track (or `repeat()` group) as a CSS string, for the
+/// inspector's computed-style read-out.
+fn grid_track_to_css(t: &GridTrack) -> String {
+    let size = |s: &TrackSize| match s {
+        TrackSize::Fixed(d) => d.to_css(),
+        TrackSize::Fraction(f) => format!("{}fr", fmt_num(*f)),
+        TrackSize::Auto => "auto".to_string(),
+        TrackSize::MinContent => "min-content".to_string(),
+        TrackSize::MaxContent => "max-content".to_string(),
+    };
+    match t {
+        GridTrack::Fixed(d) => d.to_css(),
+        GridTrack::Fraction(f) => format!("{}fr", fmt_num(*f)),
+        GridTrack::Auto => "auto".to_string(),
+        GridTrack::MinMax { min, max } => {
+            format!("minmax({}, {})", size(min), size(max))
+        }
+        GridTrack::Repeat { count, tracks } => {
+            let count = match count {
+                RepeatCount::Count(n) => format!("{n}"),
+                RepeatCount::AutoFill => "auto-fill".to_string(),
+                RepeatCount::AutoFit => "auto-fit".to_string(),
+            };
+            let inner = tracks
+                .iter()
+                .map(grid_track_to_css)
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("repeat({count}, {inner})")
+        }
+    }
+}
+
+/// One `AlignItems` keyword as a CSS string (shared by the
+/// `align-items` / `justify-items` / `align-self` / `justify-self`
+/// read-outs in `to_pairs`).
+fn align_items_keyword_str(a: AlignItems) -> String {
+    match a.keyword() {
+        AlignItemsKeyword::Normal => "normal",
+        AlignItemsKeyword::Start => "start",
+        AlignItemsKeyword::End => "end",
+        AlignItemsKeyword::FlexStart => "flex-start",
+        AlignItemsKeyword::FlexEnd => "flex-end",
+        AlignItemsKeyword::SelfStart => "self-start",
+        AlignItemsKeyword::SelfEnd => "self-end",
+        AlignItemsKeyword::Center => "center",
+        AlignItemsKeyword::Baseline => "baseline",
+        AlignItemsKeyword::Stretch => "stretch",
+    }
+    .to_string()
+}
+
 impl ComputedStyle {
     /// The main computed properties as CSS name/value strings
     /// (Stage 18, M9 stage 3 — the inspector's read-out). Only
@@ -650,6 +776,8 @@ impl ComputedStyle {
                 DisplayKind::Grid => "grid",
                 DisplayKind::Inline => "inline",
                 DisplayKind::InlineBlock => "inline-block",
+                DisplayKind::InlineFlex => "inline-flex",
+                DisplayKind::InlineGrid => "inline-grid",
                 DisplayKind::FlowRoot => "flow-root",
                 DisplayKind::None => "none",
             }
@@ -924,11 +1052,7 @@ impl ComputedStyle {
         if self.display == DisplayKind::Grid {
             let tracks = |ts: &[GridTrack]| {
                 ts.iter()
-                    .map(|t| match t {
-                        GridTrack::Fixed(d) => d.to_css(),
-                        GridTrack::Fraction(f) => format!("{}fr", fmt_num(*f)),
-                        GridTrack::Auto => "auto".to_string(),
-                    })
+                    .map(grid_track_to_css)
                     .collect::<Vec<_>>()
                     .join(" ")
             };
@@ -975,6 +1099,81 @@ impl ComputedStyle {
                 }
                 .to_string(),
             );
+            if !self.grid_auto_rows.is_empty() {
+                add(
+                    "grid-auto-rows",
+                    self.grid_auto_rows
+                        .iter()
+                        .map(grid_track_to_css)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+            if !self.grid_auto_columns.is_empty() {
+                add(
+                    "grid-auto-columns",
+                    self.grid_auto_columns
+                        .iter()
+                        .map(grid_track_to_css)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+            if !self.grid_template_areas.is_empty() {
+                let rows = self
+                    .grid_template_areas
+                    .iter()
+                    .map(|row| {
+                        format!(
+                            "\"{}\"",
+                            row.iter()
+                                .map(|n| if n.is_empty() { "." } else { n })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                add("grid-template-areas", rows);
+            }
+        }
+        if let Some(area) = &self.grid_area {
+            add("grid-area", area.clone());
+        }
+        if self.float != Float::None {
+            add(
+                "float",
+                match self.float {
+                    Float::Left => "left",
+                    Float::Right => "right",
+                    Float::None => "none",
+                }
+                .to_string(),
+            );
+        }
+        if self.clear != Clear::None {
+            add(
+                "clear",
+                match self.clear {
+                    Clear::Left => "left",
+                    Clear::Right => "right",
+                    Clear::Both => "both",
+                    Clear::None => "none",
+                }
+                .to_string(),
+            );
+        }
+        if let Some(a) = self.align_self {
+            add("align-self", align_items_keyword_str(a));
+        }
+        if let Some(a) = self.justify_self {
+            add("justify-self", align_items_keyword_str(a));
+        }
+        if self.order != 0 {
+            add("order", format!("{}", self.order));
+        }
+        if let Some((w, h)) = self.aspect_ratio {
+            add("aspect-ratio", format!("{} / {}", fmt_num(w), fmt_num(h)));
         }
         if let Some(z) = self.z_index {
             add("z-index", format!("{z}"));
@@ -3173,10 +3372,39 @@ impl<'a, 't> Builder<'a, 't> {
     /// outside the `<html>` subtree — so behaviour stays identical;
     /// in practice the map covers every element the builder visits.
     fn style_for(&self, id: DomId, parent_style: &ComputedStyle) -> ComputedStyle {
-        match self.styles.get(&id) {
+        let mut style = match self.styles.get(&id) {
             Some(style) => (**style).clone(),
             None => parent_style.clone(),
+        };
+        // `grid-area` resolution (Stage 26): a named area resolves
+        // against the parent's `grid-template-areas` at build time.
+        // Only the axes still `auto` are filled, so an explicit
+        // longhand in the same rule wins its axis (the `grid-area`
+        // arm already reset the longhands when the name was set, so
+        // a longhand written after `grid-area` is the only one that
+        // can still be non-`auto` here).
+        if let Some(name) = &style.grid_area
+            && matches!(
+                parent_style.display,
+                DisplayKind::Grid | DisplayKind::InlineGrid
+            )
+            && let Some(((r0, r1), (c0, c1))) =
+                grid_area_bounds(&parent_style.grid_template_areas, name)
+        {
+            if style.grid_row.0 == GridPlace::Auto {
+                style.grid_row.0 = GridPlace::Line(r0);
+            }
+            if style.grid_row.1 == GridPlace::Auto {
+                style.grid_row.1 = GridPlace::Line(r1);
+            }
+            if style.grid_column.0 == GridPlace::Auto {
+                style.grid_column.0 = GridPlace::Line(c0);
+            }
+            if style.grid_column.1 == GridPlace::Auto {
+                style.grid_column.1 = GridPlace::Line(c1);
+            }
         }
+        style
     }
 
     /// Build a taffy node for one element (block / flex / grid /
@@ -3199,6 +3427,15 @@ impl<'a, 't> Builder<'a, 't> {
             || is_video_element(self.dom, id)
             || is_audio_element(self.dom, id)
         {
+            let style = self.style_for(id, parent_style);
+            return self.build_atomic(id, &style);
+        }
+        // `<img>` is a replaced element too (Stage 26): through
+        // the generic path below it became a plain leaf with no
+        // intrinsic size — a floated `<img>` (or a
+        // `display: block` one) with no CSS size collapsed to 0x0
+        // instead of its intrinsic / attribute size.
+        if self.dom.tag(id) == Some("img") {
             let style = self.style_for(id, parent_style);
             return self.build_atomic(id, &style);
         }
@@ -3260,7 +3497,37 @@ impl<'a, 't> Builder<'a, 't> {
     fn build_children(&mut self, parent: DomId, parent_style: &ComputedStyle) -> Vec<TaffyId> {
         let mut out = Vec::new();
         let mut spans: Vec<TextSpan> = Vec::new();
-        for &child in self.dom.children(parent) {
+        // `order` (Stage 26): in a flex/grid container the items
+        // lay out in ascending `order`, stable — equal orders keep
+        // document order. Text runs and `<br>` are items with order
+        // 0. In a block container `order` has no effect, so the
+        // document order stands untouched there.
+        let is_flex_grid = matches!(
+            parent_style.display,
+            DisplayKind::Flex
+                | DisplayKind::Grid
+                | DisplayKind::InlineFlex
+                | DisplayKind::InlineGrid
+        );
+        let mut children: Vec<(i32, usize, DomId)> = self
+            .dom
+            .children(parent)
+            .iter()
+            .enumerate()
+            .map(|(i, &child)| {
+                let order = if !is_flex_grid
+                    || self.dom.text(child).is_some()
+                    || self.dom.tag(child) == Some("br")
+                {
+                    0
+                } else {
+                    self.styles.get(&child).map(|s| s.order).unwrap_or(0)
+                };
+                (order, i, child)
+            })
+            .collect();
+        children.sort_by_key(|(order, i, _)| (*order, *i));
+        for (_, _, child) in children {
             if let Some(text) = self.dom.text(child) {
                 if let Some(processed) =
                     process_text(text, parent_style.white_space)
@@ -3292,10 +3559,24 @@ impl<'a, 't> Builder<'a, 't> {
             let style = self.style_for(child, parent_style);
             match style.display {
                 DisplayKind::None => {}
+                // `float` blockifies (Stage 26): a floated element
+                // is a block-level box in its parent, never part of
+                // the parent's inline run — an `<img style="float:
+                // left">` used to be inlined as an atomic leaf and
+                // then wrapped in an anonymous flex row, where
+                // taffy ignores floats entirely, so the "float"
+                // took vertical space like a plain block and text
+                // never wrapped around it.
+                _ if style.float != Float::None => {
+                    self.flush_spans(&mut spans, parent_style, &mut out);
+                    if let Some(node) = self.build_node(child, parent_style) {
+                        out.push(node);
+                    }
+                }
                 DisplayKind::Inline => {
                     self.append_inline(child, &style, parent_style, &mut spans, &mut out);
                 }
-                DisplayKind::InlineBlock => {
+                DisplayKind::InlineBlock | DisplayKind::InlineFlex | DisplayKind::InlineGrid => {
                     self.flush_spans(&mut spans, parent_style, &mut out);
                     if let Some(node) = self.build_atomic(child, &style) {
                         out.push(node);
@@ -3345,9 +3626,13 @@ impl<'a, 't> Builder<'a, 't> {
         let is_atomic = |meta: &HashMap<TaffyId, BoxMeta>, node: TaffyId| -> bool {
             meta.get(&node).is_some_and(|m| {
                 m.dom.is_some()
+                    && m.style.float == Float::None
                     && matches!(
                         m.style.display,
-                        DisplayKind::Inline | DisplayKind::InlineBlock
+                        DisplayKind::Inline
+                            | DisplayKind::InlineBlock
+                            | DisplayKind::InlineFlex
+                            | DisplayKind::InlineGrid
                     )
                     && !matches!(
                         m.style.position,
@@ -4194,7 +4479,17 @@ fn process_text(text: &str, ws: WhiteSpace) -> Option<String> {
                 Some(out)
             }
         }
-        WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreWrap => {
+        WhiteSpace::PreWrap => {
+            // Preserve spaces and newlines (unlike `normal`); the
+            // shaper still wraps (`Wrap::Word`, not `None`), so long
+            // lines break at word boundaries.
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        WhiteSpace::Normal | WhiteSpace::Nowrap => {
             // Collapse all whitespace runs to a single space; drop
             // whitespace-only nodes (their spaces collapse away at
             // line boundaries in M2's simple model).
@@ -5835,8 +6130,18 @@ fn resolve_style(
     style.flex_grow = 0.0;
     style.flex_shrink = 1.0;
     style.flex_basis = None;
+    style.align_self = None;
+    style.justify_self = None;
+    style.order = 0;
+    style.float = Float::None;
+    style.clear = Clear::None;
     style.grid_template_columns = Vec::new();
     style.grid_template_rows = Vec::new();
+    style.grid_auto_rows = Vec::new();
+    style.grid_auto_columns = Vec::new();
+    style.grid_template_areas = Vec::new();
+    style.grid_area = None;
+    style.aspect_ratio = None;
     style.grid_gap = (Dim::Px(0.0), Dim::Px(0.0));
     style.grid_column = (GridPlace::Auto, GridPlace::Auto);
     style.grid_row = (GridPlace::Auto, GridPlace::Auto);
@@ -6285,6 +6590,8 @@ fn apply_decl(
                     "grid" => DisplayKind::Grid,
                     "inline" => DisplayKind::Inline,
                     "inline-block" => DisplayKind::InlineBlock,
+                    "inline-flex" => DisplayKind::InlineFlex,
+                    "inline-grid" => DisplayKind::InlineGrid,
                     "flow-root" => DisplayKind::FlowRoot,
                     "none" => DisplayKind::None,
                     // Taffy has no table layout: table boxes lay out
@@ -7034,14 +7341,12 @@ fn apply_decl(
             }
         }
         "grid-template-columns" => {
-            if let Value::Raw(raw) = value {
-                style.grid_template_columns = parse_track_list(raw, style.font_size, root_font_size, viewport);
-            }
+            style.grid_template_columns =
+                parse_track_list_value(value, style.font_size, root_font_size, viewport);
         }
         "grid-template-rows" => {
-            if let Value::Raw(raw) = value {
-                style.grid_template_rows = parse_track_list(raw, style.font_size, root_font_size, viewport);
-            }
+            style.grid_template_rows =
+                parse_track_list_value(value, style.font_size, root_font_size, viewport);
         }
         "gap" | "grid-gap" => match value {
             Value::Raw(raw) => {
@@ -7119,6 +7424,118 @@ fn apply_decl(
                 _ => return,
             };
             if let Some(flow) = parse_grid_auto_flow(raw) { style.grid_auto_flow = flow }
+        }
+        "grid-auto-rows" => {
+            style.grid_auto_rows =
+                parse_track_list_value(value, style.font_size, root_font_size, viewport);
+        }
+        "grid-auto-columns" => {
+            style.grid_auto_columns =
+                parse_track_list_value(value, style.font_size, root_font_size, viewport);
+        }
+        "grid-template-areas" => {
+            if let Value::Raw(raw) = value
+                && let Some(rows) = parse_grid_areas(raw)
+            {
+                style.grid_template_areas = rows;
+            }
+        }
+        "grid-area" => {
+            // Shorthand for `grid-row-start / grid-column-start /
+            // grid-row-end / grid-column-end`: a single custom
+            // identifier names an area (resolved against the
+            // parent's `grid-template-areas` at build time); a
+            // numeric form places directly. The shorthand resets
+            // all four longhands, so a named area clears any
+            // earlier explicit placement — a later longhand in the
+            // same rule wins back its axis.
+            let raw = match value {
+                Value::Keyword(k) => k.as_str(),
+                Value::Raw(raw) => raw.as_str(),
+                _ => return,
+            };
+            let parts: Vec<&str> = raw.split('/').map(str::trim).collect();
+            if parts.len() == 1
+                && !parts[0].is_empty()
+                && parts[0].parse::<i16>().is_err()
+                && !parts[0].to_ascii_lowercase().starts_with("span")
+            {
+                style.grid_area = Some(parts[0].to_string());
+                style.grid_row = (GridPlace::Auto, GridPlace::Auto);
+                style.grid_column = (GridPlace::Auto, GridPlace::Auto);
+            } else {
+                let place = |i: usize| {
+                    parts
+                        .get(i)
+                        .map(|p| parse_grid_place(p))
+                        .unwrap_or(GridPlace::Auto)
+                };
+                style.grid_row = (place(0), place(2));
+                style.grid_column = (place(1), place(3));
+                style.grid_area = None;
+            }
+        }
+        "float" => {
+            if let Value::Keyword(k) = value {
+                style.float = match k.as_str() {
+                    "left" => Float::Left,
+                    "right" => Float::Right,
+                    "none" => Float::None,
+                    _ => return,
+                };
+            }
+        }
+        "clear" => {
+            if let Value::Keyword(k) = value {
+                style.clear = match k.as_str() {
+                    "left" => Clear::Left,
+                    "right" => Clear::Right,
+                    "both" => Clear::Both,
+                    "none" => Clear::None,
+                    _ => return,
+                };
+            }
+        }
+        "align-self" => {
+            let raw = match value {
+                Value::Keyword(k) => k.as_str(),
+                Value::Raw(raw) => raw.as_str(),
+                _ => return,
+            };
+            if let Some(v) = parse_align_items_keyword(raw) {
+                style.align_self = v;
+            }
+        }
+        "justify-self" => {
+            let raw = match value {
+                Value::Keyword(k) => k.as_str(),
+                Value::Raw(raw) => raw.as_str(),
+                _ => return,
+            };
+            if let Some(v) = parse_align_items_keyword(raw) {
+                style.justify_self = v;
+            }
+        }
+        "order" => {
+            if let Some(n) = number_value(value)
+                && n.fract() == 0.0
+                && n >= i32::MIN as f32
+                && n <= i32::MAX as f32
+            {
+                style.order = n as i32;
+            }
+        }
+        "aspect-ratio" => {
+            let raw = match value {
+                Value::Keyword(k) => k.as_str(),
+                Value::Raw(raw) => raw.as_str(),
+                _ => return,
+            };
+            if raw.trim().eq_ignore_ascii_case("auto") {
+                style.aspect_ratio = None;
+            } else {
+                style.aspect_ratio = parse_aspect_ratio(raw);
+            }
         }
         // M6 Phase 1: stacking / transform / transition / animation
         // model (paint order, the animation engine and the
@@ -7782,29 +8199,310 @@ fn parse_shorthand(
 /// tracks — `100px`, `50%`, `2em`, `1fr`, `auto`. `minmax(...)` and
 /// `repeat(...)` are not modelled in M2 and parse as `Auto` (the
 /// track still exists, just auto-sized).
+/// Split a track list on top-level whitespace: spaces inside
+/// `repeat()` / `minmax()` parens do not split, and neither do
+/// spaces inside quoted strings.
+fn split_top_level_tracks(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str: Option<char> = None;
+    let mut start = 0usize;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        match in_str {
+            Some(q) => {
+                if c == q {
+                    in_str = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => in_str = Some(c),
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                c if c.is_whitespace() && depth == 0 => {
+                    if start < i {
+                        out.push(&raw[start..i]);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    if start < raw.len() {
+        out.push(&raw[start..]);
+    }
+    out
+}
+
+/// Split on the first top-level comma (commas inside parens do not
+/// split) — for `repeat()` / `minmax()` arguments.
+fn split_top_level_comma(raw: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    let mut in_str: Option<char> = None;
+    for (i, c) in raw.char_indices() {
+        match in_str {
+            Some(q) => {
+                if c == q {
+                    in_str = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => in_str = Some(c),
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    return Some((raw[..i].trim(), raw[i + 1..].trim()));
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// One `minmax()` argument as a track size.
+fn parse_track_size(
+    tok: &str,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> TrackSize {
+    let lower = tok.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "auto" => return TrackSize::Auto,
+        "min-content" => return TrackSize::MinContent,
+        "max-content" => return TrackSize::MaxContent,
+        _ => {}
+    }
+    if let Some(n) = lower.strip_suffix("fr")
+        && let Ok(f) = n.trim().parse::<f32>()
+    {
+        return TrackSize::Fraction(f);
+    }
+    match parse_spacing_single(tok, font_size, root_font_size, viewport).and_then(spacing_to_dim)
+    {
+        Some(d) => TrackSize::Fixed(d),
+        None => TrackSize::Auto,
+    }
+}
+
+/// One non-`repeat()` track token: `auto`, `Nfr`, a length, or
+/// `minmax()`. Anything unrecognised (including `fit-content()`)
+/// is `Auto` — the track still exists, at automatic size.
+fn parse_single_track(
+    tok: &str,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> GridTrack {
+    let lower = tok.trim().to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("minmax(")
+        .and_then(|s| s.strip_suffix(")"))
+    {
+        if let Some((a, b)) = split_top_level_comma(inner) {
+            return GridTrack::MinMax {
+                min: parse_track_size(a, font_size, root_font_size, viewport),
+                max: parse_track_size(b, font_size, root_font_size, viewport),
+            };
+        }
+        return GridTrack::Auto;
+    }
+    if lower == "auto" {
+        GridTrack::Auto
+    } else if let Some(n) = lower.strip_suffix("fr") {
+        n.trim()
+            .parse()
+            .map(GridTrack::Fraction)
+            .unwrap_or(GridTrack::Auto)
+    } else {
+        match parse_spacing_single(tok, font_size, root_font_size, viewport)
+            .and_then(spacing_to_dim)
+        {
+            Some(d) => GridTrack::Fixed(d),
+            None => GridTrack::Auto,
+        }
+    }
+}
+
+/// A track-list declaration value: a `Raw` string goes through
+/// `parse_track_list`; a single length/percentage
+/// (`grid-template-columns: 100px`, `grid-auto-rows: 50px`)
+/// parses as a bare `Value::Length` / `Percentage` / ... — one
+/// fixed track. The old arms only read `Raw` and dropped the
+/// single-value form entirely, so a one-track grid had no tracks
+/// at all.
+fn parse_track_list_value(
+    value: &Value,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> Vec<GridTrack> {
+    match value {
+        Value::Raw(raw) => parse_track_list(raw, font_size, root_font_size, viewport),
+        Value::Keyword(k) if k == "auto" => vec![GridTrack::Auto],
+        Value::Keyword(k) if k == "none" => Vec::new(),
+        _ => dim_value(value, font_size, root_font_size, viewport)
+            .map(|d| vec![GridTrack::Fixed(d)])
+            .unwrap_or_default(),
+    }
+}
+
 fn parse_track_list(
     raw: &str,
     font_size: f32,
     root_font_size: f32,
     viewport: (f32, f32),
 ) -> Vec<GridTrack> {
-    raw.split_whitespace()
+    split_top_level_tracks(raw)
+        .into_iter()
         .map(|tok| {
             let lower = tok.to_ascii_lowercase();
-            if lower == "auto" || lower.starts_with("minmax(") || lower.starts_with("repeat(") {
-                GridTrack::Auto
-            } else if let Some(n) = lower.strip_suffix("fr") {
-                n.trim().parse().map(GridTrack::Fraction).unwrap_or(GridTrack::Auto)
-            } else {
-                match parse_spacing_single(tok, font_size, root_font_size, viewport)
-                    .and_then(spacing_to_dim)
+            if let Some(inner) = lower
+                .strip_prefix("repeat(")
+                .and_then(|s| s.strip_suffix(")"))
+            {
+                // `repeat(<count>, <track-list>)` — the count is
+                // `auto-fill`, `auto-fit`, or a positive integer.
+                // A nested `repeat()` is invalid CSS: the whole
+                // group collapses to one `auto` track.
+                if let Some((count, tracks)) = split_top_level_comma(inner)
+                    && !tracks.contains("repeat(")
                 {
-                    Some(d) => GridTrack::Fixed(d),
-                    None => GridTrack::Auto,
+                    let count = match count.trim().to_ascii_lowercase().as_str() {
+                        "auto-fill" => Some(RepeatCount::AutoFill),
+                        "auto-fit" => Some(RepeatCount::AutoFit),
+                        n => n
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&v| v > 0)
+                            .map(RepeatCount::Count),
+                    };
+                    if let Some(count) = count {
+                        let tracks = parse_track_list(
+                            tracks,
+                            font_size,
+                            root_font_size,
+                            viewport,
+                        );
+                        if !tracks.is_empty() {
+                            return GridTrack::Repeat { count, tracks };
+                        }
+                    }
                 }
+                return GridTrack::Auto;
             }
+            parse_single_track(tok, font_size, root_font_size, viewport)
         })
         .collect()
+}
+
+/// Parse `grid-template-areas`: a run of quoted strings, one per
+/// row (`"head head" "main side"`; `.` is a null cell). Rows must
+/// all have the same column count and every named area must be a
+/// single rectangle, or the whole declaration is invalid (the
+/// caller drops it).
+fn parse_grid_areas(raw: &str) -> Option<Vec<Vec<String>>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut rest = raw;
+    loop {
+        let rest_trim = rest.trim_start();
+        let after_quote = match rest_trim
+            .strip_prefix('"')
+            .or_else(|| rest_trim.strip_prefix('\''))
+        {
+            Some(q) => q,
+            // No (more) quoted rows: what was collected stands.
+            None => break,
+        };
+        let quote = rest_trim.chars().next().unwrap();
+        let end = after_quote.find(quote)?;
+        let row: Vec<String> = after_quote[..end]
+            .split_whitespace()
+            .map(|n| if n == "." { String::new() } else { n.to_string() })
+            .collect();
+        if row.is_empty() {
+            return None;
+        }
+        rows.push(row);
+        rest = &after_quote[end + 1..];
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let cols = rows[0].len();
+    if !rows.iter().all(|r| r.len() == cols) {
+        return None;
+    }
+    // Every named area must be one rectangle.
+    let mut seen: Vec<(String, usize, usize, usize, usize)> = Vec::new();
+    for (y, row) in rows.iter().enumerate() {
+        for (x, name) in row.iter().enumerate() {
+            if name.is_empty() {
+                continue;
+            }
+            match seen.iter_mut().find(|(n, _, _, _, _)| n == name) {
+                Some((_, x0, y0, x1, y1)) => {
+                    *x0 = (*x0).min(x);
+                    *y0 = (*y0).min(y);
+                    *x1 = (*x1).max(x);
+                    *y1 = (*y1).max(y);
+                }
+                None => seen.push((name.clone(), x, y, x, y)),
+            }
+        }
+    }
+    for (name, x0, y0, x1, y1) in &seen {
+        for row in rows.iter().take(*y1 + 1).skip(*y0) {
+            for cell in row.iter().take(*x1 + 1).skip(*x0) {
+                if cell != name {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(rows)
+}
+
+/// Parse `aspect-ratio`: `<number> [ / <number> ]` (`auto` alone is
+/// `None` — no ratio). `16 / 9`, `2/1`, `1` all parse.
+fn parse_aspect_ratio(raw: &str) -> Option<(f32, f32)> {
+    let parts: Vec<&str> = raw.split('/').map(str::trim).collect();
+    let w: f32 = parts.first()?.parse().ok()?;
+    if !w.is_finite() || w <= 0.0 {
+        return None;
+    }
+    let h: f32 = match parts.get(1) {
+        Some(h) => h.parse().ok()?,
+        None => 1.0,
+    };
+    if !h.is_finite() || h <= 0.0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// One `align-items` / `align-self` / `justify-items` /
+/// `justify-self` keyword. `auto` is `None` (the `align-self` /
+/// `justify-self` initial); the container properties never see it
+/// (their arms keep the previous value on `None`).
+fn parse_align_items_keyword(raw: &str) -> Option<Option<AlignItems>> {
+    Some(match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => None,
+        "normal" => Some(AlignItems::NORMAL),
+        "start" | "self-start" => Some(AlignItems::START),
+        "end" | "self-end" => Some(AlignItems::END),
+        "flex-start" => Some(AlignItems::FLEX_START),
+        "flex-end" => Some(AlignItems::FLEX_END),
+        "center" => Some(AlignItems::CENTER),
+        "baseline" => Some(AlignItems::BASELINE),
+        "stretch" => Some(AlignItems::STRETCH),
+        _ => return None,
+    })
 }
 
 /// Parse `grid-auto-flow`: `[ row | column ] || dense` — `row`,
@@ -7875,12 +8573,147 @@ fn parse_grid_placement(raw: &str) -> (GridPlace, GridPlace) {
 /// `ComputedStyle` (+ viewport) → taffy `Style`: the used-value step.
 /// `%` resolves against the containing block inside taffy; `vh`/`vw`
 /// resolve here against the viewport; `em`/`rem` are already px.
+/// One `minmax()` end as a pair of taffy sizing functions. An
+/// `fr` minimum is invalid CSS (taffy has no `fr` minimum
+/// constructor) — it degrades to `auto`, which is also what the
+/// spec's "invalid at computed-value time" behaviour amounts to
+/// for the minimum.
+fn track_size_to_taffy(
+    s: &TrackSize,
+    viewport: (f32, f32),
+) -> (MinTrackSizingFunction, MaxTrackSizingFunction) {
+    match s {
+        TrackSize::Fixed(d) => match d {
+            Dim::Px(v) => (
+                MinTrackSizingFunction::length(*v),
+                MaxTrackSizingFunction::length(*v),
+            ),
+            Dim::Pct(f) => (
+                MinTrackSizingFunction::percent(*f),
+                MaxTrackSizingFunction::percent(*f),
+            ),
+            Dim::Vh(v) => (
+                MinTrackSizingFunction::length(v / 100.0 * viewport.1),
+                MaxTrackSizingFunction::length(v / 100.0 * viewport.1),
+            ),
+            Dim::Vw(v) => (
+                MinTrackSizingFunction::length(v / 100.0 * viewport.0),
+                MaxTrackSizingFunction::length(v / 100.0 * viewport.0),
+            ),
+        },
+        TrackSize::Fraction(f) => (
+            MinTrackSizingFunction::auto(),
+            MaxTrackSizingFunction::fr(*f),
+        ),
+        TrackSize::Auto => (
+            MinTrackSizingFunction::auto(),
+            MaxTrackSizingFunction::auto(),
+        ),
+        TrackSize::MinContent => (
+            MinTrackSizingFunction::min_content(),
+            MaxTrackSizingFunction::min_content(),
+        ),
+        TrackSize::MaxContent => (
+            MinTrackSizingFunction::max_content(),
+            MaxTrackSizingFunction::max_content(),
+        ),
+    }
+}
+
+/// One non-`repeat()` Pluto grid track as a taffy sizing function
+/// (Stage 26: `minmax()` expands here).
+fn track_sizing_function(t: &GridTrack, viewport: (f32, f32)) -> TrackSizingFunction {
+    let (min, max) = match t {
+        GridTrack::Auto => (
+            MinTrackSizingFunction::auto(),
+            MaxTrackSizingFunction::auto(),
+        ),
+        GridTrack::Fraction(f) => (
+            MinTrackSizingFunction::auto(),
+            MaxTrackSizingFunction::fr(*f),
+        ),
+        GridTrack::Fixed(d) => {
+            let (min, max) = track_size_to_taffy(&TrackSize::Fixed(*d), viewport);
+            (min, max)
+        }
+        GridTrack::MinMax { min, max } => {
+            let (min_f, _) = track_size_to_taffy(min, viewport);
+            let (_, max_f) = track_size_to_taffy(max, viewport);
+            (min_f, max_f)
+        }
+        // A `repeat()` in an auto track list (or anywhere this
+        // function is called directly) is invalid — collapse to
+        // one `auto` track rather than dropping the track.
+        GridTrack::Repeat { .. } => (
+            MinTrackSizingFunction::auto(),
+            MaxTrackSizingFunction::auto(),
+        ),
+    };
+    TrackSizingFunction { min, max }
+}
+
+/// One Pluto grid track as a taffy template component (Stage 26:
+/// `repeat()` expands here; `minmax()` via
+/// [`track_sizing_function`]).
+fn grid_track_to_taffy(t: &GridTrack, viewport: (f32, f32)) -> GridTemplateComponent<String> {
+    match t {
+        GridTrack::Repeat { count, tracks } => {
+            let count = match count {
+                RepeatCount::Count(n) => RepetitionCount::Count(*n),
+                RepeatCount::AutoFill => RepetitionCount::AutoFill,
+                RepeatCount::AutoFit => RepetitionCount::AutoFit,
+            };
+            GridTemplateComponent::Repeat(GridTemplateRepetition {
+                count,
+                tracks: tracks
+                    .iter()
+                    .map(|t| track_sizing_function(t, viewport))
+                    .collect(),
+                line_names: Vec::new(),
+            })
+        }
+        _ => GridTemplateComponent::Single(track_sizing_function(t, viewport)),
+    }
+}
+
+/// The line range of a named area in a `grid-template-areas`
+/// grid: `((row_start, row_end), (col_start, col_end))` as
+/// one-indexed line numbers, or `None` when the name is absent.
+/// (Areas are validated rectangular at parse time, but the bounds
+/// are computed from the actual cells, so a non-rectangular grid
+/// still resolves to its bounding box.)
+fn grid_area_bounds(
+    areas: &[Vec<String>],
+    name: &str,
+) -> Option<((i16, i16), (i16, i16))> {
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+    let mut found = false;
+    for (y, row) in areas.iter().enumerate() {
+        for (x, n) in row.iter().enumerate() {
+            if n == name {
+                found = true;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some((
+        ((y0 + 1) as i16, (y1 + 2) as i16),
+        ((x0 + 1) as i16, (x1 + 2) as i16),
+    ))
+}
+
 fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
     let mut s = Style {
         display: match style.display {
             DisplayKind::Block | DisplayKind::Inline => Display::Block,
-            DisplayKind::Flex => Display::Flex,
-            DisplayKind::Grid => Display::Grid,
+            DisplayKind::Flex | DisplayKind::InlineFlex => Display::Flex,
+            DisplayKind::Grid | DisplayKind::InlineGrid => Display::Grid,
             DisplayKind::FlowRoot => Display::FlowRoot,
             DisplayKind::InlineBlock => Display::Block,
             DisplayKind::None => Display::None,
@@ -8013,42 +8846,90 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
     s.align_items = style.align_items;
     s.justify_items = style.justify_items;
     s.align_content = style.align_content;
+    // Per-item alignment (Stage 26): `auto` (`None`) is taffy's
+    // default, so an item without them is untouched.
+    s.align_self = style.align_self;
+    s.justify_self = style.justify_self;
+    // Floats (Stage 26): taffy 0.15 implements float layout
+    // natively — Pluto only maps the properties.
+    s.float = style.float;
+    s.clear = style.clear;
+    // `aspect-ratio` (Stage 26): width / height as a single
+    // factor; taffy sizes the other axis from it.
+    if let Some((w, h)) = style.aspect_ratio {
+        s.aspect_ratio = Some(w / h);
+    }
     // Grid (R12): taffy implements the grid algorithm — Pluto only
     // maps the properties.
-    let track = |t: GridTrack| {
-        let (min, max) = match t {
-            GridTrack::Auto => (
-                MinTrackSizingFunction::auto(),
-                MaxTrackSizingFunction::auto(),
-            ),
-            GridTrack::Fraction(f) => (
-                MinTrackSizingFunction::auto(),
-                MaxTrackSizingFunction::fr(f),
-            ),
-            GridTrack::Fixed(d) => {
-                let max = match d {
-                    Dim::Px(v) => MaxTrackSizingFunction::length(v),
-                    Dim::Pct(f) => MaxTrackSizingFunction::percent(f),
-                    Dim::Vh(v) => MaxTrackSizingFunction::length(v / 100.0 * viewport.1),
-                    Dim::Vw(v) => MaxTrackSizingFunction::length(v / 100.0 * viewport.0),
-                };
-                (MinTrackSizingFunction::auto(), max)
-            }
-        };
-        GridTemplateComponent::Single(TrackSizingFunction { min, max })
-    };
     s.grid_template_columns = style
         .grid_template_columns
         .iter()
-        .copied()
-        .map(track)
+        .map(|t| grid_track_to_taffy(t, viewport))
         .collect();
     s.grid_template_rows = style
         .grid_template_rows
         .iter()
-        .copied()
-        .map(track)
+        .map(|t| grid_track_to_taffy(t, viewport))
         .collect();
+    // Implicit tracks (Stage 26): taffy's auto track list holds
+    // plain sizing functions, no `repeat()` components — a
+    // `repeat(n, ...)` there expands to `n` copies (capped, so a
+    // silly count cannot blow the list up), an auto-fill/fit
+    // repeat to one copy.
+    let auto_tracks = |ts: &[GridTrack]| -> Vec<TrackSizingFunction> {
+        let mut out = Vec::new();
+        for t in ts {
+            match t {
+                GridTrack::Repeat { count, tracks } => {
+                    let n = match count {
+                        RepeatCount::Count(n) => (*n).min(64) as usize,
+                        RepeatCount::AutoFill | RepeatCount::AutoFit => 1,
+                    };
+                    for _ in 0..n {
+                        for t in tracks {
+                            out.push(track_sizing_function(t, viewport));
+                        }
+                    }
+                }
+                _ => out.push(track_sizing_function(t, viewport)),
+            }
+        }
+        out
+    };
+    s.grid_auto_rows = auto_tracks(&style.grid_auto_rows).into_iter().collect();
+    s.grid_auto_columns = auto_tracks(&style.grid_auto_columns).into_iter().collect();
+    // `grid-template-areas` (Stage 26): area coordinates are
+    // one-indexed line numbers (row_start is the first line the
+    // area touches, row_end the line after its last row).
+    if !style.grid_template_areas.is_empty() {
+        let mut areas: Vec<GridTemplateArea<String>> = Vec::new();
+        let rows = style.grid_template_areas.len();
+        let cols = style.grid_template_areas[0].len();
+        for (y, row) in style.grid_template_areas.iter().enumerate() {
+            for (x, name) in row.iter().enumerate() {
+                if name.is_empty() {
+                    continue;
+                }
+                if let Some(a) = areas.iter_mut().find(|a| &a.name == name) {
+                    a.row_end = a.row_end.max((y + 2) as u16);
+                    a.column_end = a.column_end.max((x + 2) as u16);
+                } else {
+                    areas.push(GridTemplateArea {
+                        name: name.clone(),
+                        row_start: (y + 1) as u16,
+                        row_end: (y + 2) as u16,
+                        column_start: (x + 1) as u16,
+                        column_end: (x + 2) as u16,
+                    });
+                }
+            }
+        }
+        s.grid_template_areas = Some(GridTemplateAreas {
+            areas: areas.into_iter().collect(),
+            row_count: rows as u16,
+            column_count: cols as u16,
+        });
+    }
     let gap = |d: Dim| match d {
         Dim::Px(v) => LengthPercentage::length(v),
         Dim::Pct(f) => LengthPercentage::percent(f),
@@ -11919,5 +12800,453 @@ mod tests {
             .find(|b| b.dom.is_some_and(|id| dom.tag(id) == Some("input")))
             .expect("button box");
         assert!(btn.height < 30.0, "one line, got h {}", btn.height);
+    }
+
+    // ---- Stage 26: flex / grid / flow / DOM layout-core audit ----
+    //
+    // Phase 1 repros: each test below is audit evidence for a gap
+    // found by reading the layout core against the spec. The ones
+    // that fail today are fixed in Phase 2; the `#[ignore]`d ones
+    // are documented remainders (see the Stage 26 note in
+    // ARCHITECTURE.md) — a line-box model, marker boxes, generated
+    // content, and multi-column layout are each a bigger refactor
+    // than this round.
+
+    #[test]
+    fn float_left_pulls_text_around_it() {
+        let dom = parse_html(
+            r#"<div class="wrap"><img class="pic"><p class="para">alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".wrap { width: 400px; } .pic { float: left; width: 100px; height: 100px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let wrap = find_by_class(&dom, root, "wrap").unwrap();
+        let pic = find_by_class(&dom, root, "pic").unwrap();
+        let para = find_by_class(&dom, root, "para").unwrap();
+        let wrap_box = tree.boxes.iter().find(|b| b.dom == Some(wrap)).unwrap();
+        let pic_box = tree.boxes.iter().find(|b| b.dom == Some(pic)).unwrap();
+        let para_box = tree.boxes.iter().find(|b| b.dom == Some(para)).unwrap();
+        // The float sits at the containing block's content edge...
+        assert_eq!(pic_box.x, wrap_box.x, "float x {}", pic_box.x);
+        assert_eq!(pic_box.y, wrap_box.y, "float y {}", pic_box.y);
+        // ...and takes no vertical space in flow: the paragraph's
+        // border box starts at the top, beside the float. (Its LINE
+        // boxes are the part that must shift right past the float —
+        // that needs the line-box model, see
+        // `float_text_wraps_around_float`.)
+        assert_eq!(para_box.y, wrap_box.y, "para y {}", para_box.y);
+    }
+
+    #[test]
+    #[ignore = "Stage 26 remainder: text wrapping around a float needs a line-box model — taffy 0.15 floats the box and clears siblings, but its BlockContext::find_content_slot (the line-box narrowing) is defined and never called, so a text leaf still shapes at full width starting at the container's left edge"]
+    fn float_text_wraps_around_float() {
+        let dom = parse_html(
+            r#"<div class="wrap"><img class="pic"><p>alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".wrap { width: 400px; } .pic { float: left; width: 100px; height: 100px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let pic = find_by_class(&dom, root, "pic").unwrap();
+        let pic_box = tree.boxes.iter().find(|b| b.dom == Some(pic)).unwrap();
+        // The paragraph's first-line glyphs start past the float —
+        // text must not paint under it.
+        let first_glyph_x = tree
+            .boxes
+            .iter()
+            .filter(|b| b.text.is_some())
+            .flat_map(|b| b.glyphs.iter())
+            .map(|g| g.x)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            first_glyph_x >= pic_box.x + 100.0 - 0.5,
+            "first glyph x {} (float right edge {})",
+            first_glyph_x,
+            pic_box.x + 100.0
+        );
+    }
+
+    #[test]
+    fn clear_both_drops_below_float() {
+        let dom = parse_html(
+            r#"<div class="wrap"><img class="pic"><div class="side">beside</div><div class="after">below</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".wrap { width: 400px; } .pic { float: left; width: 100px; height: 100px; } .side { height: 20px; } .after { clear: both; height: 20px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let wrap = find_by_class(&dom, root, "wrap").unwrap();
+        let pic = find_by_class(&dom, root, "pic").unwrap();
+        let side = find_by_class(&dom, root, "side").unwrap();
+        let after = find_by_class(&dom, root, "after").unwrap();
+        let wrap_box = tree.boxes.iter().find(|b| b.dom == Some(wrap)).unwrap();
+        let pic_box = tree.boxes.iter().find(|b| b.dom == Some(pic)).unwrap();
+        let side_box = tree.boxes.iter().find(|b| b.dom == Some(side)).unwrap();
+        let after_box = tree.boxes.iter().find(|b| b.dom == Some(after)).unwrap();
+        // A real float does not take vertical space in flow: the
+        // uncleared sibling starts at the top, beside the float
+        // (if the float were just a block, .side would sit 100px
+        // lower — that is what this test used to pass vacuously).
+        assert_eq!(pic_box.x, wrap_box.x, "float x {}", pic_box.x);
+        assert!(
+            (side_box.y - wrap_box.y).abs() < 0.5,
+            "uncleared sibling starts at the top, y {}",
+            side_box.y
+        );
+        assert!(
+            after_box.y >= pic_box.y + pic_box.height - 0.5,
+            "cleared y {} vs float bottom {}",
+            after_box.y,
+            pic_box.y + pic_box.height
+        );
+    }
+
+    #[test]
+    fn grid_repeat_expands_to_three_tracks() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="a">A</div><div class="b">B</div><div class="c">C</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".grid { display: grid; grid-template-columns: repeat(3, 1fr); width: 300px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let at = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+        };
+        let (a, b, c) = (at("a"), at("b"), at("c"));
+        assert!((a.width - 100.0).abs() < 0.5, "a width {}", a.width);
+        assert!((b.x - (a.x + 100.0)).abs() < 0.5, "b x {}", b.x);
+        assert!((c.x - (a.x + 200.0)).abs() < 0.5, "c x {}", c.x);
+        assert_eq!(a.y, b.y);
+        assert_eq!(a.y, c.y);
+    }
+
+    #[test]
+    fn grid_minmax_sizes_tracks() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".grid { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(100px, 1fr); width: 300px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let at = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+        };
+        let (a, b) = (at("a"), at("b"));
+        assert!((a.width - 150.0).abs() < 0.5, "a width {}", a.width);
+        assert!((b.x - (a.x + 150.0)).abs() < 0.5, "b x {}", b.x);
+    }
+
+    #[test]
+    fn flex_align_self_centers_one_item() {
+        let dom = parse_html(
+            r#"<div class="row"><div class="a">A</div><div class="b">B</div><div class="c">C</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".row { display: flex; height: 100px; } .a, .b, .c { width: 50px; height: 20px; } .b { align-self: center; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let row = find_by_class(&dom, root, "row").unwrap();
+        let row_box = tree.boxes.iter().find(|b| b.dom == Some(row)).unwrap();
+        let at = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+        };
+        let (a, b, c) = (at("a"), at("b"), at("c"));
+        assert_eq!(a.y, row_box.y, "a y {}", a.y);
+        assert!((b.y - (row_box.y + 40.0)).abs() < 0.5, "b y {} (centered in 100px row)", b.y);
+        assert_eq!(c.y, row_box.y, "c y {}", c.y);
+    }
+
+    #[test]
+    fn flex_order_reorders_items() {
+        let dom = parse_html(
+            r#"<div class="row"><div class="a">A</div><div class="b">B</div><div class="c">C</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".row { display: flex; } .a, .b, .c { width: 100px; height: 20px; } .a { order: 3; } .b { order: 1; } .c { order: 2; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let at = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+        };
+        let (a, b, c) = (at("a"), at("b"), at("c"));
+        assert!(b.x < c.x && c.x < a.x, "visual order b({}) c({}) a({})", b.x, c.x, a.x);
+    }
+
+    #[test]
+    fn grid_auto_rows_size_implicit_rows() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="a">A</div><div class="b">B</div><div class="c">C</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".grid { display: grid; grid-template-columns: 100px; grid-auto-rows: 50px; width: 100px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let at = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+        };
+        let (a, b, c) = (at("a"), at("b"), at("c"));
+        assert!((a.height - 50.0).abs() < 0.5, "a height {}", a.height);
+        assert!((b.y - (a.y + 50.0)).abs() < 0.5, "b y {}", b.y);
+        assert!((c.y - (a.y + 100.0)).abs() < 0.5, "c y {}", c.y);
+    }
+
+    #[test]
+    fn grid_template_areas_place_by_name() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="head">H</div><div class="main">M</div><div class="side">S</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".grid { display: grid; grid-template-columns: 100px 100px; grid-template-rows: 30px 30px; grid-template-areas: \"head head\" \"main side\"; width: 200px; } .head { grid-area: head; } .main { grid-area: main; } .side { grid-area: side; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let at = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+        };
+        let (head, main, side) = (at("head"), at("main"), at("side"));
+        assert!((head.width - 200.0).abs() < 0.5, "head spans both columns: w {}", head.width);
+        assert_eq!(main.x, head.x, "main x {}", main.x);
+        assert!((main.y - (head.y + 30.0)).abs() < 0.5, "main y {}", main.y);
+        assert!((side.x - (head.x + 100.0)).abs() < 0.5, "side x {}", side.x);
+        assert_eq!(side.y, main.y, "side y {}", side.y);
+    }
+
+    #[test]
+    fn aspect_ratio_property_sizes_height_from_width() {
+        let dom = parse_html(r#"<div class="box"></div>"#);
+        let sheet = Stylesheet::parse(".box { width: 200px; aspect-ratio: 2 / 1; }");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let id = find_by_class(&dom, root, "box").unwrap();
+        let b = tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap();
+        assert!((b.height - 100.0).abs() < 0.5, "height {}", b.height);
+    }
+
+    #[test]
+    fn inline_flex_shrinks_to_content() {
+        let dom = parse_html(
+            r#"<div class="wrap"><span class="pill">hi</span></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".wrap { width: 400px; } .pill { display: inline-flex; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let id = find_by_class(&dom, root, "pill").unwrap();
+        let b = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(id))
+            .expect("inline-flex element gets a box");
+        assert!(b.width < 400.0, "shrink-to-fit, got w {}", b.width);
+        assert!(b.width > 0.0, "non-empty, got w {}", b.width);
+    }
+
+    #[test]
+    fn pre_wrap_preserves_spaces() {
+        let dom = parse_html(r#"<p class="t">a  b</p>"#);
+        let sheet = Stylesheet::parse(".t { white-space: pre-wrap; }");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| b.text.is_some())
+            .expect("text leaf");
+        let text: String = leaf
+            .text
+            .as_ref()
+            .unwrap()
+            .spans
+            .iter()
+            .map(|s| s.text.clone())
+            .collect();
+        assert_eq!(text, "a  b", "pre-wrap keeps both spaces");
+    }
+
+    #[test]
+    fn grid_item_justify_self_overrides() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="a">A</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".grid { display: grid; grid-template-columns: 200px; width: 200px; } .a { width: 100px; justify-self: end; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let id = find_by_class(&dom, root, "a").unwrap();
+        let grid = find_by_class(&dom, root, "grid").unwrap();
+        let g = tree.boxes.iter().find(|b| b.dom == Some(grid)).unwrap();
+        let b = tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap();
+        assert!((b.x - (g.x + 100.0)).abs() < 0.5, "a x {} (right edge of 200px track)", b.x);
+    }
+
+    // Documented remainders — the gap is real and proven by the
+    // test, but the fix needs a bigger refactor than this round
+    // (see the Stage 26 note in ARCHITECTURE.md).
+
+    #[test]
+    #[ignore = "Stage 26 remainder: vertical-align needs a line-box model"]
+    fn vertical_align_middle_on_inline_image() {
+        let dom = parse_html(
+            r#"<p class="t">text <img class="ic"> more</p>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".ic { width: 40px; height: 40px; vertical-align: middle; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let ic = find_by_class(&dom, root, "ic").unwrap();
+        let img = tree.boxes.iter().find(|b| b.dom == Some(ic)).unwrap();
+        let leaf = tree.boxes.iter().find(|b| b.text.is_some()).unwrap();
+        // middle-aligned: the image's vertical center sits on the
+        // text line's center (within half a line height).
+        let line_center = leaf.y + leaf.height / 2.0;
+        let img_center = img.y + img.height / 2.0;
+        assert!(
+            (img_center - line_center).abs() < leaf.height / 2.0,
+            "img center {} vs line center {}",
+            img_center,
+            line_center
+        );
+    }
+
+    #[test]
+    #[ignore = "Stage 26 remainder: inline replaced elements need a line-box model"]
+    fn inline_image_stays_on_text_line() {
+        let dom = parse_html(
+            r#"<p class="t">before <img class="ic"> after</p>"#,
+        );
+        let sheet = Stylesheet::parse(".ic { width: 20px; height: 20px; }");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let ic = find_by_class(&dom, root, "ic").unwrap();
+        let img = tree.boxes.iter().find(|b| b.dom == Some(ic)).unwrap();
+        let leaf = tree.boxes.iter().find(|b| b.text.is_some()).unwrap();
+        assert!(
+            (img.y - leaf.y).abs() < 1.0,
+            "img on the same line as text: img y {} leaf y {}",
+            img.y,
+            leaf.y
+        );
+    }
+
+    #[test]
+    #[ignore = "Stage 26 remainder: display:contents needs box-less promotion"]
+    fn display_contents_promotes_children() {
+        let dom = parse_html(
+            r#"<div class="row"><div class="ghost"><div class="a">A</div><div class="b">B</div></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".row { display: flex; } .ghost { display: contents; } .a, .b { width: 100px; height: 20px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let at = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+        };
+        let (a, b) = (at("a"), at("b"));
+        assert_eq!(a.y, b.y, "a and b are flex items side by side");
+        assert!((b.x - (a.x + 100.0)).abs() < 0.5, "b x {}", b.x);
+    }
+
+    #[test]
+    #[ignore = "Stage 26 remainder: list markers need marker boxes"]
+    fn list_item_has_marker() {
+        let dom = parse_html(r#"<ul><li class="i">item</li></ul>"#);
+        let sheet = Stylesheet::parse("");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let id = find_by_class(&dom, root, "i").unwrap();
+        let item = tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap();
+        // A disc marker renders left of the item's text.
+        let marker = tree.boxes.iter().find(|b| {
+            b.text.is_some()
+                && b.text
+                    .as_ref()
+                    .is_some_and(|t| t.spans.iter().any(|s| s.text.contains('•')))
+        });
+        assert!(marker.is_some(), "li has a bullet marker box");
+        let marker = marker.unwrap();
+        assert!(marker.x < item.x, "marker left of item");
+    }
+
+    #[test]
+    #[ignore = "Stage 26 remainder: generated content needs pseudo-element boxes"]
+    fn before_pseudo_element_renders() {
+        let dom = parse_html(r#"<div class="q">quote</div>"#);
+        let sheet = Stylesheet::parse(".q::before { content: \"» \"; }");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let has_generated = tree.boxes.iter().any(|b| {
+            b.text.is_some()
+                && b.text
+                    .as_ref()
+                    .is_some_and(|t| t.spans.iter().any(|s| s.text.contains('»')))
+        });
+        assert!(has_generated, "::before content renders");
+    }
+
+    #[test]
+    #[ignore = "Stage 26 remainder: multi-column layout is not built"]
+    fn multicol_splits_content() {
+        let dom = parse_html(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(".cols { column-count: 2; width: 400px; }");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let at = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+        };
+        let _ = at;
+        // Content splits across two ~200px columns: some boxes sit
+        // in the second column (x >= 200).
+        let max_x = tree
+            .boxes
+            .iter()
+            .filter(|b| b.dom.is_some())
+            .map(|b| b.x)
+            .fold(0.0f32, f32::max);
+        assert!(max_x >= 200.0, "second column exists, max x {}", max_x);
+    }
+
+    #[test]
+    #[ignore = "Stage 26 remainder: overflow-wrap needs a per-leaf wrap mode"]
+    fn overflow_wrap_breaks_long_word() {
+        let dom = parse_html(
+            r#"<div class="narrow"><p class="t">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".narrow { width: 100px; } .t { overflow-wrap: break-word; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| b.text.is_some())
+            .expect("text leaf");
+        assert!(
+            leaf.width <= 100.5,
+            "long word breaks inside 100px box, leaf w {}",
+            leaf.width
+        );
     }
 }

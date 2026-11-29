@@ -156,6 +156,26 @@ fn layout_properties_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.grid_gap != new.grid_gap
         || old.grid_column != new.grid_column
         || old.grid_row != new.grid_row
+        || old.grid_auto_rows != new.grid_auto_rows
+        || old.grid_auto_columns != new.grid_auto_columns
+        || old.grid_template_areas != new.grid_template_areas
+        || old.grid_area != new.grid_area
+        || old.grid_auto_flow != new.grid_auto_flow
+        || old.align_self != new.align_self
+        || old.justify_self != new.justify_self
+        || old.order != new.order
+        || old.float != new.float
+        || old.clear != new.clear
+        || old.aspect_ratio != new.aspect_ratio
+        // Stage 26: these pre-existing gaps meant a change to any
+        // of them rode the PaintOnly path, leaving taffy's cached
+        // geometry stale — a border-width change repainted the old
+        // box, a `justify-content` change did nothing at all.
+        || old.border != new.border
+        || old.justify_content != new.justify_content
+        || old.align_items != new.align_items
+        || old.justify_items != new.justify_items
+        || old.align_content != new.align_content
         || old.contain_layout != new.contain_layout
 }
 
@@ -1508,7 +1528,9 @@ impl LayoutTree {
             };
             match new_style.display {
                 DisplayKind::None | DisplayKind::Inline => None,
-                DisplayKind::InlineBlock => builder.build_atomic(eff, &new_style),
+                DisplayKind::InlineBlock
+                | DisplayKind::InlineFlex
+                | DisplayKind::InlineGrid => builder.build_atomic(eff, &new_style),
                 _ => builder.build_node(eff, &parent_style),
             }
         };
@@ -3507,6 +3529,67 @@ mod tests {
         // The cold twin needs the same retained offset to compare.
         let mut cold_tree = cold(&dom, &sheet);
         cold_tree.set_scroll_offset(scroll, 0.0, 20.0);
+        assert_same_geometry(&tree, &cold_tree);
+    }
+
+    // ---- Stage 26: classifier gaps (layout-affecting changes
+    // that used to classify as paint-only, so taffy never re-ran
+    // and geometry went stale) ----
+
+    #[test]
+    fn border_width_plus_background_change_takes_layout_path() {
+        // A hover-style change that adds a border AND changes the
+        // background: the border width moves geometry, so the pass
+        // must lay out — the old classifier saw only the
+        // background and took the paint-only path (no taffy run),
+        // leaving the border-box size stale.
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="box">B</div>"#,
+            ".box { width: 100px; height: 100px; background-color: #ff0000; }",
+        );
+        let el = el(&dom, "div");
+        dom.set_attribute(
+            el,
+            "style",
+            "width: 100px; height: 100px; background-color: #00ff00; border: 5px solid #000000;",
+        );
+        dom.mark_dirty(el);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert!(
+            matches!(out.kind, RelayoutKind::SubtreeLayout | RelayoutKind::FullLayout),
+            "border change lays out, got {:?}: {}",
+            out.kind,
+            out.reason
+        );
+        let cold_tree = cold(&dom, &sheet);
+        assert_same_geometry(&tree, &cold_tree);
+    }
+
+    #[test]
+    fn justify_content_change_takes_layout_path() {
+        // A `justify-content` flip on a flex row moves items, so
+        // the pass must lay out — the old classifier did not compare
+        // it at all, so a change bundled with a paint property
+        // could take the paint-only path and leave items unmoved.
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="row"><div class="a">A</div></div>"#,
+            ".row { display: flex; width: 400px; height: 100px; justify-content: flex-start; background-color: #ff0000; } .a { width: 100px; height: 50px; }",
+        );
+        let row = el(&dom, "div");
+        dom.set_attribute(
+            row,
+            "style",
+            "display: flex; width: 400px; height: 100px; justify-content: flex-end; background-color: #00ff00;",
+        );
+        dom.mark_dirty(row);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert!(
+            matches!(out.kind, RelayoutKind::SubtreeLayout | RelayoutKind::FullLayout),
+            "justify-content change lays out, got {:?}: {}",
+            out.kind,
+            out.reason
+        );
+        let cold_tree = cold(&dom, &sheet);
         assert_same_geometry(&tree, &cold_tree);
     }
 }

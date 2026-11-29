@@ -4873,6 +4873,17 @@ impl Application for PlutoBrowser {
         // it only when libcosmic is drawing the frame itself.
         core.window.show_headerbar = use_client_decorations;
         core.window.header_title = "Pluto ~ The far out browser".to_string();
+        // Corner fill-in (2026-11-29): the window's outer frame had
+        // rounded corners on-box — libcosmic's view_main draws the
+        // outer container with window_corner_radius = radius_s + 4
+        // unless `core.window.sharp_corners` is set, and the
+        // headerbar's corners follow the same flag. Square them off,
+        // like the progress bar: the frame is Pluto's own drawing,
+        // not the window manager's. In this build the flag sticks:
+        // the WindowMaximized arm that would reset it is compiled
+        // out under wayland_platform, and WindowState never fires
+        // on X11.
+        core.window.sharp_corners = true;
         // Settings round (2026-11-28): the preferences load
         // once here and feed the whole shell — the homepage is
         // the first tab's URL, the theme preference decides the
@@ -7776,6 +7787,19 @@ mod tests {
     #[test]
     fn shell_radius_is_small_and_nonzero() {
         assert_eq!(SHELL_RADIUS, 4.0);
+    }
+
+    #[test]
+    fn init_sets_sharp_window_corners() {
+        // Corner fill-in (2026-11-29): init sets sharp_corners so
+        // libcosmic's view_main draws the window's outer container
+        // with radius 0 instead of radius_s + 4 — the rounded frame
+        // Joel saw on-box. Set for both decoration modes: the outer
+        // container is Pluto's own drawing either way.
+        for decorations in [true, false] {
+            let (app, _) = PlutoBrowser::init(Core::default(), decorations);
+            assert!(app.core.window.sharp_corners);
+        }
     }
 
     #[test]

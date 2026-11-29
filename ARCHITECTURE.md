@@ -1340,6 +1340,135 @@ pointer-move cursor kinds + dedup, the shell store/reset,
 and the IPC round-trip.
 **(3) Text-input glyph/caret mismatch (added to the round\n2026-11-29 ~05:37 from Joel's screen recording):** typing\n"gdf" / "gdfgdg" / "gdfgdggdgg" into the Google search box\npainted the text CENTERED while the caret stayed pinned at\nthe left edge. **Separate root cause from (1)/(2)** — a\nUA-stylesheet inheritance issue plus a caret approximation,\nnot hit-testing. The glyphs were centered because Pluto's\nUA sheet had no `text-align` rule for text controls, so the\ninput inherited `center` from Google's `<center>` wrapper\n(UA: `center { text-align: center; }`); the caret sat left\nbecause `caret_display_items` computed\n`geometry.x + 2 + chars * 7.0` — left-aligned by assumption,\nwith a fixed 7px char width. Fix, two layers: (a) UA sheet\n`input, select, textarea { text-align: initial; }` — the\nreal browsers' default, which breaks the inheritance (the\nvalue paints left-aligned, as the page intends; an author\n`text-align` on the control still wins); (b) a glyph-based\ncaret — `ShapedGlyph.advance` (x distance to the next glyph\nin its line; the last glyph's advance runs to the line's\nend) computed in `shape_leaf`, `LayoutTree::caret_x(id,\nchars)` reading the caret's page-x off the control's shaped\nglyphs (single visual line only; `None` for multi-line /\nwrapped text or past-the-end), a new `LayoutJob::CaretX`\nactor query, and `caret_display_items`/`with_caret` now\nasync, using the glyph x on the first line (selection ends\ntoo) and falling back to the old guess otherwise. **Tests:**\n+3 (layout 2 — input ignores inherited center; `caret_x`\nfollows glyphs and beats the 7px guess — worker 1 — typing\n10 chars puts the caret one advance past the last glyph).\n**Honest limits:** proven in the sandbox only — a real\nlink click, real cursor shapes, and real search-box typing\nwith the caret at the text end on Joel's box still need his\non-box proof. A `<button>` with no centered ancestor still\nleft-aligns its label (real browsers center it) — unreported,\nleft as a follow-up, not fixed here.
 
+**Stage 26 (Layout-engine round: flex / grid / flow / DOM
+layout core) — done 2026-11-29, verified in the sandbox,
+NOT yet pushed (push waits for Joel's word; on-box proof
+owed):** Joel (2026-11-29 ~06:35): "we need to work out
+all the flex grid flux dom shit" — "flux" reads as
+flow/float. Diagnose first (Phase 1, 14 failing repros +
+7 ignored remainders), then fix in load-bearing order
+(Phase 2). Scope: `crates/pluto-layout/` only (+ this
+note); `pluto-css` needed no changes, `pluto-browser` /
+pluto-ipc untouched. No protocol bump (still 18).
+**Floats:** `float`/`clear` had no parse arms at all —
+silently dropped, no float layout in Pluto — while taffy
+0.15.1 already implements float layout natively (default
+`float_layout` feature). Fix: parse arms + `ComputedStyle`
+`float: Float` / `clear: Clear` + mapping to taffy's
+`Style.float`/`clear`. Two Pluto-side traps found while
+wiring it: (a) a floated element was routed through the
+inline path and then wrapped in an anonymous flex row,
+where taffy ignores floats — `build_children` now
+blockifies any element with `float != none` (flush spans,
+`build_node`) and `wrap_inline_runs` never wraps a floated
+leaf; (b) a floated `<img>` (or `display: block` one) went
+through `build_node`'s generic path and collapsed to 0x0 —
+`build_node` now sends `<img>` to `build_atomic`, which
+sizes it from intrinsic / width-height attributes / CSS.
+Floats position, block siblings flow beside them, and
+`clear: both` drops below — all proven by repro. **Grid:**
+`repeat()`/`minmax()` in track lists collapsed to `Auto`
+(`repeat(3, 1fr)` became `[Auto, 1fr]` — wrong count AND
+size). Fix: `parse_track_list` rewritten with a top-level
+tokenizer (parens-aware) — `GridTrack::{MinMax, Repeat}`
++ `TrackSize` + `RepeatCount::{Count, AutoFill, AutoFit}`,
+mapped to taffy's `GridTemplateComponent::Repeat` /
+`TrackSizingFunction`. Also new: `align-self` /
+`justify-self` (were missing; taffy has them as
+`Option<AlignItems>`), `order` (taffy has NO order — Pluto
+stable-sorts the container's children by it at build time,
+text runs and `<br>` count as order 0, block parents
+untouched), `grid-auto-rows`/`grid-auto-columns`,
+`grid-template-areas` + `grid-area` (quoted rows parsed
+and validated rectangular; the name resolves against the
+parent's areas at build time in `style_for`, filling only
+`auto` sides so an explicit longhand wins; areas map to
+taffy's `GridTemplateAreas`, 1-indexed line numbers),
+`aspect-ratio` (`(f32, f32)` → taffy's single factor).
+**Single-value track lists were also dropped** — `50px`
+parses as `Value::Length`, not `Raw`, so the old arms
+ignored `grid-template-columns: 100px` and
+`grid-auto-rows: 50px` entirely; `parse_track_list_value`
+now handles the single-value form (and `auto`/`none`).
+**`display: inline-flex` / `inline-grid`** were dropped
+(the arm returned early, keeping the previous display):
+new `DisplayKind` variants, mapped to Flex/Grid in
+`to_taffy_style`, treated as atomic shrink-to-fit boxes in
+`build_children` (same arm as `inline-block`, with the
+`build_atomic` → `build_node` fallback for block content).
+**`white-space: pre-wrap`** collapsed spaces like
+`normal` in `process_text` — now preserved verbatim (the
+shaper already gave it `Wrap::Word`, so lines still wrap).
+**Incremental classifier:** `layout_properties_changed`
+did NOT compare `border`, `justify_content`, `align_items`,
+`justify_items`, `align_content`, or `grid_auto_flow` — a
+change to any of them rode the PaintOnly path and left
+taffy's cached geometry stale (a border-width change
+repainted the old box; a `justify-content` change did
+nothing at all). All six plus every new Stage 26 field are
+now compared. The PaintOnly-path staleness itself
+(`refresh_meta_styles` never calls `taffy.set_style`) is
+unchanged: the classifier fix routes such changes to
+SubtreeLayout/FullLayout, which rebuild the subtree.
+**Tests:** +14 layout repros from Phase 1 (13 failed, 1
+passed vacuously — the `clear` test, rewritten to
+discriminate), 13 now green; +1 new ignored repro
+(`float_text_wraps_around_float`). **Deliberately left
+(8 ignored repros, each with its reason in the test):**
+text wrapping around a float, `vertical-align`, inline
+images in text, `display: contents`, list markers,
+`::before`/`::after` + `content`, multi-column, and
+`overflow-wrap`. The first three share one root cause: they
+all need a real line-box model. Taffy 0.15's float code
+confirms it — `BlockContext::find_content_slot`, the
+line-box narrowing beside a float, is defined and never
+called, so a text leaf still shapes at full width from the
+container's left edge. The line-box model is the next
+layout milestone, not a small fix — it also unblocks
+vertical-align and inline images in text. Inline elements
+inside a flex/grid container are still merged into the
+parent's text run instead of becoming their own items
+(pre-existing; common cases work because the run itself is
+the item). A floated element nested inside an inline
+element is likewise still ignored by the float path.
+**Honest limits:** proven in the sandbox only — real
+pages exercising flex/grid/flow on Joel's box still need
+his on-box proof (a flex row with `align-self`, a grid
+with `repeat()`/`minmax()`/areas, a floated image with
+wrapping text — the text wrap is the one that will still
+look wrong on-box until the line-box model lands).
+
+**Corner fill-in + CI cookie fix — done 2026-11-29,
+verified in the sandbox, pushed with Stage 26:** **(a)
+Corners (Joel 2026-11-29 ~05:26: "yea just fill it in"):
+the rounded corners of the window are libcosmic's outer
+container (`window_corner_radius`, ~8–12px unless
+`core.window.sharp_corners` is set) — libcosmic CSD is
+active on Joel's box (the traffic-light dots), NOT the
+window manager's frame. Fix is one line in
+`crates/pluto-browser/src/lib.rs` (`init`:
+`core.window.sharp_corners = true`) + regression test
+`init_sets_sharp_window_corners` (both CSD and SSD).
+Caveat: on a Wayland session the first `WindowState`
+event re-derives the flag and re-rounds a floating
+window's corners — Joel runs X11, so correct for his box.
+**(b) CI cookie fix:** CI went red on head `519b5a6c`
+(run 46268590321) with exactly one failure,
+`cookies::tests::cookies_persist_across_restart_without_session_cookies`
+("a cookie header comes back after reload"). Root cause
+was a race, not an input-fix regression: the four broker
+`serve` tests ran without holding `TEST_HOME_LOCK`, so a
+broker test's trailing `cookies::save_from` (which resolves
+the profile dir from ambient `HOME` at call time) overwrote
+the cookies test's temp-dir `cookies.json` with a
+marker-less jar between its file-read assert and its
+`load_into`. Fix: `TEST_HOME_LOCK` held through
+`serve.await` in all four broker serve tests
+(`crates/pluto-browser/src/broker.rs` only); the cookies
+test itself is untouched. The CI run itself is the
+regression check — no test can deterministically observe a
+race that didn't happen.
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,
