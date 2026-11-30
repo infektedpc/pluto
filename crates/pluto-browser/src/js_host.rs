@@ -854,11 +854,18 @@ impl BrowserDomHost {
     /// Deep-clone a node from a fragment `Dom` into the live `Dom`,
     /// returning the new key. `<script>` elements are cloned like
     /// any other element — they are inert (never executed).
+    /// The clone keeps its namespace — a fragment `<svg>` stays
+    /// SVG, exactly like `clone_within` (live-DOM `cloneNode`):
+    /// dropping it made an `insertAdjacentHTML`-injected svg an
+    /// XHTML-namespace element, so layout took the generic block
+    /// path and it laid out 416x0 instead of its 44x44
+    /// width/height attributes (example.com's book icon never
+    /// painted).
     fn clone_from(&self, dom: &mut Dom, frag: &Dom, id: NodeId) -> Option<DomKey> {
         let node = frag.get(id)?;
         let new_key = match &node.kind {
             NodeKind::Element { tag } => {
-                dom.create_element_with_attrs(tag, node.attrs.clone())
+                dom.create_element_with_attrs_ns(tag, node.attrs.clone(), &node.ns)
             }
             NodeKind::Text(data) => dom.create_text(data),
             NodeKind::Comment(data) => dom.create_comment(data),

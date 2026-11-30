@@ -4288,6 +4288,21 @@ impl<'a, 't> Builder<'a, 't> {
                 "password" => {
                     let len = self.dom.form_value(id).map(|v| v.chars().count()).unwrap_or(0);
                     let masked = "\u{2022}".repeat(len);
+                    if masked.is_empty() {
+                        // An empty password field shows its
+                        // placeholder, exactly like a text input —
+                        // without it the masked string is empty, the
+                        // leaf carries no text, and the input
+                        // collapses to border-only width
+                        // (facebook.com's password field measured
+                        // 4px wide against the email field's 186px).
+                        let placeholder = self
+                            .dom
+                            .attr(id, "placeholder")
+                            .unwrap_or("")
+                            .to_string();
+                        return Some(self.control_text_leaf(id, style, &placeholder));
+                    }
                     return Some(self.control_text_leaf(id, style, &masked));
                 }
                 _ => {

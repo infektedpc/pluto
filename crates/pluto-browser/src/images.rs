@@ -306,9 +306,25 @@ impl ImageStore {
         );
         let url = req.url.clone();
         tokio::task::spawn(async move {
-            let outcome = match fetch.fetch_with(request, cancel).await {
-                Ok(response) => {
-                    let bytes = response.body;
+            // A `data:` image is decoded inline — the broker
+            // never sees it (same belt as the media/track
+            // `data:` decode in renderer.rs, and the Round 1
+            // `data:` script decode). Without this the URL went
+            // out as a network fetch, failed with no host, and
+            // the image stayed Broken forever: a `data:` PNG
+            // `<img>` measured naturalWidth 0 and produced no
+            // Image item even after settling. Note the Round 1
+            // caveat carries over: no CSP fetch gate runs for a
+            // decoded `data:` image (M10 Rec 2 territory).
+            let bytes = match crate::renderer::decode_data_url(&url) {
+                Some(bytes) => Some(bytes),
+                None => match fetch.fetch_with(request, cancel).await {
+                    Ok(response) => Some(response.body),
+                    Err(_) => None,
+                },
+            };
+            let outcome = match bytes {
+                Some(bytes) => {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     rayon::spawn(move || {
                         let _ = tx.send(decode_animated(&bytes));
@@ -322,7 +338,7 @@ impl ImageStore {
                         _ => ImageOutcome::Failed { url, epoch },
                     }
                 }
-                Err(_) => ImageOutcome::Failed { url, epoch },
+                None => ImageOutcome::Failed { url, epoch },
             };
             let _ = outcome_tx.send(outcome);
         });
@@ -488,10 +504,11 @@ impl ImageStore {
     /// current document: `<img>` nodes resolve their URL via
     /// [`select_img_url_from_dom`] (srcset / `<picture>` selection
     /// at the real viewport) and map to their decoded pixels;
-    /// background-image URLs come from the merged sheet, keyed by
-    /// the raw CSS url string (layout looks them up by that key).
-    /// Unknown URLs (not yet decoded) contribute nothing — the
-    /// image lands on a later pass, when `images_dirty` rebuilds.
+    /// background-image URLs come from [`document_background_urls`]
+    /// (sheet rules + inline styles), keyed by the raw CSS url
+    /// string (layout looks them up by that key). Unknown URLs
+    /// (not yet decoded) contribute nothing — the image lands on
+    /// a later pass, when `images_dirty` rebuilds.
     pub fn build_image_map(
         &self,
         dom: &Dom,
@@ -504,7 +521,7 @@ impl ImageStore {
         if let Some(root) = dom.root() {
             self.collect_img_nodes(dom, root, base_url, viewport_width, dpr, &mut map);
         }
-        for raw in sheet.background_image_urls() {
+        for raw in self.document_background_urls(dom, sheet) {
             let resolved = pluto_html::resolve_url(base_url, &raw);
             if let Some(ImageState::Ready { id, width, height }) = self.by_url.get(&resolved) {
                 map.backgrounds.insert(
@@ -518,6 +535,42 @@ impl ImageStore {
             }
         }
         map
+    }
+
+    /// Every background-image URL the document references: the
+    /// merged sheet's rules first, then inline `style="..."`
+    /// attributes in document order, deduped (on-box fixes
+    /// round). The sheet alone misses inline backgrounds — an
+    /// element's inline `background-image` never reached
+    /// `map.backgrounds` (facebook.com's React-rendered hero
+    /// photos are inline-style backgrounds). Only styles
+    /// mentioning `background` are scanned, so unrelated `url()`
+    /// values (cursor, list-style-image) stay out.
+    pub fn document_background_urls(
+        &self,
+        dom: &Dom,
+        sheet: &pluto_css::Stylesheet,
+    ) -> Vec<String> {
+        let mut out = sheet.background_image_urls();
+        if let Some(root) = dom.root() {
+            self.collect_inline_background_urls(dom, root, &mut out);
+        }
+        out
+    }
+
+    fn collect_inline_background_urls(&self, dom: &Dom, id: NodeId, out: &mut Vec<String>) {
+        if let Some(style) = dom.attr(id, "style")
+            && style.contains("background")
+        {
+            for url in pluto_css::extract_css_urls(style) {
+                if !out.contains(&url) {
+                    out.push(url);
+                }
+            }
+        }
+        for &child in dom.children(id) {
+            self.collect_inline_background_urls(dom, child, out);
+        }
     }
 
     fn collect_img_nodes(

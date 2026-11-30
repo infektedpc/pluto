@@ -1214,9 +1214,13 @@ impl<'h> StreamingLoad<'h> {
                             // twice: the scheduler dedups this
                             // report against the preload scan's
                             // earlier one for the same URL.
-                            if found.destination == HtmlDestination::Image
-                                && !found.url.trim_start().starts_with("data:")
-                            {
+                            // On-box fixes round: `data:` images
+                            // are not excluded here — the image
+                            // pipeline decodes them inline
+                            // (`ImageStore::spawn_fetch`), exactly
+                            // like `data:` scripts below, so a
+                            // `data:` <img> actually paints.
+                            if found.destination == HtmlDestination::Image {
                                 if let Some(tx) = &self.sinks.images {
                                     let _ = tx.send(ImageRequest {
                                         url: found.url.clone(),

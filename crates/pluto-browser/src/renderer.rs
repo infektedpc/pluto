@@ -4840,6 +4840,11 @@ async fn handle_nav_outcome(
             // M6 Phase 3 (Rec 12): the committed document's
             // `@font-face` sources fetch through the loader now.
             maybe_request_font_faces(state);
+            // On-box fixes round: the committed document's CSS
+            // `background-image` URLs fetch through the image
+            // pipeline now (see `maybe_request_background_images`
+            // — nothing ever requested them before).
+            maybe_request_background_images(state);
             // Site-compat round: stylesheets that timed out during
             // the load fetch after commit and restyle the page on
             // arrival, instead of never landing.
@@ -5093,6 +5098,10 @@ async fn handle_stylesheet_outcome(
     let updated = doc.clone();
     state.host.lock().unwrap().set_document(&updated);
     eprintln!("[pluto] late stylesheet applied: {url}");
+    // A late sheet can introduce new `background-image` URLs —
+    // request them now, like at commit (see
+    // `maybe_request_background_images`).
+    maybe_request_background_images(state);
     layout_and_submit(
         state,
         events,
@@ -5137,6 +5146,52 @@ fn maybe_fetch_pending_stylesheets(state: &mut TabState) {
             };
             let _ = tx.send(outcome);
         });
+    }
+}
+
+/// Fetch the committed document's CSS `background-image` URLs
+/// through the image pipeline (on-box fixes round, 2026-11-30).
+/// Stage 11 Rec 1/3 wired the LOOKUP — `build_image_map` keys
+/// backgrounds by raw CSS url and layout hands paint the
+/// resource id — but nothing ever REQUESTED them: the preload
+/// scanner only classifies element tags, so no
+/// `ResourceDiscovered` event ever carried a stylesheet
+/// `url()`, and every `background-image` on every page stayed
+/// unpainted (facebook.com's hero photos are background-image
+/// divs; the probe counted 388 elements with a non-none
+/// background-image and 0 Image items in the display list).
+/// This mirrors `maybe_request_font_faces`: one `ImageRequest`
+/// per distinct URL from the merged sheet (deduped by the
+/// store, capped at 128), so the pixels land and
+/// `images_dirty` re-lays out. Called at commit and after a
+/// late stylesheet lands (a late sheet can introduce new
+/// background URLs). A `data:` background flows through the
+/// same inline decode as `<img>` (see
+/// `ImageStore::spawn_fetch`).
+fn maybe_request_background_images(state: &mut TabState) {
+    let Some(doc) = state.document.as_ref() else {
+        return;
+    };
+    let base_url = doc.base_url().to_string();
+    for (count, raw) in state
+        .images
+        .document_background_urls(doc.dom(), doc.sheet())
+        .into_iter()
+        .enumerate()
+    {
+        if count >= 128 {
+            break;
+        }
+        let url = pluto_html::resolve_url(&base_url, &raw);
+        handle_image_request(
+            state,
+            ImageRequest {
+                url,
+                base_url: base_url.clone(),
+                is_imageset: false,
+                integrity: None,
+            },
+        );
     }
 }
 
@@ -10930,13 +10985,32 @@ mod tests {
             "expected the injected translations to paint, got {glyphs} glyphs"
         );
         // DOM proof, via the DevTools eval path (page privileges).
+        // On-box fixes round: assert the FULL language order (all
+        // six, in order) — the old test only spot-checked p[0]/p[1]
+        // /p[5] and missed the on-box wrong-order/duplicates
+        // report — plus the injected SVG's namespace and box
+        // (the `clone_from` namespace fix: a fragment-cloned
+        // `<svg>` used to lose its SVG namespace and lay out
+        // 416x0, invisible).
         for (source, want) in [
             ("document.querySelectorAll('p').length", "6"),
+            (
+                "[...document.querySelectorAll('p')].map(p=>p.lang).join(',')",
+                "en,ar,zh,fr,ru,es",
+            ),
             ("document.querySelectorAll('p')[0].lang === 'en'", "true"),
             ("document.querySelectorAll('p')[1].lang === 'ar'", "true"),
             ("document.querySelectorAll('p')[5].lang === 'es'", "true"),
             ("document.querySelector('a[href*=\"iana.org\"]') !== null", "true"),
             ("document.querySelector('svg') !== null", "true"),
+            (
+                "document.querySelector('svg').namespaceURI",
+                "http://www.w3.org/2000/svg",
+            ),
+            (
+                "(()=>{let r=document.querySelector('svg').getBoundingClientRect();return Math.round(r.width)+'x'+Math.round(r.height);})()",
+                "44x44",
+            ),
         ] {
             cmd_tx
                 .send(BrowserToRenderer::DevToolsEval {
@@ -10961,6 +11035,130 @@ mod tests {
             .await;
             assert!(found.is_ok(), "timed out waiting for the REPL result");
         }
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    #[tokio::test]
+    async fn worker_data_uri_image_decodes() {
+        // On-box fixes round: a `data:` <img> used to never
+        // decode — the preload scanner dropped `data:` srcs, the
+        // discovery handler dropped them again, and the image
+        // pipeline had no `data:` decode branch. Now the
+        // discovery flows to the pipeline and decodes inline.
+        let img_page = "<!doctype html><html><head><title>img</title><style>body{margin:0}</style></head><body><img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\" width=100 height=80></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            img_page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let _ = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        // The decode is async — poll until it lands.
+        let mut natural = String::new();
+        for _ in 0..100 {
+            cmd_tx
+                .send(BrowserToRenderer::DevToolsEval {
+                    source: "document.querySelector('img').naturalWidth".to_string(),
+                })
+                .expect("worker takes DevToolsEval");
+            let got = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match event_rx.next().await.expect("worker emits an event") {
+                        crate::Message::RendererEvent(
+                            _,
+                            RendererToBrowser::DevToolsEvalResult { result },
+                        ) => return result,
+                        crate::Message::RendererEvent(_, _) => continue,
+                        other => panic!("expected a RendererEvent, got {other:?}"),
+                    }
+                }
+            })
+            .await;
+            natural = got.expect("timed out waiting for the REPL result");
+            if natural == "1" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(natural, "1", "data: <img> should decode to 1x1");
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    #[tokio::test]
+    async fn worker_background_image_paints() {
+        // On-box fixes round: CSS `background-image` URLs were
+        // never requested — the preload scanner only classifies
+        // element tags, so no discovery ever carried a stylesheet
+        // `url()`. The worker now requests the merged sheet's
+        // (and inline styles') background URLs at commit, so the
+        // pixels land and paint.
+        let page = "<!doctype html><html><head><title>bg</title><style>body{margin:0}#bgdiv{width:100px;height:80px;background-image:url(/pic.png)}</style></head><body><div id=bgdiv></div></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
+            (
+                "/pic.png".to_string(),
+                "image/png".to_string(),
+                png_2x2_red_bytes(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+            })
+            .expect("worker takes the command");
+        // Wait for a submit carrying at least one Image item —
+        // the first submit is the commit (no pixels yet); the
+        // background fetch lands after it and resubmits.
+        let mut images = 0usize;
+        let landed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match event_rx.next().await.expect("worker emits an event") {
+                    crate::Message::RendererEvent(
+                        _,
+                        RendererToBrowser::SubmitDisplayList { bytes, .. },
+                    ) => {
+                        let list = DisplayList::from_bytes(&bytes).expect("list bytes decode");
+                        images = list
+                            .0
+                            .iter()
+                            .filter(|i| matches!(i, DisplayItem::Image { .. }))
+                            .count();
+                        if images >= 1 {
+                            return;
+                        }
+                    }
+                    crate::Message::RendererEvent(_, _) => continue,
+                    other => panic!("expected a RendererEvent, got {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert!(
+            landed.is_ok() && images >= 1,
+            "expected a background Image item in the display list, got {images}"
+        );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");

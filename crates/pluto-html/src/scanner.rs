@@ -234,14 +234,38 @@ pub enum SrcsetDescriptor {
 /// and `x` in one candidate) are dropped, never fatal.
 pub fn parse_srcset(srcset: &str) -> Vec<SrcsetCandidate> {
     let mut out = Vec::new();
-    for cand in srcset.split(',') {
+    // A `data:` URL carries its payload after a comma, so a
+    // plain comma split would tear it in two — re-join a `data:`
+    // head with its payload chunk (base64 / percent-encoded
+    // payloads never contain a literal comma). `data:`
+    // candidates are no longer dropped: the image pipeline
+    // decodes them inline (on-box fixes round). Limitation:
+    // an SVG `data:` URL whose markup itself contains literal
+    // commas is only partly re-joined — the tail chunks parse
+    // as (usually invalid) extra candidates.
+    let raw: Vec<&str> = srcset.split(',').collect();
+    let mut cands: Vec<String> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let chunk = raw[i];
+        i += 1;
+        if chunk.split_whitespace().next().is_some_and(|u| u.starts_with("data:")) {
+            let mut joined = chunk.to_string();
+            if let Some(next) = raw.get(i) {
+                joined.push(',');
+                joined.push_str(next);
+                i += 1;
+            }
+            cands.push(joined);
+        } else {
+            cands.push(chunk.to_string());
+        }
+    }
+    for cand in cands {
         let mut parts = cand.split_whitespace();
         let Some(url) = parts.next().filter(|u| !u.is_empty()) else {
             continue;
         };
-        if url.starts_with("data:") {
-            continue;
-        }
         let descriptor = match parts.next() {
             None => SrcsetDescriptor::None,
             Some(d) => {
@@ -731,7 +755,12 @@ pub fn classify_element(
                     is_module: false,
                     });
                 } else if let Some(src) = attr(attrs, "src")
-                    && !src.trim().is_empty() && !src.trim_start().starts_with("data:") {
+                    && !src.trim().is_empty() {
+                        // On-box fixes round: a `data:` src IS a
+                        // discovery — it goes to the image
+                        // pipeline, which decodes it inline
+                        // (`ImageStore::spawn_fetch`); it never
+                        // reaches the broker as a network fetch.
                         out.push(RawDiscovery {
                             url: src.to_string(),
                             destination: Destination::Image,
@@ -742,7 +771,10 @@ pub fn classify_element(
                         });
                     }
             } else if let Some(src) = attr(attrs, "src")
-                && !src.trim().is_empty() && !src.trim_start().starts_with("data:") {
+                && !src.trim().is_empty() {
+                    // On-box fixes round: see the srcset-fallback
+                    // branch above — a `data:` src is discovered
+                    // for the image pipeline, not fetched.
                     out.push(RawDiscovery {
                         url: src.to_string(),
                         destination: Destination::Image,
@@ -1410,12 +1442,23 @@ mod tests {
     }
 
     #[test]
-    fn data_urls_and_empty_src_are_ignored() {
+    fn data_urls_are_discovered_for_the_image_pipeline() {
+        // On-box fixes round: a `data:` <img> src IS a
+        // discovery — it goes to the image pipeline, which
+        // decodes it inline; it never reaches the broker as a
+        // network fetch. An empty src still discovers nothing.
         let found = scan(
             br#"<img src="data:image/png;base64,AAA"><img src=""><script src="s.js"></script>"#,
             DOC,
         );
-        assert_eq!(urls(&found), vec!["https://example.com/dir/s.js"]);
+        assert_eq!(
+            urls(&found),
+            vec![
+                "data:image/png;base64,AAA",
+                "https://example.com/dir/s.js"
+            ]
+        );
+        assert_eq!(found[0].destination, Destination::Image);
     }
 
     #[test]
@@ -1494,6 +1537,21 @@ mod tests {
         // And a `<source>` outside a `<picture>` is not.
         let found = scan(br#"<source src="s.jpg">"#, DOC);
         assert_eq!(found[0].from, "source[src]");
+    }
+
+    #[test]
+    fn srcset_data_url_candidate_is_kept_whole() {
+        // On-box fixes round: a `data:` candidate in a srcset
+        // survives the comma split (its payload comma is not a
+        // separator) and keeps its descriptor.
+        let cands = parse_srcset("a.png 1x, data:image/png;base64,AAA 2x");
+        assert_eq!(cands.len(), 2, "{cands:?}");
+        assert_eq!(cands[0].url, "a.png");
+        assert_eq!(cands[1].url, "data:image/png;base64,AAA");
+        assert_eq!(cands[1].descriptor, SrcsetDescriptor::Density(2.0));
+        let cands = parse_srcset("data:image/png;base64,AAA");
+        assert_eq!(cands.len(), 1, "{cands:?}");
+        assert_eq!(cands[0].url, "data:image/png;base64,AAA");
     }
 
     #[test]

@@ -7332,23 +7332,26 @@ impl Application for PlutoBrowser {
             )))
             .on_press(Message::Home)
             .into(),
-            // Address-bar load glow (2026-11-30): the input always
-            // rides in a stack above a canvas that draws the glow
-            // outline around it. The canvas sits BELOW the input,
-            // so it never intercepts clicks, typing, the Go icon,
-            // or the I-beam cursor — and the stack is always
-            // present, never added or removed with the load, so
-            // the input keeps its widget-tree state (focus,
-            // cursor) when the glow appears or fades. The canvas
-            // draws nothing while idle.
+            // Address-bar load glow (2026-11-30): the input is the
+            // stack's BASE layer and the glow canvas rides UNDER it
+            // (`push_under`) — the stack sizes to the input, and
+            // the canvas is laid out inside the input's rect, so
+            // the glow traces the address bar without changing the
+            // nav row's height. The canvas must never be the base:
+            // as base, a Fill-height canvas sizes the stack (and
+            // the whole nav row) to the row's offered max height
+            // — on-box the row blew up to ~355px, the input sat at
+            // its top and the icons at its vertical centre
+            // (iced `Stack` sizes to its base layer, `base_layer`
+            // 0, and the canvas's Fill height resolves to the max
+            // the row offers). The canvas sits BELOW the input, so
+            // it never intercepts clicks, typing, the Go icon, or
+            // the I-beam cursor — and the stack is always present,
+            // never added or removed with the load, so the input
+            // keeps its widget-tree state (focus, cursor) when the
+            // glow appears or fades. The canvas draws nothing
+            // while idle.
             cosmic::iced::widget::stack(vec![
-                cosmic::iced::widget::canvas(address_glow::AddressGlow::for_active(
-                    active.progress,
-                    self.address_glow_fade,
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
                 widget::text_input("Enter URL...", &active.url_input)
                     .on_input(Message::UrlChanged)
                     .on_submit(|_| Message::Navigate)
@@ -7357,6 +7360,25 @@ impl Application for PlutoBrowser {
                     .width(Length::Fill)
                     .into(),
             ])
+            .push_under({
+                // The canvas's `.into()` target cannot be
+                // inferred through `push_under`'s generic bound
+                // (the renderer type stays ambiguous), so spell
+                // the element type out.
+                let glow: cosmic::iced::Element<
+                    '_,
+                    Message,
+                    cosmic::Theme,
+                    cosmic::iced::Renderer,
+                > = cosmic::iced::widget::canvas(address_glow::AddressGlow::for_active(
+                    active.progress,
+                    self.address_glow_fade,
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+                glow
+            })
             .width(Length::Fill)
             .into(),
             star.on_press(Message::ToggleBookmark).into(),
