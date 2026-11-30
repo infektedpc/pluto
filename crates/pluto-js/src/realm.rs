@@ -60,6 +60,7 @@ use rquickjs::{
     AsyncContext, AsyncRuntime, CatchResultExt, Ctx, FromJs, Function, IntoJs, Module, Object,
     Promise, Type, Value, WriteOptions,
 };
+use rquickjs::context::EvalOptions;
 use rquickjs::function::This;
 
 use crate::engine::{EvalKind, JsEngine, JsValue};
@@ -564,7 +565,10 @@ impl TabRealm {
         self.check_usable()?;
         self.arm_budget(self.script_budget);
         let result = self.with_ctx(|ctx| {
-            let r: rquickjs::Result<Value> = ctx.eval(source);
+            // The REPL is a classic-script console: sloppy, like
+            // a browser's (see `sloppy_eval_options`).
+            let r: rquickjs::Result<Value> =
+                ctx.eval_with_options(source, sloppy_eval_options());
             match r.catch(&ctx) {
                 Ok(value) => Ok(crate::bindings::format_console_arg(&ctx, &value)),
                 Err(caught) => Err(caught.to_string()),
@@ -576,6 +580,25 @@ impl TabRealm {
     }
 }
 
+/// Classic-script eval options: SLOPPY mode (strict: false).
+/// rquickjs's `EvalOptions::default()` has `strict: true`, so a
+/// plain `ctx.eval(source)` runs every classic script in strict
+/// mode — and any assignment to an undeclared variable throws
+/// `ReferenceError: <name> is not defined`. Browsers evaluate
+/// classic scripts sloppy unless the source itself starts with a
+/// `"use strict"` directive (which QuickJS still honors with the
+/// flag off). Round 1 (site-compat): Facebook's bootloader stubs
+/// assign implicit globals (`__annotator = …`, `requireLazy =
+/// …`, `_btldr = …`), so every one threw at its first statement
+/// and no Facebook JS ran at all — the 41 `requireLazy is not
+/// defined` errors in the Round 1 probe. Modules stay strict
+/// (that is the spec); only classic eval goes through here.
+fn sloppy_eval_options() -> EvalOptions {
+    let mut opts = EvalOptions::default();
+    opts.strict = false;
+    opts
+}
+
 impl JsEngine for TabRealm {
     fn eval(&mut self, kind: EvalKind, source: &str, filename: &str) -> Result<JsValue, JsError> {
         match kind {
@@ -583,7 +606,8 @@ impl JsEngine for TabRealm {
                 self.check_usable()?;
                 self.arm_budget(self.script_budget);
                 let result = self.with_ctx(|ctx| {
-                    let r: rquickjs::Result<Value> = ctx.eval(source);
+                    let r: rquickjs::Result<Value> =
+                        ctx.eval_with_options(source, sloppy_eval_options());
                     match r.catch(&ctx) {
                         Ok(value) => Ok(value_to_js(&ctx, value)),
                         Err(caught) => Err(caught.to_string()),
@@ -600,7 +624,11 @@ impl JsEngine for TabRealm {
                 let _ = filename;
                 classified
             }
-            EvalKind::ClassicAwait => self.await_promise(|ctx| ctx.eval_promise(source)),
+            EvalKind::ClassicAwait => self.await_promise(|ctx| {
+                let mut opts = sloppy_eval_options();
+                opts.promise = true;
+                ctx.eval_with_options(source, opts)
+            }),
             EvalKind::Module => self.eval_module(filename, source),
         }
     }
@@ -786,6 +814,62 @@ mod tests {
             ..RealmConfig::default()
         };
         (TabRealm::new(&config).unwrap(), rx)
+    }
+
+    /// Round 1 (site-compat): classic scripts evaluate SLOPPY,
+    /// like a browser — an assignment to an undeclared variable
+    /// creates a global instead of throwing. rquickjs's
+    /// `EvalOptions::default()` is strict, so before this fix
+    /// every Facebook bootloader stub (`__annotator = …`,
+    /// `requireLazy = …`) threw `ReferenceError` at its first
+    /// statement. An in-source `"use strict"` directive must
+    /// still be honored.
+    #[test]
+    fn classic_eval_is_sloppy_unless_source_is_strict() {
+        let (mut realm, _rx) = test_realm();
+        // Implicit global: creates it, no throw.
+        realm
+            .eval(EvalKind::Classic, "__r1_foo = 42;", "test.js")
+            .unwrap();
+        assert_eq!(
+            realm
+                .eval(EvalKind::Classic, "__r1_foo", "test.js")
+                .unwrap(),
+            JsValue::Number(42.0)
+        );
+        // The verbatim Facebook stub shape (tag 2): a comma
+        // expression assigning several implicit globals.
+        realm
+            .eval(
+                EvalKind::Classic,
+                "__annotator=function(e){return e},__d_stub=[],__d=function(e,t,n,r){__d_stub.push([e,t,n,r])},__rl_stub=[],requireLazy=function(){__rl_stub.push(arguments)};",
+                "test.js",
+            )
+            .unwrap();
+        assert_eq!(
+            realm
+                .eval(EvalKind::Classic, "typeof requireLazy", "test.js")
+                .unwrap(),
+            JsValue::String("function".to_string())
+        );
+        assert_eq!(
+            realm
+                .eval(EvalKind::Classic, "typeof __annotator", "test.js")
+                .unwrap(),
+            JsValue::String("function".to_string())
+        );
+        // But an in-source "use strict" directive still throws.
+        let err = realm
+            .eval(
+                EvalKind::Classic,
+                "\"use strict\"; __r1_bar = 1;",
+                "test.js",
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("__r1_bar is not defined"),
+            "strict directive must still throw, got {err}"
+        );
     }
 
     #[test]

@@ -58,6 +58,7 @@
 //!   over-fetch from it. Wasted bandwidth, not a correctness bug.
 
 use crate::builder::{NS_HTML, NS_SVG};
+use crate::scripts::{ScriptTypeKind, classify_script_type};
 use crate::tokenizer::{Token, Tokenizer};
 
 /// What kind of resource a discovery is asking for.
@@ -643,13 +644,23 @@ pub fn classify_element(
             // inert — its `src` must never become a `Script`
             // discovery, or the page could make the browser request
             // a URL that can never execute.
+            //
+            // Round 1 (site-compat): a script whose `type` is not
+            // JavaScript (`application/json`, `application/ld+json`,
+            // `importmap`, …) is a data block per HTML §4.12 — it
+            // is never fetched, so a `src` on one must not become
+            // a `Script` discovery either.
             if (namespace.is_empty() || namespace == NS_HTML)
                 && let Some(src) = attr(attrs, "src")
                     && !src.trim().is_empty()
                     && !src.trim_start().starts_with("data:")
+                    && !matches!(
+                        classify_script_type(attr(attrs, "type")),
+                        ScriptTypeKind::DataBlock | ScriptTypeKind::ImportMap
+                    )
                 {
-                    let is_module = attr(attrs, "type")
-                        .is_some_and(|t| t.eq_ignore_ascii_case("module"));
+                    let is_module =
+                        classify_script_type(attr(attrs, "type")) == ScriptTypeKind::Module;
                     let blocking = !has("async") && !has("defer") && !is_module;
                     out.push(RawDiscovery {
                         url: src.to_string(),
@@ -1210,7 +1221,42 @@ mod tests {
     }
 
     #[test]
-    fn discovers_script_img_stylesheet() {
+    fn classify_element_data_block_script_is_not_discovered() {
+        // Round 1 (site-compat): a `<script type="application/json"
+        // src>` is a data block, never a fetch — while a `module`
+        // script and a plain classic script still discover.
+        let json = vec![
+            ("src".to_string(), "/data.json".to_string()),
+            ("type".to_string(), "application/json".to_string()),
+        ];
+        assert!(
+            classify_element("script", "", &json, false, None, 1024.0, 1.0).is_empty(),
+            "JSON data-block src must classify to nothing"
+        );
+        let ld = vec![
+            ("src".to_string(), "/data.json".to_string()),
+            ("type".to_string(), "application/ld+json".to_string()),
+        ];
+        assert!(
+            classify_element("script", "", &ld, false, None, 1024.0, 1.0).is_empty(),
+            "ld+json data-block src must classify to nothing"
+        );
+        let module = vec![
+            ("src".to_string(), "/m.js".to_string()),
+            ("type".to_string(), "module".to_string()),
+        ];
+        let found = classify_element("script", "", &module, false, None, 1024.0, 1.0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].destination, Destination::Script);
+        assert!(found[0].is_module, "module script stays a module discovery");
+        let classic = vec![("src".to_string(), "/s.js".to_string())];
+        let found = classify_element("script", "", &classic, false, None, 1024.0, 1.0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].destination, Destination::Script);
+        assert!(!found[0].is_module);
+    }
+
+    #[test]    fn discovers_script_img_stylesheet() {
         let found = scan(
             br#"<link rel=stylesheet href="a.css"><script src="/s.js"></script><img src="i.png">"#,
             DOC,

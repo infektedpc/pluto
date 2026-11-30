@@ -5343,8 +5343,10 @@ async fn drive_media(
 /// Decode a `data:` URL to bytes (`data:[mime][;base64],...`),
 /// or `None` when the URL is not a `data:` URL or is
 /// malformed. Media and track `data:` sources decode inline
-/// here — the broker never sees them.
-fn decode_data_url(url: &str) -> Option<Vec<u8>> {
+/// here — the broker never sees them — and (Round 1,
+/// site-compat) so do `data:` scripts: `fetch_script` decodes
+/// them through this same helper instead of fetching.
+pub(crate) fn decode_data_url(url: &str) -> Option<Vec<u8>> {
     let rest = url.trim_start().strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
     if meta.contains(";base64") {
@@ -9968,6 +9970,44 @@ mod tests {
         assert!(
             count > 0 && count < 50,
             "expected only 'real results' to paint, got {count} glyphs"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Round 1 (site-compat): a page shaped like the Facebook
+    /// login page — `application/json` + `application/ld+json`
+    /// data blocks, a `data:text/javascript;base64,…` bootloader
+    /// stub, and a classic script that reports whether the stub
+    /// ran. The JSON blocks must never reach the engine (they
+    /// threw `SyntaxError: expecting ';'` — all 49 Facebook
+    /// console errors), and the `data:` script must execute: the
+    /// reporter writes `data-ran=yes` (12 glyphs) when it ran,
+    /// `data-ran=null` (13) when it did not.
+    #[tokio::test]
+    async fn worker_json_data_blocks_skipped_and_data_script_runs() {
+        let page = "<!doctype html><html><head><title>t</title></head><body>\
+            <script type=\"application/json\">{\"require\":[[\"a\"]]}</script>\
+            <script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\
+            <script src=\"data:text/javascript;base64,ZG9jdW1lbnQuYm9keS5zZXRBdHRyaWJ1dGUoJ2RhdGEtcmFuJywneWVzJyk7\"></script>\
+            <script>document.body.textContent = 'data-ran=' + document.body.getAttribute('data-ran');</script>\
+            </body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let count = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        assert_eq!(
+            count, 12,
+            "expected 'data-ran=yes' (12 glyphs): the data: script ran; got {count}"
         );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)

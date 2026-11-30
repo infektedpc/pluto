@@ -1506,6 +1506,68 @@ failure, but the blocked URL itself is not in the screenshot
 and not in the page HTML — it needs Joel's console/network
 panel to identify).
 
+**Site-compat Round 1 (JS parse gaps) — done 2026-11-30,
+verified in the sandbox, NOT yet pushed:** the Round 0
+mirrors showed Facebook failing to parse ALL 49 of its inline
+scripts (`SyntaxError: expecting ';'`), Yahoo ×3, Apple ×4 —
+and no Facebook JS running at all. Bisecting the extracted
+scripts against the bundled QuickJS (parse-only, raw `JS_Eval`
+`COMPILE_ONLY`) showed the parser itself was innocent: every
+failing inline script was a **data block**
+(`type="application/json"` / `application/ld+json`), which
+Pluto classified as a classic script and sent to the engine —
+JSON's first `:` is a syntax error. Fix is a type gate in
+`crates/pluto-html` (`classify_script_type` in `scripts.rs`:
+only absent/empty/`module`/JavaScript-MIME `type` executes;
+anything else, plus `importmap`, is inert data that is never
+fetched or executed — parser in `streaming.rs::handle_script`,
+preload scanner in `scanner.rs::classify_element`), with
+regression tests in all three files. The same bisect showed
+Facebook boots entirely from **`data:` URI scripts** (the
+`requireLazy` bootloader stubs), which Pluto skipped as
+"failed" fetches (empty bytes under a `src`): `fetch_script`
+in `crates/pluto-browser/src/page.rs` now decodes `data:`
+scripts inline (reusing the renderer's `decode_data_url`)
+instead of fetching, so parser-blocking and async/defer
+`data:` scripts execute. The re-probe then exposed the real
+blocker: **classic scripts evaluated in strict mode**.
+rquickjs's `EvalOptions::default()` has `strict: true`, so a
+plain `ctx.eval(source)` runs every classic script strict —
+and the stubs' implicit globals (`__annotator = …`,
+`requireLazy = …`, `_btldr = …`) threw `ReferenceError` at
+their first statement (41 `requireLazy is not defined` in the
+first re-probe). Fix is `sloppy_eval_options()` in
+`crates/pluto-js/src/realm.rs`: classic eval (plus the REPL
+and top-level-await eval) runs sloppy; an in-source `"use
+strict"` directive is still honored by QuickJS, and modules
+stay strict per spec. Regression tests:
+`classic_eval_is_sloppy_unless_source_is_strict` (pluto-js),
+`worker_json_data_blocks_skipped_and_data_script_runs`
+(pluto-browser). Re-probe of the Round 0 mirrors (40 s per
+site, fresh worker each): **parse errors 60 → 4, total
+console errors 77 → 15** — Facebook 49 → **0** (its JS now
+runs clean), Yahoo 10 → 6, Apple 17 → 9. **Honest
+remainder:** the 4 remaining parse errors are all Apple
+`SyntaxError: expecting ';'` from the module loader declaring
+the 9-byte `not found` body of 404'd imports
+(`ComponentMap-…`, `HpViewport-…`, … — missing from the
+mirror, present on the live site): Pluto executes error bodies
+as scripts instead of skipping failed fetches, a robustness
+gap for a later round, not a parse gap. Also still open from
+the probes (catalogued, not parse gaps): Yahoo 5× `cannot
+set property 'data' of undefined` from its `$RC` chunk
+loader (likely a chunk missing from the mirror) + 1 script
+over its wall-clock budget; Apple 3× `indexOf` of undefined,
+1× `module rejected`, 1× `not a function`. Known gap in the
+`data:` fix, for M10 Rec 2 (CSP gaps): unlike a network fetch
+it runs no CSP fetch gate. (Probe method note: the mirror
+stores files under their FULL URL path including the query
+string — `7730-….js?dpl=sha-…` is the filename — so a probe
+server must serve the raw request target verbatim; stripping
+the query 404s every `?dpl=` asset and its `not found` body
+then executes as JS, which is what the first, invalid Round
+1 re-probe measured.)
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,

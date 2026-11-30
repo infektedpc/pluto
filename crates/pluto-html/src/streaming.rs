@@ -54,7 +54,8 @@ use crate::builder::{DomEvent, ParseOutput, ProcessOutcome, TreeBuilder};
 use crate::scanner::{Destination, DiscoveredResource, Priority, classify_element, resolve_url};
 use crate::scripts::{
     AsyncQueue, CloseOutcome, DeferQueue, DocumentWriter, DynamicMarkupError, OpenOutcome,
-    QueuedScript, ScriptKind, ScriptQueues, StylesheetGate, WriteOutcome, classify_script,
+    QueuedScript, ScriptKind, ScriptQueues, ScriptTypeKind, StylesheetGate, WriteOutcome,
+    classify_script, classify_script_type,
 };
 use crate::tokenizer::{Token, Tokenizer};
 use crate::{Dom, NodeId};
@@ -454,7 +455,7 @@ impl Parser {
             |name: &str| node.map(|n| n.attrs.iter().any(|(n2, _)| n2 == name)).unwrap_or(false);
         let is_module = node
             .and_then(|n| n.attr("type"))
-            .is_some_and(|t| t.eq_ignore_ascii_case("module"));
+            .is_some_and(|t| classify_script_type(Some(t)) == ScriptTypeKind::Module);
         let is_async = has_attr("async");
         let is_defer = has_attr("defer");
         let src = node.and_then(|n| n.attr("src")).and_then(|raw| {
@@ -487,6 +488,26 @@ impl Parser {
         handle: NodeId,
         events: &mut Vec<DomEvent>,
     ) -> Option<ScriptPaused> {
+        // Round 1 (site-compat): a script whose `type` is not
+        // JavaScript — `application/json`, `application/ld+json`,
+        // `importmap`, `text/plain`, … — is a data block per HTML
+        // §4.12 "prepare the script element": it is never fetched
+        // and never executed, so it produces no pause, no queue
+        // entry, and no discovery. Its text stays in the DOM for
+        // a script to read. (An `importmap` is likewise never
+        // executed as JavaScript; Pluto has no import-map support
+        // yet, so the element is inert for now.)
+        let type_kind = {
+            let dom = self.shared_dom();
+            let dom = dom.lock().unwrap();
+            classify_script_type(dom.get(handle).and_then(|n| n.attr("type")))
+        };
+        if matches!(
+            type_kind,
+            ScriptTypeKind::DataBlock | ScriptTypeKind::ImportMap
+        ) {
+            return None;
+        }
         let paused = self.classify_script(handle);
         // Stage 9 Rec 14 (SRI): the script's `integrity` attribute
         // rides the discovery so the fetch can verify the streamed
@@ -1141,6 +1162,68 @@ mod tests {
         let done = p.finish();
         let root = done.output.dom.root().unwrap();
         assert_eq!(count_tag(&done.output.dom, root, "p"), 2);
+    }
+
+    #[test]
+    fn json_data_block_scripts_never_pause_or_queue() {
+        // Round 1 (site-compat): `type="application/json"` and
+        // `application/ld+json` blocks are data, not code — the
+        // Facebook login page's 49 JSON blocks used to be sent to
+        // the engine as classic scripts and threw
+        // `SyntaxError: expecting ';'` on the first `:`
+        // (Yahoo ×3, Apple ×4 the same way). Drive the parser
+        // past every pause the way the browser does — a single
+        // feed stops at the first pause, so a pause count taken
+        // from one feed alone would pass vacuously.
+        let mut p = Parser::with_document_url("https://example.com/");
+        let mut events = p.feed(
+            b"<script type=\"application/json\">{\"require\":[[\"a\"]]}</script>\
+              <script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\
+              <script type=\"application/json\" src=\"/data.json\"></script>\
+              <script>var x = 1;</script><p>after</p>",
+        );
+        // Only the real classic script pauses; the JSON blocks
+        // produce no pause, no queue entry, no discovery.
+        let mut pause_kinds: Vec<ScriptKind> = Vec::new();
+        let mut data_discovered = false;
+        loop {
+            let mut new_pause = false;
+            for e in events {
+                match e {
+                    DomEvent::ScriptPaused(paused) => {
+                        pause_kinds.push(paused.kind);
+                        new_pause = true;
+                    }
+                    DomEvent::ResourceDiscovered(d)
+                        if d.url == "https://example.com/data.json" =>
+                    {
+                        data_discovered = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !new_pause {
+                break;
+            }
+            // Resume past the pause (empty feed = the browser
+            // executing the paused script and resuming the parse).
+            events = p.feed(b"");
+        }
+        assert_eq!(
+            pause_kinds,
+            vec![ScriptKind::ParserBlocking],
+            "only the classic script pauses"
+        );
+        assert!(
+            !data_discovered,
+            "a data-block src must not be discovered"
+        );
+        let done = p.finish();
+        assert!(done.script_queues.defer_queue().is_empty());
+        assert!(done.script_queues.async_queue().is_empty());
+        // The JSON text is still in the DOM for scripts to read.
+        let root = done.output.dom.root().unwrap();
+        assert_eq!(count_tag(&done.output.dom, root, "script"), 4);
     }
 
     #[test]

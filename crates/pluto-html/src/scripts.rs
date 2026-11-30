@@ -156,6 +156,83 @@ pub fn classify_script(
     }
 }
 
+/// Which kind of `<script>` element the `type` attribute selects
+/// (HTML §4.12 "prepare the script element"). This is the gate
+/// `classify_script` never saw: only [`ScriptTypeKind::Classic`]
+/// and [`ScriptTypeKind::Module`] execute; the other two are inert
+/// as code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptTypeKind {
+    /// Absent / empty `type`, or a JavaScript MIME type
+    /// (`text/javascript`, `application/x-javascript`, …): classic.
+    Classic,
+    /// `type="module"`: a module script.
+    Module,
+    /// `type="importmap"`: an import map — parsed as JSON by a
+    /// browser, never executed as JavaScript. Pluto has no import
+    /// map support yet, so the element is inert for now.
+    ImportMap,
+    /// Any other `type` (`application/json`, `application/ld+json`,
+    /// `text/plain`, …): a data block. It is never fetched and
+    /// never executed — its text is data for a script to read.
+    ///
+    /// Round 1 (site-compat): Pluto used to classify every
+    /// data block as a classic script and send its JSON to the
+    /// engine, which threw `SyntaxError: expecting ';'` on the
+    /// first `:` — all 49 Facebook console errors, 3 Yahoo, 4
+    /// Apple. A data block must never reach the engine.
+    DataBlock,
+}
+
+/// Classify a `<script>` element's `type` attribute per HTML
+/// §4.12: the attribute is matched on its MIME essence (leading /
+/// trailing ASCII whitespace stripped, parameters after `;`
+/// ignored, ASCII case-insensitive).
+pub fn classify_script_type(type_attr: Option<&str>) -> ScriptTypeKind {
+    let Some(t) = type_attr else {
+        return ScriptTypeKind::Classic;
+    };
+    let essence = t.trim().split(';').next().unwrap_or("").trim();
+    if essence.is_empty() {
+        return ScriptTypeKind::Classic;
+    }
+    if essence.eq_ignore_ascii_case("module") {
+        return ScriptTypeKind::Module;
+    }
+    if essence.eq_ignore_ascii_case("importmap") {
+        return ScriptTypeKind::ImportMap;
+    }
+    if is_javascript_mime_type(essence) {
+        return ScriptTypeKind::Classic;
+    }
+    ScriptTypeKind::DataBlock
+}
+
+/// Whether a MIME essence is a JavaScript MIME type (WHATWG MIME
+/// Sniffing, "JavaScript MIME type essence match"). The `type`
+/// attribute's essence is compared ASCII case-insensitively.
+pub fn is_javascript_mime_type(essence: &str) -> bool {
+    matches!(
+        essence.to_ascii_lowercase().as_str(),
+        "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
+}
+
 /// One script element in a queue: the node in the live `Dom` plus
 /// the routing the parser decided. The script text (inline) or
 /// fetched bytes (external) are read from the `Dom` / fetch cache
@@ -653,6 +730,71 @@ mod tests {
     fn fresh_ids(n: usize) -> Vec<NodeId> {
         let mut dom = Dom::new();
         (0..n).map(|_| dom.create_element("script")).collect()
+    }
+
+    /// Round 1 (site-compat): the `type` attribute decides whether
+    /// a `<script>` is code at all. The Facebook login page carries
+    /// 49 `type="application/json"` blocks, Yahoo 3
+    /// (`application/json` + `application/ld+json`), Apple 1 +
+    /// 3 — every one used to be sent to the engine as classic
+    /// JavaScript and threw `SyntaxError: expecting ';'`.
+    #[test]
+    fn classify_script_type_kinds() {
+        // Absent / empty: classic.
+        assert_eq!(classify_script_type(None), ScriptTypeKind::Classic);
+        assert_eq!(classify_script_type(Some("")), ScriptTypeKind::Classic);
+        assert_eq!(
+            classify_script_type(Some("   ")),
+            ScriptTypeKind::Classic
+        );
+        // Module: case-insensitive, whitespace- and
+        // parameter-tolerant (spec essence match).
+        assert_eq!(
+            classify_script_type(Some("module")),
+            ScriptTypeKind::Module
+        );
+        assert_eq!(
+            classify_script_type(Some("MODULE")),
+            ScriptTypeKind::Module
+        );
+        assert_eq!(
+            classify_script_type(Some("  module  ")),
+            ScriptTypeKind::Module
+        );
+        // JavaScript MIME types: classic.
+        for t in [
+            "text/javascript",
+            "application/javascript",
+            "application/x-javascript",
+            "text/ecmascript",
+            "text/javascript1.5",
+            "Text/JavaScript",
+            "text/javascript; charset=utf-8",
+        ] {
+            assert_eq!(
+                classify_script_type(Some(t)),
+                ScriptTypeKind::Classic,
+                "{t} is a JavaScript MIME type"
+            );
+        }
+        // Import map: inert as code.
+        assert_eq!(
+            classify_script_type(Some("importmap")),
+            ScriptTypeKind::ImportMap
+        );
+        // Data blocks: never code.
+        for t in [
+            "application/json",
+            "application/ld+json",
+            "text/plain",
+            "application/xml",
+        ] {
+            assert_eq!(
+                classify_script_type(Some(t)),
+                ScriptTypeKind::DataBlock,
+                "{t} is a data block"
+            );
+        }
     }
 
     #[test]

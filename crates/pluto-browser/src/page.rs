@@ -1155,9 +1155,12 @@ impl<'h> StreamingLoad<'h> {
                             // Wave 2b: an async script whose fetch just
                             // completed becomes ready and executes now
                             // (arrival order — the queue ordered it).
-                            if found.destination == HtmlDestination::Script
-                                && !found.url.trim_start().starts_with("data:")
-                            {
+                            // Round 1 (site-compat): `data:` scripts
+                            // are not excluded here — `fetch_script`
+                            // decodes them inline, so an async/defer
+                            // `data:` script becomes ready like any
+                            // other.
+                            if found.destination == HtmlDestination::Script {
                                 self.fetch_script(
                                     &found.url,
                                     Priority::Medium,
@@ -1193,14 +1196,17 @@ impl<'h> StreamingLoad<'h> {
                         DomEvent::ScriptPaused(paused) => {
                             self.paused_scripts.push(paused.script);
                             let mut bytes = Vec::new();
-                            if let Some(src) = &paused.src
-                                && !src.trim_start().starts_with("data:")
-                            {
+                            if let Some(src) = &paused.src {
                                 // Stage 9 Rec 14 (SRI): `ScriptPaused`
                                 // carries no `integrity` — the preload
                                 // request for the same `src` already
                                 // carries it, and the scheduler dedups
-                                // this fetch to it.
+                                // this fetch to it. Round 1
+                                // (site-compat): `data:` scripts are
+                                // fetched here too — `fetch_script`
+                                // decodes them inline instead of
+                                // fetching, so they no longer read as
+                                // a failed fetch and get skipped.
                                 self.fetch_script(src, Priority::High, None, paused.is_module)
                                     .await;
                                 bytes = self
@@ -1375,6 +1381,30 @@ impl<'h> StreamingLoad<'h> {
         is_module: bool,
     ) {
         if self.script_bytes.contains_key(src) {
+            return;
+        }
+        // Round 1 (site-compat): a `data:` script carries its
+        // source in the URL — decode it inline, no network fetch
+        // (the broker is HTTP(S)-only). Facebook's login page
+        // boots entirely from `data:text/javascript;base64,…`
+        // stubs (`requireLazy`, the deferred-scripts loader);
+        // before this fix every one was skipped as a "failed"
+        // fetch (empty bytes under a `src`) and no Facebook JS
+        // ran at all. A malformed `data:` URL records the same
+        // empty miss as a failed fetch. Known gap, for M10 Rec 2
+        // (CSP gaps): unlike a network fetch this path runs no
+        // CSP fetch gate — a `data:` script is decoded whether or
+        // not the page's `script-src` would allow it.
+        if src.trim_start().starts_with("data:") {
+            match crate::renderer::decode_data_url(src) {
+                Some(bytes) => {
+                    self.script_bytes.insert(src.to_string(), bytes);
+                }
+                None => {
+                    eprintln!("[pluto] malformed data: script ({src})");
+                    self.script_bytes.insert(src.to_string(), Vec::new());
+                }
+            }
             return;
         }
         let request = subresource_request(
