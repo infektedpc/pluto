@@ -1,3 +1,4 @@
+mod address_glow;
 mod atomic;
 mod bookmarks;
 /// The browser-side network broker (Stage 13 Rec 11) — public
@@ -779,6 +780,14 @@ pub struct PlutoBrowser {
     /// The flyout's target progress: 1.0 while a tab is hovered,
     /// 0.0 while it collapses.
     flyout_target: f32,
+    /// The address-bar load glow's fade (2026-11-30): `Some(elapsed)`
+    /// while the full-outline flash + fade runs after a load
+    /// completes — 0.0..0.35 s is the flash, 0.35..1.15 s fades to
+    /// transparent (see `address_glow::glow_fade_alpha`). `None`
+    /// when the glow is off or is being driven live by a load in
+    /// flight. Shell-level, not per-tab: the glow is drawn for
+    /// the active tab only.
+    address_glow_fade: Option<f32>,
     /// The vertical scroll offsets of the two tab columns (the
     /// flyout tracks the hovered tab's on-screen position).
     left_rail_scroll: f32,
@@ -1042,6 +1051,10 @@ pub enum Message {
     /// One frame of the hover slide-out animation (16 ms ticker
     /// while a flyout is expanding or collapsing).
     HoverTick,
+    /// One frame of the address-bar glow's fade (2026-11-30):
+    /// advances the post-load flash + fade while one is running
+    /// — the same 16 ms ticker as the hover flyout.
+    GlowTick,
     /// A vertical tab column was scrolled: its new vertical
     /// offset (the flyout tracks the hovered tab's on-screen
     /// position).
@@ -1278,6 +1291,25 @@ impl PlutoBrowser {
     fn hover_animating(&self) -> bool {
         self.flyout_tab.is_some()
             && (self.flyout_progress - self.flyout_target).abs() > f32::EPSILON
+    }
+
+    /// Whether the address-bar glow is mid-fade (2026-11-30):
+    /// a load just completed and the outline is flashing, then
+    /// fading. The ticker subscription runs only while this is
+    /// true.
+    fn glow_animating(&self) -> bool {
+        self.address_glow_fade.is_some()
+    }
+
+    /// Start the address-bar glow's post-load fade (2026-11-30):
+    /// the full outline flashes, then fades. Only when a load
+    /// was actually in flight — a commit with no progress (a
+    /// settings tab, about:blank) starts no fade. Call before
+    /// clearing `tab.progress`.
+    fn start_address_glow_fade(&mut self, tab_index: usize) {
+        if self.tabs[tab_index].progress.is_some() {
+            self.address_glow_fade = Some(0.0);
+        }
     }
 
     /// Whether the DevTools slide-down is mid-animation (Stage
@@ -4988,6 +5020,9 @@ impl Application for PlutoBrowser {
             flyout_tab: None,
             flyout_progress: 0.0,
             flyout_target: 0.0,
+            // Address-bar glow (2026-11-30): no fade running at
+            // startup — the glow only appears once a load does.
+            address_glow_fade: None,
             left_rail_scroll: 0.0,
             right_rail_scroll: 0.0,
             modifiers: pluto_ipc::Modifiers::default(),
@@ -5103,6 +5138,15 @@ impl Application for PlutoBrowser {
         if self.devtools_animating() {
             subscriptions.push(
                 cosmic::iced::time::every(HOVER_TICK).map(|_| Message::DevToolsTick),
+            );
+        }
+        // The address-bar glow's fade ticker (2026-11-30): only
+        // while a load just completed and the outline is flashing
+        // then fading — the same 16 ms step, so the 350 ms flash
+        // + 0.8 s fade take ~1.15 s.
+        if self.glow_animating() {
+            subscriptions.push(
+                cosmic::iced::time::every(HOVER_TICK).map(|_| Message::GlowTick),
             );
         }
         // The resize drag's pointer listener (Stage 21): only
@@ -5361,10 +5405,12 @@ impl Application for PlutoBrowser {
                         // keeps the real URL, and the crash status
                         // stays until Reload.
                         if url == "about:crashed" {
+                            self.start_address_glow_fade(tab_index);
                             let tab = &mut self.tabs[tab_index];
                             tab.progress = None;
                             return Task::none();
                         }
+                        self.start_address_glow_fade(tab_index);
                         let tab = &mut self.tabs[tab_index];
                         tab.active_url = url.clone();
                         tab.url_input = url.clone();
@@ -5556,11 +5602,13 @@ impl Application for PlutoBrowser {
                     }
                     RendererToBrowser::LoadProgress { received, total } => {
                         // Stage 11 Rec 9: document-load progress —
-                        // the thin bar under the nav bar (see
-                        // `view`) plus the status text. Cleared on
-                        // the next commit.
+                        // the address-bar glow (see `view`) plus the
+                        // status text. Cleared on the next commit.
+                        // A live load supersedes any post-load
+                        // glow fade from the previous page.
                         let tab = &mut self.tabs[tab_index];
                         tab.progress = Some((received, total));
+                        self.address_glow_fade = None;
                     }
                     RendererToBrowser::ConsoleLines { lines } => {
                         // Stage 17 (M9 stages 1–2): the worker's
@@ -5722,6 +5770,7 @@ impl Application for PlutoBrowser {
                         if self.devtools_panel.is_some() {
                             self.request_inspector_root(tab_index);
                         }
+                        self.start_address_glow_fade(tab_index);
                         let tab = &mut self.tabs[tab_index];
                         tab.status = format!("Failed: {reason}");
                         tab.progress = None;
@@ -5780,6 +5829,7 @@ impl Application for PlutoBrowser {
                         // next `CommitNavigation`.
                         eprintln!("[pluto] renderer crashed: {reason}");
                         let now = std::time::Instant::now();
+                        self.start_address_glow_fade(tab_index);
                         let tab = &mut self.tabs[tab_index];
                         tab.crashed = true;
                         tab.crash_reason = reason.clone();
@@ -6689,6 +6739,20 @@ impl Application for PlutoBrowser {
                     }
                 }
             }
+            Message::GlowTick => {
+                // Address-bar glow (2026-11-30): advance the
+                // post-load flash + fade; at the end of the fade
+                // the glow is gone (and the ticker with it — see
+                // `glow_animating`).
+                if let Some(elapsed) = self.address_glow_fade.as_mut() {
+                    *elapsed += HOVER_TICK.as_secs_f32();
+                    if *elapsed
+                        >= address_glow::GLOW_FLASH_HOLD_SECS + address_glow::GLOW_FADE_SECS
+                    {
+                        self.address_glow_fade = None;
+                    }
+                }
+            }
             Message::RailScrolled(edge, offset) => match edge {
                 TabEdge::Left => self.left_rail_scroll = offset,
                 TabEdge::Right => self.right_rail_scroll = offset,
@@ -7268,13 +7332,33 @@ impl Application for PlutoBrowser {
             )))
             .on_press(Message::Home)
             .into(),
-            widget::text_input("Enter URL...", &active.url_input)
-                .on_input(Message::UrlChanged)
-                .on_submit(|_| Message::Navigate)
-                .style(small_text_input_style())
-                .trailing_icon(go.into())
+            // Address-bar load glow (2026-11-30): the input always
+            // rides in a stack above a canvas that draws the glow
+            // outline around it. The canvas sits BELOW the input,
+            // so it never intercepts clicks, typing, the Go icon,
+            // or the I-beam cursor — and the stack is always
+            // present, never added or removed with the load, so
+            // the input keeps its widget-tree state (focus,
+            // cursor) when the glow appears or fades. The canvas
+            // draws nothing while idle.
+            cosmic::iced::widget::stack(vec![
+                cosmic::iced::widget::canvas(address_glow::AddressGlow::for_active(
+                    active.progress,
+                    self.address_glow_fade,
+                ))
                 .width(Length::Fill)
+                .height(Length::Fill)
                 .into(),
+                widget::text_input("Enter URL...", &active.url_input)
+                    .on_input(Message::UrlChanged)
+                    .on_submit(|_| Message::Navigate)
+                    .style(small_text_input_style())
+                    .trailing_icon(go.into())
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .width(Length::Fill)
+            .into(),
             star.on_press(Message::ToggleBookmark).into(),
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/open-menu-symbolic.svg"
@@ -7360,47 +7444,11 @@ impl Application for PlutoBrowser {
         }
         children.push(self.vertical_content(content));
         children.push(widget::divider::horizontal::default().into());
-        // Stage 11 Rec 9: the load progress bar — a thin (~3px)
-        // line at the bottom of the window, above the status line,
-        // only while a document load is in flight (moved down from
-        // under the bookmarks bar, 2026-11-28). Indeterminate (no
-        // Content-Length) shows as a half bar, not a percentage —
-        // the status text carries the byte count. The girth is set
-        // explicitly (iced's default is 30px, which rendered as the
-        // fat accent bar Joel saw on-box) and the corners are square
-        // (radius 0, not the theme's rounded style) so it reads as a
-        // straight line, not a pill.
-        if let Some((received, total)) = active.progress {
-            let fraction = total.map_or(0.5, |t| {
-                if t == 0 {
-                    1.0
-                } else {
-                    (received as f32 / t as f32).clamp(0.0, 1.0)
-                }
-            });
-            children.push(
-                cosmic::iced::widget::progress_bar(0.0..=1.0, fraction)
-                    .girth(Length::Fixed(3.0))
-                    .class(cosmic::theme::ProgressBar::custom(|theme| {
-                        // The theme's own default progress-bar style
-                        // (accent fill, divider track) with only the
-                        // corner radius flattened to 0 — the theme
-                        // uses radius_xl, which reads as a pill.
-                        // (The iced `.style()` builder can't be used
-                        // here: cosmic::Theme's progress-bar class
-                        // is an enum with no From<StyleFn> impl.)
-                        let class = <cosmic::Theme as cosmic::iced::widget::progress_bar::Catalog>::default(
-                        );
-                        let mut style = <cosmic::Theme as cosmic::iced::widget::progress_bar::Catalog>::style(
-                            theme, &class,
-                        );
-                        style.border.radius =
-                            cosmic::iced::core::border::Radius::from(0.0);
-                        style
-                    }))
-                    .into(),
-            );
-        }
+        // Address-bar glow (2026-11-30): the 3px bottom progress
+        // bar (Stage 11 Rec 9) is gone — the load progress now
+        // traces around the address bar's outline instead (see
+        // the glow canvas in the nav bar above). The status line
+        // below still shows the byte count while loading.
         children.push(status.into());
         // The shell column is the base layer; the menu and the
         // bookmark dialog ride on top of it as overlay layers

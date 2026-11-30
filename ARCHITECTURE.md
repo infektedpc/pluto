@@ -1665,6 +1665,49 @@ in this round:** `ParentNode.append` (the sibling of
 `Document`, and RTL shaping of the Arabic paragraph (it
 paints; direction correctness is layout work).
 
+**Address-bar glow round — done 2026-11-30, verified in the
+sandbox, NOT yet pushed:** Joel saw the animated mockup
+(Space `address-bar-glow-mockup`) and loves it. The 3px
+bottom progress bar (Stage 11 Rec 9) is REMOVED — the load
+progress now traces around the address bar's outline instead.
+New `crates/pluto-browser/src/address_glow.rs`: a `canvas`
+under the text input in a `stack` draws a 2px ring 3px
+outside the bar, starting top-centre and sweeping clockwise,
+its filled arc length equal to load progress (0% -> 0 deg,
+100% -> 360 deg). Trail grades `#2f7bff` -> `#8fc6ff` along
+the arc with a near-white `#e3f1ff` comet tip over the final
+~20 deg; a faint `rgba(120,165,255,0.16)` full-outline track
+shows underneath while loading. At 100% the full outline
+flashes brighter (x1.25) for 350 ms, then fades out over
+0.8 s (ease-in-out); during a stall the arc freezes where
+progress stopped. The glow is driven only by real
+`LoadProgress` events (fraction = the old bar's mapping:
+byte ratio, 1.0 for a zero total, 0.5 indeterminate) plus a
+16 ms `GlowTick` fade after a commit / crash / failed load.
+The canvas sits BELOW the input and the stack is always
+present, so clicks, typing, the Go icon, and the I-beam
+cursor are untouched and the input keeps its widget-tree
+state when the glow appears or fades. Deviations from the
+mockup, forced by the real shell: the mockup's bar is a
+38px pill (radius 999px) but Pluto's real address bar is a
+`small_text_input_style` input with the shell's 4.0px radius,
+so the glow traces a 4px rounded rect (7px at the ring);
+iced has no drop-shadow blur, so the outer glow is faked
+with two wider, fainter strokes of the filled arc; and
+Pluto has no Stop button (Reload only), so there is no
+stop-freeze — the glow fades when the load ends. The
+`Canvas` widget does not clip to its bounds (its `draw`
+translates and draws the geometry as-is), so the ring 3px
+outside the input still renders. Tests: `load_fraction`
+(known/zero/no total), `glow_fade_alpha` (hold then fade),
+`rounded_rect_outline` (top-centre start, clockwise,
+perimeter length), `arc_prefix`, `segment_color`
+(blue -> bright -> head; no head on a short arc), and
+`for_active` (live / complete / fading / idle / live
+supersedes fade). **Not in this round:** per-tab glow state
+(the fade is shell-level for the active tab only), and the
+mockup's Replay/speed/Compare controls (mock-only).
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,
