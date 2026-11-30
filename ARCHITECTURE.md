@@ -1568,6 +1568,103 @@ the query 404s every `?dpl=` asset and its `not found` body
 then executes as JS, which is what the first, invalid Round
 1 re-probe measured.)
 
+**Site-compat round (Facebook styling) — done 2026-11-30,
+verified in the sandbox, NOT yet pushed:** Joel's box showed
+facebook.com loading with its JS running but painting as a
+single unstyled column, and his log showed the 2.87 MB
+stylesheet downloaded in full and then discarded:
+`[pluto] render-blocking timeout, skipping stylesheet …`
+(`RENDER_BLOCKING_TIMEOUT = 5 s`). Root cause: the load's
+`fetch_text` was bounded by the render-blocking deadline, and
+on timeout it returned `None` — the sheet's bytes were thrown
+away and the page never restyled, unlike a real browser, which
+applies a late sheet on arrival. Fix is a late path:
+`fetch_stylesheet` / `fetch_text` in
+`crates/pluto-browser/src/page.rs` now distinguish timeout
+from failure (`FetchTextOutcome::{Got, Failed, TimedOut}`); a
+timed-out sheet is recorded in `StreamingLoad::sheet_timed_out`
+and reported as `Document::pending_stylesheets` from
+`finish_document` (the `Document` keeps its `style_sources` +
+`sheet_cache` so the late merge has something to merge from).
+After commit the tab thread fetches each pending sheet without
+the deadline (`fetch_sheet_with_imports`, same loader and Stage
+9 gates, `@import` chain included, scheduler's own 20 s total
+timeout as the bound) and applies it via
+`Document::apply_late_stylesheets`, updating the host sheet
+(`BrowserDomHost::set_document`) and doing a full non-incremental
+`layout_and_submit` — the `StylesheetOutcome` channel in
+`crates/pluto-browser/src/renderer.rs` mirrors the `@font-face`
+outcome pattern (epoch + still-pending checks drop stale or
+duplicate outcomes; a failed late sheet leaves the page unstyled
+for it, never fatal). The 5 s first-paint timeout is unchanged:
+a slow sheet still unblocks first paint, it just restyles on
+arrival now. **The "double fetch" in Joel's log was a misread,
+not a bug:** the second broker id was a dedup waiter on the
+still-running first fetch (no second `run_fetch` / `network
+request` / `broker done` for it). The scheduler dedup is
+in-flight-only, and a stored response with no freshness and no
+validator is a cache MISS (correct per RFC 9111), so a fast
+subresource on a bare server whose preload fetch already
+finished IS fetched twice — pinned in the test as the boundary,
+not fixed here. Regression tests:
+`load_page_slow_stylesheet_applies_late` and the `/a.css`
+exact-count pin (page.rs),
+`worker_late_stylesheet_applies_after_commit` (renderer.rs).
+Mirror re-probe (scratch probe, deleted after the run): the
+Round 0 Facebook mirror with its 1.4 MB sheet delayed 6 s —
+first submit unstyled, late sheet applied, resubmit carries
+Facebook's link blue `#0866ff` (the sheet's
+`body{color:#1c1e21}` is NOT a fingerprint: every visible text
+element overrides it with its own class colour, so it never
+paints). **Honest remainder:** FullLayout every frame, 100%
+fallback, layout p50 ~3.5 s on the Facebook page — the perf
+work is untouched by this round. The small black-box artifact
+over the footer text in Joel's screenshot is not explained by
+anything in this round and is still open.
+
+**Site-compat round (DOM methods for example.com) — done
+2026-11-30, verified in the sandbox, NOT yet pushed:** Joel
+found on-box that example.com shows English only in Pluto but
+all six languages in Chrome. The page's HTML is one English
+paragraph plus `<script src=/s.js>`; s.js injects the other
+five paragraphs, reorders by `navigator.languages`, and adds
+the book SVG. It died on its first statement in Pluto — and
+strictly even before it: `B.children[0]` threw first, since
+Pluto had no `children` getter either. Fix implements the four
+missing pieces: `Element.insertAdjacentHTML` (all four
+positions; new `DomHost::insert_adjacent_html` seam, fragment
+parsed in the right context, scripts inert, `SyntaxError` on
+an invalid position), `ParentNode.prepend` (moves nodes, never
+duplicates; strings become text nodes), the `children` getter
+(elements only) and the `lang` content-attribute accessor,
+and `navigator.language` / `navigator.languages`
+(`["en-US", "en"]` — Pluto has no locale plumbing yet, so
+that is the default; `languages` is a plain, not frozen,
+array). `querySelectorAll` already returned a real Array, so
+the spread in s.js worked. The `<svg>` / `<use href=#q>` in
+the injected fragment is handled: `<use>` resolution landed
+in M7 Phase 3, and layout keys SVG on tag name, so the
+namespace dropped by `BrowserDomHost::clone_from` (unlike the
+test host, which preserves it) does not block the icon — that
+inconsistency is noted, not fixed here. Regression tests:
+`insert_adjacent_html_all_four_positions`,
+`insert_adjacent_html_scripts_are_inert`,
+`insert_adjacent_html_invalid_position_throws`,
+`prepend_moves_existing_node_and_keeps_order`,
+`children_returns_elements_only_and_lang_reflects`,
+`navigator_languages_defaults`,
+`spread_of_query_selector_all_works`,
+`example_com_script_injects_translations` (pluto-js, runs the
+literal s.js), and the end-to-end
+`worker_example_com_script_injects_translations`
+(pluto-browser: the real worker serves the saved page + s.js
+from localhost; first display list carries the six paragraphs
+and DevToolsEval confirms 6 paragraphs, English first). **Not
+in this round:** `ParentNode.append` (the sibling of
+`prepend`; nothing in s.js needs it), `prepend`/`append` on
+`Document`, and RTL shaping of the Arabic paragraph (it
+paints; direction correctness is layout work).
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,

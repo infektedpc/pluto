@@ -907,6 +907,36 @@ impl BrowserDomHost {
         true
     }
 
+    /// Insert the fragment parsed from `html` (in the context of
+    /// `context_key`) under `parent`, before `before` — or appended
+    /// when `before` is `None`. The `insertAdjacentHTML` seam;
+    /// shares the parse+clone path with `set_fragment`.
+    fn insert_fragment(
+        &self,
+        dom: &mut Dom,
+        context_key: DomKey,
+        parent: DomKey,
+        before: Option<DomKey>,
+        html: &str,
+    ) -> bool {
+        if dom.get(context_key).is_none() || dom.get(parent).is_none() {
+            return false;
+        }
+        let context_tag = dom.tag(context_key).unwrap_or("div").to_string();
+        let (frag, ctx) = parse_fragment(html, &context_tag, None);
+        let kids: Vec<NodeId> = frag.children(ctx).to_vec();
+        for kid in kids {
+            if let Some(cloned) = self.clone_from(dom, &frag, kid) {
+                match before {
+                    Some(sib) => dom.insert_before(parent, sib, cloned),
+                    None => dom.append_child(parent, cloned),
+                }
+            }
+        }
+        dom.mark_dirty(parent);
+        true
+    }
+
     /// Split a selector list on top-level commas (commas inside
     /// `:not(...)` / attribute values do not split).
     fn parse_selector_list(raw: &str) -> Vec<Selector> {
@@ -1324,6 +1354,46 @@ impl DomHost for BrowserDomHost {
     fn set_inner_html(&mut self, key: DomKey, html: &str) -> bool {
         let mut dom = self.dom.lock().unwrap();
         let ok = self.set_fragment(&mut dom, key, html, true);
+        if ok {
+            self.render_requested.set(true);
+        }
+        ok
+    }
+
+    fn insert_adjacent_html(&mut self, key: DomKey, position: &str, html: &str) -> bool {
+        let mut dom = self.dom.lock().unwrap();
+        if dom.get(key).is_none() {
+            return false;
+        }
+        // Resolve (parent, before, context) — same geometry as the
+        // test host: `beforebegin` / `afterend` anchor on the
+        // parent, `afterbegin` / `beforeend` on `key` itself. A
+        // `beforebegin` / `afterend` on an element with no parent
+        // is a spec no-op (returns true).
+        let (parent, before, context) = match position {
+            "beforebegin" => match dom.get(key).and_then(|n| n.parent) {
+                Some(p) => (p, Some(key), p),
+                None => return true,
+            },
+            "afterbegin" => {
+                let first = dom.children(key).first().copied();
+                (key, first, key)
+            }
+            "beforeend" => (key, None, key),
+            "afterend" => match dom.get(key).and_then(|n| n.parent) {
+                Some(p) => {
+                    let sibs = dom.children(p);
+                    let next = sibs
+                        .iter()
+                        .position(|&c| c == key)
+                        .and_then(|i| sibs.get(i + 1).copied());
+                    (p, next, p)
+                }
+                None => return true,
+            },
+            _ => return false,
+        };
+        let ok = self.insert_fragment(&mut dom, context, parent, before, html);
         if ok {
             self.render_requested.set(true);
         }
@@ -2506,6 +2576,9 @@ impl DomHost for SharedHost {
     }
     fn set_inner_html(&mut self, key: DomKey, html: &str) -> bool {
         self.0.lock().unwrap().set_inner_html(key, html)
+    }
+    fn insert_adjacent_html(&mut self, key: DomKey, position: &str, html: &str) -> bool {
+        self.0.lock().unwrap().insert_adjacent_html(key, position, html)
     }
     fn document_write(&mut self, text: &str) -> bool {
         self.0.lock().unwrap().document_write(text)

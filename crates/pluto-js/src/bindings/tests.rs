@@ -442,6 +442,160 @@ fn inner_html_round_trips_and_scripts_are_inert() {
     assert_eq!(read_str(&mut tab, "typeof __inert"), "undefined");
 }
 
+/// Site-compat round (example.com's s.js): `insertAdjacentHTML`
+/// inserts the parsed fragment at all four positions, in order.
+#[test]
+fn insert_adjacent_html_all_four_positions() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const app = document.getElementById('app'); \
+         const para = document.getElementById('para'); \
+         para.insertAdjacentHTML('beforebegin', '<span id=\"bb\">bb</span>'); \
+         para.insertAdjacentHTML('afterend', '<span id=\"ae\">ae</span>'); \
+         app.insertAdjacentHTML('afterbegin', '<span id=\"ab\">ab</span>'); \
+         app.insertAdjacentHTML('beforeend', '<span id=\"be\">be</span>'); \
+         globalThis.__r = [...app.children].map(c => c.id).join(',');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "ab,bb,para,ae,btn,be");
+}
+
+/// A fragment script stays inert through `insertAdjacentHTML`,
+/// like `innerHTML`.
+#[test]
+fn insert_adjacent_html_scripts_are_inert() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const para = document.getElementById('para'); \
+         para.insertAdjacentHTML('beforeend', '<script>globalThis.__inert = 1;</script><em id=\"em\">em</em>'); \
+         globalThis.__r = document.getElementById('em') !== null;",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+    assert_eq!(read_str(&mut tab, "typeof __inert"), "undefined");
+}
+
+/// An invalid `insertAdjacentHTML` position is a SyntaxError.
+#[test]
+fn insert_adjacent_html_invalid_position_throws() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const para = document.getElementById('para'); \
+         try { para.insertAdjacentHTML('middle', '<p>x</p>'); globalThis.__r = 'no-throw'; } \
+         catch (e) { globalThis.__r = e.name; }",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "SyntaxError");
+}
+
+/// Site-compat round (example.com's s.js): `prepend` moves an
+/// existing node (never duplicates it) and keeps argument order;
+/// a string argument becomes a text node.
+#[test]
+fn prepend_moves_existing_node_and_keeps_order() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const list = document.getElementById('list'); \
+         const items = list.querySelectorAll('li'); \
+         list.prepend(items[2]); \
+         globalThis.__r1 = [...list.children].map(c => c.textContent).join(','); \
+         const a = document.createElement('li'); a.textContent = 'zero'; \
+         list.prepend('!', a); \
+         globalThis.__r2 = [...list.childNodes].map(c => c.textContent).join(',');",
+    );
+    assert_eq!(read_str(&mut tab, "__r1"), "three,one,two");
+    assert_eq!(read_str(&mut tab, "__r2"), "!,zero,three,one,two");
+}
+
+/// `children` is the element children only; `lang` reflects the
+/// `lang` content attribute ("" when absent).
+#[test]
+fn children_returns_elements_only_and_lang_reflects() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const app = document.getElementById('app'); \
+         const para = document.getElementById('para'); \
+         globalThis.__kids = app.children.length; \
+         globalThis.__lang0 = para.lang; \
+         para.lang = 'ar'; \
+         globalThis.__lang1 = para.lang; \
+         globalThis.__attr = para.getAttribute('lang');",
+    );
+    assert_eq!(read_num(&mut tab, "__kids"), 2.0);
+    assert_eq!(read_str(&mut tab, "__lang0"), "");
+    assert_eq!(read_str(&mut tab, "__lang1"), "ar");
+    assert_eq!(read_str(&mut tab, "__attr"), "ar");
+}
+
+/// Site-compat round (example.com's s.js): `navigator.languages`
+/// defaults to the en-US locale until Pluto has locale plumbing.
+#[test]
+fn navigator_languages_defaults() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = navigator.languages.join(',') + '|' + navigator.language; \
+         globalThis.__arr = Array.isArray(navigator.languages);",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "en-US,en|en-US");
+    assert!(read_bool(&mut tab, "__arr"));
+}
+
+/// `querySelectorAll` returns a real Array, so the spread in
+/// s.js (`[...document.querySelectorAll("p")]`) works.
+#[test]
+fn spread_of_query_selector_all_works() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const ps = [...document.querySelectorAll('p')]; \
+         globalThis.__r = ps.length + ':' + ps[0].id;",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "1:para");
+}
+
+/// Site-compat round: the literal example.com script (one English
+/// paragraph in the document, the rest injected by s.js) runs to
+/// completion on the bindings and leaves six paragraphs, the
+/// Learn-more link, the book SVG, and English first.
+#[test]
+fn example_com_script_injects_translations() {
+    const EXAMPLE: &str = r#"<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=data:,><meta name=viewport content="width=device-width,initial-scale=1"><title>Example Domain</title><style>html{color-scheme:light dark;background:light-dark(#eee,#222)}body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;text-align:center}</style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><script src=/s.js></script></body></html>"#;
+    // Byte-for-byte the script example.com serves at /s.js
+    // (2026-11-30), with the page's own HTML above.
+    const S_JS: &str = r##"var B=document.body,P,p;B.children[0].insertAdjacentHTML("afterend","<p lang=ar dir=rtl>هذا النطاق مُخصص للاستخدام في أمثلة التوثيق دون الحاجة إلى إذن. هذه ليست خدمة، يُرجى تجنب الاعتماد عليها لأغراض الاختبار والمراقبة.</p><p lang=zh>该域名仅用于文档示例，无需获得许可。这并非一项服务，请勿将其用于测试和监控目的。</p><p lang=fr>L’usage de ce domaine est réservé à des exemples de documentation, sans autorisation préalable.  Il ne s’agit pas d’un service ; son utilisation à des fins de test ou de surveillance est à éviter.</p><p lang=ru>Данный домен предназначен для использования в примерах документации без необходимости получения предварительного разрешения. Это не сервис; не рекомендуется его использование для тестирования и мониторинга.</p><p lang=es>Este dominio está destinado al uso en ejemplos de documentación sin necesidad de permiso. Esto no es un servicio; evitar utilizarlo para realizar pruebas o monitoreos.</p><a href=https://iana.org/help/example-domains>Learn more</a>");P=[...B.querySelectorAll("p")];P[0].lang="en";navigator.languages.some(l=>p=P.find(p=>p.lang==l.split("-")[0]));p=p||P[0];B.prepend(p);B.insertAdjacentHTML("afterbegin",'<style>svg{display:block;margin:-2.75em auto 0;opacity:.55}p+p{font-size:.875em;opacity:.6}</style><svg viewBox=0,0,20,20 width=44 height=44 fill=currentColor aria-hidden=true><path fill=none stroke=currentColor stroke-width=1.3 stroke-linejoin=round d="M6 4H3v12q4 0 7 1.5-1-3.5-4-4.5V2q3.5 1 4 3v12.5q3-1.5 7-1.5V4q-4.5 0-7 1"/><g transform=rotate(-6,13.6,8.3)><path id=q d="M11.5 6.6h1.8v1.8l-1 1.6-.6-.3.8-1.3h-1z"/><use href=#q x=2.4 /></g></svg>')"##;
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html(EXAMPLE)));
+    run(&mut tab, S_JS);
+    assert_eq!(
+        read_num(&mut tab, "document.querySelectorAll('p').length"),
+        6.0
+    );
+    assert_eq!(
+        read_str(&mut tab, "document.querySelectorAll('p')[0].lang"),
+        "en"
+    );
+    assert_eq!(
+        read_str(&mut tab, "document.querySelectorAll('p')[1].lang"),
+        "ar"
+    );
+    assert_eq!(
+        read_str(&mut tab, "document.querySelectorAll('p')[5].lang"),
+        "es"
+    );
+    assert!(read_bool(
+        &mut tab,
+        "document.querySelector('a[href*=\"iana.org\"]') !== null"
+    ));
+    assert!(read_bool(&mut tab, "document.querySelector('svg') !== null"));
+    assert!(read_bool(
+        &mut tab,
+        "document.querySelector('use') !== null"
+    ));
+}
+
 #[test]
 fn document_write_appends_markup() {
     let mut tab = test_tab();

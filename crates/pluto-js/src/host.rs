@@ -570,6 +570,20 @@ pub trait DomHost {
         false
     }
 
+    /// Parse `html` as a fragment and insert its nodes adjacent to
+    /// `key` at `position` (`beforebegin` / `afterbegin` /
+    /// `beforeend` / `afterend`, per WHATWG `insertAdjacentHTML`).
+    /// The fragment context is `key` for `afterbegin` / `beforeend`
+    /// and `key`'s parent for `beforebegin` / `afterend`. `<script>`
+    /// elements the fragment creates are inert. Returns false if
+    /// the key is stale; a `beforebegin` / `afterend` on an element
+    /// with no parent is a no-op that returns true (per spec).
+    /// The binding validates the position first (an invalid
+    /// position raises `SyntaxError` before this is called).
+    fn insert_adjacent_html(&mut self, _key: DomKey, _position: &str, _html: &str) -> bool {
+        false
+    }
+
     /// `document.write(text)`: insert markup at the parser's insertion
     /// point (parser agent's stack), or — with no active parser — the
     /// implicit-`open()` path. Returns false when the document state

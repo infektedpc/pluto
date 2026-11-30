@@ -323,19 +323,73 @@ impl TestHost {
             return false;
         }
         let context_tag = self.dom.tag(key).unwrap_or("div").to_string();
-        let (frag, ctx) = parse_fragment(html, &context_tag, None);
-        let kids: Vec<NodeId> = frag.children(ctx).to_vec();
         if replace {
             let old: Vec<NodeId> = self.dom.children(key).to_vec();
             for child in old {
                 self.dom.remove_from_parent(child);
             }
         }
+        self.insert_fragment(key, None, &context_tag, html);
+        true
+    }
+
+    /// Insert the fragment parsed from `html` (in the context of
+    /// `context_tag`) under `parent`, before `before` — or appended
+    /// when `before` is `None`. The shared parse+clone seam for
+    /// `set_fragment` and `insert_adjacent_html`.
+    fn insert_fragment(
+        &mut self,
+        parent: DomKey,
+        before: Option<DomKey>,
+        context_tag: &str,
+        html: &str,
+    ) {
+        let (frag, ctx) = parse_fragment(html, context_tag, None);
+        let kids: Vec<NodeId> = frag.children(ctx).to_vec();
         for kid in kids {
             if let Some(cloned) = self.clone_from(&frag, kid) {
-                self.dom.append_child(key, cloned);
+                match before {
+                    Some(sib) => self.dom.insert_before(parent, sib, cloned),
+                    None => self.dom.append_child(parent, cloned),
+                }
             }
         }
+    }
+
+    fn insert_adjacent_html_impl(&mut self, key: DomKey, position: &str, html: &str) -> bool {
+        if self.dom.get(key).is_none() {
+            return false;
+        }
+        // Resolve (parent, before, context): `beforebegin` /
+        // `afterend` work on the parent with `key` (or its next
+        // sibling) as the anchor; `afterbegin` / `beforeend` work
+        // on `key` itself. A `beforebegin` / `afterend` on an
+        // element with no parent is a spec no-op (returns true).
+        let (parent, before, context) = match position {
+            "beforebegin" => match self.dom.get(key).and_then(|n| n.parent) {
+                Some(p) => (p, Some(key), p),
+                None => return true,
+            },
+            "afterbegin" => {
+                let first = self.dom.children(key).first().copied();
+                (key, first, key)
+            }
+            "beforeend" => (key, None, key),
+            "afterend" => match self.dom.get(key).and_then(|n| n.parent) {
+                Some(p) => {
+                    let sibs = self.dom.children(p);
+                    let next = sibs
+                        .iter()
+                        .position(|&c| c == key)
+                        .and_then(|i| sibs.get(i + 1).copied());
+                    (p, next, p)
+                }
+                None => return true,
+            },
+            _ => return false,
+        };
+        let context_tag = self.dom.tag(context).unwrap_or("div").to_string();
+        self.insert_fragment(parent, before, &context_tag, html);
         true
     }
 }
@@ -897,6 +951,10 @@ impl DomHost for TestHost {
 
     fn set_inner_html(&mut self, key: DomKey, html: &str) -> bool {
         self.set_fragment(key, html, true)
+    }
+
+    fn insert_adjacent_html(&mut self, key: DomKey, position: &str, html: &str) -> bool {
+        self.insert_adjacent_html_impl(key, position, html)
     }
 
     fn document_write(&mut self, text: &str) -> bool {

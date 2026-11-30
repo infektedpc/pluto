@@ -38,7 +38,12 @@
 //!   render-blocking stylesheet has loaded or errored — or the
 //!   [`RENDER_BLOCKING_TIMEOUT`] (5 s total from the navigation
 //!   fetch) fires, after which the page renders with whatever sheets
-//!   arrived. A failed or timed-out sheet is skipped, never fatal.
+//!   arrived. A failed sheet is skipped, never fatal; a timed-out
+//!   sheet is recorded as pending (`Document::pending_stylesheets`)
+//!   and the tab thread fetches it after commit and applies it late
+//!   (`Document::apply_late_stylesheets`) — a late sheet restyles
+//!   the page, like a real browser's (site-compat round: Facebook's
+//!   2.87 MB sheet timed out at 5 s and never landed).
 //! * `ScriptPaused` — a classic parser-blocking script: an external
 //!   `src` is fetched as `Destination::Script` and its bytes held
 //!   (NOT executed — no JS engine until M4/Stage 7); an inline
@@ -134,10 +139,13 @@ pub const DEFAULT_VIEWPORT: (f32, f32) = (1024.0, 768.0);
 
 /// Total render-blocking budget for external stylesheets, from the
 /// navigation fetch starting. When it fires, the page renders with
-/// whatever sheets arrived; a sheet still in flight is skipped (its
-/// late arrival does NOT trigger a restyle in M2 — a later navigation
-/// or resize re-runs the load path). 5 s, matching the rough
-/// browser convention of not holding first paint hostage to CSS.
+/// whatever sheets arrived; a sheet still in flight is recorded in
+/// `StreamingLoad::sheet_timed_out` (not dropped) and the tab
+/// thread fetches it after commit and applies it late
+/// (`Document::apply_late_stylesheets`) — a late sheet restyles the
+/// page like a real browser's, instead of never landing at all
+/// (site-compat round: Facebook's 2.87 MB sheet). 5 s, matching the
+/// rough browser convention of not holding first paint hostage to CSS.
 pub const RENDER_BLOCKING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum `@import` nesting followed while loading stylesheets.
@@ -174,6 +182,20 @@ pub struct Document {
     /// in the order their pauses / discoveries fired. Stage 7 matches
     /// these to `defer_scripts` / `async_scripts` by node.
     pub held_scripts: Vec<HeldScript>,
+    /// The style sources the merge ran over (document order), kept
+    /// so a late stylesheet can be re-merged without re-collecting
+    /// (the CSP gate already ran at collection time, so a re-merge
+    /// cannot re-admit a blocked inline `<style>`).
+    style_sources: Vec<StyleSource>,
+    /// Fetched sheet texts by resolved URL (includes `@import`
+    /// targets): the merge's input cache, extended by late arrivals.
+    sheet_cache: HashMap<String, String>,
+    /// Resolved URLs of external stylesheets that were still in
+    /// flight when the render-blocking deadline fired (site-compat
+    /// round: Facebook's 2.87 MB sheet). The page rendered without
+    /// them; the tab thread fetches them after commit and applies
+    /// them late via [`Document::apply_late_stylesheets`].
+    pub pending_stylesheets: Vec<String>,
 }
 
 impl Document {
@@ -202,7 +224,9 @@ impl Document {
     }
 
     /// A document from its parts (the JS host builds the document
-    /// the layout actor should lay out from the live `Dom`).
+    /// the layout actor should lay out from the live `Dom`). No
+    /// external sheets were fetched on this path, so nothing is
+    /// pending and the cache is empty.
     pub fn from_parts(dom: Dom, sheet: Stylesheet, base_url: &str) -> Document {
         Document {
             dom,
@@ -211,7 +235,38 @@ impl Document {
             defer_scripts: Vec::new(),
             async_scripts: Vec::new(),
             held_scripts: Vec::new(),
+            style_sources: Vec::new(),
+            sheet_cache: HashMap::new(),
+            pending_stylesheets: Vec::new(),
         }
+    }
+
+    /// Merge late-arriving stylesheet texts into the author sheet
+    /// (site-compat round): a sheet that timed out during the load
+    /// lands after commit, and the page restyles — like a real
+    /// browser's, which applies a late stylesheet on arrival
+    /// instead of painting unstyled forever. `fetched` maps resolved
+    /// URL to sheet text (a sheet plus its `@import` chain, as
+    /// `fetch_sheet_with_imports` returns); texts for URLs that are
+    /// not pending are still cached, so an `@import` of a late sheet
+    /// merges in place. Returns true when a pending stylesheet was
+    /// satisfied (the merged sheet changed) — the caller re-lays
+    /// out. A no-op returning false when nothing pending arrived.
+    pub fn apply_late_stylesheets(&mut self, fetched: &HashMap<String, String>) -> bool {
+        let mut applied = false;
+        for (url, text) in fetched {
+            if self.pending_stylesheets.iter().any(|p| p == url) {
+                applied = true;
+            }
+            self.sheet_cache.insert(url.clone(), text.clone());
+        }
+        if !applied {
+            return false;
+        }
+        self.pending_stylesheets
+            .retain(|u| !fetched.contains_key(u));
+        self.sheet = merge_sources(&self.style_sources, &self.sheet_cache, &self.base_url);
+        true
     }
 }
 
@@ -1006,6 +1061,21 @@ fn fire_connection_hints(fetch: &crate::broker::FetchSource, body: &[u8], base_u
 /// The streaming load's mutable state: the parser, the caches that
 /// survive an encoding restart (so nothing is refetched), and the
 /// render-blocking deadline.
+/// Outcome of a deadline-bounded subresource fetch
+/// (`StreamingLoad::fetch_text`): the caller must tell a failure
+/// (never retried) from a timeout (recorded as pending, applied
+/// late) — collapsing them to `Option` is what made a slow sheet
+/// vanish instead of restyling the page on arrival.
+enum FetchTextOutcome {
+    /// Bytes arrived before the deadline.
+    Got(String),
+    /// The fetch failed (network error, 404, blocked…).
+    Failed,
+    /// The render-blocking deadline fired while the fetch was
+    /// still in flight.
+    TimedOut,
+}
+
 struct StreamingLoad<'h> {
     fetch: crate::broker::FetchSource,
     cancel: CancellationToken,
@@ -1031,6 +1101,14 @@ struct StreamingLoad<'h> {
     /// URLs already attempted (loaded or failed): a re-feed after an
     /// encoding restart re-discovers them, and must not refetch.
     sheet_attempted: HashSet<String>,
+    /// Stylesheet URLs that were still in flight when the
+    /// render-blocking deadline fired (site-compat round): the
+    /// load rendered without them, but they are NOT failures —
+    /// `finish_document` reports them as
+    /// `Document::pending_stylesheets` so the tab thread can fetch
+    /// them after commit and apply them late. A failed (404 /
+    /// network error) URL never lands here.
+    sheet_timed_out: HashSet<String>,
     /// Fetched script bytes by resolved `src`.
     script_bytes: HashMap<String, Vec<u8>>,
     /// The document's CSP policies (Stage 15, M7 Phase 1, Rec 11),
@@ -1078,6 +1156,7 @@ impl<'h> StreamingLoad<'h> {
             epoch,
             sheet_cache: HashMap::new(),
             sheet_attempted: HashSet::new(),
+            sheet_timed_out: HashSet::new(),
             script_bytes: HashMap::new(),
             csp,
             module_attempted: HashSet::new(),
@@ -1290,7 +1369,9 @@ impl<'h> StreamingLoad<'h> {
     /// land in `sheet_cache`; failures leave nothing behind, and the
     /// page renders without that sheet (render-blocking ends on
     /// error, per the module docs). Bounded by the render-blocking
-    /// deadline: a sheet still in flight when it fires is skipped.
+    /// deadline: a sheet still in flight when it fires is recorded
+    /// in `sheet_timed_out` (not dropped) — `finish_document`
+    /// reports it as pending, and the tab thread applies it late.
     /// The link's `media` attribute is NOT consulted here — it is
     /// read from the finished DOM at merge time and wraps the
     /// sheet's rules, so layout evaluates it per viewport.
@@ -1309,37 +1390,54 @@ impl<'h> StreamingLoad<'h> {
             if !self.sheet_attempted.insert(url.clone()) {
                 continue;
             }
-            let Some(text) = self
+            match self
                 .fetch_text(&url, Destination::Stylesheet, Priority::High)
                 .await
-            else {
-                // Wave 2b: a failed / timed-out sheet no longer
-                // blocks parser-blocking scripts.
-                self.parser.borrow_mut().note_stylesheet_failed(&url);
-                continue;
-            };
-            // Wave 2b: feed the parser's stylesheet gate — a
-            // parser-blocking script waits on this.
-            self.parser.borrow_mut().note_stylesheet_loaded(&url);
-            let sheet = Stylesheet::parse(&text);
-            for import in sheet.imports.iter().rev() {
-                if import.url.trim_start().starts_with("data:") {
-                    continue;
+            {
+                FetchTextOutcome::Got(text) => {
+                    // Wave 2b: feed the parser's stylesheet gate — a
+                    // parser-blocking script waits on this.
+                    self.parser.borrow_mut().note_stylesheet_loaded(&url);
+                    let sheet = Stylesheet::parse(&text);
+                    for import in sheet.imports.iter().rev() {
+                        if import.url.trim_start().starts_with("data:") {
+                            continue;
+                        }
+                        stack.push((resolve_url(&url, &import.url), depth + 1));
+                    }
+                    self.sheet_cache.insert(url, text);
                 }
-                stack.push((resolve_url(&url, &import.url), depth + 1));
+                FetchTextOutcome::Failed => {
+                    // Wave 2b: a failed / timed-out sheet no longer
+                    // blocks parser-blocking scripts.
+                    self.parser.borrow_mut().note_stylesheet_failed(&url);
+                }
+                FetchTextOutcome::TimedOut => {
+                    // Site-compat round: the sheet is still in
+                    // flight (or just finished too late) — the
+                    // parser gate releases like a failure, but the
+                    // URL is recorded as pending so the tab thread
+                    // fetches it after commit and applies it late
+                    // instead of the page painting unstyled forever.
+                    self.parser.borrow_mut().note_stylesheet_failed(&url);
+                    self.sheet_timed_out.insert(url);
+                }
             }
-            self.sheet_cache.insert(url, text);
         }
     }
 
     /// Fetch one URL as text, inside the render-blocking deadline.
-    /// `None` on any failure or when the deadline fires.
+    /// `Failed` on any fetch error, `TimedOut` when the deadline
+    /// fires while the fetch is still in flight (the fetch itself
+    /// is abandoned here — a later fetch by the tab thread dedups
+    /// onto the still-running preload task, or hits the HTTP cache
+    /// once it lands).
     async fn fetch_text(
         &self,
         url: &str,
         destination: Destination,
         priority: Priority,
-    ) -> Option<String> {
+    ) -> FetchTextOutcome {
         let request = subresource_request(
             url,
             destination,
@@ -1352,14 +1450,14 @@ impl<'h> StreamingLoad<'h> {
         );
         let fetch = self.fetch.fetch_with(request, self.cancel.clone());
         match tokio::time::timeout_at(self.blocking_deadline, fetch).await {
-            Ok(Ok(response)) => Some(response.text()),
+            Ok(Ok(response)) => FetchTextOutcome::Got(response.text()),
             Ok(Err(e)) => {
                 eprintln!("[pluto] subresource fetch failed ({url}): {e}");
-                None
+                FetchTextOutcome::Failed
             }
             Err(_) => {
                 eprintln!("[pluto] render-blocking timeout, skipping stylesheet {url}");
-                None
+                FetchTextOutcome::TimedOut
             }
         }
     }
@@ -1561,6 +1659,23 @@ impl<'h> StreamingLoad<'h> {
         let origin = Origin::from_url(&self.base_url);
         let sources = collect_style_sources(&dom, Some((&self.csp, &origin)));
         let sheet = merge_sources(&sources, &self.sheet_cache, &self.base_url);
+        // Site-compat round: external sheets still in flight when
+        // the render-blocking deadline fired are pending, not
+        // failed — the tab thread fetches them after commit and
+        // applies them late. Failed sheets (404 / network error)
+        // never land here, so they are never retried.
+        let pending_stylesheets: Vec<String> = sources
+            .iter()
+            .filter_map(|source| match source {
+                StyleSource::External { href, .. } => {
+                    let resolved = resolve_url(&self.base_url, href);
+                    self.sheet_timed_out
+                        .contains(&resolved)
+                        .then_some(resolved)
+                }
+                StyleSource::Inline { .. } => None,
+            })
+            .collect();
         let held_scripts = held_scripts(
             &dom,
             &self.base_url,
@@ -1576,9 +1691,70 @@ impl<'h> StreamingLoad<'h> {
             defer_scripts: parsed.defer_scripts,
             async_scripts: parsed.async_scripts,
             held_scripts,
+            style_sources: sources,
+            sheet_cache: self.sheet_cache,
+            pending_stylesheets,
         }
     }
 }
+
+/// Fetch one stylesheet plus its `@import` chain WITHOUT the
+/// render-blocking deadline (site-compat round: the late path for a
+/// sheet that timed out during the load, called by the tab thread
+/// after commit). Bounded by the scheduler's own total timeout
+/// (20 s for stylesheets) instead — a sheet that never arrives
+/// still ends in an error, never a hang. Returns the fetched texts
+/// by resolved URL (empty on total failure — the caller keeps the
+/// page unstyled for it). Same gates as the load path (CSP /
+/// referrer / HTTPS-only / caps, via `subresource_request` + the
+/// shared loader) — one fetch path, never a second. Usually a
+/// cache hit or a dedup waiter: the preload task's copy of the same
+/// URL is still in flight or just completed when this runs.
+pub(crate) async fn fetch_sheet_with_imports(
+    fetch: &crate::broker::FetchSource,
+    url: &str,
+    base_url: &str,
+    tab_id: u64,
+    epoch: u64,
+    cancel: CancellationToken,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut attempted = HashSet::new();
+    let mut stack = vec![(url.to_string(), 0usize)];
+    while let Some((url, depth)) = stack.pop() {
+        if depth > MAX_IMPORT_DEPTH {
+            eprintln!("[pluto] @import depth exceeded at {url}, skipping");
+            continue;
+        }
+        if !attempted.insert(url.clone()) {
+            continue;
+        }
+        let request = subresource_request(
+            &url,
+            Destination::Stylesheet,
+            Priority::High,
+            base_url,
+            false,
+            None,
+            tab_id,
+            epoch,
+        );
+        let Ok(response) = fetch.fetch_with(request, cancel.clone()).await else {
+            continue;
+        };
+        let text = response.text();
+        let sheet = Stylesheet::parse(&text);
+        for import in sheet.imports.iter().rev() {
+            if import.url.trim_start().starts_with("data:") {
+                continue;
+            }
+            stack.push((resolve_url(&url, &import.url), depth + 1));
+        }
+        out.insert(url, text);
+    }
+    out
+}
+
 
 /// Match held script bytes to their nodes: every paused classic
 /// script plus the defer/async queues, in first-seen order. An
@@ -1654,6 +1830,9 @@ pub fn parse_document_with_base(html: &str, base_url: &str) -> Document {
         defer_scripts: Vec::new(),
         async_scripts: Vec::new(),
         held_scripts: Vec::new(),
+        style_sources: sources,
+        sheet_cache: HashMap::new(),
+        pending_stylesheets: Vec::new(),
     }
 }
 
@@ -2660,6 +2839,30 @@ mod tests {
         for want in ["/", "/a.css", "/b.css", "/print.css", "/s.js", "/d.js"] {
             assert!(hits.contains(&want.to_string()), "expected a fetch of {want}: {hits:?}");
         }
+        // Site-compat round: the preload scan and the parser both
+        // ask for the render-blocking sheet, but the scheduler
+        // dedups them — exactly one network fetch for it, not two.
+        // (Joel's Facebook log showed two broker ids for one CSS
+        // file; the second was a dedup waiter on the still-running
+        // first fetch, and this pins that behaviour at the load
+        // level.) Boundary, found while writing this test: dedup
+        // is in-flight-only, and a stored response with no
+        // freshness and no validator is a cache MISS (cache.rs,
+        // correct per RFC 9111 — it can neither be served nor
+        // revalidated). So a FAST subresource on a bare server
+        // (no Cache-Control / ETag / Last-Modified, like this
+        // test server) whose preload fetch already finished IS
+        // fetched twice — /print.css, /s.js, /d.js all show two
+        // hits here. That is not the Facebook case: the 2.87 MB
+        // sheet took >5 s, so the parser's request overlapped the
+        // preload's and deduped. No fix in this round — the HTTP
+        // cache is the second-request path by design, and real
+        // static assets carry cache headers.
+        assert_eq!(
+            hits.iter().filter(|h| h.as_str() == "/a.css").count(),
+            1,
+            "/a.css fetched exactly once: {hits:?}"
+        );
         drop(hits);
         // The external sheet's body background is the canvas fill…
         let display = layout_for(&doc, (800.0, 600.0));
@@ -2806,6 +3009,117 @@ mod tests {
             display.0[0],
             DisplayItem::FillRect { color, .. } if fill_near(color, (0x00, 0xff, 0x00))
         ));
+    }
+
+    /// A render-blocking stylesheet that arrives after the 5 s
+    /// deadline (site-compat round: Facebook's 2.87 MB sheet):
+    /// the load must NOT wait for it — the page commits unstyled
+    /// with the URL pending — and applying the late text must
+    /// restyle the page, instead of the sheet vanishing.
+    #[tokio::test]
+    async fn load_page_slow_stylesheet_applies_late() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    // The sheet takes 6 s — past the 5 s
+                    // render-blocking deadline.
+                    if path == "/slow.css" {
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                    }
+                    let (content_type, body) = match path.as_str() {
+                        "/" => (
+                            "text/html",
+                            "<!doctype html><html><head><meta charset=\"utf-8\">\
+                             <link rel=\"stylesheet\" href=\"/slow.css\"></head>\
+                             <body><p>Hello</p></body></html>"
+                                .to_string(),
+                        ),
+                        "/slow.css" => ("text/css", "p { color: #123456; }".to_string()),
+                        _ => ("text/plain", "not found".to_string()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let loader = ResourceLoader::new();
+        let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
+        let started = std::time::Instant::now();
+        let (mut doc, _) = load_page_cancellable_with_hooks(
+            &fetch,
+            url,
+            CancellationToken::new(),
+            None,
+            LoadSinks::none(),
+            0,
+            0,
+            DEFAULT_VIEWPORT,
+            None,
+            "",
+        )
+        .await
+        .expect("page loads despite the slow sheet");
+        // The load committed at the 5 s deadline, not at the 6 s
+        // sheet: it did not wait the sheet out.
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "load returned before the slow sheet arrived: {:?}",
+            started.elapsed()
+        );
+        let slow_url = format!("http://127.0.0.1:{}/slow.css", addr.port());
+        assert_eq!(
+            doc.pending_stylesheets,
+            vec![slow_url.clone()],
+            "slow sheet is pending, not failed"
+        );
+        // Unstyled at commit…
+        let display = layout_for(&doc, (800.0, 600.0));
+        assert!(
+            !display.0.iter().any(|i| matches!(
+                i,
+                DisplayItem::Glyphs { color, .. } if fill_near(*color, (0x12, 0x34, 0x56))
+            )),
+            "unstyled at commit"
+        );
+        // …and the late text restyles it.
+        let mut fetched = HashMap::new();
+        fetched.insert(slow_url, "p { color: #123456; }".to_string());
+        assert!(doc.apply_late_stylesheets(&fetched), "late sheet applies");
+        assert!(
+            doc.pending_stylesheets.is_empty(),
+            "pending clears on apply"
+        );
+        let display = layout_for(&doc, (800.0, 600.0));
+        assert!(
+            display.0.iter().any(|i| matches!(
+                i,
+                DisplayItem::Glyphs { color, .. } if fill_near(*color, (0x12, 0x34, 0x56))
+            )),
+            "late sheet restyles the paragraph"
+        );
     }
 
     /// Walk the DOM for the first node matching `pred` (test helper).

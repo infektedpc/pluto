@@ -1142,9 +1142,40 @@ fn install_element_methods<'js>(
         })
     })?;
 
-    // id / className: live content-attribute accessors.
+    // id / className / lang: live content-attribute accessors.
     install_attr_accessor(ctx, bindings, element, "id", "id")?;
     install_attr_accessor(ctx, bindings, element, "className", "class")?;
+    install_attr_accessor(ctx, bindings, element, "lang", "lang")?;
+
+    // children: the element children only (a plain JS Array in
+    // M4, like childNodes — not a live HTMLCollection).
+    let b = Rc::clone(bindings);
+    def_getter(ctx, element, "children", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(Value::from(Array::new(ctx.clone())?));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
+        };
+        if !host.borrow().validate(key) {
+            evict_wrapper(&ctx, &b, key);
+            return Ok(Value::from(Array::new(ctx.clone())?));
+        }
+        let kids = host.borrow().children(key);
+        let arr = Array::new(ctx.clone())?;
+        let mut i = 0;
+        for kid in kids {
+            if host.borrow().node_type(kid) != Some(1) {
+                continue;
+            }
+            if let Ok(w) = wrap_node(&ctx, &b, kid) {
+                arr.set(i, Value::from(w))?;
+                i += 1;
+            }
+        }
+        Ok(Value::from(arr))
+    })?;
 
     // Attributes. M4: `getAttribute` returns `String|null`, no
     // namespace support.
@@ -1318,6 +1349,83 @@ fn install_element_methods<'js>(
         Ok(())
     };
     def_accessor(ctx, element, "innerHTML", get_html, set_html)?;
+
+    // insertAdjacentHTML(position, html) (site-compat round,
+    // example.com's s.js): parse the fragment in the right
+    // context and insert it adjacent to this element. An invalid
+    // position is a SyntaxError (WHATWG); a stale element is a
+    // TypeError, like the innerHTML setter.
+    let b = Rc::clone(bindings);
+    let iah = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, position: Coerced<String>, html: Coerced<String>| -> rquickjs::Result<()> {
+            let pos = position.to_ascii_lowercase();
+            if !matches!(
+                pos.as_str(),
+                "beforebegin" | "afterbegin" | "beforeend" | "afterend"
+            ) {
+                return Err(throw_dom(
+                    &ctx,
+                    "SyntaxError",
+                    "invalid insertAdjacentHTML position",
+                ));
+            }
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            if !host.borrow_mut().insert_adjacent_html(key, &pos, &html) {
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("insertAdjacentHTML: {e}"))?;
+    def_method(ctx, element, "insertAdjacentHTML", iah)?;
+
+    // prepend(...nodes) (site-compat round, example.com's s.js):
+    // insert each argument before the first child, in order.
+    // A Node argument is moved (never duplicated); a string
+    // becomes a text node. The anchor is the ORIGINAL first
+    // child, so the order is kept even when a prepended node was
+    // already a child.
+    let b = Rc::clone(bindings);
+    let prepend = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+            let parent = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let mut nodes: Vec<DomKey> = Vec::with_capacity(args.len());
+            for arg in args.iter() {
+                let is_node = arg
+                    .as_object()
+                    .and_then(|o| wrapper_id_of(&ctx, o))
+                    .is_some();
+                if is_node {
+                    nodes.push(node_arg(&ctx, &b, arg)?);
+                } else {
+                    let text = to_dom_string(&ctx, arg)?;
+                    let key = host
+                        .borrow_mut()
+                        .create_text_node(&text)
+                        .ok_or_else(|| {
+                            throw_type_error(&ctx, "could not create a text node")
+                        })?;
+                    nodes.push(key);
+                }
+            }
+            let first = host.borrow().children(parent).into_iter().next();
+            for node in nodes {
+                host.borrow_mut()
+                    .insert_before(parent, node, first)
+                    .map_err(|e| throw_host_error(&ctx, e))?;
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("prepend: {e}"))?;
+    def_method(ctx, element, "prepend", prepend)?;
 
     // click(): dispatch a bubbling, cancelable click on this element.
     let b = Rc::clone(bindings);

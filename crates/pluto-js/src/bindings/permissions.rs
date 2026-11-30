@@ -48,7 +48,7 @@ use std::time::{Duration, SystemTime};
 use pluto_ipc::Origin;
 use rquickjs::function::{Opt, This};
 use rquickjs::object::{Accessor, Property};
-use rquickjs::{Ctx, FromJs, Function, Object, Value};
+use rquickjs::{Array, Ctx, FromJs, Function, Object, Value};
 
 use crate::bindings::{
     BindingState, map_get, map_set, registry_map, throw_type_error, to_dom_string,
@@ -425,6 +425,25 @@ pub fn install_permissions<'js>(
 ) -> Result<(), String> {
     let globals = ctx.globals();
     let navigator = Object::new(ctx.clone()).map_err(|e| format!("navigator: {e}"))?;
+
+    // `navigator.language` / `navigator.languages` (site-compat
+    // round, example.com's s.js reorders by preferred language):
+    // Pluto has no locale plumbing yet, so the default locale is
+    // en-US. `languages` is a plain (not frozen) array for now —
+    // a page could mutate it; the values are the default only.
+    navigator
+        .set("language", "en-US")
+        .map_err(|e| format!("navigator.language: {e}"))?;
+    let languages = Array::new(ctx.clone()).map_err(|e| format!("navigator.languages: {e}"))?;
+    languages
+        .set(0, "en-US")
+        .map_err(|e| format!("navigator.languages: {e}"))?;
+    languages
+        .set(1, "en")
+        .map_err(|e| format!("navigator.languages: {e}"))?;
+    navigator
+        .set("languages", languages)
+        .map_err(|e| format!("navigator.languages: {e}"))?;
 
     install_permissions_object(ctx, bindings, &navigator)?;
     install_storage_object(ctx, bindings, &navigator)?;

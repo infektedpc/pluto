@@ -2111,6 +2111,13 @@ struct TabState {
     font_outcome_tx: tokio::sync::mpsc::UnboundedSender<FontOutcome>,
     /// Font outcomes, received by the main loop (see `exec_rx`).
     font_outcome_rx: Option<tokio::sync::mpsc::UnboundedReceiver<FontOutcome>>,
+    /// Late-stylesheet outcomes, sent back by fetch tasks
+    /// (site-compat round: a sheet that timed out during the load,
+    /// fetched after commit so the page can restyle).
+    stylesheet_outcome_tx: tokio::sync::mpsc::UnboundedSender<StylesheetOutcome>,
+    /// Late-stylesheet outcomes, received by the main loop (see
+    /// `exec_rx`).
+    stylesheet_outcome_rx: Option<tokio::sync::mpsc::UnboundedReceiver<StylesheetOutcome>>,
     /// The shell's theme for this tab (M6 Phase 3, Rec 12):
     /// forwarded to the actor on every layout; a change forces a
     /// full rebuild (restyle, never a refetch).
@@ -2122,6 +2129,19 @@ struct TabState {
 /// failure — a failed face is never fatal, the fallback font stays.
 enum FontOutcome {
     Loaded { url: String, epoch: u64, bytes: Vec<u8> },
+    Failed { url: String, epoch: u64 },
+}
+
+/// One late-stylesheet outcome (site-compat round): a stylesheet
+/// that timed out during the load, fetched after commit, with its
+/// `@import` chain — or the failure. A failed sheet is never fatal:
+/// the page stays unstyled for it, exactly as before this round.
+enum StylesheetOutcome {
+    Loaded {
+        url: String,
+        epoch: u64,
+        sheets: HashMap<String, String>,
+    },
     Failed { url: String, epoch: u64 },
 }
 
@@ -2152,6 +2172,8 @@ impl TabState {
         let (media_outcome_tx, media_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
         let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let (font_outcome_tx, font_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stylesheet_outcome_tx, stylesheet_outcome_rx) =
+            tokio::sync::mpsc::unbounded_channel();
         // Stage 9 Rec 5: the tab's loader starts with the
         // persisted HSTS store + HTTPS-only preference/exceptions
         // from the browser profile (defaults when none exists).
@@ -2273,6 +2295,8 @@ impl TabState {
             font_fetch_urls: HashSet::new(),
             font_outcome_tx,
             font_outcome_rx: Some(font_outcome_rx),
+            stylesheet_outcome_tx,
+            stylesheet_outcome_rx: Some(stylesheet_outcome_rx),
             theme: Theme::Light,
         }
     }
@@ -2440,6 +2464,10 @@ async fn tab_main(
         .font_outcome_rx
         .take()
         .expect("font outcome receiver present");
+    let mut stylesheet_outcome_rx = state
+        .stylesheet_outcome_rx
+        .take()
+        .expect("stylesheet outcome receiver present");
     let mut tick = tokio::time::interval(TAB_TICK);
     // `finish_page` blocks this loop for up to a second driving
     // the JS loop after a parse; a Burst interval would then fire
@@ -2678,6 +2706,10 @@ async fn tab_main(
             outcome = font_outcome_rx.recv() => {
                 let Some(outcome) = outcome else { break };
                 handle_font_outcome(&mut state, outcome);
+            }
+            outcome = stylesheet_outcome_rx.recv() => {
+                let Some(outcome) = outcome else { break };
+                handle_stylesheet_outcome(&mut state, &events, outcome).await;
             }
             progress = progress_rx.recv() => {
                 let Some((received, total)) = progress else { break };
@@ -4808,6 +4840,10 @@ async fn handle_nav_outcome(
             // M6 Phase 3 (Rec 12): the committed document's
             // `@font-face` sources fetch through the loader now.
             maybe_request_font_faces(state);
+            // Site-compat round: stylesheets that timed out during
+            // the load fetch after commit and restyle the page on
+            // arrival, instead of never landing.
+            maybe_fetch_pending_stylesheets(state);
             if !emit_tab(events, RendererToBrowser::DidCommit {
                 // Stage 16 Phase 3, Rec 9 (finisher): the
                 // committed URL is the realm's effective URL — a
@@ -5011,6 +5047,96 @@ fn handle_font_outcome(state: &mut TabState, outcome: FontOutcome) {
             }
             eprintln!("[pluto] font failed: {url}");
         }
+    }
+}
+
+/// One late-stylesheet outcome: a loaded sheet (with its `@import`
+/// chain) is merged into the installed document and the page is
+/// re-laid out in full; a failed sheet leaves the fallback (unstyled
+/// for it) in place, never fatal. Stale epochs are dropped (a
+/// navigation since the fetch started), and so is a sheet that is
+/// no longer pending (a second outcome for the same URL).
+async fn handle_stylesheet_outcome(
+    state: &mut TabState,
+    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
+    outcome: StylesheetOutcome,
+) {
+    let (url, epoch, sheets) = match outcome {
+        StylesheetOutcome::Loaded { url, epoch, sheets } => (url, epoch, Some(sheets)),
+        StylesheetOutcome::Failed { url, epoch } => {
+            if epoch != state.nav_epoch {
+                return;
+            }
+            eprintln!("[pluto] late stylesheet failed: {url}");
+            return;
+        }
+    };
+    if epoch != state.nav_epoch {
+        return;
+    }
+    let Some(doc) = state.document.as_mut() else {
+        return;
+    };
+    if !doc.pending_stylesheets.iter().any(|p| p == &url) {
+        return;
+    }
+    let Some(sheets) = sheets else {
+        return;
+    };
+    if !doc.apply_late_stylesheets(&sheets) {
+        return;
+    }
+    // The host's stored sheet is what the next tick re-lays out
+    // from — update it or the late restyle reverts on the next
+    // dirty tick (the actor's retained tree is rebuilt from this
+    // document, so the full rebuild below and the host must agree).
+    let updated = doc.clone();
+    state.host.lock().unwrap().set_document(&updated);
+    eprintln!("[pluto] late stylesheet applied: {url}");
+    layout_and_submit(
+        state,
+        events,
+        Some(updated),
+        false,
+        std::time::Instant::now(),
+    )
+    .await;
+}
+
+/// Fetch the committed document's pending stylesheets (site-compat
+/// round): sheets that were still in flight when the
+/// render-blocking deadline fired. One detached task per URL (at
+/// most 16, like `@font-face`); each runs through the shared loader
+/// — usually a cache hit or a dedup waiter on the preload task's
+/// copy — and its outcome lands on `stylesheet_outcome_rx`. The
+/// navigation's cancellation token bounds them, and the epoch
+/// check in the outcome handler is the backstop.
+fn maybe_fetch_pending_stylesheets(state: &mut TabState) {
+    let Some(doc) = state.document.as_ref() else {
+        return;
+    };
+    let pending = doc.pending_stylesheets.clone();
+    if pending.is_empty() {
+        return;
+    }
+    let base_url = doc.base_url().to_string();
+    for url in pending.into_iter().take(16) {
+        let fetch = state.fetch_source.clone();
+        let cancel = state.nav_cancel.clone().unwrap_or_default();
+        let epoch = state.nav_epoch;
+        let tab_id = state.tab_id;
+        let tx = state.stylesheet_outcome_tx.clone();
+        let base = base_url.clone();
+        tokio::task::spawn(async move {
+            let sheets =
+                page::fetch_sheet_with_imports(&fetch, &url, &base, tab_id, epoch, cancel).await;
+            let outcome = if sheets.contains_key(&url) {
+                StylesheetOutcome::Loaded { url, epoch, sheets }
+            } else {
+                StylesheetOutcome::Failed { url, epoch }
+            };
+            let _ = tx.send(outcome);
+        });
     }
 }
 
@@ -7730,15 +7856,31 @@ mod tests {
                 if path == "/slow" {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                let body = if path == "/svg" {
-                    SVG_PAGE
+                // Site-compat round: the late sheet takes 6 s — past
+                // the 5 s render-blocking deadline — so the page commits
+                // unstyled and the sheet must apply after commit.
+                if path == "/late.css" {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                }
+                let (content_type, body): (&str, String) = if path == "/svg" {
+                    ("text/html", SVG_PAGE.to_string())
                 } else if path == "/other" {
-                    OTHER_PAGE
+                    ("text/html", OTHER_PAGE.to_string())
+                } else if path == "/late" {
+                    (
+                        "text/html",
+                        "<!doctype html><html><head><title>Late</title><link rel=\"stylesheet\" href=\"/late.css\"></head><body><p>Late sheet</p></body></html>"
+                            .to_string(),
+                    )
+                } else if path == "/late.css" {
+                    // Pure green: an exact f32 colour, so the test's
+                    // exact-equality check on the glyph colour holds.
+                    ("text/css", "p { color: #00ff00; }".to_string())
                 } else {
-                    EXAMPLE_COM
+                    ("text/html", EXAMPLE_COM.to_string())
                 };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -9566,6 +9708,57 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+    /// Site-compat round: a stylesheet that arrives after the 5 s
+    /// render-blocking deadline still restyles the page — the tab
+    /// fetches it after commit and applies it late, instead of the
+    /// page painting unstyled forever (Facebook's 2.87 MB sheet
+    /// on Joel's box). End to end through the real worker.
+    #[tokio::test]
+    async fn worker_late_stylesheet_applies_after_commit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/late", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+            })
+            .expect("worker takes the command");
+        assert!(matches!(
+            next_event(&mut event_rx).await,
+            RendererToBrowser::DidCommit { .. }
+        ));
+        // The first submit is unstyled: the sheet was still in
+        // flight when the 5 s deadline fired.
+        let first = match next_event(&mut event_rx).await {
+            RendererToBrowser::SubmitDisplayList { bytes, .. } => {
+                DisplayList::from_bytes(&bytes).expect("list bytes decode")
+            }
+            other => panic!("expected SubmitDisplayList, got {other:?}"),
+        };
+        assert!(
+            !glyph_colors(&first)
+                .iter()
+                .any(|(c, _, _)| *c == [0.0, 1.0, 0.0, 1.0]),
+            "first submit is unstyled (no green glyphs)"
+        );
+        // The late fetch lands ~1 s later and restyles the page.
+        assert!(
+            wait_for_glyph_color(&mut event_rx, [0.0, 1.0, 0.0, 1.0], Duration::from_secs(20))
+                .await
+                .is_some(),
+            "late stylesheet did not restyle the page"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
     /// Stage 8 Rec 9: a wheel scrolled up past a container's top
     /// limit chains the leftover to the viewport — unless the
     /// container's `overscroll-behavior` stops the chain, in which
@@ -10692,6 +10885,82 @@ mod tests {
             wait_for_glyphs(&mut event_rx, 10, Duration::from_secs(5)).await,
             "fetch-JSON loader did not update the DOM"
         );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Site-compat round (example.com): the page ships one English
+    /// paragraph plus `<script src=/s.js>`, and s.js injects the
+    /// other five translations, reorders by `navigator.languages`,
+    /// and adds the book SVG. Before this round s.js died on its
+    /// first line (no `insertAdjacentHTML` / `children` /
+    /// `prepend` / `navigator.languages`) and only English painted.
+    /// The first display list already carries all six paragraphs
+    /// (the script is parser-blocking), and DevToolsEval confirms
+    /// the DOM result: 6 paragraphs, English first.
+    #[tokio::test]
+    async fn worker_example_com_script_injects_translations() {
+        // Byte-for-byte the page and script example.com serves
+        // (2026-11-30).
+        let page = "<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=data:,><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Example Domain</title><style>html{color-scheme:light dark;background:light-dark(#eee,#222)}body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;text-align:center}</style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><script src=/s.js></script></body></html>";
+        let script = include_str!("example-s.js");
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), page.to_string()),
+            (
+                "/s.js".to_string(),
+                "text/javascript".to_string(),
+                script.to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        // Paint proof: the English paragraph alone is ~150 glyphs;
+        // the six paragraphs plus the link are ~990 characters, so
+        // anything over 400 means the injected text painted (the
+        // exact count varies with shaping — ligatures merge glyphs
+        // and non-Latin scripts shape per font).
+        let glyphs = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        assert!(
+            glyphs > 400,
+            "expected the injected translations to paint, got {glyphs} glyphs"
+        );
+        // DOM proof, via the DevTools eval path (page privileges).
+        for (source, want) in [
+            ("document.querySelectorAll('p').length", "6"),
+            ("document.querySelectorAll('p')[0].lang === 'en'", "true"),
+            ("document.querySelectorAll('p')[1].lang === 'ar'", "true"),
+            ("document.querySelectorAll('p')[5].lang === 'es'", "true"),
+            ("document.querySelector('a[href*=\"iana.org\"]') !== null", "true"),
+            ("document.querySelector('svg') !== null", "true"),
+        ] {
+            cmd_tx
+                .send(BrowserToRenderer::DevToolsEval {
+                    source: source.to_string(),
+                })
+                .expect("worker takes DevToolsEval");
+            let found = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match event_rx.next().await.expect("worker emits an event") {
+                        crate::Message::RendererEvent(
+                            _,
+                            RendererToBrowser::DevToolsEvalResult { result },
+                        ) => {
+                            assert_eq!(result, want, "eval `{source}`");
+                            return;
+                        }
+                        crate::Message::RendererEvent(_, _) => continue,
+                        other => panic!("expected a RendererEvent, got {other:?}"),
+                    }
+                }
+            })
+            .await;
+            assert!(found.is_ok(), "timed out waiting for the REPL result");
+        }
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");
