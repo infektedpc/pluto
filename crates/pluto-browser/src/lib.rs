@@ -4143,7 +4143,7 @@ fn small_button_style(base: SmallButtonBase, selected: bool) -> cosmic::theme::B
 /// round icon button (`Button::Icon`) but paints its icon (and
 /// text) in the accent while hovered (record 72,
 /// Joel-confirmed: adhere to libcosmic colours — the accent is
-/// `ext_blue` `#48B9C7` (Joel override, record 73), read via
+/// `ext_indigo` `#3E88FF` (Joel override, record 74 — same as the glow), read via
 /// `shell_theme::accent`). Idle is the plain
 /// Icon style, bit for bit: the icon colour stays `None`, so
 /// the icon falls back to the theme's icon colour. Pressed and
@@ -8016,12 +8016,12 @@ mod tests {
             hex_of(white),
             hex_of(Color::from(theme.cosmic().accent_text_color())),
         );
-        // The accent is Joel's `ext_blue` override `#48B9C7`
+        // The accent is Joel's `ext_indigo` override `#3E88FF`
         // (not the palette's `accent_blue` `#63D0DF`); the white
         // is the palette's neutral_10. Compared as hex: the theme
         // path converts via Srgba, `from_rgb8` divides directly,
         // and the two f32 roundings differ in the last bit.
-        assert_eq!(hex_of(accent), "#48B9C7");
+        assert_eq!(hex_of(accent), "#3E88FF");
         assert_eq!(hex_of(white), "#FFFFFF");
         // The shell shades, read back from the dark default:
         // base is neutral_3, hover a step lighter, divider and
@@ -8044,31 +8044,31 @@ mod tests {
         }
         assert!(base.r < hover.r, "hover is lighter than base");
         assert!(hover.r < divider.r, "divider is lighter than hover");
-        // The glow's blue is deliberately NOT the accent (see
-        // the remap test below): it is `ext_indigo` `#3E88FF`.
+        // The glow's blue IS the accent now (see the remap test
+        // below): both are `ext_indigo` `#3E88FF`.
         assert_eq!(hex_of(address_glow::GLOW_BLUE), "#3E88FF");
     }
 
     #[test]
-    fn glow_and_accent_are_distinct_remapped_values() {
-        // RESOLVED by Joel (2026-11-30 record 73): the glow was
-        // `#2f7bff` and the accent `#63D0DF`. He remapped both —
-        // glow to `ext_indigo` `#3E88FF`, accent to `ext_blue`
-        // `#48B9C7` — and they stay different values by design:
-        // the glow is not the accent. This test pins both hexes
-        // so neither side can drift silently.
+    fn glow_and_accent_are_the_same_remapped_value() {
+        // RESOLVED by Joel (2026-11-30 record 74, superseding
+        // record 73): the glow was `ext_indigo` `#3E88FF` and the
+        // accent `ext_blue` `#48B9C7`. He said accent and glow
+        // should be the same — so the accent is now `ext_indigo`
+        // `#3E88FF` too. This test pins both hexes and their
+        // equality so neither side can drift silently.
         let theme = cosmic::Theme::dark();
         assert_eq!(hex_of(address_glow::GLOW_BLUE), "#3E88FF");
-        assert_eq!(hex_of(crate::shell_theme::accent(&theme)), "#48B9C7");
-        assert_ne!(address_glow::GLOW_BLUE, crate::shell_theme::accent(&theme));
+        assert_eq!(hex_of(crate::shell_theme::accent(&theme)), "#3E88FF");
+        assert_eq!(address_glow::GLOW_BLUE, crate::shell_theme::accent(&theme));
     }
 
     #[test]
     fn plus_glyph_color_is_white_idle_and_accent_hovered() {
         // Record 72: the "+" glyph is the scheme white idle and
         // the accent on hover — white is `neutral_10`, the
-        // accent is Joel's `ext_blue` override `#48B9C7`
-        // (record 73), both read via `shell_theme`.
+        // accent is Joel's `ext_indigo` override `#3E88FF`
+        // (record 74 — same as the glow), both read via `shell_theme`.
         // (Hex-compared: the theme path converts via Srgba and
         // `from_rgb8` divides directly — last-bit f32 differs.)
         let theme = cosmic::Theme::dark();
@@ -8078,7 +8078,7 @@ mod tests {
         );
         assert_eq!(
             hex_of(crate::shell_theme::plus_glyph_color(&theme, true)),
-            "#48B9C7"
+            "#3E88FF"
         );
         // And the helper agrees with the scheme readers.
         assert_eq!(
