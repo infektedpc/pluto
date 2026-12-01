@@ -209,6 +209,11 @@ pub struct Parser {
     viewport_dpr: f32,
     /// Paused at a parser-blocking `<script>`, awaiting execution.
     paused: bool,
+    /// Whether the leading-BOM check has run (see [`Parser::feed`]):
+    /// false until the first non-empty decoded chunk arrives, so a
+    /// BOM split across chunks — or an empty first chunk — still gets
+    /// checked when its bytes finally decode.
+    bom_checked: bool,
     /// The parse was aborted (`document.open()` mid-parse, or
     /// [`Parser::abort_parser`]): `feed` returns nothing and
     /// `document.write` is ignored until a new parser takes over.
@@ -249,6 +254,7 @@ impl Parser {
             viewport_width: 1024.0,
             viewport_dpr: 1.0,
             paused: false,
+            bom_checked: false,
             aborted: false,
             finished: false,
         }
@@ -735,7 +741,7 @@ impl Parser {
         // U+FFFD). Interior invalid bytes decode lossy, as fed.
         let mut bytes = std::mem::take(&mut self.pending_bytes);
         bytes.extend_from_slice(chunk);
-        let text: String = match std::str::from_utf8(&bytes) {
+        let mut text: String = match std::str::from_utf8(&bytes) {
             Ok(s) => s.to_string(),
             Err(e) if e.error_len().is_none() => {
                 let valid = e.valid_up_to();
@@ -746,6 +752,21 @@ impl Parser {
             }
             Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
         };
+        // WHATWG HTML §13.2.3: one leading U+FEFF (UTF-8 BOM) is
+        // dropped at the document boundary. Only the first non-empty
+        // decoded chunk is checked — a BOM split across chunks arrives
+        // whole because the incomplete-tail logic above holds it, and
+        // an empty first chunk leaves the check for the next chunk.
+        // Exactly one BOM is stripped; a second is content.
+        // `document.write` text never passes through here (it goes
+        // straight to the tokenizer), so a mid-document BOM stays a
+        // character, as it must.
+        if !self.bom_checked && !text.is_empty() {
+            self.bom_checked = true;
+            if text.starts_with('\u{FEFF}') {
+                text.remove(0);
+            }
+        }
         if !text.is_empty() {
             self.tokenizer.feed_str(&text);
         }
@@ -981,6 +1002,32 @@ mod tests {
         let h1 = find_tag(&done.output.dom, root, "h1").unwrap();
         assert_eq!(text_content(&done.output.dom, h1), "Example Domain");
         assert_eq!(count_tag(&done.output.dom, root, "p"), count_tag(&one, one.root().unwrap(), "p"));
+    }
+
+    #[test]
+    fn streaming_feed_strips_leading_bom() {
+        // Same BOM rule as the one-shot parser, on the live load path:
+        // raw EF BB BF bytes at the start of the first chunk.
+        let mut p = Parser::new();
+        p.feed("\u{FEFF}<!DOCTYPE html><p>x".as_bytes());
+        let done = p.finish();
+        assert_eq!(done.output.dom.quirks_mode(), crate::QuirksMode::NoQuirks);
+        assert!(done.output.dom.doctype().is_some(), "doctype must survive the BOM");
+        let root = done.output.dom.root().unwrap();
+        let body = find_tag(&done.output.dom, root, "body").unwrap();
+        assert_eq!(text_content(&done.output.dom, body), "x", "no stray BOM text node");
+    }
+
+    #[test]
+    fn streaming_feed_strips_bom_split_across_chunks() {
+        // A BOM split across chunks arrives whole (the incomplete-tail
+        // logic holds the partial bytes), so the strip still applies.
+        let mut p = Parser::new();
+        p.feed(b"\xEF\xBB");
+        p.feed(b"\xBF<!DOCTYPE html><p>x");
+        let done = p.finish();
+        assert_eq!(done.output.dom.quirks_mode(), crate::QuirksMode::NoQuirks);
+        assert!(done.output.dom.doctype().is_some(), "doctype must survive the split BOM");
     }
 
     #[test]

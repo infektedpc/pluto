@@ -1697,11 +1697,23 @@ pub fn parse_detailed(html: &str) -> ParseOutput {
     parse_detailed_with_opts(html, true)
 }
 
+/// Strip exactly one leading U+FEFF (byte-order mark) from a document's
+/// input, per WHATWG HTML §13.2.3: a UTF-8 BOM at the very start of the
+/// input stream is dropped before tokenizing. Without this the BOM
+/// becomes a character token in "initial" mode — the doctype is dropped
+/// and the document lands in quirks mode. Only ONE is stripped: a
+/// second U+FEFF is content, not a BOM. Fragments never strip (see
+/// `parse_fragment`): a BOM inside `document.write` / `innerHTML`
+/// input is an ordinary character.
+fn strip_leading_bom(html: &str) -> &str {
+    html.strip_prefix('\u{FEFF}').unwrap_or(html)
+}
+
 /// Like [`parse_detailed`], with scripting on/off (controls
 /// `<noscript>` parsing; the html5lib-tests corpus runs each test in
 /// both modes unless restricted).
 pub fn parse_detailed_with_opts(html: &str, scripting_enabled: bool) -> ParseOutput {
-    builder::parse_document_with(html, scripting_enabled)
+    builder::parse_document_with(strip_leading_bom(html), scripting_enabled)
 }
 
 /// Parse an HTML fragment in the context of an element named
@@ -2203,6 +2215,43 @@ mod tests {
                 .quirks_mode(),
             QuirksMode::LimitedQuirks
         );
+    }
+
+    #[test]
+    fn leading_bom_is_stripped_at_document_boundary() {
+        // WHATWG HTML §13.2.3 (WHATWG audit bug #1): one leading
+        // U+FEFF is the UTF-8 BOM and is dropped before tokenizing.
+        // Before this fix the BOM became a body text node, the
+        // doctype was dropped, and the document landed in quirks mode.
+        let dom = parse("\u{FEFF}<!DOCTYPE html><p>x");
+        assert_eq!(dom.quirks_mode(), QuirksMode::NoQuirks);
+        assert!(dom.doctype().is_some(), "doctype must survive the BOM");
+        let body = find_tag(&dom, dom.root().unwrap(), "body").unwrap();
+        assert_eq!(text_content(&dom, body), "x", "no stray BOM text node");
+        // No-BOM control parses identically.
+        let control = parse("<!DOCTYPE html><p>x");
+        assert_eq!(control.quirks_mode(), QuirksMode::NoQuirks);
+        assert!(control.doctype().is_some());
+        let control_body = find_tag(&control, control.root().unwrap(), "body").unwrap();
+        assert_eq!(text_content(&control, control_body), "x");
+        // Exactly one BOM is stripped: the second is content, so it
+        // precedes the doctype, drops it, and lands in quirks mode.
+        let double = parse("\u{FEFF}\u{FEFF}<!DOCTYPE html><p>x");
+        assert_eq!(double.quirks_mode(), QuirksMode::Quirks);
+        let double_body = find_tag(&double, double.root().unwrap(), "body").unwrap();
+        assert!(
+            text_content(&double, double_body).starts_with('\u{FEFF}'),
+            "second BOM is content, not a BOM"
+        );
+    }
+
+    #[test]
+    fn fragment_parse_keeps_leading_bom() {
+        // Fragments have no BOM semantics: a BOM in fragment input
+        // (e.g. via document.write / innerHTML) is an ordinary
+        // character and must NOT be stripped.
+        let (dom, ctx) = parse_fragment("\u{FEFF}<p>x", "div", None);
+        assert!(text_content(&dom, ctx).starts_with('\u{FEFF}'));
     }
 
     #[test]
