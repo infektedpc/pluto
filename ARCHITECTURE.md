@@ -1674,9 +1674,9 @@ New `crates/pluto-browser/src/address_glow.rs`: a `canvas`
 under the text input in a `stack` draws a 2px ring 3px
 outside the bar, starting top-centre and sweeping clockwise,
 its filled arc length equal to load progress (0% -> 0 deg,
-100% -> 360 deg). Trail grades `#2f7bff` -> `#8fc6ff` along
-the arc with a near-white `#e3f1ff` comet tip over the final
-~20 deg; a faint `rgba(120,165,255,0.16)` full-outline track
+100% -> 360 deg). Trail grades `#3E88FF` -> `#A1C0EB` along
+the arc with a white `#FFFFFF` comet tip over the final
+~20 deg; a faint `rgba(62,136,255,0.16)` full-outline track
 shows underneath while loading. At 100% the full outline
 flashes brighter (x1.25) for 350 ms, then fades out over
 0.8 s (ease-in-out); during a stall the arc freezes where

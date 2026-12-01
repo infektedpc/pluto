@@ -4045,9 +4045,9 @@ fn destination_label(d: Destination) -> &'static str {
 /// A waterfall bar's waiting segment (Stage 20, M9 stage 5):
 /// a solid accent block, 8px tall, no radius — start → TTFB.
 fn waterfall_wait_style(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
-    use cosmic::iced::core::{Background, Color};
+    use cosmic::iced::core::Background;
     cosmic::iced::widget::container::Style {
-        background: Some(Background::Color(Color::from(theme.cosmic().accent_color()))),
+        background: Some(Background::Color(crate::shell_theme::accent(theme))),
         ..Default::default()
     }
 }
@@ -4055,8 +4055,8 @@ fn waterfall_wait_style(theme: &cosmic::Theme) -> cosmic::iced::widget::containe
 /// A waterfall bar's body segment (Stage 20, M9 stage 5): the
 /// same accent at 45% alpha — TTFB → end. One bar, two phases.
 fn waterfall_body_style(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
-    use cosmic::iced::core::{Background, Color};
-    let mut color = Color::from(theme.cosmic().accent_color());
+    use cosmic::iced::core::Background;
+    let mut color = crate::shell_theme::accent(theme);
     color.a = 0.45;
     cosmic::iced::widget::container::Style {
         background: Some(Background::Color(color)),
@@ -4141,10 +4141,10 @@ fn small_button_style(base: SmallButtonBase, selected: bool) -> cosmic::theme::B
 
 /// A `Button::Custom` style that looks exactly like the theme's
 /// round icon button (`Button::Icon`) but paints its icon (and
-/// text) in the theme accent while hovered (record 72,
+/// text) in the accent while hovered (record 72,
 /// Joel-confirmed: adhere to libcosmic colours — the accent is
-/// `accent_blue` `#63D0DF` by default, read from the theme via
-/// `shell_theme::accent`, never hardcoded). Idle is the plain
+/// `ext_blue` `#48B9C7` (Joel override, record 73), read via
+/// `shell_theme::accent`). Idle is the plain
 /// Icon style, bit for bit: the icon colour stays `None`, so
 /// the icon falls back to the theme's icon colour. Pressed and
 /// disabled delegate unchanged. Used by the nav row's round
@@ -4420,7 +4420,7 @@ fn tab_chip_style(theme: &cosmic::Theme, active: bool) -> cosmic::iced::widget::
     let (background, border_color, border_width) = if active {
         (
             Color::from(component.hover),
-            Color::from(theme.cosmic().accent_color()),
+            crate::shell_theme::accent(theme),
             2.0,
         )
     } else {
@@ -8016,11 +8016,12 @@ mod tests {
             hex_of(white),
             hex_of(Color::from(theme.cosmic().accent_text_color())),
         );
-        // The accent is the palette's accent_blue, the white is
-        // the palette's neutral_10. Compared as hex: the theme
+        // The accent is Joel's `ext_blue` override `#48B9C7`
+        // (not the palette's `accent_blue` `#63D0DF`); the white
+        // is the palette's neutral_10. Compared as hex: the theme
         // path converts via Srgba, `from_rgb8` divides directly,
         // and the two f32 roundings differ in the last bit.
-        assert_eq!(hex_of(accent), "#63D0DF");
+        assert_eq!(hex_of(accent), "#48B9C7");
         assert_eq!(hex_of(white), "#FFFFFF");
         // The shell shades, read back from the dark default:
         // base is neutral_3, hover a step lighter, divider and
@@ -8044,29 +8045,30 @@ mod tests {
         assert!(base.r < hover.r, "hover is lighter than base");
         assert!(hover.r < divider.r, "divider is lighter than hover");
         // The glow's blue is deliberately NOT the accent (see
-        // the conflict test below): it stays `#2f7bff`.
-        assert_eq!(hex_of(address_glow::GLOW_BLUE), "#2F7BFF");
+        // the remap test below): it is `ext_indigo` `#3E88FF`.
+        assert_eq!(hex_of(address_glow::GLOW_BLUE), "#3E88FF");
     }
 
     #[test]
-    fn glow_blue_differs_from_theme_accent_known_conflict() {
-        // CONFLICT, reported not resolved (record 72): the glow
-        // traces `#2f7bff` while shell icons hover the theme
-        // accent `#63D0DF`. This test pins the fact so neither
-        // side can drift silently — resolving it is Joel's call
-        // (glow moves to the accent, or the accent is overridden
-        // to the glow blue).
+    fn glow_and_accent_are_distinct_remapped_values() {
+        // RESOLVED by Joel (2026-11-30 record 73): the glow was
+        // `#2f7bff` and the accent `#63D0DF`. He remapped both —
+        // glow to `ext_indigo` `#3E88FF`, accent to `ext_blue`
+        // `#48B9C7` — and they stay different values by design:
+        // the glow is not the accent. This test pins both hexes
+        // so neither side can drift silently.
         let theme = cosmic::Theme::dark();
-        assert_eq!(hex_of(address_glow::GLOW_BLUE), "#2F7BFF");
-        assert_eq!(hex_of(crate::shell_theme::accent(&theme)), "#63D0DF");
+        assert_eq!(hex_of(address_glow::GLOW_BLUE), "#3E88FF");
+        assert_eq!(hex_of(crate::shell_theme::accent(&theme)), "#48B9C7");
         assert_ne!(address_glow::GLOW_BLUE, crate::shell_theme::accent(&theme));
     }
 
     #[test]
     fn plus_glyph_color_is_white_idle_and_accent_hovered() {
         // Record 72: the "+" glyph is the scheme white idle and
-        // the theme accent on hover — white is `neutral_10`,
-        // the accent is `accent_blue`, both read from the theme.
+        // the accent on hover — white is `neutral_10`, the
+        // accent is Joel's `ext_blue` override `#48B9C7`
+        // (record 73), both read via `shell_theme`.
         // (Hex-compared: the theme path converts via Srgba and
         // `from_rgb8` divides directly — last-bit f32 differs.)
         let theme = cosmic::Theme::dark();
@@ -8076,7 +8078,7 @@ mod tests {
         );
         assert_eq!(
             hex_of(crate::shell_theme::plus_glyph_color(&theme, true)),
-            "#63D0DF"
+            "#48B9C7"
         );
         // And the helper agrees with the scheme readers.
         assert_eq!(

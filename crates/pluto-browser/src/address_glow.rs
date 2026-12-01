@@ -8,10 +8,13 @@
 //! * The glow is a 2px ring 3px outside the address bar's outline,
 //!   starting at the top-centre and sweeping clockwise. Its filled
 //!   arc length IS the load progress (0% -> 0 deg, 100% -> 360 deg).
-//! * The trail runs blue `#2f7bff` -> bright `#8fc6ff` along the
-//!   filled arc; the final ~20 deg ramp to a near-white `#e3f1ff`
-//!   comet tip. A faint `rgba(120,165,255,0.16)` full-outline
+//! * The trail runs indigo `#3E88FF` -> light `#A1C0EB` along the
+//!   filled arc; the final ~20 deg ramp to a white `#FFFFFF`
+//!   comet tip. A faint `rgba(62,136,255,0.16)` full-outline
 //!   track shows underneath while loading.
+//!   (Colour remap, Joel 2026-11-30 record 73: glow `#2f7bff` ->
+//!   `ext_indigo` `#3E88FF`, trail `#8fc6ff` -> `accent_indigo`
+//!   `#A1C0EB`, tip `#e3f1ff` -> white `#FFFFFF`.)
 //! * At 100% the full outline flashes brighter (x1.25) for 350 ms,
 //!   then ring and track fade out together over 0.8 s. During a
 //!   stall the arc simply freezes where progress stopped — the
@@ -81,15 +84,18 @@ pub const GLOW_TIP_DEGREES: f32 = 20.0;
 /// (corner arcs get 6 points each regardless).
 const OUTLINE_STEP: f32 = 12.0;
 
-/// The mockup's colour triple, exact.
-pub const GLOW_BLUE: Color = Color::from_rgb8(0x2f, 0x7b, 0xff);
-pub const GLOW_BRIGHT: Color = Color::from_rgb8(0x8f, 0xc6, 0xff);
-pub const GLOW_HEAD: Color = Color::from_rgb8(0xe3, 0xf1, 0xff);
+/// The glow's colour triple (remap 2026-11-30 record 73, Joel:
+/// glow `ext_indigo` `#3E88FF`, trail `accent_indigo` `#A1C0EB`,
+/// tip white `#FFFFFF` — was the mockup's `#2f7bff` / `#8fc6ff` /
+/// `#e3f1ff`).
+pub const GLOW_BLUE: Color = Color::from_rgb8(0x3e, 0x88, 0xff);
+pub const GLOW_BRIGHT: Color = Color::from_rgb8(0xa1, 0xc0, 0xeb);
+pub const GLOW_HEAD: Color = Color::from_rgb8(0xff, 0xff, 0xff);
 /// The faint full-outline track while loading
-/// (`rgba(120,165,255,0.16)`).
-pub const GLOW_TRACK: Color = Color::from_rgba8(120, 165, 255, 0.16);
+/// (`rgba(62,136,255,0.16)` — the glow blue at 16% alpha).
+pub const GLOW_TRACK: Color = Color::from_rgba8(62, 136, 255, 0.16);
 /// The outer-glow blue (mockup's drop-shadow colour).
-const GLOW_HALO: Color = Color::from_rgb8(0x2f, 0x7b, 0xff);
+const GLOW_HALO: Color = Color::from_rgb8(0x3e, 0x88, 0xff);
 
 /// Document-load progress as a 0.0..=1.0 fraction — the same
 /// mapping the old bottom bar used: a known total gives the byte
@@ -601,15 +607,16 @@ mod tests {
         // Mid-arc: between blue and bright (green channel rises).
         let mid = segment_color(90.0, filled, total);
         assert!(mid.g > GLOW_BLUE.g && mid.g < GLOW_BRIGHT.g);
-        // The very tip: the near-white head.
+        // The very tip: the white head.
         let tip = segment_color(180.0, filled, total);
         assert!(approx(tip.r, GLOW_HEAD.r) && approx(tip.b, GLOW_HEAD.b));
         // A short filled arc (shorter than the tip ramp) has no
         // head at all — the whole arc is just the trail gradient
-        // (t = 5/10 = 0.5 between blue and bright).
+        // (t = 5/10 = 0.5 between blue and bright, derived from
+        // the constants so a remap cannot leave this stale).
         let short = segment_color(5.0, 10.0, total);
-        let expect_r = (0x2f as f32 + (0x8f as f32 - 0x2f as f32) * 0.5) / 255.0;
-        let expect_g = (0x7b as f32 + (0xc6 as f32 - 0x7b as f32) * 0.5) / 255.0;
+        let expect_r = GLOW_BLUE.r + (GLOW_BRIGHT.r - GLOW_BLUE.r) * 0.5;
+        let expect_g = GLOW_BLUE.g + (GLOW_BRIGHT.g - GLOW_BLUE.g) * 0.5;
         assert!(approx(short.r, expect_r) && approx(short.g, expect_g));
         assert!(short.r < GLOW_HEAD.r && short.g < GLOW_HEAD.g);
     }
