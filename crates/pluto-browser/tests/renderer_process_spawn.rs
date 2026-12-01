@@ -121,9 +121,11 @@ async fn spawned_renderer_child_exchanges_messages_headless() {
         }
     }
     match second {
-        RendererToBrowser::LoadFailed { url, reason } => {
+        RendererToBrowser::LoadFailed { url, reason, epoch } => {
             assert_eq!(url, "about:blank");
             assert!(!reason.is_empty());
+            // One navigation into a fresh worker: epoch 1.
+            assert_eq!(epoch, 1, "failure carries the navigation epoch");
         }
         other => panic!("expected LoadFailed, got {other:?}"),
     }

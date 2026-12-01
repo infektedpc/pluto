@@ -2249,6 +2249,16 @@ pub fn crash_document() -> String {
 }
 
 /// A small error page, rendered through the same pipeline as a real one.
+///
+/// Site-compat Round 3: the heading holds the failed URL, which can
+/// be ~1KB of unbroken characters (a search URL). `overflow-wrap`
+/// (compat round 2) breaks it across lines inside the page — without
+/// it the URL prints as one line running off the right edge. NOTE:
+/// no `/* */` comments inside this `<style>` block — Pluto's CSS
+/// parser folds a comment into the following declaration's property
+/// name (found while writing the Round 3 test: the `overflow-wrap`
+/// declaration parsed as property "`overflow-wrap` (compat round 2)
+/// breaks it across ..."), silently dropping the rule.
 pub fn error_document(url: &str, err: &str) -> String {
     format!(
         r#"<!doctype html>
@@ -2263,6 +2273,7 @@ pub fn error_document(url: &str, err: &str) -> String {
     }}
     h1 {{
         font-size: 24px;
+        overflow-wrap: break-word;
     }}
     p {{
         font-size: 16px;
@@ -2603,6 +2614,51 @@ mod tests {
         assert!(!doc.contains("<b>bold</b>"));
         // And the escaped doc still builds a display list.
         assert!(!display_list_for(&doc, (1024.0, 768.0)).0.is_empty());
+    }
+
+    #[test]
+    fn error_document_wraps_long_url() {
+        // Site-compat Round 3: a ~1KB search URL used to print as
+        // one unwrapped line running off the right edge. The h1
+        // wraps it, so every glyph stays inside the viewport and
+        // the heading spans several lines instead of one.
+        let mut url =
+            String::from("https://www.google.com/search?q=pluto+browser");
+        while url.len() < 1000 {
+            url.push_str("+compatibility");
+        }
+        assert!(url.len() >= 1000, "test URL is ~1KB: {}", url.len());
+        let doc = error_document(&url, "connection refused");
+        assert!(
+            doc.contains("overflow-wrap"),
+            "error page carries a wrap rule"
+        );
+        let (list, _) = display_list_for(&doc, (800.0, 600.0));
+        let mut glyphs: Vec<&pluto_paint::PaintGlyph> = Vec::new();
+        for item in list.0.iter() {
+            if let DisplayItem::Glyphs { glyphs: gs, .. } = item {
+                glyphs.extend(gs.iter());
+            }
+        }
+        assert!(!glyphs.is_empty(), "error page paints text");
+        // No glyph starts past the text area's right edge (the
+        // body has 2em padding, so the text ends near x=768).
+        let max_x = glyphs.iter().map(|g| g.x).fold(0.0f32, f32::max);
+        assert!(
+            max_x < 775.0,
+            "no glyph runs off the right edge, max x {max_x}"
+        );
+        // And the URL actually wraps across lines — it is not
+        // just clipped to one line. (Unwrapped, the page would
+        // have exactly 3 glyph rows: h1 + two paragraphs.)
+        let mut ys: Vec<f32> = glyphs.iter().map(|g| g.y).collect();
+        ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert!(
+            ys.len() >= 5,
+            "long URL wraps across lines, got {} rows",
+            ys.len()
+        );
     }
 
     /// Local server returning the example.com document, same pattern as

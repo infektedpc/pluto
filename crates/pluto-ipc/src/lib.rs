@@ -141,7 +141,7 @@ pub mod transport;
 /// `SetFocused` and `ScrollViewport`. v2 bytes are rejected by
 /// [`decode_message`] — Pluto ships one binary, so a bump is a
 /// clean break, not a migration.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -364,8 +364,16 @@ pub enum RendererToBrowser {
     },
     /// A load failed; the worker already rendered the error page and
     /// sent it as a `SubmitDisplayList` — this carries the reason
-    /// for the status line.
-    LoadFailed { url: String, reason: String },
+    /// for the status line. `epoch` is the worker's navigation epoch
+    /// the failure belongs to (Site-compat Round 3): the shell
+    /// ignores a failure whose epoch is older than the tab's current
+    /// navigation, so a stale failure can no longer overwrite the
+    /// tab's status during a superseded navigation.
+    LoadFailed {
+        url: String,
+        reason: String,
+        epoch: u64,
+    },
     /// The page `<title>` changed. `epoch` is the worker's
     /// navigation epoch the title belongs to (Google hunt
     /// 2026-11-28): the shell ignores a title whose epoch is
@@ -1378,7 +1386,7 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_eighteen() {
+    fn protocol_version_is_nineteen() {
         // Bumped 5 -> 6 (Stage 13: ResourceRequest.body for form
         // POSTs), 6 -> 7 (Stage 13 Rec 12: SandboxReport +
         // Heartbeat), 7 -> 8 (Stage 14 Rec 9: CompositingUpdate),
@@ -1413,8 +1421,11 @@ mod tests {
         // `RendererToBrowser::CursorChanged` with the new
         // `CursorKind` enum, appended at the end of the enum, so
         // the shell can show a pointer over links and an I-beam
-        // over text).
-        assert_eq!(PROTOCOL_VERSION, 18);
+        // over text), and 18 -> 19 (Site-compat Round 3:
+        // `LoadFailed` gains the worker's navigation `epoch`, so
+        // a stale failure can no longer overwrite the tab's
+        // status during a superseded navigation).
+        assert_eq!(PROTOCOL_VERSION, 19);
     }
 
     #[test]
@@ -1771,6 +1782,7 @@ mod tests {
             RendererToBrowser::LoadFailed {
                 url: "https://example.com".to_string(),
                 reason: "connection refused".to_string(),
+                epoch: 1,
             },
             RendererToBrowser::TitleChanged {
                 title: "Example Domain".to_string(),

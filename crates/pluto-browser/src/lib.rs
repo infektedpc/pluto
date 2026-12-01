@@ -6040,7 +6040,23 @@ impl Application for PlutoBrowser {
                         // in the tab strip (`None` = default icon).
                         self.tabs[tab_index].favicon_id = resource_id;
                     }
-                    RendererToBrowser::LoadFailed { reason, .. } => {
+                    RendererToBrowser::LoadFailed { reason, epoch, .. } => {
+                        // Site-compat Round 3: a failure whose epoch
+                        // is older than the tab's current navigation
+                        // is stale (a superseded navigation's late
+                        // failure) and is dropped whole — same guard
+                        // as `TitleChanged` above. It must not clear
+                        // the inspector or touch the status line:
+                        // those belong to the live page now.
+                        let tab = &mut self.tabs[tab_index];
+                        if epoch < tab.nav_epoch {
+                            return Task::none();
+                        }
+                        // The error page is the tab's current
+                        // document, so the failure's epoch becomes
+                        // the tab's navigation epoch — a later,
+                        // older failure is stale against it.
+                        tab.nav_epoch = epoch;
                         // The worker already submitted the error page as
                         // a display list; the status line says why.
                         // Stage 18 (M9 stage 3): a failed load
@@ -9481,10 +9497,59 @@ mod tests {
             RendererToBrowser::LoadFailed {
                 reason: "dns".to_string(),
                 url: "https://example.com/".to_string(),
+                epoch: 2,
             },
         ));
         assert!(app.active().inspector_children.is_empty());
         assert!(app.active().inspector_selected.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn load_failed_stale_epoch_is_ignored_and_current_adopts() {
+        // Site-compat Round 3: `LoadFailed` carries the worker's
+        // navigation epoch. A failure older than the tab's current
+        // navigation is stale — a superseded navigation's late
+        // failure — and must not touch the status line; the
+        // current failure lands, and adopting its epoch keeps an
+        // older failure stale afterwards.
+        let (dir, home, mut app) = test_shell("load-failed-epoch");
+        let tab_id = app.active().id;
+        // No commit ever landed, so the tab's navigation epoch is
+        // 0 — but a failure for epoch 2 is still the current
+        // navigation's outcome (a failed fetch never commits).
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::LoadFailed {
+                url: "https://example.com/".to_string(),
+                reason: "dns".to_string(),
+                epoch: 2,
+            },
+        ));
+        assert_eq!(app.active().status, "Failed: dns");
+        // The older failure arrives late: stale, ignored — this
+        // is the adoption proof (without it, nav_epoch would
+        // still be 0 and epoch 1 would land).
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::LoadFailed {
+                url: "https://stale.example/".to_string(),
+                reason: "timeout".to_string(),
+                epoch: 1,
+            },
+        ));
+        assert_eq!(app.active().status, "Failed: dns");
+        // A newer failure still lands.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::LoadFailed {
+                url: "https://example.com/".to_string(),
+                reason: "reset".to_string(),
+                epoch: 3,
+            },
+        ));
+        assert_eq!(app.active().status, "Failed: reset");
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -10732,9 +10797,9 @@ mod tests {
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
         assert!(version.output.contains("0.1.0"));
-        // The IPC protocol version (Stage 25 bumped it 17 -> 18:
-        // RendererToBrowser gains CursorChanged + CursorKind).
-        assert!(version.output.contains("18"));
+        // The IPC protocol version (Site-compat Round 3 bumped it
+        // 18 -> 19: LoadFailed gains the navigation epoch).
+        assert!(version.output.contains("19"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

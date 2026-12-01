@@ -4904,7 +4904,7 @@ async fn handle_nav_outcome(
             layout_and_submit(state, events, Some(document), false, std::time::Instant::now()).await;
             let _ = emit_tab(
                 events,
-                RendererToBrowser::LoadFailed { url, reason },
+                RendererToBrowser::LoadFailed { url, reason, epoch },
             )
             .await;
         }
@@ -8116,9 +8116,11 @@ mod tests {
             }
         }
         match second {
-            RendererToBrowser::LoadFailed { url, reason } => {
+            RendererToBrowser::LoadFailed { url, reason, epoch } => {
                 assert_eq!(url, "about:blank");
                 assert!(!reason.is_empty());
+                // One navigation into a fresh worker: epoch 1.
+                assert_eq!(epoch, 1, "failure carries the navigation epoch");
             }
             other => panic!("expected LoadFailed, got {other:?}"),
         }
@@ -8797,9 +8799,11 @@ mod tests {
             other => panic!("expected SubmitDisplayList, got {other:?}"),
         }
         match next_event(&mut event_rx).await {
-            RendererToBrowser::LoadFailed { url, reason } => {
+            RendererToBrowser::LoadFailed { url, reason, epoch } => {
                 assert_eq!(url, "ftp://example.com/");
                 assert!(!reason.is_empty());
+                // One navigation into a fresh worker: epoch 1.
+                assert_eq!(epoch, 1, "failure carries the navigation epoch");
             }
             other => panic!("expected LoadFailed, got {other:?}"),
         }
@@ -10239,6 +10243,7 @@ mod tests {
             .expect("worker takes Shutdown");
         handle.await.expect("worker task ends cleanly");
     }
+
 
     /// Round 1 (site-compat): a page shaped like the Facebook
     /// login page — `application/json` + `application/ld+json`
