@@ -374,6 +374,16 @@ pub enum OverflowWrap {
     Anywhere,
 }
 
+/// `break-inside` (initial `auto`, not inherited): whether a box
+/// may split across fragmentainers (columns, pages). Only `auto` /
+/// `avoid` are modelled; `avoid-column` maps to `avoid`, the
+/// page/region values map to `auto` (the multicol round).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakInside {
+    Auto,
+    Avoid,
+}
+
 /// `list-style-type` (initial `disc`, INHERITED): the marker
 /// glyph for a list item. Only the types with a marker box are
 /// modelled; anything else renders as `disc`.
@@ -600,6 +610,19 @@ pub struct ComputedStyle {
     /// `overflow-wrap` (initial `normal`, not inherited): whether
     /// a single overlong word may break across lines.
     pub overflow_wrap: OverflowWrap,
+    /// `column-count` (initial `auto` = `None`, not inherited):
+    /// the number of columns; `None` means no count constraint.
+    pub column_count: Option<u16>,
+    /// `column-width` (initial `auto` = `None`, not inherited):
+    /// the optimal column width; the used count derives from it
+    /// when `column-count` is `auto`.
+    pub column_width: Option<Dim>,
+    /// `column-gap` (initial `normal` = `None` → 1em, not
+    /// inherited): the gutter between columns.
+    pub column_gap: Option<Dim>,
+    /// `break-inside` (initial `auto`, not inherited): `avoid`
+    /// keeps this box whole inside one column.
+    pub break_inside: BreakInside,
     /// `list-style-type` (initial `disc`, INHERITED): the marker
     /// glyph for a list item. Deliberately NOT reset in
     /// `resolve_style` — it inherits down to the `<li>`.
@@ -768,6 +791,10 @@ impl ComputedStyle {
             white_space: WhiteSpace::Normal,
             vertical_align: VerticalAlign::Baseline,
             overflow_wrap: OverflowWrap::Normal,
+            column_count: None,
+            column_width: None,
+            column_gap: None,
+            break_inside: BreakInside::Auto,
             list_style_type: ListStyleType::Disc,
             content: None,
             overflow_x: OverflowKind::Visible,
@@ -2161,6 +2188,13 @@ pub struct LayoutTree {
     /// The original height is restored when the plan no longer
     /// differs from the leaf's natural height.
     pub line_height_overrides: HashMap<TaffyId, (Dimension, f32)>,
+    /// Multi-column fragmentation specs (multicol round), keyed by
+    /// the container's taffy node: the geometry the width/height
+    /// overrides were derived from, plus the original taffy
+    /// dimensions to restore when the columns go away. The
+    /// fragmentation itself runs in [`LayoutTree::recollect`],
+    /// which slices the fresh column-width collect into columns.
+    multicol_specs: HashMap<TaffyId, MulticolSpec>,
     /// The `prefers-color-scheme` theme this tree was built with
     /// (M6 Phase 3, Rec 12): restyles after a theme change rebuild
     /// against the new theme instead of the hardcoded Light the
@@ -2225,6 +2259,7 @@ impl LayoutTree {
             node_styles: SparseSecondaryMap::new(),
             pseudo_styles: HashMap::new(),
             line_height_overrides: HashMap::new(),
+            multicol_specs: HashMap::new(),
             scroll_offsets: HashMap::new(),
             root_font_size: 16.0,
             dom_to_taffy: HashMap::new(),
@@ -2486,6 +2521,7 @@ impl LayoutTree {
             node_styles,
             pseudo_styles: pseudos,
             line_height_overrides: HashMap::new(),
+            multicol_specs: HashMap::new(),
             scroll_offsets: HashMap::new(),
             root_font_size,
             dom_to_taffy,
@@ -2499,11 +2535,17 @@ impl LayoutTree {
             loaded_font_hashes: HashSet::new(),
             animation_overrides: Vec::new(),
         };
+        // Multi-column (multicol round): pin multicol containers
+        // to column width BEFORE the line-box pass plans leaves at
+        // that width; balance + pin heights after, so ancestors
+        // shrink to fit; `recollect` slices the flow into columns.
+        tree.apply_multicol_widths((viewport_width, viewport_height));
         // Line-box height feedback (Stage 26, compat round 2):
         // leaves whose planned height differs from their natural
         // height get a definite taffy height and the layout re-runs,
         // so the re-collect below sees true heights.
         tree.apply_line_box_heights((viewport_width, viewport_height));
+        tree.apply_multicol_heights((viewport_width, viewport_height));
         // Re-collect boxes (which also shapes glyphs at final width).
         tree.recollect();
         let html_bg = tree
@@ -2679,6 +2721,814 @@ impl LayoutTree {
         }
     }
 
+    // ---- multi-column layout (multicol round) ----
+
+    /// Quantize a flow-y position to 0.01px. Line tops computed
+    /// by repeated addition (shaping) and by multiplication
+    /// (balance) disagree in the last float bits — a line top of
+    /// 191.99998 vs a boundary of 192.0 would put the line in
+    /// different bands in the two places. Quantizing both sides
+    /// to 0.01px (far below any visible threshold, far above
+    /// float noise) makes the band assignment agree.
+    fn multicol_q(v: f32) -> f32 {
+        (v * 100.0).round() / 100.0
+    }
+
+    /// Block containers carrying `column-count` / `column-width`,
+    /// in no particular order. A container nested inside another
+    /// multicol container is skipped (nested multicol is not built
+    /// this round — the inner container's content flows in the
+    /// outer container's columns instead). Flex/grid containers
+    /// ignore `column-*` per CSS, so only block containers
+    /// qualify (`Block` / `FlowRoot` / `ListItem`).
+    fn multicol_candidates(&self) -> Vec<TaffyId> {
+        let mut parent: HashMap<TaffyId, TaffyId> = HashMap::new();
+        for (&id, m) in &self.meta {
+            for &child in &m.children {
+                parent.insert(child, id);
+            }
+        }
+        let is_multicol = |m: &BoxMeta| {
+            (m.style.column_count.is_some() || m.style.column_width.is_some())
+                && matches!(
+                    m.style.display,
+                    DisplayKind::Block | DisplayKind::FlowRoot | DisplayKind::ListItem
+                )
+        };
+        let mut out = Vec::new();
+        for (&id, m) in &self.meta {
+            if m.dom.is_none() || !is_multicol(m) {
+                continue;
+            }
+            let mut nested = false;
+            let mut anc = parent.get(&id).copied();
+            while let Some(a) = anc {
+                if self.meta.get(&a).is_some_and(is_multicol) {
+                    nested = true;
+                    break;
+                }
+                anc = parent.get(&a).copied();
+            }
+            if !nested {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Derive (column count, column content width, gap) from a
+    /// container's style and used content width (CSS Multicol 1
+    /// §3.2): `column-count` and `column-width` together take the
+    /// smaller count; count-only divides the width; width-only
+    /// derives the count. `column-gap: normal` is 1em. Returns
+    /// `None` when neither property is set, or when the used
+    /// count is 1 (no fragmentation to do). The count is capped
+    /// at 64 so a silly author count cannot mint a thousand
+    /// hairline columns.
+    fn multicol_params(
+        style: &ComputedStyle,
+        content_width: f32,
+        viewport: (f32, f32),
+    ) -> Option<(u16, f32, f32)> {
+        if style.column_count.is_none() && style.column_width.is_none() {
+            return None;
+        }
+        let gap = match style.column_gap {
+            Some(d) => resolve_dim(d, content_width, viewport).max(0.0),
+            None => style.font_size,
+        };
+        let width_px = style
+            .column_width
+            .map(|d| resolve_dim(d, content_width, viewport));
+        let count = match (style.column_count, width_px) {
+            (Some(n), Some(w)) if w > 0.0 => {
+                let by_width = ((content_width + gap) / (w + gap)).floor().max(1.0) as u16;
+                n.min(by_width).max(1)
+            }
+            (Some(n), _) => n.max(1),
+            (None, Some(w)) if w > 0.0 => {
+                ((content_width + gap) / (w + gap)).floor().max(1.0) as u16
+            }
+            _ => return None,
+        };
+        let count = count.min(64);
+        if count <= 1 {
+            return None;
+        }
+        let col_width = (content_width - (count as f32 - 1.0) * gap) / count as f32;
+        if col_width <= 0.0 {
+            return None;
+        }
+        Some((count, col_width, gap))
+    }
+
+    /// Phase 1 of multicol (see the `MulticolSpec` docs): restore
+    /// any previous width/height overrides so the measurement
+    /// below sees the clean layout, find the multicol containers,
+    /// derive (N, C, gap) from each container's used content
+    /// width, and pin the container's taffy width to the column
+    /// width so its flow lays out at C. Re-lays out when anything
+    /// changed. Phase 2 (`apply_multicol_heights`) balances and
+    /// pins the height; `recollect` slices the flow into columns.
+    fn apply_multicol_widths(&mut self, viewport: (f32, f32)) {
+        let Some(root) = self.root else {
+            return;
+        };
+        // Prune specs for rebuilt nodes (taffy `style()` panics
+        // on a stale key — same trap as `line_height_overrides`)
+        // and restore the survivors, so the measurement below
+        // sees the clean (full-width) layout.
+        let live: HashSet<TaffyId> = self.meta.keys().copied().collect();
+        let stale: Vec<TaffyId> = self
+            .multicol_specs
+            .keys()
+            .copied()
+            .filter(|t| !live.contains(t))
+            .collect();
+        for t in stale {
+            self.multicol_specs.remove(&t);
+        }
+        let mut restored = false;
+        for (node, spec) in self.multicol_specs.drain() {
+            if let Ok(mut style) = self.taffy.style(node).cloned() {
+                style.size.width = spec.orig_width;
+                style.size.height = spec.orig_height;
+                if self.taffy.set_style(node, style).is_ok() {
+                    restored = true;
+                }
+            }
+        }
+        if restored
+            && self
+                .taffy
+                .compute_layout_with_measure(
+                    root,
+                    Size {
+                        width: AvailableSpace::Definite(viewport.0),
+                        height: AvailableSpace::MaxContent,
+                    },
+                    measure_node,
+                )
+                .is_err()
+        {
+            return;
+        }
+        let candidates = self.multicol_candidates();
+        if candidates.is_empty() {
+            return;
+        }
+        let boxes = self.collect_all();
+        let mut changed = false;
+        for node in candidates {
+            let Some(bx) = boxes.iter().find(|b| b.taffy == node) else {
+                continue;
+            };
+            let (_, _, cw, _) = leaf_content_rect(bx, viewport);
+            let Some((count, col_width, gap)) =
+                Self::multicol_params(&bx.style, cw, viewport)
+            else {
+                continue;
+            };
+            let Ok(mut style) = self.taffy.style(node).cloned() else {
+                continue;
+            };
+            let orig_width = style.size.width;
+            let orig_height = style.size.height;
+            // Border-box width for content width `col_width`:
+            // the current border-box minus the current content
+            // width plus the column width (box-sizing-proof).
+            let target = (bx.width - cw + col_width).max(0.0);
+            style.size.width = Dimension::length(target);
+            if self.taffy.set_style(node, style).is_ok() {
+                self.multicol_specs.insert(
+                    node,
+                    MulticolSpec {
+                        orig_width,
+                        orig_height,
+                        border_width: bx.width,
+                        count,
+                        col_width,
+                        gap,
+                        balanced_height: 0.0,
+                        author_height: bx.style.height.is_some(),
+                    },
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.taffy.compute_layout_with_measure(
+                root,
+                Size {
+                    width: AvailableSpace::Definite(viewport.0),
+                    height: AvailableSpace::MaxContent,
+                },
+                measure_node,
+            );
+        }
+    }
+
+    /// The container's content top in the coordinate frame its
+    /// descendants were collected in: the content top minus the
+    /// container's own scroll offset (`collect_boxes` shifts a
+    /// scroll container's descendants by -offset, but not the
+    /// container itself).
+    fn multicol_content_top(&self, bx: &LayoutBox) -> f32 {
+        let (_, cy, _, _) = leaf_content_rect(bx, self.viewport);
+        let sy = bx
+            .dom
+            .and_then(|d| self.scroll_offsets.get(&d).copied())
+            .map(|(_, y)| y)
+            .unwrap_or(0.0);
+        cy - sy
+    }
+
+    /// Phase 2 of multicol: from the column-width flow, balance
+    /// each container's content into its columns and pin the
+    /// container's taffy height to the balanced height (+
+    /// padding/border) so ancestors shrink to fit. A container
+    /// with a resolvable author `height` keeps it instead: its
+    /// column height is the authored content height and content
+    /// past N columns overflows into extra columns to the right,
+    /// per CSS. Re-lays out when anything changed, and records
+    /// the specs `recollect` fragments from.
+    fn apply_multicol_heights(&mut self, viewport: (f32, f32)) {
+        let Some(root) = self.root else {
+            return;
+        };
+        if self.multicol_specs.is_empty() {
+            return;
+        }
+        let boxes = self.collect_all();
+        let mut changed = false;
+        // Node ids first: the balance call below borrows `self`
+        // immutably, so the specs map cannot be iterated mutably
+        // at the same time.
+        let nodes: Vec<TaffyId> = self.multicol_specs.keys().copied().collect();
+        for node in nodes {
+            let Some(bx) = boxes.iter().find(|b| b.taffy == node) else {
+                continue;
+            };
+            let (_, _, _, pad_y) = leaf_content_rect(bx, viewport);
+            let flow_h = (bx.height - pad_y).max(0.0);
+            if flow_h <= 0.0 {
+                if let Some(spec) = self.multicol_specs.get_mut(&node) {
+                    spec.balanced_height = 0.0;
+                }
+                continue;
+            }
+            let ctop = self.multicol_content_top(bx);
+            let (count, author_height) = match self.multicol_specs.get(&node) {
+                Some(s) => (s.count, s.author_height),
+                None => continue,
+            };
+            // Author height: resolve it when it has no `%`
+            // basis to guess at (a `%` height falls back to
+            // balancing — the containing-block height is not
+            // known here).
+            let authored = if author_height {
+                bx.style.height.and_then(|d| match d {
+                    // `em` / `rem` are already resolved to `Px`
+                    // by `dim_value` at style time; only `%`
+                    // needs a basis (fall back to balancing).
+                    Dim::Px(v) => Some(v),
+                    Dim::Vh(v) => Some(v / 100.0 * viewport.1),
+                    Dim::Vw(v) => Some(v / 100.0 * viewport.0),
+                    Dim::Pct(_) => None,
+                })
+                .filter(|h| *h > 0.0)
+            } else {
+                None
+            };
+            let bal = match authored {
+                Some(h) => h,
+                None => self.multicol_balance(&boxes, node, ctop, count, flow_h),
+            };
+            if authored.is_none() {
+                let target = bal + pad_y;
+                if let Ok(mut style) = self.taffy.style(node).cloned()
+                    && style.size.height != Dimension::length(target)
+                {
+                    style.size.height = Dimension::length(target);
+                    if self.taffy.set_style(node, style).is_ok() {
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(spec) = self.multicol_specs.get_mut(&node) {
+                spec.balanced_height = bal;
+            }
+        }
+        if changed {
+            let _ = self.taffy.compute_layout_with_measure(
+                root,
+                Size {
+                    width: AvailableSpace::Definite(viewport.0),
+                    height: AvailableSpace::MaxContent,
+                },
+                measure_node,
+            );
+        }
+    }
+
+    /// A taffy subtree's ids, from `meta` (a local copy of the
+    /// incremental path's `taffy_subtree_ids`, which lives in a
+    /// sibling module and is not visible here).
+    fn multicol_subtree(&self, root: TaffyId) -> HashSet<TaffyId> {
+        let mut out = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !out.insert(id) {
+                continue;
+            }
+            if let Some(m) = self.meta.get(&id) {
+                stack.extend(m.children.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// Balance one container's flow into `count` columns: the
+    /// smallest column height >= `flow_h / count` whose band
+    /// boundaries never cut a text line, an atomic/replaced box,
+    /// a float, or a `break-inside: avoid` box. Boundaries land
+    /// exactly on break opportunities (line bottoms / block
+    /// edges); an infeasible boundary bumps the height so it
+    /// moves past the straddler. A block container's head/tail
+    /// zones (before its first child / after its last child)
+    /// are solid too, so a block never splits with zero content
+    /// in a fragment. Always terminates: `flow_h` itself is
+    /// feasible (everything in the first column).
+    fn multicol_balance(
+        &self,
+        boxes: &[LayoutBox],
+        container: TaffyId,
+        content_top: f32,
+        count: u16,
+        flow_h: f32,
+    ) -> f32 {
+        let subtree = self.multicol_subtree(container);
+        // Segments in flow-y coords (relative to `content_top`):
+        // line spans (breakable between lines) and solid spans
+        // (never cut).
+        let mut lines: Vec<(f32, f32)> = Vec::new();
+        let mut solid: Vec<(f32, f32)> = Vec::new();
+        // Box lookup by taffy id, for head/tail zones.
+        let by_taffy: HashMap<TaffyId, &LayoutBox> =
+            boxes.iter().map(|b| (b.taffy, b)).collect();
+        for bx in boxes.iter() {
+            if bx.taffy == container || !subtree.contains(&bx.taffy) {
+                continue;
+            }
+            if bx.is_viewport_fixed {
+                continue;
+            }
+            let meta = self.meta.get(&bx.taffy);
+            if matches!(
+                meta.map(|m| m.style.position),
+                Some(PositionKind::Absolute | PositionKind::Fixed)
+            ) {
+                continue;
+            }
+            let top = bx.y - content_top;
+            let bottom = top + bx.height;
+            if let Some(leaf) = bx.text.as_ref() {
+                if leaf.control_width.is_some() || leaf.single_line {
+                    solid.push((Self::multicol_q(top), Self::multicol_q(bottom)));
+                    continue;
+                }
+                match self.plan_for_box(bx, boxes) {
+                    Some(plan) => {
+                        for line in &plan.lines {
+                            lines.push((
+                                Self::multicol_q(line.y - content_top),
+                                Self::multicol_q(line.y + line.height - content_top),
+                            ));
+                            // An atomic on the line is unbreakable
+                            // in its own right (an <img> taller
+                            // than its line must not be cut).
+                            for item in &line.items {
+                                if let LineItem::Atomic { y, height, .. } = item {
+                                    solid.push((
+                                        Self::multicol_q(y - content_top),
+                                        Self::multicol_q(y + height - content_top),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        // No plan: plain wrapping, no floats or
+                        // atomics — `plan_for_box` only plans the
+                        // non-trivial cases. The leaf is a stack
+                        // of uniform `line_height` lines starting
+                        // at its top, so the line boundaries
+                        // follow from its laid-out height.
+                        let lh = leaf.line_height;
+                        if lh > 0.0 {
+                            let n = (bx.height / lh).round().max(1.0) as i32;
+                            for i in 0..n {
+                                lines.push((
+                                    Self::multicol_q(top + i as f32 * lh),
+                                    Self::multicol_q(top + (i as f32 + 1.0) * lh),
+                                ));
+                            }
+                        } else {
+                            solid.push((
+                                Self::multicol_q(top),
+                                Self::multicol_q(bottom),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let is_avoid =
+                    meta.map(|m| m.style.break_inside) == Some(BreakInside::Avoid);
+                let is_float = meta.map(|m| m.style.float) != Some(Float::None);
+                let is_replaced = meta
+                    .and_then(|m| m.svg_canvas)
+                    .is_some()
+                    || bx.image.is_some();
+                let is_leaf = meta.map(|m| m.children.is_empty()).unwrap_or(true);
+                if is_avoid || is_float || is_replaced || is_leaf {
+                    solid.push((Self::multicol_q(top), Self::multicol_q(bottom)));
+                } else {
+                    // A breakable block container: its head zone
+                    // (before its first child) and tail zone
+                    // (after its last child) are solid, so a break
+                    // never leaves a fragment with zero content.
+                    let kids: Vec<&LayoutBox> = meta
+                        .map(|m| {
+                            m.children
+                                .iter()
+                                .filter_map(|c| by_taffy.get(c).copied())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if kids.is_empty() {
+                        solid.push((Self::multicol_q(top), Self::multicol_q(bottom)));
+                    } else {
+                        let first = kids
+                            .iter()
+                            .map(|k| k.y - content_top)
+                            .fold(f32::INFINITY, f32::min);
+                        let last = kids
+                            .iter()
+                            .map(|k| k.y + k.height - content_top)
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        if first > top {
+                            solid.push((Self::multicol_q(top), Self::multicol_q(first)));
+                        }
+                        if last < bottom {
+                            solid.push((Self::multicol_q(last), Self::multicol_q(bottom)));
+                        }
+                    }
+                }
+            }
+        }
+        let mut h = flow_h / count as f32;
+        for _ in 0..64 {
+            let mut bump: Option<f32> = None;
+            for k in 1..count {
+                let y = Self::multicol_q(k as f32 * h);
+                let mut worst: Option<f32> = None;
+                for (t, b) in lines.iter().chain(solid.iter()) {
+                    if *t < y && y < *b {
+                        worst = Some(worst.map_or(*b, |w: f32| w.min(*b)));
+                    }
+                }
+                if let Some(b) = worst {
+                    bump = Some(b / k as f32);
+                    break;
+                }
+            }
+            match bump {
+                None => break,
+                Some(nh) => {
+                    h = nh;
+                    if h >= flow_h {
+                        h = flow_h;
+                        break;
+                    }
+                }
+            }
+        }
+        h.max(0.0)
+    }
+
+    /// Slice the collected flow boxes into column bands (called
+    /// from [`LayoutTree::recollect`], after glyph shaping,
+    /// before atomic synthesis). Each multicol container's
+    /// subtree boxes are replaced by one fragment per overlapped
+    /// band; the container box itself is patched back to its full
+    /// width. Returns the new boxes and their (sub-)plans,
+    /// parallel to the boxes, so the atomic synthesis below
+    /// places each fragment's replaced items in its own column.
+    /// Viewport-fixed and absolutely-positioned boxes are left
+    /// exactly as collected (they are not fragmented in CSS);
+    /// sticky-shifted boxes move whole into the band holding
+    /// their top.
+    fn fragment_multicol(
+        &self,
+        boxes: Vec<LayoutBox>,
+        plans: Vec<Option<LinePlan>>,
+    ) -> (Vec<LayoutBox>, Vec<Option<LinePlan>>) {
+        if self.multicol_specs.is_empty() {
+            return (boxes, plans);
+        }
+        // Fragments per container, keyed by the container's
+        // taffy id, plus the indices they replace.
+        let mut frags: HashMap<TaffyId, Vec<(LayoutBox, Option<LinePlan>)>> = HashMap::new();
+        let mut consumed: HashSet<usize> = HashSet::new();
+        for (node, spec) in &self.multicol_specs {
+            let Some(cbx) = boxes.iter().find(|b| b.taffy == *node) else {
+                continue;
+            };
+            let h = Self::multicol_q(spec.balanced_height);
+            if h <= 0.0 {
+                continue;
+            }
+            let (cx, _, _, _) = leaf_content_rect(cbx, self.viewport);
+            let ctop = self.multicol_content_top(cbx);
+            let dx = spec.col_width + spec.gap;
+            let subtree = self.multicol_subtree(*node);
+            let mut out: Vec<(LayoutBox, Option<LinePlan>)> = Vec::new();
+            for (i, (bx, plan)) in boxes.iter().zip(plans.iter()).enumerate() {
+                if bx.taffy == *node || !subtree.contains(&bx.taffy) {
+                    continue;
+                }
+                if bx.is_viewport_fixed {
+                    continue;
+                }
+                let meta = self.meta.get(&bx.taffy);
+                if matches!(
+                    meta.map(|m| m.style.position),
+                    Some(PositionKind::Absolute | PositionKind::Fixed)
+                ) {
+                    continue;
+                }
+                // Flow-y range, quantized (see `multicol_q`):
+                // a box edge a float hair from a band boundary
+                // must land in the same band here as in the
+                // balance, or a sliver fragment appears.
+                let fy0 = Self::multicol_q(bx.y - ctop);
+                let fy1 = Self::multicol_q(fy0 + bx.height);
+                if self.sticky_offsets.contains_key(&bx.taffy) {
+                    // Sticky-shifted: whole, into the band
+                    // holding its top (never split mid-shift).
+                    let k = (fy0 / h).floor().max(0.0) as i32;
+                    let mut whole = bx.clone();
+                    whole.x += k as f32 * dx;
+                    whole.y -= k as f32 * h;
+                    whole.glyphs = bx
+                        .glyphs
+                        .iter()
+                        .map(|g| {
+                            let mut g = *g;
+                            g.x += k as f32 * dx;
+                            g.y -= k as f32 * h;
+                            g.line_top -= k as f32 * h;
+                            g
+                        })
+                        .collect();
+                    out.push((whole, plan.clone()));
+                    consumed.insert(i);
+                    continue;
+                }
+                let k0 = (fy0 / h).floor() as i32;
+                let k1 = ((fy1 - 0.001) / h).floor() as i32;
+                let k0 = k0.max(0);
+                let k1 = k1.max(k0);
+                for k in k0..=k1 {
+                    let band_start = k as f32 * h;
+                    let band_end = band_start + h;
+                    let mut f0 = fy0.max(band_start);
+                    if k == 0 && fy0 < 0.0 {
+                        f0 = fy0;
+                    }
+                    let f1 = fy1.min(band_end);
+                    if f1 - f0 <= 0.0 {
+                        continue;
+                    }
+                    let mut frag = bx.clone();
+                    frag.x += k as f32 * dx;
+                    frag.y = ctop + (f0 - band_start);
+                    frag.height = f1 - f0;
+                    // Clip: intersect with the band rect, then
+                    // shift with the fragment (a disjoint clip
+                    // drops the fragment — nothing visible).
+                    if let Some(clip) = bx.clip {
+                        let band_rect = [
+                            cx + k as f32 * dx - 1.0,
+                            ctop + band_start,
+                            spec.col_width + 2.0,
+                            h,
+                        ];
+                        let shifted = intersect_clip(clip, band_rect);
+                        if shifted[2] <= 0.0 || shifted[3] <= 0.0 {
+                            continue;
+                        }
+                        frag.clip = Some([
+                            shifted[0] + k as f32 * dx,
+                            shifted[1] - band_start,
+                            shifted[2],
+                            shifted[3],
+                        ]);
+                    }
+                    // Glyphs: keep the lines in this band, shift
+                    // them with the fragment (line tops quantized
+                    // — see `multicol_q`).
+                    if bx.text.is_some() {
+                        frag.glyphs = bx
+                            .glyphs
+                            .iter()
+                            .filter(|g| {
+                                let lt = Self::multicol_q(g.line_top - ctop);
+                                lt >= Self::multicol_q(f0) && lt < Self::multicol_q(f1)
+                            })
+                            .map(|g| {
+                                let mut g = *g;
+                                g.x += k as f32 * dx;
+                                g.y -= band_start;
+                                g.line_top -= band_start;
+                                g
+                            })
+                            .collect();
+                        if frag.glyphs.is_empty()
+                            && !bx.text.as_ref().is_some_and(|l| {
+                                l.control_width.is_some() || l.single_line
+                            })
+                        {
+                            // No visible text in this band: the
+                            // fragment carries nothing of its own
+                            // (any background belongs to the parent
+                            // box's fragment). Form controls are
+                            // exempt — an empty input still paints
+                            // its field.
+                            continue;
+                        }
+                    }
+                    // Sub-plan + sliced spans for this band.
+                    let frag_plan = self.multicol_subplan(bx, plan, f0, f1, ctop);
+                    if let Some(fp) = &frag_plan {
+                        frag.text = frag.text.as_ref().map(|leaf| {
+                            let mut leaf = leaf.clone();
+                            leaf.spans = slice_spans(
+                                &leaf.spans,
+                                fp.byte_start,
+                                fp.byte_end,
+                            );
+                            leaf
+                        });
+                    }
+                    out.push((frag, frag_plan.map(|fp| fp.plan)));
+                }
+                consumed.insert(i);
+            }
+            if !out.is_empty() {
+                frags.insert(*node, out);
+            }
+        }
+        if frags.is_empty() {
+            return (boxes, plans);
+        }
+        // Reassemble: the container box (patched to full width)
+        // followed by its fragments, in the subtree's old slot;
+        // everything else passes through untouched.
+        let mut out_boxes: Vec<LayoutBox> = Vec::with_capacity(boxes.len());
+        let mut out_plans: Vec<Option<LinePlan>> = Vec::with_capacity(plans.len());
+        for (i, (bx, plan)) in boxes.into_iter().zip(plans).enumerate() {
+            if consumed.contains(&i) {
+                continue;
+            }
+            if let Some(flist) = frags.remove(&bx.taffy) {
+                let mut cbx = bx.clone();
+                if let Some(spec) = self.multicol_specs.get(&bx.taffy) {
+                    cbx.width = spec.border_width;
+                }
+                out_boxes.push(cbx);
+                out_plans.push(plan);
+                for (fb, fp) in flist {
+                    out_boxes.push(fb);
+                    out_plans.push(fp);
+                }
+            } else {
+                out_boxes.push(bx);
+                out_plans.push(plan);
+            }
+        }
+        (out_boxes, out_plans)
+    }
+
+    /// The sub-plan of one text leaf for one band: the plan's
+    /// lines whose tops fall in the band's flow-y range, plus the
+    /// byte range those lines cover (for span slicing). Lines are
+    /// unbreakable and band boundaries never cut one (see
+    /// `multicol_balance`), so every line belongs to exactly one
+    /// band. `None` when the leaf's spans cannot be partitioned
+    /// (unbreakable — it sits whole in one band, spans intact).
+    fn multicol_subplan(
+        &self,
+        bx: &LayoutBox,
+        plan: &Option<LinePlan>,
+        f0: f32,
+        f1: f32,
+        ctop: f32,
+    ) -> Option<MulticolFragmentPlan> {
+        // A leaf with no plan is a plain-wrapping leaf:
+        // `plan_for_box` only plans the non-trivial cases
+        // (floats / atomics / overlong words). Force the same
+        // computation here — a zero-size float far above the
+        // page is inert (`float_edges` skips it: its bottom
+        // is below every line's top) but defeats the early
+        // return, so the returned lines are exactly the
+        // laid-out wrap. Without a plan the fragment's spans
+        // cannot be sliced and stay whole (the safe fallback
+        // — glyphs are still band-filtered).
+        let forced;
+        let plan = match plan.as_ref() {
+            Some(p) => p,
+            None => {
+                let leaf = bx.text.as_ref()?;
+                let (cx, cy, cw, _) = leaf_content_rect(bx, self.viewport);
+                forced = plan_leaf_lines(
+                    leaf,
+                    &bx.style,
+                    cx,
+                    cy,
+                    cw,
+                    &[(-10000.0, -10000.0, 0.0, 0.0, true)],
+                    self.viewport,
+                )?;
+                &forced
+            }
+        };
+        // Byte partition of the leaf's text by line: line i
+        // covers [start_i, start_{i+1}), the last line to the
+        // end of the text — the separating space belongs to the
+        // earlier line, so the fragments' spans concatenate
+        // back to the full text exactly.
+        let full_len: usize = bx
+            .text
+            .as_ref()
+            .map(|l| l.spans.iter().map(|s| s.text.len()).sum())
+            .unwrap_or(0);
+        let mut line_starts: Vec<usize> = Vec::with_capacity(plan.lines.len());
+        for line in &plan.lines {
+            let mut start = usize::MAX;
+            for item in &line.items {
+                let s = match item {
+                    LineItem::Text { start, .. } => *start,
+                    LineItem::Atomic { atomic, .. } => bx
+                        .text
+                        .as_ref()
+                        .and_then(|l| l.atomics.get(*atomic))
+                        .map(|a| a.offset)
+                        .unwrap_or(usize::MAX),
+                };
+                start = start.min(s);
+            }
+            line_starts.push(if start == usize::MAX {
+                line_starts.last().copied().unwrap_or(0)
+            } else {
+                start
+            });
+        }
+        let mut kept: Vec<PlannedLine> = Vec::new();
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        for (li, line) in plan.lines.iter().enumerate() {
+            let lt = Self::multicol_q(line.y - ctop);
+            if lt >= Self::multicol_q(f0) && lt < Self::multicol_q(f1) {
+                kept.push(line.clone());
+                if first.is_none() {
+                    first = Some(li);
+                }
+                last = Some(li);
+            }
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let first = first.unwrap();
+        let last = last.unwrap();
+        let byte_start = line_starts[first];
+        let byte_end = if last + 1 < line_starts.len() {
+            line_starts[last + 1]
+        } else {
+            full_len
+        };
+        let total_height: f32 = kept.iter().map(|l| l.height).sum();
+        Some(MulticolFragmentPlan {
+            plan: LinePlan {
+                lines: kept,
+                total_height,
+            },
+            byte_start,
+            byte_end,
+        })
+    }
+
     /// Re-collect `boxes` from the taffy tree, applying the retained
     /// scroll offsets and re-shaping glyphs at their final positions.
     /// Called after layout and after every `set_scroll_offset`.
@@ -2758,6 +3608,12 @@ impl LayoutTree {
                 bx.glyphs = shape_leaf(fs, bx, self.viewport, plan.as_ref());
             }
         }
+        // Multi-column fragmentation (multicol round): slice the
+        // shaped flow boxes into column bands; fragments carry
+        // sub-plans so the atomic synthesis below places their
+        // replaced items in the right column. A no-op when the
+        // tree holds no multicol containers.
+        let (mut boxes, plans) = self.fragment_multicol(boxes, plans);
         // Inline atomic boxes (Stage 26, compat round 2): one
         // `LayoutBox` per planned Atomic item, cloned from its text
         // leaf (same clip / transform / parent) with the atomic's
@@ -5828,6 +6684,81 @@ fn measure_text(
 
 // ---- line-box model (Stage 26, compat round 2) ----
 
+// ---- multi-column layout (multicol round) ----
+
+/// A multi-column container's fragmentation geometry: the
+/// column count / width / gap derived from its style and used
+/// content width, the balanced column height, and the original
+/// taffy dimensions the width/height overrides replace (restored
+/// when the columns go away or the container is rebuilt).
+/// Taffy does not do multicol natively, so Pluto fragments
+/// Pluto-side: the container's flow is laid out once at column
+/// width (see [`LayoutTree::apply_multicol_widths`]), the column
+/// height is balanced (see [`LayoutTree::multicol_balance`]),
+/// and [`LayoutTree::recollect`] slices the collected flow boxes
+/// into column bands (see `fragment_multicol`).
+#[derive(Debug, Clone)]
+struct MulticolSpec {
+    /// Original taffy width / height (restored on teardown).
+    orig_width: Dimension,
+    orig_height: Dimension,
+    /// Border-box width at full width (the width the container
+    /// box is patched back to when fragmented).
+    border_width: f32,
+    /// Column count, column content width, gap (px).
+    count: u16,
+    col_width: f32,
+    gap: f32,
+    /// Balanced content height (phase 2); `0.0` before phase 2
+    /// runs, or for an author-height container (whose column
+    /// height is the authored height instead — see
+    /// `apply_multicol_heights`).
+    balanced_height: f32,
+    /// Whether the container carries an author `height`: then
+    /// the column height is the authored content height and no
+    /// height override is set (content past N columns overflows
+    /// into extra columns to the right, per CSS).
+    author_height: bool,
+}
+
+/// One text leaf's share of one column band: the plan's lines
+/// in the band, plus the byte range those lines cover (for span
+/// slicing — see `multicol_subplan`).
+struct MulticolFragmentPlan {
+    plan: LinePlan,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+/// Slice a leaf's spans to the byte range `[start, end)` of its
+/// concatenated text. Span boundaries are char boundaries (the
+/// ranges come from the line-box plan's word starts), so slicing
+/// the strings is safe.
+fn slice_spans(spans: &[TextSpan], start: usize, end: usize) -> Vec<TextSpan> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    for span in spans {
+        let s0 = off;
+        let s1 = off + span.text.len();
+        off = s1;
+        if s1 <= start || s0 >= end {
+            continue;
+        }
+        let from = start.saturating_sub(s0);
+        let to = end.saturating_sub(s0).min(span.text.len());
+        if from >= to {
+            continue;
+        }
+        out.push(TextSpan {
+            text: span.text[from..to].to_string(),
+            color: span.color,
+            bold: span.bold,
+            dom: span.dom,
+        });
+    }
+    out
+}
+
 /// One line of a text leaf's line-box plan: the line's vertical
 /// span (page coordinates) and the items on it, in placement order.
 /// The plan is authoritative for glyph positions (see `shape_leaf`),
@@ -7991,6 +8922,13 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     style.clear = Clear::None;
     style.vertical_align = VerticalAlign::Baseline;
     style.overflow_wrap = OverflowWrap::Normal;
+    // Multi-column (multicol round): `column-count` /
+    // `column-width` / `column-gap` / `break-inside` are all
+    // non-inherited per CSS.
+    style.column_count = None;
+    style.column_width = None;
+    style.column_gap = None;
+    style.break_inside = BreakInside::Auto;
     style.content = None;
     // `list-style-type` is NOT reset: it inherits.
     style.grid_template_columns = Vec::new();
@@ -9569,11 +10507,15 @@ fn apply_decl(
                     .or(row);
                 if let (Some(r), Some(c)) = (row, col) {
                     style.grid_gap = (r, c);
+                    // `gap` sets `column-gap` too, and `column-gap`
+                    // is the multicol gutter as well as the grid one.
+                    style.column_gap = Some(c);
                 }
             }
             _ => {
                 if let Some(d) = dim_value(value, style.font_size, root_font_size, viewport) {
                     style.grid_gap = (d, d);
+                    style.column_gap = Some(d);
                 }
             }
         },
@@ -9585,6 +10527,113 @@ fn apply_decl(
         "column-gap" => {
             if let Some(d) = dim_value(value, style.font_size, root_font_size, viewport) {
                 style.grid_gap.1 = d;
+                style.column_gap = Some(d);
+            }
+        }
+        // Multi-column (multicol round): `column-count` /
+        // `column-width` / `columns` / `break-inside`. `column-rule`
+        // is parsed but not stored — rules between columns are
+        // paint work the round deliberately leaves out.
+        "column-count" => {
+            if let Value::Keyword(k) = value {
+                if k == "auto" {
+                    style.column_count = None;
+                }
+            } else if matches!(value, Value::Raw(_))
+                && let Some(n) = number_value(value)
+                && n.fract() == 0.0
+                && (1.0..=1000.0).contains(&n)
+            {
+                // A bare number only: `number_value` also
+                // claims Lengths, so a `190px` count must not
+                // land here (it is an invalid count, ignored).
+                style.column_count = Some(n as u16);
+            }
+        }
+        "column-width" => {
+            if let Value::Keyword(k) = value {
+                if k == "auto" {
+                    style.column_width = None;
+                }
+            } else if let Some(d) =
+                dim_value(value, style.font_size, root_font_size, viewport)
+            {
+                // A non-positive width is not a valid column width.
+                let px = resolve_dim(d, f32::INFINITY, viewport);
+                if px > 0.0 {
+                    style.column_width = Some(d);
+                }
+            }
+        }
+        "columns" => {
+            // Shorthand: `columns: <count> <width>` in either
+            // order; either side may be `auto`. A single typed
+            // value lands here directly; the two-token form
+            // arrives as `Raw` and is split per token. A token
+            // is a count only when it is a bare number — a
+            // length token (`190px`) is a width, even though
+            // `number_value` claims Lengths too.
+            if let Value::Keyword(k) = value {
+                if k == "auto" {
+                    style.column_count = None;
+                    style.column_width = None;
+                }
+            } else if let Value::Raw(raw) = value {
+                let mut autos = 0;
+                let mut set_count = false;
+                let mut set_width = false;
+                for tok in raw.split_whitespace() {
+                    let v = parse_value(tok);
+                    if let Value::Keyword(k) = &v {
+                        if k == "auto" {
+                            autos += 1;
+                        }
+                        continue;
+                    }
+                    if matches!(v, Value::Raw(_))
+                        && let Some(n) = number_value(&v)
+                        && n.fract() == 0.0
+                        && (1.0..=1000.0).contains(&n)
+                    {
+                        style.column_count = Some(n as u16);
+                        set_count = true;
+                    } else if let Some(d) =
+                        dim_value(&v, style.font_size, root_font_size, viewport)
+                        && resolve_dim(d, f32::INFINITY, viewport) > 0.0
+                    {
+                        style.column_width = Some(d);
+                        set_width = true;
+                    }
+                }
+                // `auto` tokens reset the side(s) the typed
+                // tokens left open.
+                if autos > 0 {
+                    if !set_count {
+                        style.column_count = None;
+                    }
+                    if !set_width {
+                        style.column_width = None;
+                    }
+                }
+            } else if matches!(value, Value::Raw(_))
+                && let Some(n) = number_value(value)
+                && n.fract() == 0.0
+                && (1.0..=1000.0).contains(&n)
+            {
+                style.column_count = Some(n as u16);
+            } else if let Some(d) =
+                dim_value(value, style.font_size, root_font_size, viewport)
+                && resolve_dim(d, f32::INFINITY, viewport) > 0.0
+            {
+                style.column_width = Some(d);
+            }
+        }
+        "break-inside" => {
+            if let Value::Keyword(k) = value {
+                style.break_inside = match k.as_str() {
+                    "avoid" | "avoid-column" => BreakInside::Avoid,
+                    _ => BreakInside::Auto,
+                };
             }
         }
         "grid-column" => {
@@ -15642,7 +16691,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Stage 26 remainder: multi-column layout is not built"]
     fn multicol_splits_content() {
         let dom = parse_html(
             r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
@@ -15650,20 +16698,338 @@ mod tests {
         let sheet = Stylesheet::parse(".cols { column-count: 2; width: 400px; }");
         let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
-        let at = |class: &str| {
-            let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
-        };
-        let _ = at;
-        // Content splits across two ~200px columns: some boxes sit
-        // in the second column (x >= 200).
-        let max_x = tree
+        let cols = find_by_class(&dom, root, "cols").unwrap();
+        let cols_box = tree
             .boxes
             .iter()
-            .filter(|b| b.dom.is_some())
-            .map(|b| b.x)
-            .fold(0.0f32, f32::max);
-        assert!(max_x >= 200.0, "second column exists, max x {}", max_x);
+            .find(|b| b.dom == Some(cols))
+            .expect("cols box");
+        let ps = find_all_by_tag(&dom, cols, "p");
+        assert_eq!(ps.len(), 4);
+        // Each <p> appears exactly once (no duplication), two per column.
+        let mut col1 = 0;
+        let mut col2 = 0;
+        for p in &ps {
+            let found: Vec<&LayoutBox> =
+                tree.boxes.iter().filter(|b| b.dom == Some(*p)).collect();
+            assert_eq!(found.len(), 1, "p appears once, got {}", found.len());
+            if found[0].x < cols_box.x + 100.0 {
+                col1 += 1;
+            } else {
+                col2 += 1;
+            }
+        }
+        assert_eq!((col1, col2), (2, 2), "two paragraphs per column");
+        // Balanced: the container is ~half the uncolumned height.
+        let plain =
+            LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+        let plain_box = plain
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(cols))
+            .expect("plain cols box");
+        assert!(
+            (cols_box.height - plain_box.height / 2.0).abs() < 2.0,
+            "balanced height {} vs uncolumned {}",
+            cols_box.height,
+            plain_box.height
+        );
+        // No text duplicated or dropped: each word once.
+        for word in ["one", "two", "three", "four"] {
+            let n = tree
+                .boxes
+                .iter()
+                .filter_map(|b| b.text.as_ref())
+                .flat_map(|t| t.spans.iter())
+                .filter(|s| s.text == word)
+                .count();
+            assert_eq!(n, 1, "word {word} appears {n} times");
+        }
+    }
+
+    #[test]
+    fn multicol_column_width_derives_count() {
+        // `column-width: 120px` in a 400px container (gap 1em =
+        // 16px): N = floor((400 + 16) / (120 + 16)) = 3 columns.
+        let dom = parse_html(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p><p>five</p><p>six</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(".cols { column-width: 120px; width: 400px; }");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = find_by_class(&dom, root, "cols").unwrap();
+        let cols_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(cols))
+            .expect("cols box");
+        // Column width (400 - 2*16) / 3, gutter 16.
+        let col_w = (400.0 - 2.0 * 16.0) / 3.0;
+        let dx = col_w + 16.0;
+        let ps = find_all_by_tag(&dom, cols, "p");
+        let mut per_col = [0; 3];
+        for p in &ps {
+            let found: Vec<&LayoutBox> =
+                tree.boxes.iter().filter(|b| b.dom == Some(*p)).collect();
+            assert_eq!(found.len(), 1, "p appears once");
+            let col = ((found[0].x - cols_box.x) / dx).round() as usize;
+            assert!(col < 3, "p in column {col}");
+            per_col[col] += 1;
+        }
+        assert_eq!(per_col, [2, 2, 2], "two paragraphs per column");
+    }
+
+    #[test]
+    fn multicol_column_gap_spaces_columns() {
+        let dom = parse_html(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
+        );
+        let sheet =
+            Stylesheet::parse(".cols { column-count: 2; column-gap: 20px; width: 400px; }");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = find_by_class(&dom, root, "cols").unwrap();
+        let cols_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(cols))
+            .expect("cols box");
+        // Column width (400 - 20) / 2 = 190, so the second
+        // column starts 210px right of the first.
+        let ps = find_all_by_tag(&dom, cols, "p");
+        let mut xs: Vec<f32> = ps
+            .iter()
+            .map(|p| {
+                tree.boxes
+                    .iter()
+                    .find(|b| b.dom == Some(*p))
+                    .expect("p box")
+                    .x
+            })
+            .collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!((xs[0] - cols_box.x).abs() < 1.0, "first column x {}", xs[0]);
+        assert!(
+            (xs[2] - (cols_box.x + 210.0)).abs() < 1.0,
+            "second column x {}, expected {}",
+            xs[2],
+            cols_box.x + 210.0
+        );
+    }
+
+    #[test]
+    fn multicol_columns_shorthand() {
+        let dom = parse_html(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(".cols { columns: 2 190px; width: 400px; }");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = find_by_class(&dom, root, "cols").unwrap();
+        let cols_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(cols))
+            .expect("cols box");
+        let ps = find_all_by_tag(&dom, cols, "p");
+        let mut col2 = 0;
+        for p in &ps {
+            let b = tree
+                .boxes
+                .iter()
+                .find(|b| b.dom == Some(*p))
+                .expect("p box");
+            if b.x > cols_box.x + 100.0 {
+                col2 += 1;
+            }
+        }
+        assert_eq!(col2, 2, "shorthand columns split 2/2");
+    }
+
+    #[test]
+    fn multicol_long_paragraph_splits_across_columns() {
+        let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima ";
+        let text = words.repeat(6);
+        let html = format!(r#"<div class="cols"><p>{text}</p></div>"#);
+        let dom = parse_html(&html);
+        let sheet = Stylesheet::parse(".cols { column-count: 2; width: 400px; }");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = find_by_class(&dom, root, "cols").unwrap();
+        let cols_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(cols))
+            .expect("cols box");
+        let plain =
+            LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+        // No text duplicated or dropped: the concatenated span
+        // text is identical to the uncolumned build. (Glyph
+        // counts legitimately differ: a space at a wrap point
+        // gets no glyph, and the two builds wrap differently.)
+        let span_text = |t: &LayoutTree| {
+            t.boxes
+                .iter()
+                .filter_map(|b| b.text.as_ref())
+                .flat_map(|l| l.spans.iter())
+                .map(|s| s.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(
+            span_text(&tree),
+            span_text(&plain),
+            "span text matches uncolumned"
+        );
+        // The paragraph's box and its text leaf each split into
+        // one fragment per column. (A text node's spans carry
+        // `dom: None`; the leaf is identified by its parent.)
+        let p = find_all_by_tag(&dom, cols, "p")[0];
+        let p_boxes: Vec<&LayoutBox> =
+            tree.boxes.iter().filter(|b| b.dom == Some(p)).collect();
+        assert_eq!(p_boxes.len(), 2, "p box fragments: {}", p_boxes.len());
+        let leaves: Vec<&LayoutBox> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.text.is_some() && b.parent == Some(p))
+            .collect();
+        assert_eq!(leaves.len(), 2, "leaf fragments: {}", leaves.len());
+        assert!(
+            leaves.iter().any(|b| b.x < cols_box.x + 100.0)
+                && leaves.iter().any(|b| b.x > cols_box.x + 100.0),
+            "leaf fragments sit in both columns"
+        );
+        // No line painted twice: the fragments' line tops, mapped
+        // back to flow coordinates (each column's page tops are
+        // shifted up by its band start), are disjoint, and their
+        // union is every line of the columned flow.
+        let dx = p_boxes[1].x - p_boxes[0].x;
+        let h = cols_box.height;
+        let flow_tops = |b: &LayoutBox| {
+            let col = ((b.x - cols_box.x) / dx).round().max(0.0);
+            let mut tops: Vec<f32> = b
+                .glyphs
+                .iter()
+                .map(|g| g.line_top + col * h)
+                .collect();
+            tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            tops.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+            tops
+        };
+        let tops0 = flow_tops(leaves[0]);
+        let tops1 = flow_tops(leaves[1]);
+        assert!(
+            tops0.iter().all(|t| tops1.iter().all(|u| (t - u).abs() >= 0.01)),
+            "flow line tops overlap across fragments: {tops0:?} vs {tops1:?}"
+        );
+        let expected_lines = ((leaves[0].height + leaves[1].height)
+            / leaves[0].text.as_ref().unwrap().line_height)
+            .round() as usize;
+        assert_eq!(
+            tops0.len() + tops1.len(),
+            expected_lines,
+            "every flow line present exactly once"
+        );
+        // Balanced height: the container is ~half the columned
+        // flow height (the <p> fragments' heights sum to the
+        // flow), rounded up to the next line boundary — never
+        // more than one line over half.
+        let flow_h: f32 = p_boxes.iter().map(|b| b.height).sum();
+        let lh = leaves[0].text.as_ref().unwrap().line_height;
+        assert!(
+            cols_box.height >= flow_h / 2.0 - 1.0
+                && cols_box.height <= flow_h / 2.0 + lh + 1.0,
+            "balanced height {} vs columned flow {}",
+            cols_box.height,
+            flow_h
+        );
+    }
+
+    #[test]
+    fn multicol_break_inside_avoid_keeps_block_whole() {
+        let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima ";
+        let keep_text = words.repeat(2);
+        let html = format!(
+            r#"<div class="cols"><p>one</p><div class="keep"><p>{keep_text}</p></div><p>two</p></div>"#
+        );
+        let dom = parse_html(&html);
+        let root = dom.root().unwrap();
+        let keep = find_by_class(&dom, root, "keep").unwrap();
+        let keep_p = find_all_by_tag(&dom, keep, "p")[0];
+        let leaf_fragments = |tree: &LayoutTree| {
+            tree.boxes
+                .iter()
+                .filter(|b| b.text.is_some() && b.parent == Some(keep_p))
+                .count()
+        };
+        // With `break-inside: avoid` the keep block's text stays
+        // in a single fragment (the block moves whole).
+        let sheet = Stylesheet::parse(
+            ".cols { column-count: 2; width: 400px; } .keep { break-inside: avoid; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let keep_boxes: Vec<&LayoutBox> =
+            tree.boxes.iter().filter(|b| b.dom == Some(keep)).collect();
+        assert_eq!(keep_boxes.len(), 1, "keep div appears once");
+        assert_eq!(
+            leaf_fragments(&tree),
+            1,
+            "keep text stays in one fragment"
+        );
+        // Without it, the same text splits across columns.
+        let sheet2 = Stylesheet::parse(".cols { column-count: 2; width: 400px; }");
+        let tree2 =
+            LayoutTree::build(&dom, &sheet2, 800.0, 600.0, Theme::Light).expect("layout builds");
+        assert_eq!(
+            leaf_fragments(&tree2),
+            2,
+            "without avoid the keep text splits"
+        );
+    }
+
+    #[test]
+    fn multicol_column_count_one_is_single_column() {
+        let dom = parse_html(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(".cols { column-count: 1; width: 400px; }");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = find_by_class(&dom, root, "cols").unwrap();
+        let cols_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(cols))
+            .expect("cols box");
+        let plain =
+            LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+        let plain_box = plain
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(cols))
+            .expect("plain cols box");
+        let ps = find_all_by_tag(&dom, cols, "p");
+        for p in &ps {
+            let b = tree
+                .boxes
+                .iter()
+                .find(|b| b.dom == Some(*p))
+                .expect("p box");
+            assert!(
+                (b.x - cols_box.x).abs() < 0.5,
+                "single column: p x {} vs cols x {}",
+                b.x,
+                cols_box.x
+            );
+        }
+        assert!(
+            (cols_box.height - plain_box.height).abs() < 1.0,
+            "count 1 keeps full height {} vs {}",
+            cols_box.height,
+            plain_box.height
+        );
     }
 
     #[test]

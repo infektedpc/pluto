@@ -1515,6 +1515,48 @@ down; pseudo `font-size` differences are a documented edge
 case (leaf font comes from the parent at flush time);
 markers use a 0.6em-per-char width estimate.
 
+**Multi-column layout — done 2026-11-30, verified in the
+sandbox, unpushed:** the last Stage 26 remainder
+(`multicol_splits_content` was deliberately ignored in
+compat round 2 — real fragmentation, not child-list
+splitting). Taffy 0.15 does no multicol, so this is
+Pluto-side fragmentation in `pluto-layout`, three phases
+around the line-box pass: **(1)** `apply_multicol_widths`
+(pins each `column-count` / `column-width` container to
+its column width, box-sizing-proof, restoring previous
+overrides first — `TaffyTree::style` panics on stale ids);
+**(2)** `apply_multicol_heights` (balances the flow into
+columns — smallest height whose band boundaries never cut
+a text line, an atomic, a float, or a `break-inside:
+avoid` box; a block's head/tail zones are solid so a
+fragment never holds zero content; an author `height`
+keeps its value and the content overflows into extra
+columns to the right) and pins the container's taffy
+height so ancestors shrink; **(3)** `fragment_multicol`
+in `recollect` (after glyph shaping, before atomic
+synthesis) slices each subtree box into one fragment per
+overlapped band, the container patched back to full
+width; fragments carry sub-plans so atomics land in their
+own column. `column-gap: normal` is 1em; count capped at
+64. Two traps the suite caught: **(a)** `plan_for_box`
+returns `None` for plain wrapping text (it only plans
+floats / atomics / overlong words) — the balance derives
+those lines arithmetically from the leaf height /
+`line_height`, and span slicing forces the same plan via
+`plan_leaf_lines` with an inert zero-size float far above
+the page. **(b)** Float noise: a line top of 191.99998
+vs a boundary of 192.0 put the line in different bands
+in balance vs fragmentation — all band comparisons now
+quantize to 0.01px (`multicol_q`). `column-count` only
+accepts bare numbers (`number_value` also claims
+Lengths, so `columns: 2 190px` used to resolve to count
+190). **Deliberately left out:** `column-rule` (parsed,
+not stored — paint work), `break-before` / `break-after:
+column`, `column-fill: auto` (only `balance`), nested
+multicol, borders on every fragment (should be first/last
+only), transforms inside multicol containers, scrolled
+inner containers in a multicol flow.
+
 **Corner fill-in + CI cookie fix — done 2026-11-29,
 verified in the sandbox, pushed with Stage 26:** **(a)
 Corners (Joel 2026-11-29 ~05:26: "yea just fill it in"):

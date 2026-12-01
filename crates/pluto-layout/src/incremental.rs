@@ -177,6 +177,13 @@ fn layout_properties_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.justify_items != new.justify_items
         || old.align_content != new.align_content
         || old.contain_layout != new.contain_layout
+        // Multicol round: a column change re-lays out (and
+        // re-fragments) — without these a `column-count` change
+        // would ride the PaintOnly path and never re-fragment.
+        || old.column_count != new.column_count
+        || old.column_width != new.column_width
+        || old.column_gap != new.column_gap
+        || old.break_inside != new.break_inside
 }
 
 /// Classify a computed-style change geometrically, by diffing the
@@ -1582,7 +1589,12 @@ impl LayoutTree {
         // same as the cold build — leaves whose planned height
         // differs from their natural height get a definite taffy
         // height and the layout re-runs before the re-collect.
+        // Multi-column (multicol round): same phase order as the
+        // cold build — widths before the line-box pass, heights
+        // after, fragmentation inside `recollect`.
+        self.apply_multicol_widths(viewport);
         self.apply_line_box_heights(viewport);
+        self.apply_multicol_heights(viewport);
         self.recollect();
         self.refresh_canvas_background(dom);
         self.debug_assert_matches_cold(dom, sheet, viewport, state);
