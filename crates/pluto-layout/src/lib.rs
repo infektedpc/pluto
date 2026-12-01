@@ -3487,6 +3487,59 @@ impl<'a, 't> Builder<'a, 't> {
         }
     }
 
+    /// Whether the current inline run continues after a
+    /// whitespace-only text node: scan the remaining siblings
+    /// in processing order. A later non-whitespace text node
+    /// or a `display: inline` (non-replaced) element adds a
+    /// span to this run, so the space is mid-run and kept; a
+    /// block-level element, a `<br>`, a replaced inline element
+    /// (img/svg/canvas/video/audio), an inline-block, or the
+    /// end of the children ends the run, so the space is
+    /// trailing and drops (CSS drops trailing whitespace at
+    /// line/block boundaries). Whitespace-only text nodes and
+    /// `display: none` elements are skipped — they neither
+    /// continue nor end the run. (A floated inline sibling is
+    /// treated as continuing here; in a block container it
+    /// actually flushes the run, so the space is kept but
+    /// invisible — an accepted approximation.)
+    fn inline_run_continues(
+        &self,
+        later: impl Iterator<Item = DomId>,
+        parent_style: &ComputedStyle,
+    ) -> bool {
+        for sib in later {
+            if let Some(text) = self.dom.text(sib) {
+                if process_text(text, parent_style.white_space).is_some() {
+                    return true;
+                }
+                continue;
+            }
+            let Some(tag) = self.dom.tag(sib) else {
+                continue;
+            };
+            if tag == "br" {
+                return false;
+            }
+            let style = self.style_for(sib, parent_style);
+            match style.display {
+                DisplayKind::None => continue,
+                DisplayKind::Inline => {
+                    if tag == "img"
+                        || is_svg_element(self.dom, sib)
+                        || is_canvas_element(self.dom, sib)
+                        || is_video_element(self.dom, sib)
+                        || is_audio_element(self.dom, sib)
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Build a block container's children: block-level children become
     /// taffy nodes; consecutive text nodes and inline elements merge
     /// into anonymous text leaves (one leaf per run of inline content
@@ -3527,7 +3580,8 @@ impl<'a, 't> Builder<'a, 't> {
             })
             .collect();
         children.sort_by_key(|(order, i, _)| (*order, *i));
-        for (_, _, child) in children {
+        for idx in 0..children.len() {
+            let (_, _, child) = children[idx];
             if let Some(text) = self.dom.text(child) {
                 if let Some(processed) =
                     process_text(text, parent_style.white_space)
@@ -3536,6 +3590,38 @@ impl<'a, 't> Builder<'a, 't> {
                     // — the text is a direct child of the block.
                     spans.push(TextSpan {
                         text: processed,
+                        color: parent_style.color,
+                        bold: parent_style.bold,
+                        dom: None,
+                    });
+                } else if !text.is_empty()
+                    && text.trim().is_empty()
+                    && !spans.is_empty()
+                    && self.inline_run_continues(
+                        children[idx + 1..].iter().map(|(_, _, c)| *c),
+                        parent_style,
+                    )
+                {
+                    // Inter-inline whitespace (video, 2026-11-30):
+                    // a whitespace-only node between two inline
+                    // runs collapses to ONE space under
+                    // `white-space: normal` — it is not dropped.
+                    // `process_text` returns None for it (its
+                    // spaces collapse away at line boundaries),
+                    // so re-add the single space here, mid-run
+                    // only: a leading whitespace-only node (spans
+                    // empty) stays dropped, and so does a
+                    // trailing one — the run must continue after
+                    // it (`inline_run_continues`), or the space
+                    // would paint as a phantom glyph (the
+                    // whitespace before a `<script>` or before
+                    // `</body>` added two such glyphs to every
+                    // worker test page). Without this, "things" +
+                    // " " + "you" in separate spans paints as
+                    // "thingsyou", and footer links run together
+                    // with no space.
+                    spans.push(TextSpan {
+                        text: " ".to_string(),
                         color: parent_style.color,
                         bold: parent_style.bold,
                         dom: None,
@@ -3733,7 +3819,8 @@ impl<'a, 't> Builder<'a, 't> {
             }
             return;
         }
-        for &child in self.dom.children(id) {
+        let kids: Vec<DomId> = self.dom.children(id).to_vec();
+        for (idx, &child) in kids.iter().enumerate() {
             if let Some(text) = self.dom.text(child) {
                 if let Some(processed) = process_text(text, style.white_space) {
                     // `id` is the inline element being appended, so
@@ -3743,6 +3830,25 @@ impl<'a, 't> Builder<'a, 't> {
                     // for its own text).
                     spans.push(TextSpan {
                         text: processed,
+                        color: style.color,
+                        bold: style.bold,
+                        dom: Some(id),
+                    });
+                } else if !text.is_empty()
+                    && text.trim().is_empty()
+                    && !spans.is_empty()
+                    && self.inline_run_continues(
+                        kids[idx + 1..].iter().copied(),
+                        style,
+                    )
+                {
+                    // Inter-inline whitespace (video, 2026-11-30):
+                    // same single-space rule as the block
+                    // collector above — a whitespace-only node
+                    // between two inline runs is one space, not
+                    // nothing; a trailing one drops.
+                    spans.push(TextSpan {
+                        text: " ".to_string(),
                         color: style.color,
                         bold: style.bold,
                         dom: Some(id),
@@ -6588,6 +6694,140 @@ fn resolve_calc_vars(
     }
 }
 
+/// Parse the non-URL parts of a `background` shorthand
+/// (`background: url(...) <position> [/ <size>] <repeat>`).
+/// The shorthand used to keep only the URL and silently drop
+/// the position and repeat — so a sprite offset like `0 -261px`
+/// painted from the sprite's top: google.com's search buttons
+/// showed the wordmark instead of the button strip. Tokens are
+/// classified independently of order (`url(...)` tokens are
+/// skipped, anything unrecognised — e.g. a colour — is
+/// ignored). A shorthand resets the position, repeat and size
+/// it does not name to their initial values, like the
+/// longhands it replaces.
+fn parse_background_shorthand_rest(
+    raw: &str,
+    style: &mut ComputedStyle,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) {
+    let font_size = style.font_size;
+    let parse_pos = |tok: &str, axis_is_x: bool| -> Option<BackgroundPosition> {
+        match tok {
+            "left" if axis_is_x => Some(BackgroundPosition::Start),
+            "top" if !axis_is_x => Some(BackgroundPosition::Start),
+            "center" => Some(BackgroundPosition::Center),
+            "right" if axis_is_x => Some(BackgroundPosition::End),
+            "bottom" if !axis_is_x => Some(BackgroundPosition::End),
+            _ => dim_value(&parse_value(tok), font_size, root_font_size, viewport)
+                .map(BackgroundPosition::Length),
+        }
+    };
+    // Split on whitespace and on `/` (the position/size
+    // separator); `url(...)` never contains either.
+    let mut pos_tokens: Vec<&str> = Vec::new();
+    let mut repeat_tokens: Vec<&str> = Vec::new();
+    let mut size_tokens: Vec<&str> = Vec::new();
+    let mut after_slash = false;
+    for part in raw.split_whitespace() {
+        if part.starts_with("url(") || part.starts_with("URL(") {
+            continue;
+        }
+        let pieces: Vec<&str> = if part.contains('/') {
+            part.split('/').collect()
+        } else {
+            vec![part]
+        };
+        for (i, piece) in pieces.iter().enumerate() {
+            if i > 0 {
+                after_slash = true;
+            }
+            if piece.is_empty() {
+                continue;
+            }
+            if after_slash {
+                // The repeat keyword may follow the size
+                // (`center / cover no-repeat`) — it is still a
+                // repeat token, not a second size dimension.
+                match *piece {
+                    "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space"
+                    | "round" => repeat_tokens.push(piece),
+                    _ => size_tokens.push(piece),
+                }
+            } else {
+                match *piece {
+                    "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space"
+                    | "round" => repeat_tokens.push(piece),
+                    _ => pos_tokens.push(piece),
+                }
+            }
+        }
+    }
+    // Position: one token sets x (y centres), unless it is a
+    // vertical keyword — then it is y (x centres). Two tokens
+    // set x then y. None at all resets to the initial 0 0.
+    let (x, y) = match pos_tokens.as_slice() {
+        [] => (BackgroundPosition::Start, BackgroundPosition::Start),
+        [first] => match parse_pos(first, true) {
+            Some(x) => (x, BackgroundPosition::Center),
+            None => (
+                BackgroundPosition::Center,
+                parse_pos(first, false).unwrap_or(BackgroundPosition::Center),
+            ),
+        },
+        [first, second, ..] => match parse_pos(first, true) {
+            Some(x) => (
+                x,
+                parse_pos(second, false).unwrap_or(BackgroundPosition::Center),
+            ),
+            None => (
+                BackgroundPosition::Center,
+                parse_pos(first, false).unwrap_or(BackgroundPosition::Center),
+            ),
+        },
+    };
+    style.background_position = (x, y);
+    // Repeat: one keyword, or two `repeat`/`no-repeat` axes.
+    // Anything unmodelled (`space`/`round`) leaves the initial.
+    match repeat_tokens.as_slice() {
+        ["repeat"] => style.background_repeat = BackgroundRepeat::Repeat,
+        ["no-repeat"] => style.background_repeat = BackgroundRepeat::NoRepeat,
+        ["repeat-x"] => style.background_repeat = BackgroundRepeat::RepeatX,
+        ["repeat-y"] => style.background_repeat = BackgroundRepeat::RepeatY,
+        [a, b] => {
+            let axis = |tok: &str| match tok {
+                "repeat" => Some(true),
+                "no-repeat" => Some(false),
+                _ => None,
+            };
+            if let (Some(x), Some(y)) = (axis(a), axis(b)) {
+                style.background_repeat = BackgroundRepeat::RepeatXY(x, y);
+            }
+        }
+        [] => style.background_repeat = BackgroundRepeat::Repeat,
+        _ => {}
+    }
+    // Size (only after `/`): `cover` / `contain` / lengths.
+    if !size_tokens.is_empty() {
+        style.background_size = match size_tokens.as_slice() {
+            ["cover"] => BackgroundSize::Cover,
+            ["contain"] => BackgroundSize::Contain,
+            [first, second, ..] => {
+                let w = dim_value(&parse_value(first), font_size, root_font_size, viewport);
+                let h = dim_value(&parse_value(second), font_size, root_font_size, viewport);
+                BackgroundSize::Lengths(w, h)
+            }
+            [first] => {
+                let w = dim_value(&parse_value(first), font_size, root_font_size, viewport);
+                BackgroundSize::Lengths(w, None)
+            }
+            _ => BackgroundSize::Auto,
+        };
+    } else {
+        style.background_size = BackgroundSize::Auto;
+    }
+}
+
 fn apply_decl(
     style: &mut ComputedStyle,
     property: &str,
@@ -6866,6 +7106,10 @@ fn apply_decl(
                 if let Some(url) = pluto_css::extract_css_urls(raw).into_iter().next() {
                     style.background_image = Some(url);
                     style.background_gradient = None;
+                    // The rest of the shorthand (position /
+                    // size / repeat) used to be dropped — see
+                    // `parse_background_shorthand_rest`.
+                    parse_background_shorthand_rest(raw, style, root_font_size, viewport);
                 }
             }
             _ => {}
@@ -9094,6 +9338,66 @@ mod tests {
     }
 
     #[test]
+    fn background_shorthand_keeps_position_and_repeat() {
+        // google.com's search buttons: `background: url(...) 0
+        // -261px repeat-x` used to keep only the URL — the sprite
+        // offset and repeat were silently dropped, so the buttons
+        // showed the sprite's top (the wordmark) instead of the
+        // button strip at y=261.
+        let html = "<html><body><input class=\"lsb\"></body></html>";
+        let dom = parse_html(html);
+        let styles = styles_for(
+            html,
+            ".lsb { background: url(images/nav_logo229.png) 0 -261px repeat-x; }",
+            (1024.0, 768.0),
+        );
+        let input = dom
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| dom.tag(id) == Some("input"))
+            .expect("input exists");
+        let style = styles.get(&input).expect("input has a style");
+        assert_eq!(
+            style.background_image.as_deref(),
+            Some("images/nav_logo229.png")
+        );
+        assert_eq!(
+            style.background_position,
+            (
+                BackgroundPosition::Length(Dim::Px(0.0)),
+                BackgroundPosition::Length(Dim::Px(-261.0))
+            )
+        );
+        assert_eq!(style.background_repeat, BackgroundRepeat::RepeatX);
+        // Keyword position + size + repeat, and the shorthand
+        // resetting a position it does not name.
+        let styles = styles_for(
+            html,
+            ".lsb { background: url(x.png) center / cover no-repeat; }",
+            (1024.0, 768.0),
+        );
+        let style = styles.get(&input).expect("input has a style");
+        assert_eq!(
+            style.background_position,
+            (BackgroundPosition::Center, BackgroundPosition::Center)
+        );
+        assert_eq!(style.background_size, BackgroundSize::Cover);
+        assert_eq!(style.background_repeat, BackgroundRepeat::NoRepeat);
+        let styles = styles_for(
+            html,
+            ".lsb { background-position: center; background: url(x.png) repeat-x; }",
+            (1024.0, 768.0),
+        );
+        let style = styles.get(&input).expect("input has a style");
+        assert_eq!(
+            style.background_position,
+            (BackgroundPosition::Start, BackgroundPosition::Start),
+            "a shorthand resets a position it does not name"
+        );
+        assert_eq!(style.background_repeat, BackgroundRepeat::RepeatX);
+    }
+
+    #[test]
     fn example_com_layout() {
         let dom = parse_html(EXAMPLE_COM);
         let tree = example_tree();
@@ -9165,6 +9469,58 @@ mod tests {
 
         assert!(tree.content_height() > 200.0);
         assert!(tree.content_height() < 768.0);
+    }
+
+    #[test]
+    fn inter_inline_whitespace_is_one_space_not_nothing() {
+        // Facebook on-box (video, 2026-11-30): "Explore the
+        // thingsyou love." and footer links running together
+        // ("English (US)Español...") — a whitespace-only text
+        // node between two inline elements was dropped entirely
+        // by `process_text`, so the words ran together. Under
+        // `white-space: normal` it collapses to ONE space.
+        // Leading whitespace and whitespace between blocks must
+        // still drop (no leading space, no blank leaf).
+        let dom = parse_html(
+            r#"<p><span>things</span> <span>you</span></p><div><a>English (US)</a> <a>Español</a></div><p> <span>hi</span></p><div><p>one</p> <p>two</p></div><p><span>a</span> <span>b</span> </p><p><span>c</span> <span>d</span><script>var x=1;</script> </p>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let texts: Vec<String> = tree
+            .boxes
+            .iter()
+            .filter_map(|b| b.text.as_ref())
+            .map(|t| t.spans.iter().map(|s| s.text.clone()).collect::<String>())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("things you")),
+            "spans separated by one space, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("English (US) Español")),
+            "footer links separated by one space, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "hi"),
+            "leading whitespace stays dropped, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.trim().is_empty()),
+            "no whitespace-only leaf between blocks, got {texts:?}"
+        );
+        // Trailing whitespace drops: the space after the last
+        // span (and the one before a display:none <script>)
+        // must not add a phantom glyph — the worker counter
+        // test's page has exactly this shape and counts glyphs.
+        assert!(
+            texts.iter().any(|t| t == "a b"),
+            "trailing space after the last span drops, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "c d"),
+            "space before a display:none script drops, got {texts:?}"
+        );
     }
 
     #[test]

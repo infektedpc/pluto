@@ -1708,6 +1708,137 @@ supersedes fade). **Not in this round:** per-tab glow state
 (the fade is shell-level for the active tab only), and the
 mockup's Replay/speed/Compare controls (mock-only).
 
+**On-box fixes round 2 — done 2026-11-30, verified in the
+sandbox, NOT yet pushed:** Joel pulled head `ac0f4595` and
+reported the Google wordmark painting twice, the glow still
+not working right, Facebook still wrong, and the rounded
+see-through window corners still there.
+
+- **Google double logo — PROVEN + FIXED.** The mirror's
+homepage has one `<img id="hplogo">`, but the search buttons
+carry `background: url(images/nav_logo229.png) 0 -261px
+repeat-x` — a sprite whose button strip sits at y=261. The
+`"background"` shorthand handler in `pluto-layout` extracted
+only the URL and silently dropped the position and repeat, so
+both buttons tiled the sprite from (0,0) — the wordmark —
+instead of the y=261 strip. New
+`parse_background_shorthand_rest` parses the shorthand's
+rest (position, `/` size, repeat, order-independent, with
+shorthand reset semantics); the paint side
+(`background_tiles`) was already correct. Probe-verified on
+the mirror: sprite tiles now sit at y=102 (= button y 363
+minus 261), clipped to the button boxes. The footer's
+`© 2026 - Privacy - Terms` spacing is the page's own text,
+not a Pluto bug. Test:
+`background_shorthand_keeps_position_and_repeat`.
+- **Glow never traced a load in broker mode — PROVEN +
+FIXED.** The glow wiring (progress → arc, fade on commit /
+crash / failure) is correct, but `FetchSource::Broker`
+fetched the whole response first and reported progress once
+at 100% — on-box Pluto runs broker mode, so progress jumped
+`None` → ~100% in one event and the glow could only ever
+flash after the load. `BrokerHandle::fetch` is now
+`fetch_with_progress`, reporting `(0, total)` on headers
+and per chunk, mirroring `ResourceLoader`. Test:
+`broker_handle_fetch_with_progress_reports_per_chunk`.
+**Correction (video, 2026-11-30): the broker fix was NOT
+the reason the glow never painted.** Joel's 48 s video
+shows google.com mid-load with the status bar reading
+"Loading… 87324 / 29624 bytes" — progress WAS reaching
+the shell (status bar and glow read the same
+`tab.progress`) — and still no glow. The real paint
+blocker: an iced `Frame` clips everything outside its own
+rectangle, and the ring is drawn 3px outside a frame
+exactly the canvas's size, so the whole ring, halo, and
+comet dot were clipped away. `draw` now builds the frame
+with `Frame::with_bounds` and the clip expanded by
+`GLOW_CLIP_MARGIN` (8px) on every side. Test:
+`glow_frame_bounds_expands_past_the_ring`. The video also
+shows received bytes exceeding the total (87324 / 29624 —
+the aggregate counts chunked resources' bytes with no
+total to match); `load_fraction` already clamps that to
+1.0, so it was never the paint bug.
+- **Address-bar hover + focus (Joel, 2026-11-30):** hover
+goes darker grey → light grey; blue is load-only, so
+focus is neutral too. The theme default failed both: on
+hover it kept the idle background and only turned the
+border accent blue; on focus it drew a 2px accent border
+with a 2px offset ring (the cyan outline in the video
+while typing). `small_text_input_style` now overrides
+both states: the theme's own hover surface
+(`component.hover`) for the background, the neutral
+divider for the border, and no offset ring on focus.
+Test: `address_bar_hover_lightens_and_focus_is_neutral`.
+- **Inter-inline whitespace — PROVEN + FIXED.** The video
+shows "Explore the thingsyou love." and footer links
+running together with no spaces. Cause: `process_text`
+drops whitespace-only nodes entirely under
+`white-space: normal`, so the space between two inline
+elements (separate spans, separate `<a>` links) vanished.
+Both inline collectors now re-add the single space
+mid-run (leading whitespace and whitespace between blocks
+still drop). Test:
+`inter_inline_whitespace_is_one_space_not_nothing`.
+- **Rounded see-through corners — PROVEN + FIXED (CSD path);
+on-box cause now identified as KWin's frame.** The
+init-time `sharp_corners = true` never survived the first
+resize: the pinned libcosmic's `WindowMaximized` arm
+(`cosmic.rs`, `#[cfg(not(wayland_platform))]`) sets
+`sharp_corners = maximized` on every X11 resize — the
+`WindowResize` arm returns an `is_maximized` task, so a
+floating window is re-rounded at startup. (The 2026-11-29
+comment claiming the arm was compiled out on X11 had it
+backwards.) `WindowResized` now re-asserts the flag
+immediately and again via a 100 ms delayed
+`SharpCornersReassert` task, landing after libcosmic's
+round-trip. Tests: `init_sets_sharp_window_corners`,
+`resize_reasserts_sharp_window_corners`. **But the video
+(2026-11-30) logs "[pluto] window decorations:
+server-side (window manager)" — KWin draws the frame, not
+libcosmic CSD — and every window in the recording (Dolphin,
+Konsole, Firefox) has the same slightly rounded
+see-through corners. `sharp_corners` only shapes
+libcosmic's CSD outer container; under SSD it cannot
+square KWin's frame corners. The re-assert fix is correct
+for the CSD path (and for `--csd`) and keeps the app's
+inner container square, but it is unlikely to change what
+Joel sees on his box: the on-box check is to compare
+Pluto's corners with any other window — if they match,
+they are KWin's, not Pluto's.**
+- **Facebook re-probe — button still broken, black squares
+NOT in the page.** Three runs of the Round 0 mirror agree
+exactly: email 495,127 186x38, password 495,203 76x38
+(the placeholder fix holds — the field went from a 4px
+sliver to placeholder width), the "Log in" span 0x0, no
+`<img>` tags, and no dark item anywhere in the display
+list — same for google.com (no dark FillRect). The black
+squares at the page's left edge are therefore NOT page
+content; by position they sit in the shell's left tab-rail
+column (tab chips / "+" chip), but the chip styles use
+theme colors with a letter fallback and no code defect was
+found there — the cause stays unproven and needs an on-box
+pixel check. The button's ancestors could not be walked in
+the probe (`parentElement` is unimplemented in Pluto's DOM
+bindings; `getComputedStyle` exposes none of the background
+properties), so the narrow-button cause is still unproven.
+Geometry differs from the previous round's probe (email was
+692,217 there) — the page's layout depends on load timing,
+which is itself the finding. **Video correction
+(2026-11-30, 48 s Pluto recording): the password field is
+NOT full-width on-box — it is placeholder-width (~76px)
+next to the 186px email field, and the "Log in" button is
+still ~36px and cramped. The email field only looks
+full-width because its placeholder ("Email or mobile
+number") is long; the controls size to content instead of
+stretching to the card. That stretch failure is the open
+item, narrowed to the 36-wide intermediate div choking
+the label/button chain (likely a flex `align-items:center`
+ancestor making children shrink-to-fit) — still unproven.
+The video also proves the headline words stack and
+collide vertically, the hero images are still missing
+(left column empty white), and the first paint is
+unstyled (plain text dump) before the late sheet lands.**
+
 ### Milestone 10: Security Hardening, Extensions & Browser Polish
 
 Goal: prepare Pluto for daily-driver usage with strict web security,

@@ -11165,6 +11165,7 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+
     /// M4: a throwing script does not kill later scripts or the
     /// loop — the script after the throw runs, and a timer set by
     /// it still fires.

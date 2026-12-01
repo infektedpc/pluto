@@ -33,20 +33,40 @@
 //!   the old bar's behaviour — because the mockup has no
 //!   indeterminate state.
 //!
+//! The frame clip (video-proven 2026-11-30): an iced `Frame`
+//! clips everything outside its own rectangle, and the ring is
+//! drawn 3px outside the canvas — so a frame exactly the
+//! canvas's size clips the whole ring away and the glow never
+//! paints. `draw` therefore builds the frame with
+//! `Frame::with_bounds` and the clip expanded by
+//! [`GLOW_CLIP_MARGIN`] on every side (the documented escape
+//! hatch for drawing outside a frame). The canvas widget itself
+//! does not clip; only the frame does.
+//!
 //! The drawing lives in a `canvas` under the text input in a
 //! `stack` (see `view`): the canvas is BELOW the input, so it
 //! never intercepts clicks, typing, or the I-beam cursor, and
 //! the stack is always present — never added or removed with the
 //! load — so the input keeps its widget-tree state (focus,
-//! cursor) when the glow appears or fades.
+//! cursor) when the glow appears or fades. (An earlier version
+//! of this doc claimed the canvas "does not clip to its bounds,
+//! so the ring 3px outside the input still renders" — wrong:
+//! the WIDGET does not clip, but the `Frame` does, and the ring
+//! was clipped away. See `draw`.)
 
 use cosmic::iced::core::mouse;
-use cosmic::iced::core::{Color, Point, Rectangle};
+use cosmic::iced::core::{Color, Point, Rectangle, Size};
 use cosmic::iced::widget::canvas::{self, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
 
 /// The ring sits this far outside the address bar's outline
 /// (mockup: `inset: -3px`).
 pub const GLOW_OUTSET: f32 = 3.0;
+/// How far past the ring the frame's clip extends: the 7px halo
+/// reaches 6.5px past the bar's outline and the comet dot 6px,
+/// so 8px covers both with margin. (The frame MUST be this big:
+/// see `draw` — a frame exactly the canvas's size clips the
+/// whole ring away.)
+pub const GLOW_CLIP_MARGIN: f32 = 8.0;
 /// The core stroke width (mockup: 2px ring).
 pub const GLOW_WIDTH: f32 = 2.0;
 /// The full-outline flash at 100% holds this long before the
@@ -196,6 +216,22 @@ fn push_arc(pts: &mut Vec<Point>, center: Point, radius: f32, start_deg: f32, en
     }
 }
 
+/// The frame's clip bounds for a canvas of `bounds`: the canvas
+/// itself, expanded by [`GLOW_CLIP_MARGIN`] on every side so the
+/// ring, halo, and comet dot (all drawn outside the bar's
+/// outline) survive the frame's clip. The origin is negative —
+/// the drawing coordinates are unchanged (the ring is still
+/// drawn at -[`GLOW_OUTSET`] .. width + [`GLOW_OUTSET`]); only
+/// the clip rectangle grows.
+pub fn glow_frame_bounds(bounds: Rectangle) -> Rectangle {
+    Rectangle::new(
+        Point::new(-GLOW_CLIP_MARGIN, -GLOW_CLIP_MARGIN),
+        Size::new(
+            bounds.width + 2.0 * GLOW_CLIP_MARGIN,
+            bounds.height + 2.0 * GLOW_CLIP_MARGIN,
+        ),
+    )
+}
 /// The total length of a polyline.
 pub fn polyline_length(points: &[Point]) -> f32 {
     points
@@ -336,7 +372,17 @@ impl<Message> canvas::Program<Message, cosmic::Theme, cosmic::iced::Renderer> fo
         if self.alpha <= 0.0 || self.fraction <= 0.0 || bounds.width < 1.0 || bounds.height < 1.0 {
             return Vec::new();
         }
-        let mut frame = Frame::new(renderer, bounds.size());
+        // The frame's clip is the bug that hid the glow on-box
+        // (video, 2026-11-30): `Frame::new` clips everything
+        // outside its own rectangle, and the ring is drawn 3px
+        // outside the canvas on every side — so the whole ring,
+        // halo, and comet dot were clipped away and the glow
+        // never painted during a load, even though progress
+        // reached the shell (the status bar showed it). The
+        // canvas widget itself does not clip; the FRAME does.
+        // `with_bounds` with the clip expanded past the ring is
+        // the documented escape hatch for exactly this.
+        let mut frame = Frame::with_bounds(renderer, glow_frame_bounds(bounds));
         let points = rounded_rect_outline(
             -GLOW_OUTSET,
             -GLOW_OUTSET,
@@ -440,6 +486,28 @@ mod tests {
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn glow_frame_bounds_expands_past_the_ring() {
+        // The clip fix (video, 2026-11-30): the ring is drawn
+        // from -GLOW_OUTSET to width + GLOW_OUTSET, the 7px halo
+        // reaches 6.5px past the bar's outline, and the comet dot
+        // 6px — so the clip must extend past all of them on every
+        // side, or the frame clips the glow away entirely.
+        let bounds = Rectangle::new(Point::new(100.0, 50.0), Size::new(800.0, 40.0));
+        let clip = glow_frame_bounds(bounds);
+        // The clip is in the frame's local space (origin at the
+        // canvas's top-left), so it starts at -margin.
+        assert!(approx(clip.x, -GLOW_CLIP_MARGIN));
+        assert!(approx(clip.y, -GLOW_CLIP_MARGIN));
+        assert!(approx(clip.width, 800.0 + 2.0 * GLOW_CLIP_MARGIN));
+        assert!(approx(clip.height, 40.0 + 2.0 * GLOW_CLIP_MARGIN));
+        // The ring's outermost reach (halo edge, 6.5px past the
+        // outline) sits inside the clip on every side.
+        assert!(clip.x < -GLOW_OUTSET - 3.5 && clip.y < -GLOW_OUTSET - 3.5);
+        assert!(clip.x + clip.width > 800.0 + GLOW_OUTSET + 3.5);
+        assert!(clip.y + clip.height > 40.0 + GLOW_OUTSET + 3.5);
     }
 
     #[test]

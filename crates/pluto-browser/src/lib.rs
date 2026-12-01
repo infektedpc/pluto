@@ -976,6 +976,15 @@ pub enum Message {
     /// window size — distinct from `ViewportResized`, which is
     /// the page area only.
     WindowResized(f32, f32),
+    /// Re-assert square window corners after a resize (corner
+    /// fix, 2026-11-30): libcosmic's `WindowMaximized` arm
+    /// overwrites `sharp_corners` with the maximized flag on
+    /// every X11 resize, so the flag set in `init` never
+    /// survives the first resize. This message is sent by a
+    /// short delayed task from `WindowResized`, landing after
+    /// libcosmic's `is_maximized` round-trip has overwritten
+    /// the flag, and sets it back.
+    SharpCornersReassert,
     /// The DevTools panel's bottom-edge drag started (Stage 21):
     /// a height resize is in progress until `DevToolsResizeEnd`
     /// or `DevToolsPointerReleased`.
@@ -4107,20 +4116,46 @@ fn small_text_input_style() -> cosmic::theme::TextInput {
             appearance
         }),
         hovered: Box::new(move |theme| {
+            // Address-bar hover (Joel, 2026-11-30): the bar goes
+            // from its darker idle grey to a LIGHT grey on hover.
+            // The theme default does not do this — it keeps the
+            // idle background and only turns the BORDER accent
+            // blue — so override both: the theme's hover surface
+            // (`component.hover`, the sanctioned hover grey) for
+            // the background, and the neutral divider for the
+            // border. No blue anywhere on hover: blue is
+            // load-only (the glow).
+            let component = &theme.current_container().component;
             let mut appearance: Appearance =
                 <cosmic::Theme as cosmic::widget::text_input::StyleSheet>::hovered(
                     theme,
                     &cosmic::theme::TextInput::Default,
                 );
+            appearance.background = cosmic::iced::core::Background::Color(
+                cosmic::iced::core::Color::from(component.hover),
+            );
+            appearance.border_color = cosmic::iced::core::Color::from(component.divider);
             appearance.border_radius = radius;
             appearance
         }),
         focused: Box::new(move |theme| {
+            // Address-bar focus (Joel, 2026-11-30): NO blue on
+            // focus either — the theme default draws a 2px accent
+            // border with a 2px offset (the cyan outline Joel saw
+            // in the video while typing). Neutral treatment
+            // instead: the same light-grey hover background, a
+            // neutral divider border, and no offset ring.
+            let component = &theme.current_container().component;
             let mut appearance: Appearance =
                 <cosmic::Theme as cosmic::widget::text_input::StyleSheet>::focused(
                     theme,
                     &cosmic::theme::TextInput::Default,
                 );
+            appearance.background = cosmic::iced::core::Background::Color(
+                cosmic::iced::core::Color::from(component.hover),
+            );
+            appearance.border_color = cosmic::iced::core::Color::from(component.divider);
+            appearance.border_offset = None;
             appearance.border_radius = radius;
             appearance
         }),
@@ -4905,16 +4940,22 @@ impl Application for PlutoBrowser {
         // it only when libcosmic is drawing the frame itself.
         core.window.show_headerbar = use_client_decorations;
         core.window.header_title = "Pluto ~ The far out browser".to_string();
-        // Corner fill-in (2026-11-29): the window's outer frame had
-        // rounded corners on-box — libcosmic's view_main draws the
-        // outer container with window_corner_radius = radius_s + 4
-        // unless `core.window.sharp_corners` is set, and the
-        // headerbar's corners follow the same flag. Square them off,
-        // like the progress bar: the frame is Pluto's own drawing,
-        // not the window manager's. In this build the flag sticks:
-        // the WindowMaximized arm that would reset it is compiled
-        // out under wayland_platform, and WindowState never fires
-        // on X11.
+        // Corner fill-in (2026-11-29, reworked 2026-11-30): the
+        // window's outer frame had rounded corners on-box —
+        // libcosmic's view_main draws the outer container with
+        // window_corner_radius = radius_s + 4 unless
+        // `core.window.sharp_corners` is set, and the headerbar's
+        // corners follow the same flag. Square them off, like the
+        // progress bar: the frame is Pluto's own drawing, not the
+        // window manager's. NOTE the init-time set alone does NOT
+        // stick: the pinned libcosmic's `WindowMaximized` arm
+        // (cosmic.rs, `#[cfg(not(wayland_platform))]`) sets
+        // `sharp_corners = maximized` on every X11 resize — the
+        // `WindowResize` arm returns an `is_maximized` task, so
+        // the first resize overwrites the flag to false for a
+        // floating window. `WindowResized` re-asserts it (see
+        // `SharpCornersReassert`); the earlier comment claiming
+        // the arm was compiled out on X11 had it backwards.
         core.window.sharp_corners = true;
         // Settings round (2026-11-28): the preferences load
         // once here and feed the whole shell — the homepage is
@@ -6950,6 +6991,28 @@ impl Application for PlutoBrowser {
                 if width >= 1.0 && height >= 1.0 {
                     self.window_size = (width, height);
                 }
+                // Corner fix (2026-11-30): a resize is exactly
+                // when libcosmic overwrites `sharp_corners` with
+                // the maximized flag (false for a floating window)
+                // — re-assert it now, and again after a short
+                // delay, so the re-assert lands after libcosmic's
+                // `is_maximized` round-trip. The delayed task is
+                // the one that sticks; the immediate set covers
+                // the case where the overwrite already happened.
+                self.core.window.sharp_corners = true;
+                return Task::perform(
+                    async {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        Message::SharpCornersReassert
+                    },
+                    cosmic::Action::App,
+                );
+            }
+            Message::SharpCornersReassert => {
+                // See `WindowResized`: Pluto wants square corners
+                // always — a floating window must not be re-rounded
+                // by libcosmic's maximized-flag overwrite.
+                self.core.window.sharp_corners = true;
             }
             Message::DevToolsResizeStart => {
                 if let Some(panel) = self.devtools_panel.as_mut() {
@@ -7870,6 +7933,73 @@ mod tests {
             let (app, _) = PlutoBrowser::init(Core::default(), decorations);
             assert!(app.core.window.sharp_corners);
         }
+    }
+
+    #[test]
+    fn address_bar_hover_lightens_and_focus_is_neutral() {
+        // Address-bar spec (Joel, 2026-11-30): hover goes darker
+        // grey -> light grey; blue is load-only, so focus must
+        // not be blue either. The theme default fails both: on
+        // hover it keeps the idle background and only turns the
+        // border accent blue; on focus it draws a 2px accent
+        // border with a 2px offset ring (the cyan outline in the
+        // video). The fix uses the theme's own hover surface
+        // (`component.hover` — the sanctioned hover grey, the
+        // same background the theme's `Inline` hovered variant
+        // uses) for hover and focus, with the neutral divider
+        // border and no offset ring. Lightness itself is a theme
+        // fact (the hover surface is lighter than the idle
+        // surface by design); this test pins the mechanism —
+        // hover/focus resolve to the hover surface, the borders
+        // are the divider, and focus has no offset ring.
+        let theme = cosmic::Theme::dark();
+        let style = small_text_input_style();
+        let component = &theme.current_container().component;
+        let hover_color =
+            cosmic::iced::core::Color::from(component.hover);
+        let divider =
+            cosmic::iced::core::Color::from(component.divider);
+        let bg_color = |a: &cosmic::widget::text_input::Appearance| match a.background
+        {
+            cosmic::iced::core::Background::Color(c) => Some(c),
+            _ => None,
+        };
+        let active = <cosmic::Theme as cosmic::widget::text_input::StyleSheet>::active(
+            &theme, &style,
+        );
+        let hovered = <cosmic::Theme as cosmic::widget::text_input::StyleSheet>::hovered(
+            &theme, &style,
+        );
+        let focused = <cosmic::Theme as cosmic::widget::text_input::StyleSheet>::focused(
+            &theme, &style,
+        );
+        let active_bg = bg_color(&active).expect("active has a color background");
+        let hovered_bg = bg_color(&hovered).expect("hovered has a color background");
+        let focused_bg = bg_color(&focused).expect("focused has a color background");
+        assert_eq!(hovered_bg, hover_color);
+        assert_eq!(focused_bg, hovered_bg);
+        assert_ne!(hovered_bg, active_bg);
+        assert_eq!(hovered.border_color, divider);
+        assert_eq!(focused.border_color, divider);
+        assert_eq!(focused.border_offset, None);
+    }
+
+    #[test]
+    fn resize_reasserts_sharp_window_corners() {
+        // Corner fix (2026-11-30): libcosmic's `WindowMaximized`
+        // arm overwrites `sharp_corners = maximized` on every X11
+        // resize, so the init-time set never survives the first
+        // resize. Both the resize handler and the delayed
+        // re-assert message must set the flag back — the handler
+        // covers the overwrite that already happened, the delayed
+        // message covers the one still in flight.
+        let (mut app, _) = PlutoBrowser::init(Core::default(), false);
+        app.core.window.sharp_corners = false;
+        let _ = app.update(Message::WindowResized(1024.0, 800.0));
+        assert!(app.core.window.sharp_corners);
+        app.core.window.sharp_corners = false;
+        let _ = app.update(Message::SharpCornersReassert);
+        assert!(app.core.window.sharp_corners);
     }
 
     #[test]

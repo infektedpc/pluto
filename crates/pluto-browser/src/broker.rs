@@ -802,8 +802,27 @@ impl BrokerHandle {
     /// `CancelResource` and returns `NetError::Cancelled`.
     pub async fn fetch(
         self: &Arc<Self>,
+        request: ResourceRequest,
+        cancel: CancellationToken,
+    ) -> Result<Response, NetError> {
+        self.fetch_with_progress(request, cancel, |_, _| {})
+            .await
+    }
+
+    /// Fetch with byte progress (document loads drive the shell's
+    /// progress bar — and the address-bar glow — through this):
+    /// `(0, total)` on headers, then `(received, total)` per
+    /// body chunk, mirroring `ResourceLoader::fetch_with_progress`
+    /// (the Direct path). Broker mode used to report progress
+    /// only once, at the end (the assembled body), so on-box the
+    /// glow never traced a load — `tab.progress` jumped straight
+    /// from `None` to ~100% and the commit followed at once, so
+    /// only the post-load flash could ever show.
+    pub async fn fetch_with_progress(
+        self: &Arc<Self>,
         mut request: ResourceRequest,
         cancel: CancellationToken,
+        on_progress: impl Fn(u64, Option<u64>) + Send + 'static,
     ) -> Result<Response, NetError> {
         let request_id = self
             .next_id
@@ -825,6 +844,7 @@ impl BrokerHandle {
         let mut status = http::StatusCode::OK;
         let mut headers = http::header::HeaderMap::new();
         let mut body: Vec<u8> = Vec::new();
+        let mut total: Option<u64> = None;
         let mut final_url: Option<http::Uri> = None;
         loop {
             tokio::select! {
@@ -850,13 +870,18 @@ impl BrokerHandle {
                                     http::header::HeaderName::from_bytes(name.as_bytes()),
                                     http::header::HeaderValue::from_str(&value),
                                 ) {
+                                    if n == http::header::CONTENT_LENGTH {
+                                        total = v.to_str().ok().and_then(|s| s.parse().ok());
+                                    }
                                     headers.append(n, v);
                                 }
                             }
+                            on_progress(0, total);
                         }
                         ResourceEvent::BodyChunk { bytes, .. } => {
                             body.extend_from_slice(&bytes);
                             eprintln!("[pluto-worker] broker chunk id={} bytes={} total={}", request_id, bytes.len(), body.len());
+                            on_progress(body.len() as u64, total);
                             if body.len() > cap {
                                 let _ = self.out.send(RendererToBrowser::CancelResource { request_id }).await;
                                 self.pending.lock().await.remove(&request_id);
@@ -938,22 +963,13 @@ impl FetchSource {
                     .await
             }
             FetchSource::Broker(handle) => {
-                // The broker streams `ResourceEvent`s without a
-                // progress hook, so progress is derived from the
-                // assembled body: report (0, total) on headers
-                // and (received, total) per chunk is not visible
-                // here — the caller gets one (len, total) report
-                // at the end. Progress-bar fidelity in broker
-                // mode is a follow-up, not a correctness gap:
-                // the bytes are the same either way.
-                let response = handle.fetch(request, cancel).await?;
-                let total = response
-                    .headers
-                    .get(http::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok());
-                on_progress(response.body.len() as u64, total);
-                Ok(response)
+                // Broker mode reports progress per chunk now
+                // (`BrokerHandle::fetch_with_progress`) — the old
+                // single terminal report meant the shell's glow
+                // never traced a broker-mode load.
+                handle
+                    .fetch_with_progress(request, cancel, on_progress)
+                    .await
             }
         }
     }
@@ -1355,6 +1371,70 @@ mod tests {
         assert!(row.total() >= row.ttfb.unwrap());
         assert_eq!(row.outcome, NetworkOutcome::Done);
         assert_eq!(row.final_url.as_deref(), Some(base.as_str()));
+    }
+
+    #[tokio::test]
+    async fn broker_handle_fetch_with_progress_reports_per_chunk() {
+        // Address-bar glow fix (2026-11-30): `BrokerHandle::fetch`
+        // used to report progress only once, at the end (the
+        // assembled body), so on-box — broker mode — the glow
+        // never traced a load: `tab.progress` jumped straight
+        // from `None` to ~100%. Now it reports `(0, total)` on
+        // headers and `(received, total)` per body chunk,
+        // mirroring the Direct path.
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(16);
+        let handle = BrokerHandle::new(out_tx);
+        let req = request(1, 21, "https://example.com/app.js", Destination::Script);
+        // The callback's report log, shared with the spawned
+        // fetch (a named alias, not an inline
+        // `Arc<Mutex<Vec<...>>>` — clippy's `type_complexity`
+        // lint fires on the inline form).
+        type ProgressLog = Arc<std::sync::Mutex<Vec<(u64, Option<u64>)>>>;
+        let seen: ProgressLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let handle_clone = Arc::clone(&handle);
+        let fetch = tokio::spawn(async move {
+            handle_clone
+                .fetch_with_progress(req, CancellationToken::new(), move |received, total| {
+                    seen_clone.lock().unwrap().push((received, total));
+                })
+                .await
+        });
+        // The fetch asks the broker side for the resource: read
+        // the ask to learn the request id, then deliver headers
+        // + chunks + Done as the broker would.
+        let request_id = match out_rx.recv().await.expect("fetch asks") {
+            RendererToBrowser::RequestResource(r) => r.request_id,
+            other => panic!("expected RequestResource, got {other:?}"),
+        };
+        handle
+            .deliver(headers_event(
+                request_id,
+                200,
+                vec![("content-length".to_string(), "10".to_string())],
+            ))
+            .await;
+        handle
+            .deliver(ResourceEvent::BodyChunk {
+                request_id,
+                bytes: vec![0; 4],
+            })
+            .await;
+        handle
+            .deliver(ResourceEvent::BodyChunk {
+                request_id,
+                bytes: vec![0; 6],
+            })
+            .await;
+        handle
+            .deliver(ResourceEvent::Done { request_id })
+            .await;
+        let response = fetch.await.unwrap().expect("fetch succeeds");
+        assert_eq!(response.body.len(), 10);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(0, Some(10)), (4, Some(10)), (10, Some(10))]
+        );
     }
 
     #[tokio::test]
