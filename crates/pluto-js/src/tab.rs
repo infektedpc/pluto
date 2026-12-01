@@ -44,7 +44,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rquickjs::function::{Opt, This};
-use rquickjs::{Ctx, Function, Object};
+use rquickjs::{Coerced, Ctx, Function, Object};
 
 use crate::bindings::{
     BindingState, FetchBackend, FetchCompletion, call_onerror, install_bindings,
@@ -1875,7 +1875,145 @@ fn install_globals_in<'js>(
         .set("performance", perf)
         .map_err(|e| format!("install performance: {e}"))?;
 
+    // atob / btoa (HTML Standard): base64 decode / encode for
+    // binary (Latin-1) strings. The knitsail solver (Google search)
+    // calls bare `atob(z)` in its K==70 branch; Pluto had neither,
+    // so that branch threw ReferenceError and the VM recovered
+    // without the decoded key material. Invalid input throws
+    // InvalidCharacterError (a DOMException-named Error — QuickJS
+    // has no DOMException global; see `bindings::throw_dom`).
+    let atob_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, data: Coerced<String>| {
+        atob_decode(&data.0).ok_or_else(|| {
+            crate::bindings::throw_dom(&ctx, "InvalidCharacterError", "atob: invalid base64 input")
+        })
+    })
+    .map_err(|e| format!("install atob: {e}"))?;
+    globals
+        .set("atob", atob_fn)
+        .map_err(|e| format!("install atob: {e}"))?;
+
+    let btoa_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, data: Coerced<String>| {
+        btoa_encode(&data.0).ok_or_else(|| {
+            crate::bindings::throw_dom(
+                &ctx,
+                "InvalidCharacterError",
+                "btoa: string contains a character that cannot be represented in Latin-1",
+            )
+        })
+    })
+    .map_err(|e| format!("install btoa: {e}"))?;
+    globals
+        .set("btoa", btoa_fn)
+        .map_err(|e| format!("install btoa: {e}"))?;
+
     Ok(())
+}
+
+/// Decode a base64 string per the HTML Standard `atob` steps
+/// (Infra "forgiving-base64 decode"): strip ASCII whitespace,
+/// validate the alphabet and padding, and return the bytes as a
+/// Latin-1 string (each byte is a code point U+0000..U+00FF).
+/// Returns `None` on invalid input.
+fn atob_decode(input: &str) -> Option<String> {
+    let mut data: Vec<u8> = input
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0C' | b'\r'))
+        .collect();
+    if data.len() % 4 == 1 {
+        return None;
+    }
+    // Forgiving: pad a short final quantum.
+    match data.len() % 4 {
+        2 => {
+            data.push(b'=');
+            data.push(b'=');
+        }
+        3 => data.push(b'='),
+        _ => {}
+    }
+    // '=' only as the last 1-2 chars of the whole input.
+    let pad = data.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    for (i, &b) in data.iter().enumerate() {
+        if b == b'=' {
+            if i < data.len() - pad {
+                return None;
+            }
+        } else if !matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/') {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(data.len() / 4 * 3);
+    for q in data.as_chunks::<4>().0 {
+        let mut vals = [0u8; 4];
+        let mut n = 0;
+        for (j, &b) in q.iter().enumerate() {
+            if b == b'=' {
+                break;
+            }
+            vals[j] = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            n += 1;
+        }
+        if n < 2 {
+            return None;
+        }
+        let acc: u32 = ((vals[0] as u32) << 18)
+            | ((vals[1] as u32) << 12)
+            | ((vals[2] as u32) << 6)
+            | (vals[3] as u32);
+        out.push((acc >> 16) as u8);
+        if n >= 3 {
+            out.push((acc >> 8) as u8);
+        }
+        if n >= 4 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out.iter().map(|&b| b as char).collect())
+}
+
+/// Encode a Latin-1 string to base64 per the HTML Standard `btoa`
+/// steps. Returns `None` if any code point is above U+00FF.
+fn btoa_encode(input: &str) -> Option<String> {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(input.len());
+    for ch in input.chars() {
+        let cp = ch as u32;
+        if cp > 0xFF {
+            return None;
+        }
+        bytes.push(cp as u8);
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for triple in bytes.chunks(3) {
+        let b0 = triple[0] as u32;
+        let b1 = *triple.get(1).unwrap_or(&0) as u32;
+        let b2 = *triple.get(2).unwrap_or(&0) as u32;
+        let acc = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(acc >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(acc >> 12) as usize & 63] as char);
+        out.push(if triple.len() > 1 {
+            ALPHABET[(acc >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if triple.len() > 2 {
+            ALPHABET[acc as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    Some(out)
 }
 
 /// Store a JS callback in one of the realm's callback Maps, by numeric id.
@@ -1939,6 +2077,37 @@ mod tests {
             JsValue::Number(n) => n,
             other => panic!("expected a number from `{source}`, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn atob_and_btoa_round_trip_and_reject() {
+        let mut tab = test_tab();
+        // Round-trip through the binary (Latin-1) string.
+        assert_eq!(read_str(&mut tab, "btoa('Hello, World!')"), "SGVsbG8sIFdvcmxkIQ==");
+        assert_eq!(read_str(&mut tab, "atob('SGVsbG8sIFdvcmxkIQ==')"), "Hello, World!");
+        assert_eq!(read_str(&mut tab, "btoa(atob('SGVsbG8='))"), "SGVsbG8=");
+        // Empty, padding, and forgiving whitespace / missing padding.
+        assert_eq!(read_str(&mut tab, "btoa('')"), "");
+        assert_eq!(read_str(&mut tab, "atob('')"), "");
+        assert_eq!(read_str(&mut tab, "atob(' Y Q== ')"), "a");
+        assert_eq!(read_str(&mut tab, "atob('YQ')"), "a");
+        assert_eq!(read_str(&mut tab, "atob('YWI')"), "ab");
+        // Latin-1 byte round-trip (0xFF survives as U+00FF).
+        assert_eq!(read_num(&mut tab, "atob('/w==').charCodeAt(0)"), 255.0);
+        assert_eq!(read_str(&mut tab, "btoa('\\u00ff')"), "/w==");
+        // Invalid input throws InvalidCharacterError (DOMException name).
+        assert_eq!(
+            read_str(&mut tab, "try { atob('!!!'); 'no-throw'; } catch (e) { e.name; }"),
+            "InvalidCharacterError"
+        );
+        assert_eq!(
+            read_str(&mut tab, "try { atob('Y'); 'no-throw'; } catch (e) { e.name; }"),
+            "InvalidCharacterError"
+        );
+        assert_eq!(
+            read_str(&mut tab, "try { btoa('\\u0100'); 'no-throw'; } catch (e) { e.name; }"),
+            "InvalidCharacterError"
+        );
     }
 
     #[test]
