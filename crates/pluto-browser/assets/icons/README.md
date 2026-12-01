@@ -25,7 +25,7 @@ Unmodified.
 
 `star-symbolic.svg` (outline star), `star-filled-symbolic.svg`
 (filled star), `open-menu-symbolic.svg` (hamburger) — drawn for
-Pluto in the same 16x16, single `#232323` fill style so the
+Pluto in the same 16x16, single `currentColor` fill style so the
 symbolic tint paints them like the Cosmic icons. The outline star
 is a filled even-odd path (outer star + inner star cut out), not
 a stroke, so the tint applies to it the same way.

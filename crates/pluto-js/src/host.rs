@@ -163,10 +163,21 @@ pub trait DomHost {
     /// surfaces a `TypeError` or a no-op per WebIDL.
     fn set_text_content(&mut self, key: DomKey, text: &str) -> bool;
 
+    /// The node's own character data: a text node's data or a
+    /// comment node's data, `None` for other nodes / stale keys.
+    /// Unlike [`DomHost::text_content`] this is NOT the subtree
+    /// text — it is what `CharacterData.data` reads (and what
+    /// React's flight loader reads when it flips a Suspense
+    /// comment marker). Defaults to `None`; the production host
+    /// and the test host override it.
+    fn character_data(&self, _key: DomKey) -> Option<String> {
+        None
+    }
+
     /// Set a text node's data (`CharacterData.data`). Returns false
-    /// if the key is stale or not a text node. Stage 8 Rec 7: this
-    /// is the JS-visible character-data mutation (it queues a
-    /// `characterData` record with the old text).
+    /// if the key is stale or not a text or comment node. Stage 8
+    /// Rec 7: this is the JS-visible character-data mutation (it
+    /// queues a `characterData` record with the old text).
     fn set_character_data(&mut self, _key: DomKey, _data: &str) -> bool {
         false
     }

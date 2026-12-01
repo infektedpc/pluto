@@ -81,7 +81,7 @@ mod tests_canvas;
 #[cfg(test)]
 mod tests_media;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -145,6 +145,14 @@ pub struct BindingState {
     /// it through this handle. The renderer records gestures
     /// into it from the trusted `InputEvent` path.
     pub user_activation: Rc<RefCell<crate::activation::UserActivation>>,
+    /// The layout viewport in CSS px, shared with `TabJs` (the
+    /// same `Rc` survives navigation, like `user_activation`).
+    /// `window.matchMedia` / `innerWidth` / `innerHeight` read
+    /// it; the worker writes it on resize via
+    /// [`crate::TabJs::set_viewport`]. Default is the worker's
+    /// default viewport (1024×768) so the first realm agrees
+    /// with the layout viewport before any resize arrives.
+    pub viewport: Rc<Cell<(f32, f32)>>,
     /// The host document, set by the per-tab worker via
     /// [`crate::TabJs::set_dom_host`]. `None` until then: bindings
     /// that need a document throw `InvalidStateError` (M4: the
@@ -356,6 +364,7 @@ impl BindingState {
     pub fn new() -> Self {
         Self {
             user_activation: Rc::new(RefCell::new(crate::activation::UserActivation::new())),
+            viewport: Rc::new(Cell::new((1024.0, 768.0))),
             host: None,
             fetch_backend: None,
             console_lines: Vec::new(),
@@ -767,6 +776,7 @@ fn install_bindings_in<'js>(
     let _ = registry(&ctx).map_err(|e| format!("install registry: {e}"))?;
     events::install_events(&ctx, bindings).map_err(|e| format!("install events: {e}"))?;
     dom::install_prototypes(&ctx, bindings).map_err(|e| format!("install prototypes: {e}"))?;
+    dom::install_dom_constructors(&ctx).map_err(|e| format!("install DOM constructors: {e}"))?;
     dom::install_window(&ctx, bindings).map_err(|e| format!("install window: {e}"))?;
     dom::install_console(&ctx, bindings).map_err(|e| format!("install console: {e}"))?;
     dom::install_url(&ctx, bindings).map_err(|e| format!("install URL: {e}"))?;

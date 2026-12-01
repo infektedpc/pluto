@@ -978,11 +978,21 @@ impl Dom {
         }
     }
 
-    /// Replace a text node's data.
+    /// Replace a text node's data — or a comment node's data
+    /// (`CharacterData.data` covers both; React's flight loader
+    /// flips Suspense markers by writing to comment nodes).
     pub fn set_text(&mut self, id: NodeId, data: &str) {
         let before = BeforeSnapshot::capture(self, id);
-        let old_value = self.text(id).map(|v| v.to_string());
-        if let Some(Node { kind: NodeKind::Text(contents), .. }) = self.arena.get_mut(id) {
+        let old_value = self
+            .arena
+            .get(id)
+            .and_then(|n| n.text().or_else(|| n.comment()))
+            .map(|v| v.to_string());
+        if let Some(Node {
+            kind: NodeKind::Text(contents) | NodeKind::Comment(contents),
+            ..
+        }) = self.arena.get_mut(id)
+        {
             *contents = data.to_string();
         }
         self.note_mutation(id, MutationKind::CharacterDataChanged, Some(before));

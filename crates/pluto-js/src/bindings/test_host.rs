@@ -747,6 +747,13 @@ impl DomHost for TestHost {
         Some(out)
     }
 
+    fn character_data(&self, key: DomKey) -> Option<String> {
+        let node = self.dom.get(key)?;
+        node.text()
+            .or_else(|| node.comment())
+            .map(|s| s.to_string())
+    }
+
     fn set_text_content(&mut self, key: DomKey, text: &str) -> bool {
         if self.dom.get(key).is_none() {
             return false;
@@ -763,7 +770,7 @@ impl DomHost for TestHost {
     fn set_character_data(&mut self, key: DomKey, data: &str) -> bool {
         if !matches!(
             self.dom.get(key).map(|n| &n.kind),
-            Some(NodeKind::Text(_))
+            Some(NodeKind::Text(_)) | Some(NodeKind::Comment(_))
         ) {
             return false;
         }

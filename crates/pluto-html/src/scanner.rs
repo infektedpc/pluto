@@ -299,6 +299,16 @@ pub fn parse_srcset(srcset: &str) -> Vec<SrcsetCandidate> {
 /// 1em = 16px), `screen` / `all` (true), `print` (false), and
 /// `and` combinations. Anything else is unknown and does not
 /// match — an unknown condition never selects a candidate.
+/// A media query is a media type (`screen` / `print` / `all`,
+/// optionally prefixed with the `only` qualifier, which is a
+/// no-op, or the `not` qualifier, which inverts the type match)
+/// plus `and`-separated width features (`max-width` /
+/// `min-width` in px or em). Anything else is unknown and does
+/// not match — an unknown condition never selects a candidate.
+/// A `not` in front of a *feature* (`not (max-width: …)`) is
+/// not supported and does not match; real pages qualify the
+/// type (`only screen and …`, Apple's breakpoint queries), not
+/// the feature.
 pub fn media_matches(condition: &str, viewport_width: f32) -> bool {
     let condition = condition.trim();
     if condition.is_empty() {
@@ -309,10 +319,18 @@ pub fn media_matches(condition: &str, viewport_width: f32) -> bool {
         if part.is_empty() {
             return true;
         }
+        // `only <type>` is the type itself; `not <type>` inverts
+        // the type match. (A `not` on a feature is not a type
+        // qualifier — it falls through to the feature branch
+        // below and does not match.)
+        let (part, negated) = strip_media_qualifier(part);
         if part.eq_ignore_ascii_case("screen") || part.eq_ignore_ascii_case("all") {
-            return true;
+            return !negated;
         }
         if part.eq_ignore_ascii_case("print") {
+            return negated;
+        }
+        if negated {
             return false;
         }
         let Some((feature, value)) = part.split_once(':') else {
@@ -328,6 +346,21 @@ pub fn media_matches(condition: &str, viewport_width: f32) -> bool {
             _ => false,
         }
     })
+}
+
+/// Strip a leading `only` / `not` media qualifier from one
+/// `and`-separated part. Returns the rest and whether it was
+/// negated. Case-insensitive; the qualifier must be a whole
+/// word (`onlyscreen` is not a qualifier).
+fn strip_media_qualifier(part: &str) -> (&str, bool) {
+    let lower = part.to_ascii_lowercase();
+    if lower.starts_with("only ") {
+        (&part[5..], false)
+    } else if lower.starts_with("not ") {
+        (&part[4..], true)
+    } else {
+        (part, false)
+    }
 }
 
 /// A media-query length in px: `Npx` or `Nem` (1em = 16px).
@@ -1681,6 +1714,27 @@ mod tests {
             urls(&scan_with_viewport(html, DOC, 1024.0, 4.0)),
             vec!["https://example.com/dir/c.png"]
         );
+    }
+
+    #[test]
+    fn media_matches_only_and_not_qualifiers() {
+        // Apple's breakpoint queries: `only screen and
+        // (max-width: …)` — the `only` qualifier is a no-op, so
+        // the query matches exactly like the unqualified form.
+        assert!(media_matches("only screen and (max-width: 734px)", 700.0));
+        assert!(!media_matches("only screen and (max-width: 734px)", 1024.0));
+        assert!(media_matches("only screen and (max-width: 1068px)", 1024.0));
+        assert!(media_matches("only screen and (min-width: 1069px)", 1200.0));
+        assert!(!media_matches("only screen and (min-width: 1069px)", 1024.0));
+        // `not <type>` inverts the type match: `not print` holds
+        // on screen, `not screen` does not.
+        assert!(media_matches("not print", 1024.0));
+        assert!(!media_matches("not screen", 1024.0));
+        assert!(!media_matches("not screen and (max-width: 734px)", 700.0));
+        // Unqualified forms are unchanged.
+        assert!(media_matches("screen and (max-width: 734px)", 700.0));
+        assert!(!media_matches("print", 1024.0));
+        assert!(media_matches("all and (min-width: 1069px)", 1200.0));
     }
 
     #[test]

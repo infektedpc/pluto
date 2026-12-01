@@ -763,7 +763,10 @@ pub(crate) fn value_to_js(_ctx: &Ctx<'_>, value: Value<'_>) -> JsValue {
 /// rejects with no handler is reported to `sender` as a string. The
 /// reason is stringified with `Value`'s own accessors (no `Ctx`
 /// needed), which keeps the closure higher-ranked over the value
-/// lifetime.
+/// lifetime. The report is prefixed `Uncaught (in promise)` like a
+/// browser console — a bare message is indistinguishable from an
+/// ordinary script error, and a JS-rendered page whose data fetch
+/// dies must be diagnosable from the console (compat round 1).
 fn make_rejection_tracker(sender: mpsc::Sender<String>) -> rquickjs::runtime::RejectionTracker {
     Box::new(
         move |_ctx: Ctx<'_>, _promise: Value<'_>, reason: Value<'_>, handled: bool| {
@@ -771,13 +774,21 @@ fn make_rejection_tracker(sender: mpsc::Sender<String>) -> rquickjs::runtime::Re
                 return;
             }
             let text = if let Some(s) = reason.as_string() {
-                s.to_string()
-                    .unwrap_or_else(|_| "<unprintable rejection>".to_string())
+                format!(
+                    "Uncaught (in promise) {}",
+                    s.to_string()
+                        .unwrap_or_else(|_| "<unprintable rejection>".to_string())
+                )
             } else if let Some(obj) = reason.as_object() {
-                obj.get::<_, String>("message")
-                    .unwrap_or_else(|_| format!("unhandled rejection: {reason:?}"))
+                let name = obj
+                    .get::<_, String>("name")
+                    .unwrap_or_else(|_| "Error".to_string());
+                let message = obj
+                    .get::<_, String>("message")
+                    .unwrap_or_else(|_| format!("{reason:?}"));
+                format!("Uncaught (in promise) {name}: {message}")
             } else {
-                format!("unhandled rejection: {reason:?}")
+                format!("Uncaught (in promise) {reason:?}")
             };
             let _ = sender.send(text);
         },

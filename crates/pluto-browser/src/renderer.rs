@@ -2314,6 +2314,12 @@ impl TabState {
     fn tab_js(&mut self) -> &mut TabJs {
         if self.tab_js.is_none() {
             let mut js = crate::js_host::new_tab_js().expect("tab JS realm creates");
+            // Compat round 1: the fresh realm's viewport must be
+            // the worker's CURRENT viewport, not the 1024×768
+            // default — the window is usually a real size by the
+            // first navigation (and `TabJs::navigate` carries the
+            // shared cell over, so later navigations keep it).
+            js.set_viewport(self.viewport.0, self.viewport.1);
             js.set_dom_host(Box::new(crate::js_host::SharedHost(Rc::clone(&self.host))));
             let backend = std::sync::Arc::new(crate::js_host::PlutoFetchBackend::new(
                 self.fetch_source.clone(),
@@ -7813,6 +7819,15 @@ async fn resize(
     }
     state.viewport = (width, height);
     state.host.lock().unwrap().set_viewport((width, height));
+    // Compat round 1: the JS realm reads the same viewport for
+    // `window.matchMedia` / `innerWidth` / `innerHeight`, so a
+    // resize must reach the tab's JS handle too (not just the
+    // layout host). `tab_js` is `None` before the first
+    // navigation creates the realm — the default (1024×768)
+    // already matches `state.viewport`'s initial value.
+    if let Some(js) = state.tab_js.as_mut() {
+        js.set_viewport(width, height);
+    }
     // M6 Phase 3 (Rec 11): the engine resolves viewport units
     // against the current viewport.
     state.animation_engine.set_ctx(CalcCtx {
@@ -10946,6 +10961,292 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+    /// Compat round 1 (JS gaps, gap 2 — Google search results
+    /// path): a script data-fetch that fails at the network must
+    /// reject the fetch promise with a TypeError (per spec), a
+    /// 404 must resolve with `ok: false`, and an unhandled fetch
+    /// rejection must reach the console — otherwise the results
+    /// phase of a JS-rendered page fails silently (the earlier
+    /// headless probe showed zero console lines while rendering
+    /// nothing). The dead host is a closed localhost port, so
+    /// the failure is a real connection-refused, not a sandbox
+    /// proxy artifact. The unhandled fetch is delayed 500 ms:
+    /// the console drain fires once per tick, and a rejection
+    /// that lands during the load handshake is consumed by the
+    /// load waiter (which skips ConsoleLines) before this test
+    /// starts collecting — the delay puts it after the handshake.
+    #[tokio::test]
+    async fn worker_fetch_network_failure_rejects_and_surfaces() {
+        let page = "<!doctype html><html><head><title>fetchfail</title></head><body><script>window.__results=[];fetch('http://127.0.0.1:1/dead').then(r=>window.__results.push('dead-resolved:'+r.status)).catch(e=>window.__results.push('dead-caught:'+e.name));fetch('/missing.json').then(r=>window.__results.push('missing:'+r.ok+':'+r.status)).catch(e=>window.__results.push('missing-caught:'+e.name));setTimeout(()=>{fetch('http://127.0.0.1:1/unhandled');},500);</script></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let _ = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        // Poll the recorded outcomes until both fetches settle
+        // (or time out): the page writes them to window.__results.
+        // ConsoleLines events arriving during the poll are
+        // COLLECTED, not discarded — the drain fires once, so a
+        // line consumed here never arrives again.
+        let mut results = String::new();
+        let mut console_seen: Vec<String> = vec![];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            cmd_tx
+                .send(BrowserToRenderer::DevToolsEval {
+                    source: "window.__results.join('|')".to_string(),
+                })
+                .expect("worker takes DevToolsEval");
+            let got = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match event_rx.next().await.expect("worker emits an event") {
+                        crate::Message::RendererEvent(
+                            _,
+                            RendererToBrowser::DevToolsEvalResult { result },
+                        ) => return result,
+                        crate::Message::RendererEvent(
+                            _,
+                            RendererToBrowser::ConsoleLines { lines },
+                        ) => {
+                            for (_, text) in lines {
+                                console_seen.push(text);
+                            }
+                        }
+                        crate::Message::RendererEvent(_, _) => continue,
+                        other => panic!("expected a RendererEvent, got {other:?}"),
+                    }
+                }
+            })
+            .await;
+            if let Ok(got) = got {
+                results = got;
+                if results.contains("dead-caught:") && results.contains("missing:") {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            results.contains("dead-caught:TypeError"),
+            "a connection-refused fetch must reject with TypeError, got: {results}"
+        );
+        assert!(
+            results.contains("missing:false:404"),
+            "a 404 fetch must resolve with ok=false status=404, got: {results}"
+        );
+        // The unhandled rejection must reach the console drain,
+        // prefixed `Uncaught (in promise)` like a browser console:
+        // check the lines collected during the poll first (the
+        // drain fires once), then collect for a few more seconds.
+        let mut saw_unhandled = console_seen
+            .iter()
+            .any(|t| t.contains("Uncaught (in promise)"));
+        let console_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < console_deadline && !saw_unhandled {
+            let remaining =
+                console_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let msg = tokio::time::timeout(remaining, event_rx.next()).await;
+            let Ok(Some(msg)) = msg else { break };
+            if let crate::Message::RendererEvent(
+                _,
+                RendererToBrowser::ConsoleLines { lines },
+            ) = msg
+            {
+                for (_, text) in &lines {
+                    if text.contains("Uncaught (in promise)") {
+                        saw_unhandled = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_unhandled,
+            "an unhandled fetch rejection must surface in the console"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Compat round 1 (JS gaps, gap 3 — Apple): a script whose
+    /// fetch returns an HTTP error (404) must NOT execute the
+    /// error body as JavaScript. The probe server answers a
+    /// missing path with the 9-byte body `not found`; before
+    /// this fix both `fetch_script` and `fetch_module_source`
+    /// stored any `Ok` response body as script source, so the
+    /// module loader compiled `not found` and the console filled
+    /// with `SyntaxError: expecting ';'` (Apple showed 4×).
+    /// A classic 404 script is skipped; a 404 module import
+    /// fails cleanly at link time ("not pre-fetched") instead.
+    #[tokio::test]
+    async fn worker_error_body_is_not_executed_as_script() {
+        let page = "<!doctype html><html><head><title>errbody</title></head><body><script src=\"/missing-classic.js\"></script><script type=\"module\">import { x } from '/missing-module.mjs'; window.__result = 'imported:' + x;</script><script type=\"module\">import { x } from '/good-module.mjs'; window.__good = x + 1;</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), page.to_string()),
+            (
+                "/good-module.mjs".to_string(),
+                "text/javascript".to_string(),
+                "export const x = 41;".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        // Collect console lines from the CommitNavigation onward
+        // for 8 s: the module graph pre-fetch + link happen
+        // during the load, and `load_and_count`'s strict event
+        // reader DROPS ConsoleLines (they are out-of-band), so
+        // collecting only after it returns races the link error
+        // — the test flaked 2/3 runs once the link landed before
+        // the first display list. One loop tracks commit + first
+        // list and gathers every console line.
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+            })
+            .expect("worker takes the command");
+        let mut console_seen: Vec<String> = vec![];
+        let mut committed = false;
+        let mut listed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            let remaining =
+                deadline.saturating_duration_since(tokio::time::Instant::now());
+            let msg = tokio::time::timeout(remaining, event_rx.next()).await;
+            let Ok(Some(msg)) = msg else { break };
+            let crate::Message::RendererEvent(_, event) = msg else {
+                continue;
+            };
+            match event {
+                RendererToBrowser::DidCommit { .. } => committed = true,
+                RendererToBrowser::SubmitDisplayList { .. } => listed = true,
+                RendererToBrowser::ConsoleLines { lines } => {
+                    for (_, text) in lines {
+                        console_seen.push(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(committed, "the test page must commit");
+        assert!(listed, "the test page must submit a display list");
+        assert!(
+            !console_seen.iter().any(|t| t.contains("expecting ';'")),
+            "a 404 error body must never be executed as a script, console: {console_seen:?}"
+        );
+        assert!(
+            console_seen
+                .iter()
+                .any(|t| t.contains("not pre-fetched")),
+            "a 404 module import must fail cleanly at link time, console: {console_seen:?}"
+        );
+        // Positive control: the inline module importing a GOOD
+        // module must actually run (the graph walk is real, not
+        // just a clean failure path).
+        cmd_tx
+            .send(BrowserToRenderer::DevToolsEval {
+                source: "window.__good".to_string(),
+            })
+            .expect("worker takes DevToolsEval");
+        let good = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match event_rx.next().await.expect("worker emits an event") {
+                    crate::Message::RendererEvent(
+                        _,
+                        RendererToBrowser::DevToolsEvalResult { result },
+                    ) => return result,
+                    crate::Message::RendererEvent(_, _) => continue,
+                    other => panic!("expected a RendererEvent, got {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            good.expect("eval answers in time"),
+            "42",
+            "an inline module importing a good module must execute"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Compat round 1 (Yahoo): the page's React flight loader
+    /// `$RC` flips the `<!--$?-->` Suspense marker before
+    /// `<template id="B:0">` via `a.previousSibling.data =
+    /// "$~"`. Before this round the chain was missing end to
+    /// end (`previousSibling` read `undefined`, comments had no
+    /// `data` accessor, the host rejected comment writes) and
+    /// every `$RC` call threw "cannot set property 'data' of
+    /// undefined" ×5. The `$RC` function below is verbatim from
+    /// Yahoo's page (Round 0 mirror); `$RB` / `$RV` are the
+    /// loader's own globals, stubbed to no-ops here — the test
+    /// proves the marker flip, not the boundary reveal.
+    #[tokio::test]
+    async fn worker_yahoo_rc_flips_suspense_marker() {
+        let page = "<!doctype html><html><head><title>yahoo-rc</title></head><body><div><button type=\"button\">menu</button><!--$?--><template id=\"B:0\"></template><nav id=\"expanded-sidebar-nav-uh\"></nav><!--/$--></div><div hidden id=\"S:0\"><div>status</div></div><script>var $RB=[];var $RV=function(){};$RC=function(a,b){if(b=document.getElementById(b))(a=document.getElementById(a))?(a.previousSibling.data=\"$~\",$RB.push(a,b),2===$RB.length&&(\"number\"!==typeof $RT?requestAnimationFrame($RV.bind(null,$RB)):(a=performance.now(),setTimeout($RV.bind(null,$RB),2300>a&&2E3<a?2300-a:$RT+300-a)))):b.parentNode.removeChild(b)};$RC(\"B:0\",\"S:0\");window.__flipped=document.getElementById('B:0').previousSibling.data;window.__rbLen=$RB.length;</script></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let _ = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        for (source, want) in [
+            ("window.__flipped", "$~"),
+            ("window.__rbLen", "2"),
+            (
+                "document.getElementById('B:0').previousSibling.data",
+                "$~",
+            ),
+        ] {
+            cmd_tx
+                .send(BrowserToRenderer::DevToolsEval {
+                    source: source.to_string(),
+                })
+                .expect("worker takes DevToolsEval");
+            let got = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match event_rx.next().await.expect("worker emits an event") {
+                        crate::Message::RendererEvent(
+                            _,
+                            RendererToBrowser::DevToolsEvalResult { result },
+                        ) => return result,
+                        crate::Message::RendererEvent(_, _) => continue,
+                        other => panic!("expected a RendererEvent, got {other:?}"),
+                    }
+                }
+            })
+            .await;
+            assert_eq!(
+                got.expect("eval answers in time"),
+                want,
+                "for {source}"
+            );
+        }
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
     /// Site-compat round (example.com): the page ships one English
     /// paragraph plus `<script src=/s.js>`, and s.js injects the
     /// other five translations, reorders by `navigator.languages`,
@@ -12835,4 +13136,5 @@ mod tests {
         );
         assert!(resolve_font_url("not a url", "fonts/a.woff2").is_err());
     }
+
 }

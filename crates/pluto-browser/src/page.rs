@@ -924,6 +924,10 @@ pub async fn load_page_cancellable_with_hooks(
     if cancel.is_cancelled() {
         return Err("navigation cancelled".to_string());
     }
+    // Compat round 1 (JS gaps): deferred/async inline modules
+    // need their import graphs pre-fetched before the document
+    // finishes — the defer drain executes them right after.
+    load.prefetch_inline_module_graphs().await;
     let mut hooks = load.take_hooks();
     let mut document = load.finish_document();
     // Wave 2b: with hooks attached, the defer drain +
@@ -1521,6 +1525,23 @@ impl<'h> StreamingLoad<'h> {
         );
         match self.fetch.fetch_with(request, self.cancel.clone()).await {
             Ok(response) => {
+                // Compat round 1 (JS gaps, gap 3 — Apple): an
+                // HTTP error is not a script. A 404's error body
+                // (`not found`, 9 bytes) used to be stored as the
+                // script source and executed, so the console
+                // filled with `SyntaxError: expecting ';'`. Per
+                // the fetch spec only a 2xx response is a usable
+                // script: anything else records the same empty
+                // miss as a failed fetch, and a module entry that
+                // errored never has its import graph walked.
+                if !response.status.is_success() {
+                    eprintln!(
+                        "[pluto] script fetch HTTP {} ({src})",
+                        response.status
+                    );
+                    self.script_bytes.insert(src.to_string(), Vec::new());
+                    return;
+                }
                 let final_url = response.final_url.to_string();
                 let bytes = response.body;
                 self.script_bytes.insert(src.to_string(), bytes.clone());
@@ -1591,6 +1612,53 @@ impl<'h> StreamingLoad<'h> {
         }
     }
 
+    /// Pre-fetch the import graphs of deferred/async INLINE
+    /// modules before the document finishes (compat round 1, JS
+    /// gaps): only external modules went through `fetch_script`'s
+    /// graph walk, so an inline module with an import failed at
+    /// link time with "not pre-fetched" — its imports were never
+    /// fetched at all. Called after the last chunk is fed and
+    /// before `finish_document` (the defer drain executes them).
+    /// The entry itself is evaluated directly by the realm, not
+    /// via the loader; it is still recorded under the document
+    /// URL in the store (like an external entry), which only
+    /// matters if a page ever imported its own document URL as
+    /// a module — not a real case.
+    async fn prefetch_inline_module_graphs(&mut self) {
+        let mut sources: Vec<String> = Vec::new();
+        {
+            let parser = self.parser.borrow();
+            let dom = parser.shared_dom();
+            let dom = dom.lock().unwrap();
+            for &node in parser
+                .defer_scripts()
+                .iter()
+                .chain(parser.async_scripts().iter())
+            {
+                let Some(element) = dom.get(node) else {
+                    continue;
+                };
+                if element
+                    .attr("src")
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    continue;
+                }
+                let is_module = element.attr("type").is_some_and(|t| {
+                    pluto_html::scripts::classify_script_type(Some(t))
+                        == pluto_html::scripts::ScriptTypeKind::Module
+                });
+                if is_module {
+                    sources.push(script_text(&dom, node));
+                }
+            }
+        }
+        let base_url = self.base_url.clone();
+        for source in sources {
+            self.fetch_module_graph(&base_url, &source).await;
+        }
+    }
+
     /// Fetch one module source as text (same loader, same Stage 9
     /// gates as every other subresource). `None` on any failure.
     /// Returns the final URL (after redirects) with the source.
@@ -1607,6 +1675,20 @@ impl<'h> StreamingLoad<'h> {
         );
         match self.fetch.fetch_with(request, self.cancel.clone()).await {
             Ok(response) => {
+                // Compat round 1 (JS gaps, gap 3 — Apple): same
+                // rule as `fetch_script` — an HTTP error body is
+                // not a module source. A 404 import used to land
+                // in the module store as `not found` and fail to
+                // compile with `SyntaxError: expecting ';'`; now
+                // the import is simply missing, and the loader
+                // rejects it cleanly at link time.
+                if !response.status.is_success() {
+                    eprintln!(
+                        "[pluto] module import fetch HTTP {} ({url})",
+                        response.status
+                    );
+                    return None;
+                }
                 let final_url = response.final_url.to_string();
                 let text = String::from_utf8_lossy(&response.body).into_owned();
                 Some((final_url, text))

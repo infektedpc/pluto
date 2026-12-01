@@ -543,6 +543,215 @@ fn navigator_languages_defaults() {
     assert!(read_bool(&mut tab, "__arr"));
 }
 
+/// Compat round 1 (Apple): `navigator.userAgent` / `vendor` /
+/// `platform` — Apple's UA-sniffing library builds its detection
+/// object from `window.navigator.userAgent` and every `test(e)`
+/// threw "cannot read property 'indexOf' of undefined" because
+/// the property did not exist at all. `userAgent` is the wire
+/// UA (`Pluto/0.1.0`), `vendor` is empty, `platform` is the
+/// build platform.
+#[test]
+fn navigator_user_agent_vendor_platform() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__ua = navigator.userAgent; \
+         globalThis.__vendor = navigator.vendor; \
+         globalThis.__platform = navigator.platform;",
+    );
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.1.0");
+    assert_eq!(read_str(&mut tab, "__vendor"), "");
+    assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
+    // Apple's detection shape: the object it builds must have
+    // string `ua` / `vendor` / `platform` so `e.ua.indexOf(…)`
+    // never throws on an undefined operand.
+    run(
+        &mut tab,
+        "const d = {ua: navigator.userAgent, platform: navigator.platform, vendor: navigator.vendor}; \
+         globalThis.__det = d.ua.indexOf('Pluto') + ':' + d.platform.indexOf('Linux') + ':' + d.vendor.indexOf('Apple');",
+    );
+    assert_eq!(read_str(&mut tab, "__det"), "0:0:-1");
+}
+
+/// Compat round 1 (Apple): `window.matchMedia` + `innerWidth` /
+/// `innerHeight` read the tab's viewport. Apple's `getBreakpoint`
+/// calls `matchMedia("(max-width: …)").matches` on every call;
+/// the default viewport is 1024×768, so the S breakpoint is
+/// false, M is true, L is false — and a resize flips them.
+#[test]
+fn match_media_uses_viewport() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__w = window.innerWidth; \
+         globalThis.__h = window.innerHeight; \
+         globalThis.__s = window.matchMedia('only screen and (max-width: 734px)').matches; \
+         globalThis.__m = window.matchMedia('only screen and (max-width: 1068px)').matches; \
+         globalThis.__l = window.matchMedia('only screen and (min-width: 1069px)').matches; \
+         globalThis.__media = window.matchMedia('(max-width: 734px)').media; \
+         globalThis.__plain = window.matchMedia('(max-width: 734px)').matches;",
+    );
+    assert_eq!(read_num(&mut tab, "__w"), 1024.0);
+    assert_eq!(read_num(&mut tab, "__h"), 768.0);
+    assert!(!read_bool(&mut tab, "__s"));
+    assert!(read_bool(&mut tab, "__m"));
+    assert!(!read_bool(&mut tab, "__l"));
+    assert_eq!(read_str(&mut tab, "__media"), "(max-width: 734px)");
+    assert!(!read_bool(&mut tab, "__plain"));
+    // A resize re-evaluates on the next call (no stale value).
+    tab.set_viewport(700.0, 900.0);
+    run(
+        &mut tab,
+        "globalThis.__w2 = window.innerWidth; \
+         globalThis.__s2 = window.matchMedia('only screen and (max-width: 734px)').matches; \
+         globalThis.__m2 = window.matchMedia('only screen and (max-width: 1068px)').matches;",
+    );
+    assert_eq!(read_num(&mut tab, "__w2"), 700.0);
+    assert!(read_bool(&mut tab, "__s2"));
+    assert!(read_bool(&mut tab, "__m2"));
+    // The listener methods exist and accept a listener (they
+    // never fire in v1 — documented in `install_window`).
+    run(
+        &mut tab,
+        "const m = window.matchMedia('(max-width: 734px)'); \
+         m.addListener(()=>{}); m.addEventListener('change', ()=>{}); \
+         globalThis.__onchange = m.onchange;",
+    );
+    assert!(matches!(
+        tab.eval_value("__onchange").unwrap(),
+        JsValue::Null
+    ));
+}
+
+/// Compat round 1 (Apple): `window.screen` — Apple's
+/// `head.built.js` feature test reads `window.screen.width`
+/// and Pluto had no `screen` at all, so the `tablet` test
+/// threw "cannot read property 'width' of undefined". The
+/// screen reports the window size (no display-size channel
+/// exists in Pluto — documented in `install_window`).
+#[test]
+fn window_screen_reports_viewport() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__sw = window.screen.width; \
+         globalThis.__sh = window.screen.height; \
+         globalThis.__aw = window.screen.availWidth; \
+         globalThis.__ah = window.screen.availHeight; \
+         globalThis.__cd = window.screen.colorDepth; \
+         globalThis.__pd = window.screen.pixelDepth;",
+    );
+    assert_eq!(read_num(&mut tab, "__sw"), 1024.0);
+    assert_eq!(read_num(&mut tab, "__sh"), 768.0);
+    assert_eq!(read_num(&mut tab, "__aw"), 1024.0);
+    assert_eq!(read_num(&mut tab, "__ah"), 768.0);
+    assert_eq!(read_num(&mut tab, "__cd"), 24.0);
+    assert_eq!(read_num(&mut tab, "__pd"), 24.0);
+    tab.set_viewport(700.0, 900.0);
+    run(&mut tab, "globalThis.__sw2 = window.screen.width;");
+    assert_eq!(read_num(&mut tab, "__sw2"), 700.0);
+}
+
+/// Compat round 1 (Apple): `hreflang` reflects the content
+/// attribute — the locale switcher's `_findCountryMatches`
+/// reads `link.hreflang.split("-")` for every `[hreflang]`
+/// element, and the property did not exist, so `.split` threw
+/// on `undefined`.
+#[test]
+fn hreflang_reflects_attribute() {
+    const LINKS: &str = r#"<!doctype html><html><head><link rel="alternate" hreflang="en-US" href="https://www.apple.com/us/"><link rel="alternate" hreflang="fr-FR" href="https://www.apple.com/fr/"></head><body><a id="plain" href="/">x</a></body></html>"#;
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html(LINKS)));
+    run(
+        &mut tab,
+        "const links = document.querySelectorAll('[hreflang]'); \
+         globalThis.__n = links.length; \
+         globalThis.__first = links[0].hreflang; \
+         globalThis.__country = links[0].hreflang.split('-')[1]; \
+         globalThis.__plain = document.getElementById('plain').hreflang;",
+    );
+    assert_eq!(read_num(&mut tab, "__n"), 2.0);
+    assert_eq!(read_str(&mut tab, "__first"), "en-US");
+    assert_eq!(read_str(&mut tab, "__country"), "US");
+    assert_eq!(read_str(&mut tab, "__plain"), "");
+}
+
+/// Compat round 1 (Apple): the DOM constructor globals —
+/// `Node`, `Element`, `HTMLElement`, `Text`, `Comment`,
+/// `Document`, `NodeList` — did not exist at all, so Apple's
+/// analytics threw `NodeList is not defined` and its modules
+/// threw `HTMLElement is not defined`. The constructors throw
+/// on `new` ("Illegal constructor") per WebIDL, and
+/// `instanceof` reads the real wrapper chains.
+#[test]
+fn dom_constructor_globals_and_instanceof() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__types = [typeof Node, typeof Element, typeof HTMLElement, typeof Text, typeof Comment, typeof Document, typeof NodeList].join(','); \
+         globalThis.__body = document.body instanceof HTMLElement && document.body instanceof Element && document.body instanceof Node; \
+         globalThis.__text = document.querySelector('p').firstChild instanceof Text; \
+         globalThis.__doc = document instanceof Document; \
+         globalThis.__arrNotList = document.querySelectorAll('p') instanceof NodeList; \
+         let threw = false; try { new HTMLElement(); } catch (e) { threw = e instanceof TypeError; } \
+         globalThis.__threw = threw;",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__types"),
+        "function,function,function,function,function,function,function"
+    );
+    assert!(read_bool(&mut tab, "__body"));
+    assert!(read_bool(&mut tab, "__text"));
+    assert!(read_bool(&mut tab, "__doc"));
+    assert!(!read_bool(&mut tab, "__arrNotList"));
+    assert!(read_bool(&mut tab, "__threw"));
+}
+
+/// Compat round 1 (Yahoo): the sibling/child getters plus
+/// `CharacterData.data` on comment nodes — React's flight
+/// loader (`$RC`) flips the `<!--$?-->` Suspense marker
+/// before `<template id="B:0">` via
+/// `a.previousSibling.data = "$~"`, and every piece of that
+/// chain was missing (`previousSibling` read `undefined`,
+/// comments had no `data` accessor, the host rejected comment
+/// writes).
+#[test]
+fn sibling_navigation_and_comment_data() {
+    const YAHOO_SHAPE: &str = r#"<!doctype html><html><body><div id="d"><button id="x">b</button><!--$?--><template id="B:0"></template><nav id="n"></nav><!--/$--></div></body></html>"#;
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html(YAHOO_SHAPE)));
+    run(
+        &mut tab,
+        "const t = document.getElementById('B:0'); \
+         const prev = t.previousSibling; \
+         globalThis.__prevType = prev.nodeType; \
+         globalThis.__prevName = prev.nodeName; \
+         globalThis.__prevData = prev.data; \
+         prev.data = '$~'; \
+         globalThis.__flipped = t.previousSibling.data; \
+         globalThis.__nextIsNav = t.nextSibling === document.getElementById('n'); \
+         globalThis.__firstIsBtn = document.getElementById('d').firstChild === document.getElementById('x'); \
+         globalThis.__lastIsComment = document.getElementById('d').lastChild.nodeType === 8; \
+         globalThis.__prevEl = t.previousElementSibling === document.getElementById('x'); \
+         globalThis.__nextEl = t.nextElementSibling === document.getElementById('n'); \
+         globalThis.__btnPrevNull = document.getElementById('x').previousSibling === null; \
+         globalThis.__lastNextNull = document.getElementById('d').lastChild.nextSibling === null; \
+         globalThis.__prevIsComment = prev instanceof Comment;",
+    );
+    assert_eq!(read_num(&mut tab, "__prevType"), 8.0);
+    assert_eq!(read_str(&mut tab, "__prevName"), "#comment");
+    assert_eq!(read_str(&mut tab, "__prevData"), "$?");
+    assert_eq!(read_str(&mut tab, "__flipped"), "$~");
+    assert!(read_bool(&mut tab, "__nextIsNav"));
+    assert!(read_bool(&mut tab, "__firstIsBtn"));
+    assert!(read_bool(&mut tab, "__lastIsComment"));
+    assert!(read_bool(&mut tab, "__prevEl"));
+    assert!(read_bool(&mut tab, "__nextEl"));
+    assert!(read_bool(&mut tab, "__btnPrevNull"));
+    assert!(read_bool(&mut tab, "__lastNextNull"));
+    assert!(read_bool(&mut tab, "__prevIsComment"));
+}
+
 /// `querySelectorAll` returns a real Array, so the spread in
 /// s.js (`[...document.querySelectorAll("p")]`) works.
 #[test]
@@ -1034,6 +1243,27 @@ fn fetch_backend_error_rejects() {
         read_str(&mut tab, "__caught").contains("connection refused"),
         "caught: {}",
         read_str(&mut tab, "__caught")
+    );
+}
+
+/// Compat round 1 (JS gaps, gap 2): a fetch that fails at the
+/// network with NO handler attached must be recorded as an
+/// unhandled rejection — a JS-rendered page whose data fetch
+/// dies must not fail silently. (The worker-level test
+/// `worker_fetch_network_failure_rejects_and_surfaces` proves
+/// the same end to end; this one isolates the engine.)
+#[test]
+fn fetch_backend_error_unhandled_rejection_is_recorded() {
+    let mut tab = test_tab();
+    tab.set_fetch_backend(FakeBackend::failing(FetchError::Network(
+        "connection refused".to_string(),
+    )));
+    run(&mut tab, "fetch('/x');");
+    assert!(
+        tab.script_errors().iter().any(|e| e.contains("Uncaught (in promise)")
+            && e.contains("connection refused")),
+        "expected an Uncaught (in promise) report naming the failure, got: {:?}",
+        tab.script_errors()
     );
 }
 

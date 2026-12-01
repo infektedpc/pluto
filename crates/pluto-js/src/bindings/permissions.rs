@@ -445,6 +445,26 @@ pub fn install_permissions<'js>(
         .set("languages", languages)
         .map_err(|e| format!("navigator.languages: {e}"))?;
 
+    // `navigator.userAgent` / `vendor` / `platform` (compat
+    // round 1: Apple's UA-sniffing library reads
+    // `window.navigator.userAgent` to build its detection
+    // object, and Pluto exposed no `userAgent` at all — every
+    // `test(e)` that called `e.ua.indexOf(…)` threw "cannot
+    // read property 'indexOf' of undefined"). `userAgent` is
+    // the same string pluto-net sends on the wire
+    // (`Pluto/0.1.0` — the wire UA itself is NOT changed here,
+    // only exposed to scripts). `vendor` is empty (Pluto has
+    // no vendor string); `platform` is the build platform.
+    navigator
+        .set("userAgent", "Pluto/0.1.0")
+        .map_err(|e| format!("navigator.userAgent: {e}"))?;
+    navigator
+        .set("vendor", "")
+        .map_err(|e| format!("navigator.vendor: {e}"))?;
+    navigator
+        .set("platform", "Linux x86_64")
+        .map_err(|e| format!("navigator.platform: {e}"))?;
+
     install_permissions_object(ctx, bindings, &navigator)?;
     install_storage_object(ctx, bindings, &navigator)?;
     install_geolocation_stub(ctx, bindings, &navigator)?;

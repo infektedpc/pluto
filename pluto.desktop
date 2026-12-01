@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Pluto
+GenericName=Web Browser
+Comment=Pluto ~ The far out browser
+Exec=pluto-browser
+Icon=pluto
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=web;browser;internet;
+StartupWMClass=org.plutobrowser.Pluto
+StartupNotify=true

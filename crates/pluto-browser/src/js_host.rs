@@ -1097,11 +1097,19 @@ impl DomHost for BrowserDomHost {
         true
     }
 
+    fn character_data(&self, key: DomKey) -> Option<String> {
+        let dom = self.dom.lock().unwrap();
+        let node = dom.get(key)?;
+        node.text()
+            .or_else(|| node.comment())
+            .map(|s| s.to_string())
+    }
+
     fn set_character_data(&mut self, key: DomKey, data: &str) -> bool {
         let mut dom = self.dom.lock().unwrap();
         if !matches!(
             dom.get(key).map(|n| &n.kind),
-            Some(NodeKind::Text(_))
+            Some(NodeKind::Text(_)) | Some(NodeKind::Comment(_))
         ) {
             return false;
         }
@@ -2477,6 +2485,9 @@ impl DomHost for SharedHost {
     }
     fn text_content(&self, key: DomKey) -> Option<String> {
         self.0.lock().unwrap().text_content(key)
+    }
+    fn character_data(&self, key: DomKey) -> Option<String> {
+        self.0.lock().unwrap().character_data(key)
     }
     fn set_text_content(&mut self, key: DomKey, text: &str) -> bool {
         self.0.lock().unwrap().set_text_content(key, text)

@@ -114,6 +114,13 @@ pub struct TabJs {
     /// cleared in `navigate`). The renderer records trusted
     /// gestures into it; `navigator.userActivation` reads it.
     activation: Rc<RefCell<crate::activation::UserActivation>>,
+    /// The tab's layout viewport in CSS px (compat round 1):
+    /// the ONE handle, shared with every fresh `BindingState`
+    /// (it survives navigation — a resize is not a navigation).
+    /// The worker writes it via [`Self::set_viewport`];
+    /// `window.matchMedia` / `innerWidth` / `innerHeight` read
+    /// it. Default is the worker's default viewport (1024×768).
+    viewport: Rc<std::cell::Cell<(f32, f32)>>,
     /// The tab's autoplay policy (Stage 16 Phase 1, Rec 7):
     /// default policy, no autoplay with sound. Phase 2's media
     /// elements consult it via [`Self::autoplay_decision`].
@@ -175,6 +182,8 @@ impl TabJs {
         // The bindings' handle is the tab's handle: one shared
         // state, not two that drift.
         bindings.borrow_mut().user_activation = Rc::clone(&activation);
+        let viewport = Rc::new(std::cell::Cell::new((1024.0, 768.0)));
+        bindings.borrow_mut().viewport = Rc::clone(&viewport);
         let (fetch_tx, fetch_rx) = std::sync::mpsc::channel();
         let (stream_tx, stream_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
@@ -196,6 +205,7 @@ impl TabJs {
             bytecode: BytecodeCache::new(DEFAULT_BYTECODE_CAPACITY_BYTES),
             bindings,
             activation,
+            viewport,
             autoplay_policy: crate::activation::AutoplayPolicy::new(),
             host: None,
             fetch_backend: None,
@@ -910,6 +920,10 @@ impl TabJs {
         // survives navigation, and the new realm's
         // `navigator.userActivation` must read the same state.
         new_bindings.borrow_mut().user_activation = Rc::clone(&self.activation);
+        // The viewport handle carries over too: a resize is not
+        // a navigation, and the new realm's `matchMedia` /
+        // `innerWidth` must read the current viewport.
+        new_bindings.borrow_mut().viewport = Rc::clone(&self.viewport);
         // A new document starts with no transient activation.
         self.activation.borrow_mut().clear_transient();
         if let Some(host) = &self.host {
@@ -975,6 +989,20 @@ impl TabJs {
     /// `dispatchEvent` must not unlock autoplay.
     pub fn note_user_activation(&mut self) {
         self.activation.borrow_mut().note_gesture();
+    }
+
+    /// Record a viewport resize (CSS px): the worker calls this
+    /// from its resize path, and `window.matchMedia` /
+    /// `innerWidth` / `innerHeight` read the value on the next
+    /// script evaluation. The shared cell survives navigation.
+    pub fn set_viewport(&mut self, width: f32, height: f32) {
+        self.viewport.set((width, height));
+    }
+
+    /// The current viewport in CSS px (for tests and for the
+    /// worker's own bookkeeping).
+    pub fn viewport(&self) -> (f32, f32) {
+        self.viewport.get()
     }
 
     /// Is transient activation alive right now?
@@ -2441,4 +2469,5 @@ mod tests {
         assert_eq!(read_num(&mut tab, "__seen[0][2]"), 1.0);
         assert!(read_num(&mut tab, "__seen[0][3]") > 0.0);
     }
+
 }

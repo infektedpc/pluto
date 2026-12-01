@@ -197,6 +197,12 @@ pub fn wrap_node<'js>(
         1 if host.borrow().tag_name(key).as_deref() == Some("audio") => "audioElement",
         1 => "element",
         3 => "text",
+        // Comment nodes are CharacterData too: they get the text
+        // prototype so `data` reads/writes the comment (React's
+        // flight loader flips `<!--$?-->` markers that way).
+        // Before this they fell through to the plain node
+        // prototype, which has no `data` accessor at all.
+        8 => "text",
         _ => "node",
     };
     let protos = registry_map(ctx, "prototypes")?;
@@ -367,6 +373,75 @@ pub fn install_prototypes<'js>(
     Ok(())
 }
 
+/// Install the DOM constructor globals (`Node`, `Element`,
+/// `HTMLElement`, `Text`, `Comment`, `Document`, `NodeList`)
+/// on `globalThis` (which is `window`). Compat round 1: no DOM
+/// constructor existed at all, so Apple's analytics threw
+/// `NodeList is not defined` and its modules threw
+/// `HTMLElement is not defined` — the pages could not even
+/// name the types they check against.
+///
+/// Each constructor is a plain function whose `.prototype` is
+/// the installed prototype object from the registry, so
+/// `instanceof` reads the real wrapper chains:
+/// `document.body instanceof HTMLElement` / `Element` /
+/// `Node` are all true, a text node is an `instanceof Text`,
+/// `document instanceof Document` is true. Calling one as a
+/// constructor throws `TypeError: Illegal constructor` per
+/// WebIDL (the function body throws; `class X extends
+/// HTMLElement {}` itself still evaluates — only
+/// instantiation throws, as in a browser without a
+/// custom-elements definition).
+///
+/// Deviations, documented: `HTMLElement.prototype` IS the
+/// element prototype object (there is no separate
+/// HTMLElement prototype), so an SVG element is also an
+/// `instanceof HTMLElement`, and `HTMLElement.prototype
+/// instanceof Element` is false. `NodeList` has no prototype
+/// object of its own — `querySelectorAll` returns a plain
+/// Array — so it is a bare class: the name resolves and
+/// `instanceof NodeList` evaluates (false for Pluto's Array
+/// results) instead of throwing `ReferenceError`.
+pub fn install_dom_constructors<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
+    let protos = registry_map(ctx, "prototypes").map_err(|e| format!("prototypes map: {e}"))?;
+    let globals = ctx.globals();
+    // Pure-JS install (no Rust closure capturing a JS value):
+    // a Rust `Function::new` closure holding a prototype
+    // object is a GC-invisible root — the captured object
+    // survives to `JS_FreeRuntime` and aborts the process
+    // (same hazard as `install_entries_iterator` documents).
+    let make: Function = ctx
+        .eval(
+            "(proto, name) => { const ctor = function() { throw new TypeError('Illegal constructor'); }; Object.defineProperty(ctor, 'name', { value: name }); ctor.prototype = proto; return ctor; }",
+        )
+        .map_err(|e| format!("dom constructors factory: {e}"))?;
+    for (proto_name, global_name) in [
+        ("node", "Node"),
+        ("element", "Element"),
+        ("element", "HTMLElement"),
+        ("text", "Text"),
+        ("text", "Comment"),
+        ("document", "Document"),
+    ] {
+        let proto: Object = protos
+            .get(proto_name)
+            .map_err(|e| format!("prototype {proto_name}: {e}"))?;
+        let ctor: Object = make
+            .call((proto, global_name))
+            .map_err(|e| format!("constructor {global_name}: {e}"))?;
+        globals
+            .set(global_name, ctor)
+            .map_err(|e| format!("install {global_name}: {e}"))?;
+    }
+    let node_list: Object = ctx
+        .eval("(class NodeList {})")
+        .map_err(|e| format!("NodeList class: {e}"))?;
+    globals
+        .set("NodeList", node_list)
+        .map_err(|e| format!("install NodeList: {e}"))?;
+    Ok(())
+}
+
 /// Helper: define a method on a prototype object.
 pub(crate) fn def_method<'js>(
     _ctx: &Ctx<'js>,
@@ -420,6 +495,63 @@ where
     proto
         .prop(name, Accessor::from(get))
         .map_err(|e| format!("install getter {name}: {e}"))
+}
+
+/// Which neighbour of a node a sibling/child getter wants.
+#[derive(Clone, Copy)]
+enum SiblingWhich {
+    Previous,
+    Next,
+    First,
+    Last,
+    PreviousElement,
+    NextElement,
+}
+
+/// One sibling/child navigation read: the wrapped neighbour, or
+/// `null` when there is none (no parent, first/last child, no
+/// element neighbour) or the key is stale. `Previous` /
+/// `Next` / the element variants walk the parent's child list;
+/// `First` / `Last` read the node's own children.
+fn sibling_value<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    this: &Object<'js>,
+    which: SiblingWhich,
+) -> rquickjs::Result<Value<'js>> {
+    let Some(key) = dom_key_of_this_opt(ctx, bindings, this)? else {
+        return Ok(js_null(ctx));
+    };
+    let host = match host_of(bindings) {
+        Ok(h) => h,
+        Err(_) => return Ok(js_null(ctx)),
+    };
+    if !host.borrow().validate(key) {
+        evict_wrapper(ctx, bindings, key);
+        return Ok(js_null(ctx));
+    }
+    let is_element = |k: DomKey| host.borrow().node_type(k) == Some(1);
+    let neighbour = match which {
+        SiblingWhich::First => host.borrow().children(key).into_iter().next(),
+        SiblingWhich::Last => host.borrow().children(key).into_iter().last(),
+        SiblingWhich::Previous | SiblingWhich::Next | SiblingWhich::PreviousElement | SiblingWhich::NextElement => {
+            let Some(parent) = host.borrow().parent(key) else {
+                return Ok(js_null(ctx));
+            };
+            let kids = host.borrow().children(parent);
+            let Some(pos) = kids.iter().position(|k| *k == key) else {
+                return Ok(js_null(ctx));
+            };
+            match which {
+                SiblingWhich::Previous => pos.checked_sub(1).and_then(|i| kids.get(i).copied()),
+                SiblingWhich::Next => kids.get(pos + 1).copied(),
+                SiblingWhich::PreviousElement => kids[..pos].iter().rev().copied().find(|k| is_element(*k)),
+                SiblingWhich::NextElement => kids[pos + 1..].iter().copied().find(|k| is_element(*k)),
+                _ => unreachable!(),
+            }
+        }
+    };
+    wrap_or_null(ctx, bindings, neighbour)
 }
 
 // ---------------------------------------------------------------- Node
@@ -503,6 +635,39 @@ fn install_node_methods<'js>(
             }
         }
         Ok(Value::from(arr))
+    })?;
+
+    // Sibling / child navigation (compat round 1: Yahoo's React
+    // flight loader walks `previousSibling` to find its
+    // `<!--$?-->` Suspense marker, and the getters did not exist
+    // at all — the read was `undefined`, so `$RC` threw
+    // "cannot set property 'data' of undefined"). All six read
+    // the parent's child list; the element variants skip
+    // non-elements (`nodeType` 1). A missing neighbour is `null`
+    // per spec; a stale key evicts the wrapper and reads `null`.
+    let b = Rc::clone(bindings);
+    def_getter(ctx, node, "previousSibling", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        sibling_value(&ctx, &b, &this, SiblingWhich::Previous)
+    })?;
+    let b = Rc::clone(bindings);
+    def_getter(ctx, node, "nextSibling", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        sibling_value(&ctx, &b, &this, SiblingWhich::Next)
+    })?;
+    let b = Rc::clone(bindings);
+    def_getter(ctx, node, "firstChild", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        sibling_value(&ctx, &b, &this, SiblingWhich::First)
+    })?;
+    let b = Rc::clone(bindings);
+    def_getter(ctx, node, "lastChild", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        sibling_value(&ctx, &b, &this, SiblingWhich::Last)
+    })?;
+    let b = Rc::clone(bindings);
+    def_getter(ctx, node, "previousElementSibling", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        sibling_value(&ctx, &b, &this, SiblingWhich::PreviousElement)
+    })?;
+    let b = Rc::clone(bindings);
+    def_getter(ctx, node, "nextElementSibling", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        sibling_value(&ctx, &b, &this, SiblingWhich::NextElement)
     })?;
 
     // nodeType / nodeName.
@@ -1142,10 +1307,15 @@ fn install_element_methods<'js>(
         })
     })?;
 
-    // id / className / lang: live content-attribute accessors.
+    // id / className / lang / hreflang: live content-attribute
+    // accessors. (`hreflang`: compat round 1 — Apple's locale
+    // switcher reads `link.hreflang.split("-")` for every
+    // `[hreflang]` element, and the property did not exist, so
+    // the read was `undefined` and `.split` threw.)
     install_attr_accessor(ctx, bindings, element, "id", "id")?;
     install_attr_accessor(ctx, bindings, element, "className", "class")?;
     install_attr_accessor(ctx, bindings, element, "lang", "lang")?;
+    install_attr_accessor(ctx, bindings, element, "hreflang", "hreflang")?;
 
     // children: the element children only (a plain JS Array in
     // M4, like childNodes — not a live HTMLCollection).
@@ -3175,7 +3345,10 @@ fn install_text_methods<'js>(
             return Ok(js_null(&ctx));
         };
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-        Ok(match host.borrow().text_content(key) {
+        // The node's OWN character data (text or comment), not
+        // the subtree text: `textContent` of a comment is "" —
+        // the comment's data lives only in `character_data`.
+        Ok(match host.borrow().character_data(key) {
             Some(t) => js(&ctx, t),
             None => js_null(&ctx),
         })
@@ -3188,7 +3361,7 @@ fn install_text_methods<'js>(
         if !host.borrow_mut().set_character_data(key, &data) {
             return Err(throw_type_error(
                 &ctx,
-                "CharacterData.data: the node is not a text node",
+                "CharacterData.data: the node is not a text or comment node",
             ));
         }
         Ok(())
@@ -3962,6 +4135,94 @@ pub fn install_window<'js>(
         install_event_handler_property(ctx, bindings, &globals, WINDOW_TARGET_ID, name)
             .map_err(|e| format!("install window.on{name}: {e}"))?;
     }
+
+    // `window.innerWidth` / `innerHeight` + `window.matchMedia`
+    // (compat round 1: Apple's breakpoint code calls
+    // `window.matchMedia("(max-width: …)").matches` and Pluto
+    // had neither it nor any viewport size — the call threw
+    // "not a function" and the footer init died). Both read the
+    // tab's shared viewport cell, which the worker updates on
+    // resize, so they track the live window size; `matches` is
+    // evaluated fresh on every `matchMedia()` call against
+    // `pluto_html::media_matches` (the same evaluator the
+    // preload scanner uses for `<link media>`). The
+    // `MediaQueryList` listener methods exist and accept a
+    // listener but never fire in v1 — the worker has no path
+    // back into the realm on resize — and `onchange` stays
+    // `null`; pages that re-call `matchMedia` (Apple's
+    // `getBreakpoint` does exactly that) always read the
+    // current value.
+    let b = Rc::clone(bindings);
+    let get_inner_width = move |_ctx: Ctx<'js>| -> rquickjs::Result<f64> {
+        Ok(b.borrow().viewport.get().0 as f64)
+    };
+    globals
+        .prop("innerWidth", Accessor::from(get_inner_width).enumerable())
+        .map_err(|e| format!("install innerWidth: {e}"))?;
+    let b = Rc::clone(bindings);
+    let get_inner_height = move |_ctx: Ctx<'js>| -> rquickjs::Result<f64> {
+        Ok(b.borrow().viewport.get().1 as f64)
+    };
+    globals
+        .prop("innerHeight", Accessor::from(get_inner_height).enumerable())
+        .map_err(|e| format!("install innerHeight: {e}"))?;
+    let b = Rc::clone(bindings);
+    let match_media = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, query: Coerced<String>| -> rquickjs::Result<Object<'js>> {
+            let query = query.0;
+            let width = b.borrow().viewport.get().0;
+            let matches = pluto_html::media_matches(&query, width);
+            let mql = Object::new(ctx.clone())?;
+            mql.set("media", query.as_str())?;
+            mql.set("matches", matches)?;
+            // Listener methods: accepted, never fired in v1 (see
+            // above). `onchange` is a plain writable property.
+            let noop = Function::new(ctx.clone(), move |_ctx: Ctx<'js>| -> rquickjs::Result<()> {
+                Ok(())
+            })?;
+            mql.set("addListener", Value::from(noop.clone()))?;
+            mql.set("removeListener", Value::from(noop.clone()))?;
+            mql.set("addEventListener", Value::from(noop.clone()))?;
+            mql.set("removeEventListener", Value::from(noop))?;
+            mql.prop("onchange", Property::from(rquickjs::Null).writable())?;
+            Ok(mql)
+        },
+    )
+    .map_err(|e| format!("install matchMedia: {e}"))?;
+    globals
+        .set("matchMedia", Value::from(match_media))
+        .map_err(|e| format!("install matchMedia: {e}"))?;
+
+    // `window.screen` (compat round 1: Apple's `head.built.js`
+    // feature test reads `window.screen.width` and Pluto had no
+    // `screen` at all — the read threw "cannot read property
+    // 'width' of undefined" and the `tablet` test died). The
+    // dimensions read the tab's shared viewport cell: Pluto has
+    // no display-size channel, so the screen reports the window
+    // size, not the physical display (documented deviation —
+    // a non-maximised window understates the display). Depth
+    // is 24-bit, the usual desktop value.
+    let screen = Object::new(ctx.clone()).map_err(|e| format!("install screen: {e}"))?;
+    for (name, idx) in [("width", 0usize), ("height", 1usize), ("availWidth", 0usize), ("availHeight", 1usize)] {
+        let b = Rc::clone(bindings);
+        let get_dim = move |_ctx: Ctx<'js>| -> rquickjs::Result<f64> {
+            let v = b.borrow().viewport.get();
+            Ok(if idx == 0 { v.0 } else { v.1 } as f64)
+        };
+        screen
+            .prop(name, Accessor::from(get_dim).enumerable())
+            .map_err(|e| format!("install screen.{name}: {e}"))?;
+    }
+    screen
+        .set("colorDepth", 24.0)
+        .map_err(|e| format!("install screen.colorDepth: {e}"))?;
+    screen
+        .set("pixelDepth", 24.0)
+        .map_err(|e| format!("install screen.pixelDepth: {e}"))?;
+    globals
+        .set("screen", Value::from(screen))
+        .map_err(|e| format!("install screen: {e}"))?;
 
     install_location(ctx, bindings).map_err(|e| format!("install location: {e}"))?;
 

@@ -22,6 +22,7 @@ mod renderer;
 pub mod downloads;
 pub mod renderer_process;
 mod security;
+mod shell_theme;
 mod viewport;
 
 /// Test-only lock serialising the tests that mutate the
@@ -780,6 +781,13 @@ pub struct PlutoBrowser {
     /// The flyout's target progress: 1.0 while a tab is hovered,
     /// 0.0 while it collapses.
     flyout_target: f32,
+    /// Whether the mouse is over the "+" new-tab chip (record
+    /// 72): the glyph is white idle and loading-blue on hover
+    /// (see `plus_glyph_color`). Tracked by `mouse_area`, like
+    /// the tab flyout — the glyph's explicit colour wins over
+    /// the button style, so the hover state has to live here
+    /// rather than in a button style.
+    plus_hovered: bool,
     /// The address-bar load glow's fade (2026-11-30): `Some(elapsed)`
     /// while the full-outline flash + fade runs after a load
     /// completes — 0.0..0.35 s is the flash, 0.35..1.15 s fades to
@@ -1057,6 +1065,11 @@ pub enum Message {
     TabHovered(usize),
     /// The mouse left a vertical tab's chip: collapse its flyout.
     TabUnhovered(usize),
+    /// The mouse entered / left the "+" new-tab chip (record
+    /// 72): drives the glyph's white-idle / blue-hover colour
+    /// (see `plus_glyph_color`). `true` on enter, `false` on
+    /// exit.
+    PlusHovered(bool),
     /// One frame of the hover slide-out animation (16 ms ticker
     /// while a flyout is expanding or collapsing).
     HoverTick,
@@ -1881,7 +1894,7 @@ impl PlutoBrowser {
         let pencil = widget::button::custom(
             widget::icon(bundled_icon(PENCIL_ICON_SVG)).size(16),
         )
-        .class(small_button_style(
+        .class(bookmarks_bar_control_style(
             SmallButtonBase::Text,
             self.bookmarks_edit_mode,
         ))
@@ -1948,7 +1961,7 @@ impl PlutoBrowser {
             };
             remove_children.push(
                 widget::button::text("×")
-                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .class(bookmarks_bar_control_style(SmallButtonBase::Text, false))
                     .on_press(message)
                     .into(),
             );
@@ -1956,7 +1969,7 @@ impl PlutoBrowser {
         } else if is_folder {
             let id = folder_id.clone().unwrap_or_default();
             widget::button::custom(widget::row(row_children).spacing(4))
-                .class(small_button_style(
+                .class(accent_hover_button_style(
                     SmallButtonBase::Text,
                     self.open_folder.as_deref() == Some(id.as_str()),
                 ))
@@ -1993,7 +2006,7 @@ impl PlutoBrowser {
             BarContextMenu::Bar => {
                 items.push(
                     widget::button::text("Add bookmark")
-                        .class(small_button_style(SmallButtonBase::Text, false))
+                        .class(bookmarks_bar_control_style(SmallButtonBase::Text, false))
                         .on_press(Message::BarAddBookmark)
                         .width(Length::Fill)
                         .into(),
@@ -2039,7 +2052,7 @@ impl PlutoBrowser {
             BarContextMenu::Folder { id } => {
                 items.push(
                     widget::button::text("Add bookmark here")
-                        .class(small_button_style(SmallButtonBase::Text, false))
+                        .class(bookmarks_bar_control_style(SmallButtonBase::Text, false))
                         .on_press(Message::BarAddBookmarkHere(id.clone()))
                         .width(Length::Fill)
                         .into(),
@@ -2265,17 +2278,42 @@ impl PlutoBrowser {
     }
 
     /// The "+" new-tab chip, pinned at a column's bottom.
+    ///
+    /// The glyph carries its own colour (record 72): the
+    /// `Transparent` button class paints its text in the
+    /// transparent component's `on` colour — alpha 0 in the
+    /// pinned libcosmic (rev ecc5fe4, `TRANSPARENT_COMPONENT`,
+    /// `src/theme/mod.rs:32`, all `CosmicColor::new(0,0,0,0)`;
+    /// `Button::Transparent` maps to it in
+    /// `src/theme/style/button.rs`, and the button passes that
+    /// colour down to its content) — so a bare `text("+")`
+    /// inherits transparent and vanishes against the chip's
+    /// dark background. The explicit colour fixes it
+    /// (`theme::Text::Color` — plain `.color()` does not compile
+    /// on the pinned libcosmic: `Text::Custom` is a fn pointer,
+    /// so `From<StyleFn>` is unimplemented for `theme::Text`);
+    /// the hover state comes from the `mouse_area` below because
+    /// an explicit `Text` colour wins over the button style
+    /// (iced_core `text.rs`: `appearance.color.unwrap_or
+    /// (style.text_color)`), so no button style could turn
+    /// the glyph accent on hover.
     fn plus_chip(&self) -> Element<'_, Message> {
-        let content = widget::container(widget::text("+"))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill);
+        let content = widget::container(
+            widget::text("+").class(cosmic::theme::Text::Color(
+                shell_theme::plus_glyph_color(&cosmic::theme::active(), self.plus_hovered),
+            )),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill);
         let button = widget::button::custom(content)
             .class(cosmic::theme::Button::Transparent)
             .on_press(Message::NewTab)
             .width(Length::Fixed(TAB_CHIP))
             .height(Length::Fixed(TAB_CHIP));
-        widget::container(button)
-            .style(|theme| tab_chip_style(theme, false))
+        let chip = widget::container(button).style(|theme| tab_chip_style(theme, false));
+        cosmic::iced::widget::mouse_area(chip)
+            .on_enter(Message::PlusHovered(true))
+            .on_exit(Message::PlusHovered(false))
             .into()
     }
 
@@ -2306,7 +2344,7 @@ impl PlutoBrowser {
             );
             row_children.push(
                 widget::button::text("×")
-                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .class(accent_hover_button_style(SmallButtonBase::Text, false))
                     .on_press(Message::CloseTab(index))
                     .into(),
             );
@@ -3415,7 +3453,7 @@ impl PlutoBrowser {
                         let property_for_remove = decl.property.clone();
                         row_elements.push(
                             widget::button::text("×")
-                                .class(small_button_style(SmallButtonBase::Text, false))
+                                .class(accent_hover_button_style(SmallButtonBase::Text, false))
                                 .on_press(Message::DevToolsStyleOverrideRemove(property_for_remove))
                                 .into(),
                         );
@@ -3500,7 +3538,19 @@ impl PlutoBrowser {
                 .into();
         }
         let letter = initial_letter(&tab.active_url, &tab.title);
-        widget::text(letter.to_string()).into()
+        // The fallback letter is shell text on a dark chip: the
+        // scheme white (`neutral_10`), not the inherited theme
+        // text colour — so every tab glyph reads the same white.
+        // (`.color()` does not compile on the pinned libcosmic:
+        // `Text::Custom` is a fn pointer, so `From<StyleFn>` is
+        // unimplemented for `theme::Text`; `Text::Color` is the
+        // equivalent — the catalog maps it to a style with that
+        // colour.)
+        widget::text(letter.to_string())
+            .class(cosmic::theme::Text::Color(crate::shell_theme::white(
+                &cosmic::theme::active(),
+            )))
+            .into()
     }
 
     /// The open History list panel: a header row plus one row
@@ -3651,19 +3701,19 @@ pub const FOLDER_DIALOG_WIDTH: f32 = 320.0;
 /// other bundled icons (own drawing, filled with the theme's
 /// icon color via `symbolic(true)` — no file needed, folders
 /// have no favicon to load).
-pub const FOLDER_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M2 4.5V4a1 1 0 0 1 1-1h3l1.5 2H13a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4.5z" fill="#232323"/></svg>"##;
+pub const FOLDER_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M2 4.5V4a1 1 0 0 1 1-1h3l1.5 2H13a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4.5z" fill="currentColor"/></svg>"##;
 
 /// The bookmarks bar's pencil glyph (bookmarks round,
 /// 2026-11-28): a built-in 16×16 SVG, same treatment as the
 /// folder glyph — the edit-mode toggle at the bar's far right.
-pub const PENCIL_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M11 2.5a1.77 1.77 0 0 1 2.5 0l0 0a1.77 1.77 0 0 1 0 2.5L6 12.5 2.5 13.5 3.5 10 11 2.5z" fill="#232323"/></svg>"##;
+pub const PENCIL_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M11 2.5a1.77 1.77 0 0 1 2.5 0l0 0a1.77 1.77 0 0 1 0 2.5L6 12.5 2.5 13.5 3.5 10 11 2.5z" fill="currentColor"/></svg>"##;
 
 /// The bookmark dialog's star glyph (bookmarks round,
 /// 2026-11-28): a built-in 16×16 SVG, same treatment as the
 /// folder glyph — the title row's star, matching Firefox's
 /// dialog (the nav star is a text glyph; the dialog uses the
 /// icon so it renders in both themes).
-pub const STAR_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5l2.1 4.2 4.6.7-3.3 3.2.8 4.6L8 12l-4.2 2.2.8-4.6-3.3-3.2 4.6-.7L8 1.5z" fill="#232323"/></svg>"##;
+pub const STAR_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.5l2.1 4.2 4.6.7-3.3 3.2.8 4.6L8 12l-4.2 2.2.8-4.6-3.3-3.2 4.6-.7L8 1.5z" fill="currentColor"/></svg>"##;
 
 /// The floating menu overlay's top offset (follow-up UI work,
 /// 2026-11-27): how far below the window top the popup hangs, so
@@ -4084,6 +4134,195 @@ fn small_button_style(base: SmallButtonBase, selected: bool) -> cosmic::theme::B
                     &base.class(),
                 );
             style.border_radius = radius;
+            style
+        }),
+    }
+}
+
+/// A `Button::Custom` style that looks exactly like the theme's
+/// round icon button (`Button::Icon`) but paints its icon (and
+/// text) in the theme accent while hovered (record 72,
+/// Joel-confirmed: adhere to libcosmic colours — the accent is
+/// `accent_blue` `#63D0DF` by default, read from the theme via
+/// `shell_theme::accent`, never hardcoded). Idle is the plain
+/// Icon style, bit for bit: the icon colour stays `None`, so
+/// the icon falls back to the theme's icon colour. Pressed and
+/// disabled delegate unchanged. Used by the nav row's round
+/// icon buttons (Back, Forward, Reload, Home, Go, star,
+/// hamburger).
+fn icon_button_style() -> cosmic::theme::Button {
+    use cosmic::widget::button::Style as ButtonStyle;
+    cosmic::theme::Button::Custom {
+        active: Box::new(|focused, theme| {
+            <cosmic::Theme as cosmic::widget::button::Catalog>::active(
+                theme,
+                focused,
+                false,
+                &cosmic::theme::Button::Icon,
+            )
+        }),
+        disabled: Box::new(|theme| {
+            <cosmic::Theme as cosmic::widget::button::Catalog>::disabled(
+                theme,
+                &cosmic::theme::Button::Icon,
+            )
+        }),
+        hovered: Box::new(|focused, theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::hovered(
+                    theme,
+                    focused,
+                    false,
+                    &cosmic::theme::Button::Icon,
+                );
+            let accent = crate::shell_theme::accent(theme);
+            style.icon_color = Some(accent);
+            style.text_color = Some(accent);
+            style
+        }),
+        pressed: Box::new(|focused, theme| {
+            <cosmic::Theme as cosmic::widget::button::Catalog>::pressed(
+                theme,
+                focused,
+                false,
+                &cosmic::theme::Button::Icon,
+            )
+        }),
+    }
+}
+
+/// A `Button::Custom` style like `small_button_style(base,
+/// selected)` — the shared helper is NOT touched — but with
+/// the icon/text in the theme accent while hovered (record 72).
+/// Idle, pressed, and disabled are the plain `base` style,
+/// bit for bit. Used where a small text button carries an
+/// icon: the bookmarks-bar folder chip (its folder icon goes
+/// accent on hover; the chip label goes with it, since the
+/// button has one text colour) and the "×" close buttons in
+/// the tab flyout and the DevTools style rows.
+fn accent_hover_button_style(
+    base: SmallButtonBase,
+    selected: bool,
+) -> cosmic::theme::Button {
+    use cosmic::iced::core::border::Radius;
+    use cosmic::widget::button::Style as ButtonStyle;
+    let radius = Radius::from(SHELL_RADIUS);
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::active(
+                    theme,
+                    focused,
+                    selected,
+                    &base.class(),
+                );
+            style.border_radius = radius;
+            style
+        }),
+        disabled: Box::new(move |theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::disabled(
+                    theme,
+                    &base.class(),
+                );
+            style.border_radius = radius;
+            style
+        }),
+        hovered: Box::new(move |focused, theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::hovered(
+                    theme,
+                    focused,
+                    selected,
+                    &base.class(),
+                );
+            style.border_radius = radius;
+            let accent = crate::shell_theme::accent(theme);
+            style.icon_color = Some(accent);
+            style.text_color = Some(accent);
+            style
+        }),
+        pressed: Box::new(move |focused, theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::pressed(
+                    theme,
+                    focused,
+                    selected,
+                    &base.class(),
+                );
+            style.border_radius = radius;
+            style
+        }),
+    }
+}
+
+/// A `Button::Custom` style like `small_button_style(base,
+/// selected)` — again, the shared helper is NOT touched — but
+/// with a white base and theme-accent hover (record 72,
+/// Joel-confirmed): idle icon/text are the palette's
+/// `neutral_10` white, hovered (and pressed, while the pointer
+/// is held over it) are the theme accent, disabled is the
+/// plain `base` style. Used ONLY by the bookmarks-bar
+/// delete/edit/add controls: the edit-mode "×" on every chip,
+/// the pencil toggle, and the "Add bookmark" / "Add bookmark
+/// here" context-menu items.
+fn bookmarks_bar_control_style(
+    base: SmallButtonBase,
+    selected: bool,
+) -> cosmic::theme::Button {
+    use cosmic::iced::core::border::Radius;
+    use cosmic::widget::button::Style as ButtonStyle;
+    let radius = Radius::from(SHELL_RADIUS);
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::active(
+                    theme,
+                    focused,
+                    selected,
+                    &base.class(),
+                );
+            style.border_radius = radius;
+            let white = crate::shell_theme::white(theme);
+            style.icon_color = Some(white);
+            style.text_color = Some(white);
+            style
+        }),
+        disabled: Box::new(move |theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::disabled(
+                    theme,
+                    &base.class(),
+                );
+            style.border_radius = radius;
+            style
+        }),
+        hovered: Box::new(move |focused, theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::hovered(
+                    theme,
+                    focused,
+                    selected,
+                    &base.class(),
+                );
+            style.border_radius = radius;
+            let accent = crate::shell_theme::accent(theme);
+            style.icon_color = Some(accent);
+            style.text_color = Some(accent);
+            style
+        }),
+        pressed: Box::new(move |focused, theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::pressed(
+                    theme,
+                    focused,
+                    selected,
+                    &base.class(),
+                );
+            style.border_radius = radius;
+            let accent = crate::shell_theme::accent(theme);
+            style.icon_color = Some(accent);
+            style.text_color = Some(accent);
             style
         }),
     }
@@ -5061,6 +5300,7 @@ impl Application for PlutoBrowser {
             flyout_tab: None,
             flyout_progress: 0.0,
             flyout_target: 0.0,
+            plus_hovered: false,
             // Address-bar glow (2026-11-30): no fade running at
             // startup — the glow only appears once a load does.
             address_glow_fade: None,
@@ -6761,6 +7001,9 @@ impl Application for PlutoBrowser {
                     self.flyout_target = 0.0;
                 }
             }
+            Message::PlusHovered(hovered) => {
+                self.plus_hovered = hovered;
+            }
             Message::HoverTick => {
                 if self.flyout_tab.is_some() {
                     if self.flyout_progress < self.flyout_target {
@@ -7357,10 +7600,12 @@ impl Application for PlutoBrowser {
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/star-filled-symbolic.svg"
             )))
+            .class(icon_button_style())
         } else {
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/star-symbolic.svg"
             )))
+            .class(icon_button_style())
         };
         // The bookmark star (filled when the current page is
         // bookmarked) and the hamburger menu, both after the
@@ -7373,26 +7618,31 @@ impl Application for PlutoBrowser {
         let go = widget::button::icon(bundled_icon(include_bytes!(
             "../assets/icons/go-symbolic.svg"
         )))
+        .class(icon_button_style())
         .on_press(Message::Navigate);
         let nav_bar = widget::row([
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/go-previous-symbolic.svg"
             )))
+            .class(icon_button_style())
             .on_press(Message::Back)
             .into(),
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/go-next-symbolic.svg"
             )))
+            .class(icon_button_style())
             .on_press(Message::Forward)
             .into(),
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/view-refresh-symbolic.svg"
             )))
+            .class(icon_button_style())
             .on_press(Message::Reload)
             .into(),
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/go-home-symbolic.svg"
             )))
+            .class(icon_button_style())
             .on_press(Message::Home)
             .into(),
             // Address-bar load glow (2026-11-30): the input is the
@@ -7448,6 +7698,7 @@ impl Application for PlutoBrowser {
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/open-menu-symbolic.svg"
             )))
+            .class(icon_button_style())
             .on_press(Message::ToggleMenu)
             .into(),
         ])
@@ -7667,6 +7918,16 @@ mod tests {
     /// in the theme's icon color. A truncated or corrupt asset would
     /// otherwise fail silently at runtime: the same blank button as
     /// the theme lookup it replaced.
+    ///
+    /// The shape fill is `currentColor` (record 72): no per-icon
+    /// hex may remain in the source. The fill value is inert
+    /// under the symbolic recoloring — iced's `Svg.color`
+    /// ("the whole Svg will be painted with it — ignoring any
+    /// intrinsic colors") always supplies the icon colour from
+    /// the button style (or the renderer fallback), so the
+    /// `currentColor` fill never renders as a colour of its own.
+    /// The Xvfb screenshots in the round report prove the icons
+    /// follow the white / theme-accent scheme end to end.
     #[test]
     fn bundled_nav_icons_are_valid_single_color_svgs() {
         let icons: [&[u8]; 6] = [
@@ -7685,7 +7946,7 @@ mod tests {
                 text.contains("viewBox=\"0 0 16 16\""),
                 "icon is a 16x16 canvas"
             );
-            // Every painted fill must be the one shape color. The
+            // Every painted fill must be `currentColor`. The
             // root fill="none" is not painted, and the clip-path
             // rect's white is a mask, never drawn.
             let fills: Vec<&str> = text
@@ -7696,12 +7957,249 @@ mod tests {
                 .collect();
             assert!(!fills.is_empty(), "icon has a painted fill");
             assert!(
-                fills.iter().all(|f| *f == "#232323"),
+                fills.iter().all(|f| *f == "currentColor"),
                 "icon is a single-color shape: {fills:?}"
             );
             // And the handle builds without panicking.
             let _handle = bundled_icon(bytes);
         }
+        // The inline bookmark icons carry the same rule: folder,
+        // pencil, and dialog star are `currentColor` shapes, and
+        // no `#232323` (or any hex) remains in them.
+        for bytes in [FOLDER_ICON_SVG, PENCIL_ICON_SVG, STAR_ICON_SVG] {
+            let text = std::str::from_utf8(bytes).expect("icon is UTF-8");
+            assert!(
+                text.contains("fill=\"currentColor\""),
+                "inline icon uses currentColor"
+            );
+            assert!(!text.contains('#'), "inline icon has no hex fill");
+            let _handle = bundled_icon(bytes);
+        }
+    }
+
+    /// Hex for a test print (rounded — `as u8` truncation would
+    /// read `#62` for a `0x63/255` channel).
+    fn hex_of(c: cosmic::iced::core::Color) -> String {
+        format!(
+            "#{:02X}{:02X}{:02X}",
+            (c.r * 255.0).round() as u8,
+            (c.g * 255.0).round() as u8,
+            (c.b * 255.0).round() as u8,
+        )
+    }
+
+    #[test]
+    fn shell_scheme_values() {
+        // Record 72 (Joel-confirmed: adhere to libcosmic
+        // colours): the scheme names libcosmic palette entries,
+        // it invents no hex. This test pins the dark-default
+        // values those entries resolve to, so a pinned-libcosmic
+        // change fails loudly here instead of silently
+        // recolouring the shell. The print is the record: run
+        // with `--nocapture` to read the theme shades back.
+        use cosmic::iced::core::Color;
+        let theme = cosmic::Theme::dark();
+        let component = &theme.current_container().component;
+        let base = Color::from(component.base);
+        let hover = Color::from(component.hover);
+        let divider = Color::from(component.divider);
+        let on = Color::from(component.on);
+        let accent = crate::shell_theme::accent(&theme);
+        let white = crate::shell_theme::white(&theme);
+        eprintln!(
+            "scheme dark: base={} hover={} divider={} on={} accent={} white={} accent_text={}",
+            hex_of(base),
+            hex_of(hover),
+            hex_of(divider),
+            hex_of(on),
+            hex_of(accent),
+            hex_of(white),
+            hex_of(Color::from(theme.cosmic().accent_text_color())),
+        );
+        // The accent is the palette's accent_blue, the white is
+        // the palette's neutral_10. Compared as hex: the theme
+        // path converts via Srgba, `from_rgb8` divides directly,
+        // and the two f32 roundings differ in the last bit.
+        assert_eq!(hex_of(accent), "#63D0DF");
+        assert_eq!(hex_of(white), "#FFFFFF");
+        // The shell shades, read back from the dark default:
+        // base is neutral_3, hover a step lighter, divider and
+        // the on-colour a light grey — all neutral (no hue).
+        assert_eq!(hex_of(base), "#2E2E2E");
+        assert_eq!(hex_of(hover), "#434343");
+        assert_eq!(hex_of(divider), "#C0C0C0");
+        assert_eq!(hex_of(on), "#C0C0C0");
+        for (name, c) in [
+            ("base", base),
+            ("hover", hover),
+            ("divider", divider),
+            ("on", on),
+        ] {
+            // Rounded bytes: the Srgba→Color conversion leaves
+            // last-bit float noise between channels.
+            let byte = |v: f32| (v * 255.0).round() as u8;
+            assert_eq!(byte(c.r), byte(c.g), "{name} is a neutral grey");
+            assert_eq!(byte(c.g), byte(c.b), "{name} is a neutral grey");
+        }
+        assert!(base.r < hover.r, "hover is lighter than base");
+        assert!(hover.r < divider.r, "divider is lighter than hover");
+        // The glow's blue is deliberately NOT the accent (see
+        // the conflict test below): it stays `#2f7bff`.
+        assert_eq!(hex_of(address_glow::GLOW_BLUE), "#2F7BFF");
+    }
+
+    #[test]
+    fn glow_blue_differs_from_theme_accent_known_conflict() {
+        // CONFLICT, reported not resolved (record 72): the glow
+        // traces `#2f7bff` while shell icons hover the theme
+        // accent `#63D0DF`. This test pins the fact so neither
+        // side can drift silently — resolving it is Joel's call
+        // (glow moves to the accent, or the accent is overridden
+        // to the glow blue).
+        let theme = cosmic::Theme::dark();
+        assert_eq!(hex_of(address_glow::GLOW_BLUE), "#2F7BFF");
+        assert_eq!(hex_of(crate::shell_theme::accent(&theme)), "#63D0DF");
+        assert_ne!(address_glow::GLOW_BLUE, crate::shell_theme::accent(&theme));
+    }
+
+    #[test]
+    fn plus_glyph_color_is_white_idle_and_accent_hovered() {
+        // Record 72: the "+" glyph is the scheme white idle and
+        // the theme accent on hover — white is `neutral_10`,
+        // the accent is `accent_blue`, both read from the theme.
+        // (Hex-compared: the theme path converts via Srgba and
+        // `from_rgb8` divides directly — last-bit f32 differs.)
+        let theme = cosmic::Theme::dark();
+        assert_eq!(
+            hex_of(crate::shell_theme::plus_glyph_color(&theme, false)),
+            "#FFFFFF"
+        );
+        assert_eq!(
+            hex_of(crate::shell_theme::plus_glyph_color(&theme, true)),
+            "#63D0DF"
+        );
+        // And the helper agrees with the scheme readers.
+        assert_eq!(
+            crate::shell_theme::plus_glyph_color(&theme, false),
+            crate::shell_theme::white(&theme)
+        );
+        assert_eq!(
+            crate::shell_theme::plus_glyph_color(&theme, true),
+            crate::shell_theme::accent(&theme)
+        );
+    }
+
+    #[test]
+    fn icon_button_style_hover_is_theme_accent_idle_is_icon() {
+        // Record 72: the nav icons keep the plain Icon style
+        // idle (icon colour `None` = theme fallback) and turn
+        // the theme accent on hover; nothing else moves.
+        let theme = cosmic::Theme::dark();
+        let (active, hovered) = match icon_button_style() {
+            cosmic::theme::Button::Custom {
+                active, hovered, ..
+            } => (active, hovered),
+            _ => panic!("icon_button_style must be Button::Custom"),
+        };
+        let idle = active(false, &theme);
+        assert_eq!(idle.icon_color, None);
+        let accent = crate::shell_theme::accent(&theme);
+        let hov = hovered(false, &theme);
+        assert_eq!(hov.icon_color, Some(accent));
+        assert_eq!(hov.text_color, Some(accent));
+        // Backgrounds are the plain Icon style's, untouched.
+        let plain_idle =
+            <cosmic::Theme as cosmic::widget::button::Catalog>::active(
+                &theme,
+                false,
+                false,
+                &cosmic::theme::Button::Icon,
+            );
+        let plain_hover =
+            <cosmic::Theme as cosmic::widget::button::Catalog>::hovered(
+                &theme,
+                false,
+                false,
+                &cosmic::theme::Button::Icon,
+            );
+        assert_eq!(idle.background, plain_idle.background);
+        assert_eq!(hov.background, plain_hover.background);
+    }
+
+    #[test]
+    fn accent_hover_button_style_hover_is_accent_idle_matches_small_button_style() {
+        // Record 72: the folder chip and the flyout / DevTools
+        // "×" buttons keep the shared small-button look idle
+        // and turn the theme accent on hover.
+        let theme = cosmic::Theme::dark();
+        let (active, hovered) = match accent_hover_button_style(SmallButtonBase::Text, false)
+        {
+            cosmic::theme::Button::Custom {
+                active, hovered, ..
+            } => (active, hovered),
+            _ => panic!("accent_hover_button_style must be Button::Custom"),
+        };
+        let plain_active = <cosmic::Theme as cosmic::widget::button::Catalog>::active(
+            &theme,
+            false,
+            false,
+            &cosmic::theme::Button::Text,
+        );
+        let plain_hover = <cosmic::Theme as cosmic::widget::button::Catalog>::hovered(
+            &theme,
+            false,
+            false,
+            &cosmic::theme::Button::Text,
+        );
+        let idle = active(false, &theme);
+        assert_eq!(idle.icon_color, plain_active.icon_color);
+        assert_eq!(idle.text_color, plain_active.text_color);
+        assert_eq!(idle.background, plain_active.background);
+        let accent = crate::shell_theme::accent(&theme);
+        let hov = hovered(false, &theme);
+        assert_eq!(hov.icon_color, Some(accent));
+        assert_eq!(hov.text_color, Some(accent));
+        assert_eq!(hov.background, plain_hover.background);
+    }
+
+    #[test]
+    fn bookmarks_bar_control_style_is_white_idle_accent_hovered() {
+        // Record 72: the bookmarks-bar delete/edit/add
+        // controls are the scheme white idle and the theme
+        // accent on hover (and while pressed); disabled is the
+        // plain Text style, and the shared helper is untouched
+        // (its own tests still pin it).
+        let theme = cosmic::Theme::dark();
+        let (active, disabled, hovered, pressed) =
+            match bookmarks_bar_control_style(SmallButtonBase::Text, false) {
+                cosmic::theme::Button::Custom {
+                    active,
+                    disabled,
+                    hovered,
+                    pressed,
+                } => (active, disabled, hovered, pressed),
+                _ => panic!("bookmarks_bar_control_style must be Button::Custom"),
+            };
+        let white = crate::shell_theme::white(&theme);
+        let idle = active(false, &theme);
+        assert_eq!(idle.icon_color, Some(white));
+        assert_eq!(idle.text_color, Some(white));
+        let accent = crate::shell_theme::accent(&theme);
+        let hov = hovered(false, &theme);
+        assert_eq!(hov.icon_color, Some(accent));
+        assert_eq!(hov.text_color, Some(accent));
+        let press = pressed(false, &theme);
+        assert_eq!(press.icon_color, Some(accent));
+        assert_eq!(press.text_color, Some(accent));
+        let plain_disabled =
+            <cosmic::Theme as cosmic::widget::button::Catalog>::disabled(
+                &theme,
+                &cosmic::theme::Button::Text,
+            );
+        let dis = disabled(&theme);
+        assert_eq!(dis.icon_color, plain_disabled.icon_color);
+        assert_eq!(dis.text_color, plain_disabled.text_color);
+        assert_eq!(dis.background, plain_disabled.background);
     }
 
     #[test]
