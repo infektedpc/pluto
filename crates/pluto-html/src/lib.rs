@@ -118,6 +118,16 @@ pub enum QuirksMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeKind {
     Document,
+    /// A `<template>` element's `content` fragment (WHATWG HTML
+    /// §4.12.3): the template's children live here, NOT under the
+    /// `<template>` element in the main tree. It behaves like a
+    /// `Document` for serialisation (children only, no wrapper)
+    /// but reports DOM `nodeType` 11 and `#document-fragment`
+    /// as its `nodeName`. Created by the tree builder
+    /// (`builder::insert_template`) and by
+    /// [`Dom::create_document_fragment`]; reached from the live
+    /// `Dom` via [`Dom::template_content`].
+    DocumentFragment,
     Element { tag: String },
     Text(String),
     Comment(String),
@@ -348,6 +358,17 @@ pub struct Dom {
     /// 13 Rec 1), so controls created by the parser, by
     /// `createElement`, or by cloning all share one seeding path.
     form_states: HashMap<NodeId, FormControlState>,
+    /// `<template>` contents (WHATWG fix round 3): template
+    /// element id → its `content` fragment node id. Populated by
+    /// the tree builder at parse time (see
+    /// [`builder::TreeBuilder::finish`]) and by the clone paths
+    /// that copy a template, so `parse()` alone — no side map —
+    /// exposes the contents. The fragment nodes themselves live
+    /// in the arena, detached from the main tree (their parent
+    /// is `None`), so layout/style walks from the document root
+    /// never reach them: template contents are inert by
+    /// construction.
+    template_contents: HashMap<NodeId, NodeId>,
 }
 
 impl Dom {
@@ -425,6 +446,28 @@ impl Dom {
 
     pub fn set_quirks_mode(&mut self, mode: QuirksMode) {
         self.quirks_mode = mode;
+    }
+
+    /// The `content` fragment of a `<template>` element (WHATWG
+    /// HTML §4.12.3), or `None` when `id` is not a template with
+    /// contents. The fragment's children are the template's
+    /// contents; the template element itself has none in the main
+    /// tree.
+    pub fn template_content(&self, template: NodeId) -> Option<NodeId> {
+        self.template_contents.get(&template).copied()
+    }
+
+    /// Replace the whole `<template>`-contents map (the tree
+    /// builder's path: it hands the map it built over at parse
+    /// time, so `parse()` exposes contents without a side map).
+    pub fn set_template_contents(&mut self, map: HashMap<NodeId, NodeId>) {
+        self.template_contents = map;
+    }
+
+    /// Register one template's contents (the clone paths: a
+    /// cloned template gets a cloned fragment).
+    pub fn set_template_content(&mut self, template: NodeId, contents: NodeId) {
+        self.template_contents.insert(template, contents);
     }
 
     /// The `Doctype` child of the document root, if the document had
@@ -715,6 +758,22 @@ impl Dom {
     pub fn create_document(&mut self) -> NodeId {
         self.arena.insert(Node {
             kind: NodeKind::Document,
+            parent: None,
+            children: Vec::new(),
+            attrs: Vec::new(),
+            ns: String::new(),
+            dirty: DirtyFlags::default(),
+        })
+    }
+
+    /// A bare `DocumentFragment` node with no parent — a
+    /// `<template>` element's `content` holder (WHATWG HTML
+    /// §4.12.3). Like [`create_document`](Self::create_document)
+    /// it is detached from the main tree; unlike a `Document` it
+    /// reports DOM `nodeType` 11.
+    pub fn create_document_fragment(&mut self) -> NodeId {
+        self.arena.insert(Node {
+            kind: NodeKind::DocumentFragment,
             parent: None,
             children: Vec::new(),
             attrs: Vec::new(),
@@ -2495,5 +2554,68 @@ mod tests {
         assert!(dom.dirty_set().is_empty());
         let root = dom.root().unwrap();
         assert!(!dom.get(root).unwrap().dirty.style_subtree);
+    }
+
+    // ---- WHATWG fix round 3: <template> contents in the live Dom ----
+
+    #[test]
+    fn template_content_exposed_via_parse() {
+        // WHATWG HTML §4.12.3: a <template>'s children belong to
+        // its `content` fragment — the element itself is empty in
+        // the main tree. This drives `parse()`, NOT
+        // `parse_detailed`: the old side map was unreachable from
+        // the plain parse, so template contents were orphaned.
+        let dom = parse("<!doctype html><template><p>x</p></template>");
+        let root = dom.root().unwrap();
+        let template = find_tag(&dom, root, "template").unwrap();
+        // The element itself has no children in the main tree.
+        assert!(dom.children(template).is_empty());
+        // …but its content fragment holds the markup.
+        let contents = dom.template_content(template).expect("content fragment");
+        assert_eq!(dom.children(contents).len(), 1);
+        let p = dom.children(contents)[0];
+        assert_eq!(dom.tag(p), Some("p"));
+        assert_eq!(text_content(&dom, p), "x");
+        // The fragment is detached: no parent, never reached by a
+        // walk from the document root (template contents are inert).
+        assert!(dom.get(contents).unwrap().parent.is_none());
+        // And it is a fragment, not a document.
+        assert!(matches!(
+            dom.get(contents).unwrap().kind,
+            NodeKind::DocumentFragment
+        ));
+    }
+
+    #[test]
+    fn template_content_nested_and_multiple() {
+        let dom = parse(
+            "<!doctype html><body><template id=a><span>1</span><template id=b><em>2</em></template></template><template id=c>plain</template></body>",
+        );
+        let root = dom.root().unwrap();
+        let mut templates = Vec::new();
+        find_all_tags(&dom, root, "template", &mut templates);
+        // Only the two top-level templates are reachable from the
+        // main tree — the nested one lives in `a`'s content
+        // fragment, not under `a` in the tree.
+        assert_eq!(templates.len(), 2);
+        for &t in &templates {
+            assert!(dom.children(t).is_empty(), "template element has no children");
+            assert!(dom.template_content(t).is_some());
+        }
+        let a = templates[0];
+        let a_contents = dom.template_content(a).unwrap();
+        // Outer contents: <span> + nested <template> (the nested
+        // template's own contents live in ITS fragment).
+        assert_eq!(dom.children(a_contents).len(), 2);
+        let nested = dom.children(a_contents)[1];
+        assert_eq!(dom.tag(nested), Some("template"));
+        assert!(dom.children(nested).is_empty());
+        let b_contents = dom.template_content(nested).unwrap();
+        assert_eq!(text_content(&dom, b_contents), "2");
+        let c = templates[1];
+        assert_eq!(text_content(&dom, dom.template_content(c).unwrap()), "plain");
+        // A non-template element has no content fragment.
+        let body = find_tag(&dom, root, "body").unwrap();
+        assert!(dom.template_content(body).is_none());
     }
 }

@@ -184,6 +184,11 @@ pub fn wrap_node<'js>(
     let node_type = host.borrow().node_type(key).unwrap_or(0);
     let proto_name = match node_type {
         9 => "document",
+        // WHATWG fix round 3: a <template>'s `content` fragment
+        // (DOM nodeType 11) gets the fragment prototype, not the
+        // document one — it has `children` / `querySelector` but
+        // no `documentElement` / `body` / `title`.
+        11 => "fragment",
         // `<img>` elements get the image prototype (HTMLImageElement:
         // `src` / `complete` / `naturalWidth` / `naturalHeight`);
         // `<canvas>` elements get the canvas prototype
@@ -357,6 +362,17 @@ pub fn install_prototypes<'js>(
         .set("document", document)
         .map_err(|e| format!("prototypes document: {e}"))?;
 
+    // --- DocumentFragment.prototype (proto: Node.prototype) ---
+    // WHATWG fix round 3: a <template>'s `content` fragment.
+    // ParentNode methods only (`children`, `querySelector` /
+    // `querySelectorAll`) — no document or element extras.
+    let fragment = Object::new_proto(ctx.clone(), Some(&node))
+        .map_err(|e| format!("DocumentFragment prototype: {e}"))?;
+    install_fragment_methods(ctx, bindings, &fragment)?;
+    protos
+        .set("fragment", fragment)
+        .map_err(|e| format!("prototypes fragment: {e}"))?;
+
     // --- DOMTokenList.prototype (classList) ---
     let token_list = Object::new(ctx.clone()).map_err(|e| format!("DOMTokenList proto: {e}"))?;
     install_token_list_methods(ctx, bindings, &token_list)?;
@@ -422,6 +438,7 @@ pub fn install_dom_constructors<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
         ("text", "Text"),
         ("text", "Comment"),
         ("document", "Document"),
+        ("fragment", "DocumentFragment"),
     ] {
         let proto: Object = protos
             .get(proto_name)
@@ -790,6 +807,28 @@ fn install_node_methods<'js>(
     )
     .map_err(|e| format!("replaceChild: {e}"))?;
     def_method(ctx, node, "replaceChild", replace)?;
+
+    // cloneNode(deep): the host clones (attributes + optionally
+    // children); the clone is detached. A stale key throws
+    // `TypeError` (a method, not a getter). WHATWG fix round 3:
+    // this lives on Node, not Element — a <template>'s `content`
+    // fragment must clone too (`content.cloneNode(true)` is the
+    // standard stamp-out-a-template pattern), and the element
+    // prototype inherits it from here.
+    let b = Rc::clone(bindings);
+    let clone = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, deep: Opt<bool>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            // Bind the clone first: the `borrow_mut()` guard must be
+            // dropped before `wrap_or_null` borrows the state again.
+            let cloned = host.borrow_mut().clone_node(key, deep.0.unwrap_or(false));
+            wrap_or_null(&ctx, &b, cloned)
+        },
+    )
+    .map_err(|e| format!("cloneNode: {e}"))?;
+    def_method(ctx, node, "cloneNode", clone)?;
     Ok(())
 }
 
@@ -1347,6 +1386,31 @@ fn install_element_methods<'js>(
         Ok(Value::from(arr))
     })?;
 
+    // content: the <template> element's `content` DocumentFragment
+    // (WHATWG HTML §4.12.3, fix round 3). Only <template> has
+    // one — any other element reads `null` (the property itself
+    // lives on the shared element prototype; a per-tag prototype
+    // split is a later refinement).
+    let b = Rc::clone(bindings);
+    def_getter(ctx, element, "content", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js_null(&ctx));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js_null(&ctx)),
+        };
+        if !host.borrow().validate(key) {
+            evict_wrapper(&ctx, &b, key);
+            return Ok(js_null(&ctx));
+        }
+        if host.borrow().tag_name(key).as_deref().is_some_and(|t| t.eq_ignore_ascii_case("template")) {
+            wrap_or_null(&ctx, &b, host.borrow().template_content(key))
+        } else {
+            Ok(js_null(&ctx))
+        }
+    })?;
+
     // Attributes. M4: `getAttribute` returns `String|null`, no
     // namespace support.
     let b = Rc::clone(bindings);
@@ -1698,24 +1762,6 @@ fn install_element_methods<'js>(
         let _ = key;
         Ok(dataset)
     })?;
-
-    // cloneNode(deep): the host clones (attributes + optionally
-    // children); the clone is detached. A stale key throws
-    // `TypeError` (a method, not a getter).
-    let b = Rc::clone(bindings);
-    let clone = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, deep: Opt<bool>| -> rquickjs::Result<Value<'js>> {
-            let key = dom_key_of_this(&ctx, &b, &this)?;
-            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            // Bind the clone first: the `borrow_mut()` guard must be
-            // dropped before `wrap_or_null` borrows the state again.
-            let cloned = host.borrow_mut().clone_node(key, deep.0.unwrap_or(false));
-            wrap_or_null(&ctx, &b, cloned)
-        },
-    )
-    .map_err(|e| format!("cloneNode: {e}"))?;
-    def_method(ctx, element, "cloneNode", clone)?;
 
     // matches(selector): host-side selector test over the document.
     let b = Rc::clone(bindings);
@@ -3691,6 +3737,88 @@ fn install_style_methods<'js>(
 }
 
 // ---------------------------------------------------------------- document
+
+/// DocumentFragment methods (WHATWG fix round 3): the ParentNode
+/// surface a `<template>`'s `content` fragment needs — `children`
+/// plus `querySelector` / `querySelectorAll` scoped at the
+/// fragment. Everything else comes from the Node prototype above
+/// it (`childNodes`, `textContent`, `appendChild`, `cloneNode`,
+/// …). No `getElementById` yet (follow-up with the rest of the
+/// NonElementParentNode surface).
+fn install_fragment_methods<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    fragment: &Object<'js>,
+) -> Result<(), String> {
+    // children: the element children only (a plain JS Array in
+    // M4, like the element getter).
+    let b = Rc::clone(bindings);
+    def_getter(ctx, fragment, "children", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(Value::from(Array::new(ctx.clone())?));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
+        };
+        if !host.borrow().validate(key) {
+            evict_wrapper(&ctx, &b, key);
+            return Ok(Value::from(Array::new(ctx.clone())?));
+        }
+        let kids = host.borrow().children(key);
+        let arr = Array::new(ctx.clone())?;
+        let mut i = 0;
+        for kid in kids {
+            if host.borrow().node_type(kid) != Some(1) {
+                continue;
+            }
+            if let Ok(w) = wrap_node(&ctx, &b, kid) {
+                arr.set(i, Value::from(w))?;
+                i += 1;
+            }
+        }
+        Ok(Value::from(arr))
+    })?;
+
+    // querySelector / querySelectorAll, scoped at the fragment.
+    let b = Rc::clone(bindings);
+    let qs = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, selector: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            wrap_or_null(&ctx, &b, host.borrow().query_selector(key, &selector))
+        },
+    )
+    .map_err(|e| format!("fragment.querySelector: {e}"))?;
+    def_method(ctx, fragment, "querySelector", qs)?;
+
+    let b = Rc::clone(bindings);
+    let qsa = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, selector: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
+            };
+            let keys = host.borrow().query_selector_all(key, &selector);
+            let arr = Array::new(ctx.clone())?;
+            for (i, k) in keys.into_iter().enumerate() {
+                if let Ok(w) = wrap_node(&ctx, &b, k) {
+                    arr.set(i, Value::from(w))?;
+                }
+            }
+            Ok(Value::from(arr))
+        },
+    )
+    .map_err(|e| format!("fragment.querySelectorAll: {e}"))?;
+    def_method(ctx, fragment, "querySelectorAll", qsa)?;
+    Ok(())
+}
 
 fn install_document_methods<'js>(
     ctx: &Ctx<'js>,

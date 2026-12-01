@@ -854,6 +854,8 @@ fn devtools_tag(dom: &pluto_html::Dom, id: NodeId) -> String {
         Some(pluto_html::NodeKind::Text(_)) => "#text".to_string(),
         Some(pluto_html::NodeKind::Comment(_)) => "#comment".to_string(),
         Some(pluto_html::NodeKind::Document) => "#document".to_string(),
+        // WHATWG fix round 3: a template's `content` fragment.
+        Some(pluto_html::NodeKind::DocumentFragment) => "#document-fragment".to_string(),
         Some(pluto_html::NodeKind::Doctype { .. }) => "#doctype".to_string(),
         Some(pluto_html::NodeKind::ProcessingInstruction { .. }) => {
             "#processing-instruction".to_string()

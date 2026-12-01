@@ -231,6 +231,13 @@ impl TestHost {
                     self.serialise_node(child, out);
                 }
             }
+            // WHATWG fix round 3: a template's `content` fragment
+            // serialises as its children, like a document.
+            NodeKind::DocumentFragment => {
+                for &child in self.dom.children(id) {
+                    self.serialise_node(child, out);
+                }
+            }
             NodeKind::Doctype { name, .. } => {
                 out.push_str("<!DOCTYPE ");
                 out.push_str(name);
@@ -267,12 +274,22 @@ impl TestHost {
                 self.dom.create_pi(target, data)
             }
             NodeKind::Document => self.dom.create_document(),
+            // WHATWG fix round 3: a template's `content` fragment
+            // clones as a fragment, not a document.
+            NodeKind::DocumentFragment => self.dom.create_document_fragment(),
         };
         let kids: Vec<NodeId> = frag.children(id).to_vec();
         for kid in kids {
             if let Some(cloned) = self.clone_from(frag, kid) {
                 self.dom.append_child(new_key, cloned);
             }
+        }
+        // WHATWG fix round 3: a template cloned from a fragment
+        // keeps its contents.
+        if let Some(contents) = frag.template_content(id)
+            && let Some(cloned) = self.clone_from(frag, contents)
+        {
+            self.dom.set_template_content(new_key, cloned);
         }
         Some(new_key)
     }
@@ -303,6 +320,7 @@ impl TestHost {
                 self.dom.create_pi(target, data)
             }
             NodeKind::Document => self.dom.create_document(),
+            NodeKind::DocumentFragment => self.dom.create_document_fragment(),
         };
         if deep {
             let kids: Vec<NodeId> = self.dom.children(id).to_vec();
@@ -311,6 +329,20 @@ impl TestHost {
                     self.dom.append_child(new_key, cloned);
                 }
             }
+        }
+        // WHATWG fix round 3: a cloned template always gets a
+        // content fragment — the cloned contents on a deep clone,
+        // an empty fragment on a shallow one.
+        if self.dom.tag(new_key).is_some_and(|t| t.eq_ignore_ascii_case("template")) {
+            let contents = if deep {
+                self.dom
+                    .template_content(id)
+                    .and_then(|c| self.clone_within(c, true))
+            } else {
+                None
+            };
+            let contents = contents.unwrap_or_else(|| self.dom.create_document_fragment());
+            self.dom.set_template_content(new_key, contents);
         }
         Some(new_key)
     }
@@ -688,6 +720,10 @@ impl DomHost for TestHost {
         self.dom.children(key).to_vec()
     }
 
+    fn template_content(&self, key: DomKey) -> Option<DomKey> {
+        self.dom.template_content(key)
+    }
+
     fn tag_name(&self, key: DomKey) -> Option<String> {
         self.dom.tag(key).map(|t| t.to_string())
     }
@@ -699,6 +735,8 @@ impl DomHost for TestHost {
     fn node_type(&self, key: DomKey) -> Option<u16> {
         self.dom.get(key).map(|n| match &n.kind {
             NodeKind::Document => 9,
+            // WHATWG fix round 3: a template's `content` fragment.
+            NodeKind::DocumentFragment => 11,
             NodeKind::Element { .. } => 1,
             NodeKind::Text(_) => 3,
             NodeKind::Comment(_) => 8,
@@ -710,6 +748,8 @@ impl DomHost for TestHost {
     fn node_name(&self, key: DomKey) -> Option<String> {
         self.dom.get(key).map(|n| match &n.kind {
             NodeKind::Document => "#document".to_string(),
+            // WHATWG fix round 3.
+            NodeKind::DocumentFragment => "#document-fragment".to_string(),
             // Stage 15 (M7 Phase 1, Rec 1): nodeName is the
             // uppercase tag for HTML elements, but the qualified
             // name as-is for foreign elements (case matters in
@@ -824,11 +864,24 @@ impl DomHost for TestHost {
     }
 
     fn create_element(&mut self, tag: &str) -> Option<DomKey> {
-        Some(self.dom.create_element(tag))
+        let key = self.dom.create_element(tag);
+        // WHATWG fix round 3: a script-created <template> gets an
+        // (empty) content fragment at birth, like a parsed one.
+        if tag.eq_ignore_ascii_case("template") {
+            let contents = self.dom.create_document_fragment();
+            self.dom.set_template_content(key, contents);
+        }
+        Some(key)
     }
 
     fn create_element_ns(&mut self, namespace: &str, tag: &str) -> Option<DomKey> {
-        Some(self.dom.create_element_ns(namespace, tag))
+        let key = self.dom.create_element_ns(namespace, tag);
+        // As above — but only for a real HTML <template>.
+        if tag.eq_ignore_ascii_case("template") && namespace.is_empty() {
+            let contents = self.dom.create_document_fragment();
+            self.dom.set_template_content(key, contents);
+        }
+        Some(key)
     }
 
     fn create_text_node(&mut self, data: &str) -> Option<DomKey> {
@@ -848,6 +901,21 @@ impl DomHost for TestHost {
         ) {
             return Err(DomHostError::Hierarchy);
         }
+        // WHATWG fix round 3 (DOM "insert" steps): appending a
+        // DocumentFragment moves its children in order — the
+        // fragment itself is never a child of anything. This is
+        // the template stamp-out path (`out.appendChild(
+        // template.content.cloneNode(true))`).
+        if matches!(
+            self.dom.get(child).map(|n| &n.kind),
+            Some(NodeKind::DocumentFragment)
+        ) {
+            let kids: Vec<NodeId> = self.dom.children(child).to_vec();
+            for kid in kids {
+                self.dom.append_child(parent, kid);
+            }
+            return Ok(());
+        }
         self.dom.append_child(parent, child);
         Ok(())
     }
@@ -864,6 +932,12 @@ impl DomHost for TestHost {
         if child == parent || self.is_ancestor_or_self(child, parent) {
             return Err(DomHostError::Hierarchy);
         }
+        // WHATWG fix round 3: as in `append_child`, inserting a
+        // fragment inserts its children, in order.
+        let is_fragment = matches!(
+            self.dom.get(child).map(|n| &n.kind),
+            Some(NodeKind::DocumentFragment)
+        );
         match sibling {
             None => self.append_child(parent, child),
             Some(sib) => {
@@ -873,7 +947,14 @@ impl DomHost for TestHost {
                 if !self.dom.children(parent).contains(&sib) {
                     return Err(DomHostError::NotFound);
                 }
-                self.dom.insert_before(parent, sib, child);
+                if is_fragment {
+                    let kids: Vec<NodeId> = self.dom.children(child).to_vec();
+                    for kid in kids {
+                        self.dom.insert_before(parent, sib, kid);
+                    }
+                } else {
+                    self.dom.insert_before(parent, sib, child);
+                }
                 Ok(())
             }
         }
@@ -949,14 +1030,42 @@ impl DomHost for TestHost {
 
     fn inner_html(&self, key: DomKey) -> Option<String> {
         self.dom.get(key)?;
+        // WHATWG fix round 3 (HTML §4.12.3): a <template>'s
+        // innerHTML is its *contents'* markup.
+        let target = if self
+            .dom
+            .tag(key)
+            .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+        {
+            self.dom.template_content(key).unwrap_or(key)
+        } else {
+            key
+        };
         let mut out = String::new();
-        for &child in self.dom.children(key) {
+        for &child in self.dom.children(target) {
             self.serialise_node(child, &mut out);
         }
         Some(out)
     }
 
     fn set_inner_html(&mut self, key: DomKey, html: &str) -> bool {
+        // WHATWG fix round 3 (HTML §4.12.3): setting a
+        // <template>'s innerHTML replaces its *contents'* children
+        // (parsed in template context), not the element's.
+        if self
+            .dom
+            .tag(key)
+            .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+            && self.dom.template_content(key).is_some()
+        {
+            let contents = self.dom.template_content(key).unwrap();
+            let old: Vec<NodeId> = self.dom.children(contents).to_vec();
+            for child in old {
+                self.dom.remove_from_parent(child);
+            }
+            self.insert_fragment(contents, None, "template", html);
+            return true;
+        }
         self.set_fragment(key, html, true)
     }
 

@@ -690,6 +690,7 @@ impl BrowserDomHost {
                 dom.create_pi(target, data)
             }
             NodeKind::Document => dom.create_document(),
+            NodeKind::DocumentFragment => dom.create_document_fragment(),
         };
         if deep {
             let kids: Vec<NodeId> = dom.children(key).to_vec();
@@ -698,6 +699,20 @@ impl BrowserDomHost {
                     dom.append_child(new_key, cloned);
                 }
             }
+        }
+        // WHATWG fix round 3: a cloned template always gets a
+        // content fragment — the cloned contents on a deep clone,
+        // an empty fragment on a shallow one — so
+        // `template.content` is never null on a clone.
+        if dom.tag(new_key) == Some("template") {
+            let contents = if deep {
+                dom.template_content(key)
+                    .and_then(|c| self.clone_within(dom, c, true))
+            } else {
+                None
+            };
+            let contents = contents.unwrap_or_else(|| dom.create_document_fragment());
+            dom.set_template_content(new_key, contents);
         }
         Some(new_key)
     }
@@ -836,6 +851,15 @@ impl BrowserDomHost {
                     self.serialise_node(dom, child, out);
                 }
             }
+            // WHATWG fix round 3: a template's `content` fragment
+            // serialises as its children, exactly like a document
+            // (no wrapper) — this is what `template.innerHTML`
+            // reads.
+            NodeKind::DocumentFragment => {
+                for &child in dom.children(id) {
+                    self.serialise_node(dom, child, out);
+                }
+            }
             NodeKind::Doctype { name, .. } => {
                 out.push_str("<!DOCTYPE ");
                 out.push_str(name);
@@ -878,12 +902,24 @@ impl BrowserDomHost {
                 dom.create_pi(target, data)
             }
             NodeKind::Document => dom.create_document(),
+            // WHATWG fix round 3: a template's `content` fragment
+            // clones as a fragment, not a document.
+            NodeKind::DocumentFragment => dom.create_document_fragment(),
         };
         let kids: Vec<NodeId> = frag.children(id).to_vec();
         for kid in kids {
             if let Some(cloned) = self.clone_from(dom, frag, kid) {
                 dom.append_child(new_key, cloned);
             }
+        }
+        // WHATWG fix round 3: a template cloned from a fragment
+        // keeps its contents — clone the fragment too and register
+        // it on the new element, so `template.content` survives
+        // `innerHTML` / `insertAdjacentHTML` round-trips.
+        if let Some(contents) = frag.template_content(id)
+            && let Some(cloned) = self.clone_from(dom, frag, contents)
+        {
+            dom.set_template_content(new_key, cloned);
         }
         Some(new_key)
     }
@@ -893,11 +929,27 @@ impl BrowserDomHost {
     /// children with the fragment parsed from `html` in `key`'s
     /// context. Fragment `<script>` elements are inert.
     fn set_fragment(&self, dom: &mut Dom, key: DomKey, html: &str, replace: bool) -> bool {
+        let context_tag = dom.tag(key).unwrap_or("div").to_string();
+        self.set_fragment_ctx(dom, key, html, replace, &context_tag)
+    }
+
+    /// Like [`set_fragment`](Self::set_fragment), but with an
+    /// explicit fragment context (the `template.innerHTML` setter
+    /// parses in "template" context — the contents fragment has
+    /// no tag of its own, so the context cannot be derived from
+    /// the key).
+    fn set_fragment_ctx(
+        &self,
+        dom: &mut Dom,
+        key: DomKey,
+        html: &str,
+        replace: bool,
+        context_tag: &str,
+    ) -> bool {
         if dom.get(key).is_none() {
             return false;
         }
-        let context_tag = dom.tag(key).unwrap_or("div").to_string();
-        let (frag, ctx) = parse_fragment(html, &context_tag, None);
+        let (frag, ctx) = parse_fragment(html, context_tag, None);
         let kids: Vec<NodeId> = frag.children(ctx).to_vec();
         if replace {
             let old: Vec<NodeId> = dom.children(key).to_vec();
@@ -1012,6 +1064,10 @@ impl DomHost for BrowserDomHost {
         self.dom.lock().unwrap().children(key).to_vec()
     }
 
+    fn template_content(&self, key: DomKey) -> Option<DomKey> {
+        self.dom.lock().unwrap().template_content(key)
+    }
+
     fn tag_name(&self, key: DomKey) -> Option<String> {
         self.dom
             .lock()
@@ -1023,6 +1079,8 @@ impl DomHost for BrowserDomHost {
     fn node_type(&self, key: DomKey) -> Option<u16> {
         self.dom.lock().unwrap().get(key).map(|n| match &n.kind {
             NodeKind::Document => 9,
+            // WHATWG fix round 3: a template's `content` fragment.
+            NodeKind::DocumentFragment => 11,
             NodeKind::Element { .. } => 1,
             NodeKind::Text(_) => 3,
             NodeKind::Comment(_) => 8,
@@ -1034,6 +1092,8 @@ impl DomHost for BrowserDomHost {
     fn node_name(&self, key: DomKey) -> Option<String> {
         self.dom.lock().unwrap().get(key).map(|n| match &n.kind {
             NodeKind::Document => "#document".to_string(),
+            // WHATWG fix round 3.
+            NodeKind::DocumentFragment => "#document-fragment".to_string(),
             // Stage 15 (M7 Phase 1, Rec 1): nodeName is the
             // uppercase tag for HTML elements, but the qualified
             // name as-is for foreign elements (case matters in
@@ -1200,16 +1260,28 @@ impl DomHost for BrowserDomHost {
     }
 
     fn create_element(&mut self, tag: &str) -> Option<DomKey> {
-        Some(self.dom.lock().unwrap().create_element(tag))
+        let mut dom = self.dom.lock().unwrap();
+        let key = dom.create_element(tag);
+        // WHATWG fix round 3: a script-created <template> gets
+        // an (empty) content fragment at birth, like a parsed one,
+        // so `template.content` is never null on it.
+        if tag.eq_ignore_ascii_case("template") {
+            let contents = dom.create_document_fragment();
+            dom.set_template_content(key, contents);
+        }
+        Some(key)
     }
 
     fn create_element_ns(&mut self, namespace: &str, tag: &str) -> Option<DomKey> {
-        Some(
-            self.dom
-                .lock()
-                .unwrap()
-                .create_element_ns(namespace, tag),
-        )
+        let mut dom = self.dom.lock().unwrap();
+        let key = dom.create_element_ns(namespace, tag);
+        // As above — but only for a real HTML <template>: a
+        // foreign element merely named "template" is not one.
+        if tag.eq_ignore_ascii_case("template") && namespace.is_empty() {
+            let contents = dom.create_document_fragment();
+            dom.set_template_content(key, contents);
+        }
+        Some(key)
     }
 
     fn eval_allowed(&self) -> bool {
@@ -1235,6 +1307,23 @@ impl DomHost for BrowserDomHost {
         ) {
             return Err(DomHostError::Hierarchy);
         }
+        // WHATWG fix round 3 (DOM "insert" steps): appending a
+        // DocumentFragment moves its children in order — the
+        // fragment itself is never a child of anything. This is
+        // the template stamp-out path (`out.appendChild(
+        // template.content.cloneNode(true))`).
+        if matches!(
+            dom.get(child).map(|n| &n.kind),
+            Some(NodeKind::DocumentFragment)
+        ) {
+            let kids: Vec<NodeId> = dom.children(child).to_vec();
+            for kid in kids {
+                dom.append_child(parent, kid);
+            }
+            dom.mark_dirty(parent);
+            self.render_requested.set(true);
+            return Ok(());
+        }
         dom.append_child(parent, child);
         dom.mark_dirty(parent);
         self.render_requested.set(true);
@@ -1254,9 +1343,22 @@ impl DomHost for BrowserDomHost {
         if child == parent || self.is_ancestor_or_self(&dom, child, parent) {
             return Err(DomHostError::Hierarchy);
         }
+        // WHATWG fix round 3: as in `append_child`, inserting a
+        // fragment inserts its children, in order.
+        let is_fragment = matches!(
+            dom.get(child).map(|n| &n.kind),
+            Some(NodeKind::DocumentFragment)
+        );
         match sibling {
             None => {
-                dom.append_child(parent, child);
+                if is_fragment {
+                    let kids: Vec<NodeId> = dom.children(child).to_vec();
+                    for kid in kids {
+                        dom.append_child(parent, kid);
+                    }
+                } else {
+                    dom.append_child(parent, child);
+                }
                 dom.mark_dirty(parent);
                 self.render_requested.set(true);
                 Ok(())
@@ -1268,7 +1370,14 @@ impl DomHost for BrowserDomHost {
                 if !dom.children(parent).contains(&sib) {
                     return Err(DomHostError::NotFound);
                 }
-                dom.insert_before(parent, sib, child);
+                if is_fragment {
+                    let kids: Vec<NodeId> = dom.children(child).to_vec();
+                    for kid in kids {
+                        dom.insert_before(parent, sib, kid);
+                    }
+                } else {
+                    dom.insert_before(parent, sib, child);
+                }
                 dom.mark_dirty(parent);
                 self.render_requested.set(true);
                 Ok(())
@@ -1359,16 +1468,37 @@ impl DomHost for BrowserDomHost {
     fn inner_html(&self, key: DomKey) -> Option<String> {
         let dom = self.dom.lock().unwrap();
         dom.get(key)?;
+        // WHATWG fix round 3 (HTML §4.12.3): a <template>'s
+        // innerHTML is its *contents'* markup — the element
+        // itself has no children in the main tree.
+        let target = if dom.tag(key).is_some_and(|t| t.eq_ignore_ascii_case("template")) {
+            dom.template_content(key).unwrap_or(key)
+        } else {
+            key
+        };
         let mut out = String::new();
-        for &child in dom.children(key) {
+        for &child in dom.children(target) {
             self.serialise_node(&dom, child, &mut out);
         }
         Some(out)
     }
 
     fn set_inner_html(&mut self, key: DomKey, html: &str) -> bool {
+        // WHATWG fix round 3 (HTML §4.12.3): setting a
+        // <template>'s innerHTML replaces its *contents'* children
+        // (parsed in template context), not the element's.
+        let target_is_template = {
+            let dom = self.dom.lock().unwrap();
+            dom.tag(key).is_some_and(|t| t.eq_ignore_ascii_case("template"))
+                && dom.template_content(key).is_some()
+        };
         let mut dom = self.dom.lock().unwrap();
-        let ok = self.set_fragment(&mut dom, key, html, true);
+        let ok = if target_is_template {
+            let contents = dom.template_content(key).unwrap();
+            self.set_fragment_ctx(&mut dom, contents, html, true, "template")
+        } else {
+            self.set_fragment(&mut dom, key, html, true)
+        };
         if ok {
             self.render_requested.set(true);
         }
@@ -2521,6 +2651,9 @@ impl DomHost for SharedHost {
     }
     fn children(&self, key: DomKey) -> Vec<DomKey> {
         self.0.lock().unwrap().children(key)
+    }
+    fn template_content(&self, key: DomKey) -> Option<DomKey> {
+        self.0.lock().unwrap().template_content(key)
     }
     fn tag_name(&self, key: DomKey) -> Option<String> {
         self.0.lock().unwrap().tag_name(key)
@@ -3949,6 +4082,64 @@ mod tests {
     const WIRING_DOC: &str = "<!doctype html><html><head></head><body>\
         <div id=\"app\" class=\"root\"><p id=\"para\">Hello</p><span>Click</span></div>\
         <button id=\"btn\">Go</button><img id=\"pic\" alt=\"x\"></body></html>";
+
+    // WHATWG fix round 3: <template> contents in the live Dom.
+    const TEMPLATE_DOC: &str = "<!doctype html><html><head></head><body>\
+        <template id=\"t\"><p class=\"in\">Hello <b>world</b></p></template>\
+        <div id=\"out\"></div></body></html>";
+
+    #[test]
+    fn template_content_and_inner_html_round_trip() {
+        let (mut tab, _host) = wiring_setup(TEMPLATE_DOC, "http://127.0.0.1/");
+        tab.eval_script(
+            "const t = document.querySelector('template'); \
+             globalThis.__contentType = t.content.nodeType; \
+             globalThis.__contentName = t.content.nodeName; \
+             globalThis.__isFragment = t.content instanceof DocumentFragment; \
+             globalThis.__kids = t.content.children.length; \
+             globalThis.__firstText = t.content.firstChild.textContent; \
+             globalThis.__inner = t.innerHTML; \
+             globalThis.__elKids = t.children.length; \
+             globalThis.__qs = t.content.querySelector('b').textContent;",
+            "template.js",
+        )
+        .expect("template script runs");
+        assert_eq!(read_num(&mut tab, "__contentType"), 11.0, "content is a DocumentFragment");
+        assert_eq!(read_str(&mut tab, "__contentName"), "#document-fragment");
+        assert!(read_bool(&mut tab, "__isFragment"), "content instanceof DocumentFragment");
+        assert_eq!(read_num(&mut tab, "__kids"), 1.0);
+        assert_eq!(read_str(&mut tab, "__firstText"), "Hello world");
+        assert_eq!(read_str(&mut tab, "__inner"), "<p class=\"in\">Hello <b>world</b></p>");
+        assert_eq!(read_num(&mut tab, "__elKids"), 0.0, "template element itself has no children");
+        assert_eq!(read_str(&mut tab, "__qs"), "world");
+        // The write path: setting innerHTML replaces the contents,
+        // and the stamp-out flow (cloneNode + appendChild) moves
+        // the cloned children into the document.
+        tab.eval_script(
+            "t.innerHTML = '<span>new</span>'; \
+             globalThis.__inner2 = t.innerHTML; \
+             globalThis.__kids2 = t.content.children.length; \
+             const clone = t.content.cloneNode(true); \
+             document.getElementById('out').appendChild(clone); \
+             globalThis.__out = document.getElementById('out').innerHTML; \
+             globalThis.__outKids = document.getElementById('out').children.length; \
+             globalThis.__cloneEmpty = clone.children.length; \
+             const fresh = document.createElement('template'); \
+             globalThis.__freshNull = fresh.content === null; \
+             globalThis.__freshKids = fresh.content.children.length; \
+             globalThis.__freshType = fresh.content.nodeType;",
+            "template2.js",
+        )
+        .expect("template write script runs");
+        assert_eq!(read_str(&mut tab, "__inner2"), "<span>new</span>");
+        assert_eq!(read_num(&mut tab, "__kids2"), 1.0);
+        assert_eq!(read_str(&mut tab, "__out"), "<span>new</span>");
+        assert_eq!(read_num(&mut tab, "__outKids"), 1.0, "fragment children moved, not the fragment");
+        assert_eq!(read_num(&mut tab, "__cloneEmpty"), 0.0, "appended fragment is drained");
+        assert!(!read_bool(&mut tab, "__freshNull"), "script-created template has content");
+        assert_eq!(read_num(&mut tab, "__freshKids"), 0.0);
+        assert_eq!(read_num(&mut tab, "__freshType"), 11.0);
+    }
 
     #[test]
     fn production_host_location_reads_the_real_url() {

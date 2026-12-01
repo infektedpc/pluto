@@ -239,6 +239,15 @@ pub trait DomHost {
         Vec::new()
     }
 
+    /// The `content` DocumentFragment of a `<template>` element
+    /// (WHATWG HTML §4.12.3, fix round 3): the fragment holding
+    /// the template's children. `None` when `key` is not a
+    /// template with contents, or the key is stale. Defaults to
+    /// `None`; the production host and the test host override it.
+    fn template_content(&self, _key: DomKey) -> Option<DomKey> {
+        None
+    }
+
     /// Element tag name as stored (lowercase from the parser), or
     /// `None` for non-elements / stale keys. The binding uppercases
     /// it for `tagName` per HTML.

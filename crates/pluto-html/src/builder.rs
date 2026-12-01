@@ -368,6 +368,12 @@ impl TreeBuilder {
         };
         dom.set_suppress_records(false);
         dom.set_quirks_mode(self.quirks);
+        // WHATWG fix round 3: the `<template>`-contents map lives
+        // on the `Dom` itself, so `parse()` (which drops the side
+        // maps) still exposes contents via
+        // `Dom::template_content`. The `ParseOutput` copy stays for
+        // the html5lib corpus harness, which serialises from it.
+        dom.set_template_contents(self.template_contents.clone());
         let attrs_with_ns = self
             .full_attrs
             .values()
@@ -2208,7 +2214,7 @@ impl TreeBuilder {
         self.stack.push(id);
         let contents = {
             let mut dom = self.dom.lock().unwrap();
-            dom.create_document()
+            dom.create_document_fragment()
         };
         self.template_contents.insert(id, contents);
         self.template_contents_stack.push(contents);

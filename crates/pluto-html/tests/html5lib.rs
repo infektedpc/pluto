@@ -178,6 +178,15 @@ fn serialize_node(out: &ParseOutput, id: NodeId, depth: usize, lines: &mut Vec<S
                 serialize_node(out, child, depth, lines);
             }
         }
+        // WHATWG fix round 3: a template's `content` fragment
+        // serialises as its children (the harness reaches contents
+        // through `ParseOutput.template_contents`, never through
+        // this arm — it exists for exhaustiveness).
+        NodeKind::DocumentFragment => {
+            for &child in dom.children(id) {
+                serialize_node(out, child, depth, lines);
+            }
+        }
         NodeKind::Element { tag } => {
             let qname = out.names.get(&id);
             let line = match qname.and_then(|q| ns_short(q.ns.as_ref())) {
