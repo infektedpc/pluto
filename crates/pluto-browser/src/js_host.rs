@@ -818,7 +818,25 @@ impl BrowserDomHost {
             return;
         };
         match &node.kind {
-            NodeKind::Text(data) => out.push_str(&escape_text(data)),
+            // WHATWG §13.3: non-breaking spaces serialize as
+            // `&nbsp;` in text. (Attribute values keep NBSP
+            // literal — see `escape_attr` — so the replacement
+            // lives here, not in `escape_text`.) Text inside a
+            // raw-text element serializes verbatim — this is the
+            // `innerHTML` path, where the text node is serialized
+            // directly without going through the element arm
+            // below.
+            NodeKind::Text(data) => {
+                let raw_parent = node
+                    .parent
+                    .and_then(|p| dom.tag(p))
+                    .is_some_and(is_raw_text);
+                if raw_parent {
+                    out.push_str(data);
+                } else {
+                    out.push_str(&escape_text(data).replace('\u{a0}', "&nbsp;"));
+                }
+            }
             NodeKind::Comment(data) => {
                 out.push_str("<!--");
                 out.push_str(data);
@@ -838,8 +856,19 @@ impl BrowserDomHost {
                     out.push('>');
                 } else {
                     out.push('>');
-                    for &child in dom.children(id) {
-                        self.serialise_node(dom, child, out);
+                    if is_raw_text(tag) {
+                        // WHATWG §13.3: a raw-text element
+                        // serializes as the raw text of the
+                        // element — its descendant text nodes,
+                        // concatenated verbatim. Escaping here
+                        // would corrupt the round-trip
+                        // (`<script>a<b</script>` would come back
+                        // as the literal text `a&lt;b`).
+                        self.subtree_text(dom, id, out);
+                    } else {
+                        for &child in dom.children(id) {
+                            self.serialise_node(dom, child, out);
+                        }
                     }
                     out.push_str("</");
                     out.push_str(tag);
@@ -860,9 +889,30 @@ impl BrowserDomHost {
                     self.serialise_node(dom, child, out);
                 }
             }
-            NodeKind::Doctype { name, .. } => {
+            NodeKind::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => {
+                // WHATWG §13.3: `PUBLIC "…"`, then ` "…"` for
+                // the system id when a public id is present, or
+                // `SYSTEM "…"` when only a system id is present.
                 out.push_str("<!DOCTYPE ");
                 out.push_str(name);
+                if !public_id.is_empty() {
+                    out.push_str(" PUBLIC \"");
+                    out.push_str(public_id);
+                    out.push('"');
+                }
+                if !system_id.is_empty() {
+                    if public_id.is_empty() {
+                        out.push_str(" SYSTEM \"");
+                    } else {
+                        out.push_str(" \"");
+                    }
+                    out.push_str(system_id);
+                    out.push('"');
+                }
                 out.push('>');
             }
             NodeKind::ProcessingInstruction { target, data } => {
@@ -1020,6 +1070,24 @@ fn is_void(tag: &str) -> bool {
         tag,
         "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
             | "source" | "track" | "wbr"
+    )
+}
+
+/// Raw-text elements per WHATWG HTML §13.3 (fragment
+/// serialization): their content serialises verbatim, never
+/// escaped. Note `title` and `textarea` are RCDATA, not raw text
+/// — their text is escaped like any other text node.
+fn is_raw_text(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "style"
+            | "xmp"
+            | "iframe"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "plaintext"
     )
 }
 
@@ -4139,6 +4207,80 @@ mod tests {
         assert!(!read_bool(&mut tab, "__freshNull"), "script-created template has content");
         assert_eq!(read_num(&mut tab, "__freshKids"), 0.0);
         assert_eq!(read_num(&mut tab, "__freshType"), 11.0);
+    }
+
+    // WHATWG fix round 4: §13.3 serialization — NBSP escapes in
+    // text, raw-text elements serialize verbatim.
+    const SERIALIZER_DOC: &str = "<!doctype html><html><head></head><body>\
+        <p id=\"nbsp\" title=\"a\u{a0}b\">x\u{a0}y &amp; z</p>\
+        <script id=\"s\">if (a<b && c>d) { t = \"a&b\"; }</script>\
+        <style id=\"st\">a > b { content: \"x&y\"; }</style></body></html>";
+
+    #[test]
+    fn serializer_nbsp_and_raw_text_round_trip() {
+        let (mut tab, _host) = wiring_setup(SERIALIZER_DOC, "http://127.0.0.1/");
+        tab.eval_script(
+            "globalThis.__p = document.getElementById('nbsp').innerHTML; \
+             globalThis.__body = document.body.innerHTML; \
+             globalThis.__script = document.getElementById('s').innerHTML; \
+             globalThis.__style = document.getElementById('st').innerHTML;",
+            "serializer.js",
+        )
+        .expect("serializer script runs");
+        // NBSP in text serializes as `&nbsp;`; `&` as `&amp;`.
+        assert_eq!(read_str(&mut tab, "__p"), "x&nbsp;y &amp; z");
+        // NBSP in an attribute value stays literal per §13.3.
+        let body = read_str(&mut tab, "__body");
+        assert!(
+            body.contains("title=\"a\u{a0}b\""),
+            "attribute NBSP is literal, body: {body}"
+        );
+        // Raw-text elements serialize verbatim — `<`, `&`, `>`
+        // unescaped — so the round-trip does not corrupt them.
+        assert_eq!(
+            read_str(&mut tab, "__script"),
+            "if (a<b && c>d) { t = \"a&b\"; }"
+        );
+        assert_eq!(read_str(&mut tab, "__style"), "a > b { content: \"x&y\"; }");
+        assert!(
+            body.contains("<script id=\"s\">if (a<b && c>d) { t = \"a&b\"; }</script>"),
+            "script element serializes verbatim in body: {body}"
+        );
+    }
+
+    // WHATWG fix round 4: §13.3 serialization — doctype public
+    // and system identifiers are preserved. No JS surface
+    // serializes a whole document (no `outerHTML` on the
+    // document element), so this drives `serialise_node`
+    // directly on the document root.
+    #[test]
+    fn serializer_preserves_doctype_identifiers() {
+        let cases = [
+            (
+                "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\"><html><head></head><body></body></html>",
+                "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">",
+            ),
+            (
+                "<!DOCTYPE html SYSTEM \"about:legacy-compat\"><html><head></head><body></body></html>",
+                "<!DOCTYPE html SYSTEM \"about:legacy-compat\">",
+            ),
+            (
+                "<!doctype html><html><head></head><body></body></html>",
+                "<!DOCTYPE html>",
+            ),
+        ];
+        for (html, expected) in cases {
+            let (_tab, host) = wiring_setup(html, "http://127.0.0.1/");
+            let host = host.lock().unwrap();
+            let dom = host.dom.lock().unwrap();
+            let root = dom.root().expect("document root");
+            let mut out = String::new();
+            host.serialise_node(&dom, root, &mut out);
+            assert!(
+                out.starts_with(expected),
+                "expected doctype `{expected}`, got: {out}"
+            );
+        }
     }
 
     #[test]

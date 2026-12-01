@@ -198,7 +198,25 @@ impl TestHost {
             return;
         };
         match &node.kind {
-            NodeKind::Text(data) => out.push_str(&escape_text(data)),
+            // WHATWG §13.3: non-breaking spaces serialize as
+            // `&nbsp;` in text. (Attribute values keep NBSP
+            // literal — see `escape_attr` — so the replacement
+            // lives here, not in `escape_text`.) Text inside a
+            // raw-text element serializes verbatim — this is the
+            // `innerHTML` path, where the text node is serialized
+            // directly without going through the element arm
+            // below.
+            NodeKind::Text(data) => {
+                let raw_parent = node
+                    .parent
+                    .and_then(|p| self.dom.tag(p))
+                    .is_some_and(is_raw_text);
+                if raw_parent {
+                    out.push_str(data);
+                } else {
+                    out.push_str(&escape_text(data).replace('\u{a0}', "&nbsp;"));
+                }
+            }
             NodeKind::Comment(data) => {
                 out.push_str("<!--");
                 out.push_str(data);
@@ -218,8 +236,16 @@ impl TestHost {
                     out.push('>');
                 } else {
                     out.push('>');
-                    for &child in self.dom.children(id) {
-                        self.serialise_node(child, out);
+                    if is_raw_text(tag) {
+                        // WHATWG §13.3: a raw-text element
+                        // serializes as the raw text of the
+                        // element — its descendant text nodes,
+                        // concatenated verbatim.
+                        self.subtree_text(id, out);
+                    } else {
+                        for &child in self.dom.children(id) {
+                            self.serialise_node(child, out);
+                        }
                     }
                     out.push_str("</");
                     out.push_str(tag);
@@ -238,9 +264,30 @@ impl TestHost {
                     self.serialise_node(child, out);
                 }
             }
-            NodeKind::Doctype { name, .. } => {
+            NodeKind::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => {
+                // WHATWG §13.3: `PUBLIC "…"`, then ` "…"` for
+                // the system id when a public id is present, or
+                // `SYSTEM "…"` when only a system id is present.
                 out.push_str("<!DOCTYPE ");
                 out.push_str(name);
+                if !public_id.is_empty() {
+                    out.push_str(" PUBLIC \"");
+                    out.push_str(public_id);
+                    out.push('"');
+                }
+                if !system_id.is_empty() {
+                    if public_id.is_empty() {
+                        out.push_str(" SYSTEM \"");
+                    } else {
+                        out.push_str(" \"");
+                    }
+                    out.push_str(system_id);
+                    out.push('"');
+                }
                 out.push('>');
             }
             NodeKind::ProcessingInstruction { target, data } => {
@@ -439,6 +486,25 @@ fn is_void(tag: &str) -> bool {
         tag,
         "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
             | "source" | "track" | "wbr"
+    )
+}
+
+/// Raw-text elements per WHATWG HTML §13.3 (fragment
+/// serialization): their content serialises verbatim, never
+/// escaped. Mirrors `pluto-browser`'s `is_raw_text` — the two
+/// serializers must stay in sync. Note `title` and `textarea`
+/// are RCDATA, not raw text.
+fn is_raw_text(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "style"
+            | "xmp"
+            | "iframe"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "plaintext"
     )
 }
 
