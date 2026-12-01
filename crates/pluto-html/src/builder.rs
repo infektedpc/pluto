@@ -2543,7 +2543,7 @@ impl TreeBuilder {
             }
             "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog"
             | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header"
-            | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "section" | "summary" | "ul" => {
+            | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "search" | "section" | "summary" | "ul" => {
                 self.close_p_if_in_button_scope();
                 self.insert_element(&tag, "");
                 ModeAction::Done(ProcessOutcome::Continue)
@@ -3001,7 +3001,7 @@ impl TreeBuilder {
             "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog"
             | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer"
             | "header" | "hgroup" | "listing" | "main" | "menu" | "nav" | "ol" | "pre"
-            | "section" | "summary" | "ul" => {
+            | "search" | "section" | "summary" | "ul" => {
                 // Spec 13.2.6.4.7, block end tags: if the element
                 // is in scope, generate implied end tags, then pop
                 // until it is popped — even over a special element

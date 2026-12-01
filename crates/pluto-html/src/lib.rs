@@ -2255,6 +2255,47 @@ mod tests {
     }
 
     #[test]
+    fn search_start_tag_closes_open_p() {
+        // WHATWG HTML §13.2.6.4.7 (WHATWG audit bug #2): `<search>` is a
+        // block-level start tag that closes an open `<p>`, like
+        // `<section>` or `<article>`. Before this fix `<search>` nested
+        // inside the `<p>` instead. (Corpus `search-element.dat` #0:
+        // the later `<p>baz` is a child of `<search>`, not a sibling —
+        // only the first `<p>` is closed by `<search>`.)
+        let dom = parse("<!doctype html><p>foo<search>bar<p>baz");
+        let body = find_tag(&dom, dom.root().unwrap(), "body").unwrap();
+        let tags: Vec<&str> =
+            dom.children(body).iter().filter_map(|&c| dom.tag(c)).collect();
+        assert_eq!(tags, vec!["p", "search"], "search is a sibling of p");
+        let kids: Vec<NodeId> = dom.children(body).to_vec();
+        assert_eq!(text_content(&dom, kids[0]), "foo");
+        assert_eq!(text_content(&dom, kids[1]), "barbaz");
+        let search = find_tag(&dom, body, "search").unwrap();
+        let p = find_tag(&dom, search, "p").unwrap();
+        assert_eq!(text_content(&dom, p), "baz");
+    }
+
+    #[test]
+    fn search_end_tag_closes_element() {
+        // WHATWG HTML §13.2.6.4.7 (WHATWG audit bug #2): `</search>` is a
+        // block end tag that generates implied end tags and pops until
+        // the `<search>` is closed. Before this fix it fell through to
+        // `generic_end_tag` and was ignored, so trailing text landed
+        // inside the `<search>`.
+        let dom = parse("<!doctype html><search><p>foo</search>bar");
+        let body = find_tag(&dom, dom.root().unwrap(), "body").unwrap();
+        let tags: Vec<&str> =
+            dom.children(body).iter().filter_map(|&c| dom.tag(c)).collect();
+        assert_eq!(tags, vec!["search"], "only the search element");
+        let search = find_tag(&dom, body, "search").unwrap();
+        assert_eq!(text_content(&dom, search), "foo", "bar is outside search");
+        assert_eq!(text_content(&dom, body), "foobar");
+        // The `<p>` inside was closed by the implied end tags.
+        let p = find_tag(&dom, search, "p").unwrap();
+        assert_eq!(text_content(&dom, p), "foo");
+    }
+
+    #[test]
     fn parse_never_fails_and_records_errors() {
         // Malformed input is recovered, never fatal; errors recorded.
         let out = parse_detailed("<div><span/>unclosed<p>&bogus; &#xZZ;");
