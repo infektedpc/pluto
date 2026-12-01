@@ -1591,10 +1591,12 @@ async fn execute_fetch(
 /// `Accept-Encoding`, plus the script's headers with forbidden
 /// names stripped — the same set `build_request` sends, minus
 /// the headers the browser adds itself afterwards (`User-Agent`,
-/// `Referer`, `Origin`, `Cookie`). A server `Vary` can only
-/// select on these, so only these go into the cache key; a
-/// stored `Vary` naming one of the UA-added headers never
-/// matches (see `cache.rs`).
+/// `Referer`, `Cookie`). `Origin` IS included, with exactly the
+/// value the wire carries: CORS-mode requests send it (see
+/// `origin_header_for`), no-cors requests send none — so a
+/// server `Vary: Origin` selects the variant the wire actually
+/// got. A stored `Vary` naming one of the remaining UA-added
+/// headers never matches (see `cache.rs`).
 fn cache_request_headers(request: &ResourceRequest) -> header::HeaderMap {
     let accept = match request.destination {
         Destination::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -1621,6 +1623,23 @@ fn cache_request_headers(request: &ResourceRequest) -> header::HeaderMap {
         header::ACCEPT_ENCODING,
         header::HeaderValue::from_static("gzip, deflate"),
     );
+    // Duplicate-fetch round (2026-11-30): `Origin` rides the
+    // effective headers with exactly the value `build_request`
+    // would send — CORS mode only, via `origin_header_for`;
+    // every other mode sends none, so the header stays absent
+    // and a `Vary: Origin` selects the "absent" variant. An
+    // unparseable URL skips it (the fetch fails validation
+    // before any lookup could use it).
+    if request.mode == RequestMode::Cors
+        && let Ok(uri) = request.url.parse::<Uri>()
+    {
+        let request_origin = Origin::from_url(&request.origin);
+        if let Ok(value) =
+            origin_header_for(&request_origin, &uri, request.credentials).parse()
+        {
+            headers.insert(header::ORIGIN, value);
+        }
+    }
     for (name, value) in &request.headers {
         if is_forbidden_request_header(&name.to_ascii_lowercase(), value) {
             continue;
@@ -2331,6 +2350,37 @@ mod tests {
                             format!("flavor-{flavor}").into_bytes(),
                         )
                     }
+                    // Google's main stylesheet, verbatim header
+                    // shape (live `curl -I`, 2026-11-30): a
+                    // year-long max-age AND `Vary: Origin`. A
+                    // conditional request revalidates to 304.
+                    "/vary-origin" => {
+                        if header_value(&request, "if-modified-since").as_deref()
+                            == Some("Wed, 25 Nov 2026 18:24:10 GMT")
+                        {
+                            (
+                                "304 Not Modified",
+                                "Cache-Control: public, immutable, max-age=31536000\r\nVary: Origin\r\nLast-Modified: Wed, 25 Nov 2026 18:24:10 GMT"
+                                    .into(),
+                                Vec::new(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                "Content-Type: text/css\r\nCache-Control: public, immutable, max-age=31536000\r\nVary: Origin\r\nLast-Modified: Wed, 25 Nov 2026 18:24:10 GMT"
+                                    .into(),
+                                b"css-v1".to_vec(),
+                            )
+                        }
+                    }
+                    // A response carrying no caching headers at
+                    // all (the sandbox mirror's shape): no
+                    // freshness, no validator.
+                    "/bare" => (
+                        "200 OK",
+                        "Content-Type: text/plain".into(),
+                        b"bare-body".to_vec(),
+                    ),
                     p if p.starts_with("/fill?") => {
                         let size = p
                             .split("size=")
@@ -3880,6 +3930,74 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some("a".to_string()), Some("b".to_string())],
             "only the two distinct variants ever reached the server"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_vary_origin_stylesheet_fetched_once_per_page_load() {
+        // Duplicate Google stylesheet fetch (on-box, 2026-11-30):
+        // Google's main CSS was fetched 3x for the exact same
+        // URL (broker ids 9, 10, 11 — preload scanner, parser,
+        // late stylesheet), each returning 304. The response
+        // carries `Vary: Origin` + `max-age=31536000`, and the
+        // cache treated `Origin` as unobservable, so every
+        // lookup came back Stale and every consumer revalidated.
+        // Three sequential asks of one URL must cost one
+        // network fetch.
+        let (base, state) = cache_test_server().await;
+        let sched = scheduler();
+        let url = format!("{base}vary-origin");
+        for id in 1..=3u64 {
+            let rx = sched
+                .submit(
+                    request(id, &url, Destination::Stylesheet, Priority::High),
+                    CancellationToken::new(),
+                )
+                .await;
+            let (status, _, body, terminal) = collect(rx).await;
+            assert_eq!(status, 200);
+            assert_eq!(body, b"css-v1");
+            assert!(terminal.is_none());
+        }
+        assert_eq!(
+            state.count(),
+            1,
+            "one network fetch for three sequential asks of one URL"
+        );
+        assert_eq!(
+            sched.cache_stats().hits,
+            2,
+            "the 2nd and 3rd asks are cache hits: {:?}",
+            sched.cache_stats()
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_recently_fetched_bare_response_reused_once() {
+        // A response carrying no freshness guidance at all is
+        // stale the moment it is stored — but a second ask for
+        // the same URL a moment later (the parser following the
+        // preload scanner) must reuse the just-fetched bytes
+        // instead of fetching again.
+        let (base, state) = cache_test_server().await;
+        let sched = scheduler();
+        let url = format!("{base}bare");
+        for id in 1..=2u64 {
+            let rx = sched
+                .submit(
+                    request(id, &url, Destination::Stylesheet, Priority::High),
+                    CancellationToken::new(),
+                )
+                .await;
+            let (status, _, body, terminal) = collect(rx).await;
+            assert_eq!(status, 200);
+            assert_eq!(body, b"bare-body");
+            assert!(terminal.is_none());
+        }
+        assert_eq!(
+            state.count(),
+            1,
+            "the just-fetched response is reused, not refetched"
         );
     }
 

@@ -12,7 +12,12 @@
 //! age since `Last-Modified`, capped at 24 h) applies only when
 //! no explicit lifetime is present. A stale entry revalidates
 //! with `If-None-Match` / `If-Modified-Since`; a `304` keeps the
-//! body and refreshes the headers.
+//! body and refreshes the headers. On top of that, a
+//! recently-fetched entry (stored or refreshed within
+//! [`RECENT_FETCH_GRACE`]) counts as fresh when the response
+//! gave no explicit lifetime and no `no-cache` — back-to-back
+//! asks inside one page load must not each revalidate a
+//! response that gave no freshness guidance at all.
 //!
 //! Rules that are load-bearing, so they are stated here and not
 //! left to the caller:
@@ -29,10 +34,14 @@
 //!   partition-private, never shared.
 //! * `Vary: *` is never stored (it can never match a later
 //!   request). A `Vary` naming a header the cache cannot observe
-//!   (`Cookie`, `Referer`, `Origin`, `Authorization` — UA-added,
-//!   not part of the effective request headers below) never
-//!   matches either: the entry is revalidated, not served fresh.
-//!   Fail closed on a `Vary` we cannot evaluate.
+//!   (`Cookie`, `Referer`, `Authorization` — UA-added, not part
+//!   of the effective request headers below) never matches
+//!   either: the entry is revalidated, not served fresh.
+//!   Fail closed on a `Vary` we cannot evaluate. (`Origin`
+//!   used to sit in that list, until the duplicate-fetch round
+//!   proved Google's stylesheet varies on it: the effective
+//!   headers now carry the wire's `Origin` value, so it is
+//!   observable.)
 //! * Only `GET` responses are stored, and only for the statuses
 //!   RFC 9111 §3 deems cacheable by default (200, 203, 204, 206,
 //!   300, 301, 308, 404, 405, 410, 414, 501). A single entry
@@ -71,6 +80,18 @@ use http::header::{self, HeaderMap, HeaderValue};
 /// Default byte cap: 50 MiB, matching the image body cap in
 /// `service::byte_cap`.
 pub const DEFAULT_MAX_BYTES: usize = 50 * 1024 * 1024;
+/// Recently-fetched grace (duplicate-fetch round, 2026-11-30):
+/// an entry stored or refreshed within this window counts as
+/// fresh when the response carries no explicit freshness
+/// lifetime (`max-age` / `Expires`) and no explicit
+/// revalidation directive (`no-cache`). Back-to-back asks for
+/// one URL inside a page load — the preload scanner, then the
+/// parser, then the late-stylesheet fetch — must not each
+/// revalidate a response that gave no freshness guidance at
+/// all. A genuinely stale resource still revalidates: an
+/// explicit lifetime that has run out, a `no-cache` response,
+/// and anything older than this window are untouched.
+pub const RECENT_FETCH_GRACE: Duration = Duration::from_secs(10);
 /// Heuristic freshness cap (RFC 9111 §4.2.2 suggests a
 /// fraction of the time since `Last-Modified`; the 24 h cap is
 /// the conventional bound).
@@ -297,7 +318,7 @@ impl HttpCache {
             self.stats.misses += 1;
             return Lookup::Miss;
         };
-        if !force_revalidate && is_fresh(&entry, now) {
+        if !force_revalidate && (is_fresh(&entry, now) || recently_fetched(&entry, now)) {
             self.stats.hits += 1;
             self.promote(&entry.key);
             return Lookup::Fresh(entry);
@@ -553,6 +574,24 @@ pub fn is_fresh(entry: &CachedEntry, now: SystemTime) -> bool {
     age(entry, now) < lifetime
 }
 
+/// Whether the entry was stored or refreshed recently enough
+/// to count as fresh under the duplicate-fetch grace (see
+/// [`RECENT_FETCH_GRACE`]): only when the response gave no
+/// explicit freshness guidance — no `max-age`, no `Expires` —
+/// and no explicit revalidation directive (`no-cache`). An
+/// explicit lifetime governs on its own (an expired `max-age`
+/// is genuinely stale), and `no-cache` always revalidates.
+fn recently_fetched(entry: &CachedEntry, now: SystemTime) -> bool {
+    let cc = parse_cache_control(entry.headers.get(header::CACHE_CONTROL));
+    if has_directive(&cc, "no-cache") || cc_value(&cc, "max-age").is_some() {
+        return false;
+    }
+    if entry.headers.get(header::EXPIRES).is_some() {
+        return false;
+    }
+    now.duration_since(entry.stored_at).unwrap_or(Duration::ZERO) < RECENT_FETCH_GRACE
+}
+
 /// The freshness lifetime (RFC 9111 §4.2.1): first of
 /// `s-maxage` (shared caches only — ignored here, this cache
 /// is private), `max-age`, `Expires`; heuristic freshness only
@@ -688,10 +727,17 @@ fn vary_values_for(vary: &[String], request_headers: &HeaderMap) -> Vec<(String,
 
 /// Headers whose `Vary` the cache cannot evaluate, because
 /// they are added by the browser after the effective request
-/// headers are built (jar `Cookie`, `Referer`, `Origin`) or
-/// never sent (`Authorization`). A stored `Vary` naming one
-/// never matches — the entry is revalidated, not served fresh.
-const UNOBSERVABLE_VARY_HEADERS: [&str; 4] = ["cookie", "referer", "origin", "authorization"];
+/// headers are built (jar `Cookie`, `Referer`) or never sent
+/// (`Authorization`). A stored `Vary` naming one never
+/// matches — the entry is revalidated, not served fresh.
+///
+/// `Origin` used to sit here too, until the duplicate-fetch
+/// round (2026-11-30) proved Google's main stylesheet varies
+/// on it: every lookup came back Stale and the sheet was
+/// revalidated 3x per page load. The effective headers now
+/// carry the wire's `Origin` value (CORS mode only — a
+/// no-cors request sends none), so it is observable.
+const UNOBSERVABLE_VARY_HEADERS: [&str; 3] = ["cookie", "referer", "authorization"];
 
 /// Does the stored entry's `Vary` match this request? The
 /// entry's stored selected values must equal the values this
@@ -1056,6 +1102,147 @@ mod tests {
             &[("Cache-Control", "max-age=60"), ("Vary", "Cookie"), ("ETag", "\"v1\"")],
             b"body"
         ));
+        assert!(matches!(
+            lookup(&mut cache, "https://example.com/a", &HeaderMap::new()),
+            Lookup::Stale(_),
+        ));
+    }
+
+    #[test]
+    fn vary_origin_is_observable_and_serves_fresh() {
+        // Google's main stylesheet (live headers, 2026-11-30):
+        // `Vary: Origin` + `max-age=31536000`. `Origin` used
+        // to sit in the unobservable list, so this entry could
+        // never hit fresh — every lookup came back Stale and
+        // every consumer revalidated (the 3x Google CSS fetch).
+        // A no-cors subresource sends no `Origin` header, so
+        // the selected value is absent on every ask, and the
+        // year-long max-age serves it fresh.
+        let mut cache = HttpCache::new();
+        let req = headers(&[
+            ("Accept", "text/css,*/*;q=0.1"),
+            ("Accept-Encoding", "gzip, deflate"),
+        ]);
+        assert!(cache.store(
+            "https://www.google.com",
+            "GET",
+            "https://www.google.com/x.css",
+            200,
+            &headers(&[
+                ("Cache-Control", "public, immutable, max-age=31536000"),
+                ("Vary", "Origin"),
+                ("Last-Modified", "Wed, 25 Nov 2026 18:24:10 GMT"),
+            ]),
+            &req,
+            Bytes::from_static(b"css"),
+        ));
+        assert!(matches!(
+            cache.lookup("https://www.google.com", "GET", "https://www.google.com/x.css", &req),
+            Lookup::Fresh(_),
+        ));
+    }
+
+    #[test]
+    fn vary_origin_selects_distinct_variants() {
+        // When an `Origin` IS sent (CORS mode), it selects the
+        // variant like any other observable header: a different
+        // Origin misses, the same Origin hits fresh.
+        let mut cache = HttpCache::new();
+        let req_a = headers(&[
+            ("Accept", "text/css,*/*;q=0.1"),
+            ("Accept-Encoding", "gzip, deflate"),
+            ("Origin", "https://a.example"),
+        ]);
+        let req_b = headers(&[
+            ("Accept", "text/css,*/*;q=0.1"),
+            ("Accept-Encoding", "gzip, deflate"),
+            ("Origin", "https://b.example"),
+        ]);
+        assert!(cache.store(
+            "https://example.com",
+            "GET",
+            "https://example.com/v",
+            200,
+            &headers(&[
+                ("Cache-Control", "max-age=60"),
+                ("Vary", "Origin"),
+                ("Last-Modified", "Wed, 25 Nov 2026 18:24:10 GMT"),
+            ]),
+            &req_a,
+            Bytes::from_static(b"for-a"),
+        ));
+        assert!(matches!(
+            cache.lookup("https://example.com", "GET", "https://example.com/v", &req_b),
+            Lookup::Miss,
+        ));
+        assert!(matches!(
+            cache.lookup("https://example.com", "GET", "https://example.com/v", &req_a),
+            Lookup::Fresh(_),
+        ));
+    }
+
+    #[test]
+    fn recent_grace_serves_headerless_entry_once() {
+        // A response carrying no freshness guidance at all is
+        // stale the moment it is stored under plain RFC 9111 —
+        // but a second ask a moment later (the parser following
+        // the preload scanner) reuses the just-fetched bytes.
+        // Past the grace window it is stale again (and, with
+        // no validator, a miss).
+        let mut cache = HttpCache::new();
+        assert!(store_ok(&mut cache, "https://example.com/bare", &[], b"bare"));
+        assert!(matches!(
+            lookup(&mut cache, "https://example.com/bare", &HeaderMap::new()),
+            Lookup::Fresh(_),
+        ));
+        let base = BaseKey {
+            partition: "https://example.com".to_string(),
+            method: "GET".to_string(),
+            url: "https://example.com/bare".to_string(),
+        };
+        cache.entries.get_mut(&base).unwrap()[0].stored_at =
+            SystemTime::now() - Duration::from_secs(11);
+        assert!(matches!(
+            lookup(&mut cache, "https://example.com/bare", &HeaderMap::new()),
+            Lookup::Miss,
+        ));
+    }
+
+    #[test]
+    fn recent_grace_never_overrides_no_cache() {
+        // An explicit `no-cache` is a genuine revalidation
+        // directive: the grace window must not serve it fresh.
+        let mut cache = HttpCache::new();
+        assert!(store_ok(
+            &mut cache,
+            "https://example.com/a",
+            &[("Cache-Control", "no-cache"), ("ETag", "\"v1\"")],
+            b"body"
+        ));
+        assert!(matches!(
+            lookup(&mut cache, "https://example.com/a", &HeaderMap::new()),
+            Lookup::Stale(_),
+        ));
+    }
+
+    #[test]
+    fn recent_grace_never_overrides_expired_max_age() {
+        // An explicit lifetime that has run out is genuinely
+        // stale: the grace window must not revive it.
+        let mut cache = HttpCache::new();
+        assert!(store_ok(
+            &mut cache,
+            "https://example.com/a",
+            &[("Cache-Control", "max-age=1"), ("ETag", "\"v1\"")],
+            b"body"
+        ));
+        let base = BaseKey {
+            partition: "https://example.com".to_string(),
+            method: "GET".to_string(),
+            url: "https://example.com/a".to_string(),
+        };
+        cache.entries.get_mut(&base).unwrap()[0].stored_at =
+            SystemTime::now() - Duration::from_secs(2);
         assert!(matches!(
             lookup(&mut cache, "https://example.com/a", &HeaderMap::new()),
             Lookup::Stale(_),
