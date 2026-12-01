@@ -1503,7 +1503,7 @@ impl PseudoClass {
 
 /// A pseudo-element (`::before`, ...). Parsed and stored on the
 /// selector; generated boxes are a layout concern, not a CSS one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PseudoElement {
     Before,
     After,

@@ -106,9 +106,9 @@ use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Weight};
 use pluto_css::{
     Affine, AnPlusB, Animation, AnimationDirection, AttrOp, Border, BorderRadius,
     BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, Combinator, Easing, FillMode, Gradient,
-    IterationCount, Keyframes, Origin, PlayState, PseudoClass, ResolvedCorners, Rule, Selector,
-    SimpleSelector, Stylesheet, SupportsCondition, TransformList, TransformListExt, Transition,
-    Value, parse_value,
+    IterationCount, Keyframes, Origin, PlayState, PseudoClass, PseudoElement, ResolvedCorners,
+    Rule, Selector, SimpleSelector, Stylesheet, SupportsCondition, TransformList, TransformListExt,
+    Transition, Value, parse_value,
 };
 use pluto_html::{Dom, NodeId as DomId};
 use rayon::prelude::*;
@@ -120,8 +120,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use taffy::{
-    AlignContent, AlignItems, AvailableSpace, BoxSizing, Clear, Dimension, Display, FlexDirection,
-    FlexWrap, Float, GridAutoFlow, GridTemplateArea, GridTemplateAreas, GridTemplateComponent,
+    AlignContent, AlignItems, AvailableSpace, BoxSizing, Clear, Dimension, Display,
+    ExpandedDimension, FlexDirection, FlexWrap, Float, GridAutoFlow, GridTemplateArea, GridTemplateAreas, GridTemplateComponent,
     GridTemplateRepetition, JustifyContent, LayoutInput, LayoutOutput, LengthPercentage,
     LengthPercentageAuto, Line, MaxTrackSizingFunction, MinTrackSizingFunction, NodeId as TaffyId,
     Overflow, Position, RepetitionCount, Size, Style, TaffyError, TaffyTree, TrackSizingFunction,
@@ -196,6 +196,62 @@ pub struct LeafText {
     /// runs. `None` only before that pass (or for leaves created by
     /// tests directly).
     pub shaped: Option<Arc<ShapedText>>,
+    /// Intrinsic width of a form-control leaf, from its `size` /
+    /// `cols` attribute (HTML default 20 characters) — `None` for
+    /// ordinary text. A text input's width comes from its character
+    /// count, NOT from its placeholder/value text: a bare
+    /// `<input placeholder="Password">` is 20ch wide, the same as
+    /// one reading "Email or mobile number", and a long value
+    /// scrolls instead of stretching the field. `measure_text`
+    /// uses this as the leaf's min/max-content width when set.
+    pub control_width: Option<f32>,
+    /// Inline replaced elements recorded as tokens inside this
+    /// leaf (Stage 26, compat round 2): an `<img>` / `<svg>` /
+    /// `<canvas>` / `<video>` / `<audio>` in a BLOCK container
+    /// does not become a separate taffy node — it sits at a byte
+    /// offset in the leaf's text and the line-box planner places
+    /// it on a line with the surrounding words (its `LayoutBox`
+    /// is synthesized in `recollect`). In a flex/grid container
+    /// the element stays a separate node (a flex/grid item).
+    /// Empty for ordinary text leaves and form-control leaves.
+    pub atomics: Vec<AtomicItem>,
+    /// A single-line form control (text-like `<input>`): its height
+    /// is one line whatever its text — the value scrolls, it never
+    /// wraps to a second line. `false` for textareas (multi-line)
+    /// and ordinary text.
+    pub single_line: bool,
+}
+
+/// One inline replaced element recorded as a token in a text
+/// leaf's [`LeafText::atomics`].
+#[derive(Debug, Clone)]
+pub struct AtomicItem {
+    /// The replaced element.
+    pub dom: DomId,
+    /// Byte offset in the leaf's concatenated (processed) text
+    /// where the token sits — zero-width, so the text before and
+    /// after it is contiguous.
+    pub offset: usize,
+    /// CSS `width` / `height` (`None` = auto — intrinsic size,
+    /// scaling the other axis by the intrinsic ratio when only
+    /// one is set).
+    pub width: Option<Dim>,
+    pub height: Option<Dim>,
+    /// Intrinsic size before CSS sizing (decoded image / video
+    /// size or 300×150, attributes applied; 0×0 for a broken
+    /// image with no CSS size, and for audio).
+    pub intrinsic: (f32, f32),
+    pub kind: AtomicKind,
+    pub vertical_align: VerticalAlign,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicKind {
+    Img,
+    Svg,
+    Canvas,
+    Video,
+    Audio,
 }
 
 /// Taffy node context: `Some` for text leaves, `None` for elements.
@@ -281,7 +337,57 @@ pub enum DisplayKind {
     /// inline-level box.
     InlineGrid,
     FlowRoot,
+    /// `contents`: no box of its own — the element's children are
+    /// promoted to its parent's children (CSS Display 3). Handled
+    /// structurally in `build_children`, never as a taffy node.
+    Contents,
+    /// `list-item`: a block box with a marker (CSS Lists 3). Maps
+    /// to a block in taffy; the marker is synthesized in
+    /// `recollect` from the `marker` on the box meta.
+    ListItem,
     None,
+}
+
+/// `vertical-align` (initial `baseline`, not inherited): how an
+/// inline-level box sits on its line relative to the baseline.
+/// Only the keyword forms are modelled; lengths/percentages fall
+/// back to `baseline` (noted in `apply_decl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerticalAlign {
+    Baseline,
+    Sub,
+    Super,
+    Top,
+    TextTop,
+    Middle,
+    Bottom,
+    TextBottom,
+}
+
+/// `overflow-wrap` / `word-wrap` (initial `normal`, not
+/// inherited): whether a single word may break across lines when
+/// it alone exceeds the line width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowWrap {
+    Normal,
+    BreakWord,
+    Anywhere,
+}
+
+/// `list-style-type` (initial `disc`, INHERITED): the marker
+/// glyph for a list item. Only the types with a marker box are
+/// modelled; anything else renders as `disc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListStyleType {
+    None,
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,6 +593,22 @@ pub struct ComputedStyle {
     pub bold: bool,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
+    /// `vertical-align` (initial `baseline`, not inherited): how
+    /// an inline-level box sits on its line. Drives the line-box
+    /// model's atomic placement.
+    pub vertical_align: VerticalAlign,
+    /// `overflow-wrap` (initial `normal`, not inherited): whether
+    /// a single overlong word may break across lines.
+    pub overflow_wrap: OverflowWrap,
+    /// `list-style-type` (initial `disc`, INHERITED): the marker
+    /// glyph for a list item. Deliberately NOT reset in
+    /// `resolve_style` — it inherits down to the `<li>`.
+    pub list_style_type: ListStyleType,
+    /// `content` (initial `normal` = `None`, not inherited): the
+    /// generated-content string of a `::before` / `::after`
+    /// pseudo-element. Only plain string content is modelled;
+    /// `counter()` / `attr()` / `open-quote` are not.
+    pub content: Option<String>,
     pub overflow_x: OverflowKind,
     pub overflow_y: OverflowKind,
     /// `overscroll-behavior-x` / `-y` (Stage 8 Rec 9): whether a
@@ -644,6 +766,10 @@ impl ComputedStyle {
             bold: false,
             text_align: TextAlign::Left,
             white_space: WhiteSpace::Normal,
+            vertical_align: VerticalAlign::Baseline,
+            overflow_wrap: OverflowWrap::Normal,
+            list_style_type: ListStyleType::Disc,
+            content: None,
             overflow_x: OverflowKind::Visible,
             overflow_y: OverflowKind::Visible,
             overscroll_behavior_x: OverscrollBehavior::Auto,
@@ -779,6 +905,8 @@ impl ComputedStyle {
                 DisplayKind::InlineFlex => "inline-flex",
                 DisplayKind::InlineGrid => "inline-grid",
                 DisplayKind::FlowRoot => "flow-root",
+                DisplayKind::Contents => "contents",
+                DisplayKind::ListItem => "list-item",
                 DisplayKind::None => "none",
             }
             .to_string(),
@@ -882,6 +1010,44 @@ impl ComputedStyle {
                 WhiteSpace::Nowrap => "nowrap",
                 WhiteSpace::PreWrap => "pre-wrap",
                 WhiteSpace::PreLine => "pre-line",
+            }
+            .to_string(),
+        );
+        add(
+            "vertical-align",
+            match self.vertical_align {
+                VerticalAlign::Baseline => "baseline",
+                VerticalAlign::Sub => "sub",
+                VerticalAlign::Super => "super",
+                VerticalAlign::Top => "top",
+                VerticalAlign::TextTop => "text-top",
+                VerticalAlign::Middle => "middle",
+                VerticalAlign::Bottom => "bottom",
+                VerticalAlign::TextBottom => "text-bottom",
+            }
+            .to_string(),
+        );
+        add(
+            "overflow-wrap",
+            match self.overflow_wrap {
+                OverflowWrap::Normal => "normal",
+                OverflowWrap::BreakWord => "break-word",
+                OverflowWrap::Anywhere => "anywhere",
+            }
+            .to_string(),
+        );
+        add(
+            "list-style-type",
+            match self.list_style_type {
+                ListStyleType::None => "none",
+                ListStyleType::Disc => "disc",
+                ListStyleType::Circle => "circle",
+                ListStyleType::Square => "square",
+                ListStyleType::Decimal => "decimal",
+                ListStyleType::LowerAlpha => "lower-alpha",
+                ListStyleType::UpperAlpha => "upper-alpha",
+                ListStyleType::LowerRoman => "lower-roman",
+                ListStyleType::UpperRoman => "upper-roman",
             }
             .to_string(),
         );
@@ -1791,6 +1957,11 @@ struct BoxMeta {
     /// `<svg>` / `<canvas>` marker, copied onto the [`LayoutBox`]
     /// in `collect_boxes` (Stage 15, M7 Phase 1, Rec 2).
     svg_canvas: Option<SvgCanvasKind>,
+    /// List-item marker text (`"•"`, `"1."`, ...) for
+    /// `display: list-item` boxes, synthesized into a marker
+    /// [`LayoutBox`] by `recollect` (Stage 26, compat round 2).
+    /// `None` for every other box.
+    marker: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1955,6 +2126,13 @@ pub struct LayoutTree {
     pub canvas_background: [u8; 3],
     /// Per-node style data (computed style + hint/damage/flags).
     pub node_styles: SparseSecondaryMap<DomId, NodeStyle>,
+    /// `::before` / `::after` pseudo-element styles, keyed by
+    /// `(originating element, pseudo)` — build-time only in effect
+    /// (the Builder reads them to seed generated-content spans),
+    /// but retained on the tree so the incremental path can merge
+    /// a restyled subtree's pseudos without re-resolving the
+    /// whole document.
+    pub pseudo_styles: HashMap<(DomId, PseudoElement), Arc<ComputedStyle>>,
     /// Retained scroll offsets per scroll container, mutated by input
     /// (`set_scroll_offset`), never recomputed by layout.
     pub scroll_offsets: HashMap<DomId, (f32, f32)>,
@@ -1977,6 +2155,12 @@ pub struct LayoutTree {
     /// re-layout after an image arrival picks the new image up
     /// without the caller re-threading the map.
     pub images: ImageMap,
+    /// Leaf height overrides set by the line-box feedback
+    /// ([`LayoutTree::apply_line_box_heights`]): node → (the style
+    /// height before the override, the border-box height set).
+    /// The original height is restored when the plan no longer
+    /// differs from the leaf's natural height.
+    pub line_height_overrides: HashMap<TaffyId, (Dimension, f32)>,
     /// The `prefers-color-scheme` theme this tree was built with
     /// (M6 Phase 3, Rec 12): restyles after a theme change rebuild
     /// against the new theme instead of the hardcoded Light the
@@ -2039,6 +2223,8 @@ impl LayoutTree {
             viewport: (0.0, 0.0),
             canvas_background: [255, 255, 255],
             node_styles: SparseSecondaryMap::new(),
+            pseudo_styles: HashMap::new(),
+            line_height_overrides: HashMap::new(),
             scroll_offsets: HashMap::new(),
             root_font_size: 16.0,
             dom_to_taffy: HashMap::new(),
@@ -2204,7 +2390,7 @@ impl LayoutTree {
         // Two-phase style resolution (Stage 4 #5): every element's
         // style is resolved up front, in parallel, before any taffy
         // node is built. The builder looks styles up from this map.
-        let (styles, node_styles) = resolve_document_styles(
+        let (styles, node_styles, pseudos) = resolve_document_styles(
             dom,
             &ua,
             sheet,
@@ -2232,6 +2418,7 @@ impl LayoutTree {
             leaves: &mut leaves,
             viewport: (viewport_width, viewport_height),
             images,
+            pseudo_styles: &pseudos,
         };
         let root_dom = find_element(dom, dom.root().unwrap(), "html");
         let root = match root_dom {
@@ -2255,6 +2442,7 @@ impl LayoutTree {
                         children,
                         text: None,
                         svg_canvas: None,
+                        marker: None,
                     },
                 );
                 node
@@ -2279,24 +2467,7 @@ impl LayoutTree {
                 width: AvailableSpace::Definite(viewport_width),
                 height: AvailableSpace::MaxContent,
             },
-            |input, _node, ctx, style| {
-                // The node's padding + border, resolved against
-                // the parent width (the basis taffy uses for its
-                // own padding resolution): measure_text must return
-                // the border-box size — see its doc comment.
-                // No calc values reach taffy padding/border
-                // (`spacing_value` evaluates them first), so the
-                // calc resolver is a constant zero.
-                let padding =
-                    style.padding.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
-                let border =
-                    style.border.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
-                let pad_x =
-                    padding.left + padding.right + border.left + border.right;
-                let pad_y =
-                    padding.top + padding.bottom + border.top + border.bottom;
-                measure_text(ctx, input, pad_x, pad_y)
-            },
+            measure_node,
         )?;
 
         let dom_to_taffy: HashMap<DomId, TaffyId> = meta
@@ -2313,6 +2484,8 @@ impl LayoutTree {
             viewport: (viewport_width, viewport_height),
             canvas_background: [255, 255, 255],
             node_styles,
+            pseudo_styles: pseudos,
+            line_height_overrides: HashMap::new(),
             scroll_offsets: HashMap::new(),
             root_font_size,
             dom_to_taffy,
@@ -2326,6 +2499,11 @@ impl LayoutTree {
             loaded_font_hashes: HashSet::new(),
             animation_overrides: Vec::new(),
         };
+        // Line-box height feedback (Stage 26, compat round 2):
+        // leaves whose planned height differs from their natural
+        // height get a definite taffy height and the layout re-runs,
+        // so the re-collect below sees true heights.
+        tree.apply_line_box_heights((viewport_width, viewport_height));
         // Re-collect boxes (which also shapes glyphs at final width).
         tree.recollect();
         let html_bg = tree
@@ -2339,6 +2517,166 @@ impl LayoutTree {
             .and_then(|b| b.style.background);
         tree.canvas_background = html_bg.or(body_bg).unwrap_or([255, 255, 255]);
         Ok(tree)
+    }
+
+    /// Compute the line-box plan for one text box, or `None` when
+    /// the leaf needs no repositioning. Floats come from `boxes`
+    /// (the current collect), filtered to those in the same block
+    /// formatting context whose containing block contains this
+    /// leaf's block container. Form-control leaves never get a plan:
+    /// a control's text is its own formatting context (it scrolls,
+    /// it never wraps around an outside float).
+    fn plan_for_box(&self, bx: &LayoutBox, boxes: &[LayoutBox]) -> Option<LinePlan> {
+        let leaf = bx.text.as_ref()?;
+        if leaf.single_line || leaf.control_width.is_some() {
+            return None;
+        }
+        let (cx, cy, cw, _) = leaf_content_rect(bx, self.viewport);
+        let mut floats: Vec<(f32, f32, f32, f32, bool)> = Vec::new();
+        if let Some(bc) = block_container(&self.taffy, bx.taffy) {
+            let root = self.root?;
+            let leaf_bfc = bfc_root(&self.taffy, &self.meta, root, bx.taffy);
+            for fb in boxes.iter().filter(|b| b.style.float != Float::None) {
+                let Some(cb) = block_container(&self.taffy, fb.taffy) else {
+                    continue;
+                };
+                if bfc_root(&self.taffy, &self.meta, root, fb.taffy) != leaf_bfc {
+                    continue;
+                }
+                if is_descendant_or_self(&self.taffy, bc, cb) {
+                    floats.push((
+                        fb.x,
+                        fb.y,
+                        fb.width,
+                        fb.height,
+                        fb.style.float == Float::Left,
+                    ));
+                }
+            }
+        }
+        // Fast path: no floats, no atomics, and no word longer than
+        // the content width — `plan_leaf_lines` would return None,
+        // but checking here avoids rebuilding the word list for
+        // every text leaf on every collect.
+        if floats.is_empty() && leaf.atomics.is_empty() {
+            let shaped = leaf.shaped.as_ref()?;
+            let wraps = !matches!(bx.style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre);
+            let break_words = matches!(
+                bx.style.overflow_wrap,
+                OverflowWrap::BreakWord | OverflowWrap::Anywhere
+            );
+            if !wraps || !break_words || shaped.max_content <= cw + 0.5 {
+                return None;
+            }
+        }
+        plan_leaf_lines(leaf, &bx.style, cx, cy, cw, &floats, self.viewport)
+    }
+
+    /// Apply line-box plans as leaf height overrides (Stage 26,
+    /// compat round 2): a leaf whose planned height differs from
+    /// its natural height (what `measure_text` would compute
+    /// without the plan — text wrapped at full width, atomics
+    /// ignored) by more than 0.5px gets a definite taffy height,
+    /// and the layout re-runs (up to 3 rounds) so following content
+    /// sees the true height. Overrides whose plan no longer differs
+    /// are restored to their original height. The comparison is
+    /// against the natural height, not the laid-out height, so the
+    /// wanted set is stable across rounds (no oscillation). Call
+    /// after layout, before `recollect`.
+    fn apply_line_box_heights(&mut self, viewport: (f32, f32)) {
+        let Some(root) = self.root else {
+            return;
+        };
+        for _round in 0..3 {
+            let boxes = self.collect_all();
+            // Incremental relayout rebuilds part of the tree, so
+            // taffy nodes recorded in `line_height_overrides` may no
+            // longer exist — and `TaffyTree::style` panics on a stale
+            // key (it indexes the slotmap directly, despite returning
+            // a `Result`). Drop overrides for nodes that are not in
+            // the live tree before touching any of them; a rebuilt
+            // node gets a fresh style from build, and the wanted loop
+            // below re-records an override for it when its plan
+            // still differs.
+            let live: HashSet<TaffyId> = boxes.iter().map(|b| b.taffy).collect();
+            self.line_height_overrides.retain(|t, _| live.contains(t));
+            // Plans first (immutable borrow), style changes after.
+            let mut wanted: Vec<(TaffyId, f32)> = Vec::new();
+            for bx in boxes.iter() {
+                let Some(leaf) = bx.text.as_ref() else {
+                    continue;
+                };
+                let Some(shaped) = leaf.shaped.as_ref() else {
+                    continue;
+                };
+                let Some(plan) = self.plan_for_box(bx, &boxes) else {
+                    continue;
+                };
+                let (_, _, cw, pad_y) = leaf_content_rect(bx, self.viewport);
+                let natural = wrap_height(shaped, cw) + pad_y;
+                let border_h = plan.total_height + pad_y;
+                if (border_h - natural).abs() > 0.5 {
+                    wanted.push((bx.taffy, border_h));
+                }
+            }
+            let wanted_set: HashSet<TaffyId> = wanted.iter().map(|(t, _)| *t).collect();
+            let mut changed = false;
+            // Restore overrides that no longer differ.
+            let stale: Vec<TaffyId> = self
+                .line_height_overrides
+                .keys()
+                .copied()
+                .filter(|t| !wanted_set.contains(t))
+                .collect();
+            for t in stale {
+                if let Some((orig, _)) = self.line_height_overrides.remove(&t)
+                    && let Ok(mut style) = self.taffy.style(t).cloned()
+                {
+                    style.size.height = orig;
+                    if self.taffy.set_style(t, style).is_ok() {
+                        changed = true;
+                    }
+                }
+            }
+            for (node, border_h) in wanted {
+                if let Some((_, set_h)) = self.line_height_overrides.get(&node)
+                    && (*set_h - border_h).abs() <= 0.5
+                {
+                    continue;
+                }
+                if let Ok(mut style) = self.taffy.style(node).cloned() {
+                    self.line_height_overrides
+                        .entry(node)
+                        .or_insert((style.size.height, border_h));
+                    // Keep the recorded set height current when the
+                    // plan moves (a float shifting between rounds).
+                    if let Some(entry) = self.line_height_overrides.get_mut(&node) {
+                        entry.1 = border_h;
+                    }
+                    style.size.height = Dimension::length(border_h);
+                    if self.taffy.set_style(node, style).is_ok() {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            if self
+                .taffy
+                .compute_layout_with_measure(
+                    root,
+                    Size {
+                        width: AvailableSpace::Definite(viewport.0),
+                        height: AvailableSpace::MaxContent,
+                    },
+                    measure_node,
+                )
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 
     /// Re-collect `boxes` from the taffy tree, applying the retained
@@ -2359,17 +2697,130 @@ impl LayoutTree {
             self.sticky_offsets = sticky;
             boxes = self.collect_all();
         }
+        // List-item markers (Stage 26, compat round 2): one
+        // marker box per box whose meta carries marker text,
+        // placed outside the item's left edge — the `ul` / `ol`
+        // padding reserves the space, and the marker width is a
+        // 0.6em-per-char estimate (the glyphs are left-aligned, so
+        // a generous width only adds trailing space; a real advance
+        // measurement is a later refinement). `dom: None`, so the
+        // marker never answers hit-testing or the `by_dom` walks.
+        // Appended before shaping so the marker text gets glyphs.
+        let mut markers: Vec<LayoutBox> = Vec::new();
+        for bx in boxes.iter() {
+            let Some(marker) = self
+                .meta
+                .get(&bx.taffy)
+                .and_then(|m| m.marker.clone())
+            else {
+                continue;
+            };
+            let width = marker.chars().count() as f32 * bx.style.font_size * 0.6;
+            let mut marker_box = bx.clone();
+            marker_box.dom = None;
+            marker_box.x = bx.x - width - 6.0;
+            marker_box.width = width;
+            marker_box.height = bx.style.font_size * bx.style.line_height;
+            marker_box.text = Some(LeafText {
+                spans: vec![TextSpan {
+                    text: marker,
+                    color: bx.style.color,
+                    bold: false,
+                    dom: bx.dom,
+                }],
+                font_size: bx.style.font_size,
+                line_height: bx.style.line_height,
+                shaped: None,
+                control_width: None,
+                single_line: false,
+                atomics: Vec::new(),
+            });
+            marker_box.glyphs = Vec::new();
+            markers.push(marker_box);
+        }
+        boxes.extend(markers);
+        // Line-box plans (Stage 26, compat round 2): one per text
+        // box, computed once here and shared by shaping (glyph
+        // repositioning) and atomic-box synthesis below. Plans are
+        // recomputed fresh on every `recollect` (scrolling does not
+        // re-layout, but a relayout re-collects, so a stale plan
+        // never survives one).
+        let plans: Vec<Option<LinePlan>> =
+            boxes.iter().map(|bx| self.plan_for_box(bx, &boxes)).collect();
         // `None` only transiently inside `full_rebuild` (see the
         // field docs): every other path holds a font system.
         let fs = self
             .font_system
             .as_mut()
             .expect("LayoutTree holds a FontSystem outside a full rebuild");
-        for bx in boxes.iter_mut() {
+        for (bx, plan) in boxes.iter_mut().zip(plans.iter()) {
             if bx.text.is_some() {
-                bx.glyphs = shape_leaf(fs, bx, self.viewport);
+                bx.glyphs = shape_leaf(fs, bx, self.viewport, plan.as_ref());
             }
         }
+        // Inline atomic boxes (Stage 26, compat round 2): one
+        // `LayoutBox` per planned Atomic item, cloned from its text
+        // leaf (same clip / transform / parent) with the atomic's
+        // own geometry, dom and paint markers. The image / video
+        // resources ride from the same maps `collect_boxes` reads,
+        // so paint draws the frame / poster / black exactly as for
+        // a standalone atomic leaf.
+        let mut atomic_boxes: Vec<LayoutBox> = Vec::new();
+        for (bx, plan) in boxes.iter().zip(plans.iter()) {
+            let Some(plan) = plan else {
+                continue;
+            };
+            let Some(leaf) = bx.text.as_ref() else {
+                continue;
+            };
+            for line in &plan.lines {
+                for item in &line.items {
+                    let LineItem::Atomic {
+                        atomic,
+                        x,
+                        y,
+                        width,
+                        height,
+                    } = item
+                    else {
+                        continue;
+                    };
+                    let a = &leaf.atomics[*atomic];
+                    let mut abox = bx.clone();
+                    abox.dom = Some(a.dom);
+                    abox.x = *x;
+                    abox.y = *y;
+                    abox.width = *width;
+                    abox.height = *height;
+                    abox.text = None;
+                    abox.glyphs = Vec::new();
+                    abox.style = self
+                        .node_styles
+                        .get(a.dom)
+                        .map(|ns| ns.computed.as_ref().clone())
+                        .unwrap_or_else(|| bx.style.clone());
+                    abox.svg_canvas = match a.kind {
+                        AtomicKind::Img | AtomicKind::Audio => None,
+                        AtomicKind::Svg => Some(SvgCanvasKind::Svg),
+                        AtomicKind::Canvas => Some(SvgCanvasKind::Canvas),
+                        AtomicKind::Video => Some(SvgCanvasKind::Video),
+                    };
+                    abox.image = self
+                        .images
+                        .by_node
+                        .get(&a.dom)
+                        .map(|i| i.resource);
+                    abox.video_live = self
+                        .images
+                        .videos
+                        .get(&a.dom)
+                        .map(|v| v.has_frame)
+                        .unwrap_or(false);
+                    atomic_boxes.push(abox);
+                }
+            }
+        }
+        boxes.extend(atomic_boxes);
         self.boxes = boxes;
     }
 
@@ -3364,6 +3815,9 @@ struct Builder<'a, 't> {
     /// Images decoded so far (Stage 11, M3): `<img>` intrinsic
     /// sizes + broken-image set + background-image resources.
     images: &'a ImageMap,
+    /// `::before` / `::after` styles, keyed by `(element, pseudo)`
+    /// — the Builder seeds generated-content spans from these.
+    pseudo_styles: &'a HashMap<(DomId, PseudoElement), Arc<ComputedStyle>>,
 }
 
 impl<'a, 't> Builder<'a, 't> {
@@ -3411,6 +3865,48 @@ impl<'a, 't> Builder<'a, 't> {
     /// flow-root). Returns `None` for `display: none`, for inline
     /// elements (handled by the parent's inline pass), and for
     /// inline-block / images (atomic boxes, handled by the parent).
+    /// Marker text for a `display: list-item` box (`None`
+    /// otherwise): `"•"` / `"◦"` / `"▪"` for disc / circle /
+    /// square, `"N."` for decimal where N is the 1-based index
+    /// among preceding sibling list items (by computed
+    /// `display: list-item`, falling back to the `<li>` tag when
+    /// a sibling has no resolved style). `list-style-type: none`
+    /// has no marker; alpha / roman types fall back to a disc
+    /// (not modelled this round). Markers always sit outside the
+    /// item — `list-style-position: inside` is not modelled.
+    fn list_marker(&self, id: DomId, style: &ComputedStyle) -> Option<String> {
+        if !matches!(style.display, DisplayKind::ListItem) {
+            return None;
+        }
+        match style.list_style_type {
+            ListStyleType::None => None,
+            ListStyleType::Disc => Some("\u{2022}".to_string()),
+            ListStyleType::Circle => Some("\u{25e6}".to_string()),
+            ListStyleType::Square => Some("\u{25aa}".to_string()),
+            ListStyleType::Decimal => {
+                let parent = self.dom.get(id)?.parent?;
+                let mut index = 1;
+                for &sib in self.dom.children(parent) {
+                    if sib == id {
+                        break;
+                    }
+                    let is_item = self
+                        .styles
+                        .get(&sib)
+                        .map(|s| matches!(s.display, DisplayKind::ListItem))
+                        .unwrap_or_else(|| self.dom.tag(sib) == Some("li"));
+                    if is_item {
+                        index += 1;
+                    }
+                }
+                Some(format!("{index}."))
+            }
+            // LowerAlpha / UpperAlpha / LowerRoman / UpperRoman:
+            // disc fallback (not modelled this round).
+            _ => Some("\u{2022}".to_string()),
+        }
+    }
+
     fn build_node(
         &mut self,
         id: DomId,
@@ -3476,10 +3972,11 @@ impl<'a, 't> Builder<'a, 't> {
                     node,
                     BoxMeta {
                         dom: Some(id),
-                        style,
+                        style: style.clone(),
                         children,
                         text: None,
                         svg_canvas: None,
+                        marker: self.list_marker(id, &style),
                     },
                 );
                 Some(node)
@@ -3540,6 +4037,32 @@ impl<'a, 't> Builder<'a, 't> {
         false
     }
 
+    /// Push a `::before` / `::after` generated-content span when
+    /// the element has a pseudo style with a `content` string.
+    /// The span joins the surrounding inline run (same leaf as the
+    /// element's own text) with the pseudo's color / weight; the
+    /// leaf's font comes from the parent style at flush time, so a
+    /// pseudo `font-size` difference is an edge case (documented).
+    fn push_pseudo_span(
+        &self,
+        spans: &mut Vec<TextSpan>,
+        id: DomId,
+        pseudo: PseudoElement,
+    ) {
+        let Some(style) = self.pseudo_styles.get(&(id, pseudo)) else {
+            return;
+        };
+        let Some(content) = &style.content else {
+            return;
+        };
+        spans.push(TextSpan {
+            text: content.clone(),
+            color: style.color,
+            bold: style.bold,
+            dom: Some(id),
+        });
+    }
+
     /// Build a block container's children: block-level children become
     /// taffy nodes; consecutive text nodes and inline elements merge
     /// into anonymous text leaves (one leaf per run of inline content
@@ -3550,13 +4073,71 @@ impl<'a, 't> Builder<'a, 't> {
     fn build_children(&mut self, parent: DomId, parent_style: &ComputedStyle) -> Vec<TaffyId> {
         let mut out = Vec::new();
         let mut spans: Vec<TextSpan> = Vec::new();
+        let mut atomics: Vec<AtomicItem> = Vec::new();
+        self.push_pseudo_span(&mut spans, parent, PseudoElement::Before);
+        self.build_children_into(
+            parent,
+            parent_style,
+            parent_style,
+            &mut spans,
+            &mut atomics,
+            &mut out,
+        );
+        self.push_pseudo_span(&mut spans, parent, PseudoElement::After);
+        self.flush_spans(&mut spans, &mut atomics, parent_style, &mut out);
+        // Anonymous line boxes: consecutive atomic inline-level
+        // leaves (img, input, inline-block) are grouped into a
+        // flex-row wrapper so they size to their content and honor
+        // the parent's `text-align`. Only block containers wrap —
+        // a flex/grid parent's children must stay direct items.
+        if matches!(
+            parent_style.display,
+            DisplayKind::Block | DisplayKind::FlowRoot
+        ) {
+            self.wrap_inline_runs(&mut out, parent_style);
+        }
+        out
+    }
+
+    /// The loop behind [`Builder::build_children`], building
+    /// `parent`'s children into the caller's `spans` / `out`.
+    /// `style_parent` is the style the children inherit from;
+    /// `layout_parent` is the style that decides layout
+    /// membership (`order`, flex/grid item, inline-run wrapping).
+    /// They differ only for `display: contents`: a ghost's
+    /// children inherit through the ghost but are layout items of
+    /// the ghost's parent. The caller flushes spans and wraps
+    /// inline runs once, after the whole (possibly promoted) run.
+    #[allow(clippy::too_many_arguments)]
+    fn build_children_into(
+        &mut self,
+        parent: DomId,
+        style_parent: &ComputedStyle,
+        layout_parent: &ComputedStyle,
+        spans: &mut Vec<TextSpan>,
+        atomics: &mut Vec<AtomicItem>,
+        out: &mut Vec<TaffyId>,
+    ) {
+        // Whether the layout parent is a block container: its
+        // inline content flows in line boxes, so replaced elements
+        // become atomic tokens inside the text leaf (the line-box
+        // planner places them). In a flex/grid container the
+        // children are items, and replaced elements stay separate
+        // nodes (see `append_inline`).
+        let in_block = matches!(
+            layout_parent.display,
+            DisplayKind::Block
+                | DisplayKind::FlowRoot
+                | DisplayKind::InlineBlock
+                | DisplayKind::ListItem
+        );
         // `order` (Stage 26): in a flex/grid container the items
         // lay out in ascending `order`, stable — equal orders keep
         // document order. Text runs and `<br>` are items with order
         // 0. In a block container `order` has no effect, so the
         // document order stands untouched there.
         let is_flex_grid = matches!(
-            parent_style.display,
+            layout_parent.display,
             DisplayKind::Flex
                 | DisplayKind::Grid
                 | DisplayKind::InlineFlex
@@ -3584,14 +4165,14 @@ impl<'a, 't> Builder<'a, 't> {
             let (_, _, child) = children[idx];
             if let Some(text) = self.dom.text(child) {
                 if let Some(processed) =
-                    process_text(text, parent_style.white_space)
+                    process_text(text, style_parent.white_space)
                 {
                     // A text node's own spans carry no inline owner
                     // — the text is a direct child of the block.
                     spans.push(TextSpan {
                         text: processed,
-                        color: parent_style.color,
-                        bold: parent_style.bold,
+                        color: style_parent.color,
+                        bold: style_parent.bold,
                         dom: None,
                     });
                 } else if !text.is_empty()
@@ -3599,7 +4180,7 @@ impl<'a, 't> Builder<'a, 't> {
                     && !spans.is_empty()
                     && self.inline_run_continues(
                         children[idx + 1..].iter().map(|(_, _, c)| *c),
-                        parent_style,
+                        style_parent,
                     )
                 {
                     // Inter-inline whitespace (video, 2026-11-30):
@@ -3622,8 +4203,8 @@ impl<'a, 't> Builder<'a, 't> {
                     // with no space.
                     spans.push(TextSpan {
                         text: " ".to_string(),
-                        color: parent_style.color,
-                        bold: parent_style.bold,
+                        color: style_parent.color,
+                        bold: style_parent.bold,
                         dom: None,
                     });
                 }
@@ -3636,15 +4217,30 @@ impl<'a, 't> Builder<'a, 't> {
                 // Forced line break in the enclosing inline run.
                 spans.push(TextSpan {
                     text: "\n".to_string(),
-                    color: parent_style.color,
+                    color: style_parent.color,
                     bold: false,
                     dom: None,
                 });
                 continue;
             }
-            let style = self.style_for(child, parent_style);
+            let style = self.style_for(child, style_parent);
             match style.display {
                 DisplayKind::None => {}
+                // `display: contents`: no box of its own — the
+                // children are promoted to this parent's children.
+                // They keep the ghost's style as their style
+                // parent (font/color inherit through it) but take
+                // layout membership from the real parent, and the
+                // ghost's text merges into the surrounding inline
+                // run (no flush: separate text leaves would stack
+                // as block boxes instead of flowing on one line).
+                DisplayKind::Contents => {
+                    // The ghost's own generated content still
+                    // renders — it brackets the promoted children.
+                    self.push_pseudo_span(spans, child, PseudoElement::Before);
+                    self.build_children_into(child, &style, layout_parent, spans, atomics, out);
+                    self.push_pseudo_span(spans, child, PseudoElement::After);
+                }
                 // `float` blockifies (Stage 26): a floated element
                 // is a block-level box in its parent, never part of
                 // the parent's inline run — an `<img style="float:
@@ -3654,41 +4250,33 @@ impl<'a, 't> Builder<'a, 't> {
                 // took vertical space like a plain block and text
                 // never wrapped around it.
                 _ if style.float != Float::None => {
-                    self.flush_spans(&mut spans, parent_style, &mut out);
-                    if let Some(node) = self.build_node(child, parent_style) {
+                    self.flush_spans(spans, atomics, style_parent, out);
+                    if let Some(node) = self.build_node(child, style_parent) {
                         out.push(node);
                     }
                 }
                 DisplayKind::Inline => {
-                    self.append_inline(child, &style, parent_style, &mut spans, &mut out);
+                    self.append_inline(child, &style, style_parent, spans, atomics, out, in_block);
                 }
                 DisplayKind::InlineBlock | DisplayKind::InlineFlex | DisplayKind::InlineGrid => {
-                    self.flush_spans(&mut spans, parent_style, &mut out);
+                    self.flush_spans(spans, atomics, style_parent, out);
                     if let Some(node) = self.build_atomic(child, &style) {
                         out.push(node);
                     }
                 }
                 _ => {
-                    self.flush_spans(&mut spans, parent_style, &mut out);
-                    if let Some(node) = self.build_node(child, parent_style) {
+                    self.flush_spans(spans, atomics, style_parent, out);
+                    if let Some(node) = self.build_node(child, style_parent) {
                         out.push(node);
                     }
                 }
             }
         }
-        self.flush_spans(&mut spans, parent_style, &mut out);
-        // Anonymous line boxes: consecutive atomic inline-level
-        // leaves (img, input, inline-block) are grouped into a
-        // flex-row wrapper so they size to their content and honor
-        // the parent's `text-align`. Only block containers wrap —
-        // a flex/grid parent's children must stay direct items.
-        if matches!(
-            parent_style.display,
-            DisplayKind::Block | DisplayKind::FlowRoot
-        ) {
-            self.wrap_inline_runs(&mut out, parent_style);
-        }
-        out
+        // No flush / inline-run wrap here: the caller
+        // (`build_children`) does both once, after the whole run
+        // — including children promoted through `display:
+        // contents` ghosts — so a ghost's text merges into the
+        // surrounding inline run instead of splitting it.
     }
 
     /// Group consecutive atomic inline-level leaves in `out` into
@@ -3762,6 +4350,7 @@ impl<'a, 't> Builder<'a, 't> {
                     style: ComputedStyle::initial(),
                     text: None,
                     svg_canvas: None,
+                    marker: None,
                     children: run,
                 },
             );
@@ -3778,19 +4367,26 @@ impl<'a, 't> Builder<'a, 't> {
     /// the parent leaf — it gets its own box, like a block child.
     /// (A `relative` inline stays inline: it lays out in flow and
     /// only offsets.)
+    /// The eight parameters are the builder's threading state
+    /// (spans, atomics, output nodes) plus the element's own data —
+    /// bundling them into a struct would churn every call site for
+    /// no gain, so the lint is allowed here.
+    #[allow(clippy::too_many_arguments)]
     fn append_inline(
         &mut self,
         id: DomId,
         style: &ComputedStyle,
         parent_style: &ComputedStyle,
         spans: &mut Vec<TextSpan>,
+        atomics: &mut Vec<AtomicItem>,
         out: &mut Vec<TaffyId>,
+        in_block: bool,
     ) {
         if matches!(
             style.position,
             PositionKind::Absolute | PositionKind::Fixed
         ) {
-            self.flush_spans(spans, parent_style, out);
+            self.flush_spans(spans, atomics, parent_style, out);
             if let Some(node) = self.build_positioned_inline(id, style) {
                 out.push(node);
             }
@@ -3812,8 +4408,15 @@ impl<'a, 't> Builder<'a, 't> {
             // / audio, whose children must never contribute inline
             // text (an author `display: inline` on a `<video>`
             // must not re-open the leak the UA `inline-block`
-            // rule closes).
-            self.flush_spans(spans, parent_style, out);
+            // rule closes). In a block container (Stage 26, compat
+            // round 2) the element is a token inside the text leaf
+            // instead — the line-box planner puts it on a line
+            // with the surrounding words.
+            if in_block {
+                self.record_atomic(id, style, spans, atomics);
+                return;
+            }
+            self.flush_spans(spans, atomics, parent_style, out);
             if let Some(node) = self.build_atomic(id, style) {
                 out.push(node);
             }
@@ -3887,23 +4490,31 @@ impl<'a, 't> Builder<'a, 't> {
                         // recursing into it (as for a span) would
                         // drop it entirely. Same for SVG / canvas /
                         // video / audio, whose children must never
-                        // leak text.
-                        self.flush_spans(spans, parent_style, out);
-                        if let Some(node) = self.build_atomic(child, &child_style) {
-                            out.push(node);
+                        // leak text. In a block container the
+                        // element is a token in the text leaf
+                        // (Stage 26, compat round 2).
+                        if in_block {
+                            self.record_atomic(child, &child_style, spans, atomics);
+                        } else {
+                            self.flush_spans(spans, atomics, parent_style, out);
+                            if let Some(node) = self.build_atomic(child, &child_style) {
+                                out.push(node);
+                            }
                         }
                     } else {
-                        self.append_inline(child, &child_style, parent_style, spans, out);
+                        self.append_inline(
+                            child, &child_style, parent_style, spans, atomics, out, in_block,
+                        );
                     }
                 }
                 DisplayKind::InlineBlock => {
-                    self.flush_spans(spans, parent_style, out);
+                    self.flush_spans(spans, atomics, parent_style, out);
                     if let Some(node) = self.build_atomic(child, &child_style) {
                         out.push(node);
                     }
                 }
                 _ => {
-                    self.flush_spans(spans, parent_style, out);
+                    self.flush_spans(spans, atomics, parent_style, out);
                     if let Some(node) = self.build_node(child, style) {
                         out.push(node);
                     }
@@ -3942,6 +4553,7 @@ impl<'a, 't> Builder<'a, 't> {
                 children,
                 text: None,
                 svg_canvas: None,
+                marker: None,
             },
         );
         Some(node)
@@ -4023,6 +4635,7 @@ impl<'a, 't> Builder<'a, 't> {
                 children: fo_children,
                 text: None,
                 svg_canvas: Some(kind),
+                marker: None,
             },
         );
         Some(node)
@@ -4126,6 +4739,7 @@ impl<'a, 't> Builder<'a, 't> {
                 children,
                 text: None,
                 svg_canvas: None,
+                marker: None,
             },
         );
         Some(node)
@@ -4137,6 +4751,154 @@ impl<'a, 't> Builder<'a, 't> {
     /// block-level descendant falls back to a full node. `<img>` has
     /// no text, so it is a zero-size leaf unless width/height styles
     /// size it (image decoding itself is M3).
+    /// Intrinsic width of a text-like form control from a
+    /// character-count attribute (`size` for `<input>`, `cols` for
+    /// `<textarea>`, HTML default 20): characters × half an em.
+    /// The HTML spec sizes a text input by character count, not by
+    /// its placeholder/value text — a bare `<input>` is 20ch wide
+    /// whatever it shows, and a long value scrolls instead of
+    /// stretching the field.
+    fn control_chars_width(&self, id: DomId, style: &ComputedStyle, attr: &str) -> f32 {
+        let chars = self
+            .dom
+            .attr(id, attr)
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&n| n > 0.0)
+            .unwrap_or(20.0);
+        chars * style.font_size * 0.5
+    }
+
+    /// Record a replaced element as an atomic token in the
+    /// current inline run (Stage 26, compat round 2): no flush,
+    /// no taffy node — the token sits at the current text offset
+    /// and the line-box planner places it on a line with the
+    /// surrounding words. A broken `<img>` with alt text becomes
+    /// its alt text as a span instead (it has no image to place).
+    fn record_atomic(
+        &mut self,
+        id: DomId,
+        style: &ComputedStyle,
+        spans: &mut Vec<TextSpan>,
+        atomics: &mut Vec<AtomicItem>,
+    ) {
+        let tag = self.dom.tag(id).unwrap_or("");
+        if tag == "img"
+            && self.images.broken.contains(&id)
+            && let Some(alt) = self.dom.attr(id, "alt").filter(|a| !a.trim().is_empty())
+        {
+            spans.push(TextSpan {
+                text: alt.to_string(),
+                color: style.color,
+                bold: style.bold,
+                dom: Some(id),
+            });
+            return;
+        }
+        let kind = if tag == "img" {
+            AtomicKind::Img
+        } else if is_svg_element(self.dom, id) {
+            AtomicKind::Svg
+        } else if is_canvas_element(self.dom, id) {
+            AtomicKind::Canvas
+        } else if is_video_element(self.dom, id) {
+            AtomicKind::Video
+        } else {
+            AtomicKind::Audio
+        };
+        let offset = spans.iter().map(|sp| sp.text.len()).sum();
+        atomics.push(AtomicItem {
+            dom: id,
+            offset,
+            width: style.width,
+            height: style.height,
+            intrinsic: self.replaced_intrinsic_size(id, kind, style),
+            kind,
+            vertical_align: style.vertical_align,
+        });
+    }
+
+    /// Intrinsic (w, h) of a replaced element before CSS sizing:
+    /// decoded image / video size or 300×150, with the HTML
+    /// width/height attributes scaling the other axis by the
+    /// intrinsic ratio (as in `build_atomic`); svg/canvas from
+    /// their own intrinsic sizes; audio is 0×0 (no controls UI,
+    /// the M8 deferral). A broken image with no CSS size is 0×0.
+    fn replaced_intrinsic_size(
+        &self,
+        id: DomId,
+        kind: AtomicKind,
+        style: &ComputedStyle,
+    ) -> (f32, f32) {
+        match kind {
+            AtomicKind::Img => {
+                if self.images.broken.contains(&id)
+                    && style.width.is_none()
+                    && style.height.is_none()
+                {
+                    return (0.0, 0.0);
+                }
+                let (iw, ih) = self
+                    .images
+                    .by_node
+                    .get(&id)
+                    .map(|info| (info.width as f32, info.height as f32))
+                    .unwrap_or((300.0, 150.0));
+                self.attr_scaled_size(id, iw, ih)
+            }
+            AtomicKind::Video => {
+                let (iw, ih) = self
+                    .images
+                    .videos
+                    .get(&id)
+                    .map(|info| (info.width as f32, info.height as f32))
+                    .unwrap_or((300.0, 150.0));
+                self.attr_scaled_size(id, iw, ih)
+            }
+            AtomicKind::Svg => {
+                let (w, h, _) = svg_intrinsic_size(self.dom, id);
+                (w, h)
+            }
+            AtomicKind::Canvas => {
+                let w = parse_svg_attr_length(self.dom.attr(id, "width")).unwrap_or(300.0);
+                let h = parse_svg_attr_length(self.dom.attr(id, "height")).unwrap_or(150.0);
+                (w, h)
+            }
+            AtomicKind::Audio => (0.0, 0.0),
+        }
+    }
+
+    /// Apply an element's HTML width/height attributes to an
+    /// intrinsic size, scaling the other axis by the intrinsic
+    /// ratio when only one is set (the HTML sizing rule shared
+    /// by the `<img>` and `<video>` branches of `build_atomic`).
+    fn attr_scaled_size(&self, id: DomId, iw: f32, ih: f32) -> (f32, f32) {
+        let mut w = iw;
+        let mut h = ih;
+        let attr_w = self
+            .dom
+            .attr(id, "width")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| *v > 0.0);
+        let attr_h = self
+            .dom
+            .attr(id, "height")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| *v > 0.0);
+        if let Some(aw) = attr_w {
+            w = aw;
+            if attr_h.is_none() && iw > 0.0 {
+                h = ih * (aw / iw);
+            }
+        }
+        if let Some(ah) = attr_h {
+            h = ah;
+            if attr_w.is_none() && ih > 0.0 {
+                w = iw * (ah / ih);
+            }
+        }
+        (w, h)
+    }
+
     fn build_atomic(&mut self, id: DomId, style: &ComputedStyle) -> Option<TaffyId> {
         let tag = self.dom.tag(id).unwrap_or("");
         // Stage 15 (M7 Phase 1, Rec 2): `<svg>` and `<canvas>` are
@@ -4170,6 +4932,9 @@ impl<'a, 't> Builder<'a, 't> {
                         font_size: style.font_size,
                         line_height: style.line_height,
                         shaped: None,
+                        control_width: None,
+                        single_line: false,
+                        atomics: Vec::new(),
                     };
                     let node = self
                         .taffy
@@ -4183,6 +4948,7 @@ impl<'a, 't> Builder<'a, 't> {
                             children: Vec::new(),
                             text: Some(leaf),
                             svg_canvas: None,
+                            marker: None,
                         },
                     );
                     self.leaves.push(node);
@@ -4256,6 +5022,7 @@ impl<'a, 't> Builder<'a, 't> {
                     children: Vec::new(),
                     text: None,
                     svg_canvas: None,
+                    marker: None,
                 },
             );
             return Some(node);
@@ -4320,6 +5087,7 @@ impl<'a, 't> Builder<'a, 't> {
                     children: Vec::new(),
                     text: None,
                     svg_canvas: Some(SvgCanvasKind::Video),
+                    marker: None,
                 },
             );
             return Some(node);
@@ -4345,6 +5113,7 @@ impl<'a, 't> Builder<'a, 't> {
                     children: Vec::new(),
                     text: None,
                     svg_canvas: None,
+                    marker: None,
                 },
             );
             return Some(node);
@@ -4371,11 +5140,12 @@ impl<'a, 't> Builder<'a, 't> {
             } else {
                 String::new()
             };
-            return Some(self.control_text_leaf(id, style, &text));
+            return Some(self.control_text_leaf(id, style, &text, None, false));
         }
         if tag == "textarea" {
             let text = self.dom.form_value(id).unwrap_or_default();
-            return Some(self.control_text_leaf(id, style, &text));
+            let w = self.control_chars_width(id, style, "cols");
+            return Some(self.control_text_leaf(id, style, &text, Some(w), false));
         }
         if tag == "input" {
             let ty = self.dom.input_type(id);
@@ -4389,7 +5159,7 @@ impl<'a, 't> Builder<'a, 't> {
                 // Search" / "I'm Feeling Lucky" buttons did).
                 "submit" | "button" | "reset" => {
                     let text = self.dom.attr(id, "value").unwrap_or_default();
-                    return Some(self.control_text_leaf(id, style, text));
+                    return Some(self.control_text_leaf(id, style, text, None, false));
                 }
                 "password" => {
                     let len = self.dom.form_value(id).map(|v| v.chars().count()).unwrap_or(0);
@@ -4407,9 +5177,11 @@ impl<'a, 't> Builder<'a, 't> {
                             .attr(id, "placeholder")
                             .unwrap_or("")
                             .to_string();
-                        return Some(self.control_text_leaf(id, style, &placeholder));
+                        let w = self.control_chars_width(id, style, "size");
+                        return Some(self.control_text_leaf(id, style, &placeholder, Some(w), true));
                     }
-                    return Some(self.control_text_leaf(id, style, &masked));
+                    let w = self.control_chars_width(id, style, "size");
+                    return Some(self.control_text_leaf(id, style, &masked, Some(w), true));
                 }
                 _ => {
                     let mut text = self.dom.form_value(id).unwrap_or_default();
@@ -4420,13 +5192,18 @@ impl<'a, 't> Builder<'a, 't> {
                             .unwrap_or("")
                             .to_string();
                     }
-                    return Some(self.control_text_leaf(id, style, &text));
+                    let w = self.control_chars_width(id, style, "size");
+                    return Some(self.control_text_leaf(id, style, &text, Some(w), true));
                 }
             }
         }
         let mut spans: Vec<TextSpan> = Vec::new();
+        let mut atomics: Vec<AtomicItem> = Vec::new();
         let mut out: Vec<TaffyId> = Vec::new();
-        self.append_inline(id, style, style, &mut spans, &mut out);
+        // An inline-block's inside is a block container, so its
+        // replaced children become atomic tokens (see
+        // `build_children_into`'s `in_block`).
+        self.append_inline(id, style, style, &mut spans, &mut atomics, &mut out, true);
         if !out.is_empty() {
             // Block content inside an inline-block: fall back to a
             // full node (the inline run is discarded — M2 limitation,
@@ -4446,6 +5223,7 @@ impl<'a, 't> Builder<'a, 't> {
                     children: Vec::new(),
                     text: None,
                     svg_canvas: None,
+                    marker: None,
                 },
             );
             return Some(node);
@@ -4455,6 +5233,9 @@ impl<'a, 't> Builder<'a, 't> {
             font_size: style.font_size,
             line_height: style.line_height,
             shaped: None,
+            control_width: None,
+            single_line: false,
+            atomics,
         };
         let node = self
             .taffy
@@ -4468,6 +5249,7 @@ impl<'a, 't> Builder<'a, 't> {
                 children: Vec::new(),
                 text: Some(leaf),
                 svg_canvas: None,
+                marker: None,
             },
         );
         self.leaves.push(node);
@@ -4479,28 +5261,40 @@ impl<'a, 't> Builder<'a, 't> {
     /// placeholder) as a single span. Empty text still makes a
     /// leaf — the UA sheet gives the control its intrinsic size
     /// (min-width / border), so an unstyled `<input>` is a visible
-    /// box, not a ~2px sliver.
+    /// box, not a ~2px sliver. `control_width` is the control's
+    /// intrinsic width from its `size` / `cols` attribute (HTML
+    /// default 20 characters); `single_line` forces one line of
+    /// height (text-like inputs scroll, they never wrap).
     fn control_text_leaf(
         &mut self,
         id: DomId,
         style: &ComputedStyle,
         text: &str,
+        control_width: Option<f32>,
+        single_line: bool,
     ) -> TaffyId {
-        let leaf = if text.is_empty() {
+        let leaf = if text.is_empty() && control_width.is_none() {
             None
         } else {
             Some(LeafText {
-                spans: vec![TextSpan {
-                    text: text.to_string(),
-                    color: style.color,
-                    bold: style.bold,
-                    // The control's own live value belongs to the
-                    // control (its box already carries the same id).
-                    dom: Some(id),
-                }],
+                spans: if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![TextSpan {
+                        text: text.to_string(),
+                        color: style.color,
+                        bold: style.bold,
+                        // The control's own live value belongs to the
+                        // control (its box already carries the same id).
+                        dom: Some(id),
+                    }]
+                },
                 font_size: style.font_size,
                 line_height: style.line_height,
                 shaped: None,
+                control_width,
+                single_line,
+                atomics: Vec::new(),
             })
         };
         let has_text = leaf.is_some();
@@ -4516,6 +5310,7 @@ impl<'a, 't> Builder<'a, 't> {
                 children: Vec::new(),
                 text: leaf,
                 svg_canvas: None,
+                marker: None,
             },
         );
         if has_text {
@@ -4529,10 +5324,11 @@ impl<'a, 't> Builder<'a, 't> {
     fn flush_spans(
         &mut self,
         spans: &mut Vec<TextSpan>,
+        atomics: &mut Vec<AtomicItem>,
         parent_style: &ComputedStyle,
         out: &mut Vec<TaffyId>,
     ) {
-        if spans.is_empty() {
+        if spans.is_empty() && atomics.is_empty() {
             return;
         }
         let leaf = LeafText {
@@ -4540,6 +5336,9 @@ impl<'a, 't> Builder<'a, 't> {
             font_size: parent_style.font_size,
             line_height: parent_style.line_height,
             shaped: None,
+            control_width: None,
+            single_line: false,
+            atomics: std::mem::take(atomics),
         };
         let node = self
             .taffy
@@ -4553,6 +5352,7 @@ impl<'a, 't> Builder<'a, 't> {
                 children: Vec::new(),
                 text: Some(leaf),
                 svg_canvas: None,
+                marker: None,
             },
         );
         self.leaves.push(node);
@@ -4807,11 +5607,129 @@ fn preshape_leaves(
 /// Known dimensions and definite available space are already
 /// border-box widths; the text wraps at the content width inside
 /// them.
+/// The measure closure shared by the cold build, the incremental
+/// path and the line-box height feedback (Stage 26, compat round
+/// 2): border-box accounting around [`measure_text`]. A plain `fn`
+/// so all call sites share one.
+fn measure_node(
+    input: LayoutInput,
+    _node: TaffyId,
+    ctx: Option<&mut NodeContext>,
+    style: &Style,
+) -> LayoutOutput {
+    // The node's padding + border, resolved against the parent
+    // width (the basis taffy uses for its own padding resolution):
+    // measure_text must return the border-box size — see its doc
+    // comment. No calc values reach taffy padding/border
+    // (`spacing_value` evaluates them first), so the calc resolver
+    // is a constant zero.
+    let padding = style.padding.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+    let border = style.border.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+    let pad_x = padding.left + padding.right + border.left + border.right;
+    let pad_y = padding.top + padding.bottom + border.top + border.bottom;
+    // A floated leaf is measured by taffy with NO known dimensions:
+    // taffy 0.15's float path resolves a definite style length to
+    // "measure with the container width" (`resolve_sizing_keyword`
+    // returns None for a plain length) instead of passing it as a
+    // known dimension, so the measure result IS the float's size. A
+    // content-less leaf with a definite style size must report that
+    // size here, or a `float: left; width: 100px; height: 100px`
+    // image lays out 0x0 and narrows nothing. Percentages resolve
+    // against the available width / parent height when known.
+    let style_size = Size {
+        width: definite_dimension(
+            style.size.width,
+            match input.available_space.width {
+                AvailableSpace::Definite(w) => w,
+                _ => input.parent_size.width.unwrap_or(0.0),
+            },
+        ),
+        height: definite_dimension(
+            style.size.height,
+            input.parent_size.height.unwrap_or(0.0),
+        ),
+    };
+    measure_text(ctx, input, pad_x, pad_y, style_size)
+}
+
+/// A style size as a concrete pixel value when it is a plain length
+/// or a percentage against a known basis; `None` for auto, sizing
+/// keywords, and unresolvable percentages.
+fn definite_dimension(dim: Dimension, basis: f32) -> Option<f32> {
+    match dim.expand() {
+        ExpandedDimension::Length(v) => Some(v),
+        ExpandedDimension::Percent(p) => Some(p * basis),
+        _ => None,
+    }
+}
+
+/// Nearest block-container ancestor of a taffy node (starting at
+/// its parent): the first ancestor whose taffy display is Block.
+/// Returns `None` at a flex/grid container — floats do not intrude
+/// into a flex/grid formatting context — or when no block ancestor
+/// exists.
+fn block_container(taffy: &TaffyTree<NodeContext>, node: TaffyId) -> Option<TaffyId> {
+    let mut cur = taffy.parent(node)?;
+    loop {
+        match taffy.style(cur).ok()?.display {
+            Display::Block => return Some(cur),
+            Display::Flex | Display::Grid => return None,
+            _ => {}
+        }
+        cur = taffy.parent(cur)?;
+    }
+}
+
+/// Whether `node` is `ancestor` or a descendant of it (taffy
+/// parent walk).
+fn is_descendant_or_self(
+    taffy: &TaffyTree<NodeContext>,
+    node: TaffyId,
+    ancestor: TaffyId,
+) -> bool {
+    let mut cur = Some(node);
+    while let Some(c) = cur {
+        if c == ancestor {
+            return true;
+        }
+        cur = taffy.parent(c);
+    }
+    false
+}
+
+/// Nearest block-formatting-context root ancestor of a taffy node
+/// (starting at its parent): the first ancestor whose computed
+/// style makes it a BFC root, or the tree root. Floats only affect
+/// text in the same BFC, so the plan compares the leaf's and the
+/// float's BFC roots (a textarea's text, for example, is inside
+/// the textarea's own BFC and never wraps around an outside float).
+fn bfc_root(
+    taffy: &TaffyTree<NodeContext>,
+    meta: &HashMap<TaffyId, BoxMeta>,
+    root: TaffyId,
+    node: TaffyId,
+) -> TaffyId {
+    let mut cur = taffy.parent(node);
+    while let Some(c) = cur {
+        let is_root = c == root;
+        let is_bfc = meta
+            .get(&c)
+            .map(|m| is_bfc_root(&m.style, is_root))
+            .unwrap_or(is_root);
+        if is_bfc {
+            return c;
+        }
+        cur = taffy.parent(c);
+    }
+    root
+}
+
 fn measure_text(
     ctx: Option<&mut NodeContext>,
     input: LayoutInput,
     pad_x: f32,
     pad_y: f32,
+    style_size: Size<Option<f32>>,
 ) -> LayoutOutput {
     let leaf = match ctx {
         Some(c) => c.as_ref(),
@@ -4819,11 +5737,21 @@ fn measure_text(
     };
     let Some(leaf) = leaf else {
         // Non-text leaf (empty element): size from known dimensions,
-        // else its padding/border alone (a padding-only empty box).
+        // else its definite style size (a floated leaf is measured
+        // with no known dimensions — see measure_node), else its
+        // padding/border alone (a padding-only empty box).
         return LayoutOutput {
             size: Size {
-                width: input.known_dimensions.width.unwrap_or(pad_x),
-                height: input.known_dimensions.height.unwrap_or(pad_y),
+                width: input
+                    .known_dimensions
+                    .width
+                    .or(style_size.width)
+                    .unwrap_or(pad_x),
+                height: input
+                    .known_dimensions
+                    .height
+                    .or(style_size.height)
+                    .unwrap_or(pad_y),
             },
             ..LayoutOutput::HIDDEN
         };
@@ -4844,6 +5772,14 @@ fn measure_text(
     };
     let known_w = input.known_dimensions.width;
     let known_h = input.known_dimensions.height;
+    // A form control's intrinsic size comes from its `size` /
+    // `cols` attribute, not its text: the leaf's min/max-content
+    // is the attribute width (20ch by default), so two bare inputs
+    // with different placeholders measure the same.
+    let (min_content, max_content) = match leaf.control_width {
+        Some(w) => (w, w),
+        None => (shaped.min_content, shaped.max_content),
+    };
     // A definite style height wins over the text height: taffy
     // passes it as a known dimension (the flex algorithm's
     // definite cross size, a block parent's definite height), and
@@ -4864,23 +5800,641 @@ fn measure_text(
                 )
             }
             AvailableSpace::MinContent => (
-                shaped.min_content + pad_x,
+                min_content + pad_x,
                 known_h.unwrap_or_else(|| {
-                    wrap_height(shaped, shaped.min_content.max(1.0)) + pad_y
+                    wrap_height(shaped, min_content.max(1.0)) + pad_y
                 }),
             ),
             AvailableSpace::MaxContent => (
-                shaped.max_content + pad_x,
+                max_content + pad_x,
                 known_h.unwrap_or_else(|| {
                     shaped.segments.len() as f32 * shaped.line_height + pad_y
                 }),
             ),
         },
     };
+    // A single-line control never wraps: its value scrolls, so a
+    // long placeholder measures one line tall, not several.
+    let height = if leaf.single_line && known_h.is_none() {
+        leaf.line_height + pad_y
+    } else {
+        height
+    };
     LayoutOutput {
         size: Size { width, height },
         ..LayoutOutput::HIDDEN
     }
+}
+
+// ---- line-box model (Stage 26, compat round 2) ----
+
+/// One line of a text leaf's line-box plan: the line's vertical
+/// span (page coordinates) and the items on it, in placement order.
+/// The plan is authoritative for glyph positions (see `shape_leaf`),
+/// for atomic boxes and for leaf heights (see
+/// [`LayoutTree::apply_line_box_heights`]).
+#[derive(Debug, Clone)]
+pub struct LinePlan {
+    pub lines: Vec<PlannedLine>,
+    pub total_height: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlannedLine {
+    /// Line top, in page coordinates.
+    pub y: f32,
+    pub height: f32,
+    /// Baseline, in page coordinates.
+    pub baseline: f32,
+    pub items: Vec<LineItem>,
+}
+
+#[derive(Debug, Clone)]
+pub enum LineItem {
+    /// A word (or word fragment, when overflow-wrap splits it):
+    /// byte range in the leaf's concatenated text, x and width in
+    /// page coordinates (width excludes the following space).
+    Text {
+        start: usize,
+        end: usize,
+        x: f32,
+        width: f32,
+    },
+    /// An inline replaced element: index into the leaf's
+    /// `atomics`, position and size in page coordinates.
+    Atomic {
+        atomic: usize,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
+}
+
+impl LineItem {
+    fn x(&self) -> f32 {
+        match self {
+            LineItem::Text { x, .. } => *x,
+            LineItem::Atomic { x, .. } => *x,
+        }
+    }
+    fn width(&self) -> f32 {
+        match self {
+            LineItem::Text { width, .. } => *width,
+            LineItem::Atomic { width, .. } => *width,
+        }
+    }
+    fn end_x(&self) -> f32 {
+        self.x() + self.width()
+    }
+}
+
+/// Content box of a text leaf in page coordinates: (content_x,
+/// content_y, content_w, pad_y_total), where pad_y_total is the
+/// top + bottom padding + border (the border-box height is the
+/// content height plus this). `%` padding resolves against the
+/// containing-block width; the box's own width is the closest
+/// value available (exact for `px`, the common case). Shared by
+/// `shape_leaf` and the line-box planner so both agree on the
+/// content box.
+fn leaf_content_rect(bx: &LayoutBox, viewport: (f32, f32)) -> (f32, f32, f32, f32) {
+    let leaf = bx.text.as_ref();
+    let font_size = leaf.map(|l| l.font_size).unwrap_or(16.0);
+    let resolve = |s: Spacing| -> f32 {
+        match s {
+            Spacing::Px(v) => v,
+            Spacing::Pct(f) => f * bx.width,
+            Spacing::Vh(f) => f / 100.0 * viewport.1,
+            Spacing::Vw(f) => f / 100.0 * viewport.0,
+            Spacing::Auto => 0.0,
+        }
+    };
+    let border_left = bx.style.border.widths[3].resolve_px(font_size, 16.0, viewport, 0.0);
+    let border_right = bx.style.border.widths[1].resolve_px(font_size, 16.0, viewport, 0.0);
+    let border_top = bx.style.border.widths[0].resolve_px(font_size, 16.0, viewport, 0.0);
+    let border_bottom = bx.style.border.widths[2].resolve_px(font_size, 16.0, viewport, 0.0);
+    let pad_left = resolve(bx.style.padding[3]);
+    let pad_right = resolve(bx.style.padding[1]);
+    let pad_top = resolve(bx.style.padding[0]);
+    let pad_bottom = resolve(bx.style.padding[2]);
+    (
+        bx.x + border_left + pad_left,
+        bx.y + border_top + pad_top,
+        (bx.width - border_left - border_right - pad_left - pad_right).max(0.0),
+        pad_top + pad_bottom + border_top + border_bottom,
+    )
+}
+
+/// Resolve one [`Dim`] to px against a containing-block width
+/// (percentages) and the viewport (vh/vw).
+fn resolve_dim(dim: Dim, basis: f32, viewport: (f32, f32)) -> f32 {
+    match dim {
+        Dim::Px(v) => v,
+        Dim::Pct(f) => f * basis,
+        Dim::Vh(f) => f / 100.0 * viewport.1,
+        Dim::Vw(f) => f / 100.0 * viewport.0,
+    }
+}
+
+/// Used size of an inline atomic: CSS width/height win; a single
+/// set axis scales the other by the intrinsic ratio; neither set
+/// is the intrinsic size.
+fn atomic_resolved_size(a: &AtomicItem, content_w: f32, viewport: (f32, f32)) -> (f32, f32) {
+    let (iw, ih) = a.intrinsic;
+    let w = a.width.map(|d| resolve_dim(d, content_w, viewport));
+    let h = a.height.map(|d| resolve_dim(d, content_w, viewport));
+    match (w, h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, if iw > 0.0 { ih * (w / iw) } else { 0.0 }),
+        (None, Some(h)) => (if ih > 0.0 { iw * (h / ih) } else { 0.0 }, h),
+        (None, None) => (iw, ih),
+    }
+}
+
+/// (top distance, bottom distance) of an atomic above / below the
+/// baseline for its `vertical-align`: the distances the line-box
+/// baseline math reads (see `plan_leaf_lines`). `Top` / `Bottom`
+/// are placed against the final line height instead, so they
+/// report (0, 0) here and the line height takes the atomic's full
+/// height (see the `top_bottom_max` in the planner).
+fn atomic_vertical_extent(va: VerticalAlign, h: f32, font_size: f32) -> (f32, f32) {
+    let ascent = font_size * 0.8;
+    let descent = font_size * 0.2;
+    match va {
+        VerticalAlign::Baseline => (h, 0.0),
+        VerticalAlign::Middle => {
+            let xh = font_size * 0.5;
+            (h / 2.0 + xh / 2.0, h / 2.0 - xh / 2.0)
+        }
+        VerticalAlign::TextTop => (ascent, h - ascent),
+        VerticalAlign::TextBottom => (h - descent, descent),
+        VerticalAlign::Sub => (h - font_size * 0.2, font_size * 0.2),
+        VerticalAlign::Super => (h + font_size * 0.4, -font_size * 0.4),
+        VerticalAlign::Top | VerticalAlign::Bottom => (0.0, 0.0),
+    }
+}
+
+/// Float intrusion for one line: (left edge, right edge) in page
+/// coordinates, from the floats overlapping the line's y-range.
+/// `floats` are (x, y, w, h, is_left) in page coordinates.
+fn float_edges(
+    floats: &[(f32, f32, f32, f32, bool)],
+    y0: f32,
+    y1: f32,
+    content_x: f32,
+    content_right: f32,
+) -> (f32, f32) {
+    let mut left = content_x;
+    let mut right = content_right;
+    for &(fx, fy, fw, fh, is_left) in floats {
+        if fy < y1 && fy + fh > y0 {
+            if is_left {
+                left = left.max(fx + fw);
+            } else {
+                right = right.min(fx);
+            }
+        }
+    }
+    (left, right)
+}
+
+/// Plan one text leaf's lines. `content_x` / `content_y` /
+/// `content_w` are the leaf's content box in page coordinates;
+/// `floats` are the (x, y, w, h, is_left) rects of the floats
+/// affecting this leaf, in page coordinates. Returns `None` when
+/// the leaf needs no repositioning — no floats, no atomics, no
+/// overlong word to split — so the caller keeps the current
+/// shaping path. Also `None` when the word reconstruction
+/// disagrees with the pre-shaped data (ligatures, zero-width
+/// glyphs, unusual scripts): bailing out beats misplacing glyphs.
+fn plan_leaf_lines(
+    leaf: &LeafText,
+    style: &ComputedStyle,
+    content_x: f32,
+    content_y: f32,
+    content_w: f32,
+    floats: &[(f32, f32, f32, f32, bool)],
+    viewport: (f32, f32),
+) -> Option<LinePlan> {
+    let shaped = leaf.shaped.as_ref()?;
+    let full_text: String = leaf.spans.iter().map(|s| s.text.as_str()).collect();
+    // Words with byte ranges, per `\n` segment, verified against
+    // the pre-shaped word counts (see `shape_text`: words split on
+    // space / tab glyphs; the scan below mirrors that on chars).
+    let mut seg_words: Vec<Vec<(usize, usize, f32)>> = Vec::new();
+    let mut seg_starts: Vec<usize> = Vec::new();
+    let mut seg_start = 0usize;
+    for (seg_i, seg_text) in full_text.split('\n').enumerate() {
+        seg_starts.push(seg_start);
+        let mut words: Vec<(usize, usize, f32)> = Vec::new();
+        let mut word_start: Option<usize> = None;
+        for (rel, c) in seg_text.char_indices() {
+            if c == ' ' || c == '\t' {
+                if let Some(ws) = word_start.take() {
+                    words.push((seg_start + ws, seg_start + rel, 0.0));
+                }
+            } else if word_start.is_none() {
+                word_start = Some(rel);
+            }
+        }
+        if let Some(ws) = word_start.take() {
+            words.push((seg_start + ws, seg_start + seg_text.len(), 0.0));
+        }
+        let shaped_seg = shaped.segments.get(seg_i)?;
+        if words.len() != shaped_seg.len() {
+            return None;
+        }
+        for (w, wa) in words.iter_mut().zip(shaped_seg.iter()) {
+            w.2 = wa.advance;
+        }
+        seg_words.push(words);
+        seg_start += seg_text.len() + 1;
+    }
+    let wraps = !matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre);
+    let break_words = matches!(
+        style.overflow_wrap,
+        OverflowWrap::BreakWord | OverflowWrap::Anywhere
+    );
+    let has_overlong = break_words
+        && wraps
+        && seg_words
+            .iter()
+            .flatten()
+            .any(|w| w.2 > content_w + 0.5);
+    if floats.is_empty() && leaf.atomics.is_empty() && !has_overlong {
+        return None;
+    }
+    let font_size = leaf.font_size;
+    let strut_h = leaf.line_height;
+    let ascent_text = font_size * 0.8;
+    let descent_text = font_size * 0.2;
+    let strut_ascent = ascent_text + (strut_h - font_size) / 2.0;
+    let strut_descent = strut_h - strut_ascent;
+    let space_w = shaped.space_width;
+    // Atomic sizes, resolved once (they do not vary per line).
+    let atomic_sizes: Vec<(f32, f32)> = leaf
+        .atomics
+        .iter()
+        .map(|a| atomic_resolved_size(a, content_w, viewport))
+        .collect();
+
+    // One breakable item: a word (possibly split at atomic
+    // offsets), or an atomic token.
+    #[derive(Debug, Clone)]
+    enum BreakItem {
+        Word {
+            start: usize,
+            end: usize,
+            advance: f32,
+        },
+        Atomic {
+            idx: usize,
+        },
+    }
+    // Build the item stream per segment: words split at atomic
+    // offsets inside them (an atomic breaks a word: "ab<img>cd"
+    // is two words around the token, with proportional advances),
+    // then merged with the atomics by byte position.
+    let mut lines: Vec<PlannedLine> = Vec::new();
+    let mut y = content_y;
+    for (seg_i, words) in seg_words.iter().enumerate() {
+        let seg_start = seg_starts[seg_i];
+        let seg_text_len = full_text.split('\n').nth(seg_i).unwrap_or("").len();
+        let seg_atomics: Vec<usize> = leaf
+            .atomics
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.offset >= seg_start && a.offset <= seg_start + seg_text_len)
+            .map(|(i, _)| i)
+            .collect();
+        let mut items: Vec<BreakItem> = Vec::new();
+        let mut atomic_i = 0usize;
+        for &(ws, we, advance) in words {
+            // Atomics strictly inside this word split it.
+            let inside: Vec<usize> = seg_atomics
+                .iter()
+                .copied()
+                .filter(|&ai| {
+                    let off = leaf.atomics[ai].offset;
+                    off > ws && off < we
+                })
+                .collect();
+            if inside.is_empty() {
+                // Atomics at or before this word's start go first.
+                while atomic_i < seg_atomics.len()
+                    && leaf.atomics[seg_atomics[atomic_i]].offset <= ws
+                {
+                    items.push(BreakItem::Atomic {
+                        idx: seg_atomics[atomic_i],
+                    });
+                    atomic_i += 1;
+                }
+                items.push(BreakItem::Word {
+                    start: ws,
+                    end: we,
+                    advance,
+                });
+            } else {
+                let total_chars = full_text[ws..we].chars().count().max(1) as f32;
+                let mut cur_start = ws;
+                for &ai in &inside {
+                    let off = leaf.atomics[ai].offset;
+                    let frag_chars =
+                        full_text[cur_start..off].chars().count() as f32;
+                    let frag_advance = advance * (frag_chars / total_chars);
+                    items.push(BreakItem::Word {
+                        start: cur_start,
+                        end: off,
+                        advance: frag_advance,
+                    });
+                    items.push(BreakItem::Atomic { idx: ai });
+                    cur_start = off;
+                }
+                let frag_chars = full_text[cur_start..we].chars().count() as f32;
+                items.push(BreakItem::Word {
+                    start: cur_start,
+                    end: we,
+                    advance: advance * (frag_chars / total_chars),
+                });
+                // Atomics inside the word were consumed above; the
+                // `atomic_i` cursor skips them so they are not
+                // emitted twice.
+                while atomic_i < seg_atomics.len()
+                    && inside.contains(&seg_atomics[atomic_i])
+                {
+                    atomic_i += 1;
+                }
+            }
+        }
+        // Trailing atomics (after the last word, or a segment with
+        // no words at all).
+        while atomic_i < seg_atomics.len() {
+            items.push(BreakItem::Atomic {
+                idx: seg_atomics[atomic_i],
+            });
+            atomic_i += 1;
+        }
+        // Gap between two consecutive items: one space width when
+        // the text between them holds a space / tab, else none
+        // (consecutive spaces collapse to one, as in CSS).
+        let gap_before = |items: &[BreakItem], i: usize| -> f32 {
+            if i == 0 {
+                return 0.0;
+            }
+            let prev_end = match &items[i - 1] {
+                BreakItem::Word { end, .. } => *end,
+                BreakItem::Atomic { idx } => leaf.atomics[*idx].offset,
+            };
+            let next_start = match &items[i] {
+                BreakItem::Word { start, .. } => *start,
+                BreakItem::Atomic { idx } => leaf.atomics[*idx].offset,
+            };
+            if prev_end <= next_start
+                && full_text[prev_end..next_start]
+                    .chars()
+                    .any(|c| c == ' ' || c == '\t')
+            {
+                space_w
+            } else {
+                0.0
+            }
+        };
+        // Greedy line breaking for this segment. Each segment is
+        // at least one line (an empty segment is a strut line).
+        let mut idx = 0usize;
+        loop {
+            // Float edges for this line, using the strut height
+            // for the overlap test (a line that grows past the
+            // strut into a float is a documented limitation —
+            // see the round-2 report).
+            let (mut left, mut right) =
+                float_edges(floats, y, y + strut_h, content_x, content_x + content_w);
+            let mut avail = (right - left).max(0.0);
+            // Slide down: when the first item cannot fit in the
+            // narrowed width, drop below the covering floats
+            // instead of overflowing under them.
+            if wraps {
+                for _ in 0..4 {
+                    let first_w = items.get(idx).map(|it| match it {
+                        BreakItem::Word { advance, .. } => *advance,
+                        BreakItem::Atomic { idx } => atomic_sizes[*idx].0,
+                    });
+                    let Some(fw) = first_w else { break };
+                    if fw <= avail + 0.5 {
+                        break;
+                    }
+                    let Some(bottom) = floats
+                        .iter()
+                        .filter(|f| f.1 < y + strut_h && f.1 + f.3 > y)
+                        .map(|f| f.1 + f.3)
+                        .fold(None::<f32>, |m, b| Some(m.map_or(b, |m| m.max(b))))
+                    else {
+                        break;
+                    };
+                    if bottom <= y {
+                        break;
+                    }
+                    y = bottom;
+                    (left, right) = float_edges(floats, y, y + strut_h, content_x, content_x + content_w);
+                    avail = (right - left).max(0.0);
+                }
+            }
+            let mut line_items: Vec<LineItem> = Vec::new();
+            let mut cursor = left;
+            let mut first_on_line = true;
+            while idx < items.len() {
+                let item_w = match &items[idx] {
+                    BreakItem::Word { advance, .. } => *advance,
+                    BreakItem::Atomic { idx } => atomic_sizes[*idx].0,
+                };
+                let gap = if first_on_line {
+                    0.0
+                } else {
+                    gap_before(&items, idx)
+                };
+                if wraps && !first_on_line && cursor + gap + item_w > right + 0.5 {
+                    break;
+                }
+                // Overflow-wrap: a word wider than a fresh line
+                // splits — place the fitting fragment here, keep
+                // the remainder as the pending item.
+                if wraps
+                    && first_on_line
+                    && break_words
+                    && matches!(items[idx], BreakItem::Word { .. })
+                    && item_w > avail + 0.5
+                {
+                    let (ws, we, advance) = match &items[idx] {
+                        BreakItem::Word {
+                            start,
+                            end,
+                            advance,
+                        } => (*start, *end, *advance),
+                        BreakItem::Atomic { .. } => unreachable!(),
+                    };
+                    let total_chars = full_text[ws..we].chars().count().max(1);
+                    let per_char = advance / total_chars as f32;
+                    let fit_chars = ((avail / per_char).floor() as usize).max(1).min(total_chars);
+                    let mut frag_end = ws;
+                    // Byte offset after `fit_chars` chars.
+                    for (count, (rel, _)) in full_text[ws..we].char_indices().enumerate() {
+                        if count >= fit_chars {
+                            break;
+                        }
+                        frag_end = ws + rel + full_text[ws + rel..].chars().next().unwrap().len_utf8();
+                    }
+                    let frag_w = per_char * fit_chars as f32;
+                    line_items.push(LineItem::Text {
+                        start: ws,
+                        end: frag_end,
+                        x: cursor,
+                        width: frag_w,
+                    });
+                    cursor += frag_w;
+                    first_on_line = false;
+                    if fit_chars < total_chars {
+                        // Remainder stays pending with a
+                        // proportional advance.
+                        let rem_chars = total_chars - fit_chars;
+                        items[idx] = BreakItem::Word {
+                            start: frag_end,
+                            end: we,
+                            advance: per_char * rem_chars as f32,
+                        };
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                match &items[idx] {
+                    BreakItem::Word {
+                        start,
+                        end,
+                        advance,
+                    } => {
+                        line_items.push(LineItem::Text {
+                            start: *start,
+                            end: *end,
+                            x: cursor + gap,
+                            width: *advance,
+                        });
+                        cursor += gap + advance;
+                    }
+                    BreakItem::Atomic { idx: ai } => {
+                        // The atomic's y is set after the line
+                        // height / baseline are known (below).
+                        line_items.push(LineItem::Atomic {
+                            atomic: *ai,
+                            x: cursor + gap,
+                            y: 0.0,
+                            width: atomic_sizes[*ai].0,
+                            height: atomic_sizes[*ai].1,
+                        });
+                        cursor += gap + atomic_sizes[*ai].0;
+                    }
+                }
+                first_on_line = false;
+                idx += 1;
+                if !wraps {
+                    // `nowrap` / `pre`: the whole segment is one line.
+                    break;
+                }
+            }
+            // Line height / baseline from the strut + items.
+            let mut top = strut_ascent;
+            let mut bottom = strut_descent;
+            let mut top_bottom_max = 0.0f32;
+            for it in &line_items {
+                match it {
+                    LineItem::Text { .. } => {
+                        top = top.max(ascent_text);
+                        bottom = bottom.max(descent_text);
+                    }
+                    LineItem::Atomic { atomic, height, .. } => {
+                        let a = &leaf.atomics[*atomic];
+                        match a.vertical_align {
+                            VerticalAlign::Top | VerticalAlign::Bottom => {
+                                top_bottom_max = top_bottom_max.max(*height);
+                            }
+                            va => {
+                                let (t, b) =
+                                    atomic_vertical_extent(va, *height, font_size);
+                                top = top.max(t);
+                                bottom = bottom.max(b);
+                            }
+                        }
+                    }
+                }
+            }
+            let height = (top + bottom).max(strut_h).max(top_bottom_max);
+            let baseline = y + top;
+            // Place atomics vertically now that the baseline and
+            // height are known.
+            for it in line_items.iter_mut() {
+                if let LineItem::Atomic {
+                    atomic,
+                    y: ay,
+                    height: atomic_h,
+                    ..
+                } = it
+                {
+                    let a = &leaf.atomics[*atomic];
+                    *ay = match a.vertical_align {
+                        VerticalAlign::Top => y,
+                        VerticalAlign::Bottom => y + height - *atomic_h,
+                        VerticalAlign::Baseline
+                        | VerticalAlign::Middle
+                        | VerticalAlign::TextTop
+                        | VerticalAlign::TextBottom
+                        | VerticalAlign::Sub
+                        | VerticalAlign::Super => {
+                            let (t, _) =
+                                atomic_vertical_extent(a.vertical_align, *atomic_h, font_size);
+                            baseline - t
+                        }
+                    };
+                }
+            }
+            // `text-align` shifts the whole line within its
+            // available width (the narrowed width when floats
+            // intrude).
+            if !line_items.is_empty() {
+                let line_w = line_items
+                    .last()
+                    .map(|it| it.end_x())
+                    .unwrap_or(left)
+                    - line_items[0].x();
+                let shift = match style.text_align {
+                    TextAlign::Center => (avail - line_w) / 2.0,
+                    TextAlign::Right => avail - line_w,
+                    _ => 0.0,
+                };
+                if shift != 0.0 {
+                    for it in line_items.iter_mut() {
+                        match it {
+                            LineItem::Text { x, .. } => *x += shift,
+                            LineItem::Atomic { x, .. } => *x += shift,
+                        }
+                    }
+                }
+            }
+            lines.push(PlannedLine {
+                y,
+                height,
+                baseline,
+                items: line_items,
+            });
+            y += height;
+            if idx >= items.len() {
+                break;
+            }
+        }
+    }
+    let total_height = lines.iter().map(|l| l.height).sum();
+    Some(LinePlan {
+        lines,
+        total_height,
+    })
 }
 
 /// Height of the shaped text wrapped at `width`: each source-line
@@ -4955,7 +6509,12 @@ fn set_buffer_text(buffer: &mut Buffer, leaf: &LeafText) {
 /// the pre-shape pass, so positions agree with layout. `text-align`
 /// is applied when *placing* lines (R10): each run is offset within
 /// the box width (center/right); `justify` renders as left in M2.
-fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox, viewport: (f32, f32)) -> Vec<ShapedGlyph> {
+fn shape_leaf(
+    font_system: &mut FontSystem,
+    bx: &LayoutBox,
+    viewport: (f32, f32),
+    plan: Option<&LinePlan>,
+) -> Vec<ShapedGlyph> {
     let Some(leaf) = bx.text.as_ref() else {
         return Vec::new();
     };
@@ -4963,28 +6522,9 @@ fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox, viewport: (f32, f32)
     // box, so shape at the content width and offset the glyph
     // origins by the border + padding (google.com's "Sign in"
     // painted its baseline ~10px too high because the glyphs sat
-    // at the border-box origin). `%` padding resolves against the
-    // containing-block width; the box's own width is the closest
-    // value available at glyph-shaping time (exact for `px`, the
-    // common case). Border widths resolve the same way the paint
-    // builder does (`%` → 0, `rem` against the 16px initial root
-    // size).
-    let resolve = |s: Spacing| -> f32 {
-        match s {
-            Spacing::Px(v) => v,
-            Spacing::Pct(f) => f * bx.width,
-            Spacing::Vh(f) => f / 100.0 * viewport.1,
-            Spacing::Vw(f) => f / 100.0 * viewport.0,
-            Spacing::Auto => 0.0,
-        }
-    };
-    let border_left = bx.style.border.widths[3].resolve_px(leaf.font_size, 16.0, viewport, 0.0);
-    let border_right = bx.style.border.widths[1].resolve_px(leaf.font_size, 16.0, viewport, 0.0);
-    let border_top = bx.style.border.widths[0].resolve_px(leaf.font_size, 16.0, viewport, 0.0);
-    let pad_left = resolve(bx.style.padding[3]);
-    let pad_right = resolve(bx.style.padding[1]);
-    let pad_top = resolve(bx.style.padding[0]);
-    let content_w = (bx.width - border_left - border_right - pad_left - pad_right).max(0.0);
+    // at the border-box origin). Shared with the line-box planner
+    // (`leaf_content_rect`) so both agree on the content box.
+    let (content_x, content_y, content_w, _) = leaf_content_rect(bx, viewport);
     let mut buffer = Buffer::new(
         font_system,
         Metrics::new(leaf.font_size, leaf.line_height),
@@ -4997,10 +6537,17 @@ fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox, viewport: (f32, f32)
     buffer.set_size(Some(content_w + 0.5), None);
     // An overlong word must overflow, not split mid-word (the
     // default `WordOrGlyph` split "Images" into "Image"/"s" on
-    // google.com); `nowrap`/`pre` never wrap at all.
+    // google.com); `nowrap`/`pre` never wrap at all. With
+    // `overflow-wrap: break-word` / `anywhere` the word DOES split
+    // (Stage 26, compat round 2) — the plan splits it the same way,
+    // and glyphs are repositioned by byte offset below, so the two
+    // split points need not agree.
     buffer.set_wrap(match bx.style.white_space {
         WhiteSpace::Nowrap | WhiteSpace::Pre => cosmic_text::Wrap::None,
-        _ => cosmic_text::Wrap::Word,
+        _ => match bx.style.overflow_wrap {
+            OverflowWrap::BreakWord | OverflowWrap::Anywhere => cosmic_text::Wrap::WordOrGlyph,
+            _ => cosmic_text::Wrap::Word,
+        },
     });
     // See `measure_text`: `layout_runs` does not shape on its own.
     buffer.shape_until_scroll(font_system, false);
@@ -5022,7 +6569,70 @@ fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox, viewport: (f32, f32)
         }
     }
 
+    // Line-box plan lookup (Stage 26, compat round 2): the plan's
+    // Text items, sorted by byte start, so each glyph finds its
+    // planned line / item by byte offset. A glyph in a gap (a space
+    // between words) maps to the preceding item — except when an
+    // atomic sits in that gap, when it maps to the following item
+    // (the space belongs after the atomic).
+    let text_items: Vec<(usize, usize, usize, usize)> = plan
+        .map(|pl| {
+            pl.lines
+                .iter()
+                .enumerate()
+                .flat_map(|(li, line)| {
+                    line.items.iter().enumerate().filter_map(move |(ii, it)| match it {
+                        LineItem::Text { start, end, .. } => Some((*start, *end, li, ii)),
+                        LineItem::Atomic { .. } => None,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let lookup_item = |abs: usize| -> Option<(usize, usize)> {
+        if text_items.is_empty() {
+            return None;
+        }
+        // Last item with start <= abs (binary search).
+        let mut lo = 0usize;
+        let mut hi = text_items.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if text_items[mid].0 <= abs {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return Some((text_items[0].2, text_items[0].3));
+        }
+        let (ps, pe, pli, pii) = text_items[lo - 1];
+        if abs < pe {
+            return Some((pli, pii));
+        }
+        // In a gap after item (lo - 1): if an atomic sits in the
+        // gap before the next item, the space belongs after it.
+        if lo < text_items.len() {
+            let (ns, _, nli, nii) = text_items[lo];
+            let gap_has_atomic = leaf.atomics.iter().any(|a| a.offset >= pe && a.offset < ns);
+            if gap_has_atomic {
+                return Some((nli, nii));
+            }
+        }
+        let _ = ps;
+        Some((pli, pii))
+    };
+
     let mut glyphs = Vec::new();
+    // Per glyph (parallel to `glyphs`): its planned (line, item),
+    // and the first glyph x of each planned item in the ORIGINAL
+    // shaping (glyphs keep their offset within their item when
+    // they move). `runs` records the Buffer run boundaries for the
+    // no-plan advance pass.
+    let mut glyph_item: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut first_x: HashMap<(usize, usize), f32> = HashMap::new();
+    let mut runs: Vec<(usize, usize, f32)> = Vec::new();
     for run in buffer.layout_runs() {
         // `run.text` is the whole source line in cosmic-text 0.19,
         // not the visual line's substring — do not slice or search
@@ -5045,11 +6655,16 @@ fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox, viewport: (f32, f32)
                 .unwrap_or(([0, 0, 0], None));
             let physical = g.physical(
                 (
-                    bx.x + border_left + pad_left + align_dx,
-                    bx.y + border_top + pad_top + run.line_y,
+                    content_x + align_dx,
+                    content_y + run.line_y,
                 ),
                 1.0,
             );
+            let item = lookup_item(abs);
+            if let Some(key) = item {
+                first_x.entry(key).or_insert(physical.x as f32);
+            }
+            glyph_item.push(item);
             glyphs.push(ShapedGlyph {
                 cache_key: physical.cache_key,
                 x: physical.x as f32,
@@ -5061,25 +6676,85 @@ fn shape_leaf(font_system: &mut FontSystem, bx: &LayoutBox, viewport: (f32, f32)
                 // the top (using `line_y` here put every glyph's
                 // line ~one ascent too low, so hit-testing
                 // missed the line entirely).
-                line_top: bx.y + border_top + pad_top + run.line_top,
+                line_top: content_y + run.line_top,
                 // Filled in by the advance pass below (it needs
                 // the next glyph's x, and the line's end for the
                 // last glyph).
                 advance: 0.0,
             });
         }
-        // Advance pass: each glyph's advance is the x distance to
-        // the next glyph in its line; the last glyph's advance
-        // runs to the line's end (origin + alignment + line
-        // width). The caret reads these (Stage 25), so they must
-        // be exact — the old 7px-per-char guess is gone.
-        let line_end_x = bx.x + border_left + pad_left + align_dx + run.line_w;
-        for i in run_start..glyphs.len() {
-            glyphs[i].advance = if i + 1 < glyphs.len() {
-                glyphs[i + 1].x - glyphs[i].x
-            } else {
-                line_end_x - glyphs[i].x
+        let line_end_x = content_x + align_dx + run.line_w;
+        runs.push((run_start, glyphs.len(), line_end_x));
+    }
+    // Reposition glyphs per the plan (Stage 26, compat round 2):
+    // each glyph keeps its offset within its word (from the
+    // original shaping) and its offset within its line, but the
+    // word sits at its planned x and the line at its planned top.
+    // The Buffer's `align_dx` cancels out (it is inside both the
+    // glyph's x and its item's first x), so the plan is
+    // authoritative for x.
+    if let Some(pl) = plan {
+        for (i, g) in glyphs.iter_mut().enumerate() {
+            let Some((li, ii)) = glyph_item.get(i).copied().flatten() else {
+                continue;
             };
+            let Some(line) = pl.lines.get(li) else {
+                continue;
+            };
+            let Some(item) = line.items.get(ii) else {
+                continue;
+            };
+            let fx = first_x.get(&(li, ii)).copied().unwrap_or(g.x);
+            g.x = item.x() + (g.x - fx);
+            g.y += line.y - g.line_top;
+            g.line_top = line.y;
+        }
+    }
+    // Advance pass: each glyph's advance is the x distance to the
+    // next glyph in its line; the last glyph's advance runs to the
+    // line's end. The caret reads these (Stage 25), so they must
+    // be exact — the old 7px-per-char guess is gone. With a plan,
+    // glyphs group by PLANNED line (a Buffer run's glyphs can span
+    // several planned lines); without one, by Buffer run, exactly
+    // as before.
+    if let Some(pl) = plan {
+        let mut i = 0usize;
+        while i < glyphs.len() {
+            let Some((li, _)) = glyph_item.get(i).copied().flatten() else {
+                // Unmapped glyph (spaces-only leaf): no advance.
+                i += 1;
+                continue;
+            };
+            let mut j = i;
+            while j < glyphs.len()
+                && glyph_item.get(j).copied().flatten().map(|(l, _)| l) == Some(li)
+            {
+                j += 1;
+            }
+            let line_end = pl
+                .lines
+                .get(li)
+                .and_then(|l| l.items.last())
+                .map(|it| it.end_x())
+                .unwrap_or(content_x + content_w);
+            for k in i..j {
+                glyphs[k].advance = if k + 1 < j {
+                    glyphs[k + 1].x - glyphs[k].x
+                } else {
+                    line_end - glyphs[k].x
+                };
+            }
+            i = j;
+        }
+    } else {
+        for (run_start, run_end, line_end_x) in runs {
+            for i in run_start..run_end {
+                glyphs[i].advance = if i + 1 < run_end {
+                    glyphs[i + 1].x - glyphs[i].x
+                } else {
+                    line_end_x - glyphs[i].x
+                };
+            }
         }
     }
     glyphs
@@ -5676,6 +7351,16 @@ fn resolve_styles(
     (resolved, node_styles)
 }
 
+/// Resolved styles for a document or subtree: element styles, node
+/// styles, and pseudo-element styles keyed by `(element, pseudo)`.
+/// (A named alias keeps the two resolve fns under clippy's
+/// type-complexity limit — the bare 3-tuple trips it.)
+type ResolvedStyles = (
+    HashMap<DomId, Arc<ComputedStyle>>,
+    SparseSecondaryMap<DomId, NodeStyle>,
+    HashMap<(DomId, PseudoElement), Arc<ComputedStyle>>,
+);
+
 /// Resolve styles for the whole document: phase 1 from the `<html>`
 /// element, or — for a fragment without one — from the document
 /// root's element children, then phase 2 over the UA sheet + the
@@ -5688,10 +7373,7 @@ fn resolve_document_styles(
     viewport: (f32, f32),
     state: &ElementState,
     theme: Theme,
-) -> (
-    HashMap<DomId, Arc<ComputedStyle>>,
-    SparseSecondaryMap<DomId, NodeStyle>,
-) {
+) -> ResolvedStyles {
     let root = dom.root().expect("Dom always has a root node");
     let roots: Vec<(DomId, Option<DomId>)> = match find_element(dom, root, "html") {
         Some(html) => vec![(html, None)],
@@ -5705,7 +7387,24 @@ fn resolve_document_styles(
     };
     let levels = collect_style_levels(dom, &roots);
     let index = RuleIndex::build(ua, sheet, viewport, theme);
-    resolve_styles(dom, &index, &levels, parallel, viewport, state, None, 16.0, theme)
+    let (styles, node_styles) =
+        resolve_styles(dom, &index, &levels, parallel, viewport, state, None, 16.0, theme);
+    // `::before` / `::after` generated content (Stage 26,
+    // compat round 2): resolved after the element styles, since a
+    // pseudo inherits from its originating element.
+    let root_font_size = styles
+        .iter()
+        .find_map(|(id, s)| (dom.tag(*id) == Some("html")).then_some(s.font_size))
+        .unwrap_or(16.0);
+    let ctx = StyleCtx {
+        index: &index,
+        state,
+        viewport,
+        root_font_size,
+        overrides: &[],
+    };
+    let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, styles.keys().copied());
+    (styles, node_styles, pseudos)
 }
 
 /// Resolve styles for one subtree only (Stage 12 Rec 6): the dirty
@@ -5731,10 +7430,7 @@ pub(crate) fn resolve_subtree_styles(
     root: DomId,
     retained: &SparseSecondaryMap<DomId, NodeStyle>,
     theme: Theme,
-) -> (
-    HashMap<DomId, Arc<ComputedStyle>>,
-    SparseSecondaryMap<DomId, NodeStyle>,
-) {
+) -> ResolvedStyles {
     // The restyle root must have a resolvable parent style: the
     // seed for level 0 comes from the retained map, but the dirty
     // LCA's parent may itself have been inserted after the last
@@ -5788,6 +7484,7 @@ pub(crate) fn resolve_subtree_styles(
         root_font_size_seed,
         theme,
     );
+    let sub_ids: Vec<DomId> = sub_styles.keys().copied().collect();
     let mut styles: HashMap<DomId, Arc<ComputedStyle>> =
         HashMap::with_capacity(retained.len() + sub_styles.len());
     for (id, ns) in retained.iter() {
@@ -5798,7 +7495,18 @@ pub(crate) fn resolve_subtree_styles(
     for (id, ns) in sub_node_styles.iter() {
         node_styles.insert(id, ns.clone());
     }
-    (styles, node_styles)
+    // `::before` / `::after` for the restyled subtree only (the
+    // caller merges these into the tree's retained pseudo map);
+    // the merged `styles` map above is the inheritance source.
+    let ctx = StyleCtx {
+        index: &index,
+        state,
+        viewport,
+        root_font_size: root_font_size_seed,
+        overrides: &[],
+    };
+    let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, sub_ids.into_iter());
+    (styles, node_styles, pseudos)
 }
 
 // ---- selector matching (right-to-left) ----
@@ -5876,6 +7584,24 @@ pub fn selector_matches(
     state: &ElementState,
 ) -> bool {
     if sel.has_unimplemented || sel.pseudo_element.is_some() || sel.compounds.is_empty() {
+        return false;
+    }
+    match_compound_from(dom, id, sel, sel.compounds.len() - 1, state)
+}
+
+/// Match a pseudo-element selector (`::before` / `::after`) against
+/// its originating element: the pseudo-element itself is ignored
+/// and the base selector's compounds are matched, so `.q::before`
+/// matches the `.q` element. Used only by the pseudo-style pass
+/// (`resolve_pseudo_style`); real elements never match a
+/// pseudo-element selector (see `selector_matches`).
+pub fn selector_matches_pseudo(
+    dom: &Dom,
+    id: DomId,
+    sel: &Selector,
+    state: &ElementState,
+) -> bool {
+    if sel.has_unimplemented || sel.pseudo_element.is_none() || sel.compounds.is_empty() {
         return false;
     }
     match_compound_from(dom, id, sel, sel.compounds.len() - 1, state)
@@ -6212,19 +7938,13 @@ fn flags_for_selector(sel: &Selector) -> SelectorFlags {
 
 // ---- style resolution (cascade) ----
 
-/// Resolve one element's computed style: start from the parent's
-/// computed style (inherited properties carry over), reset the
-/// non-inherited properties to initial, then apply the cascade
-/// winners in ascending `CascadeKey` order (later = higher wins).
-/// `font-size` and friends apply in a first pass so `em` in margins
-/// resolves against the element's *own* computed font size.
-fn resolve_style(
-    dom: &Dom,
-    id: DomId,
-    ctx: &StyleCtx,
-    parent: &Arc<ComputedStyle>,
-) -> (ComputedStyle, SelectorFlags, Vec<MatchedRule>) {
-    let mut style = (**parent).clone();
+/// Reset the non-inherited properties of a computed style to
+/// initial (the inherited ones — color, font-*, line-height,
+/// text-align, white-space, `list-style-type`, custom properties —
+/// keep the cloned parent's values). Shared by `resolve_style`
+/// (real elements) and `resolve_pseudo_style` (::before/::after,
+/// which inherit from their originating element).
+fn reset_non_inherited(style: &mut ComputedStyle) {
     // Non-inherited properties fall back to initial (the inherited
     // ones — color, font-*, line-height, text-align, white-space —
     // keep the parent's computed value from the clone above).
@@ -6253,9 +7973,26 @@ fn resolve_style(
     style.flex_basis = None;
     style.align_self = None;
     style.justify_self = None;
+    // Container alignment is NOT inherited (CSS Box Alignment 1:
+    // `align-items`, `justify-content`, `justify-items` and
+    // `align-content` all have initial `normal` and do not inherit).
+    // Omitting them here used to clone the parent's values down the
+    // whole subtree, so a facebook.com container's real
+    // `align-items: flex-start` shrank every nested column to its
+    // content width, and an `align-items: center` did the same —
+    // the login form's inputs sized to their placeholders instead
+    // of stretching.
+    style.justify_content = JustifyContent::NORMAL;
+    style.align_items = AlignItems::NORMAL;
+    style.justify_items = AlignItems::NORMAL;
+    style.align_content = AlignContent::NORMAL;
     style.order = 0;
     style.float = Float::None;
     style.clear = Clear::None;
+    style.vertical_align = VerticalAlign::Baseline;
+    style.overflow_wrap = OverflowWrap::Normal;
+    style.content = None;
+    // `list-style-type` is NOT reset: it inherits.
     style.grid_template_columns = Vec::new();
     style.grid_template_rows = Vec::new();
     style.grid_auto_rows = Vec::new();
@@ -6275,6 +8012,22 @@ fn resolve_style(
     style.will_change_transform = false;
     style.transitions = Vec::new();
     style.animations = Vec::new();
+}
+
+/// Resolve one element's computed style: start from the parent's
+/// computed style (inherited properties carry over), reset the
+/// non-inherited properties to initial, then apply the cascade
+/// winners in ascending `CascadeKey` order (later = higher wins).
+/// `font-size` and friends apply in a first pass so `em` in margins
+/// resolves against the element's *own* computed font size.
+fn resolve_style(
+    dom: &Dom,
+    id: DomId,
+    ctx: &StyleCtx,
+    parent: &Arc<ComputedStyle>,
+) -> (ComputedStyle, SelectorFlags, Vec<MatchedRule>) {
+    let mut style = (**parent).clone();
+    reset_non_inherited(&mut style);
     // `custom_properties` is inherited, NOT reset: the merged map
     // is built below from the parent's chain plus this element's
     // own `--*` declarations.
@@ -6604,6 +8357,116 @@ fn resolve_style(
     (style, flags, matched)
 }
 
+/// Resolve one `::before` / `::after` pseudo-element's computed
+/// style for an element: seed from the element's computed style
+/// (pseudo elements inherit from their originating element),
+/// reset the non-inherited properties, then apply the matching
+/// pseudo rules' declarations in cascade order — font properties
+/// first, as in `resolve_style`, so `em` resolves against the
+/// pseudo's own font size. Only string `content` is supported
+/// (see the `content` arm in `apply_decl`); a pseudo with no
+/// `content` generates no box, so `None` is returned. DevTools
+/// overrides and inline styles do not apply to pseudos.
+fn resolve_pseudo_style(
+    dom: &Dom,
+    id: DomId,
+    pseudo: PseudoElement,
+    element_style: &Arc<ComputedStyle>,
+    ctx: &StyleCtx,
+) -> Option<Arc<ComputedStyle>> {
+    let mut decls: Vec<(CascadeKey, String, Value)> = Vec::new();
+    for cand in ctx.index.candidates(dom, id) {
+        let sel = &cand.rule.selectors[cand.selector_idx];
+        if sel.pseudo_element != Some(pseudo) {
+            continue;
+        }
+        if !selector_matches_pseudo(dom, id, sel, ctx.state) {
+            continue;
+        }
+        for decl in &cand.rule.declarations {
+            let layer_order = if decl.important {
+                cand.layer_order.wrapping_neg()
+            } else {
+                cand.layer_order
+            };
+            let key = CascadeKey {
+                origin_rank: cand.rule.origin.rank(decl.important),
+                important: decl.important,
+                layer_order,
+                inline: false,
+                specificity: sel.specificity(),
+                source_order: cand.source_order,
+            };
+            decls.push((key, decl.property.clone(), decl.value.clone()));
+        }
+    }
+    if decls.is_empty() {
+        return None;
+    }
+    decls.sort_by_key(|(key, _, _)| *key);
+    let mut style = (**element_style).clone();
+    reset_non_inherited(&mut style);
+    let custom = element_style.custom_properties.clone();
+    style.custom_properties = custom.clone();
+    for pass_font in [true, false] {
+        for (_, property, value) in decls.iter() {
+            let is_font = matches!(
+                property.as_str(),
+                "font-size" | "font-family" | "font-weight" | "font-style" | "font-variant"
+                    | "line-height"
+            );
+            if is_font != pass_font || property.starts_with("--") {
+                continue;
+            }
+            let Some(resolved) = resolve_vars(value, &custom) else {
+                continue;
+            };
+            apply_decl(
+                &mut style,
+                property,
+                &resolved,
+                element_style.font_size,
+                ctx.root_font_size,
+                ctx.viewport,
+            );
+        }
+    }
+    if style.fill == Paint::CurrentColor {
+        style.fill = Paint::Color(style.color);
+    }
+    if style.stroke == Paint::CurrentColor {
+        style.stroke = Paint::Color(style.color);
+    }
+    // No `content` means no generated box.
+    style.content.as_ref()?;
+    Some(Arc::new(style))
+}
+
+/// Resolve `::before` / `::after` styles for the given elements
+/// (the cold path passes every element; the incremental path only
+/// the restyled subtree). Keyed by `(element, pseudo)`; an element
+/// with no matching pseudo rule, or a pseudo with no `content`,
+/// has no entry.
+fn resolve_pseudo_styles(
+    dom: &Dom,
+    ctx: &StyleCtx,
+    styles: &HashMap<DomId, Arc<ComputedStyle>>,
+    ids: impl Iterator<Item = DomId>,
+) -> HashMap<(DomId, PseudoElement), Arc<ComputedStyle>> {
+    let mut out: HashMap<(DomId, PseudoElement), Arc<ComputedStyle>> = HashMap::new();
+    for id in ids {
+        let Some(element_style) = styles.get(&id) else {
+            continue;
+        };
+        for pseudo in [PseudoElement::Before, PseudoElement::After] {
+            if let Some(style) = resolve_pseudo_style(dom, id, pseudo, element_style, ctx) {
+                out.insert((id, pseudo), style);
+            }
+        }
+    }
+    out
+}
+
 /// Resolve `var()` references in one declaration value against
 /// `custom` (the element's merged custom-property map — its own
 /// `--*` declarations over the inherited chain). Returns `None`
@@ -6848,10 +8711,12 @@ fn apply_decl(
                     "inline-flex" => DisplayKind::InlineFlex,
                     "inline-grid" => DisplayKind::InlineGrid,
                     "flow-root" => DisplayKind::FlowRoot,
+                    "contents" => DisplayKind::Contents,
+                    "list-item" => DisplayKind::ListItem,
                     "none" => DisplayKind::None,
                     // Taffy has no table layout: table boxes lay out
                     // as blocks in M2 (documented limitation).
-                    "list-item" | "table" | "table-row" | "table-cell"
+                    "table" | "table-row" | "table-cell"
                     | "table-caption" | "table-header-group" | "table-row-group"
                     | "table-footer-group" | "table-column" | "table-column-group" => {
                         DisplayKind::Block
@@ -7269,6 +9134,87 @@ fn apply_decl(
                     _ => WhiteSpace::Normal,
                 };
             }
+        }
+        "vertical-align" => {
+            if let Value::Keyword(k) = value {
+                style.vertical_align = match k.as_str() {
+                    "sub" => VerticalAlign::Sub,
+                    "super" => VerticalAlign::Super,
+                    "top" => VerticalAlign::Top,
+                    "text-top" => VerticalAlign::TextTop,
+                    "middle" => VerticalAlign::Middle,
+                    "bottom" => VerticalAlign::Bottom,
+                    "text-bottom" => VerticalAlign::TextBottom,
+                    // Lengths / percentages are not modelled: they
+                    // fall back to the initial `baseline`.
+                    _ => VerticalAlign::Baseline,
+                };
+            }
+        }
+        "overflow-wrap" | "word-wrap" => {
+            if let Value::Keyword(k) = value {
+                style.overflow_wrap = match k.as_str() {
+                    "break-word" => OverflowWrap::BreakWord,
+                    "anywhere" => OverflowWrap::Anywhere,
+                    _ => OverflowWrap::Normal,
+                };
+            }
+        }
+        "list-style-type" => {
+            if let Value::Keyword(k) = value {
+                style.list_style_type = match k.as_str() {
+                    "none" => ListStyleType::None,
+                    "circle" => ListStyleType::Circle,
+                    "square" => ListStyleType::Square,
+                    "decimal" => ListStyleType::Decimal,
+                    "lower-alpha" => ListStyleType::LowerAlpha,
+                    "upper-alpha" => ListStyleType::UpperAlpha,
+                    "lower-roman" => ListStyleType::LowerRoman,
+                    "upper-roman" => ListStyleType::UpperRoman,
+                    // `disc` and anything unmodelled render as disc.
+                    _ => ListStyleType::Disc,
+                };
+            }
+        }
+        "content" => {
+            // Only plain string content is modelled (`content:
+            // "» "` arrives as `Raw` with the quotes). `none` /
+            // `normal` / `counter()` / `attr()` / `open-quote`
+            // leave `content` unset.
+            style.content = match value {
+                Value::Raw(raw) => {
+                    // Concatenate every quoted segment ("a" "b" ->
+                    // "ab"); an unterminated quote takes the rest.
+                    // Char-indexed (not byte-indexed): content is
+                    // often non-ASCII ("\u{bb} ").
+                    let chars: Vec<char> = raw.chars().collect();
+                    let mut out = String::new();
+                    let mut i = 0;
+                    while i < chars.len() {
+                        let c = chars[i];
+                        if c == '"' || c == '\'' {
+                            let q = c;
+                            i += 1;
+                            while i < chars.len() {
+                                let c2 = chars[i];
+                                if c2 == q {
+                                    break;
+                                }
+                                if c2 == '\\' && i + 1 < chars.len() {
+                                    i += 1;
+                                    out.push(chars[i]);
+                                } else {
+                                    out.push(c2);
+                                }
+                                i += 1;
+                            }
+                        }
+                        i += 1;
+                    }
+                    if out.is_empty() { None } else { Some(out) }
+                }
+                _ => None,
+            };
         }
         "contain" => {
             // `contain: layout` (and `strict` / `content`, which imply
@@ -8970,7 +10916,11 @@ fn grid_area_bounds(
 fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
     let mut s = Style {
         display: match style.display {
-            DisplayKind::Block | DisplayKind::Inline => Display::Block,
+            DisplayKind::Block | DisplayKind::Inline | DisplayKind::ListItem => Display::Block,
+            // `contents` never reaches taffy (structural promotion
+            // in `build_children`); `Block` is the defensive
+            // fallback if it ever does.
+            DisplayKind::Contents => Display::Block,
             DisplayKind::Flex | DisplayKind::InlineFlex => Display::Flex,
             DisplayKind::Grid | DisplayKind::InlineGrid => Display::Grid,
             DisplayKind::FlowRoot => Display::FlowRoot,
@@ -10212,7 +12162,7 @@ mod tests {
         let ua = Stylesheet::ua();
         let state = ElementState::default();
         let viewport = (800.0, 600.0);
-        let (full_styles, _) =
+        let (full_styles, _, _) =
             resolve_document_styles(&dom, &ua, &sheet, false, viewport, &state, Theme::Light);
         let tree = LayoutTree::build(&dom, &sheet, viewport.0, viewport.1, Theme::Light)
             .expect("layout builds");
@@ -10221,7 +12171,7 @@ mod tests {
         let wrap = find_by_class(&dom, root, "wrap").unwrap();
         let p_c = find_by_class(&dom, root, "c").unwrap();
         for (name, sub_root) in [("html", html), ("wrap", wrap), ("p.c", p_c)] {
-            let (sub_styles, _) = resolve_subtree_styles(
+            let (sub_styles, _, _) = resolve_subtree_styles(
                 &dom,
                 &ua,
                 &sheet,
@@ -11858,7 +13808,7 @@ mod tests {
             "p { color: #ff0000; margin: 0px; } .hot { color: #0000ff; } #x { margin: 4px; }",
         );
         let ua = Stylesheet::ua();
-        let (_, node_styles) = resolve_document_styles(
+        let (_, node_styles, _) = resolve_document_styles(
             &dom,
             &ua,
             &sheet,
@@ -11925,7 +13875,7 @@ mod tests {
             devtools_overrides: vec![(p, vec![("color".to_string(), "#00ff00".to_string())])],
             ..Default::default()
         };
-        let (styles, node_styles) = resolve_document_styles(
+        let (styles, node_styles, _) = resolve_document_styles(
             &dom, &ua, &sheet, false, (800.0, 600.0), &state, Theme::Light,
         );
         let pairs = styles.get(&p).unwrap().to_pairs();
@@ -11966,7 +13916,7 @@ mod tests {
             )],
             ..Default::default()
         };
-        let (styles, node_styles) = resolve_document_styles(
+        let (styles, node_styles, _) = resolve_document_styles(
             &dom, &ua, &sheet, false, (800.0, 600.0), &state, Theme::Light,
         );
         let pairs = styles.get(&child).unwrap().to_pairs();
@@ -11999,6 +13949,9 @@ mod tests {
             font_size: 16.0,
             line_height: 19.2,
             shaped: None,
+            control_width: None,
+            single_line: false,
+            atomics: Vec::new(),
         };
         let shaped = fs.shape_text(&leaf);
         assert_eq!(shaped.segments.len(), 1);
@@ -12125,14 +14078,22 @@ mod tests {
             Theme::Light
         )
         .expect("layout builds");
-        // The alt text is a text leaf on the img box itself.
-        let img = box_for(&tree, &dom, "img");
-        let alt = img
-            .text
-            .as_ref()
-            .expect("broken img with alt has a text leaf");
-        assert!(alt.spans.iter().any(|s| s.text == "photo of a cat"));
-        assert_eq!(img.image, None);
+        // The alt text flows inline as a span in the parent's text
+        // leaf (Stage 26, compat round 2: a broken img's alt is a
+        // span, not a separate leaf), so there is no img box of its
+        // own — the span carries the img's dom for hit-testing.
+        let alt_leaf = tree
+            .boxes
+            .iter()
+            .find(|b| {
+                b.text.as_ref().is_some_and(|t| {
+                    t.spans
+                        .iter()
+                        .any(|s| s.text == "photo of a cat" && s.dom == Some(img_id))
+                })
+            })
+            .expect("broken img alt text renders as a span");
+        assert_eq!(alt_leaf.image, None);
 
         // Broken without alt: zero-size leaf, no text.
         let dom = parse_html("<html><body><img src=\"x.png\"></body></html>");
@@ -12890,7 +14851,7 @@ mod tests {
         let dom = parse_html(r#"<svg fill="red"><path d="M0 0h10"/></svg>"#);
         let sheet = Stylesheet::parse("");
         let ua = Stylesheet::ua();
-        let (styles, _) = resolve_document_styles(
+        let (styles, _, _) = resolve_document_styles(
             &dom,
             &ua,
             &sheet,
@@ -12912,7 +14873,7 @@ mod tests {
         );
         let sheet = Stylesheet::parse("a:any-link { color: #123456; }");
         let ua = Stylesheet::ua();
-        let (styles, _) = resolve_document_styles(
+        let (styles, _, _) = resolve_document_styles(
             &dom,
             &ua,
             &sheet,
@@ -13251,7 +15212,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Stage 26 remainder: text wrapping around a float needs a line-box model — taffy 0.15 floats the box and clears siblings, but its BlockContext::find_content_slot (the line-box narrowing) is defined and never called, so a text leaf still shapes at full width starting at the container's left edge"]
     fn float_text_wraps_around_float() {
         let dom = parse_html(
             r#"<div class="wrap"><img class="pic"><p>alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu</p></div>"#,
@@ -13377,6 +15337,78 @@ mod tests {
         assert_eq!(a.y, row_box.y, "a y {}", a.y);
         assert!((b.y - (row_box.y + 40.0)).abs() < 0.5, "b y {} (centered in 100px row)", b.y);
         assert_eq!(c.y, row_box.y, "c y {}", c.y);
+    }
+
+    #[test]
+    fn bare_inputs_size_by_attribute_not_placeholder() {
+        // A text input's intrinsic width is its `size` attribute
+        // (HTML default 20 characters), not its placeholder text:
+        // facebook.com's password field measured 58px (its 8-char
+        // placeholder) against the email field's 140px.
+        let dom = parse_html(
+            r#"<div class="wrap"><input class="a" placeholder="Email or mobile number"><input class="b" placeholder="Password"><input class="c" size="30" placeholder="Password"></div>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let at = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+        };
+        let (a, b, c) = (at("a"), at("b"), at("c"));
+        assert!(
+            (a.width - b.width).abs() < 0.5,
+            "same size attribute, same width: email {} vs password {}",
+            a.width,
+            b.width
+        );
+        // `size` scales the width: 30 chars is 10 chars (80px at
+        // 16px font) wider than 20. (The UA sheet floors inputs at
+        // `min-width: 150px`, so both are above the floor here.)
+        assert!(
+            (c.width - a.width - 80.0).abs() < 2.0,
+            "size=30 is 80px wider than size=20: {} vs {}",
+            c.width,
+            a.width
+        );
+        // One line tall, whatever the placeholder length.
+        assert!(
+            (a.height - b.height).abs() < 0.5 && a.height < 40.0,
+            "single-line height: {} vs {}",
+            a.height,
+            b.height
+        );
+    }
+
+    #[test]
+    fn flex_align_items_does_not_inherit() {
+        // `align-items` is not inherited (CSS Box Alignment 1):
+        // a column flex with `align-items: center` must not make
+        // its child flex container center ITS children — the child
+        // keeps the initial `normal` (stretch). The facebook.com
+        // login form shrank to its placeholders through this leak
+        // (a real `align-items: flex-start` on an ancestor reached
+        // every nested column).
+        let dom = parse_html(
+            r#"<div class="outer"><div class="mid"><div class="inner">x</div></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".outer { display: flex; flex-direction: column; align-items: center; width: 400px; } .mid { display: flex; flex-direction: column; width: 300px; } .inner { height: 20px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let at = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+        };
+        let (outer, mid, inner) = (at("outer"), at("mid"), at("inner"));
+        assert!((mid.width - 300.0).abs() < 0.5, "mid width {}", mid.width);
+        assert!(
+            (inner.width - 300.0).abs() < 0.5,
+            "inner stretches to mid (align-items normal), got {} (outer centered mid at x {})",
+            inner.width,
+            mid.x - outer.x
+        );
     }
 
     #[test]
@@ -13513,7 +15545,6 @@ mod tests {
     // (see the Stage 26 note in ARCHITECTURE.md).
 
     #[test]
-    #[ignore = "Stage 26 remainder: vertical-align needs a line-box model"]
     fn vertical_align_middle_on_inline_image() {
         let dom = parse_html(
             r#"<p class="t">text <img class="ic"> more</p>"#,
@@ -13539,7 +15570,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Stage 26 remainder: inline replaced elements need a line-box model"]
     fn inline_image_stays_on_text_line() {
         let dom = parse_html(
             r#"<p class="t">before <img class="ic"> after</p>"#,
@@ -13559,8 +15589,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Stage 26 remainder: display:contents needs box-less promotion"]
-    fn display_contents_promotes_children() {
+        fn display_contents_promotes_children() {
         let dom = parse_html(
             r#"<div class="row"><div class="ghost"><div class="a">A</div><div class="b">B</div></div></div>"#,
         );
@@ -13579,7 +15608,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Stage 26 remainder: list markers need marker boxes"]
     fn list_item_has_marker() {
         let dom = parse_html(r#"<ul><li class="i">item</li></ul>"#);
         let sheet = Stylesheet::parse("");
@@ -13600,7 +15628,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Stage 26 remainder: generated content needs pseudo-element boxes"]
     fn before_pseudo_element_renders() {
         let dom = parse_html(r#"<div class="q">quote</div>"#);
         let sheet = Stylesheet::parse(".q::before { content: \"» \"; }");
@@ -13640,7 +15667,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Stage 26 remainder: overflow-wrap needs a per-leaf wrap mode"]
     fn overflow_wrap_breaks_long_word() {
         let dom = parse_html(
             r#"<div class="narrow"><p class="t">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</p></div>"#,
@@ -13659,5 +15685,25 @@ mod tests {
             "long word breaks inside 100px box, leaf w {}",
             leaf.width
         );
+        // The 40-char word (~320px at ~8px/char) must actually split
+        // across lines — not just sit in a 100px-wide leaf overflowing
+        // visually — and no glyph may run past the box's right edge.
+        let mut line_tops: Vec<f32> = leaf.glyphs.iter().map(|g| g.line_top).collect();
+        line_tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        line_tops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert!(
+            line_tops.len() >= 3,
+            "word splits across lines, got {} lines",
+            line_tops.len()
+        );
+        let right = leaf.x + leaf.width;
+        for g in &leaf.glyphs {
+            assert!(
+                g.x + g.advance <= right + 1.0,
+                "glyph stays inside the box, x+advance {} vs right {}",
+                g.x + g.advance,
+                right
+            );
+        }
     }
 }

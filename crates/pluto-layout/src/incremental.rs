@@ -847,7 +847,7 @@ impl LayoutTree {
         // diff below and the subtree rebuild read them exactly as
         // they read the whole-document maps before.
         let ua = Stylesheet::ua();
-        let (mut styles, node_styles) = resolve_subtree_styles(
+        let (mut styles, node_styles, pseudos) = resolve_subtree_styles(
             dom,
             &ua,
             sheet,
@@ -858,6 +858,10 @@ impl LayoutTree {
             &self.node_styles,
             self.theme,
         );
+        // The restyled subtree's `::before` / `::after` styles join
+        // the tree's retained pseudo map, so the subtree rebuild
+        // below seeds generated content from fresh styles.
+        self.pseudo_styles.extend(pseudos);
         // M6 Phase 3 (Rec 11): in-flight sampled values ride over
         // the resolved (underlying) styles before classification,
         // so an animated transform/opacity takes the
@@ -1525,6 +1529,10 @@ impl LayoutTree {
                 // The retained tree's image map: a subtree rebuild
                 // keeps the images decoded so far (Stage 11, M3).
                 images: &self.images,
+                // The retained pseudo map (merged above from the
+                // restyle) — the rebuild seeds generated content
+                // from it, as the cold build does from its fresh map.
+                pseudo_styles: &self.pseudo_styles,
             };
             match new_style.display {
                 DisplayKind::None | DisplayKind::Inline => None,
@@ -1561,20 +1569,7 @@ impl LayoutTree {
                 width: AvailableSpace::Definite(viewport.0),
                 height: AvailableSpace::MaxContent,
             },
-            |input, _node, ctx, style| {
-                // Same border-box accounting as the full-build path
-                // (see `measure_text`): the measure function returns
-                // the node's border-box size, padding/border included.
-                let padding =
-                    style.padding.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
-                let border =
-                    style.border.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
-                let pad_x =
-                    padding.left + padding.right + border.left + border.right;
-                let pad_y =
-                    padding.top + padding.bottom + border.top + border.bottom;
-                measure_text(ctx, input, pad_x, pad_y)
-            },
+            measure_node,
         )?;
         self.dom_to_taffy = self
             .meta
@@ -1583,6 +1578,11 @@ impl LayoutTree {
             .collect();
         self.node_styles = node_styles;
         self.root_font_size = root_font_size_of(dom, styles);
+        // Line-box height feedback (Stage 26, compat round 2):
+        // same as the cold build — leaves whose planned height
+        // differs from their natural height get a definite taffy
+        // height and the layout re-runs before the re-collect.
+        self.apply_line_box_heights(viewport);
         self.recollect();
         self.refresh_canvas_background(dom);
         self.debug_assert_matches_cold(dom, sheet, viewport, state);

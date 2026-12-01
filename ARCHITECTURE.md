@@ -1438,6 +1438,83 @@ with `repeat()`/`minmax()`/areas, a floated image with
 wrapping text — the text wrap is the one that will still
 look wrong on-box until the line-box model lands).
 
+**Compatibility round 2 (grid/flex + real line-box model) —
+done 2026-12-01, verified in the sandbox, NOT yet pushed
+(push waits for the main chat's verification):** the line-box
+model Stage 26 deferred is now built, in `crates/pluto-layout`
+only (+ `pluto-css` for the `PseudoElement: Hash` derive).
+**Line-box model:** `plan_leaf_lines` plans each text leaf's
+lines against the floats intruding into its block container
+(`float_edges`, slide-down below floats, up to 4 retries),
+its inline atomic items (img/svg/canvas/video, with
+`vertical-align` extents), and `overflow-wrap` splitting;
+`shape_leaf` repositions glyphs onto the planned lines by
+byte offset; `apply_line_box_heights` (up to 3 rounds) gives
+a leaf whose planned height differs from its natural height
+a definite taffy height, tracked in
+`line_height_overrides` so stale overrides are restored.
+**Inline atomics:** replaced elements inside a block
+container become zero-width `AtomicItem` tokens in the leaf
+(`record_atomic`) instead of separate taffy nodes; `recollect`
+synthesizes one `LayoutBox` per planned atomic (paint draws
+frames/posters/black exactly as for a standalone leaf).
+**`display: contents`:** `build_children_into` recurses
+through the ghost so its children land in the parent's flow
+and its text merges into the surrounding run.
+**`::before`/`::after`:** `resolve_pseudo_style` computes a
+pseudo's style from its originating element (non-inherited
+props reset, no DevTools/inline styles); `push_pseudo_span`
+emits the `content` text into the run.
+**List markers:** `list_marker` synthesizes a marker box
+(`•`/`◦`/`▪`/`1.` — alpha/roman fall back to disc) outside
+the item's left edge; `list-style-position: inside` is not
+modelled. **Overflow-wrap:** the plan splits an overlong word
+across lines (proportional fragment widths) and shaping uses
+`Wrap::WordOrGlyph` for those leaves. **7 of the 8 Stage 26
+ignored repros now pass and are un-ignored** (float wrap,
+vertical-align, inline image, display: contents, list
+marker, ::before, overflow-wrap — the last with a
+strengthened test: ≥3 lines and no glyph past the box edge).
+**Left: `multicol_splits_content`** — real fragmentation /
+column balancing is a bigger build than this round; do NOT
+fake it by splitting the child list; `column-count` stays
+dropped with no parse arm. **Facebook choke point (PROVEN,
+fixed):** `resolve_style` inherited `align-items` /
+`justify-content` / `justify-items` / `align-content` —
+all four are NOT inherited per CSS — so a `flex-start` on a
+distant ancestor shrank the whole login chain to the
+placeholder width (email 140, password 58, button 36); all
+four now reset to `normal`. Inputs also size by their `size`
+attribute (default 20 chars) instead of placeholder text
+(`control_width` + `single_line` on `LeafText`). Mirror
+re-probe: whole chain 536. **Floated leaf 0×0 (PROVEN,
+fixed):** taffy 0.15's float path resolves a definite style
+length to "measure with the container width"
+(`resolve_sizing_keyword` returns None for a plain length)
+instead of passing it as a known dimension, so the measure
+result IS the float's size — and Pluto's measure returned
+0 for a content-less leaf with no known dimensions. Fix:
+`measure_node` passes the node's definite style size
+(`definite_dimension`, length or percent against the
+available width / parent height) into `measure_text`,
+which uses it as the fallback in the non-text-leaf arm.
+**Two regressions the line-box work itself introduced,
+caught by the suite and fixed this round:** (a) incremental
+relayout panics — `apply_line_box_heights` called
+`TaffyTree::style` on taffy ids removed by a rebuild, and
+`style()` panics on a stale key (it indexes the slotmap
+directly); overrides are now pruned to the live tree each
+round. (b) `broken_img_renders_alt_text` — the atomic work
+moved a broken img's alt text into the parent leaf as a
+span, so the img has no box of its own; the test now finds
+the alt span by text + span dom instead. **Honest limits:**
+a line that grows past the strut into a float is not
+re-checked; overflow-wrap fragment widths are proportional
+estimates; `white-space: pre`/`nowrap` lines never slide
+down; pseudo `font-size` differences are a documented edge
+case (leaf font comes from the parent at flush time);
+markers use a 0.6em-per-char width estimate.
+
 **Corner fill-in + CI cookie fix — done 2026-11-29,
 verified in the sandbox, pushed with Stage 26:** **(a)
 Corners (Joel 2026-11-29 ~05:26: "yea just fill it in"):
