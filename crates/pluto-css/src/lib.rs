@@ -2344,7 +2344,11 @@ impl Stylesheet {
         let mut order = 0u32;
         let mut seen_rule = false;
         let ctx = RuleCtx::default();
-        parse_rules(css, &mut sheet, &mut order, &ctx, origin, &mut seen_rule, true);
+        // Comments are stripped in preprocessing (see
+        // `strip_comments`); the recursive `parse_rules` calls
+        // below receive already-clean block text.
+        let css = strip_comments(css);
+        parse_rules(&css, &mut sheet, &mut order, &ctx, origin, &mut seen_rule, true);
         sheet.rebuild_pseudo_class_index();
         sheet
     }
@@ -3712,6 +3716,88 @@ fn skip_string(
     }
 }
 
+/// Byte length of the UTF-8 character starting with `b`.
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b >> 5 == 0b110 {
+        2
+    } else if b >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Strip `/* */` comments from CSS text (CSS Syntax §3.3
+/// preprocessing: comments are removed before tokenization,
+/// everywhere except inside strings). An unterminated comment
+/// drops the rest of the input, matching `skip_ws_comments`.
+/// Escapes are honoured both in and out of strings, so `\/\*`
+/// and `"/*"` survive. Returns the input unchanged (borrowed)
+/// when it contains no comment opener, so the common path
+/// allocates nothing.
+///
+/// Site-compat Round 3 follow-up: the declaration splitter
+/// (`split_top_level`) is comment-blind, so a comment inside a
+/// rule block used to fold into the following declaration's
+/// property name (`/* note */ background`), silently dropping
+/// the rule — and the same flaw hit selector preludes, at-rule
+/// preludes, keyframe selectors, `@font-face` descriptors and
+/// values. Stripping once at each entry point fixes all of them;
+/// the ad-hoc comment skipping in `Cursor` stays as defence in
+/// depth for text that never passes through here.
+fn strip_comments(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains("/*") {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        // Escape: copy the backslash and the following char verbatim.
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let nlen = utf8_len(b[i + 1]);
+            out.push_str(&s[i..i + 1 + nlen]);
+            i += 1 + nlen;
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            // Copy the string verbatim, honouring escapes.
+            let quote = b[i];
+            out.push(quote as char);
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    let nlen = utf8_len(b[i + 1]);
+                    out.push_str(&s[i..i + 1 + nlen]);
+                    i += 1 + nlen;
+                    continue;
+                }
+                let nlen = utf8_len(b[i]);
+                let was_quote = b[i] == quote;
+                out.push_str(&s[i..i + nlen]);
+                i += nlen;
+                if was_quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            match s[i + 2..].find("*/") {
+                Some(p) => i += 2 + p + 2,
+                None => break,
+            }
+            continue;
+        }
+        let nlen = utf8_len(b[i]);
+        out.push_str(&s[i..i + nlen]);
+        i += nlen;
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Split `s` on top-level occurrences of `sep` (outside strings,
 /// parens, and brackets). The separator itself is dropped.
 fn split_top_level(s: &str, sep: char) -> Vec<&str> {
@@ -3869,7 +3955,8 @@ fn split_top_level_keyword<'a>(s: &'a str, keyword: &str) -> Vec<&'a str> {
 /// treats it as "no match", never as a partial match.
 pub fn parse_selectors(text: &str) -> Vec<Selector> {
     let mut errors = Vec::new();
-    parse_selector_list(text, &mut errors).unwrap_or_default()
+    let text = strip_comments(text);
+    parse_selector_list(&text, &mut errors).unwrap_or_default()
 }
 
 fn parse_selector_list(text: &str, errors: &mut Vec<String>) -> Option<Vec<Selector>> {
@@ -4978,6 +5065,10 @@ fn parse_border_side(raw: &str, side: usize) -> Option<Value> {
 
 /// Interpret one raw value string as a typed [`Value`].
 pub fn parse_value(raw: &str) -> Value {
+    // A comment inside a value (`red /* c */`) is stripped here
+    // (see `strip_comments`); values arriving through a parsed
+    // stylesheet are already clean, so this is a no-op for them.
+    let raw = strip_comments(raw);
     let s = raw.trim();
     let lower = s.to_ascii_lowercase();
     // NOTE: `rem` must be checked before `em` ("2rem" ends in "em").
@@ -6474,6 +6565,129 @@ mod tests {
         assert_eq!(sheet.errors.len(), 1);
         assert_eq!(decl(&sheet.rules[0], "color"), Some(&Value::Color(255, 0, 0)));
         assert_eq!(decl(&sheet.rules[1], "width"), Some(&Value::Length(10.0)));
+    }
+
+    // CSS comment-parser bug (site-compat Round 3): a `/* */`
+    // comment inside a rule block used to fold into the following
+    // declaration's property name (`/* note */ background`), silently
+    // dropping the rule. Comments are stripped in preprocessing
+    // (CSS Syntax §3.3), everywhere except inside strings.
+    #[test]
+    fn comment_between_declarations() {
+        let sheet =
+            Stylesheet::parse("a { color: red; /* note */ background: blue; }");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(decl(&sheet.rules[0], "color"), Some(&Value::Color(255, 0, 0)));
+        assert_eq!(
+            decl(&sheet.rules[0], "background"),
+            Some(&Value::Color(0, 0, 255))
+        );
+    }
+
+    #[test]
+    fn comment_at_block_edges() {
+        let sheet = Stylesheet::parse(
+            "a { /* leading */ color: red; width: 10px /* value */; /* trailing */ }",
+        );
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(decl(&sheet.rules[0], "color"), Some(&Value::Color(255, 0, 0)));
+        assert_eq!(decl(&sheet.rules[0], "width"), Some(&Value::Length(10.0)));
+    }
+
+    #[test]
+    fn comment_between_rules_and_in_selector() {
+        let sheet = Stylesheet::parse(
+            "a { color: red; } /* between */ b /* c */ i { width: 10px; }",
+        );
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(decl(&sheet.rules[0], "color"), Some(&Value::Color(255, 0, 0)));
+        assert_eq!(decl(&sheet.rules[1], "width"), Some(&Value::Length(10.0)));
+        // The comment must not split the descendant selector.
+        assert_eq!(sheet.rules[1].selectors.len(), 1);
+    }
+
+    #[test]
+    fn comment_in_at_rule_and_keyframes() {
+        let sheet = Stylesheet::parse(
+            "@media /* small */ (max-width: 700px) { div { color: red; } } \
+             @keyframes /* fade */ fade { from /* start */ { opacity: 0; } to { opacity: 1; } }",
+        );
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(decl(&sheet.rules[0], "color"), Some(&Value::Color(255, 0, 0)));
+        assert_eq!(sheet.keyframes.len(), 1);
+        assert_eq!(sheet.keyframes[0].steps.len(), 2);
+    }
+
+    #[test]
+    fn comment_in_font_face() {
+        let sheet = Stylesheet::parse(
+            "@font-face { /* family */ font-family: 'Test'; /* src */ src: url(test.woff2); }",
+        );
+        assert_eq!(sheet.font_faces.len(), 1);
+        assert_eq!(sheet.font_faces[0].family.as_deref(), Some("Test"));
+        assert_eq!(
+            sheet.font_faces[0].src.as_deref(),
+            Some("url(test.woff2)")
+        );
+    }
+
+    #[test]
+    fn comment_heavy_stylesheet() {
+        // Real-world-ish: several comments in every position.
+        let sheet = Stylesheet::parse(
+            "/* page header */\n\
+             body { margin: 0; /* reset */ padding: 0; background: #fff; }\n\
+             /* nav */\n\
+             .nav a /* link */ { color: #38488f; /* brand blue */ text-decoration: none; }\n\
+             .card { border: 1px solid #ddd; /* hairline */ border-radius: 8px; }\n",
+        );
+        assert_eq!(sheet.rules.len(), 3);
+        assert_eq!(decl(&sheet.rules[0], "margin-top"), Some(&Value::Length(0.0)));
+        assert_eq!(decl(&sheet.rules[0], "padding-top"), Some(&Value::Length(0.0)));
+        assert_eq!(
+            decl(&sheet.rules[1], "color"),
+            Some(&Value::Color(0x38, 0x48, 0x8f))
+        );
+        assert_eq!(
+            decl(&sheet.rules[1], "text-decoration"),
+            Some(&Value::Keyword("none".into()))
+        );
+        assert!(decl(&sheet.rules[2], "border-radius").is_some());
+    }
+
+    #[test]
+    fn comment_markers_inside_strings_are_kept() {
+        let sheet = Stylesheet::parse(
+            r#"a { content: "/* not a comment */"; color: red; }"#,
+        );
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(
+            decl(&sheet.rules[0], "content"),
+            Some(&Value::Raw("\"/* not a comment */\"".into()))
+        );
+        assert_eq!(decl(&sheet.rules[0], "color"), Some(&Value::Color(255, 0, 0)));
+        // Same for a value parsed on its own (SVG presentation attrs).
+        assert_eq!(parse_value("red /* trailing */"), Value::Color(255, 0, 0));
+        assert_eq!(
+            parse_value("\"/* kept */\""),
+            Value::Raw("\"/* kept */\"".into())
+        );
+    }
+
+    #[test]
+    fn unterminated_comment_is_dropped() {
+        let sheet =
+            Stylesheet::parse("a { color: red; } /* trailing junk, never closed");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(decl(&sheet.rules[0], "color"), Some(&Value::Color(255, 0, 0)));
+    }
+
+    #[test]
+    fn comment_in_selector_list() {
+        // `parse_selectors` is a separate entry point (querySelector);
+        // a comment there must not break the selector either.
+        let sels = parse_selectors("a /* c */ b, p");
+        assert_eq!(sels.len(), 2);
     }
 
     #[test]

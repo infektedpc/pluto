@@ -2253,12 +2253,11 @@ pub fn crash_document() -> String {
 /// Site-compat Round 3: the heading holds the failed URL, which can
 /// be ~1KB of unbroken characters (a search URL). `overflow-wrap`
 /// (compat round 2) breaks it across lines inside the page — without
-/// it the URL prints as one line running off the right edge. NOTE:
-/// no `/* */` comments inside this `<style>` block — Pluto's CSS
-/// parser folds a comment into the following declaration's property
-/// name (found while writing the Round 3 test: the `overflow-wrap`
-/// declaration parsed as property "`overflow-wrap` (compat round 2)
-/// breaks it across ..."), silently dropping the rule.
+/// it the URL prints as one line running off the right edge.
+/// `/* */` comments are fine inside this `<style>` block — the
+/// CSS parser strips them in preprocessing (CSS Syntax §3.3;
+/// fixed in the comment-parser round after Round 3 found they
+/// folded into the following declaration's property name).
 pub fn error_document(url: &str, err: &str) -> String {
     format!(
         r#"<!doctype html>
