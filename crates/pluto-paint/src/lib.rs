@@ -270,6 +270,14 @@ pub enum DisplayItem {
 /// canvases alike.
 pub const DEVTOOLS_HIGHLIGHT_COLOR: [f32; 4] = [0.16, 0.47, 1.0, 1.0];
 
+/// The document text-selection highlight colour (highlight
+/// round, Joel's pick 2026-11-30): ext_purple #CF7DFF.
+/// Opaque, like the rest of Pluto's five hex values — the
+/// glyphs paint on top in their own colour, so the text stays
+/// readable. Shared with the worker's tests; the colour lives
+/// here because this crate emits the rects.
+pub const TEXT_SELECTION_COLOR: [f32; 4] = [207.0 / 255.0, 125.0 / 255.0, 1.0, 1.0];
+
 /// One element's compositing state (M6 Phase 2, Rec 9): the
 /// transform/opacity of a single element, keyed by the same id its
 /// `PushTransform`/`PushOpacity` items carry. Sent out-of-band in
@@ -1122,6 +1130,15 @@ impl DisplayList {
             Vec::new()
         };
         let mut fixed_stack: Vec<bool> = Vec::new();
+        // Text selection (highlight round): the selected runs,
+        // grouped by leaf box index so the walk below can emit
+        // each leaf's rects just before its glyphs — under the
+        // text, inside the leaf's clip/transform scope, exactly
+        // like the editable control's `SelectionRect`s.
+        let mut selection_by_leaf: HashMap<usize, Vec<[f32; 4]>> = HashMap::new();
+        for (leaf, rect) in layout.selection_highlight_rects() {
+            selection_by_leaf.entry(leaf).or_default().push(rect);
+        }
         // Damage: the canvas plus every box's transformed bounds
         // (glyph-only boxes contribute their box rects here, since
         // glyph items carry no bounds of their own); item bounds
@@ -1489,6 +1506,21 @@ impl DisplayList {
                 }
             }
             if !bx.glyphs.is_empty() {
+                // Text selection (highlight round): this leaf's
+                // selected runs paint first, so the purple sits
+                // under the glyphs — the glyph colour is
+                // untouched, so the text stays readable.
+                if let Some(rects) = selection_by_leaf.get(&bi) {
+                    for r in rects {
+                        list.0.push(DisplayItem::SelectionRect {
+                            x: r[0],
+                            y: r[1],
+                            width: r[2],
+                            height: r[3],
+                            color: TEXT_SELECTION_COLOR,
+                        });
+                    }
+                }
                 // Group consecutive glyphs of the same color into one item.
                 let mut current_color = bx.glyphs[0].color;
                 let mut current: Vec<PaintGlyph> = Vec::new();
@@ -2202,7 +2234,7 @@ mod tests {
     use super::*;
     use pluto_css::Stylesheet;
     use pluto_html::parse as parse_html;
-    use pluto_layout::{ElementState, LayoutTree, Theme};
+    use pluto_layout::{ElementState, LayoutTree, TextSelection, Theme};
 
     const EXAMPLE_COM: &str = r#"<!doctype html>
 <html>
@@ -2424,6 +2456,144 @@ mod tests {
         assert!(
             !list.0.iter().any(|i| matches!(i, DisplayItem::Highlight { .. })),
             "a node with no box emits no highlight"
+        );
+    }
+
+    /// The EXAMPLE_COM tree, for tests that set tree state before
+    /// building the list (the `example_list` helper builds the
+    /// list straight from the HTML).
+    fn example_tree() -> LayoutTree {
+        let dom = parse_html(EXAMPLE_COM);
+        let style = dom
+            .children(dom.root().unwrap())
+            .iter()
+            .find_map(|&c| {
+                if dom.tag(c) == Some("html") {
+                    dom.children(c)
+                        .iter()
+                        .find(|&&n| dom.tag(n) == Some("head"))
+                        .and_then(|&head| {
+                            dom.children(head)
+                                .iter()
+                                .find(|&&n| dom.tag(n) == Some("style"))
+                                .copied()
+                        })
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let css: String = dom
+            .children(style)
+            .iter()
+            .filter_map(|&c| dom.text(c))
+            .collect();
+        let sheet = Stylesheet::parse(&css);
+        LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds")
+    }
+
+    #[test]
+    fn text_selection_paints_purple_rects_under_glyphs() {
+        // Text selection (highlight round): the selected runs
+        // paint as `SelectionRect` items in ext_purple #CF7DFF,
+        // BEFORE the first `Glyphs` item — so the purple sits
+        // under the text, not over it — and the glyphs keep
+        // their own colour.
+        let mut tree = example_tree();
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| !b.glyphs.is_empty())
+            .expect("a text leaf");
+        let mut glyphs = leaf.glyphs.clone();
+        glyphs.sort_by(|a, b| {
+            (a.line_top, a.x)
+                .partial_cmp(&(b.line_top, b.x))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        assert!(glyphs.len() >= 4, "enough glyphs to select across");
+        let plain = DisplayList::build(&tree);
+        let plain_glyph_color = plain
+            .0
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Glyphs { color, .. } => Some(*color),
+                _ => None,
+            })
+            .expect("glyphs paint without a selection");
+        tree.text_selection = Some(TextSelection {
+            anchor: (glyphs[0].x, glyphs[0].line_top + 1.0),
+            focus: (
+                glyphs[3].x + glyphs[3].advance,
+                glyphs[3].line_top + 1.0,
+            ),
+        });
+        let list = DisplayList::build(&tree);
+        let sels: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::SelectionRect { .. }))
+            .collect();
+        assert!(!sels.is_empty(), "a selection paints rects");
+        for item in &sels {
+            match item {
+                DisplayItem::SelectionRect { color, .. } => {
+                    assert_eq!(*color, TEXT_SELECTION_COLOR, "ext_purple #CF7DFF");
+                }
+                other => panic!("expected SelectionRect, got {other:?}"),
+            }
+        }
+        let first_glyph = list
+            .0
+            .iter()
+            .position(|i| matches!(i, DisplayItem::Glyphs { .. }))
+            .expect("glyphs still paint");
+        assert!(
+            list.0.iter().take(first_glyph).any(|i| matches!(
+                i,
+                DisplayItem::SelectionRect { .. }
+            )),
+            "the highlight paints before the glyphs, so it sits under them"
+        );
+        let glyph_color = list
+            .0
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Glyphs { color, .. } => Some(*color),
+                _ => None,
+            })
+            .expect("glyphs still paint with a selection");
+        assert_eq!(
+            glyph_color, plain_glyph_color,
+            "the highlight never recolours the text"
+        );
+    }
+
+    #[test]
+    fn text_selection_cleared_paints_nothing() {
+        // Clearing the selection removes every rect, like the
+        // inspector highlight clearing its outline.
+        let mut tree = example_tree();
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| !b.glyphs.is_empty())
+            .expect("a text leaf");
+        let g = &leaf.glyphs[0];
+        tree.text_selection = Some(TextSelection {
+            anchor: (g.x, g.line_top + 1.0),
+            focus: (g.x + g.advance, g.line_top + 1.0),
+        });
+        let list = DisplayList::build(&tree);
+        assert!(
+            list.0.iter().any(|i| matches!(i, DisplayItem::SelectionRect { .. })),
+            "a selection paints rects"
+        );
+        tree.text_selection = None;
+        let list = DisplayList::build(&tree);
+        assert!(
+            !list.0.iter().any(|i| matches!(i, DisplayItem::SelectionRect { .. })),
+            "no selection paints nothing"
         );
     }
 

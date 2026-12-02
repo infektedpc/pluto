@@ -698,6 +698,16 @@ pub(crate) enum LayoutJob {
     /// highlight over from the old tree; a navigation clears
     /// it (`start_navigation_with_body` sends `None`).
     SetHighlight { id: Option<NodeId> },
+    /// Set or clear the document text selection (highlight
+    /// round): stored on the retained tree's `text_selection`
+    /// field, so the next display-list build paints the
+    /// selected runs purple. Same fire-and-forget contract as
+    /// `SetHighlight` above — the tab thread re-collects +
+    /// submits after sending this, a full rebuild carries it
+    /// over, and a navigation clears it.
+    SetTextSelection {
+        selection: Option<pluto_layout::TextSelection>,
+    },
 }
 
 /// One node's computed style + box, as the layout actor answers
@@ -1122,10 +1132,12 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     // document), so the outline must survive a
                     // relayout; a dead id draws nothing anyway.
                     let old_highlight = tree.as_ref().and_then(|t| t.highlight);
+                    let old_selection = tree.as_ref().and_then(|t| t.text_selection);
                     let old_tree = tree.take();
                     let mut new_tree =
                         build_full_tree(doc, viewport, &state, old_tree, &images, theme);
                     new_tree.highlight = old_highlight;
+                    new_tree.text_selection = old_selection;
                     if !offsets.is_empty() {
                         for (&id, &(x, y)) in &offsets {
                             new_tree.set_scroll_offset(id, x, y);
@@ -1365,8 +1377,10 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 // Stage 18 (M9 stage 3): and its DevTools
                 // highlight, like the `LayoutTree` job does.
                 let old_highlight = old_tree.as_ref().and_then(|t| t.highlight);
+                let old_selection = old_tree.as_ref().and_then(|t| t.text_selection);
                 let mut new_tree = build_full_tree(doc, viewport, &state, old_tree, &images, theme);
                 new_tree.highlight = old_highlight;
+                new_tree.text_selection = old_selection;
                 let geometry = geometry_of(&new_tree, id);
                 tree = Some(new_tree);
                 let _ = reply.send(geometry);
@@ -1466,6 +1480,16 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 // which survives on the tab).
                 if let Some(tree) = tree.as_mut() {
                     tree.highlight = id;
+                }
+            }
+            LayoutJob::SetTextSelection { selection } => {
+                // Text selection (highlight round): store the
+                // selection on the retained tree; the next
+                // display-list build paints it. Same no-reply
+                // contract as `SetHighlight` — the tab thread
+                // re-collects after sending this.
+                if let Some(tree) = tree.as_mut() {
+                    tree.text_selection = selection;
                 }
             }
         }
@@ -1852,6 +1876,13 @@ struct TabState {
     /// `SetHighlight` for the same node skips the re-collect +
     /// submit. Cleared on navigation with the actor's copy.
     devtools_highlight: Option<NodeId>,
+    /// The document text selection (highlight round): a mirror
+    /// of the actor's `LayoutTree.text_selection`, so a repeat
+    /// `SetTextSelection` for the same points skips the
+    /// re-collect + submit. Cleared on navigation with the
+    /// actor's copy — a stale point would highlight the wrong
+    /// text on the new page.
+    text_selection: Option<pluto_layout::TextSelection>,
     /// The DevTools live-CSS overrides for the current document
     /// (Stage 19, M9 stage 4): `node -> [(property, raw value
     /// string)]`, the source of truth — copied into the layout
@@ -2228,6 +2259,7 @@ impl TabState {
             images: ImageStore::new(),
             last_display: None,
             devtools_highlight: None,
+            text_selection: None,
             devtools_overrides: HashMap::new(),
             last_title: String::new(),
             document_epoch: None,
@@ -2752,38 +2784,55 @@ async fn tab_main(
 /// only the latest position per frame reaches the worker (Stage 8
 /// Rec 9) — a drag can queue dozens of moves between ticks, and
 /// only the last one matters for hover. Non-move commands found
-/// while draining are handled in order, right after.
+/// while draining are handled in order — but never ahead of the
+/// moves queued before them: a release handled before the drag
+/// moves that precede it would clear a text selection the drag
+/// was still forming (and could click a link the user was
+/// dragging across, since the release would see a
+/// still-collapsed selection). So each drained non-move command
+/// is preceded by the coalesced move queued before it.
 async fn handle_command(
     state: &mut TabState,
     events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
     cmd: BrowserToRenderer,
     commands: &mut tokio::sync::mpsc::Receiver<BrowserToRenderer>,
 ) -> bool {
-    let cmd = match cmd {
-        BrowserToRenderer::InputEvent(ev @ InputEvent::Pointer {
+    let BrowserToRenderer::InputEvent(
+        ev @ InputEvent::Pointer {
             kind: PointerKind::Move,
             ..
-        }) => {
-            let mut latest = BrowserToRenderer::InputEvent(ev);
-            loop {
-                match commands.try_recv() {
-                    Ok(other @ BrowserToRenderer::InputEvent(InputEvent::Pointer {
-                        kind: PointerKind::Move,
-                        ..
-                    })) => latest = other,
-                    Ok(other) => {
-                        if !handle_single_command(state, events, other).await {
-                            return false;
-                        }
-                    }
-                    Err(_) => break,
+        },
+    ) = cmd
+    else {
+        return handle_single_command(state, events, cmd).await;
+    };
+    let mut latest: Option<BrowserToRenderer> = Some(BrowserToRenderer::InputEvent(ev));
+    loop {
+        match commands.try_recv() {
+            Ok(other @ BrowserToRenderer::InputEvent(InputEvent::Pointer {
+                kind: PointerKind::Move,
+                ..
+            })) => latest = Some(other),
+            Ok(other) => {
+                // A non-move command queued after moves must not
+                // jump ahead of them: handle the coalesced move
+                // first, then the command, in queue order.
+                if let Some(mv) = latest.take()
+                    && !handle_single_command(state, events, mv).await
+                {
+                    return false;
+                }
+                if !handle_single_command(state, events, other).await {
+                    return false;
                 }
             }
-            latest
+            Err(_) => break,
         }
-        other => other,
-    };
-    handle_single_command(state, events, cmd).await
+    }
+    match latest.take() {
+        Some(mv) => handle_single_command(state, events, mv).await,
+        None => true,
+    }
 }
 
 /// Handle one shell command that is not a coalescible pointer
@@ -4631,6 +4680,13 @@ fn start_navigation_with_body(
     let _ = state
         .layout_tx
         .send(LayoutJob::SetHighlight { id: None });
+    // Text selection (highlight round): a navigation drops
+    // the old page's selection with its highlight — stale
+    // points would highlight the wrong text on the new page.
+    let _ = state
+        .layout_tx
+        .send(LayoutJob::SetTextSelection { selection: None });
+    state.text_selection = None;
     state.nav_replace = replace;
     state.pending_popstate = if traversal {
         Some(state_json.clone())
@@ -5917,6 +5973,27 @@ async fn submit(
 /// collect step does). Skipped entirely when no list has ever
 /// been submitted — there is no tree to collect from, and an
 /// empty list must never blank the page.
+/// Store a document text selection (highlight round) and
+/// re-collect + submit WITHOUT a layout pass — a selection is
+/// paint-only, like the DevTools highlight. A repeat ask for
+/// the same points skips the re-collect. A failed re-collect
+/// is already reported as a crash inside; the return is
+/// ignored like the highlight path's.
+async fn set_text_selection(
+    state: &mut TabState,
+    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
+    selection: Option<pluto_layout::TextSelection>,
+) {
+    if selection == state.text_selection {
+        return;
+    }
+    state.text_selection = selection;
+    let _ = state
+        .layout_tx
+        .send(LayoutJob::SetTextSelection { selection });
+    recollect_and_submit(state, events).await;
+}
+
 async fn recollect_and_submit(
     state: &mut TabState,
     events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
@@ -6803,9 +6880,10 @@ async fn handle_input(
             x,
             y,
             button,
+            buttons,
             ..
         } => match kind {
-            PointerKind::Move => handle_pointer_move(state, events, x, y).await,
+            PointerKind::Move => handle_pointer_move(state, events, x, y, buttons).await,
             PointerKind::Down => handle_pointer_down(state, events, x, y, button).await,
             PointerKind::Up => handle_pointer_up(state, events, x, y, button).await,
         },
@@ -7082,6 +7160,7 @@ async fn handle_pointer_move(
     events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
     x: f32,
     y: f32,
+    buttons: u16,
 ) {
     let target = hit_test(state, x, y).await;
     // Stage 25: the cursor shape is computed on EVERY move,
@@ -7093,6 +7172,21 @@ async fn handle_pointer_move(
     if kind != state.last_cursor_kind {
         state.last_cursor_kind = kind;
         let _ = events.send(RendererToBrowser::CursorChanged { kind }).await;
+    }
+    // Text selection drag (highlight round): while the left
+    // button is held and a selection is active, the focus
+    // follows the pointer and the list re-collects. Runs even
+    // when the hover chain is unchanged — dragging inside one
+    // element is the common case — and even when the pointer
+    // leaves every element (the focus clamps to the nearest
+    // text at paint time). A move to the same point skips the
+    // re-collect.
+    if buttons & 1 == 1
+        && let Some(mut selection) = state.text_selection
+        && selection.focus != (x, y)
+    {
+        selection.focus = (x, y);
+        set_text_selection(state, events, Some(selection)).await;
     }
     let Some(target) = target else {
         if !state.hovered.is_empty() {
@@ -7134,6 +7228,12 @@ async fn handle_pointer_down(
         js.note_user_activation();
     }
     let Some(target) = hit_test(state, x, y).await else {
+        // Text selection (highlight round): a left press on
+        // empty page clears any selection; other buttons leave
+        // it alone (a right-click must not drop the selection).
+        if button == Some(0) {
+            set_text_selection(state, events, None).await;
+        }
         return;
     };
     // Stage 13 Rec 3: a pointer press moves focus to the hit
@@ -7157,6 +7257,28 @@ async fn handle_pointer_down(
     reach |= pseudo_reach(state, "active");
     let dirty = restyle_dirty_set(state, &changed, reach);
     restyle(state, events, &dirty).await;
+    // Text selection (highlight round): a left press on text
+    // starts a drag selection (anchor = focus = press point);
+    // a press elsewhere clears any selection. A press inside
+    // a form control is left to the control's own caret
+    // selection — the document selection must not paint over
+    // an input's text.
+    if button == Some(0) {
+        let on_text = hit_glyph(state, x, y).await;
+        let in_control = state
+            .document
+            .as_ref()
+            .is_some_and(|doc| is_focusable(doc.dom(), target));
+        let selection = if on_text && !in_control {
+            Some(pluto_layout::TextSelection {
+                anchor: (x, y),
+                focus: (x, y),
+            })
+        } else {
+            None
+        };
+        set_text_selection(state, events, selection).await;
+    }
 }
 
 /// A pointer release: clear `:active`, then synthesise the click
@@ -7178,6 +7300,18 @@ async fn handle_pointer_up(
     }
     if button != Some(0) {
         return;
+    }
+    // Text selection (highlight round): a drag that selected
+    // text keeps the selection and swallows the click — a
+    // release over a link after selecting must not navigate
+    // away. A plain click (collapsed selection) clears the
+    // selection and clicks as before.
+    if let Some(selection) = state.text_selection {
+        if selection.anchor != selection.focus {
+            state.pointer_down_target.take();
+            return;
+        }
+        set_text_selection(state, events, None).await;
     }
     let Some(down) = state.pointer_down_target.take() else {
         return;
@@ -9038,6 +9172,232 @@ mod tests {
                 .await
                 .is_err(),
             "click on blank area must not navigate"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Send one pointer move with the left button held (a drag),
+    /// at page coordinates — `send_move` sends buttons 0, which
+    /// is a hover move, not a drag.
+    fn send_drag_move(cmd_tx: &pluto_ipc::CommandSender, x: f32, y: f32) {
+        cmd_tx
+            .send(BrowserToRenderer::InputEvent(InputEvent::Pointer {
+                kind: PointerKind::Move,
+                x,
+                y,
+                button: None,
+                buttons: 1,
+                modifiers: pluto_ipc::Modifiers::default(),
+                timestamp_ms: 0,
+                pointer_id: 0,
+            }))
+            .expect("worker takes the drag move");
+    }
+
+    /// Send a left press at page coordinates (down only — the
+    /// caller sends the moves and the release).
+    fn send_press(cmd_tx: &pluto_ipc::CommandSender, x: f32, y: f32) {
+        cmd_tx
+            .send(BrowserToRenderer::InputEvent(InputEvent::Pointer {
+                kind: PointerKind::Down,
+                x,
+                y,
+                button: Some(0),
+                buttons: 1,
+                modifiers: pluto_ipc::Modifiers::default(),
+                timestamp_ms: 0,
+                pointer_id: 0,
+            }))
+            .expect("worker takes the press");
+    }
+
+    /// Send a left release at page coordinates.
+    fn send_release(cmd_tx: &pluto_ipc::CommandSender, x: f32, y: f32) {
+        cmd_tx
+            .send(BrowserToRenderer::InputEvent(InputEvent::Pointer {
+                kind: PointerKind::Up,
+                x,
+                y,
+                button: Some(0),
+                buttons: 0,
+                modifiers: pluto_ipc::Modifiers::default(),
+                timestamp_ms: 0,
+                pointer_id: 0,
+            }))
+            .expect("worker takes the release");
+    }
+
+    /// Load the selection test page and return its first display
+    /// list: one paragraph of plain text, no links, so a drag
+    /// over it selects text and nothing navigates.
+    async fn load_selection_page(
+        cmd_tx: &pluto_ipc::CommandSender,
+        event_rx: &mut mpsc::Receiver<crate::Message>,
+        addr: std::net::SocketAddr,
+    ) -> DisplayList {
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+            })
+            .expect("worker takes the command");
+        assert!(matches!(
+            next_event(event_rx).await,
+            RendererToBrowser::DidCommit { .. }
+        ));
+        match next_event(event_rx).await {
+            RendererToBrowser::SubmitDisplayList { bytes, .. } => {
+                DisplayList::from_bytes(&bytes).expect("list bytes decode")
+            }
+            other => panic!("expected SubmitDisplayList, got {other:?}"),
+        }
+    }
+
+    /// The first glyphs item's glyph positions, in page
+    /// coordinates (the wire glyphs carry their origin, so the
+    /// baseline y is read straight off the list).
+    fn first_glyphs(list: &DisplayList) -> Vec<(f32, f32)> {
+        list.0
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Glyphs { glyphs, .. } => Some(
+                    glyphs
+                        .iter()
+                        .map(|g| (g.x, g.y))
+                        .collect::<Vec<(f32, f32)>>(),
+                ),
+                _ => None,
+            })
+            .expect("the page paints glyphs")
+    }
+
+    /// Text selection (highlight round): dragging across plain
+    /// text paints ext_purple #CF7DFF `SelectionRect`s under the
+    /// glyphs, the glyphs keep their colour, and the drag does
+    /// not navigate anywhere.
+    #[tokio::test]
+    async fn worker_drag_selects_text_and_highlights_purple() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_fixed_page(
+            listener,
+            "<!doctype html><html><head><title>sel</title></head><body><p>Hello world, this is a test.</p></body></html>",
+        ));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let first = load_selection_page(&cmd_tx, &mut event_rx, addr).await;
+        let glyphs = first_glyphs(&first);
+        assert!(glyphs.len() >= 5, "enough glyphs to drag across");
+        let plain_color = first
+            .0
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Glyphs { color, .. } => Some(*color),
+                _ => None,
+            })
+            .expect("glyph colour to compare against");
+        // The glyph y is its baseline; a few px above it is
+        // inside the line box for the default 16px text.
+        let y = glyphs[0].1 - 4.0;
+        send_press(&cmd_tx, glyphs[0].0, y);
+        send_drag_move(&cmd_tx, glyphs[4].0 + 6.0, y);
+        send_release(&cmd_tx, glyphs[4].0 + 6.0, y);
+        // The press, the drag and the release each re-collect;
+        // take submits until one carries the highlight (a drag
+        // that navigated would surface as DidCommit instead).
+        let highlighted = loop {
+            match next_event(&mut event_rx).await {
+                RendererToBrowser::SubmitDisplayList { bytes, .. } => {
+                    let list = DisplayList::from_bytes(&bytes).expect("list bytes decode");
+                    if list
+                        .0
+                        .iter()
+                        .any(|i| matches!(i, DisplayItem::SelectionRect { .. }))
+                    {
+                        break list;
+                    }
+                }
+                RendererToBrowser::DidCommit { .. } => {
+                    panic!("a text drag must not navigate")
+                }
+                _ => continue,
+            }
+        };
+        let sels: Vec<&DisplayItem> = highlighted
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::SelectionRect { .. }))
+            .collect();
+        assert!(!sels.is_empty(), "the drag paints a highlight");
+        for item in &sels {
+            match item {
+                DisplayItem::SelectionRect { x, width, color, .. } => {
+                    assert_eq!(*color, pluto_paint::TEXT_SELECTION_COLOR);
+                    assert!(
+                        *x <= glyphs[0].0 + 0.5 && x + width >= glyphs[4].0,
+                        "highlight spans the dragged glyphs, got x {x} w {width}"
+                    );
+                }
+                other => panic!("expected SelectionRect, got {other:?}"),
+            }
+        }
+        let glyph_color = highlighted
+            .0
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Glyphs { color, .. } => Some(*color),
+                _ => None,
+            })
+            .expect("glyphs still paint");
+        assert_eq!(
+            glyph_color, plain_color,
+            "the highlight never recolours the text"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Text selection (highlight round): a plain click on text —
+    /// press and release with no drag — leaves no highlight
+    /// behind. The release clears the collapsed selection and
+    /// re-collects, so the next submit is the one to check.
+    #[tokio::test]
+    async fn worker_plain_click_on_text_leaves_no_selection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_fixed_page(
+            listener,
+            "<!doctype html><html><head><title>sel</title></head><body><p>Hello world, this is a test.</p></body></html>",
+        ));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let first = load_selection_page(&cmd_tx, &mut event_rx, addr).await;
+        let glyphs = first_glyphs(&first);
+        let y = glyphs[0].1 - 4.0;
+        send_click(&cmd_tx, glyphs[0].0, y);
+        let list = loop {
+            match next_event(&mut event_rx).await {
+                RendererToBrowser::SubmitDisplayList { bytes, .. } => {
+                    break DisplayList::from_bytes(&bytes).expect("list bytes decode");
+                }
+                RendererToBrowser::DidCommit { .. } => {
+                    panic!("a plain click must not navigate")
+                }
+                _ => continue,
+            }
+        };
+        assert!(
+            !list
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::SelectionRect { .. })),
+            "a click with no drag paints no highlight"
         );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)

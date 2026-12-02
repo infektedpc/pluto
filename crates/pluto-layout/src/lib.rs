@@ -2217,6 +2217,11 @@ pub struct LayoutTree {
     /// worker sends `SetHighlight { None }` at navigation
     /// start, and a dead id draws nothing anyway).
     pub highlight: Option<DomId>,
+    /// The document text selection (highlight round): the
+    /// anchor/focus points paint as purple runs behind the
+    /// selected glyphs (see [`LayoutTree::selection_highlight_rects`]).
+    /// Same paint-only contract as `highlight` above.
+    pub text_selection: Option<TextSelection>,
     /// Scroll-derived sticky offsets (M6 Phase 3, Rec 3), keyed by
     /// taffy node: `(dx, dy)` added to the sticky subtree's boxes
     /// when they are re-collected. Recomputed from scratch on every
@@ -2236,6 +2241,23 @@ pub struct LayoutTree {
     /// like any other style change. The retained `node_styles`
     /// stay underlying — overrides never persist there.
     pub animation_overrides: Vec<(DomId, Vec<(String, animation::AnimatedValue)>)>,
+}
+
+/// A document text selection (highlight round): the drag
+/// anchor and the current focus, in page coordinates (the
+/// shell's pointer coords, scroll included). `Some(sel)`
+/// paints the selected runs purple in the next display list,
+/// `None` (the default) paints nothing extra. Paint-only —
+/// it never shifts layout, and it is never readable by page
+/// JS. A full rebuild carries it over from the old tree (the
+/// points re-resolve against the new layout); a navigation
+/// clears it (the worker sends `SetTextSelection { None }` at
+/// navigation start, and a stale point would highlight the
+/// wrong text on the new page).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextSelection {
+    pub anchor: (f32, f32),
+    pub focus: (f32, f32),
 }
 
 /// The outcome of a detailed hit-test (Stage 25): which DOM
@@ -2269,6 +2291,7 @@ impl LayoutTree {
             theme: Theme::Light,
             viewport_scroll: (0.0, 0.0),
             highlight: None,
+            text_selection: None,
             sticky_offsets: HashMap::new(),
             loaded_font_hashes: HashSet::new(),
             animation_overrides: Vec::new(),
@@ -2531,6 +2554,7 @@ impl LayoutTree {
             theme,
             viewport_scroll: (0.0, 0.0),
             highlight: None,
+            text_selection: None,
             sticky_offsets: HashMap::new(),
             loaded_font_hashes: HashSet::new(),
             animation_overrides: Vec::new(),
@@ -4256,6 +4280,221 @@ impl LayoutTree {
         let g = best?;
         let right = next_x.unwrap_or(leaf.x + leaf.width);
         if lx < right { Some(g.dom) } else { None }
+    }
+
+    /// A leaf's glyphs in reading order (line top, then x) —
+    /// the order the shape pass emits them in, re-sorted
+    /// defensively so a boundary index means the same thing
+    /// wherever it is computed.
+    fn reading_order_glyphs(leaf: &LayoutBox) -> Vec<&ShapedGlyph> {
+        let mut glyphs: Vec<&ShapedGlyph> = leaf.glyphs.iter().collect();
+        glyphs.sort_by(|a, b| {
+            (a.line_top, a.x)
+                .partial_cmp(&(b.line_top, b.x))
+                .unwrap_or(Ordering::Equal)
+        });
+        glyphs
+    }
+
+    /// The glyph boundary under a page point: (leaf box index,
+    /// boundary index into that leaf's reading-order glyphs).
+    /// A boundary is a caret position: boundary k sits before
+    /// glyph k, and k == glyphs.len() is after the last glyph.
+    /// Inside a line the boundary is the count of that line's
+    /// glyphs whose midpoint is at or left of the point — the
+    /// usual caret rule, so pressing a glyph's left half puts
+    /// the caret before it and its right half after it. The
+    /// point is mapped into layout space through the leaf's
+    /// page transform, like `hit_test_detail` (a
+    /// viewport-fixed box is tested in viewport coords).
+    ///
+    /// Total: a point outside every line clamps to the
+    /// nearest line of the nearest leaf — a drag that runs
+    /// past the text's edge still selects to the end instead
+    /// of dropping the selection mid-drag. `None` only when
+    /// the tree holds no text at all.
+    fn glyph_boundary_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let transforms = self.page_transforms();
+        // The boundary inside one line at layout-space x: the
+        // count of the line's glyphs whose midpoint is at or
+        // left of the point (clamps to the line's ends).
+        let line_boundary = |glyphs: &[&ShapedGlyph], lx: f32| -> usize {
+            glyphs
+                .iter()
+                .take_while(|g| g.x + g.advance * 0.5 <= lx)
+                .count()
+        };
+        // Pass 1 — exact: the point is on a line of a leaf
+        // whose box contains it.
+        for (i, leaf) in self.boxes.iter().enumerate() {
+            if leaf.glyphs.is_empty() {
+                continue;
+            }
+            let (px, py) = if leaf.is_viewport_fixed {
+                (x - self.viewport_scroll.0, y - self.viewport_scroll.1)
+            } else {
+                (x, y)
+            };
+            let Some(inv) = transforms[i].invert() else {
+                continue;
+            };
+            let (lx, ly) = inv.apply(px, py);
+            if !(lx >= leaf.x
+                && lx < leaf.x + leaf.width
+                && ly >= leaf.y
+                && ly < leaf.y + leaf.height)
+            {
+                continue;
+            }
+            let Some(text) = leaf.text.as_ref() else {
+                continue;
+            };
+            let glyphs = Self::reading_order_glyphs(leaf);
+            let line_height = text.line_height;
+            let mut start = 0;
+            while start < glyphs.len() {
+                let top = glyphs[start].line_top;
+                let mut end = start + 1;
+                while end < glyphs.len() && glyphs[end].line_top == top {
+                    end += 1;
+                }
+                if ly >= top && ly < top + line_height {
+                    return Some((i, start + line_boundary(&glyphs[start..end], lx)));
+                }
+                start = end;
+            }
+        }
+        // Pass 2 — clamp: the nearest line anywhere (a drag
+        // that runs past the text's edge still selects to the
+        // end instead of dropping the selection mid-drag).
+        // Nearest by vertical distance to the line's interval,
+        // ties broken by horizontal distance to the line span.
+        let mut best: Option<(usize, usize, f32, f32, f32)> = None;
+        for (i, leaf) in self.boxes.iter().enumerate() {
+            if leaf.glyphs.is_empty() {
+                continue;
+            }
+            let (px, py) = if leaf.is_viewport_fixed {
+                (x - self.viewport_scroll.0, y - self.viewport_scroll.1)
+            } else {
+                (x, y)
+            };
+            let Some(inv) = transforms[i].invert() else {
+                continue;
+            };
+            let (lx, ly) = inv.apply(px, py);
+            let Some(text) = leaf.text.as_ref() else {
+                continue;
+            };
+            let glyphs = Self::reading_order_glyphs(leaf);
+            let line_height = text.line_height;
+            let mut start = 0;
+            while start < glyphs.len() {
+                let top = glyphs[start].line_top;
+                let mut end = start + 1;
+                while end < glyphs.len() && glyphs[end].line_top == top {
+                    end += 1;
+                }
+                let vertical = if ly < top {
+                    top - ly
+                } else if ly >= top + line_height {
+                    ly - (top + line_height)
+                } else {
+                    0.0
+                };
+                let last = glyphs[end - 1];
+                let horizontal = if lx < glyphs[start].x {
+                    glyphs[start].x - lx
+                } else if lx > last.x + last.advance {
+                    lx - (last.x + last.advance)
+                } else {
+                    0.0
+                };
+                let closer = match best {
+                    None => true,
+                    Some((_, _, bv, bh, _)) => {
+                        vertical < bv || (vertical == bv && horizontal < bh)
+                    }
+                };
+                if closer {
+                    best = Some((i, start, vertical, horizontal, lx));
+                }
+                start = end;
+            }
+        }
+        let (i, start, _, _, lx) = best?;
+        let leaf = &self.boxes[i];
+        let glyphs = Self::reading_order_glyphs(leaf);
+        let top = glyphs[start].line_top;
+        let mut end = start + 1;
+        while end < glyphs.len() && glyphs[end].line_top == top {
+            end += 1;
+        }
+        Some((i, start + line_boundary(&glyphs[start..end], lx)))
+    }
+
+    /// Highlight rects for the tree's `text_selection`: one
+    /// rect per selected line run, as (leaf box index, [x, y,
+    /// w, h]) in layout coordinates — the space the display
+    /// list's glyph items live in, so a rect emitted just
+    /// before its leaf's glyphs paints exactly under them.
+    /// Empty when there is no selection, it is collapsed, or
+    /// the tree holds no text.
+    pub fn selection_highlight_rects(&self) -> Vec<(usize, [f32; 4])> {
+        let Some(sel) = self.text_selection else {
+            return Vec::new();
+        };
+        let Some(a) = self.glyph_boundary_at(sel.anchor.0, sel.anchor.1) else {
+            return Vec::new();
+        };
+        let Some(b) = self.glyph_boundary_at(sel.focus.0, sel.focus.1) else {
+            return Vec::new();
+        };
+        let (start, end) = if (a.0, a.1) <= (b.0, b.1) { (a, b) } else { (b, a) };
+        if start == end {
+            return Vec::new();
+        }
+        let mut out: Vec<(usize, [f32; 4])> = Vec::new();
+        for leaf_idx in start.0..=end.0 {
+            let leaf = &self.boxes[leaf_idx];
+            if leaf.glyphs.is_empty() {
+                continue;
+            }
+            let from = if leaf_idx == start.0 { start.1 } else { 0 };
+            let to = if leaf_idx == end.0 {
+                end.1
+            } else {
+                leaf.glyphs.len()
+            };
+            if from >= to {
+                continue;
+            }
+            let glyphs = Self::reading_order_glyphs(leaf);
+            let line_height = leaf.text.as_ref().map(|t| t.line_height).unwrap_or(0.0);
+            let covered = &glyphs[from..to];
+            let mut i = 0;
+            while i < covered.len() {
+                let top = covered[i].line_top;
+                let mut j = i;
+                while j < covered.len() && covered[j].line_top == top {
+                    j += 1;
+                }
+                let run = &covered[i..j];
+                let first = run.first().expect("non-empty run");
+                let last = run.last().expect("non-empty run");
+                out.push((
+                    leaf_idx,
+                    [
+                        first.x,
+                        top,
+                        last.x + last.advance - first.x,
+                        line_height,
+                    ],
+                ));
+                i = j;
+            }
+        }
+        out
     }
 
     /// Whether `dom` is a strict descendant of `ancestor` in the
@@ -17071,5 +17310,167 @@ mod tests {
                 right
             );
         }
+    }
+
+    /// The first text leaf's glyphs in reading order (line top,
+    /// then x), with its line height.
+    fn first_leaf_glyphs(tree: &LayoutTree) -> (Vec<ShapedGlyph>, f32) {
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| !b.glyphs.is_empty())
+            .expect("a text leaf");
+        let mut glyphs = leaf.glyphs.clone();
+        glyphs.sort_by(|a, b| {
+            (a.line_top, a.x)
+                .partial_cmp(&(b.line_top, b.x))
+                .unwrap_or(Ordering::Equal)
+        });
+        let line_height = leaf.text.as_ref().map(|t| t.line_height).unwrap_or(0.0);
+        (glyphs, line_height)
+    }
+
+    fn selection_tree() -> LayoutTree {
+        let dom = parse_html(
+            r#"<!doctype html><html><head><style>body { margin: 0; }</style></head><body><p>Hello world, this is a test.</p></body></html>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds")
+    }
+
+    #[test]
+    fn text_selection_partial_line_yields_one_rect() {
+        // Text selection (highlight round): a drag across part of
+        // one line yields exactly one rect, from the first covered
+        // glyph's left edge to the last covered glyph's right
+        // edge, one line high.
+        let mut tree = selection_tree();
+        let (glyphs, line_height) = first_leaf_glyphs(&tree);
+        assert!(glyphs.len() >= 6, "enough glyphs to select across");
+        let anchor = (glyphs[1].x, glyphs[1].line_top + 1.0);
+        let focus = (
+            glyphs[5].x + glyphs[5].advance,
+            glyphs[5].line_top + 1.0,
+        );
+        tree.text_selection = Some(TextSelection { anchor, focus });
+        let rects = tree.selection_highlight_rects();
+        assert_eq!(rects.len(), 1, "one line run, got {rects:?}");
+        let (_, r) = rects[0];
+        assert!((r[0] - glyphs[1].x).abs() < 0.5, "rect starts at glyph 1, got {}", r[0]);
+        assert!(
+            (r[0] + r[2] - (glyphs[5].x + glyphs[5].advance)).abs() < 0.5,
+            "rect ends at glyph 5's right edge, got {}",
+            r[0] + r[2]
+        );
+        assert!((r[1] - glyphs[1].line_top).abs() < 0.5, "rect sits on the line");
+        assert!((r[3] - line_height).abs() < 0.5, "rect is one line high");
+    }
+
+    #[test]
+    fn text_selection_reversed_anchor_focus_same_rects() {
+        // Dragging right-to-left selects the same text as
+        // left-to-right: the ends are ordered before resolving.
+        let mut tree = selection_tree();
+        let (glyphs, _) = first_leaf_glyphs(&tree);
+        let a = (glyphs[1].x, glyphs[1].line_top + 1.0);
+        let b = (
+            glyphs[5].x + glyphs[5].advance,
+            glyphs[5].line_top + 1.0,
+        );
+        tree.text_selection = Some(TextSelection { anchor: a, focus: b });
+        let forward = tree.selection_highlight_rects();
+        tree.text_selection = Some(TextSelection { anchor: b, focus: a });
+        let backward = tree.selection_highlight_rects();
+        assert_eq!(forward, backward, "direction must not matter");
+    }
+
+    #[test]
+    fn text_selection_collapsed_and_off_text_are_empty() {
+        // A collapsed selection (a plain click) highlights
+        // nothing, and a selection whose ends are nowhere near
+        // text highlights nothing either.
+        let mut tree = selection_tree();
+        let (glyphs, _) = first_leaf_glyphs(&tree);
+        let on_text = (glyphs[2].x, glyphs[2].line_top + 1.0);
+        tree.text_selection = Some(TextSelection { anchor: on_text, focus: on_text });
+        assert!(
+            tree.selection_highlight_rects().is_empty(),
+            "collapsed selection paints nothing"
+        );
+        tree.text_selection = Some(TextSelection {
+            anchor: (790.0, 590.0),
+            focus: (795.0, 590.0),
+        });
+        assert!(
+            tree.selection_highlight_rects().is_empty(),
+            "off-text selection paints nothing"
+        );
+        tree.text_selection = None;
+        assert!(
+            tree.selection_highlight_rects().is_empty(),
+            "no selection paints nothing"
+        );
+    }
+
+    #[test]
+    fn text_selection_across_lines_and_leaves() {
+        // A drag across a line break yields one rect per line,
+        // and a drag across two paragraphs yields rects in both
+        // leaves.
+        let dom = parse_html(
+            r#"<!doctype html><html><head></head><body><p>Hello world, this is a longer test sentence.</p><p>Second paragraph here.</p></body></html>"#,
+        );
+        let sheet = Stylesheet::parse("body { margin: 0; } p { width: 120px; }");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let leaves: Vec<&LayoutBox> = tree
+            .boxes
+            .iter()
+            .filter(|b| !b.glyphs.is_empty())
+            .collect();
+        assert!(leaves.len() >= 2, "two text leaves, got {}", leaves.len());
+        let mut first: Vec<ShapedGlyph> = leaves[0].glyphs.clone();
+        first.sort_by(|a, b| {
+            (a.line_top, a.x)
+                .partial_cmp(&(b.line_top, b.x))
+                .unwrap_or(Ordering::Equal)
+        });
+        let mut second: Vec<ShapedGlyph> = leaves[1].glyphs.clone();
+        second.sort_by(|a, b| {
+            (a.line_top, a.x)
+                .partial_cmp(&(b.line_top, b.x))
+                .unwrap_or(Ordering::Equal)
+        });
+        let mut first_tops: Vec<f32> = first.iter().map(|g| g.line_top).collect();
+        first_tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        first_tops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert!(
+            first_tops.len() >= 2,
+            "first paragraph wraps, got {} lines",
+            first_tops.len()
+        );
+        tree.text_selection = Some(TextSelection {
+            anchor: (first[0].x, first[0].line_top + 1.0),
+            focus: (
+                second[second.len() - 1].x + second[second.len() - 1].advance,
+                second[second.len() - 1].line_top + 1.0,
+            ),
+        });
+        let rects = tree.selection_highlight_rects();
+        let mut tops: Vec<f32> = rects.iter().map(|(_, r)| r[1]).collect();
+        tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        tops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert!(
+            tops.len() >= 3,
+            "rects span the wrapped lines plus the second paragraph, got {} lines",
+            tops.len()
+        );
+        let leaf_ids: Vec<usize> = rects.iter().map(|(i, _)| *i).collect();
+        assert!(
+            leaf_ids.contains(&tree.boxes.iter().position(|b| std::ptr::eq(b, leaves[0])).unwrap())
+                && leaf_ids
+                    .contains(&tree.boxes.iter().position(|b| std::ptr::eq(b, leaves[1])).unwrap()),
+            "rects in both leaves, got {leaf_ids:?}"
+        );
     }
 }
