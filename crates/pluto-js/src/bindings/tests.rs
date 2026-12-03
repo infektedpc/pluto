@@ -245,6 +245,242 @@ fn element_query_selector_is_scoped() {
     assert_eq!(read_str(&mut tab, "__r"), "3|three|");
 }
 
+// ---------------------------------------------------------------- Round 2
+// (record 87): index-seeded + cached querySelector(All).
+
+/// A doc with nested structure, duplicate classes, and an element
+/// that moves — the seeded/cached paths must agree with the walk
+/// on every selector shape.
+const QUERY_DOC: &str = r#"<!doctype html><html><body>
+<main id="main"><section class="card featured"><h2>one</h2><p class="body">a</p></section>
+<section class="card"><h2>two</h2><p class="body">b</p></section></main>
+<aside><p class="body">c</p><a href="/x" class="body">d</a></aside>
+</body></html>"#;
+
+fn query_tab() -> TabJs {
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html(QUERY_DOC)));
+    tab
+}
+
+#[test]
+fn query_selector_seeded_results_match() {
+    let mut tab = query_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = [
+           document.querySelector('#main').tagName,
+           document.querySelectorAll('.card').length,
+           document.querySelectorAll('.body').length,
+           document.querySelector('main .body').textContent,
+           document.querySelectorAll('section.card').length,
+           document.querySelectorAll('section, aside').length,
+           document.querySelectorAll('p.body, a.body').length,
+           document.querySelectorAll('[href]').length,
+           document.querySelector('p:first-child').textContent,
+           document.querySelectorAll('aside .body').length,
+           document.getElementById('main').querySelectorAll('.body').length,
+         ].join('|');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "MAIN|2|4|a|2|3|4|1|c|2|2"
+    );
+}
+
+#[test]
+fn query_selector_in_template_content_finds_unindexed_nodes() {
+    // Regression: `t.content.querySelector('b')` seeded to an
+    // empty set (template contents are never indexed) instead of
+    // falling back to the walk, so it returned null. The same
+    // applies to querySelector(All) on a detached subtree.
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html(
+        "<!doctype html><html><body>\
+         <template id=\"t\"><p class=\"in\">Hello <b>world</b></p></template>\
+         <div id=\"out\"></div></body></html>",
+    )));
+    run(
+        &mut tab,
+        "const t = document.querySelector('template'); \
+         globalThis.__r = [t.content.querySelector('b').textContent, \
+         t.content.querySelectorAll('.in').length, \
+         t.content.querySelectorAll('p').length].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "world|1|1");
+    // A detached subtree built by JS queries by walk too.
+    run(
+        &mut tab,
+        "const d = document.createElement('div'); \
+         d.innerHTML = '<span class=\"x\">hi</span>'; \
+         globalThis.__r = d.querySelector('.x').textContent;",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "hi");
+}
+
+#[test]
+fn query_selector_cache_invalidates_on_mutation() {
+    let mut tab = query_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = [
+           document.querySelectorAll('.card').length,
+           document.querySelectorAll('.card').length,
+         ].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "2|2");
+    // A class change moves an element between result sets: the
+    // second query must see it, not the cached set.
+    run(
+        &mut tab,
+        "document.querySelector('aside').className = 'card'; \
+         globalThis.__r = document.querySelectorAll('.card').length;",
+    );
+    assert_eq!(read_num(&mut tab, "__r"), 3.0);
+    // Removing an element drops it from the results.
+    run(
+        &mut tab,
+        "document.body.removeChild(document.querySelector('aside')); \
+         globalThis.__r = [document.querySelectorAll('.card').length, document.querySelector('aside')].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "2|");
+    // Appending a new match adds it — and getElementById finds it
+    // without a walk.
+    run(
+        &mut tab,
+        "const d = document.createElement('div'); d.id = 'fresh'; d.className = 'card'; \
+         document.body.appendChild(d); \
+         globalThis.__r = [document.querySelectorAll('.card').length, document.getElementById('fresh').tagName].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "3|DIV");
+    // An id change moves the getElementById answer.
+    run(
+        &mut tab,
+        "document.getElementById('fresh').id = 'moved'; \
+         globalThis.__r = [document.getElementById('fresh'), document.getElementById('moved').tagName].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "|DIV");
+}
+
+/// Round 2 (record 87) lookup benchmark: same fixed ~2k-element
+/// document as the parse bench, timed through the `TestHost`
+/// (`DomHost` trait) so the numbers cover the seeded + cached
+/// paths. Prints medians; asserts only that the answers are right
+/// (timing is a measurement, not a contract).
+#[test]
+fn query_selector_lookup_reports_timing() {
+    let mut html = String::from("<!DOCTYPE html><html><head><title>bench</title></head><body><main id=\"main\">");
+    for i in 0..2000 {
+        if i % 10 == 0 {
+            html.push_str(&format!(
+                "<section id=\"sec-{i}\" class=\"card featured\"><h2>S{i}</h2><p class=\"body\">T{i}</p></section>"
+            ));
+        } else {
+            html.push_str(&format!(
+                "<div class=\"item\" data-n=\"{i}\"><span class=\"label\">Item {i}</span></div>"
+            ));
+        }
+    }
+    html.push_str("</main></body></html>");
+    let host = TestHost::from_html(&html);
+    let root = host.dom.root().unwrap();
+    // Correctness first: the seeded paths must agree with the walk.
+    assert_eq!(host.query_selector_all(root, ".item").len(), 1800);
+    assert_eq!(host.query_selector_all(root, ".card").len(), 200);
+    assert!(host.query_selector(root, "#sec-1500").is_some());
+    assert_eq!(host.get_element_by_id("sec-1990").map(|k| host.dom.tag(k)), Some(Some("section")));
+    assert_eq!(host.query_selector_all(root, "main .body").len(), 200);
+    assert_eq!(host.query_selector_all(root, "[data-n]").len(), 1800);
+
+    // Repeat-query timing on one host (cache hits after the first
+    // call); first-call timing on a fresh host per run (no cache).
+    let time_repeat = |f: &dyn Fn(&TestHost) -> usize| -> f64 {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let n = f(&host);
+            assert!(n > 0);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        times[2]
+    };
+    let time_first = |sel: &str| -> f64 {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let h = TestHost::from_html(&html);
+            let r = h.dom.root().unwrap();
+            let start = std::time::Instant::now();
+            let n = h.query_selector_all(r, sel).len();
+            assert!(n > 0);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        times[2]
+    };
+    // Cold: a fresh host per call (no cache, seeding only).
+    let cold_by_id = {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let h = TestHost::from_html(&html);
+            let start = std::time::Instant::now();
+            let n = h.get_element_by_id("sec-1990").is_some() as usize;
+            assert_eq!(n, 1);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        times[2]
+    };
+    let first_class = time_first(".card");
+    let first_broad = time_first(".item");
+    let repeat_broad = time_repeat(&|h| h.query_selector_all(root, ".item").len());
+    let repeat_id = time_repeat(&|h| h.query_selector(root, "#sec-1500").is_some() as usize);
+    let first_descendant = time_first("main .body");
+    // Before-numbers, same binary: the old algorithms — a
+    // full-tree DFS for getElementById, and the pre-Round-2
+    // querySelectorAll (parse + full walk + full match, seeding
+    // forced off) for '.card' — timed on the same document.
+    let old_by_id = {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let r = host.dom.root().unwrap();
+            let mut stack = vec![r];
+            let mut found = false;
+            while let Some(node) = stack.pop() {
+                if host.dom.attr(node, "id") == Some("sec-1990") {
+                    found = true;
+                    break;
+                }
+                stack.extend(host.dom.children(node).iter().rev());
+            }
+            assert!(found);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        times[2]
+    };
+    let old_walk_card = {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let host = TestHost::from_html(&html);
+            let r = host.dom.root().unwrap();
+            let start = std::time::Instant::now();
+            let n = host.query_selector_all_unseeded(r, ".card").len();
+            assert_eq!(n, 200);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        times[2]
+    };
+    eprintln!(
+        "[pluto round2 lookup-bench] getElementById old-walk {old_by_id:.3}ms vs index cold {cold_by_id:.3}ms; \
+         querySelectorAll('.card') old-walk {old_walk_card:.3}ms vs seeded first {first_class:.3}ms; '.item' first {first_broad:.3}ms \
+         repeat {repeat_broad:.3}ms; querySelector('#sec-1500') repeat {repeat_id:.3}ms; \
+         'main .body' first {first_descendant:.3}ms"
+    );
+}
+
 #[test]
 fn create_element_and_append() {
     let mut tab = test_tab();
@@ -3256,4 +3492,121 @@ fn location_search_pathname_setters_navigate() {
     let (mut tab, log) = test_tab_with_log();
     run(&mut tab, "location.search = '';");
     assert!(log.lock().unwrap().navigation_requests.is_empty());
+}
+
+/// Round 3 (record 88): host-boundary benchmark. Times the JS→Rust
+/// DOM crossing itself — a tight JS loop over one binding call — so a
+/// boundary change can be measured instead of guessed. Pure-JS loop
+/// first (engine-only floor), then the three hottest crossings:
+/// `getElementById` (index lookup + wrapper cache hit),
+/// `getAttribute` (string out of the host), and `textContent`
+/// (string out of the host). Timings print to stderr (visible with
+/// `--nocapture`); the test asserts only correctness + generous
+/// completion bounds, so it stays green on slow CI runners.
+#[test]
+fn host_boundary_benchmark_reports_timing() {
+    use std::time::Instant;
+    // Pure JS: the engine-only floor for a 100k-iteration loop.
+    let mut tab = test_tab();
+    let start = Instant::now();
+    run(
+        &mut tab,
+        "let acc = 0; for (let i = 0; i < 100000; i++) { acc += i; } globalThis.__acc = acc;",
+    );
+    let pure_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(read_num(&mut tab, "__acc"), 4999950000.0);
+
+    // getElementById: full crossing, wrapper identity-cache hit.
+    let mut tab = test_tab();
+    let start = Instant::now();
+    run(
+        &mut tab,
+        "let el = null; for (let i = 0; i < 100000; i++) { el = document.getElementById('para'); } globalThis.__el = el;",
+    );
+    let by_id_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(read_str(&mut tab, "__el.textContent"), "Hello");
+    assert!(read_bool(&mut tab, "__el === document.getElementById('para')"));
+
+    // getAttribute: string crossing out of the host.
+    let mut tab = test_tab();
+    let start = Instant::now();
+    run(
+        &mut tab,
+        "const el = document.getElementById('para'); let n = 0; for (let i = 0; i < 100000; i++) { if (el.getAttribute('id') === 'para') n++; } globalThis.__n = n;",
+    );
+    let attr_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(read_num(&mut tab, "__n"), 100000.0);
+
+    // textContent: string crossing out of the host.
+    let mut tab = test_tab();
+    let start = Instant::now();
+    run(
+        &mut tab,
+        "const el = document.getElementById('para'); let n = 0; for (let i = 0; i < 100000; i++) { if (el.textContent === 'Hello') n++; } globalThis.__n = n;",
+    );
+    let text_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(read_num(&mut tab, "__n"), 100000.0);
+
+    // Probes to attribute the getElementById cost: `document.body`
+    // (getter + cached wrap, no string arg, no index lookup),
+    // `tagName` (getter, string out, no wrap at all), and a hoisted
+    // `getElementById` (method lookup once, `.call` per iteration).
+    let mut tab = test_tab();
+    let start = Instant::now();
+    run(
+        &mut tab,
+        "let b = null; for (let i = 0; i < 100000; i++) { b = document.body; } globalThis.__b = b;",
+    );
+    let body_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(read_str(&mut tab, "__b.tagName"), "BODY");
+
+    let mut tab = test_tab();
+    let start = Instant::now();
+    run(
+        &mut tab,
+        "const el = document.getElementById('para'); let n = 0; for (let i = 0; i < 100000; i++) { if (el.tagName === 'P') n++; } globalThis.__n = n;",
+    );
+    let tag_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(read_num(&mut tab, "__n"), 100000.0);
+
+    let mut tab = test_tab();
+    let start = Instant::now();
+    run(
+        &mut tab,
+        "const f = document.getElementById; let el = null; for (let i = 0; i < 100000; i++) { el = f.call(document, 'para'); } globalThis.__el = el;",
+    );
+    let hoisted_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(read_str(&mut tab, "__el.textContent"), "Hello");
+
+    eprintln!(
+        "[pluto host-bench] pure-JS 100k loop: {pure_ms:.1}ms; getElementById x100k: {by_id_ms:.1}ms ({:.0}ns/call over pure); getAttribute x100k: {attr_ms:.1}ms; textContent x100k: {text_ms:.1}ms; document.body x100k: {body_ms:.1}ms; tagName x100k: {tag_ms:.1}ms; hoisted getElementById x100k: {hoisted_ms:.1}ms",
+        (by_id_ms - pure_ms) * 10.0,
+    );
+
+    // JS-side calibration for the wrapper-lookup cost: the cached
+    // `wrap_node` path used to go through `Map.prototype.get` via a
+    // JS call (`map_get`); it now reads the wrappers object with a
+    // single property get (Round 3, record 88). These two probes
+    // are the calibration that motivated the switch: in JS the two
+    // reads cost the same, so the gap was the Rust-side call
+    // machinery around `Map.prototype.get`, not the Map itself.
+    let mut tab = test_tab();
+    let start = Instant::now();
+    run(
+        &mut tab,
+        "const m = new Map(); m.set(1, {x: 1}); let v = null; for (let i = 0; i < 100000; i++) { v = m.get(1); } globalThis.__v = v.x;",
+    );
+    let map_get_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(read_num(&mut tab, "__v"), 1.0);
+    let mut tab = test_tab();
+    let start = Instant::now();
+    run(
+        &mut tab,
+        "const o = { '1': {x: 1} }; let v = null; for (let i = 0; i < 100000; i++) { v = o[1]; } globalThis.__v = v.x;",
+    );
+    let obj_get_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(read_num(&mut tab, "__v"), 1.0);
+    eprintln!(
+        "[pluto host-bench] JS Map.get x100k: {map_get_ms:.1}ms; JS obj[1] x100k: {obj_get_ms:.1}ms",
+    );
 }

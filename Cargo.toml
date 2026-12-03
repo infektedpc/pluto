@@ -204,24 +204,28 @@ features = ["wgpu", "tokio", "wayland", "x11"]
 # Stage 12 Rec 2: QuickJS's C core must not run at -O0 in dev
 # builds (what Joel actually runs with `cargo run`). Cargo sets
 # OPT_LEVEL from the profile and rquickjs-sys's build script (plain
-# `cc::Build`) follows it, so `opt-level = "s"` compiles the C
-# with -Os in BOTH profiles without touching Rust codegen
-# anywhere else. LTO is NOT shipped: Cargo forbids `lto` in a
-# per-package profile (verified: "`lto` may not be specified in a
-# `package` profile"), a workspace-wide `[profile.release] lto`
-# would change Rust codegen for every crate (out of scope for
-# this recommendation), and C-level LTO is not reachable through
-# Cargo at all (`cc` takes no -flto from the profile; touching
-# the vendored build script would be an engine fork, which Stage
-# 12 forbids). `-Os` alone is the report's own fallback. Measured
-# with the fixed workload in `pluto-js`'s
-# `js_workload_benchmark_reports_timing` test: dev median
-# 1625.8 ms before, see ARCHITECTURE.md for the after number.
+# `cc::Build`) follows it, so `opt-level` compiles the C with that
+# flag in BOTH profiles without touching Rust codegen anywhere
+# else. Round 3 (record 88) measured the flag on the fixed
+# workload, same C core driven directly (see `pluto-js`'s
+# `js_workload_benchmark_reports_timing` test for the Rust-side
+# number): -Os 443 ms, -O3 270 ms, -Os -flto 483 ms (LTO *hurts*),
+# -O3 -flto ~250–293 ms (no consistent win over -O3). So the flag
+# is `-O3`, not `-Os`: ~40% faster JS execution for ~500 KB more
+# binary (driver binary 871 KB → 1370 KB). LTO is NOT shipped:
+# Cargo forbids `lto` in a per-package profile (verified: "`lto`
+# may not be specified in a `package` profile"), a workspace-wide
+# `[profile.release] lto` would change Rust codegen for every crate
+# (out of scope for this recommendation), and C-level LTO is not
+# reachable through Cargo at all (`cc` takes no -flto from the
+# profile; touching the vendored build script would be an engine
+# fork, which Stage 12 forbids) — and the measurement says it
+# would not help anyway.
 [profile.dev.package.rquickjs-sys]
-opt-level = "s"
+opt-level = 3
 
 [profile.release.package.rquickjs-sys]
-opt-level = "s"
+opt-level = 3
 
 [workspace.dependencies.pluto-paint]
 path = "crates/pluto-paint"

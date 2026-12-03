@@ -50,12 +50,14 @@
 //! unresponsive-script kill, they do not surgically unwind one async
 //! function.
 
+use std::ffi::{CStr, CString};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use rquickjs::qjs;
 use rquickjs::{
     AsyncContext, AsyncRuntime, CatchResultExt, Ctx, FromJs, Function, IntoJs, Module, Object,
     Promise, Type, Value, WriteOptions,
@@ -69,6 +71,13 @@ use crate::error::JsError;
 /// Sentinel message for "the job queue emptied while a promise was
 /// still pending" (see `TabRealm::await_promise`).
 const WOULD_BLOCK: &str = "__pluto_would_block__";
+
+/// Sentinel message for "the bytecode would not read" (see
+/// `TabRealm::eval_script_bytecode`). A read failure is an engine
+/// problem with stored bytes, never a throw by the script, so the
+/// caller (`BytecodeCache::load_classic`) maps this back to a
+/// source recompile instead of a script error.
+const BYTECODE_LOAD_FAILED: &str = "__pluto_bytecode_load_failed__";
 
 /// Default heap cap per tab realm. A runaway script in one tab cannot
 /// OOM another tab (each tab has its own runtime), and cannot OOM the
@@ -670,6 +679,133 @@ impl JsEngine for TabRealm {
         })
     }
 
+    fn compile_script(&mut self, url: &str, source: &str) -> Result<Vec<u8>, JsError> {
+        self.check_usable()?;
+        self.arm_budget(self.script_budget);
+        let result = self.with_ctx(|ctx| {
+            // SAFETY: raw QuickJS calls, confined to this method.
+            // rquickjs 0.14 exposes no compile-only eval
+            // (`Ctx::eval_raw` is `pub(crate)`), so the classic
+            // bytecode path calls `JS_Eval` directly with
+            // `JS_EVAL_FLAG_COMPILE_ONLY` — the same flag rquickjs's
+            // own `Module::declare` passes for modules. The flag set
+            // is global + compile-only, no `JS_EVAL_FLAG_STRICT`:
+            // the compile is sloppy unless the source itself
+            // carries a `"use strict"` directive, exactly like the
+            // direct classic eval. The compiled function is never
+            // executed here — `JS_WriteObject` serialises it — and
+            // the bytes are only ever handed back to
+            // `JS_ReadObject` in this process. `CString::new`
+            // rejects an interior NUL exactly like rquickjs's
+            // `eval_raw`, so a NUL-bearing script errors instead
+            // of truncating. Every raw value taken here is freed
+            // on all paths below.
+            let src = match CString::new(source) {
+                Ok(s) => s,
+                Err(_) => return Err("script source contains an interior NUL byte".to_string()),
+            };
+            let name = match CString::new(url) {
+                Ok(s) => s,
+                Err(_) => return Err("script URL contains an interior NUL byte".to_string()),
+            };
+            let ctx_ptr = ctx.as_raw().as_ptr();
+            let flags = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
+            let func = unsafe {
+                qjs::JS_Eval(
+                    ctx_ptr,
+                    src.as_ptr(),
+                    source.len() as u64,
+                    name.as_ptr(),
+                    flags,
+                )
+            };
+            if unsafe { qjs::JS_IsException(func) } {
+                return Err(exception_message(&ctx));
+            }
+            let mut len: u64 = 0;
+            let buf = unsafe {
+                qjs::JS_WriteObject(
+                    ctx_ptr,
+                    &mut len,
+                    func,
+                    qjs::JS_WRITE_OBJ_BYTECODE as i32,
+                )
+            };
+            unsafe { qjs::JS_FreeValue(ctx_ptr, func) };
+            if buf.is_null() {
+                return Err(exception_message(&ctx));
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(buf, len as usize).to_vec() };
+            unsafe { qjs::js_free(ctx_ptr, buf as *mut std::ffi::c_void) };
+            Ok(bytes)
+        });
+        // Classify while the budget is still armed.
+        let classified = self.classify_call_result(result);
+        self.disarm_budget();
+        classified
+    }
+
+    fn eval_script_bytecode(&mut self, _url: &str, bytecode: &[u8]) -> Result<JsValue, JsError> {
+        self.check_usable()?;
+        self.arm_budget(self.script_budget);
+        let result = self.with_ctx(|ctx| {
+            // SAFETY: raw QuickJS calls, confined to this method —
+            // same note as `compile_script`. Only bytes this engine
+            // produced in this process reach here (the cache stores
+            // exactly what `compile_script` returned, per realm);
+            // foreign or on-disk bytes are never loaded. A read
+            // failure returns the `BYTECODE_LOAD_FAILED` sentinel so
+            // the caller can tell stored-bytes corruption apart from
+            // a throw by the script itself; the sentinel is mapped
+            // to `JsError::Internal` below. Every raw value taken
+            // here is freed on all paths below.
+            let ctx_ptr = ctx.as_raw().as_ptr();
+            let func = unsafe {
+                qjs::JS_ReadObject(
+                    ctx_ptr,
+                    bytecode.as_ptr(),
+                    bytecode.len() as u64,
+                    qjs::JS_READ_OBJ_BYTECODE as i32,
+                )
+            };
+            if unsafe { qjs::JS_IsException(func) } {
+                let _ = ctx.catch();
+                return Err(BYTECODE_LOAD_FAILED.to_string());
+            }
+            // A compiled classic script is a bytecode-function
+            // value (`JS_TAG_FUNCTION_BYTECODE`): it is not callable
+            // directly — a raw `JS_Call` on it throws "not a
+            // function", which is what the first cut of this method
+            // did. `JS_EvalFunction` is the API's own entry point
+            // for a read-back bytecode function: it instantiates
+            // the closure over the global object and evaluates it,
+            // which reproduces direct evaluation (top-level `var` /
+            // function declarations land on the global object,
+            // sloppy implicit globals are created, a `"use strict"`
+            // directive inside the source is still honored). It
+            // takes ownership of `func` (frees it); only the call
+            // result is freed below.
+            let value = unsafe { qjs::JS_EvalFunction(ctx_ptr, func) };
+            if unsafe { qjs::JS_IsException(value) } {
+                return Err(exception_message(&ctx));
+            }
+            let out = raw_to_js(ctx_ptr, value);
+            unsafe { qjs::JS_FreeValue(ctx_ptr, value) };
+            Ok(out)
+        });
+        // Classify while the budget is still armed; then map the
+        // load sentinel to Internal (a script throw stays an
+        // Exception, a budget trip stays Interrupted).
+        let classified = self.classify_call_result(result);
+        self.disarm_budget();
+        match classified {
+            Err(JsError::Exception(msg)) if msg == BYTECODE_LOAD_FAILED => Err(JsError::Internal(
+                "stored classic-script bytecode would not read".to_string(),
+            )),
+            other => other,
+        }
+    }
+
     fn drain_jobs(&mut self) -> Result<usize, JsError> {
         self.check_usable()?;
         let mut ran = 0;
@@ -742,6 +878,60 @@ fn block_on_sync<F: Future>(mut fut: F) -> F::Output {
 
 /// Convert an engine `Value` to the engine-neutral [`JsValue`].
 /// Structured values cross as markers; primitives cross by value.
+/// Format the exception pending on `ctx` after a raw QuickJS call
+/// returned an exception value (Round 3, record 88 — the classic
+/// bytecode path calls `JS_Eval` / `JS_ReadObject` directly, so
+/// there is no `rquickjs::Error` for `map_plain_error`). Mirrors
+/// `map_plain_error`'s preference: the thrown value's own text
+/// first, a generic fallback when nothing is pending.
+fn exception_message(ctx: &Ctx<'_>) -> String {
+    let caught = ctx.catch();
+    if !caught.is_undefined() && !caught.is_null() {
+        return crate::bindings::format_console_arg(ctx, &caught);
+    }
+    "QuickJS exception (no value)".to_string()
+}
+
+/// Convert a raw QuickJS value returned by `JS_EvalFunction` into the
+/// engine-neutral `JsValue`, mirroring `value_to_js` for the types
+/// the trait boundary carries. The caller owns `raw` and must free
+/// it after this returns. One deliberate difference: a
+/// function-valued completion value reports as `Object` here — the
+/// raw API has no `JS_IsFunction` helper and the distinction is
+/// unobservable through this path (its only caller discards the
+/// completion value), while the direct eval path reports `Function`.
+fn raw_to_js(ctx_ptr: *mut qjs::JSContext, raw: qjs::JSValue) -> JsValue {
+    unsafe {
+        if qjs::JS_IsUndefined(raw) {
+            return JsValue::Undefined;
+        }
+        if qjs::JS_IsNull(raw) {
+            return JsValue::Null;
+        }
+        if qjs::JS_IsBool(raw) {
+            return JsValue::Bool(qjs::JS_VALUE_GET_BOOL(raw));
+        }
+        if qjs::JS_IsNumber(raw) {
+            if qjs::JS_IsInt(raw) {
+                return JsValue::Number(qjs::JS_VALUE_GET_INT(raw) as f64);
+            }
+            return JsValue::Number(qjs::JS_VALUE_GET_FLOAT64(raw));
+        }
+        if qjs::JS_IsString(raw) {
+            let ptr = qjs::JS_ToCString(ctx_ptr, raw);
+            if ptr.is_null() {
+                return JsValue::String(String::new());
+            }
+            let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            qjs::JS_FreeCString(ctx_ptr, ptr);
+            return JsValue::String(s);
+        }
+        // Objects, functions, symbols, bigints, arrays: the
+        // boundary carries no data for any of them.
+        JsValue::Object
+    }
+}
+
 pub(crate) fn value_to_js(_ctx: &Ctx<'_>, value: Value<'_>) -> JsValue {
     match value.type_of() {
         Type::Undefined => JsValue::Undefined,

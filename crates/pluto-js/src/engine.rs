@@ -107,6 +107,24 @@ pub trait JsEngine {
     /// in this process — they are never written to disk.
     fn compile_module(&mut self, url: &str, source: &str) -> Result<Vec<u8>, JsError>;
 
+    /// Compile a classic script to bytecode bytes (QuickJS `JS_Eval`
+    /// with `JS_EVAL_FLAG_COMPILE_ONLY` + `JS_WriteObject` under the
+    /// hood — Round 3, record 88). The compiled function is never
+    /// executed here; the bytes are only valid for this engine version
+    /// in this process — they are never written to disk. The compile
+    /// is sloppy unless the source itself carries a `"use strict"`
+    /// directive, exactly like [`JsEngine::eval`] of a classic script.
+    fn compile_script(&mut self, url: &str, source: &str) -> Result<Vec<u8>, JsError>;
+
+    /// Evaluate a classic script from bytecode previously produced by
+    /// [`JsEngine::compile_script`] (Round 3, record 88). The caller
+    /// must only pass bytes this engine produced; foreign bytes are
+    /// rejected by the engine. A failure to *read* the bytecode (as
+    /// opposed to a throw by the script itself) is
+    /// [`JsError::Internal`], so the caller can fall back to compiling
+    /// the source.
+    fn eval_script_bytecode(&mut self, url: &str, bytecode: &[u8]) -> Result<JsValue, JsError>;
+
     /// Evaluate a module from bytecode previously produced by
     /// [`JsEngine::compile_module`]. The caller must only pass bytes
     /// this engine produced; foreign bytes are rejected by the engine.

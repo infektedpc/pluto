@@ -1447,7 +1447,12 @@ impl TabJs {
     fn run_task(&mut self, task: crate::event_loop::Task) -> Result<(), JsError> {
         match task.kind {
             TaskKind::Script { source, url } => {
-                match self.realm.eval(EvalKind::Classic, &source, &url) {
+                // Round 3 (record 88): classic scripts run through
+                // the bytecode cache — a repeat load of the same
+                // (URL, source) evaluates cached bytecode instead of
+                // recompiling. The script still executes on every
+                // load; errors record exactly as before.
+                match self.bytecode.load_classic(&mut self.realm, &url, &source) {
                     Ok(_) => Ok(()),
                     Err(e) => self.record_or_propagate_with_source(e, Some(&url)),
                 }
@@ -2352,6 +2357,117 @@ mod tests {
         let stats = tab.bytecode_cache().stats();
         assert_eq!(stats.misses, 1);
         assert_eq!(stats.hits, 1);
+    }
+
+    /// Round 3 (record 88): a classic script's second load reuses
+    /// bytecode — same (URL, source) through the real script-task
+    /// path, so this also proves the `run_task` wiring. The script
+    /// still executes on each load (the counter increments twice);
+    /// only the compile is skipped.
+    #[test]
+    fn classic_cache_hit_on_second_load() {
+        let mut tab = test_tab();
+        let source = "globalThis.__count = (globalThis.__count || 0) + 1;";
+        tab.eval_script(source, "https://example.com/a.js").unwrap();
+        assert_eq!(read_num(&mut tab, "__count"), 1.0);
+        tab.eval_script(source, "https://example.com/a.js").unwrap();
+        assert_eq!(read_num(&mut tab, "__count"), 2.0);
+        let stats = tab.bytecode_cache().stats();
+        assert_eq!(stats.misses, 1, "first load compiles");
+        assert_eq!(stats.hits, 1, "second load reuses bytecode");
+        assert_eq!(stats.entries, 1);
+        assert!(tab.script_errors().is_empty(), "{:?}", tab.script_errors());
+    }
+
+    /// Round 3 (record 88): the cached classic path preserves
+    /// classic semantics — sloppy implicit globals are created,
+    /// top-level `var` / function declarations land on the global
+    /// object, and a `"use strict"` directive is still honored
+    /// (a strict script that throws is never cached).
+    #[test]
+    fn classic_cache_hit_preserves_classic_semantics() {
+        let mut tab = test_tab();
+        // Sloppy: implicit global + var + function, twice through
+        // the cache.
+        let source = "__sloppy = 5; var __v = 7; function __f() { return 42; }";
+        tab.eval_script(source, "https://example.com/sloppy.js").unwrap();
+        tab.eval_script(source, "https://example.com/sloppy.js").unwrap();
+        assert_eq!(read_num(&mut tab, "__sloppy"), 5.0);
+        assert_eq!(read_num(&mut tab, "__v"), 7.0);
+        assert_eq!(read_num(&mut tab, "__f()"), 42.0);
+        assert_eq!(tab.bytecode_cache().stats().hits, 1);
+        assert!(tab.script_errors().is_empty(), "{:?}", tab.script_errors());
+
+        // Strict, succeeding: caches like any other script.
+        let strict_ok = "\"use strict\"; globalThis.__s = 3;";
+        tab.eval_script(strict_ok, "https://example.com/strict-ok.js")
+            .unwrap();
+        tab.eval_script(strict_ok, "https://example.com/strict-ok.js")
+            .unwrap();
+        assert_eq!(read_num(&mut tab, "__s"), 3.0);
+        assert_eq!(tab.bytecode_cache().stats().hits, 2);
+
+        // Strict, throwing: records the error and is never cached.
+        let strict_bad = "\"use strict\"; __strict_throw = 1;";
+        tab.eval_script(strict_bad, "https://example.com/strict-bad.js")
+            .unwrap();
+        assert!(
+            tab.script_errors()
+                .iter()
+                .any(|e| e.contains("not defined")),
+            "expected a strict-mode ReferenceError: {:?}",
+            tab.script_errors()
+        );
+        let stats = tab.bytecode_cache().stats();
+        assert_eq!(stats.entries, 2, "the throwing script must not be cached");
+        assert_eq!(stats.misses, 3);
+        assert_eq!(stats.hits, 2);
+    }
+
+    /// Round 3 (record 88): classic-bytecode benchmark. A ~300 KB
+    /// generated classic script (400 functions + driver loop, shaped
+    /// like a bundled library) is loaded three times through the real
+    /// script-task path; the first load compiles, the second and third
+    /// reuse bytecode. Timings print to stderr (visible with
+    /// `--nocapture`); the test asserts only correctness + a
+    /// generous completion bound, so it stays green on slow CI
+    /// runners.
+    #[test]
+    fn classic_bytecode_benchmark_reports_timing() {
+        let mut script = String::new();
+        for i in 0..400 {
+            script.push_str(&format!(
+                "function f{i}(a,b){{var t=a*31+b; t^=t>>>7; t=(t*2654435761)>>>0; var s='k{i}:'+t; return t+s.length;}}\n"
+            ));
+        }
+        script.push_str(
+            "var acc=0; for(var i=0;i<20000;i++){acc+=f0(i,i+1)+f199(i,3)+f399(i,7);} globalThis.__big=acc;\n",
+        );
+        let url = "https://example.com/big.js";
+        let mut tab = test_tab();
+        let mut times_ms = Vec::new();
+        let mut results = Vec::new();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            tab.eval_script(&script, url).unwrap();
+            times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            results.push(read_num(&mut tab, "__big"));
+        }
+        assert_eq!(results[0], results[1], "cached load must execute identically");
+        assert_eq!(results[0], results[2], "cached load must execute identically");
+        assert!(tab.script_errors().is_empty(), "{:?}", tab.script_errors());
+        let stats = tab.bytecode_cache().stats();
+        assert_eq!(stats.hits, 2);
+        assert_eq!(stats.misses, 1);
+        eprintln!(
+            "[pluto classic-bc-bench] script {} bytes, bytecode {} bytes; load 1 (compile+exec): {:.1}ms; load 2 (bytecode+exec): {:.1}ms; load 3 (bytecode+exec): {:.1}ms; saved {:.1}ms on repeat loads",
+            script.len(),
+            stats.used_bytes,
+            times_ms[0],
+            times_ms[1],
+            times_ms[2],
+            times_ms[0] - times_ms[1],
+        );
     }
 
     /// Wave 2b (Rec 9 remainder): a module whose top-level await

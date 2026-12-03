@@ -24,12 +24,15 @@
 //!
 //! # Scope
 //!
-//! Modules only. Classic scripts are not cached in this wave: the
-//! rquickjs bytecode API exposed here (`Module::write` / `Module::load`)
-//! is module-shaped, and compiling a classic script as a module would
-//! change its semantics (strict mode, deferred evaluation). If a later
-//! wave needs classic-script caching it must compile the classic script
-//! through the engine's script-bytecode path, not by reusing this one.
+//! Modules and classic scripts. Classic scripts go through the
+//! engine's script-bytecode path (`JsEngine::compile_script` /
+//! `eval_script_bytecode` — Round 3, record 88): the script is
+//! compiled with `JS_EVAL_FLAG_COMPILE_ONLY` and the resulting
+//! function is serialised, so its semantics are the classic ones
+//! (sloppy unless the source carries its own `"use strict"`,
+//! top-level declarations on the global object). Compiling a
+//! classic script as a module would change its semantics, so the
+//! module path is never reused for one.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -185,19 +188,47 @@ impl BytecodeCache {
         Ok((value, CacheHit::Miss))
     }
 
-    /// Evaluate a classic script through the cache's keying only for
-    /// bookkeeping: classic scripts are NOT cached (see module docs), so
-    /// this always evaluates the source. It exists so callers do not
-    /// have to special-case the kind; the miss is counted so the stats
-    /// stay honest about what was compiled.
+    /// Evaluate a classic script through the cache (Round 3, record
+    /// 88): on a hit, evaluate the cached bytecode; on a miss,
+    /// compile the source, evaluate the source, and store the
+    /// bytecode. Returns the completion value. The script executes
+    /// on every load — the cache saves compilation, not execution.
+    /// A hit whose bytes will not read (`JsError::Internal` from the
+    /// engine — never a script throw) drops the entry and falls back
+    /// to compiling the source, so corrupt bytes can never wedge a
+    /// script.
     pub fn load_classic<E: JsEngine>(
         &mut self,
         engine: &mut E,
+        url: &str,
         source: &str,
-        filename: &str,
     ) -> Result<crate::engine::JsValue, JsError> {
+        if let Some(bytecode) = self.get(url, source).map(<[u8]>::to_vec) {
+            match engine.eval_script_bytecode(url, &bytecode) {
+                Ok(value) => return Ok(value),
+                Err(JsError::Internal(_)) => {
+                    self.remove(url, source);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         self.stats.misses += 1;
-        engine.eval(EvalKind::Classic, source, filename)
+        let bytecode = engine.compile_script(url, source)?;
+        let value = engine.eval(EvalKind::Classic, source, url)?;
+        self.put(url, source, bytecode);
+        Ok(value)
+    }
+
+    /// Drop the entry for (`url`, `source`), if one is stored.
+    pub fn remove(&mut self, url: &str, source: &str) {
+        let key = CacheKey {
+            url: url.to_string(),
+            hash: hash_source(source),
+        };
+        if let Some(old) = self.entries.remove(&key) {
+            self.used_bytes -= old.len();
+            self.order.retain(|k| k != &key);
+        }
     }
 
     /// Drop every entry.
@@ -223,6 +254,9 @@ mod tests {
     struct CountingEngine {
         compiles: usize,
         bytecode_evals: usize,
+        /// When set, `eval_script_bytecode` fails with `Internal`,
+        /// standing in for stored bytes that will not read.
+        fail_bytecode: bool,
     }
 
     impl JsEngine for CountingEngine {
@@ -244,6 +278,19 @@ mod tests {
             Ok(JsValue::Undefined)
         }
 
+        fn compile_script(&mut self, _url: &str, source: &str) -> Result<Vec<u8>, JsError> {
+            self.compiles += 1;
+            Ok(format!("bytecode:{source}").into_bytes())
+        }
+
+        fn eval_script_bytecode(&mut self, _url: &str, _bytecode: &[u8]) -> Result<JsValue, JsError> {
+            self.bytecode_evals += 1;
+            if self.fail_bytecode {
+                return Err(JsError::Internal("stored bytecode would not read".to_string()));
+            }
+            Ok(JsValue::Number(1.0))
+        }
+
         fn drain_jobs(&mut self) -> Result<usize, JsError> {
             Ok(0)
         }
@@ -259,6 +306,7 @@ mod tests {
         let mut engine = CountingEngine {
             compiles: 0,
             bytecode_evals: 0,
+            fail_bytecode: false,
         };
         let source = "export const x = 1;";
         let (_, hit1) = cache
@@ -282,6 +330,7 @@ mod tests {
         let mut engine = CountingEngine {
             compiles: 0,
             bytecode_evals: 0,
+            fail_bytecode: false,
         };
         cache
             .load_or_compile(&mut engine, "https://example.com/a.mjs", "export const x = 1;")
@@ -301,6 +350,7 @@ mod tests {
         let mut engine = CountingEngine {
             compiles: 0,
             bytecode_evals: 0,
+            fail_bytecode: false,
         };
         for (url, src) in [
             ("https://example.com/a.mjs", "export const a = 1;"),
@@ -336,5 +386,80 @@ mod tests {
         assert_eq!(hash_source("abc"), hash_source("abc"));
         assert_ne!(hash_source("abc"), hash_source("abd"));
         assert_eq!(hash_source("abc").len(), 32);
+    }
+
+    #[test]
+    fn classic_second_load_of_same_script_reuses_bytecode() {
+        let mut cache = BytecodeCache::new(1024 * 1024);
+        let mut engine = CountingEngine {
+            compiles: 0,
+            bytecode_evals: 0,
+            fail_bytecode: false,
+        };
+        let source = "globalThis.__x = 1;";
+        let v1 = cache
+            .load_classic(&mut engine, "https://example.com/a.js", source)
+            .unwrap();
+        assert_eq!(v1, JsValue::Number(1.0), "first load evaluates the source");
+        assert_eq!(engine.compiles, 1);
+        let v2 = cache
+            .load_classic(&mut engine, "https://example.com/a.js", source)
+            .unwrap();
+        assert_eq!(v2, JsValue::Number(1.0), "second load evaluates the bytecode");
+        assert_eq!(engine.compiles, 1, "second load must not recompile");
+        assert_eq!(engine.bytecode_evals, 1);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 1);
+    }
+
+    #[test]
+    fn classic_changed_source_under_same_url_recompiles() {
+        let mut cache = BytecodeCache::new(1024 * 1024);
+        let mut engine = CountingEngine {
+            compiles: 0,
+            bytecode_evals: 0,
+            fail_bytecode: false,
+        };
+        cache
+            .load_classic(&mut engine, "https://example.com/a.js", "globalThis.__x = 1;")
+            .unwrap();
+        cache
+            .load_classic(&mut engine, "https://example.com/a.js", "globalThis.__x = 2;")
+            .unwrap();
+        assert_eq!(engine.compiles, 2);
+        assert_eq!(engine.bytecode_evals, 0, "changed source is a miss, not a hit");
+        assert_eq!(cache.stats().entries, 2);
+    }
+
+    #[test]
+    fn classic_unreadable_bytecode_falls_back_to_source() {
+        let mut cache = BytecodeCache::new(1024 * 1024);
+        let mut engine = CountingEngine {
+            compiles: 0,
+            bytecode_evals: 0,
+            fail_bytecode: false,
+        };
+        let source = "globalThis.__x = 1;";
+        cache
+            .load_classic(&mut engine, "https://example.com/a.js", source)
+            .unwrap();
+        assert_eq!(engine.compiles, 1);
+        // The stored bytes will not read now: the load must fall back
+        // to compiling the source (and drop the bad entry) instead of
+        // reporting a script error.
+        engine.fail_bytecode = true;
+        let v = cache
+            .load_classic(&mut engine, "https://example.com/a.js", source)
+            .unwrap();
+        assert_eq!(v, JsValue::Number(1.0));
+        assert_eq!(engine.compiles, 2, "fallback recompiles from source");
+        assert_eq!(cache.stats().entries, 1, "the bad entry was replaced");
+        // And the replacement bytes read fine again.
+        engine.fail_bytecode = false;
+        cache
+            .load_classic(&mut engine, "https://example.com/a.js", source)
+            .unwrap();
+        assert_eq!(engine.compiles, 2, "third load reuses the replacement");
+        assert_eq!(engine.bytecode_evals, 2);
     }
 }

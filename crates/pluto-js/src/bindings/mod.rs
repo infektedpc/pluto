@@ -15,9 +15,11 @@
 //!   A stale key surfaces as `null` for getters and a no-op /
 //!   `TypeError` for setters — never use-after-free.
 //! * Wrapper identity is a per-realm cache: the registry's `wrappers`
-//!   `Map` (id → wrapper object), populated lazily, so
-//!   `document.body === document.body`. Stale entries are evicted
-//!   lazily on access.
+//!   object (id → wrapper object, a null-prototype plain object —
+//!   Round 3, record 88 — not a `Map`, so a cached lookup is one
+//!   property get instead of a `Map.prototype.get` JS call),
+//!   populated lazily, so `document.body === document.body`. Stale
+//!   entries are evicted lazily on access.
 //! * No Rust code in this module stores a JS value (`Persistent`,
 //!   `Function`, `Object`) past one `with_ctx` entry. Listener
 //!   functions, pending-fetch resolve/reject functions, and wrappers
@@ -442,16 +444,21 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     let globals = ctx.globals();
     let sym = registry_symbol(ctx)?;
     let atom: Atom = sym.as_atom();
-    if globals.contains_key(atom.clone())? {
-        return globals.get(atom);
+    // Round 3 (record 88): one property get, not contains-key +
+    // get — a missing key reads `undefined`, and the registry is
+    // the only value ever stored under this symbol.
+    let existing: Value = globals.get(atom.clone())?;
+    if let Some(reg) = existing.as_object() {
+        return Ok(reg.clone());
     }
     let reg = Object::new(ctx.clone())?;
     // One Map per registry use; timers/rAF are wave 1's, the rest are
     // wave 2a's. Created here so either install order works.
+    // `wrappers` is NOT in this list: it is a null-prototype plain
+    // object, not a Map (Round 3, record 88 — see `wrapper_get`).
     for name in [
         "timers",
         "raf",
-        "wrappers",
         "listeners",
         "fetches",
         "responses",
@@ -525,6 +532,15 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         let map: Object = ctx.eval("new Map()")?;
         reg.set(name, map)?;
     }
+    // The wrappers collection is a null-prototype plain object
+    // keyed by decimal wrapper id (Round 3, record 88): reading a
+    // wrapper is one C-level property get, where the Map version
+    // paid a property get for `get` plus a full JS call into
+    // `Map.prototype.get` with argument conversion. Null prototype
+    // so no lookup ever walks `Object.prototype`, and numeric keys
+    // cannot collide with a named property.
+    let wrappers = Object::new_proto(ctx.clone(), None)?;
+    reg.set("wrappers", wrappers)?;
     // Non-enumerable, non-writable, non-configurable: the Maps are
     // reachable only through the symbol, never by name.
     globals.prop(
@@ -596,6 +612,64 @@ pub fn map_delete_str<'js>(_ctx: &Ctx<'js>, map: &Object<'js>, key: &str) {
     if let Ok(delete) = map.get::<_, Function>("delete") {
         let _: rquickjs::Result<Value> = delete.call((This(map.clone()), key));
     }
+}
+
+/// Render a wrapper id as a decimal string into `buf` (no
+/// allocation — this is the hottest lookup in the bindings).
+/// Returns the used slice.
+fn wrapper_key(id: u64, buf: &mut [u8; 20]) -> &str {
+    let mut n = id;
+    let mut i = buf.len();
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while n > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    // The bytes are ASCII digits by construction.
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+/// Get a wrapper object out of the registry's `wrappers` object by
+/// numeric id (Round 3, record 88). The wrappers collection is a
+/// plain object, not a `Map`: `Map.prototype.get` through a JS call
+/// (what `map_get` does — a property get for `get` plus argument
+/// conversion plus a call frame) measured ~7 µs/call of extra
+/// crossing cost on the cached `wrap_node` path in dev, while a
+/// single C-level property get is a fraction of that (the JS-side
+/// calibration in `host_boundary_benchmark_reports_timing` shows
+/// `Map.get` and a property read cost the same *in* JS — the gap is
+/// the Rust-side call machinery). A missing id reads `undefined`.
+pub fn wrapper_get<'js>(
+    _ctx: &Ctx<'js>,
+    wrappers: &Object<'js>,
+    id: u64,
+) -> rquickjs::Result<Value<'js>> {
+    let mut buf = [0u8; 20];
+    wrappers.get(wrapper_key(id, &mut buf))
+}
+
+/// Store a wrapper object in the registry's `wrappers` object.
+pub fn wrapper_set<'js>(
+    _ctx: &Ctx<'js>,
+    wrappers: &Object<'js>,
+    id: u64,
+    value: Value<'js>,
+) -> rquickjs::Result<()> {
+    let mut buf = [0u8; 20];
+    wrappers.set(wrapper_key(id, &mut buf), value)
+}
+
+/// Delete a wrapper from the registry's `wrappers` object.
+/// Deleting a missing id is a no-op; errors are swallowed like
+/// `map_delete`.
+pub fn wrapper_delete(_ctx: &Ctx<'_>, wrappers: &Object<'_>, id: u64) {
+    let mut buf = [0u8; 20];
+    let _ = wrappers.remove(wrapper_key(id, &mut buf));
 }
 
 /// The `DomKey` id stored on a wrapper object (under the domkey

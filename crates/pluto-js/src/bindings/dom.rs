@@ -34,9 +34,9 @@ use crate::bindings::events::{
 use crate::bindings::media;
 use crate::bindings::{
     BindingState, CANVAS_GRADIENT_SYMBOL, DOMKEY_SYMBOL, URL_SYMBOL, WINDOW_TARGET_ID,
-    dom_key_of_this, dom_key_of_this_opt, format_console_arg, js, js_null, map_delete, map_get,
+    dom_key_of_this, dom_key_of_this_opt, format_console_arg, js, js_null, map_get,
     map_set, registry, registry_map, throw_dom, throw_host_error, throw_named,
-    throw_type_error, to_dom_string, wrapper_id_of,
+    throw_type_error, to_dom_string, wrapper_delete, wrapper_get, wrapper_id_of, wrapper_set,
 };
 use crate::host::{
     AnimateSpec, AnimationInfo, CanvasCall, CanvasGradientKindSpec, CanvasGradientSpec,
@@ -173,7 +173,7 @@ pub fn wrap_node<'js>(
     // Cached wrapper?
     if let Some(id) = state.borrow().wrapper_ids.get(&key).copied() {
         let wrappers = registry_map(ctx, "wrappers")?;
-        let existing = map_get(ctx, &wrappers, id)?;
+        let existing = wrapper_get(ctx, &wrappers, id)?;
         if let Some(obj) = existing.as_object() {
             return Ok(obj.clone());
         }
@@ -224,7 +224,7 @@ pub fn wrap_node<'js>(
     let sym = Symbol::new_global(ctx.clone(), DOMKEY_SYMBOL)?;
     obj.set(sym.as_atom(), id as f64)?;
     let wrappers = registry_map(ctx, "wrappers")?;
-    map_set(ctx, &wrappers, id, Value::from(obj.clone()))?;
+    wrapper_set(ctx, &wrappers, id, Value::from(obj.clone()))?;
     Ok(obj)
 }
 
@@ -240,7 +240,7 @@ pub fn evict_wrapper(ctx: &Ctx<'_>, state: &Rc<RefCell<BindingState>>, key: DomK
     if let Some(id) = id {
         state.borrow_mut().wrapper_keys.remove(&id);
         if let Ok(wrappers) = registry_map(ctx, "wrappers") {
-            map_delete(ctx, &wrappers, id);
+            wrapper_delete(ctx, &wrappers, id);
         }
     }
 }
@@ -2184,7 +2184,7 @@ pub fn fire_image_event<'js>(
         return Ok(()); // Never wrapped in JS: nothing can listen.
     };
     let wrappers = registry_map(ctx, "wrappers")?;
-    let wrapper = map_get(ctx, &wrappers, id)?;
+    let wrapper = wrapper_get(ctx, &wrappers, id)?;
     let Some(obj) = wrapper.as_object() else {
         return Ok(());
     };

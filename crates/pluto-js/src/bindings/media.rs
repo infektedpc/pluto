@@ -268,7 +268,7 @@ pub fn fire_media_event<'js>(
         return Ok(()); // Never wrapped in JS: nothing can listen.
     };
     let wrappers = crate::bindings::registry_map(ctx, "wrappers")?;
-    let wrapper = crate::bindings::map_get(ctx, &wrappers, id)?;
+    let wrapper = crate::bindings::wrapper_get(ctx, &wrappers, id)?;
     let Some(obj) = wrapper.as_object() else {
         return Ok(());
     };
