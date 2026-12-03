@@ -1026,6 +1026,10 @@ impl DomHost for TestHost {
         Some(key)
     }
 
+    fn create_document_fragment(&mut self) -> Option<DomKey> {
+        Some(self.dom.create_document_fragment())
+    }
+
     fn create_text_node(&mut self, data: &str) -> Option<DomKey> {
         Some(self.dom.create_text(data))
     }

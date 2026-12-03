@@ -1370,6 +1370,10 @@ impl DomHost for BrowserDomHost {
         Some(key)
     }
 
+    fn create_document_fragment(&mut self) -> Option<DomKey> {
+        Some(self.dom.lock().unwrap().create_document_fragment())
+    }
+
     fn eval_allowed(&self) -> bool {
         let policies = self.csp.lock().unwrap();
         pluto_net::csp::eval_allowed(&policies, &Origin::from_url(&self.base_url))
@@ -2793,6 +2797,9 @@ impl DomHost for SharedHost {
     }
     fn create_element_ns(&mut self, namespace: &str, tag: &str) -> Option<DomKey> {
         self.0.lock().unwrap().create_element_ns(namespace, tag)
+    }
+    fn create_document_fragment(&mut self) -> Option<DomKey> {
+        self.0.lock().unwrap().create_document_fragment()
     }
     fn eval_allowed(&self) -> bool {
         self.0.lock().unwrap().eval_allowed()

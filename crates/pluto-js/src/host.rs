@@ -356,6 +356,16 @@ pub trait DomHost {
         None
     }
 
+    /// Create a detached `DocumentFragment` node
+    /// (`document.createDocumentFragment`, record 91): jQuery
+    /// 1.9.1 calls it in its support-detection IIFE at load, so
+    /// without it the init throws "not a function" and `$` is
+    /// never defined. The default impl is "not present" — hosts
+    /// that own a `Dom` override it.
+    fn create_document_fragment(&mut self) -> Option<DomKey> {
+        None
+    }
+
     /// Whether `eval()` / the `Function` constructor may run under
     /// the document's CSP (Stage 15, M7 Phase 1, Rec 11): the seam
     /// for the later phase that installs a CSP-aware eval override

@@ -13504,4 +13504,125 @@ mod tests {
         assert!(resolve_font_url("not a url", "fonts/a.woff2").is_err());
     }
 
+
+    /// Record 91, Bug A: a classic external script runs before the
+    /// inline script that follows it, so the inline script sees the
+    /// globals the external script defined. Glyph counts: the `#out`
+    /// span paints "dollar-ok" (9 glyphs) when `$` is a function,
+    /// "dollar-missing" (14) when it is not, "?" (1) when no script
+    /// ran at all.
+    #[tokio::test]
+    async fn classic_script_defines_dollar_before_inline_runs() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span id=\"out\">?</span><script src=\"/jq.js\"></script><script>document.getElementById('out').textContent = (typeof $ === 'function') ? 'dollar-ok' : 'dollar-missing';</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            (
+                "/jq.js".to_string(),
+                "text/javascript".to_string(),
+                b"window.$ = function () { return 1; };".to_vec(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let n = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+        assert_eq!(n, 9, "inline script must see $ defined by the classic script");
+    }
+
+    /// Record 91, Bug A: per the HTML spec, a deferred script runs
+    /// after parsing, so an inline classic script earlier in the
+    /// document does NOT see its globals — "dollar-missing" here is
+    /// correct behaviour, not a bug. The microsoft.com `$ is not
+    /// defined` errors had a different cause: jQuery 1.9.1 threw
+    /// during init (missing `document.createDocumentFragment` and
+    /// `Element.attributes`), so `$` was never defined at all — see
+    /// the `createDocumentFragment` / `attributes` tests in
+    /// pluto-js. This test pins the spec behaviour so a future
+    /// "fix" does not break defer semantics to chase it.
+    #[tokio::test]
+    async fn inline_classic_runs_before_deferred_script_per_spec() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span id=\"out\">?</span><script defer src=\"/jq.js\"></script><script>document.getElementById('out').textContent = (typeof $ === 'function') ? 'dollar-ok' : 'dollar-missing';</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            (
+                "/jq.js".to_string(),
+                "text/javascript".to_string(),
+                b"window.$ = function () { return 1; };".to_vec(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let n = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+        assert_eq!(
+            n, 14,
+            "inline classic script runs before the deferred script (spec behaviour)"
+        );
+    }
+
+    /// Record 91, Bug A: a script shaped like jQuery 1.9.1's
+    /// support-detection IIFE — `document.createDocumentFragment`
+    /// + `appendChild` + `cloneNode(true).cloneNode(true).lastChild`
+    /// + the `on*` / `attributes[c].expando` event-bubbling check —
+    /// must run to completion so `$` gets defined. Before the fix
+    /// this threw "TypeError: not a function" (no
+    /// `createDocumentFragment`) and then "cannot read property
+    /// 'onsubmit' of undefined" (no `Element.attributes`), so the
+    /// inline script saw "dollar-missing". The script is a small
+    /// stand-in for the real jQuery file, not a vendored copy.
+    #[tokio::test]
+    async fn jquery_support_shape_defines_dollar_in_worker() {
+        let support_shape = r#"(function () {
+            var input = document.createElement("input");
+            input.setAttribute("type", "radio");
+            input.value = "t";
+            input.setAttribute("checked", "t");
+            input.setAttribute("name", "t");
+            var frag = document.createDocumentFragment();
+            frag.appendChild(input);
+            var checkClone = frag.cloneNode(true).cloneNode(true).lastChild.checked;
+            var div = document.createElement("div");
+            for (var f in { submit: true, change: true, focusin: true }) {
+                var c = "on" + f;
+                div.setAttribute(c, "t");
+                var bubbles = c in window || div.attributes[c].expando === false;
+            }
+            void checkClone;
+            void bubbles;
+            window.$ = function () { return 1; };
+        })();"#;
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span id=\"out\">?</span><script src=\"/jq.js\"></script><script>document.getElementById('out').textContent = (typeof $ === 'function') ? 'dollar-ok' : 'dollar-missing';</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            (
+                "/jq.js".to_string(),
+                "text/javascript".to_string(),
+                support_shape.as_bytes().to_vec(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let n = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+        assert_eq!(n, 9, "jQuery-shaped support test must run so $ is defined");
+    }
+
 }

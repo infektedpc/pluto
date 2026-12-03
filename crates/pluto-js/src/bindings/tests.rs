@@ -3610,3 +3610,121 @@ fn host_boundary_benchmark_reports_timing() {
         "[pluto host-bench] JS Map.get x100k: {map_get_ms:.1}ms; JS obj[1] x100k: {obj_get_ms:.1}ms",
     );
 }
+
+    /// Record 91, Bug A: the shape of jQuery 1.9.1's
+    /// support-detection IIFE — `document.createDocumentFragment`
+    /// + `appendChild` + deep `cloneNode` + the `on*` /
+    /// `attributes[c].expando` event-bubbling check — must run
+    /// without throwing so `$` gets defined. Before the fix it
+    /// threw "TypeError: not a function" (no
+    /// `createDocumentFragment`) and then "cannot read property
+    /// 'onsubmit' of undefined" (no `Element.attributes`). Small
+    /// stand-in for the real jQuery file, not a vendored copy.
+    #[test]
+    fn jquery_support_shape_defines_dollar_in_hosted_realm() {
+        let mut tab = test_tab();
+        let shape = r#"(function () {
+            var input = document.createElement("input");
+            input.setAttribute("type", "radio");
+            input.value = "t";
+            input.setAttribute("checked", "t");
+            input.setAttribute("name", "t");
+            var frag = document.createDocumentFragment();
+            frag.appendChild(input);
+            var checkClone = frag.cloneNode(true).cloneNode(true).lastChild.checked;
+            var div = document.createElement("div");
+            for (var f in { submit: true, change: true, focusin: true }) {
+                var c = "on" + f;
+                div.setAttribute(c, "t");
+                var bubbles = c in window || div.attributes[c].expando === false;
+            }
+            void checkClone;
+            void bubbles;
+            window.$ = function () { return 1; };
+        })();"#;
+        tab.eval_script(shape, "jquery-support-shape.js").unwrap();
+        tab.run_until_idle().unwrap();
+        assert!(
+            tab.script_errors().is_empty(),
+            "support shape must not throw: {:?}",
+            tab.script_errors()
+        );
+        assert_eq!(read_str(&mut tab, "typeof $"), "function");
+    }
+
+    /// Record 91, Bug A: `document.createDocumentFragment` and
+    /// `Element.attributes` were unimplemented, which made jQuery
+    /// 1.9.1 throw at init. Pins the API shapes jQuery needs: a
+    /// nodeType-11 fragment with working `appendChild` /
+    /// `cloneNode`, and a NamedNodeMap-shaped `attributes` with
+    /// named + indexed access, `item` / `getNamedItem`, and
+    /// Attr-shaped entries.
+    #[test]
+    fn document_create_document_fragment_and_attributes() {
+        let mut tab = test_tab();
+        assert_eq!(
+            read_str(&mut tab, "typeof document.createDocumentFragment"),
+            "function"
+        );
+        assert_eq!(
+            read_num(
+                &mut tab,
+                "(function(){var f=document.createDocumentFragment();return f.nodeType;})()"
+            ),
+            11.0
+        );
+        assert_eq!(
+            read_str(
+                &mut tab,
+                "(function(){try{var f=document.createDocumentFragment();var d=document.createElement('div');f.appendChild(d);var c=f.cloneNode(true);return typeof c;}catch(e){return 'THREW:'+String(e);}})()"
+            ),
+            "object"
+        );
+        assert_eq!(
+            read_str(
+                &mut tab,
+                "(function(){var d=document.createElement('div');return typeof d.attributes;})()"
+            ),
+            "object"
+        );
+        assert_eq!(
+            read_str(
+                &mut tab,
+                "(function(){var d=document.createElement('div');d.setAttribute('onsubmit','t');return d.attributes['onsubmit'].value;})()"
+            ),
+            "t"
+        );
+        assert_eq!(
+            read_str(
+                &mut tab,
+                "(function(){var d=document.createElement('div');d.setAttribute('onsubmit','t');return typeof d.attributes['onsubmit'].expando;})()"
+            ),
+            "undefined"
+        );
+        assert_eq!(
+            read_num(
+                &mut tab,
+                "(function(){var d=document.createElement('div');d.setAttribute('id','a');d.setAttribute('class','b');return d.attributes.length;})()"
+            ),
+            2.0
+        );
+        assert_eq!(
+            read_str(
+                &mut tab,
+                "(function(){var d=document.createElement('div');d.setAttribute('id','a');return d.attributes.item(0).name;})()"
+            ),
+            "id"
+        );
+        assert_eq!(
+            read_str(
+                &mut tab,
+                "(function(){var d=document.createElement('div');d.setAttribute('id','a');return d.attributes.getNamedItem('id').value;})()"
+            ),
+            "a"
+        );
+        assert!(
+            tab.script_errors().is_empty(),
+            "fragment/attributes probes must not throw: {:?}",
+            tab.script_errors()
+        );
+    }

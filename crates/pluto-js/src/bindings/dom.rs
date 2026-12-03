@@ -1537,6 +1537,76 @@ fn install_element_methods<'js>(
         Ok(Value::from(list))
     })?;
 
+    // attributes (record 91): a NamedNodeMap-shaped object built
+    // fresh each access (like `childNodes`, which is a fresh
+    // Array): `length`, indexed + named access, `item(i)` /
+    // `getNamedItem(name)`, each entry an Attr-shaped object with
+    // `name` / `value` / `specified` / `ownerElement`. jQuery
+    // 1.9.1's support test reads
+    // `div.attributes["onsubmit"].expando` — without this the
+    // read throws "cannot read property 'onsubmit' of
+    // undefined" and jQuery never defines `$`. A name colliding
+    // with `length` / `item` / `getNamedItem` loses to the
+    // built-in below; real attribute names are not those words.
+    let b = Rc::clone(bindings);
+    def_getter(ctx, element, "attributes", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(Value::from(Object::new(ctx.clone())?));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(Value::from(Object::new(ctx.clone())?)),
+        };
+        let names = host.borrow().attribute_names(key);
+        let map = Object::new(ctx.clone())?;
+        let mut attrs: Vec<(String, Object<'js>)> = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let value = host.borrow().get_attribute(key, name).unwrap_or_default();
+            let attr = Object::new(ctx.clone())?;
+            attr.set("name", name.clone())?;
+            attr.set("value", value)?;
+            attr.set("specified", true)?;
+            attr.set("ownerElement", this.clone())?;
+            map.set(i.to_string(), attr.clone())?;
+            let _ = map.set(name.as_str(), attr.clone());
+            attrs.push((name.clone(), attr));
+        }
+        map.set("length", names.len())?;
+        let attrs = Rc::new(attrs);
+        let by_index = Rc::clone(&attrs);
+        let item = Function::new(
+            ctx.clone(),
+            move |_ctx: Ctx<'js>, This(_this): This<Object<'js>>, index: Coerced<i32>| -> rquickjs::Result<Value<'js>> {
+                let idx = index.0;
+                if idx < 0 {
+                    return Ok(js_null(&_ctx));
+                }
+                match by_index.get(idx as usize) {
+                    Some((_, attr)) => Ok(Value::from(attr.clone())),
+                    None => Ok(js_null(&_ctx)),
+                }
+            },
+        )?;
+        map.set("item", item)?;
+        let by_name = Rc::clone(&attrs);
+        let named = Function::new(
+            ctx.clone(),
+            move |_ctx: Ctx<'js>, This(_this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+                let lower = name.to_ascii_lowercase();
+                match by_name
+                    .iter()
+                    .find(|(n, _)| n == &*name || n == &lower)
+                    .map(|(_, attr)| attr.clone())
+                {
+                    Some(attr) => Ok(Value::from(attr)),
+                    None => Ok(js_null(&_ctx)),
+                }
+            },
+        )?;
+        map.set("getNamedItem", named)?;
+        Ok(Value::from(map))
+    })?;
+
     // style (cached per element, like classList).
     let b = Rc::clone(bindings);
     def_getter(ctx, element, "style", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
@@ -4073,6 +4143,29 @@ fn install_document_methods<'js>(
     )
     .map_err(|e| format!("createElement: {e}"))?;
     def_method(ctx, document, "createElement", create_el)?;
+
+    // createDocumentFragment (record 91): jQuery 1.9.1 calls it in
+    // its support-detection IIFE at load; without it the init
+    // throws "TypeError: not a function", `$` is never defined,
+    // and every inline script using `$` throws — the microsoft.com
+    // `$ is not defined` errors. The fragment wrapper is the
+    // nodeType-11 "fragment" prototype (see `wrap_node`), so
+    // `appendChild` / `cloneNode` / `lastChild` work on it like on
+    // a template's `content`.
+    let b = Rc::clone(bindings);
+    let create_frag = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let Some(key) = host.borrow_mut().create_document_fragment() else {
+                return Err(throw_type_error(&ctx, "could not create document fragment"));
+            };
+            wrap_node(&ctx, &b, key).map(Value::from)
+        },
+    )
+    .map_err(|e| format!("createDocumentFragment: {e}"))?;
+    def_method(ctx, document, "createDocumentFragment", create_frag)?;
 
     // createElementNS (Stage 15, M7 Phase 1, Rec 1): like
     // `createElement`, but the element is created in the given
