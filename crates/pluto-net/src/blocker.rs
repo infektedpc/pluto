@@ -23,10 +23,13 @@
 //! request host's label suffixes, so subdomains match); substring
 //! / wildcard rules live in a second list; regex rules are
 //! compiled ONCE at list load and capped at [`MAX_REGEX_RULES`]
-//! (extras are ignored and logged). Per rule we store the pattern
-//! kind, domain, type mask, third-party flag, domain-restriction
-//! list, exception flag, and source list + line number — the last
-//! two so a "why was this blocked" UI can name the rule.
+//! (extras are ignored and logged). A filter is a regex ONLY
+//! when it starts AND ends with `/` (record 89): a `/`-leading
+//! pattern with no closing slash (EasyList 124 `/ad.css?`) is a
+//! plain filter, and a trailing `?` in a plain filter is the
+//! query-string boundary — it matches `?` or end of string, so
+//! `/ad.css?` means the `ad.css` file with or without a query
+//! string. Per rule we store the pattern kind, domain, type mask,
 //!
 //! Lists: EasyList + EasyPrivacy, fetched over HTTPS from
 //! easylist.to with ETag / `If-Modified-Since`, refreshed at most
@@ -304,6 +307,15 @@ enum Token {
     /// `^`: one separator character (anything that is not a
     /// letter, digit, `_`, `-`, `.`, `%`) — or end of string.
     Sep,
+    /// A trailing `?` in a plain pattern: the query-string
+    /// boundary. It matches a literal `?` or end of string, so
+    /// `/ad.css?` means the `ad.css` file with or without a
+    /// query string — but not `ad.cssx`, and not `ad.css` as
+    /// part of a longer filename (the leading `/` is still a
+    /// literal that must match). Only a `?` in last position
+    /// becomes this token; a mid-pattern `?` is a literal
+    /// ([`Token::Lit`]).
+    QueryEnd,
 }
 
 /// How a rule's pattern matches a URL.
@@ -1009,10 +1021,11 @@ fn host_domain_offset(host: &str, domain: &str) -> Option<usize> {
 
 /// Wildcard match over tokens: `Lit` matches one equal char,
 /// `Sep` matches one separator char or end of string, `Star`
-/// matches any sequence. Classic two-pointer match with star
-/// backtracking; `Sep` matching end-of-string is handled by the
-/// trailing-token drain (a trailing `Sep` consumes nothing at
-/// end of input).
+/// matches any sequence, `QueryEnd` matches a literal `?` or
+/// end of string. Classic two-pointer match with star
+/// backtracking; `Sep`/`QueryEnd` matching end-of-string is
+/// handled by the trailing-token drain (a trailing `Sep` or
+/// `QueryEnd` consumes nothing at end of input).
 fn wildcard_match(tokens: &[Token], text: &[char]) -> bool {
     let (mut p, mut t) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, None);
@@ -1023,6 +1036,10 @@ fn wildcard_match(tokens: &[Token], text: &[char]) -> bool {
                 t += 1;
             }
             Some(Token::Sep) if is_separator(text[t]) => {
+                p += 1;
+                t += 1;
+            }
+            Some(Token::QueryEnd) if text[t] == '?' => {
                 p += 1;
                 t += 1;
             }
@@ -1046,10 +1063,11 @@ fn wildcard_match(tokens: &[Token], text: &[char]) -> bool {
         }
     }
     // Text exhausted: only trailing `*`s and `^`s (matching end
-    // of string) may remain.
+    // of string) and trailing `?`s (the query-string boundary,
+    // matching end of string) may remain.
     while p < tokens.len() {
         match tokens[p] {
-            Token::Star | Token::Sep => p += 1,
+            Token::Star | Token::Sep | Token::QueryEnd => p += 1,
             Token::Lit(_) => return false,
         }
     }
@@ -1122,8 +1140,15 @@ fn parse_rule(source: ListSource, line_no: usize, line: &str, regex_count: usize
             // preserves coverage for a rare shape.
             None => parse_generic_rule(stripped, match_case),
         }
-    } else if pattern.starts_with('/') {
-        // A `/regex/` rule (options already split off).
+    } else if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
+        // A `/regex/` rule (options already split off). The
+        // closing `/` is REQUIRED: a pattern that merely starts
+        // with `/` but has no closing slash — EasyList 124
+        // `/ad.css?` — is a plain filter, not a regex (record
+        // 89: the old code stripped the first and last chars as
+        // regex delimiters, turning `/ad.css?` into the regex
+        // `ad.css`, which matched "ad.css" inside
+        // "sharedhead.css"). A lone `/` is also plain.
         if regex_count >= MAX_REGEX_RULES {
             return ParseOutcome::RegexCapped;
         }
@@ -1356,14 +1381,20 @@ fn parse_generic_rule(pattern: &str, match_case: bool) -> Option<PatternKind> {
     Some(PatternKind::Generic { tokens })
 }
 
-/// Tokenize a pattern fragment: `*` → Star, `^` → Sep, anything
-/// else → Lit (lowercased unless `$match-case`).
+/// Tokenize a pattern fragment: `*` → Star, `^` → Sep, a
+/// trailing `?` → QueryEnd (the query-string boundary — see
+/// [`Token::QueryEnd`]), anything else → Lit (lowercased
+/// unless `$match-case`).
 fn tokenize(pattern: &str, match_case: bool) -> Vec<Token> {
-    pattern
-        .chars()
-        .map(|c| match c {
+    let chars: Vec<char> = pattern.chars().collect();
+    let last = chars.len().saturating_sub(1);
+    chars
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| match c {
             '*' => Token::Star,
             '^' => Token::Sep,
+            '?' if i == last => Token::QueryEnd,
             _ => Token::Lit(if match_case { c } else { c.to_ascii_lowercase() }),
         })
         .collect()
@@ -2037,4 +2068,119 @@ mod tests {
         assert!(leftovers.is_empty(), "no temp files left behind: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // --- record 89: `/`-leading patterns are not regexes -----------
+
+    #[test]
+    fn slash_leading_pattern_without_closing_slash_is_not_a_regex() {
+        // EasyList rule 124, verbatim: the Microsoft stylesheet
+        // `reimaginesharedhead.css` was blocked on-box because
+        // the matcher treated `/ad.css?` as the regex `ad.css`,
+        // which matches "ad.css" inside "sharedhead.css". A
+        // filter is a regex only when it starts AND ends with
+        // `/`; `/ad.css?` is a plain filter for the ad
+        // stylesheet, with a query string.
+        let b = blocker_with("/ad.css?$stylesheet\n");
+        let ms = "https://www.microsoft.com/en-us";
+        // The false positive: the filename merely contains
+        // "ad.css" as part of "sharedhead.css".
+        assert!(blocked(
+            &b,
+            "https://www.microsoft.com/msonecloudapi/assets/reimaginesharedhead.css",
+            Destination::Stylesheet,
+            ms
+        )
+        .is_none());
+        assert!(blocked(
+            &b,
+            "https://example.com/sharedhead.css",
+            Destination::Stylesheet,
+            PAGE
+        )
+        .is_none());
+        // The rule's real target: the ad.css file itself, with
+        // a query string (its path ends in /ad.css).
+        assert!(blocked(
+            &b,
+            "https://example.com/ad.css?v=2",
+            Destination::Stylesheet,
+            PAGE
+        )
+        .is_some());
+        // …and the bare file, with no query string.
+        assert!(blocked(
+            &b,
+            "https://example.com/ad.css",
+            Destination::Stylesheet,
+            PAGE
+        )
+        .is_some());
+        // A different filename that merely ends in the same
+        // letters is not the file.
+        assert!(blocked(
+            &b,
+            "https://example.com/ad.cssx",
+            Destination::Stylesheet,
+            PAGE
+        )
+        .is_none());
+        // `$stylesheet` still restricts the rule to stylesheets.
+        assert!(blocked(
+            &b,
+            "https://example.com/ad.css",
+            Destination::Script,
+            PAGE
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn slash_leading_tracker_pattern_still_blocks() {
+        // EasyPrivacy 3190, verbatim shape: the Adobe Helix RUM
+        // script was correctly blocked on-box. The same
+        // misclassification turned this plain pattern into the
+        // regex `.rum/@adobe/helix` — and, as a regex, it burned
+        // a slot under the regex cap; as a plain pattern it is a
+        // cheap substring match that still blocks the tracker.
+        let b = blocker_with("/.rum/@adobe/helix-\n");
+        assert!(blocked(
+            &b,
+            "https://rum.hlx.page/.rum/@adobe/helix-rum-js@%5E2/dist/alice.js",
+            Destination::Script,
+            "https://www.microsoft.com/en-us"
+        )
+        .is_some());
+        assert!(blocked(
+            &b,
+            "https://rum.hlx.page/other.js",
+            Destination::Script,
+            "https://www.microsoft.com/en-us"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn question_mark_is_literal_except_at_pattern_end() {
+        // A `?` in the middle of a plain pattern is a literal
+        // question mark, not a separator: `/foo?bar` matches a
+        // URL with a real `?`, not one with `/` in that spot.
+        let b = blocker_with("/foo?bar\n");
+        assert!(blocked(&b, "https://example.com/foo?bar", Destination::Image, PAGE).is_some());
+        assert!(blocked(&b, "https://example.com/foo/bar", Destination::Image, PAGE).is_none());
+    }
+
+    #[test]
+    fn regex_rule_requires_closing_slash() {
+        // A `/.../` rule (closing slash present) is a regex:
+        // `.` matches any character. The same text without the
+        // closing slash is a plain filter, where `.` is literal.
+        let re = blocker_with("/tracker./$script\n");
+        assert!(blocked(&re, "https://example.com/trackerX", Destination::Script, PAGE).is_some());
+        let plain = blocker_with("/tracker.\n");
+        assert!(blocked(&plain, "https://example.com/trackerX", Destination::Script, PAGE).is_none());
+        assert!(blocked(&plain, "https://example.com/tracker.", Destination::Script, PAGE).is_some());
+    }
+
+
+
 }
