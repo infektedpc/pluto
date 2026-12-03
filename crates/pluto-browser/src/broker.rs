@@ -146,7 +146,23 @@ impl NetworkBroker {
                 .lock()
                 .unwrap()
                 .record_event(record_key, &event);
-            if events.send(event).await.is_err() {
+            // Record 90 (render-blocking-timeout loss): the
+            // scheduler dedups identical asks, so a second
+            // waiter for an in-flight fetch receives the FIRST
+            // waiter's events, still tagged with the first
+            // waiter's id. The renderer routes deliveries by
+            // that id alone (`BrokerHandle::deliver`), so a
+            // late stylesheet that deduped onto its own timed-out
+            // render-blocking fetch starved — its bytes arrived
+            // tagged with the dead id and were dropped, and the
+            // late fetch waited forever on a token that never
+            // fires. Re-tag to this waiter's own id before
+            // forwarding: a no-op for the primary waiter, and
+            // the deduped waiter's fetch completes normally.
+            // The network log above already recorded the event
+            // under the shared record key, so the re-tag does
+            // not disturb the DevTools row.
+            if events.send(event.with_request_id(request_id)).await.is_err() {
                 break;
             }
         }
@@ -1289,9 +1305,18 @@ mod tests {
                         .unwrap_or("")
                         .split_whitespace()
                         .nth(1)
-                        .unwrap_or("/");
+                        .unwrap_or("/")
+                        .to_string();
+                    // Record 90: `/slow` answers after 500 ms,
+                    // so a second identical ask can dedup onto
+                    // the first while it is still in flight.
+                    if path == "/slow" {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
                     let response = if path == "/csp-doc" {
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: img-src 'none'\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndoc"
+                    } else if path == "/slow" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
                     } else {
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
                     };
@@ -1371,6 +1396,124 @@ mod tests {
         assert!(row.total() >= row.ttfb.unwrap());
         assert_eq!(row.outcome, NetworkOutcome::Done);
         assert_eq!(row.final_url.as_deref(), Some(base.as_str()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn serve_retags_deduped_events_to_the_waiters_own_id() {
+        // Record 90 (render-blocking-timeout loss): a late
+        // stylesheet that dedups onto its own timed-out
+        // render-blocking fetch used to starve — the scheduler
+        // fanned the first waiter's events out to the second
+        // waiter still tagged with the FIRST waiter's id, and
+        // the renderer's id-keyed delivery dropped them as
+        // late events for a dead fetch (`broker deliver dropped
+        // id=434/461/473` on-box), while the late fetch waited
+        // forever. The second waiter must see every event
+        // tagged with ITS OWN id, including the terminal Done.
+        let _home_lock = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let base = local_server().await;
+        let broker = Arc::new(NetworkBroker::new(Arc::new(ResourceLoader::new())));
+        let url = format!("{base}slow");
+        let first = request(434, 11, &url, Destination::Stylesheet);
+        let second = request(435, 11, &url, Destination::Stylesheet);
+        let (tx1, rx1) = tokio::sync::mpsc::channel(64);
+        let (tx2, rx2) = tokio::sync::mpsc::channel(64);
+        let b1 = Arc::clone(&broker);
+        let serve1 = tokio::spawn(async move { b1.serve(first, tx1).await });
+        // The first fetch is in flight (the server holds
+        // `/slow` 500 ms) before the identical second ask
+        // arrives, so the scheduler dedups it onto the first.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let b2 = Arc::clone(&broker);
+        let serve2 = tokio::spawn(async move { b2.serve(second, tx2).await });
+        let drain1 = tokio::spawn(async move { drain(rx1).await });
+        let drain2 = tokio::spawn(async move { drain(rx2).await });
+        serve1.await.unwrap();
+        serve2.await.unwrap();
+        let events1 = drain1.await.unwrap();
+        let events2 = drain2.await.unwrap();
+        assert!(
+            events1.iter().any(|e| matches!(e, ResourceEvent::Done { .. })),
+            "first waiter completes: {events1:?}"
+        );
+        assert!(
+            events2.iter().any(|e| matches!(e, ResourceEvent::Done { .. })),
+            "deduped waiter completes: {events2:?}"
+        );
+        assert!(
+            events1.iter().all(|e| e.request_id() == 434),
+            "first waiter's events keep its id: {events1:?}"
+        );
+        assert!(
+            events2.iter().all(|e| e.request_id() == 435),
+            "deduped waiter's events are re-tagged to its id: {events2:?}"
+        );
+        // One shared network row proves the second ask really
+        // deduped onto the first — without dedup this test
+        // would pass vacuously (two independent fetches).
+        assert_eq!(
+            broker.network_records(11).len(),
+            1,
+            "duplicate waiter shares the primary's row"
+        );
+    }
+
+    #[test]
+    fn resource_event_with_request_id_retags_every_variant() {
+        // Record 90: the re-tag helper `serve` relies on —
+        // every variant carries the new id and keeps its
+        // payload, so a deduped error is still an error for
+        // the waiter (a failed late sheet must NOT apply).
+        let headers = ResourceEvent::ResponseHeaders {
+            request_id: 434,
+            status: 200,
+            url: "https://example.com/a.css".to_string(),
+            headers: vec![("content-length".to_string(), "5".to_string())],
+            content_length: Some(5),
+        };
+        let retagged = headers.with_request_id(435);
+        assert_eq!(retagged.request_id(), 435);
+        assert!(matches!(
+            retagged,
+            ResourceEvent::ResponseHeaders { status: 200, .. }
+        ));
+        let chunk = ResourceEvent::BodyChunk {
+            request_id: 434,
+            bytes: vec![1, 2, 3],
+        }
+        .with_request_id(435);
+        assert_eq!(chunk.request_id(), 435);
+        assert!(matches!(
+            chunk,
+            ResourceEvent::BodyChunk { bytes, .. } if bytes == vec![1, 2, 3]
+        ));
+        assert_eq!(
+            ResourceEvent::Done { request_id: 434 }
+                .with_request_id(435)
+                .request_id(),
+            435
+        );
+        let error = ResourceEvent::Error {
+            request_id: 434,
+            code: "request".to_string(),
+            reason: "boom".to_string(),
+        }
+        .with_request_id(435);
+        assert_eq!(error.request_id(), 435);
+        assert!(matches!(
+            error,
+            ResourceEvent::Error { code, reason, .. }
+                if code == "request" && reason == "boom"
+        ));
+        assert_eq!(
+            ResourceEvent::Cancelled { request_id: 434 }
+                .with_request_id(435)
+                .request_id(),
+            435
+        );
     }
 
     #[tokio::test]

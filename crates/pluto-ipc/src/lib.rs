@@ -1229,6 +1229,58 @@ pub enum ResourceEvent {
     Cancelled { request_id: u64 },
 }
 
+impl ResourceEvent {
+    /// The event's request id.
+    pub fn request_id(&self) -> u64 {
+        match self {
+            ResourceEvent::ResponseHeaders { request_id, .. }
+            | ResourceEvent::BodyChunk { request_id, .. }
+            | ResourceEvent::Done { request_id }
+            | ResourceEvent::Error { request_id, .. }
+            | ResourceEvent::Cancelled { request_id } => *request_id,
+        }
+    }
+
+    /// A copy of this event tagged with a different request id.
+    /// The broker's scheduler dedups identical asks: a second
+    /// waiter for an in-flight fetch receives the first waiter's
+    /// events, still tagged with the first waiter's id. A waiter
+    /// forwards them on as its own fetch's events, so it must
+    /// re-tag them to its own id first — otherwise the
+    /// renderer's id-keyed delivery drops them as late events
+    /// for a dead fetch (the render-blocking-timeout loss:
+    /// the late stylesheet's bytes arrived, tagged with the
+    /// timed-out fetch's id, and were discarded).
+    pub fn with_request_id(self, request_id: u64) -> Self {
+        match self {
+            ResourceEvent::ResponseHeaders {
+                status,
+                url,
+                headers,
+                content_length,
+                ..
+            } => ResourceEvent::ResponseHeaders {
+                request_id,
+                status,
+                url,
+                headers,
+                content_length,
+            },
+            ResourceEvent::BodyChunk { bytes, .. } => ResourceEvent::BodyChunk {
+                request_id,
+                bytes,
+            },
+            ResourceEvent::Done { .. } => ResourceEvent::Done { request_id },
+            ResourceEvent::Error { code, reason, .. } => ResourceEvent::Error {
+                request_id,
+                code,
+                reason,
+            },
+            ResourceEvent::Cancelled { .. } => ResourceEvent::Cancelled { request_id },
+        }
+    }
+}
+
 /// One WebSocket lifecycle event, browser → renderer (Stage 16
 /// Phase 3, Rec 11). The browser-side pump owns the socket; the
 /// renderer only ever sees these plain-data events, delivered over
