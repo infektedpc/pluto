@@ -21,6 +21,7 @@
 
 use pluto_html::NodeId;
 use pluto_html::observers::{MutationObserverOptions, ObserverMutationRecord};
+use std::collections::HashMap;
 
 /// A handle to a DOM node, as held by JS wrappers. This is
 /// `pluto-html`'s generational slotmap key: the index identifies the
@@ -28,6 +29,58 @@ use pluto_html::observers::{MutationObserverOptions, ObserverMutationRecord};
 /// A key for a removed node never validates again, even if the slot is
 /// later reused by a different node.
 pub type DomKey = NodeId;
+
+/// Round 2 (record 87): a host-side memo for `querySelector(All)`
+/// results, keyed by `(scope, selector text)` and validated against
+/// the `Dom`'s revision ([`pluto_html::Dom::revision`]). Any
+/// mutation bumps the revision, so a cached entry is either current
+/// or stale — never wrong. The cache stores the raw selector text:
+/// two spellings of the same selector are two entries, which costs
+/// a repeat lookup, never a wrong answer.
+///
+/// One implementation shared by both hosts: the production host
+/// holds it behind a `Mutex` (its `Dom` is behind one too), the
+/// test host behind a `RefCell`. The cache itself is a plain
+/// `HashMap` — it deliberately lives here, not in `Dom`, because
+/// `Dom` must stay `Send + Sync` and `Clone`, and a cache would
+/// need interior mutability.
+#[derive(Debug, Default)]
+pub struct QueryCache {
+    map: HashMap<(DomKey, String), (u64, Vec<DomKey>)>,
+}
+
+impl QueryCache {
+    /// Max entries; the map is cleared wholesale when full rather
+    /// than evicting one entry, which keeps the code — and the
+    /// invalidation story — trivial.
+    pub const CAP: usize = 128;
+
+    /// Cached result for `(scope, selector)` at `revision`, or
+    /// `None` on a miss or a stale revision.
+    pub fn get(&self, scope: DomKey, selector: &str, revision: u64) -> Option<Vec<DomKey>> {
+        let (rev, results) = self.map.get(&(scope, selector.to_string()))?;
+        if *rev != revision {
+            return None;
+        }
+        Some(results.clone())
+    }
+
+    /// Store `results` at `revision`.
+    pub fn put(&mut self, scope: DomKey, selector: &str, revision: u64, results: Vec<DomKey>) {
+        if self.map.len() >= Self::CAP {
+            self.map.clear();
+        }
+        self.map
+            .insert((scope, selector.to_string()), (revision, results));
+    }
+
+    /// Drop every entry — used when the live `Dom` is swapped for
+    /// a fresh arena (a new arena reuses slot indices from
+    /// generation 0, so old keys could validate against new nodes).
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+}
 
 /// A layout box, as returned by a forced synchronous layout flush.
 /// All values are CSS pixels in the document's coordinate space.

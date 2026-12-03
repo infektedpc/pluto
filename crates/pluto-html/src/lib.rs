@@ -335,6 +335,20 @@ pub struct FormControlState {
     pub selection_end: usize,
 }
 
+/// A selector's key (rightmost compound's most selective simple
+/// selector) that [`Dom::seed_candidates`] can resolve from the
+/// lookup indexes. Only id / class / type seed — attribute and
+/// pseudo-class keys have no index and force a full walk.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SeedKey {
+    /// `#id`.
+    Id(String),
+    /// `.class`.
+    Class(String),
+    /// `tag`.
+    Tag(String),
+}
+
 /// The arena-allocated DOM tree for one document.
 #[derive(Debug, Clone, Default)]
 pub struct Dom {
@@ -369,6 +383,46 @@ pub struct Dom {
     /// never reach them: template contents are inert by
     /// construction.
     template_contents: HashMap<NodeId, NodeId>,
+    /// Round 2 (record 87) lookup indexes: connected elements
+    /// only (a detached node — `createElement` not yet appended,
+    /// a removed subtree, template contents — is never indexed,
+    /// per spec: `getElementById` / `querySelectorAll` search the
+    /// document tree). Buckets are in *link* order, not document
+    /// order — moves re-push at the end — so readers that need
+    /// document order sort with [`Dom::sort_by_document_order`],
+    /// unless [`Dom::index_order_dirty`] is false, in which case
+    /// link order IS document order (see that field). Maintained
+    /// in exactly two places: the link/detach core (subtree
+    /// add/remove) and the id/class attribute mutators. `Dom` is
+    /// `Send + Sync` (see the crate docs) — these are plain
+    /// `HashMap`s, so that still holds.
+    id_index: HashMap<String, Vec<NodeId>>,
+    class_index: HashMap<String, Vec<NodeId>>,
+    tag_index: HashMap<String, Vec<NodeId>>,
+    /// Round 2 (record 87): false while every index bucket is in
+    /// document order, so a single-bucket seed can skip the sort.
+    /// Set (never cleared) by anything that can put a bucket out
+    /// of document order: a move (detach of a connected node),
+    /// an insert-before (`link_at` with a position), a JS-driven
+    /// structural change (any append/insert/replace while the
+    /// parser's record suppression is off), or an `id` / `class`
+    /// change (the entry re-lands at the end of another bucket).
+    /// Pure parsing keeps it false: appends land in document
+    /// order (everything parsed so far precedes the insertion
+    /// point), removals preserve order, and the moves the tree
+    /// builder does (adoption agency, foster parenting) go through
+    /// detach / insert-before, which set it.
+    index_order_dirty: bool,
+    /// Round 2 (record 87) revision: bumped by every public
+    /// mutator that can change a query result (structure, any
+    /// attribute, character data, quirks mode). Hosts cache
+    /// `querySelector(All)` results against this revision
+    /// ([`pluto_js::host::QueryCache`]) — any mutation invalidates
+    /// the cache wholesale, cheap and airtight, with no
+    /// per-selector dependency tracking. The cache lives in the
+    /// host, not here: `Dom` must stay `Send + Sync` and `Clone`,
+    /// and a cache would need interior mutability.
+    revision: u64,
 }
 
 impl Dom {
@@ -445,6 +499,9 @@ impl Dom {
     }
 
     pub fn set_quirks_mode(&mut self, mode: QuirksMode) {
+        // Round 2 (record 87): quirks mode changes selector
+        // case rules — invalidate cached queries.
+        self.revision += 1;
         self.quirks_mode = mode;
     }
 
@@ -782,12 +839,370 @@ impl Dom {
         })
     }
 
+    // --- Round 2 (record 87) lookup indexes --------
+
+    /// Max seeded candidates for `querySelector(All)` before the
+    /// caller falls back to a full subtree walk. Seeding wins when
+    /// the key selector is selective; a broad key (`.item` on a
+    /// page of 2000 items) costs a sort on top of the candidate
+    /// scan, so past this cap the walk is cheaper.
+    pub const SEED_CANDIDATE_CAP: usize = 512;
+
+    /// Current revision (see the `revision` field docs). Any
+    /// cached query stored at another revision is stale.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// True when `id` is in the document tree (walking up parents
+    /// reaches the document root). Detached nodes — including
+    /// template contents — are not connected.
+    fn is_connected(&self, id: NodeId) -> bool {
+        let mut cur = Some(id);
+        while let Some(n) = cur {
+            match self.arena.get(n) {
+                Some(node) => match node.parent {
+                    Some(p) => cur = Some(p),
+                    None => return Some(n) == self.root,
+                },
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Add every element in `id`'s subtree (inclusive) to the
+    /// indexes. Callers guarantee the subtree just became
+    /// connected (linked under a connected parent).
+    fn index_subtree_add(&mut self, id: NodeId) {
+        // Phase 1 (immutable walk): collect per-element index data.
+        let mut items: Vec<(NodeId, String, Option<String>, Vec<String>)> = Vec::new();
+        let mut stack = vec![id];
+        while let Some(n) = stack.pop() {
+            let Some(node) = self.arena.get(n) else {
+                continue;
+            };
+            stack.extend(node.children.iter().copied());
+            if let NodeKind::Element { tag } = &node.kind {
+                let id_attr = node.attr("id").map(str::to_string);
+                let classes: Vec<String> = node
+                    .attr("class")
+                    .map(|c| c.split_ascii_whitespace().map(str::to_string).collect())
+                    .unwrap_or_default();
+                items.push((n, tag.clone(), id_attr, classes));
+            }
+        }
+        // Phase 2: insert (buckets are link order, not document
+        // order — see the field docs).
+        for (n, tag, id_attr, classes) in items {
+            self.tag_index.entry(tag).or_default().push(n);
+            if let Some(v) = id_attr {
+                self.id_index.entry(v).or_default().push(n);
+            }
+            for c in classes {
+                self.class_index.entry(c).or_default().push(n);
+            }
+        }
+    }
+
+    /// Remove every element in `id`'s subtree (inclusive) from the
+    /// indexes. Callers guarantee the subtree just became
+    /// disconnected (detached from a connected parent).
+    fn index_subtree_remove(&mut self, id: NodeId) {
+        // Phase 1: the doomed node set + the distinct bucket keys
+        // the subtree touches.
+        let mut doomed: HashSet<NodeId> = HashSet::new();
+        let mut tags: HashSet<String> = HashSet::new();
+        let mut ids: HashSet<String> = HashSet::new();
+        let mut classes: HashSet<String> = HashSet::new();
+        let mut stack = vec![id];
+        while let Some(n) = stack.pop() {
+            let Some(node) = self.arena.get(n) else {
+                continue;
+            };
+            stack.extend(node.children.iter().copied());
+            doomed.insert(n);
+            if let NodeKind::Element { tag } = &node.kind {
+                tags.insert(tag.clone());
+                if let Some(v) = node.attr("id") {
+                    ids.insert(v.to_string());
+                }
+                if let Some(v) = node.attr("class") {
+                    for c in v.split_ascii_whitespace() {
+                        classes.insert(c.to_string());
+                    }
+                }
+            }
+        }
+        // Phase 2: one retain pass per touched bucket (not one per
+        // node — a wide bucket would make per-node removal
+        // quadratic).
+        for tag in tags {
+            Self::index_bucket_remove(&mut self.tag_index, &tag, &doomed);
+        }
+        for id_key in ids {
+            Self::index_bucket_remove(&mut self.id_index, &id_key, &doomed);
+        }
+        for class in classes {
+            Self::index_bucket_remove(&mut self.class_index, &class, &doomed);
+        }
+    }
+
+    /// Drop every `doomed` node from one bucket; drop the bucket
+    /// itself when it empties.
+    fn index_bucket_remove(
+        index: &mut HashMap<String, Vec<NodeId>>,
+        key: &str,
+        doomed: &HashSet<NodeId>,
+    ) {
+        let mut empty = false;
+        if let Some(bucket) = index.get_mut(key) {
+            bucket.retain(|n| !doomed.contains(n));
+            empty = bucket.is_empty();
+        }
+        if empty {
+            index.remove(key);
+        }
+    }
+
+    /// After an `id` / `class` attribute change on a node, move
+    /// that node's entries between buckets. `old` / `new` are the
+    /// values before / after (`None` = absent). No-op for other
+    /// attributes and for disconnected nodes (their entries were
+    /// never in the index; linking adds them with current values).
+    fn index_update_attr(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
+        if !self.is_connected(id) {
+            return;
+        }
+        if name == "id" {
+            if let Some(o) = old {
+                let doomed: HashSet<NodeId> = [id].into_iter().collect();
+                Self::index_bucket_remove(&mut self.id_index, o, &doomed);
+            }
+            if let Some(v) = new {
+                // Round 2 (record 87): the entry re-lands at the
+                // end of its bucket, which is not its
+                // document-order position — buckets may no longer
+                // be in document order.
+                self.index_order_dirty = true;
+                self.id_index.entry(v.to_string()).or_default().push(id);
+            }
+        } else if name == "class" {
+            if let Some(o) = old {
+                for c in o.split_ascii_whitespace() {
+                    let doomed: HashSet<NodeId> = [id].into_iter().collect();
+                    Self::index_bucket_remove(&mut self.class_index, c, &doomed);
+                }
+            }
+            if let Some(v) = new {
+                // Round 2 (record 87): see the `id` arm above.
+                self.index_order_dirty = true;
+                for c in v.split_ascii_whitespace() {
+                    self.class_index.entry(c.to_string()).or_default().push(id);
+                }
+            }
+        }
+    }
+
+    /// First connected element with this `id`, in document order.
+    /// Exact match (the same semantics as the old full-tree walk:
+    /// no quirks-mode case folding). Duplicate ids are invalid
+    /// HTML but occur in the wild — the document-order sort only
+    /// runs when there is more than one candidate AND the bucket
+    /// may be out of order (see `index_order_dirty`).
+    pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
+        let bucket = self.id_index.get(id)?;
+        if bucket.len() == 1 || !self.index_order_dirty {
+            return bucket.first().copied();
+        }
+        let mut cands = bucket.clone();
+        self.sort_by_document_order(&mut cands);
+        cands.into_iter().next()
+    }
+
+    /// Sort `nodes` into document order.
+    ///
+    /// Mark every ancestor of every candidate, then take one
+    /// pre-order walk from the document root, descending only
+    /// into marked subtrees and emitting candidates in encounter
+    /// order — no per-candidate path allocations and no
+    /// sibling-index map per parent (the earlier path version
+    /// built a 2000-entry map for a wide parent, which cost more
+    /// than the walk it was meant to beat). Nodes in no tree from
+    /// the root (detached nodes) keep their input order at the
+    /// end; duplicates keep their input multiplicity. If the
+    /// input is malformed in a way the walk cannot reproduce
+    /// (length mismatch), it is left untouched rather than
+    /// corrupted.
+    pub fn sort_by_document_order(&self, nodes: &mut [NodeId]) {
+        if nodes.len() < 2 {
+            return;
+        }
+        let mut marked: HashSet<NodeId> = HashSet::new();
+        for &n in nodes.iter() {
+            let mut cur = Some(n);
+            while let Some(x) = cur {
+                if !marked.insert(x) {
+                    break;
+                }
+                cur = self.arena.get(x).and_then(|n| n.parent);
+            }
+        }
+        let wanted: HashSet<NodeId> = nodes.iter().copied().collect();
+        let mut out: Vec<NodeId> = Vec::with_capacity(nodes.len());
+        if let Some(root) = self.root {
+            let mut stack: Vec<NodeId> = vec![root];
+            while let Some(n) = stack.pop() {
+                if wanted.contains(&n) {
+                    out.push(n);
+                }
+                if marked.contains(&n) {
+                    for &c in self.children(n).iter().rev() {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+        if out.len() < nodes.len() {
+            // Leftovers: nodes the walk never reached (detached,
+            // or in a tree whose root is not the document root).
+            // They keep input order; duplicates keep multiplicity.
+            let mut emitted: HashMap<NodeId, usize> = HashMap::new();
+            for &n in out.iter() {
+                *emitted.entry(n).or_insert(0) += 1;
+            }
+            for &n in nodes.iter() {
+                let seen = emitted.entry(n).or_insert(0);
+                if *seen == 0 {
+                    out.push(n);
+                } else {
+                    *seen -= 1;
+                }
+            }
+        }
+        if out.len() == nodes.len() {
+            nodes.copy_from_slice(&out);
+        }
+    }
+
+    /// Seeded candidates for `querySelector(All)`: the union of
+    /// the index buckets for `keys` (one key per selector in the
+    /// list — each key is the rightmost compound's most selective
+    /// simple selector), restricted to `scope`'s subtree, in
+    /// document order. Every element matching the full selector
+    /// matches its key, so the union is a superset of the answer
+    /// and the host's full matcher filters it — seeding can only
+    /// skip work, never change the result.
+    ///
+    /// Returns `None` when seeding is not worthwhile: no keys
+    /// (the caller falls back to a full walk), or the union is
+    /// past [`Dom::SEED_CANDIDATE_CAP`] (a broad key's sort costs
+    /// more than the walk saves). Lookup keys are exact plus
+    /// ASCII-lowercase — a superset under any case rule (quirks
+    /// mode folds class matching; HTML type selectors are
+    /// ASCII-case-insensitive) — and the matcher filters.
+    pub fn seed_candidates(&self, scope: NodeId, keys: &[SeedKey]) -> Option<Vec<NodeId>> {
+        if keys.is_empty() {
+            return None;
+        }
+        // A disconnected scope — a `<template>` element's
+        // `content` fragment, or a detached subtree built by JS —
+        // holds elements the indexes never see, so seeding could
+        // miss matches and the caller must walk instead. A
+        // connected scope's subtree is fully indexed: template
+        // contents live outside the element tree (see
+        // `template_contents`), so they are never inside it.
+        // (Caught by `template_content_and_inner_html_round_trip`:
+        // `t.content.querySelector('b')` seeded to an empty set
+        // instead of finding the `<b>` inside the fragment.)
+        if !self.is_connected(scope) {
+            return None;
+        }
+        // Count first, without building the union: a broad key
+        // must fall back before paying for a set it will discard.
+        // Distinct lookup keys only — a node lives in exactly one
+        // bucket per key, so the sum is exact.
+        let mut lookups: Vec<&HashMap<String, Vec<NodeId>>> = Vec::new();
+        let mut lookup_keys: Vec<String> = Vec::new();
+        let mut seen: HashSet<(u8, String)> = HashSet::new();
+        for key in keys {
+            let (map, value): (&HashMap<String, Vec<NodeId>>, &str) = match key {
+                SeedKey::Id(v) => (&self.id_index, v),
+                SeedKey::Class(v) => (&self.class_index, v),
+                SeedKey::Tag(v) => (&self.tag_index, v),
+            };
+            let kind: u8 = match key {
+                SeedKey::Id(_) => 0,
+                SeedKey::Class(_) => 1,
+                SeedKey::Tag(_) => 2,
+            };
+            for variant in [value.to_string(), value.to_ascii_lowercase()] {
+                if seen.insert((kind, variant.clone())) {
+                    lookups.push(map);
+                    lookup_keys.push(variant);
+                }
+            }
+        }
+        let total: usize = lookups
+            .iter()
+            .zip(lookup_keys.iter())
+            .map(|(map, key)| map.get(key).map(|b| b.len()).unwrap_or(0))
+            .sum();
+        if total > Self::SEED_CANDIDATE_CAP {
+            return None;
+        }
+        // Fast path: exactly one non-empty bucket, and it is still
+        // in document order (`index_order_dirty` is false) — the
+        // bucket itself is the answer in order, no set and no
+        // sort. (Two buckets, even clean ones, interleave in
+        // document order, so the union below still sorts.)
+        if !self.index_order_dirty {
+            let non_empty: Vec<&Vec<NodeId>> = lookups
+                .iter()
+                .zip(lookup_keys.iter())
+                .filter_map(|(map, key)| map.get(key).filter(|b| !b.is_empty()))
+                .collect();
+            if let [bucket] = non_empty.as_slice() {
+                return Some(
+                    bucket
+                        .iter()
+                        .copied()
+                        .filter(|&n| self.is_descendant_or_self(n, scope))
+                        .collect(),
+                );
+            }
+        }
+        let mut set: HashSet<NodeId> = HashSet::with_capacity(total);
+        for (map, key) in lookups.iter().zip(lookup_keys.iter()) {
+            if let Some(bucket) = map.get(key) {
+                set.extend(bucket.iter().copied());
+            }
+        }
+        let mut out: Vec<NodeId> = set
+            .into_iter()
+            .filter(|&n| self.is_descendant_or_self(n, scope))
+            .collect();
+        self.sort_by_document_order(&mut out);
+        Some(out)
+    }
+
     // --- invariant-maintaining core (one path; all mutators go through it) ---
 
     /// Detach `child` from its current parent, if any. Returns the old
-    /// parent.
+    /// parent. Round 2 (record 87): a connected subtree leaves the
+    /// lookup indexes here — `link_at` re-adds it if it lands under
+    /// a connected parent, so a move is remove + add.
     fn detach(&mut self, child: NodeId) -> Option<NodeId> {
         let parent = self.arena.get(child).and_then(|n| n.parent);
+        if parent.is_some() && self.is_connected(child) {
+            self.index_subtree_remove(child);
+        }
         if let Some(parent) = parent {
             if let Some(p) = self.arena.get_mut(parent) {
                 p.children.retain(|&c| c != child);
@@ -801,9 +1216,20 @@ impl Dom {
 
     /// Link `child` under `parent` at `pos` (`None` = append). Detaches
     /// from any previous parent first, so a node is never listed under
-    /// two parents (adoption-agency moves depend on this).
+    /// two parents (adoption-agency moves depend on this). Round 2
+    /// (record 87): a subtree landing under a connected parent
+    /// joins the lookup indexes here.
     fn link_at(&mut self, parent: NodeId, child: NodeId, pos: Option<usize>) {
+        // Round 2 (record 87): a moved node re-lands at the end of
+        // its buckets, and an insert-before can land a fresh node
+        // ahead of bucket members parsed earlier (foster
+        // parenting) — either way buckets may no longer be in
+        // document order.
+        let was_connected = self.is_connected(child);
         self.detach(child);
+        if pos.is_some() || was_connected {
+            self.index_order_dirty = true;
+        }
         if let Some(node) = self.arena.get_mut(child) {
             node.parent = Some(parent);
         }
@@ -812,6 +1238,9 @@ impl Dom {
                 Some(p) if p <= node.children.len() => node.children.insert(p, child),
                 _ => node.children.push(child),
             }
+        }
+        if self.is_connected(parent) {
+            self.index_subtree_add(child);
         }
     }
 
@@ -844,6 +1273,18 @@ impl Dom {
     // --- public mutators (the same path the parser and JS both use) ---
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        // Round 2 (record 87): any structural change invalidates
+        // cached query results (see the `revision` field docs).
+        self.revision += 1;
+        if !self.suppress_records {
+            // Round 2 (record 87): a JS-driven append can land a
+            // fresh node ahead of bucket members that sort after
+            // the parent in document order — buckets may no longer
+            // be in document order. (During a parse, appends land
+            // in document order, so no flag; insert-before and
+            // moves are covered by `link_at`.)
+            self.index_order_dirty = true;
+        }
         let before = BeforeSnapshot::capture(self, child);
         let previous_sibling = self.children(parent).last().copied();
         self.link_at(parent, child, None);
@@ -860,6 +1301,7 @@ impl Dom {
     /// Insert `child` as a child of `parent` immediately before
     /// `sibling`. If `sibling` is not a child of `parent`, appends.
     pub fn insert_before(&mut self, parent: NodeId, sibling: NodeId, child: NodeId) {
+        self.revision += 1;
         let before = BeforeSnapshot::capture(self, child);
         let pos = self
             .arena
@@ -886,6 +1328,7 @@ impl Dom {
     /// Detach `child` from `parent`. (Lenient: detaches wherever the
     /// child currently lives.)
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) {
+        self.revision += 1;
         let before = BeforeSnapshot::capture(self, child);
         let (previous_sibling, next_sibling) = self.sibling_pair(child);
         self.detach(child);
@@ -901,6 +1344,7 @@ impl Dom {
 
     /// Detach `target` from whatever parent it has, if any.
     pub fn remove_from_parent(&mut self, target: NodeId) {
+        self.revision += 1;
         let before = BeforeSnapshot::capture(self, target);
         let (previous_sibling, next_sibling) = self.sibling_pair(target);
         if let Some(parent) = self.detach(target) {
@@ -918,6 +1362,7 @@ impl Dom {
     /// Replace `old` with `new` under `parent`, keeping `old`'s
     /// position among its siblings.
     pub fn replace_child(&mut self, parent: NodeId, old: NodeId, new: NodeId) {
+        self.revision += 1;
         let before = BeforeSnapshot::capture(self, old);
         let pos = self
             .arena
@@ -943,6 +1388,7 @@ impl Dom {
         if node == new_parent {
             return;
         }
+        self.revision += 1;
         let kids: Vec<NodeId> = self.children(node).to_vec();
         for kid in kids {
             let (previous_sibling, next_sibling) = self.sibling_pair(kid);
@@ -987,7 +1433,12 @@ impl Dom {
             MutationKind::AttributeChanged { name: name.to_string() },
             Some(before),
         );
-        self.notify_observers(ObserverMutationRecord::attribute(id, name, old_value));
+        self.notify_observers(ObserverMutationRecord::attribute(id, name, old_value.clone()));
+        // Round 2 (record 87): an `id` / `class` write moves the
+        // node's index entries, and any attribute write can change
+        // a selector match — invalidate cached queries.
+        self.revision += 1;
+        self.index_update_attr(id, name, old_value.as_deref(), Some(value));
         // Stage 13 Rec 1: an attribute write moves the control's
         // seeded default (and the live value only while clean).
         self.sync_form_default_on_attribute(id, name, true);
@@ -1008,7 +1459,10 @@ impl Dom {
                 MutationKind::AttributeRemoved { name: name.to_string() },
                 Some(before),
             );
-            self.notify_observers(ObserverMutationRecord::attribute(id, name, old_value));
+            self.notify_observers(ObserverMutationRecord::attribute(id, name, old_value.clone()));
+            // Round 2 (record 87): see `set_attribute`.
+            self.revision += 1;
+            self.index_update_attr(id, name, old_value.as_deref(), None);
             // Stage 13 Rec 1: removing the attribute clears the
             // seeded default (live value follows only while clean).
             self.sync_form_default_on_attribute(id, name, false);
@@ -1020,19 +1474,28 @@ impl Dom {
     /// carries new attributes.
     pub fn add_attrs_if_missing(&mut self, target: NodeId, attrs: Vec<(String, String)>) {
         let before = BeforeSnapshot::capture(self, target);
-        let mut added: Vec<String> = Vec::new();
+        let mut added: Vec<(String, String)> = Vec::new();
         if let Some(node) = self.arena.get_mut(target) {
             for (name, value) in attrs {
                 if !node.attrs.iter().any(|(n, _)| *n == name) {
-                    added.push(name.clone());
+                    added.push((name.clone(), value.clone()));
                     node.attrs.push((name, value));
                 }
             }
         }
-        if let Some(name) = added.first().cloned() {
+        // Round 2 (record 87): newly added `id` / `class`
+        // attributes join the indexes; any addition can change a
+        // selector match.
+        if !added.is_empty() {
+            self.revision += 1;
+            for (name, value) in &added {
+                self.index_update_attr(target, name, None, Some(value));
+            }
+        }
+        if let Some((name, _)) = added.first().cloned() {
             self.note_mutation(target, MutationKind::AttributeChanged { name }, Some(before));
         }
-        for name in added {
+        for (name, _) in added {
             self.notify_observers(ObserverMutationRecord::attribute(target, &name, None));
         }
     }
@@ -1041,6 +1504,9 @@ impl Dom {
     /// (`CharacterData.data` covers both; React's flight loader
     /// flips Suspense markers by writing to comment nodes).
     pub fn set_text(&mut self, id: NodeId, data: &str) {
+        // Round 2 (record 87): character data can change `:empty`
+        // matching — invalidate cached queries.
+        self.revision += 1;
         let before = BeforeSnapshot::capture(self, id);
         let old_value = self
             .arena
@@ -1061,6 +1527,7 @@ impl Dom {
     /// Append to an existing text node (adjacent-text merging: the
     /// builder hands the tree text in chunks).
     pub fn append_to_text(&mut self, id: NodeId, data: &str) {
+        self.revision += 1;
         let before = BeforeSnapshot::capture(self, id);
         let old_value = self.text(id).map(|v| v.to_string());
         if let Some(Node { kind: NodeKind::Text(contents), .. }) = self.arena.get_mut(id) {
@@ -2617,5 +3084,245 @@ mod tests {
         // A non-template element has no content fragment.
         let body = find_tag(&dom, root, "body").unwrap();
         assert!(dom.template_content(body).is_none());
+    }
+
+    // ---- Round 2 (record 87): lookup indexes + query cache ----
+
+    #[test]
+    fn id_index_finds_connected_only() {
+        let mut dom = parse("<div id=a><p id=b>hi</p></div><span id=c></span>");
+        let a = dom.get_element_by_id("a").unwrap();
+        assert_eq!(dom.tag(a), Some("div"));
+        assert_eq!(dom.get_element_by_id("b").map(|n| dom.tag(n)), Some(Some("p")));
+        assert!(dom.get_element_by_id("nope").is_none());
+        // A detached element is invisible until appended.
+        let fresh = dom.create_element_with_attrs("section", vec![("id".into(), "fresh".into())]);
+        assert!(dom.get_element_by_id("fresh").is_none());
+        let body = find_tag(&dom, dom.root().unwrap(), "body").unwrap();
+        dom.append_child(body, fresh);
+        assert_eq!(dom.get_element_by_id("fresh"), Some(fresh));
+        // And invisible again once removed.
+        dom.remove_from_parent(fresh);
+        assert!(dom.get_element_by_id("fresh").is_none());
+        // Moving a whole subtree keeps its ids findable.
+        let p = dom.get_element_by_id("b").unwrap();
+        let span = dom.get_element_by_id("c").unwrap();
+        dom.append_child(span, p);
+        assert_eq!(dom.get_element_by_id("b"), Some(p));
+        assert_eq!(dom.get_element_by_id("a"), Some(a));
+    }
+
+    #[test]
+    fn id_index_duplicate_returns_first_in_document_order() {
+        let mut dom = parse("<div id=x>first</div><div id=x>second</div>");
+        let first = dom.get_element_by_id("x").unwrap();
+        let body = find_tag(&dom, dom.root().unwrap(), "body").unwrap();
+        let kids = dom.children(body).to_vec();
+        assert_eq!(first, kids[0]);
+        // Move the second before the first: the answer follows the
+        // document order, not the link order.
+        dom.insert_before(body, kids[0], kids[1]);
+        let now_first = dom.get_element_by_id("x").unwrap();
+        assert_eq!(now_first, kids[1]);
+        assert_ne!(now_first, first);
+    }
+
+    #[test]
+    fn id_index_ignores_template_contents() {
+        let dom = parse("<template id=t><div id=hidden></div></template><div id=shown></div>");
+        assert!(dom.get_element_by_id("hidden").is_none());
+        assert!(dom.get_element_by_id("shown").is_some());
+        assert!(dom.get_element_by_id("t").is_some());
+    }
+
+    #[test]
+    fn seed_candidates_refuses_disconnected_scope() {
+        // Regression: `t.content.querySelector('b')` seeded to an
+        // empty set (template contents are never indexed) instead
+        // of falling back to the walk, so the `<b>` was missed.
+        // The same holds for a detached subtree built by JS.
+        let dom = parse("<template id=t><p class=in>Hello <b>world</b></p></template>");
+        let t = dom.get_element_by_id("t").unwrap();
+        let content = dom.template_content(t).unwrap();
+        assert!(
+            dom.seed_candidates(content, &[SeedKey::Tag("b".into())])
+                .is_none(),
+            "template content scope must fall back to the walk"
+        );
+        assert!(
+            dom.seed_candidates(content, &[SeedKey::Class("in".into())])
+                .is_none()
+        );
+        // The document scope still seeds.
+        assert!(
+            dom.seed_candidates(dom.root().unwrap(), &[SeedKey::Tag("template".into())])
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn attribute_writes_move_index_entries() {
+        let mut dom = parse("<div id=old class=\"a b\">x</div>");
+        let el = dom.get_element_by_id("old").unwrap();
+        dom.set_attribute(el, "id", "new");
+        assert!(dom.get_element_by_id("old").is_none());
+        assert_eq!(dom.get_element_by_id("new"), Some(el));
+        dom.set_attribute(el, "class", "c");
+        let seeded = dom
+            .seed_candidates(dom.root().unwrap(), &[SeedKey::Class("a".into())])
+            .unwrap();
+        assert!(!seeded.contains(&el), "stale class bucket after rewrite");
+        let seeded = dom
+            .seed_candidates(dom.root().unwrap(), &[SeedKey::Class("c".into())])
+            .unwrap();
+        assert!(seeded.contains(&el));
+        dom.remove_attribute(el, "id");
+        assert!(dom.get_element_by_id("new").is_none());
+        // Attribute writes on a detached node do not leak in.
+        let fresh = dom.create_element("div");
+        dom.set_attribute(fresh, "id", "ghost");
+        assert!(dom.get_element_by_id("ghost").is_none());
+    }
+
+    #[test]
+    fn seed_candidates_scoped_and_ordered() {
+        let dom = parse(
+            "<main id=m><div class=item>1</div><section><div class=item>2</div></section></main><div class=item>3</div>",
+        );
+        let root = dom.root().unwrap();
+        let main = dom.get_element_by_id("m").unwrap();
+        let all = dom
+            .seed_candidates(root, &[SeedKey::Class("item".into())])
+            .unwrap();
+        assert_eq!(all.len(), 3);
+        // Document order: 1, 2, 3 (not link order).
+        let texts: Vec<String> = all.iter().map(|&n| text_content(&dom, n)).collect();
+        assert_eq!(texts, vec!["1", "2", "3"]);
+        // Scoped to <main>: the third item is outside.
+        let scoped = dom
+            .seed_candidates(main, &[SeedKey::Class("item".into())])
+            .unwrap();
+        assert_eq!(scoped.len(), 2);
+        // Seeding is a superset for case: `#M` (uppercase) still
+        // finds the lowercase id via the lowercase variant.
+        let by_id = dom
+            .seed_candidates(root, &[SeedKey::Id("M".into())])
+            .unwrap();
+        assert!(by_id.contains(&main));
+    }
+
+    #[test]
+    fn seed_candidates_cap_falls_back() {
+        let mut html = String::from("<div>");
+        for _ in 0..600 {
+            html.push_str("<span class=x></span>");
+        }
+        html.push_str("</div>");
+        let dom = parse(&html);
+        // 600 candidates > SEED_CANDIDATE_CAP: no seeding, the
+        // caller walks instead.
+        assert!(
+            dom.seed_candidates(dom.root().unwrap(), &[SeedKey::Class("x".into())])
+                .is_none()
+        );
+        assert!(
+            dom.seed_candidates(dom.root().unwrap(), &[SeedKey::Tag("span".into())])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn revision_bumps_on_every_query_visible_mutation() {
+        // The host-side query cache keys off this revision, so
+        // every mutator that can change a selector match must bump
+        // it — structure, attributes, character data, quirks mode.
+        let mut dom = parse("<div id=a>text</div>");
+        let el = dom.get_element_by_id("a").unwrap();
+        let r0 = dom.revision();
+        dom.set_attribute(el, "class", "on");
+        assert!(dom.revision() > r0);
+        let r1 = dom.revision();
+        let text = dom.children(el)[0];
+        dom.set_text(text, "other");
+        assert!(dom.revision() > r1);
+        let r2 = dom.revision();
+        dom.remove_attribute(el, "class");
+        assert!(dom.revision() > r2);
+        let r3 = dom.revision();
+        let fresh = dom.create_element("div");
+        // Creating a detached node changes no query result.
+        assert_eq!(dom.revision(), r3);
+        dom.append_child(dom.root().unwrap(), fresh);
+        assert!(dom.revision() > r3);
+        let r4 = dom.revision();
+        dom.set_quirks_mode(QuirksMode::Quirks);
+        assert!(dom.revision() > r4);
+    }
+
+    #[test]
+    fn sort_by_document_order_handles_moves() {
+        let mut dom = parse("<div id=a></div><div id=b></div><div id=c></div>");
+        let a = dom.get_element_by_id("a").unwrap();
+        let b = dom.get_element_by_id("b").unwrap();
+        let c = dom.get_element_by_id("c").unwrap();
+        let mut nodes = vec![c, a, b];
+        dom.sort_by_document_order(&mut nodes);
+        assert_eq!(nodes, vec![a, b, c]);
+        // Move `c` to the front: the sort follows.
+        let body = find_tag(&dom, dom.root().unwrap(), "body").unwrap();
+        dom.insert_before(body, a, c);
+        let mut nodes = vec![b, c, a];
+        dom.sort_by_document_order(&mut nodes);
+        assert_eq!(nodes, vec![c, a, b]);
+    }
+
+    #[test]
+    fn index_order_flag_clean_after_parse_dirty_after_mutation() {
+        // A plain parse leaves every bucket in document order.
+        let mut dom = parse("<div id=a class=x>1</div><div id=b class=x>2</div>");
+        assert!(!dom.index_order_dirty);
+        // A pure removal preserves order — the flag stays clean.
+        let a = dom.get_element_by_id("a").unwrap();
+        dom.remove_from_parent(a);
+        assert!(!dom.index_order_dirty);
+        // A JS-style append (suppress off) can land a node ahead
+        // of bucket members that sort after its parent — dirty.
+        let body = find_tag(&dom, dom.root().unwrap(), "body").unwrap();
+        dom.append_child(body, a);
+        assert!(dom.index_order_dirty);
+        // And an id/class write re-lands an entry at a bucket end.
+        let mut dom = parse("<div id=a>1</div>");
+        assert!(!dom.index_order_dirty);
+        let a = dom.get_element_by_id("a").unwrap();
+        dom.set_attribute(a, "class", "x");
+        assert!(dom.index_order_dirty);
+    }
+
+    #[test]
+    fn seed_candidates_after_move_stays_in_document_order() {
+        // The dirty-flag path (sort) and the clean path (bucket
+        // order) must agree on document order. Move the third
+        // item ahead of the first, then append the first into a
+        // later container — both are JS-style moves.
+        let mut dom = parse(
+            "<main><div class=item>1</div><div class=item>2</div><div class=item>3</div></main><div id=late></div>",
+        );
+        let root = dom.root().unwrap();
+        let main = find_tag(&dom, root, "main").unwrap();
+        let late = dom.get_element_by_id("late").unwrap();
+        let items: Vec<NodeId> = dom.children(main).to_vec();
+        let (one, _two, three) = (items[0], items[1], items[2]);
+        dom.insert_before(main, one, three);
+        let seeded = dom
+            .seed_candidates(root, &[SeedKey::Class("item".into())])
+            .unwrap();
+        let texts: Vec<String> = seeded.iter().map(|&n| text_content(&dom, n)).collect();
+        assert_eq!(texts, vec!["3", "1", "2"]);
+        dom.append_child(late, one);
+        let seeded = dom
+            .seed_candidates(root, &[SeedKey::Class("item".into())])
+            .unwrap();
+        let texts: Vec<String> = seeded.iter().map(|&n| text_content(&dom, n)).collect();
+        assert_eq!(texts, vec!["3", "2", "1"]);
     }
 }

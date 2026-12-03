@@ -4813,19 +4813,7 @@ fn run_to_eof(builder: &mut TreeBuilder, tz: &mut Tokenizer) {
 }
 
 fn builder_set_cdata(builder: &TreeBuilder, tz: &mut Tokenizer) {
-    // Spec 13.2.5.42: `[CDATA[` is character data whenever the
-    // adjusted current node is not in the HTML namespace — that
-    // includes HTML integration points (foreignObject, svg title)
-    // and MathML text integration points.
-    let cur = builder.adjusted_current_node();
-    let foreign = match cur {
-        Some(c) => {
-            let ns = builder.ns_of(c);
-            !ns.is_empty() && ns != NS_HTML
-        }
-        None => false,
-    };
-    tz.cdata_allowed = foreign;
+    builder.sync_cdata_allowed(tz);
 }
 
 impl TreeBuilder {
@@ -4842,6 +4830,28 @@ impl TreeBuilder {
                 self.first_errors.push(e.clone());
             }
         }
+    }
+
+    /// Spec 13.2.5.42: `[CDATA[` is character data whenever the
+    /// adjusted current node is not in the HTML namespace — that
+    /// includes HTML integration points (foreignObject, svg title)
+    /// and MathML text integration points. The tokenizer reads
+    /// this flag on every pull, so it must be (re)synced before
+    /// each `next_token()` — the one-shot loop does it via
+    /// `builder_set_cdata`, and the streaming driver must do the
+    /// same (Round 2, record 87: the streaming driver never did,
+    /// so `<![CDATA[` inside `<svg>` parsed as a bogus comment on
+    /// every streamed page load).
+    pub(crate) fn sync_cdata_allowed(&self, tz: &mut Tokenizer) {
+        let cur = self.adjusted_current_node();
+        let foreign = match cur {
+            Some(c) => {
+                let ns = self.ns_of(c);
+                !ns.is_empty() && ns != NS_HTML
+            }
+            None => false,
+        };
+        tz.cdata_allowed = foreign;
     }
 }
 

@@ -25,10 +25,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use pluto_css::{Selector, Stylesheet};
+use pluto_css::{Selector, SimpleSelector, Stylesheet};
 use pluto_html::observers::{MutationObserverOptions, ObserverMutationRecord};
 use pluto_html::{
-    Dom, NodeId, NodeKind, Parser, QueuedScript, ScriptPaused, parse_fragment,
+    Dom, NodeId, NodeKind, Parser, QueuedScript, ScriptPaused, SeedKey, parse_fragment,
     resolve_url,
 };
 use pluto_ipc::{
@@ -38,7 +38,7 @@ use pluto_js::bindings::fetch::FetchStreamEvent;
 use pluto_js::bindings::websocket::{WebSocketBackend, WsConnectRequest, WsEvent};
 use pluto_js::host::{
     AnimateSpec, AnimationInfo, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
-    CanvasOutcome, CanvasPaintSpec, WaapiOp,
+    CanvasOutcome, CanvasPaintSpec, QueryCache, WaapiOp,
 };
 use pluto_js::{
     DomHost, DomHostError, DomKey, FetchBackend, FetchCompletion, FetchError, FetchRequest,
@@ -112,6 +112,14 @@ pub struct BrowserDomHost {
     /// a clone of it at finish time, and the tab thread re-syncs
     /// from here on every re-layout).
     dom: Arc<Mutex<Dom>>,
+    /// Round 2 (record 87): memoised `querySelector(All)` results,
+    /// validated against the `Dom`'s revision. The host owns the
+    /// cache (not the `Dom`, which must stay `Send + Sync` and
+    /// `Clone`) — and it is cleared whenever the live `Dom` is
+    /// swapped (see `set_dom`): a fresh arena reuses slot indices
+    /// from generation 0, so old keys could validate against new
+    /// nodes.
+    query_cache: Mutex<QueryCache>,
     /// The active parser, while one exists. `document.write` /
     /// `open` / `close` drive its `DocumentWriter` through this
     /// handle; `None` after the parse (the post-parse implicit-`open`
@@ -273,6 +281,7 @@ impl BrowserDomHost {
     ) -> Self {
         Self {
             dom,
+            query_cache: Mutex::new(QueryCache::default()),
             parser: None,
             layout_tx,
             viewport,
@@ -339,6 +348,9 @@ impl BrowserDomHost {
     /// parser — and its arena — for a fresh one).
     pub fn set_dom(&mut self, dom: Arc<Mutex<Dom>>) {
         self.dom = dom;
+        // A new arena means new keys: drop every cached result,
+        // or an old key could validate against a new node.
+        self.query_cache.lock().unwrap().clear();
     }
 
     /// Update the viewport the forced-flush rebuilds use.
@@ -1055,6 +1067,19 @@ impl BrowserDomHost {
     }
 }
 
+/// Round 2 (record 87): the index seed for one selector — its key
+/// selector's id / class / type part, if it has one. Attribute,
+/// pseudo-class, universal and pseudo-element keys have no index
+/// and force a full walk (`None`).
+fn seed_key_for(sel: &Selector) -> Option<SeedKey> {
+    match sel.key_selector()? {
+        SimpleSelector::Id(v) => Some(SeedKey::Id(v.clone())),
+        SimpleSelector::Class(v) => Some(SeedKey::Class(v.clone())),
+        SimpleSelector::Type(v) => Some(SeedKey::Tag(v.clone())),
+        _ => None,
+    }
+}
+
 fn escape_text(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1189,16 +1214,9 @@ impl DomHost for BrowserDomHost {
     }
 
     fn get_element_by_id(&self, id: &str) -> Option<DomKey> {
-        let dom = self.dom.lock().unwrap();
-        let root = dom.root()?;
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if dom.attr(node, "id") == Some(id) {
-                return Some(node);
-            }
-            stack.extend(dom.children(node).iter().rev());
-        }
-        None
+        // Round 2 (record 87): the Dom's id index — O(1) instead
+        // of a full-tree walk per call.
+        self.dom.lock().unwrap().get_element_by_id(id)
     }
 
     fn text_content(&self, key: DomKey) -> Option<String> {
@@ -1504,19 +1522,44 @@ impl DomHost for BrowserDomHost {
 
     fn query_selector_all(&self, scope: DomKey, selector: &str) -> Vec<DomKey> {
         let dom = self.dom.lock().unwrap();
+        if dom.get(scope).is_none() {
+            return Vec::new();
+        }
+        // Round 2 (record 87): a repeat query at the same tree
+        // revision is a cache hit — no walk, no matching.
+        let revision = dom.revision();
+        if let Some(cached) = self.query_cache.lock().unwrap().get(scope, selector, revision)
+        {
+            return cached;
+        }
         let selectors = Self::parse_selector_list(selector);
         let mut out = Vec::new();
-        if selectors.is_empty() || dom.get(scope).is_none() {
+        if selectors.is_empty() {
             return out;
         }
         let state = ElementState::default();
-        let mut stack = vec![scope];
-        let mut order: Vec<DomKey> = Vec::new();
-        while let Some(node) = stack.pop() {
-            order.push(node);
-            stack.extend(dom.children(node).iter().rev());
-        }
-        for node in order {
+        // Seed from the Dom's indexes when every selector in the
+        // list has a seedable key (id / class / type) and the
+        // union stays under the cap; otherwise walk the scope
+        // subtree as before. Seeding only narrows the candidate
+        // set — the full matcher still decides every node.
+        let keys: Option<Vec<SeedKey>> = selectors.iter().map(seed_key_for).collect();
+        let seeded = keys
+            .as_ref()
+            .and_then(|keys| dom.seed_candidates(scope, keys));
+        let candidates: Vec<DomKey> = match seeded {
+            Some(cands) => cands,
+            None => {
+                let mut stack = vec![scope];
+                let mut order: Vec<DomKey> = Vec::new();
+                while let Some(node) = stack.pop() {
+                    order.push(node);
+                    stack.extend(dom.children(node).iter().rev());
+                }
+                order
+            }
+        };
+        for node in candidates {
             if !matches!(
                 dom.get(node).map(|n| &n.kind),
                 Some(NodeKind::Element { .. })
@@ -1530,6 +1573,10 @@ impl DomHost for BrowserDomHost {
                 out.push(node);
             }
         }
+        self.query_cache
+            .lock()
+            .unwrap()
+            .put(scope, selector, revision, out.clone());
         out
     }
 

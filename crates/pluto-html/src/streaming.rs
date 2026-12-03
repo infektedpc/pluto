@@ -773,6 +773,14 @@ impl Parser {
 
         let mut out = Vec::new();
         loop {
+            // Round 2 (record 87): sync the CDATA flag before
+            // every pull, like the one-shot loop does — without
+            // this, `<![CDATA[` inside `<svg>` / MathML parsed as
+            // a bogus comment on every streamed load.
+            {
+                let builder = self.builder.as_mut().unwrap();
+                builder.sync_cdata_allowed(&mut self.tokenizer);
+            }
             let Some(token) = self.tokenizer.next_token() else {
                 // Buffer ends mid-token: wait for more input.
                 self.drain_builder_events(&mut out);
@@ -822,7 +830,15 @@ impl Parser {
         self.tokenizer.set_eof();
         // Drain any remaining tokens.
         let mut queued_events = Vec::new();
-        while let Some(token) = self.tokenizer.next_token() {
+        loop {
+            // Same CDATA sync as `feed` (see above).
+            {
+                let builder = self.builder.as_mut().unwrap();
+                builder.sync_cdata_allowed(&mut self.tokenizer);
+            }
+            let Some(token) = self.tokenizer.next_token() else {
+                break;
+            };
             if matches!(token, Token::Eof) {
                 break;
             }

@@ -76,6 +76,11 @@ enum State {
     ScriptDataEscaped,
     ScriptDataDoubleEscaped,
     PlainText,
+    /// Inside a `<![CDATA[` section in foreign content (Round 2,
+    /// record 87): a partial text return must resume here on the
+    /// next pull, not fall back to Data — otherwise the `]]>`
+    /// terminator split across chunks leaks into the text.
+    Cdata,
 }
 
 pub struct Tokenizer {
@@ -314,16 +319,43 @@ impl Tokenizer {
         }
     }
 
+    /// True when the `&` at the current position could still become
+    /// a character reference once more input arrives: the buffer ends
+    /// right after `&`, after `&#`, or after `&#x` / `&#X` (a
+    /// numeric reference with no digits yet). (Longer prefixes —
+    /// `&am`, `&#x4` — are already covered by the `Some("")` wait
+    /// sentinel in `consume_char_ref` / `consume_numeric_ref`.) At
+    /// EOF this is false: a truncated reference is literal text.
+    /// Callers use this after `consume_char_ref` returns `None`
+    /// with the position still at `&` — every `None` path leaves
+    /// it there.
+    fn char_ref_incomplete(&self) -> bool {
+        if self.eof || self.peek() != Some('&') {
+            return false;
+        }
+        match self.peek_at(1) {
+            None => true,
+            Some('#') => match self.peek_at(2) {
+                None => true,
+                Some(c) if c == 'x' || c == 'X' => self.peek_at(3).is_none(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     // -- character references ---------------------------------------------
 
     /// Consume a character reference at the current position (which
     /// must be `&`). Returns the decoded string, or `None` if this
     /// is not a reference (caller emits a literal `&`). On
     /// incomplete input at end-of-buffer without EOF, returns
-    /// `Some("")` with the position left at `&` — signalled by the
-    /// caller via [`Tokenizer::need_more`] after this returns empty
-    /// and the position did not advance... (simpler: this function
-    /// never consumes on failure; `None` means "literal &".)
+    /// `Some("")` with the position left at `&` (the caller waits
+    /// for more input); the two cases this sentinel does not cover
+    /// — `&` / `&#` as the last buffered input — return `None`
+    /// with the position still at `&`, and the caller waits via
+    /// [`Tokenizer::char_ref_incomplete`]. This function never
+    /// consumes on failure.
     ///
     /// `in_attr`: the attribute-value legacy rule — a semicolon-less
     /// named reference followed by `=` or an ASCII alphanumeric is
@@ -334,10 +366,9 @@ impl Tokenizer {
         // Need at least one more char, or EOF.
         if self.peek_at(1).is_none() {
             if self.need_more() {
-                // Incomplete: do not consume; caller will retry after
-                // more input arrives. Signal via a sentinel: leave
-                // pos at save and return None, but the caller checks
-                // need_more() before treating it as literal.
+                // Incomplete: do not consume; the caller waits
+                // via `char_ref_incomplete` and retries after more
+                // input arrives.
                 return None;
             }
             return None;
@@ -536,6 +567,7 @@ impl Tokenizer {
             State::ScriptDataEscaped => self.script_data_token(true),
             State::ScriptDataDoubleEscaped => self.script_double_escaped_token(),
             State::PlainText => self.plain_text_token(),
+            State::Cdata => self.cdata_section(),
         };
         if result.is_none() {
             self.pos = save_pos;
@@ -564,7 +596,6 @@ impl Tokenizer {
             };
             match c {
                 '&' => {
-                    let save = self.pos;
                     match self.consume_char_ref(false) {
                         Some(v) => {
                             if v.is_empty() {
@@ -578,7 +609,11 @@ impl Tokenizer {
                             text.push_str(&v);
                         }
                         None => {
-                            if self.pos == save && self.need_more() && self.peek_at(1).is_none() {
+                            if self.char_ref_incomplete() {
+                                // `&` (or `&#`) is the last buffered
+                                // input; the next chunk may complete
+                                // the reference. Wait for it instead
+                                // of emitting a literal `&`.
                                 if text.is_empty() {
                                     return None;
                                 }
@@ -923,6 +958,14 @@ impl Tokenizer {
                                     value.push_str(&v);
                                 }
                                 None => {
+                                    // Round 2 (record 87): `&` / `&#`
+                                    // at the buffer end may still
+                                    // complete — wait for more input
+                                    // instead of baking a literal `&`
+                                    // into the attribute value.
+                                    if self.char_ref_incomplete() {
+                                        return None;
+                                    }
                                     value.push('&');
                                     self.pos += 1;
                                 }
@@ -961,6 +1004,14 @@ impl Tokenizer {
                                     value.push_str(&v);
                                 }
                                 None => {
+                                    // Round 2 (record 87): `&` / `&#`
+                                    // at the buffer end may still
+                                    // complete — wait for more input
+                                    // instead of baking a literal `&`
+                                    // into the attribute value.
+                                    if self.char_ref_incomplete() {
+                                        return None;
+                                    }
                                     value.push('&');
                                     self.pos += 1;
                                 }
@@ -1002,6 +1053,14 @@ impl Tokenizer {
                                     value.push_str(&v);
                                 }
                                 None => {
+                                    // Round 2 (record 87): `&` / `&#`
+                                    // at the buffer end may still
+                                    // complete — wait for more input
+                                    // instead of baking a literal `&`
+                                    // into the attribute value.
+                                    if self.char_ref_incomplete() {
+                                        return None;
+                                    }
                                     value.push('&');
                                     self.pos += 1;
                                 }
@@ -1086,6 +1145,11 @@ impl Tokenizer {
             }
             self.consume_str_ignore_case("[CDATA[");
             if self.cdata_allowed {
+                // Round 2 (record 87): enter the CDATA state so a
+                // partial text return resumes in the section (see
+                // `State::Cdata`); the section itself resets to
+                // Data on `]]>` / EOF.
+                self.state = State::Cdata;
                 return self.cdata_section();
             }
             self.error("CDATA section in HTML content treated as bogus comment");
@@ -1099,11 +1163,17 @@ impl Tokenizer {
     }
 
     fn cdata_section(&mut self) -> Option<Token> {
+        // `self.state` is `State::Cdata` on entry (set by
+        // `markup_declaration_open` or by `next_token`'s dispatch
+        // when resuming). It stays Cdata across a partial-text
+        // return so the next pull resumes the section; the
+        // terminator / EOF paths below reset it to Data.
         let mut text = String::new();
         loop {
             match self.peek() {
                 None => {
                     if self.eof {
+                        self.state = State::Data;
                         break;
                     }
                     if text.is_empty() {
@@ -1113,6 +1183,22 @@ impl Tokenizer {
                 }
                 Some(']') if self.peek_at(1) == Some(']') && self.peek_at(2) == Some('>') => {
                     self.pos += 3;
+                    self.state = State::Data;
+                    break;
+                }
+                Some(']') if !self.eof
+                    && (self.peek_at(1).is_none()
+                        || (self.peek_at(1) == Some(']')
+                            && self.peek_at(2).is_none())) =>
+                {
+                    // Round 2 (record 87): `]]>` split across
+                    // chunks — a trailing `]` or `]]` at the buffer
+                    // end may still become the terminator. Wait for
+                    // more input instead of baking the brackets
+                    // into the text.
+                    if text.is_empty() {
+                        return None;
+                    }
                     break;
                 }
                 Some(c) => {
@@ -1153,10 +1239,12 @@ impl Tokenizer {
                         }
                         break;
                     }
-                    if data.is_empty() && !from_question {
-                        return None;
-                    }
-                    break;
+                    // Round 2 (record 87): a bogus comment split
+                    // across chunks is not a token yet — the old
+                    // code emitted the truncated data here. Wait
+                    // for more input; `next_token` rolls the whole
+                    // `<?` / `<!` attempt back.
+                    return None;
                 }
                 Some('>') => {
                     self.pos += 1;
@@ -1178,6 +1266,14 @@ impl Tokenizer {
     fn comment_token(&mut self) -> Option<Token> {
         // After '<!--'. Implements the comment state machine in a
         // compact scan: look for '-->' / '--!>' / abrupt '>'.
+        //
+        // Round 2 (record 87): every end-of-buffer exit WITHOUT
+        // EOF returns `None` — the partial comment is NOT a token.
+        // The old code `break` (emitting the truncated data) when
+        // data was non-empty, so `<!-- c o m m e n t -->` fed in
+        // 3-byte chunks parsed as comment ` c ` + text
+        // `o m m e n t -->`. `next_token`'s rollback re-parses the
+        // whole `<!--...` from its start once more input arrives.
         let mut data = String::new();
         loop {
             match self.peek() {
@@ -1186,10 +1282,7 @@ impl Tokenizer {
                         self.error("eof in comment");
                         break;
                     }
-                    if data.is_empty() {
-                        return None;
-                    }
-                    break;
+                    return None;
                 }
                 Some('>') => {
                     // Abrupt closing of an empty comment "<!-->".
@@ -1222,10 +1315,9 @@ impl Tokenizer {
                                     return Some(Token::Comment(data));
                                 }
                                 None => {
-                                    if data.is_empty() {
-                                        return None;
-                                    }
-                                    break;
+                                    // `--!` at the buffer end: the
+                                    // next chunk may bring `>`.
+                                    return None;
                                 }
                                 _ => {
                                     data.push('-');
@@ -1239,10 +1331,9 @@ impl Tokenizer {
                                 return Some(Token::Comment(data));
                             }
                             None => {
-                                if data.is_empty() {
-                                    return None;
-                                }
-                                break;
+                                // `--` at the buffer end: the next
+                                // chunk may bring `>` or `!>`.
+                                return None;
                             }
                             _ => {
                                 data.push('-');
@@ -1260,10 +1351,9 @@ impl Tokenizer {
                             return Some(Token::Comment(data));
                         }
                         None => {
-                            if data.is_empty() {
-                                return None;
-                            }
-                            break;
+                            // `-` at the buffer end: the next chunk
+                            // may bring `-` (toward `-->`).
+                            return None;
                         }
                         _ => {
                             data.push('-');
@@ -1643,6 +1733,15 @@ impl Tokenizer {
                         text.push_str(&v);
                     }
                     None => {
+                        // Round 2 (record 87): `&` / `&#` at the
+                        // buffer end may still complete — same wait
+                        // as the data state (see `char_ref_incomplete`).
+                        if self.char_ref_incomplete() {
+                            if text.is_empty() {
+                                return None;
+                            }
+                            break;
+                        }
                         text.push('&');
                         self.pos += 1;
                     }
@@ -1755,16 +1854,59 @@ impl Tokenizer {
                     }
                     // '<!--' enters escaped state; '<script' in
                     // escaped state enters double-escaped state.
-                    if self.peek_at(1) == Some('!')
-                        && self.peek_at(2) == Some('-')
-                        && self.peek_at(3) == Some('-')
-                    {
-                        if self.peek_at(3).is_none() && !self.eof {
+                    //
+                    // Round 2 (record 87): both openers may be
+                    // split across chunks. A tail of `<!` or `<!-`
+                    // at the buffer end is not yet decided — the
+                    // old code consumed the `<` as text and the
+                    // escape never happened. Likewise `<scri` (a
+                    // strict prefix of `<script`) and a complete
+                    // `<script` whose delimiter has not arrived yet
+                    // must wait, not fall through to literal text.
+                    if !self.eof {
+                        let b1 = self.peek_at(1);
+                        let b2 = self.peek_at(2);
+                        let b3 = self.peek_at(3);
+                        if (b1 == Some('!') && b2.is_none())
+                            || (b1 == Some('!') && b2 == Some('-') && b3.is_none())
+                        {
                             if text.is_empty() {
                                 return None;
                             }
                             break;
                         }
+                        if escaped {
+                            // Chars available after '<', up to
+                            // "script".len(): a strict prefix of
+                            // `<script` at the buffer end is not yet
+                            // decided (the next chunk may complete
+                            // it, or refute it, e.g. `<scripX`).
+                            let mut avail = String::new();
+                            for k in 1..7 {
+                                match self.peek_at(k) {
+                                    Some(c) => avail.push(c),
+                                    None => break,
+                                }
+                            }
+                            let prefix_undecided = !avail.is_empty()
+                                && avail.len() < 6
+                                && "script"
+                                    .starts_with(&avail.to_ascii_lowercase());
+                            if prefix_undecided
+                                || (self.starts_with_at(1, "script")
+                                    && self.peek_at(7).is_none())
+                            {
+                                if text.is_empty() {
+                                    return None;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if self.peek_at(1) == Some('!')
+                        && self.peek_at(2) == Some('-')
+                        && self.peek_at(3) == Some('-')
+                    {
                         text.push_str("<!--");
                         self.pos += 4;
                         self.state = State::ScriptDataEscaped;
@@ -1792,6 +1934,21 @@ impl Tokenizer {
                     self.pos += 1;
                 }
                 Some('-') if escaped => {
+                    // Round 2 (record 87): `-->` split across
+                    // chunks — a `-` or `--` at the buffer end may
+                    // still become the `-->` that exits the escaped
+                    // state. Wait for more input instead of baking
+                    // the dashes into the text.
+                    if !self.eof
+                        && (self.peek_at(1).is_none()
+                            || (self.peek_at(1) == Some('-')
+                                && self.peek_at(2).is_none()))
+                    {
+                        if text.is_empty() {
+                            return None;
+                        }
+                        break;
+                    }
                     if self.peek_at(1) == Some('-')
                         && self.peek_at(2) == Some('>')
                     {
@@ -1890,6 +2047,20 @@ impl Tokenizer {
                     // Spec 13.2.5.30: `-->` in the double-escaped
                     // state exits to the (single) escaped state, so
                     // a following `</script>` is a real end tag.
+                    //
+                    // Round 2 (record 87): `-->` split across
+                    // chunks — same wait as the single-escaped
+                    // state above.
+                    if !self.eof
+                        && (self.peek_at(1).is_none()
+                            || (self.peek_at(1) == Some('-')
+                                && self.peek_at(2).is_none()))
+                    {
+                        if text.is_empty() {
+                            return None;
+                        }
+                        break;
+                    }
                     if self.peek_at(1) == Some('-') && self.peek_at(2) == Some('>') {
                         text.push_str("-->");
                         self.pos += 3;

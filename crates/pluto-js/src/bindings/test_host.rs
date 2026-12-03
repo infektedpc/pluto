@@ -16,15 +16,16 @@
 //! cannot be adopted directly). Fragment `<script>` elements are
 //! cloned but inert — nothing here ever executes them.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 
 use pluto_html::observers::{MutationObserverOptions, ObserverMutationRecord};
-use pluto_html::{Dom, NodeId, NodeKind, parse, parse_fragment};
+use pluto_html::{Dom, NodeId, NodeKind, SeedKey, parse, parse_fragment};
 
 use crate::host::{
     AnimateSpec, AnimationInfo, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
-    CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry, WaapiOp,
+    CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry, QueryCache,
+    WaapiOp,
 };
 
 /// Host-visible side effects the test host records (navigation +
@@ -64,6 +65,12 @@ pub struct TestHostLog {
 pub struct TestHost {
     /// The document. Tests may read it directly to assert DOM state.
     pub dom: Dom,
+    /// Round 2 (record 87): memoised `querySelector(All)` results,
+    /// validated against `dom.revision()` — the same `QueryCache`
+    /// the production host holds behind a `Mutex`; here a `RefCell`
+    /// (the test host is single-threaded, and `query_selector_all`
+    /// takes `&self`).
+    query_cache: RefCell<QueryCache>,
     /// `document.write` calls, in order (the text as written).
     pub writes: Vec<String>,
     /// Errors reported through [`DomHost::report_error`].
@@ -133,6 +140,7 @@ impl TestHost {
     pub fn from_html_with_log(html: &str, log: Arc<Mutex<TestHostLog>>) -> Self {
         Self {
             dom: parse(html),
+            query_cache: RefCell::new(QueryCache::default()),
             writes: Vec::new(),
             errors: Vec::new(),
             flushes: 0,
@@ -509,6 +517,81 @@ fn is_raw_text(tag: &str) -> bool {
 }
 
 impl TestHost {
+    /// Test-only escape hatch for the Round 2 benchmark: run
+    /// `query_selector_all` with seeding forced off, i.e. the
+    /// pre-Round-2 algorithm (parse + full walk + match), for
+    /// before/after numbers in the same binary.
+    #[cfg(test)]
+    pub(crate) fn query_selector_all_unseeded(
+        &self,
+        scope: DomKey,
+        selector: &str,
+    ) -> Vec<DomKey> {
+        self.query_selector_all_impl(scope, selector, false)
+    }
+
+    fn query_selector_all_impl(
+        &self,
+        scope: DomKey,
+        selector: &str,
+        seed: bool,
+    ) -> Vec<DomKey> {
+        if self.dom.get(scope).is_none() {
+            return Vec::new();
+        }
+        // Round 2 (record 87): repeat queries at the same tree
+        // revision are a cache hit — no walk, no matching.
+        let revision = self.dom.revision();
+        if let Some(cached) = self.query_cache.borrow().get(scope, selector, revision) {
+            return cached;
+        }
+        let selectors = parse_selector_list(selector);
+        let mut out = Vec::new();
+        if selectors.is_empty() {
+            return out;
+        }
+        // Seed from the indexes when every selector in the list
+        // has a seedable key (rightmost compound's id / class /
+        // tag) and the union stays under the cap; otherwise walk
+        // the scope subtree as before. Seeding only narrows the
+        // candidate set — the matcher below still decides.
+        let keys: Option<Vec<SeedKey>> =
+            selectors.iter().map(test_seed_key).collect();
+        let seeded = if seed {
+            keys.as_ref()
+                .and_then(|keys| self.dom.seed_candidates(scope, keys))
+        } else {
+            None
+        };
+        let candidates: Vec<DomKey> = match seeded {
+            Some(cands) => cands,
+            None => {
+                let mut stack = vec![scope];
+                let mut order: Vec<DomKey> = Vec::new();
+                while let Some(node) = stack.pop() {
+                    order.push(node);
+                    stack.extend(self.dom.children(node).iter().rev());
+                }
+                order
+            }
+        };
+        for node in candidates {
+            if !matches!(
+                self.dom.get(node).map(|n| &n.kind),
+                Some(NodeKind::Element { .. })
+            ) {
+                continue;
+            }
+            if selectors.iter().any(|s| self.matches(s, node)) {
+                out.push(node);
+            }
+        }
+        self.query_cache
+            .borrow_mut()
+            .put(scope, selector, revision, out.clone());
+        out
+    }
+
     /// A canvas's size from its `width` / `height` attributes
     /// (300×150 default).
     fn canvas_attr_size(&self, key: DomKey) -> (u32, u32) {
@@ -835,15 +918,8 @@ impl DomHost for TestHost {
     }
 
     fn get_element_by_id(&self, id: &str) -> Option<DomKey> {
-        let root = self.dom.root()?;
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if self.dom.attr(node, "id") == Some(id) {
-                return Some(node);
-            }
-            stack.extend(self.dom.children(node).iter().rev());
-        }
-        None
+        // Round 2 (record 87): the Dom's id index.
+        self.dom.get_element_by_id(id)
     }
 
     fn text_content(&self, key: DomKey) -> Option<String> {
@@ -1069,29 +1145,7 @@ impl DomHost for TestHost {
     }
 
     fn query_selector_all(&self, scope: DomKey, selector: &str) -> Vec<DomKey> {
-        let selectors = parse_selector_list(selector);
-        let mut out = Vec::new();
-        if selectors.is_empty() || self.dom.get(scope).is_none() {
-            return out;
-        }
-        let mut stack = vec![scope];
-        let mut order: Vec<DomKey> = Vec::new();
-        while let Some(node) = stack.pop() {
-            order.push(node);
-            stack.extend(self.dom.children(node).iter().rev());
-        }
-        for node in order {
-            if !matches!(
-                self.dom.get(node).map(|n| &n.kind),
-                Some(NodeKind::Element { .. })
-            ) {
-                continue;
-            }
-            if selectors.iter().any(|s| self.matches(s, node)) {
-                out.push(node);
-            }
-        }
-        out
+        self.query_selector_all_impl(scope, selector, true)
     }
 
     fn inner_html(&self, key: DomKey) -> Option<String> {
@@ -1888,6 +1942,22 @@ fn parse_selector_list(text: &str) -> Vec<ComplexSelector> {
         .into_iter()
         .filter_map(|part| parse_complex(part.trim()))
         .collect()
+}
+
+/// Round 2 (record 87): the index seed for one test-host selector
+/// — the rightmost compound's id, else its first class, else its
+/// tag (the same id > class > type rank as `pluto-css`'s key
+/// selector). A compound with only attribute / pseudo-class parts
+/// has no seed and forces a full walk (`None`).
+fn test_seed_key(sel: &ComplexSelector) -> Option<SeedKey> {
+    let last = sel.compounds.last()?;
+    if let Some(id) = &last.id {
+        Some(SeedKey::Id(id.clone()))
+    } else if let Some(class) = last.classes.first() {
+        Some(SeedKey::Class(class.clone()))
+    } else {
+        last.tag.as_ref().map(|tag| SeedKey::Tag(tag.clone()))
+    }
 }
 
 fn split_top_level(text: &str, sep: char) -> Vec<String> {
