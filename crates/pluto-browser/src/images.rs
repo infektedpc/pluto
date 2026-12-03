@@ -44,7 +44,7 @@ use pluto_paint::{
     AnimatedFrames, ImageCache, Resource, ResourceId, decode_animated, resize_rgba,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -141,15 +141,13 @@ pub const FAVICON_SIZE: u32 = 32;
 /// is a few dozen bytes; 4 KiB is generous headroom.
 pub const FRAME_OVERHEAD_BYTES: usize = 4096;
 
-/// Request ids for image fetches (own counter — the scheduler
-/// dedups by URL + destination + credentials + top-level site,
-/// not by id, so this only needs to be unique per process).
-static NEXT_IMAGE_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
-
 /// Build the fetch request for one image (same shape as the
 /// preload scanner's fetches in `page.rs`, so the Stage 5
 /// scheduler dedups scanner-discovered and tab-thread fetches
-/// of one URL into a single download).
+/// of one URL into a single download). Record 92 item 1: the id
+/// comes from the process-wide counter in `crate::broker`
+/// (separate per-module counters collided — the Wikipedia @2x
+/// globe fetch was cancelled by a script fetch sharing id 3).
 pub fn image_resource_request(
     url: &str,
     is_imageset: bool,
@@ -160,7 +158,7 @@ pub fn image_resource_request(
 ) -> ResourceRequest {
     let origin = origin_of(base_url);
     ResourceRequest {
-        request_id: NEXT_IMAGE_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
+        request_id: crate::broker::next_request_id(),
         tab_id,
         epoch,
         url: url.to_string(),

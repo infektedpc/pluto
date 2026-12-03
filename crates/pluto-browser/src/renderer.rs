@@ -87,7 +87,6 @@ use pluto_paint::{
     svg::SvgRasterCache,
 };
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -5309,10 +5308,10 @@ fn handle_js_image_request(state: &mut TabState, req: ImageRequest) {
 
 // --- Stage 16 (M8 Phase 2, Rec 4/5): media fetches ---
 
-/// Request-id counter for media fetches (separate from the
-/// image counter — the broker keys responses by id, and the
-/// two pipelines must never collide).
-static NEXT_MEDIA_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+// Record 92 item 1: media ids come from the process-wide counter
+// in `crate::broker` — the old separate counter started at 1
+// like the image counter, so the two pipelines collided (the
+// broker keys responses by id alone).
 
 /// One media fetch outcome, from a spawned task to the tab
 /// thread: the whole fetched file (buffered-whole media until
@@ -5382,7 +5381,7 @@ fn media_resource_request(
 ) -> ResourceRequest {
     let origin = origin_of(base_url);
     ResourceRequest {
-        request_id: NEXT_MEDIA_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
+        request_id: crate::broker::next_request_id(),
         tab_id,
         epoch,
         url: url.to_string(),
@@ -13623,6 +13622,387 @@ mod tests {
             .expect("worker takes Shutdown");
         handle.await.expect("worker task ends cleanly");
         assert_eq!(n, 9, "jQuery-shaped support test must run so $ is defined");
+    }
+
+    /// Record 92 diagnostic probe (ignored in the gate): drive the
+    /// worker with the REAL wikipedia.org bytes captured 2026-12-03
+    /// (`~/workspace/pluto-archives/record92/`, or
+    /// `$PLUTO_RECORD92_DIR`) and log, per submitted display list,
+    /// whether the globe `<img>` (200x183) is present, plus the
+    /// title events. Joel reported the globe paints then
+    /// disappears on-box; this shows whether it disappears in the
+    /// worker too, and at which epoch.
+    #[tokio::test]
+    #[ignore]
+    async fn record92_wikipedia_globe_probe() {
+        let dir = std::env::var("PLUTO_RECORD92_DIR")
+            .unwrap_or_else(|_| "../../../pluto-archives/record92".to_string());
+        let read = |name: &str| {
+            std::fs::read(format!("{dir}/{name}"))
+                .unwrap_or_else(|e| panic!("record92 probe needs {dir}/{name}: {e}"))
+        };
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), read("wikipedia.html")),
+            (
+                "/portal/wikipedia.org/assets/img/Wikipedia-logo-v2.png".to_string(),
+                "image/png".to_string(),
+                read("wiki-logo.png"),
+            ),
+            (
+                "/portal/wikipedia.org/assets/img/Wikipedia-logo-v2@2x.png".to_string(),
+                "image/png".to_string(),
+                read("wiki-logo2x.png"),
+            ),
+            (
+                "/portal/wikipedia.org/assets/js/index-90ec2e9bbd.js".to_string(),
+                "text/javascript".to_string(),
+                read("wiki-index.js"),
+            ),
+            (
+                "/portal/wikipedia.org/assets/js/gt-ie9-507b16b6be.js".to_string(),
+                "text/javascript".to_string(),
+                read("wiki-gt-ie9.js"),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+            })
+            .expect("worker takes the command");
+        // Record 92 item 1 re-probe: 30 s — the worker is slow
+        // in the sandbox (the six donate-badge Connect timeouts
+        // eat seconds before the first layout submits).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut submits = 0;
+        while std::time::Instant::now() < deadline {
+            let Some(event) = next_renderer_event(&mut event_rx).await else {
+                break;
+            };
+            match event {
+                RendererToBrowser::DidCommit { url, epoch, .. } => {
+                    eprintln!("[probe] DidCommit epoch={epoch} url={url}");
+                }
+                RendererToBrowser::TitleChanged { title, epoch } => {
+                    eprintln!("[probe] TitleChanged epoch={epoch} title={title:?}");
+                }
+                RendererToBrowser::SubmitDisplayList { epoch, bytes, .. } => {
+                    submits += 1;
+                    let list = DisplayList::from_bytes(&bytes).expect("list bytes decode");
+                    let globe: Vec<(f32, f32)> = list
+                        .0
+                        .iter()
+                        .filter_map(|i| match i {
+                            DisplayItem::Image { x, y, width, height, .. }
+                            | DisplayItem::Blob { x, y, width, height, .. }
+                                if *width == 200.0 && *height == 183.0 =>
+                            {
+                                Some((*x, *y))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    // Every raster item, compact: which images made
+                    // the list at all.
+                    let mut rasters: Vec<String> = Vec::new();
+                    for item in &list.0 {
+                        match item {
+                            DisplayItem::Image { resource, x, y, width, height }
+                            | DisplayItem::Blob { resource, x, y, width, height } => {
+                                rasters.push(format!(
+                                    "{resource:?} x={x:.0} y={y:.0} w={width:.0} h={height:.0}"
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Search-area rects (y 540..720): the input box
+                    // and the blue Search button.
+                    let mut search_items: Vec<String> = Vec::new();
+                    for item in &list.0 {
+                        match item {
+                            DisplayItem::FillRect { x, y, width, height, color }
+                                if *y >= 540.0 && *y < 720.0 =>
+                            {
+                                search_items.push(format!(
+                                    "FillRect x={x:.0} y={y:.0} w={width:.0} h={height:.0} color={color:?}"
+                                ));
+                            }
+                            DisplayItem::RoundedRect { x, y, width, height, .. }
+                                if *y >= 540.0 && *y < 720.0 =>
+                            {
+                                search_items.push(format!(
+                                    "RoundedRect x={x:.0} y={y:.0} w={width:.0} h={height:.0}"
+                                ));
+                            }
+                            DisplayItem::Image { x, y, width, height, .. }
+                            | DisplayItem::Blob { x, y, width, height, .. }
+                                if *y >= 540.0 && *y < 720.0 =>
+                            {
+                                search_items.push(format!(
+                                    "Image x={x:.0} y={y:.0} w={width:.0} h={height:.0}"
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    eprintln!(
+                        "[probe] submit epoch={epoch} items={} globe={globe:?} rasters={rasters:?}",
+                        list.0.len()
+                    );
+                    for s in search_items {
+                        eprintln!("[probe]   search: {s}");
+                    }
+                }
+                RendererToBrowser::ConsoleLines { lines } => {
+                    for (level, msg) in lines {
+                        eprintln!("[probe] console {level}: {msg}");
+                    }
+                }
+                RendererToBrowser::ResourceReady { resource_id, resource, .. } => {
+                    // `Resource` has a single variant; match it
+                    // directly (a `_` arm here is unreachable).
+                    let pluto_paint::Resource::Image { width, height, .. } = &resource;
+                    eprintln!("[probe] ResourceReady {resource_id:?} Image {width}x{height}");
+                }
+                _ => {}
+            }
+        }
+        eprintln!("[probe] total submits: {submits}");
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 92 diagnostic probe (ignored in the gate): two plain
+    /// address-bar navigations, Google-titled page then
+    /// Facebook-titled page, logging every title event with its
+    /// epoch. The on-box tab keeps the old title after navigation;
+    /// this shows whether the worker even emits the new title for
+    /// a plain second navigation.
+    #[tokio::test]
+    #[ignore]
+    async fn record92_title_second_navigation_probe() {
+        let google = "<!doctype html><html><head><title>Google</title></head><body><p>google</p></body></html>";
+        let facebook =
+            "<!doctype html><html><head><title>Facebook</title></head><body><p>facebook</p></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), google.as_bytes().to_vec()),
+            (
+                "/fb".to_string(),
+                "text/html".to_string(),
+                facebook.as_bytes().to_vec(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let nav = |url: String| BrowserToRenderer::CommitNavigation {
+            url,
+            state_json: None,
+            traversal: false,
+            scroll: (0.0, 0.0),
+        };
+        cmd_tx
+            .send(nav(format!("http://127.0.0.1:{}/", addr.port())))
+            .expect("worker takes the command");
+        // Wait for the first page's title.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut first_titled = false;
+        while std::time::Instant::now() < deadline && !first_titled {
+            match next_renderer_event(&mut event_rx).await {
+                Some(RendererToBrowser::TitleChanged { title, epoch })
+                    if title == "Google" =>
+                {
+                    eprintln!("[probe] first TitleChanged epoch={epoch} title={title:?}");
+                    first_titled = true;
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        assert!(first_titled, "the first page's title arrives");
+        cmd_tx
+            .send(nav(format!("http://127.0.0.1:{}/fb", addr.port())))
+            .expect("worker takes the command");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_facebook = false;
+        let mut saw_google_again = false;
+        while std::time::Instant::now() < deadline {
+            let Some(event) = next_renderer_event(&mut event_rx).await else {
+                break;
+            };
+            match event {
+                RendererToBrowser::DidCommit { url, epoch, .. } => {
+                    eprintln!("[probe] DidCommit epoch={epoch} url={url}");
+                }
+                RendererToBrowser::TitleChanged { title, epoch } => {
+                    eprintln!("[probe] TitleChanged epoch={epoch} title={title:?}");
+                    if title == "Facebook" {
+                        saw_facebook = true;
+                    }
+                    if title == "Google" {
+                        saw_google_again = true;
+                    }
+                }
+                RendererToBrowser::SubmitDisplayList { epoch, .. } => {
+                    eprintln!("[probe] submit epoch={epoch}");
+                }
+                _ => {}
+            }
+            if saw_facebook {
+                break;
+            }
+        }
+        eprintln!("[probe] saw_facebook={saw_facebook} saw_google_again={saw_google_again}");
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 92 item 1: every fetch pipeline draws request ids
+    /// from ONE process-wide counter (`crate::broker::
+    /// next_request_id`). Separate per-module counters all
+    /// starting at 1 collided — the Wikipedia @2x globe fetch
+    /// (images id 3) was cancelled by the gt-ie9.js script fetch
+    /// (page id 3). Mint from the broker, the image builder, and
+    /// the media builder interleaved: all ids distinct, strictly
+    /// increasing.
+    #[test]
+    fn record92_request_ids_are_unique_across_pipelines() {
+        let a = crate::broker::next_request_id();
+        let img = crate::images::image_resource_request(
+            "http://127.0.0.1/x.png",
+            false,
+            None,
+            "http://127.0.0.1/",
+            1,
+            1,
+        );
+        let b = crate::broker::next_request_id();
+        let media = media_resource_request(
+            "http://127.0.0.1/x.mp4",
+            Destination::Video,
+            "http://127.0.0.1/",
+            1,
+            1,
+        );
+        let c = crate::broker::next_request_id();
+        let ids = [a, img.request_id, b, media.request_id, c];
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "ids collide: {ids:?}");
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "ids strictly increase in mint order: {ids:?}"
+        );
+    }
+
+    /// Record 92 item 5 — the same navigation with REAL
+    /// facebook.com bytes: Google-titled page first, then the
+    /// 365KB `facebook-real.html` captured 2026-12-02. The
+    /// synthetic probe passes; the real page's title sits at byte
+    /// 67,499 and its load is slow enough for load-time ticks to
+    /// interleave — log the FULL TitleChanged sequence to see
+    /// whether the tab ever re-emits "Google" or an empty title
+    /// for the Facebook epoch, and whether "Facebook" is the last
+    /// title the worker sends.
+    #[tokio::test]
+    #[ignore]
+    async fn record92_title_real_facebook_probe() {
+        let dir = std::env::var("PLUTO_RECORD92_DIR")
+            .unwrap_or_else(|_| "../../../pluto-archives/record92".to_string());
+        let fb = std::fs::read(format!("{dir}/facebook-real.html"))
+            .unwrap_or_else(|e| panic!("record92 probe needs {dir}/facebook-real.html: {e}"));
+        let google = "<!doctype html><html><head><title>Google</title></head><body><p>google</p></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                google.as_bytes().to_vec(),
+            ),
+            ("/fb".to_string(), "text/html".to_string(), fb),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let nav = |url: String| BrowserToRenderer::CommitNavigation {
+            url,
+            state_json: None,
+            traversal: false,
+            scroll: (0.0, 0.0),
+        };
+        cmd_tx
+            .send(nav(format!("http://127.0.0.1:{}/", addr.port())))
+            .expect("worker takes the command");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut first_titled = false;
+        while std::time::Instant::now() < deadline && !first_titled {
+            match next_renderer_event(&mut event_rx).await {
+                Some(RendererToBrowser::TitleChanged { title, epoch })
+                    if title == "Google" =>
+                {
+                    eprintln!("[probe] first TitleChanged epoch={epoch} title={title:?}");
+                    first_titled = true;
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        assert!(first_titled, "the first page's title arrives");
+        cmd_tx
+            .send(nav(format!("http://127.0.0.1:{}/fb", addr.port())))
+            .expect("worker takes the command");
+        // Fixed window: collect the whole title sequence after
+        // the Facebook navigation instead of breaking on the
+        // first "Facebook" — a stale "Google" or empty title
+        // arriving AFTER it is the bug.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut titles: Vec<(u64, String)> = Vec::new();
+        let mut commits: Vec<(u64, String)> = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let Some(event) = next_renderer_event(&mut event_rx).await else {
+                break;
+            };
+            match event {
+                RendererToBrowser::DidCommit { url, epoch, .. } => {
+                    eprintln!("[probe] DidCommit epoch={epoch} url={url}");
+                    commits.push((epoch, url));
+                }
+                RendererToBrowser::TitleChanged { title, epoch } => {
+                    eprintln!("[probe] TitleChanged epoch={epoch} title={title:?}");
+                    titles.push((epoch, title));
+                }
+                _ => {}
+            }
+        }
+        eprintln!("[probe] commits={commits:?}");
+        eprintln!("[probe] titles={titles:?}");
+        assert!(
+            titles.iter().any(|(_, t)| t == "Facebook"),
+            "Facebook title is emitted, got {titles:?}"
+        );
+        assert_eq!(
+            titles.last().map(|(_, t)| t.as_str()),
+            Some("Facebook"),
+            "the last title the worker sends is Facebook, got {titles:?}"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
     }
 
 }

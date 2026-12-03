@@ -93,7 +93,7 @@ use pluto_net::csp::{PolicySet, inline_style_allowed};
 use pluto_paint::DisplayList;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -476,12 +476,6 @@ fn check_navigation_url(url: &str) -> Result<(), String> {
     }
 }
 
-static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
-
-fn next_request_id() -> u64 {
-    NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-}
-
 /// A subresource ask against `base_url`'s origin: classic
 /// (`NoCors`) mode, same-origin credentials — the same shape the
 /// preload scanner's fetches use, so the Stage 5 scheduler dedups
@@ -501,7 +495,7 @@ fn subresource_request(
 ) -> ResourceRequest {
     let origin = origin_of(base_url);
     ResourceRequest {
-        request_id: next_request_id(),
+        request_id: crate::broker::next_request_id(),
         tab_id,
         epoch,
         url: url.to_string(),
@@ -734,7 +728,7 @@ pub async fn load_page_cancellable_with_hooks(
         eprintln!("[pluto] blocked navigation: {reason}");
         return Err(reason);
     }
-    let mut request = ResourceRequest::navigate(next_request_id(), tab_id, epoch, &url);
+    let mut request = ResourceRequest::navigate(crate::broker::next_request_id(), tab_id, epoch, &url);
     // Stage 13 Rec 6: a form POST rides the same loader (same
     // Stage 9 gates — mixed content, blocker, HSTS, cookie jar,
     // epoch cancellation) as a GET navigation; only the method,

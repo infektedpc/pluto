@@ -3613,7 +3613,7 @@ fn host_boundary_benchmark_reports_timing() {
 
     /// Record 91, Bug A: the shape of jQuery 1.9.1's
     /// support-detection IIFE — `document.createDocumentFragment`
-    /// + `appendChild` + deep `cloneNode` + the `on*` /
+    /// with `appendChild`, deep `cloneNode`, and the `on*` /
     /// `attributes[c].expando` event-bubbling check — must run
     /// without throwing so `$` gets defined. Before the fix it
     /// threw "TypeError: not a function" (no

@@ -472,6 +472,18 @@ pub enum WhiteSpace {
     PreLine,
 }
 
+/// `direction` (initial `ltr`, INHERITED): the inline base
+/// direction. Record 92 items 4 + 6 — CSS logical properties
+/// (`margin/padding/inset-inline-start/end`, `-block-start/end`)
+/// resolve against this: LTR inline-start is left, RTL it is
+/// right; block-start is always top (horizontal writing modes
+/// only — Pluto has no `writing-mode` support).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Ltr,
+    Rtl,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionKind {
     Static,
@@ -603,6 +615,16 @@ pub struct ComputedStyle {
     pub bold: bool,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
+    /// `direction` (initial `ltr`, INHERITED — deliberately NOT
+    /// reset in `reset_non_inherited`): the inline base direction
+    /// logical properties resolve against (Record 92).
+    pub direction: Direction,
+    /// `text-indent` (initial `none`, INHERITED — deliberately NOT
+    /// reset in `reset_non_inherited`): the first line's indent.
+    /// Record 92 item 3 — the Wikipedia search button's icon
+    /// label hides behind `text-indent: -9999px`; without it the
+    /// word "Search" painted inside the 22px icon box.
+    pub text_indent: Option<Dim>,
     /// `vertical-align` (initial `baseline`, not inherited): how
     /// an inline-level box sits on its line. Drives the line-box
     /// model's atomic placement.
@@ -789,6 +811,8 @@ impl ComputedStyle {
             bold: false,
             text_align: TextAlign::Left,
             white_space: WhiteSpace::Normal,
+            direction: Direction::Ltr,
+            text_indent: None,
             vertical_align: VerticalAlign::Baseline,
             overflow_wrap: OverflowWrap::Normal,
             column_count: None,
@@ -5399,10 +5423,37 @@ impl<'a, 't> Builder<'a, 't> {
                 if let Some(processed) =
                     process_text(text, style_parent.white_space)
                 {
+                    // Record 92 item 2 (Français "000+ articles"):
+                    // `process_text` drops a non-empty node's
+                    // trailing space, so the next inline element's
+                    // text ran together ("000+articles"). Keep one
+                    // trailing space when the inline run continues
+                    // after this node — same rule as the
+                    // whitespace-only branch below. The immediate
+                    // next sibling must not be a whitespace-only
+                    // node: that node supplies the space itself
+                    // (one space, not two).
+                    let next_is_ws_only = children
+                        .get(idx + 1)
+                        .is_some_and(|(_, _, next)| {
+                            self.dom
+                                .text(*next)
+                                .is_some_and(|t| !t.is_empty() && t.trim().is_empty())
+                        });
+                    let keep_trailing = ends_with_collapsible_ws(text)
+                        && !next_is_ws_only
+                        && self.inline_run_continues(
+                            children[idx + 1..].iter().map(|(_, _, c)| *c),
+                            style_parent,
+                        );
                     // A text node's own spans carry no inline owner
                     // — the text is a direct child of the block.
                     spans.push(TextSpan {
-                        text: processed,
+                        text: if keep_trailing {
+                            format!("{processed} ")
+                        } else {
+                            processed
+                        },
                         color: style_parent.color,
                         bold: style_parent.bold,
                         dom: None,
@@ -5658,13 +5709,34 @@ impl<'a, 't> Builder<'a, 't> {
         for (idx, &child) in kids.iter().enumerate() {
             if let Some(text) = self.dom.text(child) {
                 if let Some(processed) = process_text(text, style.white_space) {
+                    // Record 92 item 2 — same trailing-space rule
+                    // as the block collector above: the Français
+                    // count lives in a `<small>` whose text node
+                    // ("2\u{202f}790\u{202f}000+ ") is followed
+                    // inside the same element by `<span>articles</span>`,
+                    // so `kids[idx + 1..]` is the run that continues.
+                    let next_is_ws_only = kids.get(idx + 1).is_some_and(|next| {
+                        self.dom
+                            .text(*next)
+                            .is_some_and(|t| !t.is_empty() && t.trim().is_empty())
+                    });
+                    let keep_trailing = ends_with_collapsible_ws(text)
+                        && !next_is_ws_only
+                        && self.inline_run_continues(
+                            kids[idx + 1..].iter().copied(),
+                            style,
+                        );
                     // `id` is the inline element being appended, so
                     // its direct text belongs to it — the innermost
                     // owner (recursion passes the child's own id
                     // down, so a nested `<b>` inside an `<a>` wins
                     // for its own text).
                     spans.push(TextSpan {
-                        text: processed,
+                        text: if keep_trailing {
+                            format!("{processed} ")
+                        } else {
+                            processed
+                        },
                         color: style.color,
                         bold: style.bold,
                         dom: Some(id),
@@ -5769,7 +5841,51 @@ impl<'a, 't> Builder<'a, 't> {
         style: &ComputedStyle,
     ) -> Option<TaffyId> {
         let children = self.build_children(id, style);
-        let taffy_style = to_taffy_style(style, self.viewport);
+        let mut taffy_style = to_taffy_style(style, self.viewport);
+        // Record 92 item 1 (Wikipedia globe): an absolutely- /
+        // fixed-positioned REPLACED element (a `display: inline`
+        // `<img>` with `position: absolute`) must size to its
+        // intrinsic size when CSS width/height are auto — the
+        // inline atomic path (`build_atomic`) does this, but this
+        // path built a plain leaf with auto size, so taffy
+        // collapsed it to 0x0 and the image vanished once the
+        // stylesheet applied (`position: absolute` matching after
+        // first paint, when it was still an inline atomic at
+        // 200x183). Non-replaced abspos inline elements stay
+        // content-sized; a replaced element WITH children (an
+        // abspos `<svg>` holding shapes) keeps the old behaviour —
+        // its children build above, and sizing those is a
+        // separate fix.
+        if children.is_empty() {
+            let tag = self.dom.tag(id).unwrap_or("");
+            let kind = if tag == "img" {
+                Some(AtomicKind::Img)
+            } else if is_svg_element(self.dom, id) {
+                Some(AtomicKind::Svg)
+            } else if is_canvas_element(self.dom, id) {
+                Some(AtomicKind::Canvas)
+            } else if is_video_element(self.dom, id) {
+                Some(AtomicKind::Video)
+            } else if is_audio_element(self.dom, id) {
+                Some(AtomicKind::Audio)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                let (w, h) = self.replaced_intrinsic_size(id, kind, style);
+                // `aspect_ratio` lets taffy derive the auto axis
+                // from the set one (CSS width with auto height, and
+                // vice versa) instead of collapsing it to zero —
+                // the same rule `build_atomic` applies.
+                if w > 0.0 && h > 0.0 {
+                    taffy_style.aspect_ratio = Some(w / h);
+                }
+                if style.width.is_none() && style.height.is_none() {
+                    taffy_style.size.width = Dimension::length(w);
+                    taffy_style.size.height = Dimension::length(h);
+                }
+            }
+        }
         let node = if children.is_empty() {
             self.taffy
                 .new_leaf_with_context(taffy_style, None)
@@ -6592,6 +6708,17 @@ impl<'a, 't> Builder<'a, 't> {
     }
 }
 
+/// Record 92 item 2: does `text` end with a collapsible
+/// whitespace character — a space/tab/newline that `process_text`
+/// drops — as opposed to a non-breaking space (U+00A0 / U+202F /
+/// U+2007), which `process_text` preserves at the end of the
+/// collapsed text and already separates the runs.
+fn ends_with_collapsible_ws(text: &str) -> bool {
+    text.chars().last().is_some_and(|c| {
+        c.is_whitespace() && c != '\u{00A0}' && c != '\u{202F}' && c != '\u{2007}'
+    })
+}
+
 /// Apply `white-space` to one text node before shaping. `normal`
 /// collapses every whitespace run to a single space (and drops
 /// whitespace-only nodes); `pre` keeps the text verbatim;
@@ -6646,10 +6773,36 @@ fn process_text(text: &str, ws: WhiteSpace) -> Option<String> {
             // Collapse all whitespace runs to a single space; drop
             // whitespace-only nodes (their spaces collapse away at
             // line boundaries in M2's simple model).
-            let collapsed: String = text
+            //
+            // Record 92 item 2 (Français count): Rust's
+            // `split_whitespace` splits on U+00A0 NO-BREAK SPACE
+            // and U+202F NARROW NO-BREAK SPACE, so "2\u{202f}790\u{202f}000+"
+            // became three breakable words and wrapped mid-number.
+            // Non-breaking spaces ride through the collapse as
+            // private-use sentinels and are restored after the
+            // join, so cosmic-text sees the real characters (line
+            // break class GL — non-breaking) and the number stays
+            // one word. U+2007 FIGURE SPACE is non-breaking too.
+            let sentinel = |c: char| match c {
+                '\u{00A0}' => '\u{E000}',
+                '\u{202F}' => '\u{E001}',
+                '\u{2007}' => '\u{E002}',
+                _ => c,
+            };
+            let restore = |c: char| match c {
+                '\u{E000}' => '\u{00A0}',
+                '\u{E001}' => '\u{202F}',
+                '\u{E002}' => '\u{2007}',
+                _ => c,
+            };
+            let guarded: String = text.chars().map(sentinel).collect();
+            let collapsed: String = guarded
                 .split_whitespace()
                 .collect::<Vec<_>>()
-                .join(" ");
+                .join(" ")
+                .chars()
+                .map(restore)
+                .collect();
             if collapsed.is_empty() {
                 None
             } else {
@@ -7314,6 +7467,20 @@ fn float_edges(
 /// shaping path. Also `None` when the word reconstruction
 /// disagrees with the pre-shaped data (ligatures, zero-width
 /// glyphs, unusual scripts): bailing out beats misplacing glyphs.
+/// Record 92 item 3: resolve `text-indent` to px for one line
+/// box — a length as-is, a percentage of the containing block's
+/// content width. Negative values are legal (they shift the first
+/// line left, off-box — how icon labels hide).
+fn resolve_text_indent(style: &ComputedStyle, content_w: f32, viewport: (f32, f32)) -> f32 {
+    match style.text_indent {
+        None => 0.0,
+        Some(Dim::Px(v)) => v,
+        Some(Dim::Pct(f)) => f * content_w,
+        Some(Dim::Vh(v)) => v / 100.0 * viewport.1,
+        Some(Dim::Vw(v)) => v / 100.0 * viewport.0,
+    }
+}
+
 fn plan_leaf_lines(
     leaf: &LeafText,
     style: &ComputedStyle,
@@ -7543,6 +7710,18 @@ fn plan_leaf_lines(
                     }
                     y = bottom;
                     (left, right) = float_edges(floats, y, y + strut_h, content_x, content_x + content_w);
+                    avail = (right - left).max(0.0);
+                }
+            }
+            // Record 92 item 3: `text-indent` shifts the FIRST
+            // line's start (and narrows its available width);
+            // later lines start at the float edge unchanged.
+            // `lines` is empty only for the first line of the
+            // first segment.
+            if lines.is_empty() {
+                let indent = resolve_text_indent(style, content_w, viewport);
+                if indent != 0.0 {
+                    left += indent;
                     avail = (right - left).max(0.0);
                 }
             }
@@ -7940,6 +8119,12 @@ fn shape_leaf(
     let mut glyph_item: Vec<Option<(usize, usize)>> = Vec::new();
     let mut first_x: HashMap<(usize, usize), f32> = HashMap::new();
     let mut runs: Vec<(usize, usize, f32)> = Vec::new();
+    // Record 92 item 3: `text-indent` applies to the first VISUAL
+    // line of the leaf — `run.line_i` is the original '\n'
+    // paragraph index, NOT the wrapped-line index (both wrapped
+    // lines of one paragraph carry line_i 0), so the first yielded
+    // run is the first visual line.
+    let mut first_run = true;
     for run in buffer.layout_runs() {
         // `run.text` is the whole source line in cosmic-text 0.19,
         // not the visual line's substring — do not slice or search
@@ -7950,6 +8135,19 @@ fn shape_leaf(
             TextAlign::Left | TextAlign::Justify => 0.0,
             TextAlign::Center => (content_w - run.line_w) / 2.0,
             TextAlign::Right => content_w - run.line_w,
+        };
+        // Record 92 item 3: `text-indent` shifts the first line's
+        // start. (The line was broken at the full content width,
+        // so a positive indent can push the first line's tail past
+        // the right edge by up to the indent; a negative indent
+        // moves the line off-box — the hiding case. With a plan,
+        // `align_dx` cancels out and the plan's own first-line
+        // shift applies instead; see `plan_leaf_lines`.)
+        let align_dx = if first_run {
+            first_run = false;
+            align_dx + resolve_text_indent(&bx.style, content_w, viewport)
+        } else {
+            align_dx
         };
         let line_start = line_starts.get(run.line_i).copied().unwrap_or(0);
         let run_start = glyphs.len();
@@ -9765,6 +9963,35 @@ fn resolve_style(
     let parent_font_size = parent.font_size;
     let root_font_size = ctx.root_font_size;
     let viewport = ctx.viewport;
+    // Record 92 items 4 + 6 — Pass 0: `direction` resolves BEFORE
+    // any logical property in Pass 2, or a logical declaration in
+    // the same rule as `direction: rtl` would resolve against the
+    // inherited LTR. The `dir` attribute is the base (author
+    // origin, zero specificity — below every author rule), then
+    // the cascade's own `direction` declarations win over it, in
+    // cascade order.
+    if let Some(dir) = dom.attr(id, "dir") {
+        style.direction = match dir.trim().to_ascii_lowercase().as_str() {
+            "rtl" => Direction::Rtl,
+            // `ltr` is explicit LTR; `auto` needs
+            // first-strong-character analysis (out of scope) and
+            // resolves LTR here.
+            _ => Direction::Ltr,
+        };
+    }
+    for (_, property, value) in decls.iter().filter(|(_, p, _)| p.as_str() == "direction") {
+        let Some(resolved) = resolve_vars(value, &custom) else {
+            continue;
+        };
+        apply_decl(
+            &mut style,
+            property,
+            &resolved,
+            parent_font_size,
+            root_font_size,
+            viewport,
+        );
+    }
     // Pass 1: font properties first — `em` elsewhere resolves
     // against the element's own computed font size, which is only
     // known after `font-size` applies.
@@ -9881,6 +10108,23 @@ fn resolve_pseudo_style(
     reset_non_inherited(&mut style);
     let custom = element_style.custom_properties.clone();
     style.custom_properties = custom.clone();
+    // Record 92 items 4 + 6 — Pass 0, as in `resolve_style`:
+    // `direction` resolves before any logical property, so a
+    // pseudo rule setting both resolves the logical against the
+    // pseudo's own direction, not the inherited one.
+    for (_, property, value) in decls.iter().filter(|(_, p, _)| p.as_str() == "direction") {
+        let Some(resolved) = resolve_vars(value, &custom) else {
+            continue;
+        };
+        apply_decl(
+            &mut style,
+            property,
+            &resolved,
+            element_style.font_size,
+            ctx.root_font_size,
+            ctx.viewport,
+        );
+    }
     for pass_font in [true, false] {
         for (_, property, value) in decls.iter() {
             let is_font = matches!(
@@ -10164,6 +10408,77 @@ fn parse_background_shorthand_rest(
     }
 }
 
+/// Record 92 items 4 + 6: physical slot of the inline-start side
+/// (LTR: left = 3, RTL: right = 1) in the `[top, right, bottom,
+/// left]` arrays.
+fn inline_start_idx(direction: Direction) -> usize {
+    match direction {
+        Direction::Ltr => 3,
+        Direction::Rtl => 1,
+    }
+}
+
+/// Record 92 items 4 + 6: physical slot of the inline-end side
+/// (LTR: right = 1, RTL: left = 3).
+fn inline_end_idx(direction: Direction) -> usize {
+    match direction {
+        Direction::Ltr => 1,
+        Direction::Rtl => 3,
+    }
+}
+
+/// Record 92 items 4 + 6: parse a 1–2 value logical shorthand
+/// (`margin-inline`, `padding-block`, …) into a (start, end)
+/// pair — one value sets both sides, two set start then end.
+fn logical_spacing_pair(
+    value: &Value,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> Option<(Spacing, Spacing)> {
+    let tokens: Vec<Option<Spacing>> = match value {
+        Value::Raw(raw) => raw
+            .split_whitespace()
+            .map(|t| parse_spacing_single(t, font_size, root_font_size, viewport))
+            .collect(),
+        v => vec![spacing_value(v, font_size, root_font_size, viewport)],
+    };
+    match tokens.len() {
+        1 => tokens[0].map(|a| (a, a)),
+        2 => match (tokens[0], tokens[1]) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Record 92 items 4 + 6: the `Dim` version of
+/// [`logical_spacing_pair`], for `inset-inline` / `inset-block`.
+fn logical_dim_pair(
+    value: &Value,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> Option<(Option<Dim>, Option<Dim>)> {
+    let tokens: Vec<Value> = match value {
+        Value::Raw(raw) => raw.split_whitespace().map(parse_value).collect(),
+        v => vec![v.clone()],
+    };
+    if tokens.is_empty() || tokens.len() > 2 {
+        return None;
+    }
+    let dims: Vec<Option<Dim>> = tokens
+        .iter()
+        .map(|t| dim_value(t, font_size, root_font_size, viewport))
+        .collect();
+    match dims.len() {
+        1 => Some((dims[0], dims[0])),
+        2 => Some((dims[0], dims[1])),
+        _ => None,
+    }
+}
+
 fn apply_decl(
     style: &mut ComputedStyle,
     property: &str,
@@ -10235,6 +10550,139 @@ fn apply_decl(
         }
         "left" => {
             style.inset[3] = dim_value(value, style.font_size, root_font_size, viewport)
+        }
+        // Record 92 items 4 + 6: `direction` (inherited, initial
+        // `ltr`) — the inline base direction logical properties
+        // resolve against. Set by the `dir` attribute in
+        // `resolve_style` (Pass 0, below author rules) and by
+        // this declaration above it.
+        "direction" => {
+            if let Value::Keyword(k) = value {
+                style.direction = match k.as_str() {
+                    "rtl" => Direction::Rtl,
+                    "ltr" => Direction::Ltr,
+                    _ => return,
+                };
+            }
+        }
+        // Record 92 item 3: `text-indent` — the first line's
+        // indent (a length or a percentage of the containing
+        // block's width; negative values are legal and hide text
+        // off-box, e.g. the Wikipedia search icon's -9999px).
+        // Percentages resolve at line time, against the content
+        // width — see `resolve_text_indent`.
+        "text-indent" => {
+            style.text_indent = dim_value(value, style.font_size, root_font_size, viewport);
+        }
+        // Record 92 items 4 + 6: CSS logical properties.
+        // Inline-start/end resolve against `direction` (LTR:
+        // start=left, end=right; RTL: the reverse); block-start/end
+        // are top/bottom (horizontal writing modes only — Pluto
+        // has no `writing-mode` support). Logical and physical
+        // declarations write the SAME physical slots, in cascade
+        // order, so a later physical declaration wins over an
+        // earlier logical one and vice versa.
+        "margin-inline-start" => {
+            if let Some(s) = spacing_value(value, style.font_size, root_font_size, viewport) {
+                style.margin[inline_start_idx(style.direction)] = s;
+            }
+        }
+        "margin-inline-end" => {
+            if let Some(s) = spacing_value(value, style.font_size, root_font_size, viewport) {
+                style.margin[inline_end_idx(style.direction)] = s;
+            }
+        }
+        "margin-block-start" => {
+            if let Some(s) = spacing_value(value, style.font_size, root_font_size, viewport) {
+                style.margin[0] = s;
+            }
+        }
+        "margin-block-end" => {
+            if let Some(s) = spacing_value(value, style.font_size, root_font_size, viewport) {
+                style.margin[2] = s;
+            }
+        }
+        "margin-inline" => {
+            if let Some((a, b)) =
+                logical_spacing_pair(value, style.font_size, root_font_size, viewport)
+            {
+                style.margin[inline_start_idx(style.direction)] = a;
+                style.margin[inline_end_idx(style.direction)] = b;
+            }
+        }
+        "margin-block" => {
+            if let Some((a, b)) =
+                logical_spacing_pair(value, style.font_size, root_font_size, viewport)
+            {
+                style.margin[0] = a;
+                style.margin[2] = b;
+            }
+        }
+        "padding-inline-start" => {
+            if let Some(s) = spacing_value(value, style.font_size, root_font_size, viewport) {
+                style.padding[inline_start_idx(style.direction)] = s;
+            }
+        }
+        "padding-inline-end" => {
+            if let Some(s) = spacing_value(value, style.font_size, root_font_size, viewport) {
+                style.padding[inline_end_idx(style.direction)] = s;
+            }
+        }
+        "padding-block-start" => {
+            if let Some(s) = spacing_value(value, style.font_size, root_font_size, viewport) {
+                style.padding[0] = s;
+            }
+        }
+        "padding-block-end" => {
+            if let Some(s) = spacing_value(value, style.font_size, root_font_size, viewport) {
+                style.padding[2] = s;
+            }
+        }
+        "padding-inline" => {
+            if let Some((a, b)) =
+                logical_spacing_pair(value, style.font_size, root_font_size, viewport)
+            {
+                style.padding[inline_start_idx(style.direction)] = a;
+                style.padding[inline_end_idx(style.direction)] = b;
+            }
+        }
+        "padding-block" => {
+            if let Some((a, b)) =
+                logical_spacing_pair(value, style.font_size, root_font_size, viewport)
+            {
+                style.padding[0] = a;
+                style.padding[2] = b;
+            }
+        }
+        "inset-inline-start" => {
+            style.inset[inline_start_idx(style.direction)] =
+                dim_value(value, style.font_size, root_font_size, viewport);
+        }
+        "inset-inline-end" => {
+            style.inset[inline_end_idx(style.direction)] =
+                dim_value(value, style.font_size, root_font_size, viewport);
+        }
+        "inset-block-start" => {
+            style.inset[0] = dim_value(value, style.font_size, root_font_size, viewport);
+        }
+        "inset-block-end" => {
+            style.inset[2] = dim_value(value, style.font_size, root_font_size, viewport);
+        }
+        "inset-inline" => {
+            if let Some((a, b)) =
+                logical_dim_pair(value, style.font_size, root_font_size, viewport)
+            {
+                style.inset[inline_start_idx(style.direction)] = a;
+                style.inset[inline_end_idx(style.direction)] = b;
+            }
+        }
+        "inset-block" => {
+            if let Some((a, b)) =
+                logical_dim_pair(value, style.font_size, root_font_size, viewport)
+            {
+                style.inset[0] = a;
+                style.inset[2] = b;
+            }
         }
         "margin-top" => {
             if let Some(s) = spacing_value(value, style.font_size, root_font_size, viewport) {
@@ -13003,6 +13451,305 @@ mod tests {
 
         assert!(tree.content_height() > 200.0);
         assert!(tree.content_height() < 768.0);
+    }
+
+    #[test]
+    fn record92_process_text_keeps_non_breaking_spaces() {
+        // Record 92 item 2: U+00A0 / U+202F / U+2007 are
+        // non-breaking — the collapse must not turn them into
+        // breakable regular spaces.
+        assert_eq!(
+            process_text("2\u{202F}790\u{202F}000+", WhiteSpace::Normal).as_deref(),
+            Some("2\u{202F}790\u{202F}000+")
+        );
+        assert_eq!(
+            process_text("a\u{00A0}b", WhiteSpace::Normal).as_deref(),
+            Some("a\u{00A0}b")
+        );
+        assert_eq!(
+            process_text("a\u{2007}b", WhiteSpace::Normal).as_deref(),
+            Some("a\u{2007}b")
+        );
+        // A node of only non-breaking spaces is content, not
+        // whitespace to drop.
+        assert_eq!(
+            process_text("\u{00A0}", WhiteSpace::Normal).as_deref(),
+            Some("\u{00A0}")
+        );
+        // Ordinary collapsible whitespace still collapses.
+        assert_eq!(
+            process_text("  a   b  ", WhiteSpace::Normal).as_deref(),
+            Some("a b")
+        );
+    }
+
+    #[test]
+    fn record92_francais_count_does_not_break_mid_number() {
+        // Record 92 item 2: the Wikipedia Français count
+        // "2\u{202F}790\u{202F}000+ articles" at a width where
+        // the breakable version wraps mid-number ("2 790" /
+        // "000+articles", exactly Joel's on-box symptom). The
+        // narrow no-break spaces keep the number one word, and
+        // the trailing space of the count node separates it from
+        // "articles".
+        let dom = parse_html(
+            "<div style=\"width:100px\"><small>2\u{202F}790\u{202F}000+ <span>articles</span></small></div>",
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let texts: Vec<String> = tree
+            .boxes
+            .iter()
+            .filter_map(|b| b.text.as_ref())
+            .map(|t| t.spans.iter().map(|s| s.text.clone()).collect::<String>())
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("2\u{202F}790\u{202F}000+ articles")),
+            "count keeps its NBSPs and the space before articles, got {texts:?}"
+        );
+        // The count's glyphs sit on one line — no mid-number wrap.
+        // At 100px the run MUST wrap; the fixed version breaks
+        // before "articles" (line 1 = the 10-glyph count alone),
+        // while the breakable version broke mid-number (line 1 =
+        // "2 790", 5 glyphs — exactly Joel's on-box symptom).
+        let count_leaf = tree
+            .boxes
+            .iter()
+            .find(|b| {
+                b.text.as_ref().is_some_and(|t| {
+                    t.spans.iter().any(|s| s.text.contains("articles"))
+                })
+            })
+            .expect("leaf with articles");
+        let first_top = count_leaf
+            .glyphs
+            .iter()
+            .map(|g| g.line_top)
+            .fold(f32::INFINITY, f32::min);
+        let first_line = count_leaf
+            .glyphs
+            .iter()
+            .filter(|g| (g.line_top - first_top).abs() < 0.5)
+            .count();
+        assert_eq!(
+            first_line, 10,
+            "first line is the whole 10-glyph count, got {first_line}"
+        );
+    }
+
+    #[test]
+    fn record92_logical_padding_ltr_and_rtl() {
+        // Record 92 items 4 + 6: logical padding resolves against
+        // `direction` — LTR inline-start is left, RTL it is right.
+        let dom = parse_html(
+            r#"<div class="a" style="padding-inline-start:6px;padding-inline-end:12px"></div><div class="b" style="direction:rtl;padding-inline-start:6px;padding-inline-end:12px"></div>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let style_of = |class: &str| {
+            tree.boxes
+                .iter()
+                .find(|b| {
+                    b.dom.is_some_and(|id| {
+                        dom.attr(id, "class")
+                            .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+                    })
+                })
+                .expect("box exists")
+                .style
+                .clone()
+        };
+        assert_eq!(
+            style_of("a").padding,
+            [
+                Spacing::Px(0.0),
+                Spacing::Px(12.0),
+                Spacing::Px(0.0),
+                Spacing::Px(6.0)
+            ],
+            "LTR: inline-start=left, inline-end=right"
+        );
+        assert_eq!(
+            style_of("b").padding,
+            [
+                Spacing::Px(0.0),
+                Spacing::Px(6.0),
+                Spacing::Px(0.0),
+                Spacing::Px(12.0)
+            ],
+            "RTL: inline-start=right, inline-end=left"
+        );
+    }
+
+    #[test]
+    fn record92_logical_block_margin_inset_and_shorthand() {
+        // Record 92 items 4 + 6: block logicals are top/bottom;
+        // `inset-inline-start` positions the Facebook QR overlay
+        // (its `left` in LTR); shorthands expand start/end.
+        let dom = parse_html(
+            r#"<div class="a" style="margin-block-start:5px;margin-block-end:7px;padding-inline:3px 9px"></div><div class="b" style="position:absolute;inset-inline-start:0;inset-block-start:4px"></div>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let style_of = |class: &str| {
+            tree.boxes
+                .iter()
+                .find(|b| {
+                    b.dom.is_some_and(|id| {
+                        dom.attr(id, "class")
+                            .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+                    })
+                })
+                .expect("box exists")
+                .style
+                .clone()
+        };
+        assert_eq!(
+            style_of("a").margin,
+            [
+                Spacing::Px(5.0),
+                Spacing::Px(0.0),
+                Spacing::Px(7.0),
+                Spacing::Px(0.0)
+            ],
+            "block-start=top, block-end=bottom"
+        );
+        assert_eq!(
+            style_of("a").padding,
+            [
+                Spacing::Px(0.0),
+                Spacing::Px(9.0),
+                Spacing::Px(0.0),
+                Spacing::Px(3.0)
+            ],
+            "padding-inline: start end"
+        );
+        assert_eq!(
+            style_of("b").inset,
+            [
+                Some(Dim::Px(4.0)),
+                None,
+                None,
+                Some(Dim::Px(0.0))
+            ],
+            "inset-inline-start=left (LTR), inset-block-start=top"
+        );
+    }
+
+    #[test]
+    fn record92_logical_and_physical_share_slots_in_cascade_order() {
+        // Record 92 items 4 + 6: a logical declaration and a
+        // physical one for the same side write the same slot, so
+        // the later in cascade order wins either way.
+        let dom = parse_html(
+            r#"<div class="a" style="padding-left:0;padding-inline-start:6px"></div><div class="b" style="padding-inline-start:6px;padding-left:0"></div><div class="c" dir="rtl" style="padding-inline-start:6px"></div>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let style_of = |class: &str| {
+            tree.boxes
+                .iter()
+                .find(|b| {
+                    b.dom.is_some_and(|id| {
+                        dom.attr(id, "class")
+                            .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+                    })
+                })
+                .expect("box exists")
+                .style
+                .clone()
+        };
+        assert_eq!(
+            style_of("a").padding[3],
+            Spacing::Px(6.0),
+            "logical later wins over physical"
+        );
+        assert_eq!(
+            style_of("b").padding[3],
+            Spacing::Px(0.0),
+            "physical later wins over logical"
+        );
+        assert_eq!(
+            style_of("c").padding[1],
+            Spacing::Px(6.0),
+            "dir=rtl makes inline-start the right side"
+        );
+    }
+
+    #[test]
+    fn record92_text_indent_negative_hides_icon_label() {
+        // Record 92 item 3: the Wikipedia search button's icon
+        // label ("Search" inside a 22px icon box) hides behind
+        // `text-indent: -9999px` — its glyphs move off-box
+        // instead of painting inside the button.
+        let dom = parse_html(
+            r#"<button style="width:54px;height:44px"><i style="display:inline-block;width:22px;height:22px;text-indent:-9999px">Search</i></button>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| {
+                b.text.as_ref().is_some_and(|t| {
+                    t.spans.iter().any(|s| s.text.contains("Search"))
+                })
+            })
+            .expect("leaf with Search");
+        assert!(
+            !leaf.glyphs.is_empty(),
+            "Search glyphs exist (shaped, then shifted)"
+        );
+        let max_x = leaf
+            .glyphs
+            .iter()
+            .map(|g| g.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_x < -9000.0,
+            "all Search glyphs are off-box to the left, got max x {max_x}"
+        );
+    }
+
+    #[test]
+    fn record92_text_indent_positive_shifts_first_line_only() {
+        // Record 92 item 3: a positive indent shifts the first
+        // line right; the second line starts at the content edge.
+        let dom = parse_html(
+            r#"<div style="width:200px;text-indent:20px">aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd</div>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| b.text.is_some())
+            .expect("text leaf");
+        let mut tops: Vec<f32> = leaf.glyphs.iter().map(|g| g.line_top).collect();
+        tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        tops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert_eq!(tops.len(), 2, "text wraps to two lines, got {tops:?}");
+        let min_x = |top: f32| {
+            leaf.glyphs
+                .iter()
+                .filter(|g| (g.line_top - top).abs() < 0.5)
+                .map(|g| g.x)
+                .fold(f32::INFINITY, f32::min)
+        };
+        let first = min_x(tops[0]);
+        let second = min_x(tops[1]);
+        assert!(
+            (first - second - 20.0).abs() < 2.0,
+            "first line starts 20px right of the second, got first {first} second {second}"
+        );
     }
 
     #[test]
@@ -17768,5 +18515,320 @@ mod tests {
                     .contains(&tree.boxes.iter().position(|b| std::ptr::eq(b, leaves[1])).unwrap()),
             "rects in both leaves, got {leaf_ids:?}"
         );
+    }
+
+    /// Record 92 item 1 (Wikipedia globe): an absolutely-positioned
+    /// `<img>` with width/height attributes and no decoded image
+    /// sizes to its intrinsic (attribute) size instead of
+    /// collapsing to 0x0 — the globe vanished on-box once the
+    /// stylesheet applied `position: absolute`, because the
+    /// positioned-inline path built a plain auto-sized leaf.
+    #[test]
+    fn record92_abspos_img_uses_intrinsic_size() {
+        let html = r#"<!doctype html><html><head><style>
+        .box{position:relative;width:546px;height:325px;margin:0 auto}
+        .logo{position:absolute;top:158px;left:35px}
+        </style></head><body><div class="box"><img class="logo" src="x.png" width="200" height="183"></div></body></html>"#;
+        let dom = parse_html(html);
+        let style = find_element(&dom, dom.root().unwrap(), "style").unwrap();
+        let css: String = dom
+            .children(style)
+            .iter()
+            .filter_map(|&c| dom.text(c))
+            .collect();
+        let sheet = Stylesheet::parse(&css);
+        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light)
+            .expect("layout builds");
+        let logo = tree.boxes.iter().find(|b| {
+            b.dom.is_some_and(|id| {
+                dom.attr(id, "class")
+                    .is_some_and(|c| c.split_whitespace().any(|x| x == "logo"))
+            })
+        });
+        let logo = logo.expect("logo box exists");
+        // Container is centred: x=239, y=8. Insets put the logo at
+        // (239+35, 8+158) at its 200x183 attribute size.
+        assert_eq!((logo.x, logo.y), (274.0, 166.0));
+        assert_eq!((logo.width, logo.height), (200.0, 183.0));
+    }
+
+    /// Record 92 items 4 + 6 — Facebook layout probe (ignored in
+    /// the gate): lay out the REAL facebook.com bytes
+    /// (`facebook-real.html` + `fb-main.css` in
+    /// `~/workspace/pluto-archives/record92/`, or
+    /// `$PLUTO_RECORD92_DIR`) and print the boxes that decide the
+    /// on-box reports — a footer link wrapper (does
+    /// `padding-inline` give it its 6px gaps?) and the QR-code
+    /// login overlay (does `inset-inline-start: 0` put it at its
+    /// relative parent's left edge instead of in flow below the
+    /// hero image?).
+    #[test]
+    #[ignore]
+    fn record92_facebook_layout_probe() {
+        let dir = std::env::var("PLUTO_RECORD92_DIR")
+            .unwrap_or_else(|_| "../../../pluto-archives/record92".to_string());
+        let html = std::fs::read_to_string(format!("{dir}/facebook-real.html"))
+            .unwrap_or_else(|e| panic!("record92 probe needs {dir}/facebook-real.html: {e}"));
+        let css = std::fs::read_to_string(format!("{dir}/fb-main.css"))
+            .unwrap_or_else(|e| panic!("record92 probe needs {dir}/fb-main.css: {e}"));
+        let dom = parse_html(&html);
+        let sheet = Stylesheet::parse(&css);
+        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light)
+            .expect("layout builds");
+        let has = |b: &LayoutBox, class: &str| {
+            b.dom.is_some_and(|id| {
+                dom.attr(id, "class")
+                    .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+            })
+        };
+        // Item 4: footer link wrappers carry x1icxu4v
+        // (padding-inline-end:6px) + x25sj25
+        // (padding-inline-start:6px).
+        let footer: Vec<&LayoutBox> = tree
+            .boxes
+            .iter()
+            .filter(|b| has(b, "x1icxu4v") && has(b, "x25sj25"))
+            .collect();
+        eprintln!("[probe] footer link wrappers: {}", footer.len());
+        for b in footer.iter().take(5) {
+            eprintln!(
+                "[probe] footer wrapper x={:.1} y={:.1} w={:.1} h={:.1} padding={:?}",
+                b.x, b.y, b.width, b.height, b.style.padding
+            );
+        }
+        // Item 6: the QR overlay is position:absolute (x10l6tqk)
+        // + bottom:0 (x1ey2m1c) + inset-inline-start:0 (x1o0tod)
+        // inside a position:relative parent (x1n2onr6). It must
+        // COVER the hero image (QrCodeLoginPizza.jpg), not sit in
+        // flow below it.
+        let hero = tree.boxes.iter().find(|b| {
+            b.dom.is_some_and(|id| {
+                dom.attr(id, "src")
+                    .is_some_and(|s| s.contains("QrCodeLoginPizza"))
+            })
+        });
+        match hero {
+            Some(h) => eprintln!(
+                "[probe] hero img x={:.1} y={:.1} w={:.1} h={:.1}",
+                h.x, h.y, h.width, h.height
+            ),
+            None => eprintln!("[probe] hero img MISSING"),
+        }
+        let overlay: Vec<&LayoutBox> = tree
+            .boxes
+            .iter()
+            .filter(|b| has(b, "x1o0tod") && has(b, "x10l6tqk"))
+            .collect();
+        eprintln!("[probe] QR overlay boxes: {}", overlay.len());
+        for b in overlay.iter().take(6) {
+            let covers_hero = hero.is_some_and(|h| {
+                b.x <= h.x + 1.0
+                    && b.y <= h.y + 1.0
+                    && b.x + b.width >= h.x + h.width - 1.0
+                    && b.y + b.height >= h.y + h.height - 1.0
+            });
+            eprintln!(
+                "[probe] overlay x={:.1} y={:.1} w={:.1} h={:.1} pos={:?} inset={:?} covers_hero={}",
+                b.x, b.y, b.width, b.height, b.style.position, b.style.inset, covers_hero
+            );
+        }
+    }
+
+    /// Record 92 item 1 (globe) — minimal abspos-img repro: a
+    /// relative container with an absolutely-positioned `<img>`
+    /// carrying width/height attributes, no decoded image.
+    #[test]
+    #[ignore]
+    fn record92_abspos_img_minimal() {
+        let html = r#"<!doctype html><html><head><style>
+        .box{position:relative;width:546px;height:325px;margin:0 auto}
+        .logo{position:absolute;top:158px;left:35px}
+        </style></head><body><div class="box"><img class="logo" src="x.png" width="200" height="183"></div></body></html>"#;
+        let dom = parse_html(html);
+        let style = find_element(&dom, dom.root().unwrap(), "style").unwrap();
+        let css: String = dom
+            .children(style)
+            .iter()
+            .filter_map(|&c| dom.text(c))
+            .collect();
+        let sheet = Stylesheet::parse(&css);
+        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light)
+            .expect("layout builds");
+        for b in &tree.boxes {
+            let cls = b
+                .dom
+                .and_then(|id| dom.attr(id, "class"))
+                .unwrap_or("");
+            if cls == "box" || cls == "logo" {
+                eprintln!(
+                    "[probe] minimal {cls} x={:.1} y={:.1} w={:.1} h={:.1} pos={:?} inset={:?}",
+                    b.x, b.y, b.width, b.height, b.style.position, b.style.inset
+                );
+            }
+        }
+    }
+
+    /// Record 92 diagnostic probe (ignored in the gate): lay out
+    /// the REAL wikipedia.org bytes captured 2026-12-03
+    /// (`~/workspace/pluto-archives/record92/`, or
+    /// `$PLUTO_RECORD92_DIR`) at 1024x768 and print the boxes that
+    /// decide the on-box reports — the globe `<img>` (does it get
+    /// a box at all?), the Français count leaf (one line or two?),
+    /// and the search input div + button (do they overlap?).
+    #[test]
+    #[ignore]
+    fn record92_wikipedia_layout_probe() {
+        let dir = std::env::var("PLUTO_RECORD92_DIR")
+            .unwrap_or_else(|_| "../../../pluto-archives/record92".to_string());
+        let html = std::fs::read_to_string(format!("{dir}/wikipedia.html"))
+            .unwrap_or_else(|e| panic!("record92 probe needs {dir}/wikipedia.html: {e}"));
+        let dom = parse_html(&html);
+        let mut css = String::new();
+        for &id in dom.all_node_ids().iter() {
+            if dom.tag(id) == Some("style") {
+                for &c in dom.children(id) {
+                    if let Some(t) = dom.text(c) {
+                        css.push_str(t);
+                    }
+                }
+            }
+        }
+        let sheet = Stylesheet::parse(&css);
+        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light)
+            .expect("layout builds");
+        let by_class = |class: &str| {
+            tree.boxes.iter().find(|b| {
+                b.dom.is_some_and(|id| {
+                    dom.attr(id, "class")
+                        .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+                })
+            })
+        };
+        // 1. Globe.
+        match by_class("central-featured") {
+            Some(b) => eprintln!(
+                "[probe] central-featured box x={:.1} y={:.1} w={:.1} h={:.1} pos={:?}",
+                b.x, b.y, b.width, b.height, b.style.position
+            ),
+            None => eprintln!("[probe] central-featured box MISSING"),
+        }
+        match by_class("central-featured-logo") {
+            Some(b) => eprintln!(
+                "[probe] globe box x={:.1} y={:.1} w={:.1} h={:.1} pos={:?} inset={:?} w={:?} h={:?}",
+                b.x,
+                b.y,
+                b.width,
+                b.height,
+                b.style.position,
+                b.style.inset,
+                b.style.width,
+                b.style.height
+            ),
+            None => eprintln!("[probe] globe box MISSING"),
+        }
+        // Every box for the img's dom node (is it laid out twice?).
+        if let Some(img_id) = dom.all_node_ids().into_iter().find(|&id| {
+            dom.tag(id) == Some("img")
+                && dom
+                    .attr(id, "class")
+                    .is_some_and(|c| c.split_whitespace().any(|x| x == "central-featured-logo"))
+        }) {
+            let boxes: Vec<(f32, f32, f32, f32)> = tree
+                .boxes
+                .iter()
+                .filter(|b| b.dom == Some(img_id))
+                .map(|b| (b.x, b.y, b.width, b.height))
+                .collect();
+            eprintln!("[probe] globe boxes for dom node: {boxes:?}");
+        }
+        // 2. Français count: the <small> inside .lang5.
+        let lang5 = tree.boxes.iter().find(|b| {
+            b.dom.is_some_and(|id| {
+                dom.attr(id, "class")
+                    .is_some_and(|c| c.split_whitespace().any(|x| x == "lang5"))
+            })
+        });
+        match lang5 {
+            Some(b) => {
+                let leaf = tree
+                    .boxes
+                    .iter()
+                    .filter(|x| {
+                        x.text.is_some()
+                            && x.x >= b.x
+                            && x.x < b.x + b.width
+                            && x.y >= b.y - 1.0
+                            && x.y < b.y + b.height + 1.0
+                    })
+                    .collect::<Vec<_>>();
+                for l in &leaf {
+                    let text: String = l
+                        .text
+                        .as_ref()
+                        .map(|t| t.spans.iter().map(|s| s.text.as_str()).collect())
+                        .unwrap_or_default();
+                    let mut tops: Vec<f32> = l.glyphs.iter().map(|g| g.line_top).collect();
+                    tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    tops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+                    eprintln!(
+                        "[probe] lang5 leaf text={text:?} box h={:.1} line_tops={tops:?} glyphs={}",
+                        l.height,
+                        l.glyphs.len()
+                    );
+                }
+                if leaf.is_empty() {
+                    eprintln!("[probe] lang5 has no text leaf");
+                }
+            }
+            None => eprintln!("[probe] lang5 box MISSING"),
+        }
+        // 3. Search input div + button.
+        match by_class("search-input") {
+            Some(b) => eprintln!(
+                "[probe] search-input box x={:.1} y={:.1} w={:.1} h={:.1}",
+                b.x, b.y, b.width, b.height
+            ),
+            None => eprintln!("[probe] search-input box MISSING"),
+        }
+        let button = tree.boxes.iter().find(|b| {
+            b.dom.is_some_and(|id| {
+                dom.tag(id) == Some("button")
+                    && dom
+                        .attr(id, "class")
+                        .is_some_and(|c| c.contains("pure-button"))
+            })
+        });
+        match button {
+            Some(b) => eprintln!(
+                "[probe] search button box x={:.1} y={:.1} w={:.1} h={:.1}",
+                b.x, b.y, b.width, b.height
+            ),
+            None => eprintln!("[probe] search button box MISSING"),
+        }
+        // Item 3: the search button's icon label "Search" hides
+        // behind text-indent:-9999px — its glyphs must sit
+        // off-box to the left, not inside the button.
+        for l in tree.boxes.iter().filter(|b| {
+            b.text.as_ref().is_some_and(|t| {
+                t.spans.iter().any(|s| s.text.contains("Search"))
+            })
+        }) {
+            let text: String = l
+                .text
+                .as_ref()
+                .map(|t| t.spans.iter().map(|s| s.text.as_str()).collect())
+                .unwrap_or_default();
+            let max_x = l
+                .glyphs
+                .iter()
+                .map(|g| g.x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            eprintln!(
+                "[probe] Search leaf text={text:?} box x={:.1} glyphs={} max_x={:.1}",
+                l.x,
+                l.glyphs.len(),
+                max_x
+            );
+        }
     }
 }

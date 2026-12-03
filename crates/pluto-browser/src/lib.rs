@@ -53,7 +53,7 @@ use cosmic::app::{Core, Task};
 use cosmic::iced::{Alignment, Length};
 use cosmic::{Application, Element, executor, widget};
 use pluto_ipc::{BrowserToRenderer, CommandSender, Destination, InputEvent, RendererToBrowser};
-use pluto_paint::{DisplayList, Resource, ResourceId, ResourceTable, perf};
+use pluto_paint::{DisplayList, Resource, ResourceId, ResourceTable, decode_image, perf, resize_rgba};
 use std::collections::HashSet;
 use std::sync::Arc;
 use viewport::WebViewport;
@@ -212,6 +212,15 @@ struct Tab {
     /// The favicon's resource id in this tab's table (Stage 11
     /// Rec 7), if the site has one.
     favicon_id: Option<ResourceId>,
+    /// Favicons this tab already knows, by serialized origin
+    /// (Record 93): the site favicon's resource id when the
+    /// origin has one, `None` when it has none. The worker only
+    /// fetches an origin's favicon once per tab (its per-origin
+    /// attempt is spent after the first visit), so a Back/Forward
+    /// traversal or reload never re-reports the favicon — the
+    /// shell restores it from here on navigation instead of
+    /// leaving the default icon (or the previous site's) showing.
+    favicon_by_origin: std::collections::HashMap<String, Option<ResourceId>>,
     /// The address bar's text for this tab.
     url_input: String,
     /// The committed URL for this tab.
@@ -327,6 +336,7 @@ impl Tab {
             ws_commands: std::collections::HashMap::new(),
             title: url.clone(),
             favicon_id: None,
+            favicon_by_origin: std::collections::HashMap::new(),
             url_input: url.clone(),
             active_url: url.clone(),
             status: format!("Loading {url}…"),
@@ -704,6 +714,14 @@ pub struct PlutoBrowser {
     /// profile dir, so the bookmarks bar and the dialog render
     /// without re-reading or re-decoding files every frame.
     bookmark_favicons: std::collections::HashMap<String, pluto_paint::DecodedImage>,
+    /// The default tab favicon (Record 93): Pluto's own icon,
+    /// decoded once at startup from the bundled asset and
+    /// downscaled to favicon size. Every tab shows this until
+    /// the loaded page's favicon arrives — and again when the
+    /// page has none. `None` only if the bundled asset fails
+    /// to decode, in which case the tab falls back to the
+    /// site's initial letter, as before.
+    default_favicon: Option<pluto_paint::DecodedImage>,
     /// The open bookmark dialog, if any (follow-up UI work,
     /// 2026-11-27): the star opens this instead of toggling.
     bookmark_dialog: Option<BookmarkDialog>,
@@ -1751,6 +1769,16 @@ impl PlutoBrowser {
             }
             tab.status = format!("Loading {url}…");
             tab.progress = None;
+            // Record 93: the new page starts on the default
+            // (Pluto) icon — unless this tab already knows the
+            // new origin's favicon, in which case it is restored
+            // at once. The worker will not re-report it on a
+            // traversal or reload (its per-origin attempt is
+            // spent), so without this a Back/Forward would leave
+            // the default icon on a page whose favicon is already
+            // in this tab's table.
+            let origin = pluto_ipc::origin_of(&url);
+            tab.favicon_id = tab.favicon_by_origin.get(&origin).copied().flatten();
             tab.renderer_tx.is_some()
         };
         if has_renderer {
@@ -3537,6 +3565,21 @@ impl PlutoBrowser {
                 .height(Length::Fixed(16.0))
                 .into();
         }
+        // Record 93: no site favicon (yet, or at all) — the tab
+        // shows Pluto's own icon, decoded once at startup. The
+        // site favicon above wins whenever it exists; the letter
+        // below is only for a failed bundled-asset decode.
+        if let Some(default) = &self.default_favicon {
+            let handle = cosmic::iced::widget::image::Handle::from_rgba(
+                default.width,
+                default.height,
+                default.rgba.clone(),
+            );
+            return cosmic::iced::widget::image(handle)
+                .width(Length::Fixed(16.0))
+                .height(Length::Fixed(16.0))
+                .into();
+        }
         let letter = initial_letter(&tab.active_url, &tab.title);
         // The fallback letter is shell text on a dark chip: the
         // scheme white (`neutral_10`), not the inherited theme
@@ -5249,6 +5292,18 @@ impl Application for PlutoBrowser {
                 }
             }
         }
+        // Record 93: the default tab favicon — Pluto's own icon,
+        // decoded once at startup and downscaled to favicon size
+        // (the asset is 1600x1600; a full-size copy in every tab
+        // strip frame would be ~10 MB of re-upload per frame).
+        // A failure here is non-fatal: tabs fall back to the
+        // initial letter, as before.
+        let default_favicon = decode_image(include_bytes!("../assets/pluto-icon.png"))
+            .map(|decoded| resize_rgba(&decoded, images::FAVICON_SIZE, images::FAVICON_SIZE))
+            .map_err(|err| {
+                eprintln!("[pluto] bundled Pluto icon undecodable ({err}); tabs show letters");
+            })
+            .ok();
         let mut first_tab = Tab::new(0, url.clone());
         // Persisted history stores URLs only (Stage 10 Rec 8) —
         // restored entries have no state and no scroll.
@@ -5270,6 +5325,7 @@ impl Application for PlutoBrowser {
             dark_theme: theme_pref_is_dark(prefs.theme),
             bookmarks,
             bookmark_favicons,
+            default_favicon,
             bookmark_dialog: None,
             // Bookmarks round (2026-11-28): the bar's visibility
             // comes from the persisted preferences; edit mode,
@@ -5519,9 +5575,11 @@ impl Application for PlutoBrowser {
                 self.commit(homepage);
             }
             Message::NewTab => {
+                // Record 93: the "+" button (and the menu's New
+                // Tab entry) opens a blank tab — the user types
+                // where to go, instead of loading the homepage.
                 self.menu_open = false;
-                let homepage = self.homepage.clone();
-                self.new_tab(homepage);
+                self.new_tab("about:blank".to_string());
             }
             Message::CloseTab(index) => {
                 self.close_tab(index);
@@ -6038,7 +6096,18 @@ impl Application for PlutoBrowser {
                     RendererToBrowser::FaviconChanged { resource_id } => {
                         // Stage 11 Rec 7: the tab's favicon, shown
                         // in the tab strip (`None` = default icon).
-                        self.tabs[tab_index].favicon_id = resource_id;
+                        // Record 93: remember it by origin — the
+                        // worker fetches an origin's favicon once
+                        // per tab, so a traversal or reload never
+                        // re-reports it; `commit_tab` restores it
+                        // from here. `None` is remembered too: the
+                        // origin is known to have no favicon, so a
+                        // revisit restores the default icon at
+                        // once instead of flashing the old site's.
+                        let tab = &mut self.tabs[tab_index];
+                        let origin = pluto_ipc::origin_of(&tab.active_url);
+                        tab.favicon_by_origin.insert(origin, resource_id);
+                        tab.favicon_id = resource_id;
                     }
                     RendererToBrowser::LoadFailed { reason, epoch, .. } => {
                         // Site-compat Round 3: a failure whose epoch
@@ -6732,7 +6801,10 @@ impl Application for PlutoBrowser {
                 if pressed && !repeat && modifiers.ctrl {
                     match key.as_str() {
                         "t" | "T" => {
-                            self.new_tab(page::DEFAULT_URL.to_string());
+                            // Record 93: Ctrl+T is the keyboard
+                            // form of the "+" button — a blank tab,
+                            // like `Message::NewTab`.
+                            self.new_tab("about:blank".to_string());
                             return Task::none();
                         }
                         "w" | "W" => {
@@ -8425,6 +8497,156 @@ mod tests {
     }
 
     #[test]
+    fn default_favicon_is_pluto_icon_at_favicon_size() {
+        // Record 93: the bundled Pluto icon decodes once at
+        // startup and is downscaled to favicon size, so every
+        // tab has a default icon before any site favicon loads.
+        let (dir, home, app) = test_shell("default-favicon");
+        let default = app
+            .default_favicon
+            .as_ref()
+            .expect("bundled Pluto icon decodes at startup");
+        assert_eq!(default.width, images::FAVICON_SIZE);
+        assert_eq!(default.height, images::FAVICON_SIZE);
+        assert_eq!(
+            default.rgba.len(),
+            (images::FAVICON_SIZE * images::FAVICON_SIZE * 4) as usize
+        );
+        // Not a blank image: the planet art has opaque pixels.
+        assert!(default.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn new_tab_opens_about_blank_with_default_favicon() {
+        // Record 93: the "+" button opens a blank tab, showing
+        // the Pluto icon until a site's favicon loads.
+        let (dir, home, mut app) = test_shell("new-tab-blank");
+        assert_eq!(app.tabs.len(), 1);
+        let _ = app.update(Message::NewTab);
+        assert_eq!(app.tabs.len(), 2);
+        let tab = app.active();
+        assert_eq!(tab.active_url, "about:blank");
+        assert_eq!(tab.url_input, "about:blank");
+        assert_eq!(tab.favicon_id, None);
+        assert!(app.default_favicon.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn favicon_switches_from_default_to_site_and_back() {
+        // Record 93: a tab starts on the Pluto icon, switches to
+        // the site's favicon when it loads, and returns to the
+        // Pluto icon when the site has none.
+        let (dir, home, mut app) = test_shell("favicon-switch");
+        let tab_id = app.active().id;
+        assert_eq!(app.active().favicon_id, None);
+        let site_icon = Resource::Image {
+            width: 32,
+            height: 32,
+            rgba: vec![200; 32 * 32 * 4],
+        };
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::ResourceReady {
+                epoch: 0,
+                resource_id: ResourceId(7),
+                resource: site_icon,
+            },
+        ));
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::FaviconChanged {
+                resource_id: Some(ResourceId(7)),
+            },
+        ));
+        assert_eq!(app.active().favicon_id, Some(ResourceId(7)));
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::FaviconChanged { resource_id: None },
+        ));
+        assert_eq!(app.active().favicon_id, None);
+        assert!(app.default_favicon.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn hover_flyout_shows_title_then_collapses_to_favicon_only() {
+        // Record 93 (Joel's hover refinement): hovering a tab
+        // slides it out of the collapsed rail and the slid-out
+        // tab shows the favicon with the site's name; when the
+        // hover ends it shrinks back to the favicon-only chip.
+        // The view itself is not inspectable headlessly — the
+        // assertions are on the state that builds it: at full
+        // slide-out the flyout exists (its row is favicon +
+        // title + close, by construction), and fully collapsed
+        // there is no flyout, so only the favicon-only chip
+        // remains in the rail.
+        let (dir, home, mut app) = test_shell("hover-flyout");
+        assert_eq!(app.flyout_tab, None);
+        assert!(app.flyout_element().is_none());
+        let _ = app.update(Message::TabHovered(0));
+        assert_eq!(app.flyout_tab, Some(0));
+        for _ in 0..20 {
+            let _ = app.update(Message::HoverTick);
+        }
+        assert_eq!(app.flyout_progress, 1.0);
+        assert!(flyout_shows_text(app.flyout_progress));
+        assert!(app.flyout_element().is_some());
+        assert_eq!(flyout_width(app.flyout_progress), TAB_FLYOUT);
+        let _ = app.update(Message::TabUnhovered(0));
+        for _ in 0..20 {
+            let _ = app.update(Message::HoverTick);
+        }
+        assert_eq!(app.flyout_progress, 0.0);
+        assert_eq!(app.flyout_tab, None);
+        assert!(app.flyout_element().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn revisit_restores_remembered_favicon() {
+        // Record 93: the worker reports an origin's favicon
+        // once, so navigating away and back restores it from the
+        // tab's memory instead of leaving the default icon.
+        let (dir, home, mut app) = test_shell("favicon-revisit");
+        let tab_id = app.active().id;
+        let home_url = app.active().active_url.clone();
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::ResourceReady {
+                epoch: 0,
+                resource_id: ResourceId(7),
+                resource: Resource::Image {
+                    width: 32,
+                    height: 32,
+                    rgba: vec![200; 32 * 32 * 4],
+                },
+            },
+        ));
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::FaviconChanged {
+                resource_id: Some(ResourceId(7)),
+            },
+        ));
+        assert_eq!(app.active().favicon_id, Some(ResourceId(7)));
+        // Away to an origin with no known favicon: default icon.
+        app.commit_tab(0, "https://elsewhere.example/".to_string());
+        assert_eq!(app.active().favicon_id, None);
+        // Back to the known origin: the favicon is restored at
+        // once, with no worker round-trip.
+        app.commit_tab(0, home_url);
+        assert_eq!(app.active().favicon_id, Some(ResourceId(7)));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
     #[allow(clippy::assertions_on_constants)]
     fn menu_panel_width_is_compact() {
         // Chrome/Firefox-sized, not half-screen. The `<=` bound
@@ -9502,6 +9724,72 @@ mod tests {
         ));
         assert!(app.active().inspector_children.is_empty());
         assert!(app.active().inspector_selected.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn record92_title_follows_navigation_not_previous_page() {
+        // Record 92 item 5: after navigating Google -> Facebook,
+        // the tab title must follow the current page. Drive the
+        // realistic shell sequence: Google commits and titles,
+        // then a load-time tick emits an EMPTY title for the new
+        // epoch (the worker's epoch gate reads empty while the
+        // old document is still installed), then Facebook commits
+        // and titles. The empty title must not poison the epoch
+        // (the DidCommit clobber must not be skipped by it, and
+        // the real title must land), and a late title from the
+        // previous navigation must be dropped.
+        let (dir, home, mut app) = test_shell("title-follows-nav");
+        let tab_id = app.active().id;
+        let commit = |url: &str, epoch: u64| {
+            Message::RendererEvent(
+                tab_id,
+                RendererToBrowser::DidCommit {
+                    url: url.to_string(),
+                    status: format!("Loaded {url}"),
+                    replace: false,
+                    epoch,
+                },
+            )
+        };
+        let title = |title: &str, epoch: u64| {
+            Message::RendererEvent(
+                tab_id,
+                RendererToBrowser::TitleChanged {
+                    title: title.to_string(),
+                    epoch,
+                },
+            )
+        };
+        let _ = app.update(commit("https://www.google.com/", 1));
+        let _ = app.update(title("Google", 1));
+        assert_eq!(app.active().title, "Google");
+        // Load-time tick during the Facebook fetch: empty title
+        // for epoch 2 (accepted — epoch 2 is not older than the
+        // current navigation), then the Facebook commit.
+        let _ = app.update(title("", 2));
+        assert_eq!(app.active().title, "");
+        let _ = app.update(commit("https://www.facebook.com/", 2));
+        // No clobber to the URL: title_epoch already equals 2
+        // (the empty title arrived for it) — the title stays
+        // empty until the real title lands, it must not stay
+        // "Google" and must not become the URL.
+        assert_eq!(app.active().title, "");
+        let _ = app.update(title("Facebook", 2));
+        assert_eq!(app.active().title, "Facebook");
+        // Rapid second navigation: Wikipedia commits, then the
+        // Facebook title arrives LATE — stale (epoch 2 < 3),
+        // dropped; the Wikipedia title wins.
+        let _ = app.update(commit("https://www.wikipedia.org/", 3));
+        let _ = app.update(title("Facebook", 2));
+        assert_eq!(
+            app.active().title,
+            "https://www.wikipedia.org/",
+            "late Facebook title is dropped; the commit clobber stands until Wikipedia titles"
+        );
+        let _ = app.update(title("Wikipedia", 3));
+        assert_eq!(app.active().title, "Wikipedia");
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

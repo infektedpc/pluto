@@ -30,6 +30,7 @@ use pluto_ipc::{
 use pluto_net::{NetError, ResourceLoader, Response};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -697,13 +698,31 @@ pub enum WsCommand {
 // ------------------------------------------------------------------ handle
 
 /// The renderer side of the broker: sends `RequestResource` over
+/// Record 92 item 1: ONE process-wide request-id counter for
+/// every fetch pipeline — the document/preload fetches in
+/// `page.rs`, the image fetches in `images.rs`, the media fetches
+/// in `renderer.rs`, and this handle's `fetch` /
+/// `fetch_with_progress` / `fetch_stream`. The broker and the
+/// scheduler key responses by request id alone, so separate
+/// per-module counters all starting at 1 collided: in the
+/// Wikipedia worker probe the @2x globe fetch (images id 3) was
+/// cancelled by the gt-ie9.js script fetch (page id 3), and
+/// index.js starved against the favicon (id 2). Every mint site
+/// draws from this counter; the per-handle counter it replaces
+/// minted from 1 per worker, so two tabs collided the same way.
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The next process-wide request id (see `NEXT_REQUEST_ID`).
+pub(crate) fn next_request_id() -> u64 {
+    NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// the tab thread's event channel (which the transport loop
 /// forwards to the browser) and delivers inbound
 /// `ResourceEvent`s to the waiting fetch by request id.
 pub struct BrokerHandle {
     pending: Mutex<HashMap<u64, mpsc::Sender<ResourceEvent>>>,
     out: mpsc::Sender<RendererToBrowser>,
-    next_id: std::sync::atomic::AtomicU64,
 }
 
 /// Short kind tag for a `ResourceEvent`, for the `[pluto-worker]` phase log.
@@ -722,7 +741,6 @@ impl BrokerHandle {
         Arc::new(Self {
             pending: Mutex::new(HashMap::new()),
             out,
-            next_id: std::sync::atomic::AtomicU64::new(1),
         })
     }
 
@@ -767,9 +785,9 @@ impl BrokerHandle {
         mut request: ResourceRequest,
         cancel: CancellationToken,
     ) -> (mpsc::Receiver<ResourceEvent>, u64) {
-        let request_id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Record 92 item 1: ids come from the process-wide
+        // counter, not a per-handle one (see `NEXT_REQUEST_ID`).
+        let request_id = next_request_id();
         request.request_id = request_id;
         let (tx, rx) = mpsc::channel::<ResourceEvent>(64);
         self.pending.lock().await.insert(request_id, tx);
@@ -840,9 +858,9 @@ impl BrokerHandle {
         cancel: CancellationToken,
         on_progress: impl Fn(u64, Option<u64>) + Send + 'static,
     ) -> Result<Response, NetError> {
-        let request_id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Record 92 item 1: ids come from the process-wide
+        // counter, not a per-handle one (see `NEXT_REQUEST_ID`).
+        let request_id = next_request_id();
         request.request_id = request_id;
         let cap = pluto_net::service::byte_cap(request.destination);
         let (tx, mut rx) = mpsc::channel::<ResourceEvent>(64);
