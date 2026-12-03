@@ -356,6 +356,38 @@ fn has_outside_resolving_descendant(
     walk(dom, styles, root, false, root_positioned)
 }
 
+/// True when `root` is a flex or grid item — its width is set by
+/// the flex/grid algorithm from content + flex properties, not by
+/// its containing block alone, so the ancestor-determined-width
+/// widening (Round 1, record 86) must not claim it. The effective
+/// parent's display decides: `display: contents` parents are
+/// transparent (the element is promoted to its grandparent), so the
+/// walk skips through them. A missing parent style (the `<html>`
+/// element, whose parent is the document node) is not a flex/grid
+/// item: its containing block is the viewport.
+fn is_flex_or_grid_item(
+    dom: &Dom,
+    styles: &HashMap<DomId, Arc<ComputedStyle>>,
+    root: DomId,
+) -> bool {
+    let mut cur = dom.get(root).and_then(|n| n.parent);
+    while let Some(parent) = cur {
+        match styles.get(&parent).map(|s| s.display) {
+            Some(DisplayKind::Contents) => {
+                cur = dom.get(parent).and_then(|n| n.parent);
+            }
+            Some(
+                DisplayKind::Flex
+                | DisplayKind::InlineFlex
+                | DisplayKind::Grid
+                | DisplayKind::InlineGrid,
+            ) => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// The safe-root predicate: `None` when `root` is a valid
 /// incremental layout root, `Some(reason)` when it is not. The
 /// checks are the report's, in order:
@@ -406,11 +438,33 @@ pub fn unsafe_layout_root_reason(
     if matches!(style.display, DisplayKind::Inline | DisplayKind::None) {
         return Some("root is not a block-level box (inline or display:none)");
     }
-    // (1) Size independence (Stage 12 Rec 4 stage 1: definite
-    // width — the height may be auto, a percentage, or viewport
-    // relative; all of those are functions of the parent or the
-    // viewport, not of the subtree's contents, and a height change
-    // propagates through taffy's dirty ancestors).
+    // (1) Size independence — the root's width cannot change
+    // because of what changed inside it. (Stage 12 Rec 4 stage 1:
+    // definite width — the height may be auto, a percentage, or
+    // viewport relative; all of those are functions of the parent
+    // or the viewport, not of the subtree's contents, and a height
+    // change propagates through taffy's dirty ancestors.)
+    //
+    // Round 1 (record 86): a definite px width is sufficient but
+    // not necessary. An in-flow block-level box whose width is
+    // determined by its containing block is size-independent in
+    // exactly the same sense: `auto` width in a block container
+    // fills the available width, and percentages / viewport units
+    // resolve against the containing block / viewport — none of
+    // them is a function of the subtree's contents, so the width
+    // is constant across the pass and the subtree rebuild lays out
+    // against the same available width the cold build would. This
+    // is the common case on real pages (plain `<div>`s, `<p>`s,
+    // `<section>`s), which the old predicate rejected — every
+    // ordinary JS mutation on a plain page fell back to a full
+    // rebuild. Excluded, because their width IS a function of
+    // content: out-of-flow boxes (`absolute` / `fixed` are
+    // shrink-to-fit with auto width), floats (shrink-to-fit),
+    // inline-level boxes (no taffy node, or a shrink-to-fit
+    // atomic), and flex/grid items (the flex/grid algorithm sizes
+    // them from content + flex properties). The debug
+    // `incremental == cold` assertion is the tripwire if this
+    // ever diverges.
     let definite_width = matches!(style.width, Some(Dim::Px(_)));
     let definite_size =
         definite_width && matches!(style.height, Some(Dim::Px(_)));
@@ -429,10 +483,28 @@ pub fn unsafe_layout_root_reason(
     // separately for the report even though it is subsumed by
     // `definite_size` (a leaf has no contents to size from).
     let fixed_size_leaf = definite_size && dom.children(root).iter().all(|&c| dom.tag(c).is_none());
-    if !definite_width && !style.contain_layout && !replaced && !fixed_size_leaf {
+    // Round 1 (record 86): in-flow block-level box with
+    // ancestor-determined width (see above).
+    let ancestor_determined_width = matches!(
+        style.display,
+        DisplayKind::Block
+            | DisplayKind::Flex
+            | DisplayKind::Grid
+            | DisplayKind::FlowRoot
+            | DisplayKind::ListItem
+    ) && !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+        && style.float == Float::None
+        && !is_flex_or_grid_item(dom, styles, root);
+    if !definite_width
+        && !style.contain_layout
+        && !replaced
+        && !fixed_size_leaf
+        && !ancestor_determined_width
+    {
         return Some(
             "root has no definite width, no `contain: layout`, is not a replaced element, \
-             and is not a fixed-size leaf",
+             is not a fixed-size leaf, and is not an in-flow block-level box with \
+             ancestor-determined width",
         );
     }
     // (2) Margin collapse with outside — no guard (Stage 12 Rec 4
@@ -781,6 +853,73 @@ impl LayoutTree {
     ///
     /// The caller owns the dirty set: call `Dom::clear_dirty()`
     /// after a successful relayout.
+    /// Round 1 (record 86): invalidate the matched-rule cache
+    /// ahead of a subtree restyle, so `resolve_subtree_styles`
+    /// only reuses entries whose inputs did not change:
+    ///   - `ElementState`: a changed state fingerprint clears the
+    ///     whole cache (a cached entry records only the rules that
+    ///     matched under the old state, so per-entry flags cannot
+    ///     tell which entries a state change affects).
+    ///   - DOM: for every dirty ELEMENT, drop its subtree's entries
+    ///     and its following element siblings' subtrees' entries
+    ///     (sibling combinators, and structural position effects on
+    ///     the following siblings). Text nodes are skipped — text is
+    ///     not a selector input, and `:empty` entries are never
+    ///     cached, so a text change invalidates nothing.
+    ///
+    /// Entries for elements outside the dirty subtrees survive,
+    /// which is the whole point: the restyle reuses them.
+    fn invalidate_matched_cache(
+        &mut self,
+        dom: &Dom,
+        dirty: &DirtySet,
+        extra: &[DomId],
+        state: &ElementState,
+    ) {
+        let fp = MatchedCache::state_fingerprint(state);
+        if fp != self.matched_cache.state_fp {
+            self.matched_cache.invalidate_state_dependent();
+            self.matched_cache.state_fp = fp;
+        }
+        let mut drop: Vec<DomId> = Vec::new();
+        for &id in dirty
+            .style
+            .iter()
+            .chain(dirty.layout.iter())
+            .chain(extra.iter())
+        {
+            if dom.tag(id).is_none() {
+                continue;
+            }
+            // The element's subtree.
+            let mut stack = vec![id];
+            while let Some(n) = stack.pop() {
+                drop.push(n);
+                stack.extend(dom.children(n).iter().copied());
+            }
+            // Its following element siblings' subtrees.
+            if let Some(parent) = dom.get(id).and_then(|n| n.parent) {
+                let mut after = false;
+                for &sib in dom.children(parent) {
+                    if sib == id {
+                        after = true;
+                        continue;
+                    }
+                    if after && dom.tag(sib).is_some() {
+                        let mut stack = vec![sib];
+                        while let Some(n) = stack.pop() {
+                            drop.push(n);
+                            stack.extend(dom.children(n).iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+        for id in drop {
+            self.matched_cache.entries.remove(&id);
+        }
+    }
+
     pub fn relayout_incremental(
         &mut self,
         dom: &Dom,
@@ -848,6 +987,10 @@ impl LayoutTree {
                 "dirty nodes are no longer in the document",
             );
         };
+        // Round 1 (record 86): invalidate the matched-rule cache
+        // for the elements whose matches may have changed, so the
+        // subtree restyle below reuses the rest.
+        self.invalidate_matched_cache(dom, dirty, &image_changed, state);
         // Stage 12 Rec 6: restyle only the dirty subtree — the
         // LCA's subtree, seeded from the retained styles above it.
         // The returned maps are the full merged ones, so the damage
@@ -864,6 +1007,7 @@ impl LayoutTree {
             dirty_root,
             &self.node_styles,
             self.theme,
+            &mut self.matched_cache,
         );
         // The restyled subtree's `::before` / `::after` styles join
         // the tree's retained pseudo map, so the subtree rebuild
@@ -1814,7 +1958,7 @@ impl LayoutTree {
     /// Compiles to a no-op in release builds.
     #[cfg(debug_assertions)]
     fn debug_assert_matches_cold(
-        &self,
+        &mut self,
         dom: &Dom,
         sheet: &Stylesheet,
         viewport: (f32, f32),
@@ -1835,15 +1979,39 @@ impl LayoutTree {
         // map as this tree — the old no-images build would false-
         // fail the assertion on any image tick (the incremental
         // tree carries the images, the twin did not).
-        let mut cold = match Self::build_with_state_and_images(
-            dom,
-            sheet,
-            viewport.0,
-            viewport.1,
-            state,
-            &self.images,
-            self.theme,
-        ) {
+        // Round 1 (record 86): the twin reuses this tree's
+        // FontSystem instead of scanning the system fonts fresh —
+        // a fresh scan costs ~1 s in debug, and the widening
+        // routes ordinary text changes through the subtree path
+        // (which runs this tripwire) instead of the full rebuild
+        // (which already reused the font system), so a fresh scan
+        // per keystroke stalled the typing test past its 5 s wait.
+        // The `take` leaves `None` behind; the twin hands it back
+        // below, and on failure the caller falls back to a fresh
+        // scan.
+        let fonts = self.font_system.take();
+        let cold_result = match fonts {
+            Some(fs) => Self::build_with_state_reusing_font_system_and_images(
+                dom,
+                sheet,
+                viewport.0,
+                viewport.1,
+                state,
+                fs,
+                &self.images,
+                self.theme,
+            ),
+            None => Self::build_with_state_and_images(
+                dom,
+                sheet,
+                viewport.0,
+                viewport.1,
+                state,
+                &self.images,
+                self.theme,
+            ),
+        };
+        let mut cold = match cold_result {
             Ok(tree) => tree,
             Err(e) => panic!("incremental==cold check: cold build failed: {e}"),
         };
@@ -1932,11 +2100,17 @@ impl LayoutTree {
             self.paint_order(),
             "incremental==cold: paint order differs"
         );
+        // Hand the font system back: the twin borrowed it for its
+        // build, and the retained tree keeps its own across
+        // incremental passes (see above).
+        if let Some(fs) = cold.font_system.take() {
+            self.font_system = Some(fs);
+        }
     }
 
     #[cfg(not(debug_assertions))]
     fn debug_assert_matches_cold(
-        &self,
+        &mut self,
         _dom: &Dom,
         _sheet: &Stylesheet,
         _viewport: (f32, f32),
@@ -1989,6 +2163,7 @@ fn collect_processed_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmic_text::FontSystem;
     use pluto_html::parse as parse_html;
 
     const VIEWPORT: (f32, f32) = (800.0, 600.0);
@@ -2065,7 +2240,7 @@ mod tests {
             VIEWPORT,
             &ElementState::default(),
             Theme::Light,
-        )
+        &mut MatchedCache::default())
         .0
     }
 
@@ -2073,6 +2248,21 @@ mod tests {
     /// clear the dirty set — the tab thread's contract.
     fn relayout(tree: &mut LayoutTree, dom: &mut Dom, sheet: &Stylesheet) -> RelayoutOutcome {
         relayout_with_images(tree, dom, sheet, None)
+    }
+
+    /// Like [`relayout`], with an explicit `ElementState` for the
+    /// pass (Round 1, record 86: hover / visited state changes).
+    fn relayout_state(
+        tree: &mut LayoutTree,
+        dom: &mut Dom,
+        sheet: &Stylesheet,
+        state: &ElementState,
+    ) -> RelayoutOutcome {
+        let out = tree
+            .relayout_incremental(dom, sheet, VIEWPORT.0, VIEWPORT.1, state, None)
+            .expect("relayout works");
+        dom.clear_dirty();
+        out
     }
 
     /// Like [`relayout`], with a fresh image map for the pass
@@ -2164,10 +2354,26 @@ mod tests {
     }
 
     #[test]
-    fn safe_root_rejects_auto_size() {
-        let (dom, sheet, _) = build(r#"<div class="box"><p>hi</p></div>"#, ".box {}");
+    fn safe_root_rejects_auto_size_flex_item() {
+        // Round 1 (record 86): a plain auto-width block IS a safe
+        // root now (ancestor-determined width) — what is still
+        // rejected is an auto-width box whose width is set by
+        // content: a flex item, whose size comes from the flex
+        // algorithm, not its containing block.
+        let (dom, sheet, _) = build(
+            r#"<div class="row"><div class="box"><p>hi</p></div></div>"#,
+            ".row { display: flex; } .box {}",
+        );
         let styles = styles_of(&dom, &sheet);
-        let reason = unsafe_layout_root_reason(&dom, &styles, el(&dom, "div")).expect("unsafe");
+        let row = el(&dom, "div");
+        let item = dom
+            .children(row)
+            .iter()
+            .copied()
+            .find(|&c| dom.tag(c) == Some("div"))
+            .unwrap();
+        let reason =
+            unsafe_layout_root_reason(&dom, &styles, item).expect("unsafe");
         assert!(reason.contains("definite width"), "reason: {reason}");
     }
 
@@ -3403,34 +3609,52 @@ mod tests {
 
     #[test]
     fn incremental_unsafe_root_falls_back() {
+        // The fallback still exists and stays correct: a mutation
+        // on the document root itself has no safe ancestor below
+        // it, so the pass rebuilds in full. (Round 1, record 86:
+        // an ordinary text change in a plain auto-width div no
+        // longer takes this path — see
+        // `auto_width_div_text_change_is_subtree_layout` — so the
+        // fallback test triggers it from the root instead.)
         let (mut dom, sheet, mut tree) =
             build(r#"<div><p>hello</p></div><div><p>below</p></div>"#, "");
-        let p = el(&dom, "p");
-        let text = first_text(&dom, p);
-        dom.set_text(text, "hello world, a much longer line of text that wraps");
-        dom.mark_dirty(text);
+        let html = el(&dom, "html");
+        dom.set_attribute(html, "class", "rooted");
+        dom.mark_dirty(html);
         let out = relayout(&mut tree, &mut dom, &sheet);
         assert_eq!(out.kind, RelayoutKind::FullLayout, "reason: {}", out.reason);
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
 
     #[test]
-    fn incremental_abspos_descendant_falls_back() {
+    fn incremental_abspos_sibling_change_is_subtree_layout() {
+        // Round 1 (record 86): the change is in the `<p>` sibling,
+        // whose own subtree holds no abspos descendant — the
+        // widening takes the subtree path instead of the old full
+        // fallback. The predicate still rejects the `.box` itself
+        // as a root: its abspos descendant resolves outside it.
         let (mut dom, sheet, mut tree) = build(
             r#"<div class="box"><div class="abs">x</div><p>hello</p></div>"#,
             ".box { width: 300px; height: 200px; overflow: hidden; } .abs { position: absolute; left: 10px; top: 10px; }",
         );
+        let styles = styles_of(&dom, &sheet);
+        assert!(!is_safe_layout_root(&dom, &styles, el(&dom, "div")));
         let p = el(&dom, "p");
         let text = first_text(&dom, p);
         dom.set_text(text, "hello world, a much longer line of text that wraps");
         dom.mark_dirty(text);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::FullLayout, "reason: {}", out.reason);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
 
     #[test]
-    fn incremental_display_none_toggle_falls_back() {
+    fn incremental_display_none_toggle_is_subtree_layout() {
+        // Round 1 (record 86): toggling a fixed-size box to
+        // `display: none` rebuilds from the nearest safe ancestor
+        // (the body, an in-flow auto-width block) instead of the
+        // old full fallback — the box still disappears, and the
+        // geometry matches cold.
         let (mut dom, sheet, mut tree) = build(
             r#"<div class="box"><p>hi</p></div><div><p>below</p></div>"#,
             ".box { width: 300px; height: 200px; overflow: hidden; } .hide { display: none; }",
@@ -3439,7 +3663,7 @@ mod tests {
         dom.set_attribute(div, "class", "box hide");
         dom.mark_dirty(div);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::FullLayout, "reason: {}", out.reason);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
         assert!(tree.boxes.iter().all(|b| b.dom != Some(div)));
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
@@ -3516,25 +3740,13 @@ mod tests {
         let scroll = el(&dom, "div");
         tree.set_scroll_offset(scroll, 0.0, 20.0);
         assert_eq!(tree.scroll_offset(scroll), Some((0.0, 20.0)));
-        // An unsafe mutation elsewhere forces the full fallback: the
-        // paragraph in the plain auto-height sibling div.
-        let body = el(&dom, "body");
-        let divs: Vec<DomId> = dom
-            .children(body)
-            .iter()
-            .copied()
-            .filter(|&c| dom.tag(c) == Some("div"))
-            .collect();
-        assert_eq!(divs.len(), 2);
-        let last_p = dom
-            .children(divs[1])
-            .iter()
-            .copied()
-            .find(|&c| dom.tag(c) == Some("p"))
-            .unwrap();
-        let text = first_text(&dom, last_p);
-        dom.set_text(text, "hello world, a much longer line of text that wraps");
-        dom.mark_dirty(text);
+        // A mutation on the document root forces the full fallback
+        // (Round 1, record 86: an ordinary text change in the plain
+        // sibling div takes the subtree path now, so the fallback
+        // is triggered from the root instead).
+        let html = el(&dom, "html");
+        dom.set_attribute(html, "class", "rooted");
+        dom.mark_dirty(html);
         let out = relayout(&mut tree, &mut dom, &sheet);
         assert_eq!(out.kind, RelayoutKind::FullLayout, "reason: {}", out.reason);
         assert_eq!(tree.scroll_offset(scroll), Some((0.0, 20.0)));
@@ -3603,5 +3815,702 @@ mod tests {
         );
         let cold_tree = cold(&dom, &sheet);
         assert_same_geometry(&tree, &cold_tree);
+    }
+
+    // ---- Round 1 (record 86): performance harness ----
+    //
+    // A realistic long feed document (N article cards in auto-width
+    // block containers — the shape of a real page: no definite px
+    // widths anywhere except the viewport) with timings for the cold
+    // build, the style-only pass, and the incremental relayouts.
+    // Timings are printed, never asserted (machines vary); the
+    // *kinds* are printed too, and the focused tests below assert
+    // the kinds this round's contract pins. Debug builds run the
+    // `incremental == cold` tripwire inside every incremental path,
+    // so debug incremental timings include a full cold build — the
+    // honest before/after numbers come from `--release` runs.
+
+    /// A realistic long feed document: `n` article cards nested in
+    /// auto-width block containers, plus a stylesheet with element,
+    /// class, descendant, and `:hover` selectors. Returns
+    /// (html, css). `with_text` false strips the text leaves, so a
+    /// cold build of that variant isolates the non-shaping cost.
+    fn round86_feed_doc(n_cards: usize) -> (String, String) {
+        round86_feed_doc_text(n_cards, true)
+    }
+
+    fn round86_feed_doc_text(n_cards: usize, with_text: bool) -> (String, String) {
+        let mut html = String::from(
+            "<!DOCTYPE html><html><head><title>Feed</title></head><body>\
+             <div class=\"wrap\"><header class=\"top\"><h1>Feed</h1>\
+             <nav class=\"nav\"><a href=\"/\">Home</a><a href=\"/about\">About</a></nav></header>\
+             <main class=\"feed\">",
+        );
+        for i in 0..n_cards {
+            let (title, body) = if with_text {
+                (
+                    format!("Card {i} headline text here"),
+                    format!(
+                        "Body copy for card {i}: several words of text that wrap across lines in the feed."
+                    ),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+            let (author, time) = if with_text {
+                (format!("Author {i}"), format!("12:0{i}"))
+            } else {
+                (String::new(), String::new())
+            };
+            html.push_str(&format!(
+                "<article class=\"card\"><h2 class=\"title\">{title}</h2>\
+                 <p class=\"body\">{body}</p>\
+                 <div class=\"meta\"><span class=\"author\">{author}</span><span class=\"time\">{time}</span></div></article>"
+            ));
+        }
+        html.push_str("</main><footer class=\"foot\"><p>Footer text</p></footer></div></body></html>");
+        let css = r#"
+            body { margin: 0; font-family: sans-serif; font-size: 16px; color: #222; }
+            .wrap { margin: 0 auto; }
+            .top { padding: 12px 16px; background: #eee; }
+            .top h1 { font-size: 24px; margin: 0; }
+            .nav a { color: #06c; text-decoration: none; margin-right: 12px; }
+            .nav a:hover { text-decoration: underline; }
+            .feed { padding: 8px 16px; }
+            .card { padding: 12px; margin-bottom: 12px; background: #fff; border: 1px solid #ddd; }
+            .card.featured { background: #ffe; border-color: #c90; }
+            .card .title { font-size: 18px; margin: 0 0 8px 0; color: #111; }
+            .card .body { margin: 0 0 8px 0; line-height: 1.5; }
+            .card .meta { font-size: 12px; color: #666; }
+            .card .meta .author { font-weight: bold; }
+            .card .meta .time { margin-left: 8px; }
+            .foot { padding: 16px; background: #eee; }
+            .foot p { margin: 0; }
+            article.card { border-radius: 4px; }
+            main.feed .card .title { color: #333; }
+        "#
+        .to_string();
+        (html, css)
+    }
+
+    fn round86_nth_card(dom: &Dom, n: usize) -> DomId {
+        let main = el(dom, "main");
+        dom.children(main)
+            .iter()
+            .copied()
+            .filter(|&c| dom.tag(c) == Some("article"))
+            .nth(n)
+            .expect("card exists")
+    }
+
+    fn round86_child_with_class(dom: &Dom, parent: DomId, tag: &str, class: &str) -> DomId {
+        dom.children(parent)
+            .iter()
+            .copied()
+            .find(|&c| dom.tag(c) == Some(tag) && dom.attr(c, "class") == Some(class))
+            .expect("child exists")
+    }
+
+    fn round86_median_ms(samples: &mut [f64]) -> f64 {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        samples[samples.len() / 2]
+    }
+
+    /// Cold build reusing a recycled `FontSystem` (a fresh one
+    /// re-scans the system fonts per build, which would swamp the
+    /// layout timings — the actor reuses its retained one too).
+    /// `fs` hands the recycled system in and receives the tree's
+    /// system back for the next build.
+    fn round86_cold_reusing(
+        dom: &Dom,
+        sheet: &Stylesheet,
+        fs: &mut Option<FontSystem>,
+    ) -> LayoutTree {
+        match fs.take() {
+            Some(f) => LayoutTree::build_with_state_reusing_font_system(
+                dom,
+                sheet,
+                VIEWPORT.0,
+                VIEWPORT.1,
+                &ElementState::default(),
+                f,
+                Theme::Light,
+            )
+            .expect("cold builds"),
+            None => LayoutTree::build(dom, sheet, VIEWPORT.0, VIEWPORT.1, Theme::Light)
+                .expect("cold builds"),
+        }
+    }
+
+    #[test]
+    fn round86_perf_harness_large_feed() {
+        const N: usize = 200;
+        const REPS: usize = 3;
+        let (html, css) = round86_feed_doc(N);
+        let sheet = Stylesheet::parse(&css);
+        let dom0 = parse_html(&html);
+        let mut fs: Option<FontSystem> = None;
+        // Warmup build (untimed): primes the font system and the
+        // rayon pool. Kept alive for the recollect diagnostic below
+        // (it needs the FontSystem); the system is taken for reuse
+        // only after that diagnostic runs.
+        let mut warm = round86_cold_reusing(&dom0, &sheet, &mut fs);
+        let boxes = warm.boxes.len();
+        // Recollect alone (the whole-tree box collect every
+        // incremental path pays) — timed while the tree still holds
+        // its FontSystem (`recollect` shapes glyphs through it).
+        let mut recollect_ms = Vec::new();
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            warm.recollect();
+            recollect_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let recollect_median = round86_median_ms(&mut recollect_ms);
+        fs = warm.font_system.take();
+        drop(warm);
+
+        // Cold build (style + taffy + preshape + recollect).
+        let mut cold_ms = Vec::new();
+        for _ in 0..REPS {
+            let t = std::time::Instant::now();
+            let mut tree = round86_cold_reusing(&dom0, &sheet, &mut fs);
+            cold_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            fs = tree.font_system.take();
+            drop(tree);
+        }
+        // Style-only pass, serial and parallel (no taffy).
+        let mut style_serial_ms = Vec::new();
+        let mut style_parallel_ms = Vec::new();
+        for _ in 0..REPS {
+            let t = std::time::Instant::now();
+            let _ = styles_of(&dom0, &sheet);
+            style_serial_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let ua = Stylesheet::ua();
+            let _ = resolve_document_styles(
+                &dom0,
+                &ua,
+                &sheet,
+                true,
+                VIEWPORT,
+                &ElementState::default(),
+                Theme::Light,
+            &mut MatchedCache::default());
+            style_parallel_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Incremental scenarios, each on a fresh tree + fresh dom,
+        // a different card per rep so no rep replays a stale state.
+        let mut text_ms = Vec::new();
+        let mut text_kinds = Vec::new();
+        let mut class_ms = Vec::new();
+        let mut class_kinds = Vec::new();
+        let mut insert_ms = Vec::new();
+        let mut insert_kinds = Vec::new();
+        let mut full_ms = Vec::new();
+        let mut full_kinds = Vec::new();
+        let mut scatter_ms = Vec::new();
+        let mut scatter_kinds = Vec::new();
+        for rep in 0..REPS {
+            // Deep text change inside card 50 + rep.
+            let mut dom = parse_html(&html);
+            let mut tree = round86_cold_reusing(&dom, &sheet, &mut fs);
+            let card = round86_nth_card(&dom, 50 + rep);
+            let p = round86_child_with_class(&dom, card, "p", "body");
+            let text = first_text(&dom, p);
+            dom.set_text(text, "Replacement body copy, longer than the original, so the card grows a line.");
+            dom.mark_dirty(text);
+            let t = std::time::Instant::now();
+            let out = relayout(&mut tree, &mut dom, &sheet);
+            text_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            text_kinds.push(out.kind);
+            fs = tree.font_system.take();
+            drop(tree);
+
+            // Deep class change (`.card.featured` flips colours).
+            let mut dom = parse_html(&html);
+            let mut tree = round86_cold_reusing(&dom, &sheet, &mut fs);
+            let card = round86_nth_card(&dom, 50 + rep);
+            dom.set_attribute(card, "class", "card featured");
+            dom.mark_dirty(card);
+            let t = std::time::Instant::now();
+            let out = relayout(&mut tree, &mut dom, &sheet);
+            class_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            class_kinds.push(out.kind);
+            fs = tree.font_system.take();
+            drop(tree);
+
+            // Deep insertion (a new paragraph inside a card).
+            let mut dom = parse_html(&html);
+            let mut tree = round86_cold_reusing(&dom, &sheet, &mut fs);
+            let card = round86_nth_card(&dom, 50 + rep);
+            let p = dom.create_element("p");
+            dom.set_attribute(p, "class", "body");
+            let t = dom.create_text("An inserted paragraph of body copy.");
+            dom.append_child(p, t);
+            dom.append_child(card, p);
+            dom.mark_dirty(card);
+            let t = std::time::Instant::now();
+            let out = relayout(&mut tree, &mut dom, &sheet);
+            insert_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            insert_kinds.push(out.kind);
+            fs = tree.font_system.take();
+            drop(tree);
+
+            // Forced full rebuild (the document root is dirty).
+            let mut dom = parse_html(&html);
+            let mut tree = round86_cold_reusing(&dom, &sheet, &mut fs);
+            let html_el = el(&dom, "html");
+            dom.mark_dirty(html_el);
+            let t = std::time::Instant::now();
+            let out = relayout(&mut tree, &mut dom, &sheet);
+            full_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            full_kinds.push(out.kind);
+            fs = tree.font_system.take();
+            drop(tree);
+
+            // Scattered dirt (Round 1, record 86): text changes
+            // in two far-apart cards in one tick — the LCA is the
+            // feed, so one subtree rebuild covers both. Multi-root
+            // layout would split this into two small rebuilds; the
+            // question is whether that matters once the recollect
+            // (whole-tree, every pass) dominates the total.
+            let mut dom = parse_html(&html);
+            let mut tree = round86_cold_reusing(&dom, &sheet, &mut fs);
+            for n in [10 + rep, 190 - rep] {
+                let card = round86_nth_card(&dom, n);
+                let p = round86_child_with_class(&dom, card, "p", "body");
+                let text = first_text(&dom, p);
+                dom.set_text(text, "Replacement body copy, longer than the original, so the card grows a line.");
+                dom.mark_dirty(text);
+            }
+            let t = std::time::Instant::now();
+            let out = relayout(&mut tree, &mut dom, &sheet);
+            scatter_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            scatter_kinds.push(out.kind);
+            fs = tree.font_system.take();
+            drop(tree);
+        }
+        eprintln!(
+            "[round86-perf] cards={N} boxes={boxes} cold_ms={:.2} style_serial_ms={:.2} style_parallel_ms={:.2} (medians of {REPS})",
+            round86_median_ms(&mut cold_ms),
+            round86_median_ms(&mut style_serial_ms),
+            round86_median_ms(&mut style_parallel_ms),
+        );
+        // Phase diagnostics: cold builds of the no-text /
+        // empty-CSS variants (isolating shaping and style from the
+        // taffy build). The recollect median was measured on the
+        // warmup tree above.
+        let (html_no_text, _) = round86_feed_doc_text(N, false);
+        let dom_no_text = parse_html(&html_no_text);
+        let mut cold_no_text_ms = Vec::new();
+        for _ in 0..REPS {
+            let t = std::time::Instant::now();
+            let mut tree = round86_cold_reusing(&dom_no_text, &sheet, &mut fs);
+            cold_no_text_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            fs = tree.font_system.take();
+            drop(tree);
+        }
+        let empty_sheet = Stylesheet::parse("");
+        let mut cold_empty_css_ms = Vec::new();
+        for _ in 0..REPS {
+            let t = std::time::Instant::now();
+            let mut tree = round86_cold_reusing(&dom0, &empty_sheet, &mut fs);
+            cold_empty_css_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            fs = tree.font_system.take();
+            drop(tree);
+        }
+        eprintln!(
+            "[round86-perf] recollect_ms={recollect_median:.2} (median of 5) cold_no_text_ms={:.2} cold_empty_css_ms={:.2} (medians of {REPS})",
+            round86_median_ms(&mut cold_no_text_ms),
+            round86_median_ms(&mut cold_empty_css_ms),
+        );
+        eprintln!(
+            "[round86-perf] text-change kind={text_kinds:?} ms={:.2} | class-change kind={class_kinds:?} ms={:.2} | insert kind={insert_kinds:?} ms={:.2} | forced-full kind={full_kinds:?} ms={:.2} | scatter kind={scatter_kinds:?} ms={:.2} (medians of {REPS})",
+            round86_median_ms(&mut text_ms),
+            round86_median_ms(&mut class_ms),
+            round86_median_ms(&mut insert_ms),
+            round86_median_ms(&mut full_ms),
+            round86_median_ms(&mut scatter_ms),
+        );
+        // The harness pins only what holds before and after the
+        // round: a forced-full pass really is a full layout, and a
+        // deep text change never is a no-op.
+        assert!(
+            full_kinds.iter().all(|k| *k == RelayoutKind::FullLayout),
+            "forced-full kinds: {full_kinds:?}"
+        );
+        assert!(
+            text_kinds.iter().all(|k| *k != RelayoutKind::NothingToDo),
+            "text-change kinds: {text_kinds:?}"
+        );
+    }
+
+    // ---- Round 1 (record 86): safe-root widening ----
+    //
+    // An in-flow block-level box with ancestor-determined width
+    // (plain auto-width `<div>`s / `<p>`s) is a safe layout root,
+    // so ordinary mutations deep in a plain page take the subtree
+    // path instead of a full rebuild. Every test also checks
+    // geometry against a cold twin (the debug tripwire does this
+    // too, but the explicit check holds in release as well).
+
+    const ROUND86_PLAIN_CSS: &str =
+        ".wrap { padding: 8px; } .feed { padding: 8px; } .card { padding: 8px; margin-bottom: 8px; }";
+
+    #[test]
+    fn auto_width_div_text_change_is_subtree_layout() {
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="wrap"><div class="feed"><div class="card"><p class="body">First card body copy.</p></div><div class="card"><p class="body">Second card body copy.</p></div></div></div>"#,
+            ROUND86_PLAIN_CSS,
+        );
+        let first_card = round86_by_class(&dom, "card");
+        let p = dom
+            .children(first_card)
+            .iter()
+            .copied()
+            .find(|&c| dom.tag(c) == Some("p"))
+            .unwrap();
+        let text = first_text(&dom, p);
+        dom.set_text(text, "Replacement body copy, much longer than the original, so the card grows.");
+        dom.mark_dirty(text);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    #[test]
+    fn auto_width_div_class_change_is_subtree_layout() {
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="wrap"><div class="feed"><div class="card"><p class="body">Body copy.</p></div></div></div>"#,
+            ".wrap { padding: 8px; } .feed { padding: 8px; } .card { padding: 8px; background: #fff; } .card.featured { padding: 24px; background: #ffe; }",
+        );
+        let card = round86_by_class(&dom, "card");
+        dom.set_attribute(card, "class", "card featured");
+        dom.mark_dirty(card);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    #[test]
+    fn auto_width_div_insertion_is_subtree_layout() {
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="wrap"><div class="feed"><div class="card"><p class="body">Body copy.</p></div></div></div>"#,
+            ROUND86_PLAIN_CSS,
+        );
+        let card = round86_by_class(&dom, "card");
+        let p = dom.create_element("p");
+        dom.set_attribute(p, "class", "body");
+        let t = dom.create_text("An inserted paragraph of body copy.");
+        dom.append_child(p, t);
+        dom.append_child(card, p);
+        dom.mark_dirty(card);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    #[test]
+    fn subtree_root_style_change_rebuilds_correctly() {
+        // The widened root's OWN style changed (its padding): the
+        // subtree rebuild must pick the new style up in taffy, and
+        // the ancestors' cached layouts must not go stale — a
+        // taller card pushes the card below it down.
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="wrap"><div class="card"><p class="body">First card.</p></div><div class="card"><p class="body">Second card.</p></div></div>"#,
+            ".wrap { padding: 8px; } .card { padding: 8px; margin-bottom: 8px; }",
+        );
+        let first_card = round86_by_class(&dom, "card");
+        dom.set_attribute(
+            first_card,
+            "style",
+            "padding: 40px; margin-bottom: 8px;",
+        );
+        dom.mark_dirty(first_card);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    /// First element in document order carrying `class` (exact
+    /// match on the class attribute, as the widening tests use
+    /// single-class elements).
+    fn round86_by_class(dom: &Dom, class: &str) -> DomId {
+        let mut stack = vec![dom.root().unwrap()];
+        while let Some(id) = stack.pop() {
+            if dom.attr(id, "class") == Some(class) {
+                return id;
+            }
+            stack.extend(dom.children(id).iter().copied());
+        }
+        panic!("no .{class}")
+    }
+
+    #[test]
+    fn safe_root_predicate_widening_cases() {
+        // Direct predicate checks: the widening accepts in-flow
+        // block-level boxes with ancestor-determined width and
+        // still rejects the content-sized cases.
+        let (dom, sheet) = {
+            // The abspos / float / inline-block cases sit OUTSIDE
+            // `.wrap`: an abspos descendant would make `.wrap`
+            // itself unsafe (check 4), which is a different test.
+            let dom = parse_html(
+                r#"<div class="wrap"><div class="row"><div class="item">I</div></div><p class="para">P</p></div><div class="abs">A</div><div class="fl">F</div><div class="ib">B</div>"#,
+            );
+            let sheet = Stylesheet::parse(
+                ".wrap { } .row { display: flex; } .item { } \
+                 .abs { position: absolute; left: 0; top: 0; } \
+                 .fl { float: left; } .ib { display: inline-block; } .para { }",
+            );
+            (dom, sheet)
+        };
+        let styles = styles_of(&dom, &sheet);
+        let by_class = |class: &str| -> DomId {
+            let mut stack = vec![dom.root().unwrap()];
+            while let Some(id) = stack.pop() {
+                if dom.attr(id, "class") == Some(class) {
+                    return id;
+                }
+                stack.extend(dom.children(id).iter().copied());
+            }
+            panic!("no .{class}")
+        };
+        // In-flow auto-width blocks are safe roots now.
+        assert!(is_safe_layout_root(&dom, &styles, by_class("wrap")));
+        assert!(is_safe_layout_root(&dom, &styles, by_class("para")));
+        // The flex container itself (a block child) is safe; its
+        // item is not — the item's width is set by the flex
+        // algorithm, not its containing block.
+        assert!(is_safe_layout_root(&dom, &styles, by_class("row")));
+        assert!(!is_safe_layout_root(&dom, &styles, by_class("item")));
+        // Out-of-flow / floated / inline-level boxes are not.
+        assert!(!is_safe_layout_root(&dom, &styles, by_class("abs")));
+        assert!(!is_safe_layout_root(&dom, &styles, by_class("fl")));
+        assert!(!is_safe_layout_root(&dom, &styles, by_class("ib")));
+    }
+
+    #[test]
+    fn flex_item_text_change_rebuilds_from_container() {
+        // A flex item is not itself a safe root, but its flex
+        // container is — the change still takes the subtree path
+        // (rooted at the container), never a full rebuild, and the
+        // geometry matches cold.
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="row"><div class="item">First item text.</div><div class="item">Second item text.</div></div>"#,
+            ".row { display: flex; } .item { padding: 8px; }",
+        );
+        let row = el(&dom, "div");
+        let item = dom
+            .children(row)
+            .iter()
+            .copied()
+            .find(|&c| dom.tag(c) == Some("div"))
+            .unwrap();
+        let text = first_text(&dom, item);
+        dom.set_text(text, "Replacement item text, longer than before.");
+        dom.mark_dirty(text);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    #[test]
+    fn matched_cache_reused_by_deep_text_change() {
+        // Round 1 (record 86): a deep text change restyles only
+        // the dirty subtree, and the matched-rule cache keeps the
+        // untouched elements' matches — the pass reuses them
+        // instead of re-running the matcher.
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="wrap"><div class="feed"><div class="card"><p class="body">First card body copy.</p></div><div class="card"><p class="body">Second card body copy.</p></div></div></div>"#,
+            ROUND86_PLAIN_CSS,
+        );
+        let feed = round86_by_class(&dom, "feed");
+        let cards: Vec<DomId> = dom
+            .children(feed)
+            .iter()
+            .copied()
+            .filter(|&c| dom.tag(c) == Some("div"))
+            .collect();
+        assert_eq!(cards.len(), 2);
+        let ps: Vec<DomId> = cards
+            .iter()
+            .map(|&c| {
+                dom.children(c)
+                    .iter()
+                    .copied()
+                    .find(|&x| dom.tag(x) == Some("p"))
+                    .unwrap()
+            })
+            .collect();
+        // The cold build filled the cache for every element.
+        assert!(
+            tree.matched_cache.entries.contains_key(&ps[1]),
+            "cold build caches the untouched card's match"
+        );
+        let entries_before = tree.matched_cache.entries.len();
+        // Change text in the FIRST card only.
+        let text = first_text(&dom, ps[0]);
+        dom.set_text(text, "Replacement body copy, much longer than the original.");
+        dom.mark_dirty(text);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        // The untouched card's cached match survived the pass, and
+        // no entry was churned for untouched elements.
+        assert!(
+            tree.matched_cache.entries.contains_key(&ps[1]),
+            "untouched element's cached match survives"
+        );
+        assert_eq!(
+            tree.matched_cache.entries.len(),
+            entries_before,
+            "no cache churn for untouched elements"
+        );
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    #[test]
+    fn nth_child_rule_re_matches_after_insertion() {
+        // Round 1 (record 86): `:nth-child` matches are never
+        // cached — inserting a sibling before a cached element
+        // must re-match the following siblings fresh, not serve
+        // a stale match.
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="list"><p>One</p><p>Two</p><p>Three</p></div>"#,
+            ".list p:nth-child(2) { padding-top: 20px; }",
+        );
+        let list = round86_by_class(&dom, "list");
+        let ps: Vec<DomId> = dom
+            .children(list)
+            .iter()
+            .copied()
+            .filter(|&c| dom.tag(c) == Some("p"))
+            .collect();
+        assert_eq!(ps.len(), 3);
+        // The `:nth-child` match is never cached (structural
+        // pseudo), and the second <p> carries the padding.
+        assert!(
+            !tree.matched_cache.entries.contains_key(&ps[1]),
+            ":nth-child matches are never cached"
+        );
+        assert_eq!(
+            tree.node_styles.get(ps[1]).unwrap().computed.padding[0],
+            Spacing::Px(20.0)
+        );
+        assert_eq!(
+            tree.node_styles.get(ps[0]).unwrap().computed.padding[0],
+            Spacing::Px(0.0)
+        );
+        // Insert a new <p> before the old first child: the old
+        // first <p> becomes nth-child(2) and must gain the
+        // padding, the old second must lose it. The old first
+        // <p> was CACHED (no structural rule matched it before),
+        // so this also proves the insertion invalidated it.
+        let new_p = dom.create_element("p");
+        let t = dom.create_text("Inserted");
+        dom.append_child(new_p, t);
+        dom.insert_before(list, ps[0], new_p);
+        dom.mark_dirty(list);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            tree.node_styles.get(ps[0]).unwrap().computed.padding[0],
+            Spacing::Px(20.0),
+            "old first <p> is now nth-child(2)"
+        );
+        assert_eq!(
+            tree.node_styles.get(ps[1]).unwrap().computed.padding[0],
+            Spacing::Px(0.0),
+            "old second <p> is now nth-child(3)"
+        );
+        assert_eq!(
+            tree.node_styles.get(new_p).unwrap().computed.padding[0],
+            Spacing::Px(0.0),
+            "inserted <p> is nth-child(1)"
+        );
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    #[test]
+    fn hover_state_change_invalidates_dynamic_entries() {
+        // Round 1 (record 86): a `:hover` match is cached, but
+        // the state fingerprint must clear the cache when the
+        // hover set changes — a link cached un-hovered carries no
+        // dynamic flag (its `a:hover` rule did not match then),
+        // so per-entry flags alone would keep serving the
+        // un-hovered match forever.
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div><a href="https://example.com">Link</a></div>"#,
+            "a { color: #0000ee; } a:hover { color: #ff0000; }",
+        );
+        let link = el(&dom, "a");
+        // Cold build cached the link's un-hovered match.
+        assert!(tree.matched_cache.entries.contains_key(&link));
+        assert_eq!(
+            tree.node_styles.get(link).unwrap().computed.color,
+            [0, 0, 238]
+        );
+        // Hover the link and restyle it.
+        dom.mark_dirty(link);
+        let state = ElementState::default().with_hover(link);
+        let out = relayout_state(&mut tree, &mut dom, &sheet, &state);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            tree.node_styles.get(link).unwrap().computed.color,
+            [255, 0, 0]
+        );
+        // Un-hover: the color comes back.
+        dom.mark_dirty(link);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            tree.node_styles.get(link).unwrap().computed.color,
+            [0, 0, 238]
+        );
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    #[test]
+    fn empty_rule_entries_are_never_cached() {
+        // Round 1 (record 86): `:empty` matches are never cached
+        // — filling an empty element must stop the rule matching,
+        // with no stale cached entry to resurrect it.
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div><p></p><p>Not empty</p></div>"#,
+            "p:empty { padding-top: 10px; }",
+        );
+        let ps: Vec<DomId> = {
+            let mut stack = vec![dom.root().unwrap()];
+            let mut out = Vec::new();
+            while let Some(id) = stack.pop() {
+                if dom.tag(id) == Some("p") {
+                    out.push(id);
+                }
+                stack.extend(dom.children(id).iter().copied());
+            }
+            out.reverse();
+            out
+        };
+        assert_eq!(ps.len(), 2);
+        assert!(
+            !tree.matched_cache.entries.contains_key(&ps[0]),
+            ":empty matches are never cached"
+        );
+        assert_eq!(
+            tree.node_styles.get(ps[0]).unwrap().computed.padding[0],
+            Spacing::Px(10.0)
+        );
+        // Fill the empty <p> with text: the rule must stop matching.
+        let t = dom.create_text("Now it has text.");
+        dom.append_child(ps[0], t);
+        dom.mark_dirty(ps[0]);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            tree.node_styles.get(ps[0]).unwrap().computed.padding[0],
+            Spacing::Px(0.0)
+        );
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
 }

@@ -72,7 +72,7 @@
 //! hint/damage fields are populated so Stage 7's incremental path has
 //! the data. The `Builder` then looks styles up from that map instead
 //! of resolving them inline. The same level loop can run sequentially
-//! (`resolve_document_styles(..., parallel: false)`), so the two paths
+//! (`resolve_document_styles(..., parallel: false, &mut MatchedCache::default())`), so the two paths
 //! stay comparable and a serial fallback is real.
 //!
 //! Quirks mode: `pluto-html` has no `quirks_mode` flag yet (checked
@@ -1656,11 +1656,24 @@ impl RestyleDamage {
 
 /// Which selector features matched this element — the data a future
 /// invalidation map will read (R19). Computed during matching.
+/// Round 1 (record 86) adds the two flags the matched-rule cache
+/// reads: `has_structural_pseudo` (a match that depends on the
+/// element's position among its siblings or on its children — such
+/// entries are never cached, because an insertion/removal elsewhere
+/// can change them without dirtying the element) and
+/// `has_link_pseudo` (a match that depends on the visited set).
+/// Both are recorded on the entry for the inspector's benefit; the
+/// state fingerprint does NOT rely on them (see the cache doc
+/// below — a cached entry cannot know which state-dependent rule
+/// would match under a new state, so a fingerprint change clears
+/// the whole cache).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SelectorFlags {
     pub has_dynamic_pseudo: bool,
     pub has_sibling_combinator: bool,
     pub has_descendant_combinator: bool,
+    pub has_structural_pseudo: bool,
+    pub has_link_pseudo: bool,
 }
 
 /// Per-node style data (Servo `ElementData` shape), hung off the DOM
@@ -1682,6 +1695,117 @@ pub struct NodeStyle {
     /// with its declarations and the cascade winner per
     /// property marked.
     pub matched: Vec<MatchedRule>,
+}
+
+// ---- Round 1 (record 86): matched-rule cache ----
+//
+// `resolve_style` re-runs the whole cascade match for every element
+// on every pass — the candidate lookup, the full right-to-left
+// `selector_matches` per candidate, and the `MatchedRule` string
+// cloning for the inspector — even when nothing about the element
+// changed. The cache keeps, per element, the rule-derived part of
+// that work (rules + inline `style=""` + presentation attributes;
+// DevTools overrides are NOT cached — they are applied fresh on
+// every pass, above the cached declarations), so a restyle reuses
+// it and only re-runs the sort / winner-marking / `apply_decl` tail.
+//
+// Validity (why a hit is the same answer a fresh match would give):
+// - Sheet: the sheet cannot change underneath an incremental pass.
+//   It is built at document construction and re-merged only by
+//   `Document::apply_late_stylesheets`, which the tab thread always
+//   follows with a NON-incremental full rebuild — and a full rebuild
+//   fills a fresh cache from the new sheet. A new navigation builds
+//   a new tree with an empty cache. So no sheet fingerprint is
+//   needed; the cache is filled by the build that created the tree.
+// - DOM: before each incremental restyle the caller invalidates
+//   the entries for every dirty element's subtree and for the
+//   following element siblings' subtrees (sibling combinators), so
+//   an attribute / structural change can only leave entries whose
+//   inputs did not change. Structural pseudo-classes (`:nth-child`,
+//   `:empty`, …) are excluded from the cache entirely — an insertion
+//   or removal elsewhere can change them without dirtying the
+//   element (including a reparented node's old parent, which no
+//   dirty set names).
+// - ElementState: the dynamic sets (hover / active / focus /
+//   visited / form states) are fingerprinted per pass; a change
+//   clears the WHOLE cache, not just the entries whose flags
+//   mention a dynamic or link pseudo. A cached entry records
+//   only the rules that matched under the OLD state — a link
+//   cached un-hovered carries no dynamic flag, yet `a:hover`
+//   matches it under the new state, so per-entry flags cannot
+//   tell which entries a state change affects. (The visited set
+//   needs this most: it changes in `refresh_visited` without
+//   dirtying anything; hover / focus / form changes are also
+//   dirty-marked by the tab thread, so the fingerprint is a
+//   second layer there, not the only one.) The cost is bounded:
+//   restyles are subtree-scoped, so a clear only forces a
+//   re-match of the subtree the next restyle covers — worst case
+//   is the pre-cache behaviour, never worse.
+
+/// One element's cached cascade input: the rule-derived
+/// declarations (rules + inline style + presentation attributes,
+/// in collection order, WITHOUT DevTools overrides), the inspector
+/// `matched` vec (winners unmarked — the winner-marking runs on the
+/// clone per pass), the `matched_keys` parallel to `decls`, and the
+/// selector flags. Cloned per hit; the win is skipping the matcher,
+/// not the clone.
+#[derive(Debug, Clone)]
+pub struct MatchedCacheEntry {
+    pub decls: Vec<(CascadeKey, String, Value)>,
+    pub matched: Vec<MatchedRule>,
+    pub matched_keys: Vec<(CascadeKey, usize, usize)>,
+    pub flags: SelectorFlags,
+}
+
+/// The per-element matched-rule cache, retained on the `LayoutTree`
+/// across passes. `state_fp` is the [`ElementState`] fingerprint
+/// the entries were validated against; `0` means "never validated"
+/// (a fresh cache — the first incremental pass sets it).
+#[derive(Debug, Default)]
+pub struct MatchedCache {
+    pub entries: HashMap<DomId, Arc<MatchedCacheEntry>>,
+    pub state_fp: u64,
+}
+
+impl MatchedCache {
+    /// Fingerprint of the dynamic `ElementState` inputs a match can
+    /// depend on: hover / active / focus / visited / form sets.
+    /// Order-independent (the sets iterate in hash order): ids are
+    /// sorted before hashing, so equal sets hash equal.
+    pub fn state_fingerprint(state: &ElementState) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for set in [
+            &state.hover,
+            &state.active,
+            &state.focus,
+            &state.visited,
+            &state.invalid,
+            &state.required,
+            &state.disabled,
+            &state.checked,
+            &state.read_only,
+        ] {
+            let mut ids: Vec<DomId> = set.iter().copied().collect();
+            ids.sort();
+            ids.len().hash(&mut hasher);
+            for id in ids {
+                id.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Drop the whole cache. Called when the state fingerprint
+    /// changed since the last pass: a cached entry records only
+    /// the rules that matched under the old state, so per-entry
+    /// flags cannot tell which entries a state change affects
+    /// (an un-hovered link's entry carries no dynamic flag, yet
+    /// `a:hover` matches it once hovered). Clearing is correct
+    /// and bounded — the next restyle re-matches only its
+    /// subtree, and refills the cache as it goes.
+    pub fn invalidate_state_dependent(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// One declaration of a matched rule, as the inspector shows
@@ -2153,6 +2277,13 @@ pub struct LayoutTree {
     pub canvas_background: [u8; 3],
     /// Per-node style data (computed style + hint/damage/flags).
     pub node_styles: SparseSecondaryMap<DomId, NodeStyle>,
+    /// The per-element matched-rule cache (Round 1, record 86):
+    /// rule-derived cascade input per element, so a restyle only
+    /// re-runs the matcher where the inputs changed. Filled by the
+    /// build that created the tree; the incremental path
+    /// invalidates it from the dirty set + the state fingerprint
+    /// before each restyle (see `MatchedCache`).
+    pub matched_cache: MatchedCache,
     /// `::before` / `::after` pseudo-element styles, keyed by
     /// `(originating element, pseudo)` — build-time only in effect
     /// (the Builder reads them to seed generated-content spans),
@@ -2279,6 +2410,7 @@ impl LayoutTree {
             viewport: (0.0, 0.0),
             canvas_background: [255, 255, 255],
             node_styles: SparseSecondaryMap::new(),
+            matched_cache: MatchedCache::default(),
             pseudo_styles: HashMap::new(),
             line_height_overrides: HashMap::new(),
             multicol_specs: HashMap::new(),
@@ -2448,6 +2580,9 @@ impl LayoutTree {
         // Two-phase style resolution (Stage 4 #5): every element's
         // style is resolved up front, in parallel, before any taffy
         // node is built. The builder looks styles up from this map.
+        // Round 1 (record 86): the resolve fills the tree's
+        // matched-rule cache, so later incremental passes reuse it.
+        let mut matched_cache = MatchedCache::default();
         let (styles, node_styles, pseudos) = resolve_document_styles(
             dom,
             &ua,
@@ -2456,6 +2591,7 @@ impl LayoutTree {
             (viewport_width, viewport_height),
             state,
             theme,
+            &mut matched_cache,
         );
         // The root element's font size is the `rem` basis for
         // border-radius / box-shadow resolution (Stage 8). Read it
@@ -2542,6 +2678,7 @@ impl LayoutTree {
             viewport: (viewport_width, viewport_height),
             canvas_background: [255, 255, 255],
             node_styles,
+            matched_cache,
             pseudo_styles: pseudos,
             line_height_overrides: HashMap::new(),
             multicol_specs: HashMap::new(),
@@ -8405,6 +8542,12 @@ struct StyleCtx<'a> {
     /// stage 4), borrowed from `state.devtools_overrides`:
     /// `(node, [(property, raw value string)])`.
     overrides: &'a [(DomId, Vec<(String, String)>)],
+    /// The matched-rule cache, read-only during the pass (Round 1,
+    /// record 86). `None` when the caller has no cache (pseudo
+    /// styles, which are never cached). The caller guarantees the
+    /// entries are valid for this pass (invalidated before the
+    /// restyle); `resolve_style` only reads.
+    cache: Option<&'a MatchedCache>,
 }
 
 /// Phase 2: resolve one style per entry of `levels`, level by level.
@@ -8435,6 +8578,7 @@ fn resolve_styles(
     seed_parent_style: Option<Arc<ComputedStyle>>,
     root_font_size_seed: f32,
     theme: Theme,
+    cache: &mut MatchedCache,
 ) -> (
     HashMap<DomId, Arc<ComputedStyle>>,
     SparseSecondaryMap<DomId, NodeStyle>,
@@ -8471,25 +8615,35 @@ fn resolve_styles(
                 (id, parent_style)
             })
             .collect();
+        // Round 1 (record 86): the parallel closure only READS the
+        // cache (a shared reborrow); the stores it returns are
+        // merged serially below, after the collect.
+        let cache_read: &MatchedCache = &*cache;
         let ctx = StyleCtx {
             index,
             state,
             viewport,
             root_font_size,
             overrides: &state.devtools_overrides,
+            cache: Some(cache_read),
         };
         let resolve_one =
             |&(id, ref parent): &(DomId, Arc<ComputedStyle>)| {
-                let (style, flags, matched) = resolve_style(dom, id, &ctx, parent);
-                (id, Arc::new(style), flags, matched)
+                let (style, flags, matched, store) = resolve_style(dom, id, &ctx, parent);
+                (id, Arc::new(style), flags, matched, store)
             };
-        let resolved_level: Vec<(DomId, Arc<ComputedStyle>, SelectorFlags, Vec<MatchedRule>)> =
-            if parallel {
-                inputs.par_iter().map(resolve_one).collect()
-            } else {
-                inputs.iter().map(resolve_one).collect()
-            };
-        for (id, style, flags, matched) in resolved_level {
+        let resolved_level: Vec<ResolvedLevelEntry> = if parallel {
+            inputs.par_iter().map(resolve_one).collect()
+        } else {
+            inputs.iter().map(resolve_one).collect()
+        };
+        for (id, style, flags, matched, store) in resolved_level {
+            // A miss returns the entry to store — unless its flags
+            // exclude it (a structural pseudo), in which case the
+            // element always re-matches.
+            if let Some(entry) = store {
+                cache.entries.insert(id, Arc::new(entry));
+            }
             node_styles.insert(
                 id,
                 NodeStyle {
@@ -8531,10 +8685,37 @@ type ResolvedStyles = (
     HashMap<(DomId, PseudoElement), Arc<ComputedStyle>>,
 );
 
+/// One element's rule-derived cascade input (Round 1, record 86):
+/// the declarations, selector flags, inspector `matched` vec, and
+/// the `matched_keys` parallel to `decls`. Returned by
+/// `match_rules_bundle`; a named alias keeps it under clippy's
+/// type-complexity limit (the same reason `ResolvedStyles` exists).
+type MatchedBundle = (
+    Vec<(CascadeKey, String, Value)>,
+    SelectorFlags,
+    Vec<MatchedRule>,
+    Vec<(CascadeKey, usize, usize)>,
+);
+
+/// One element's resolution for a style level (Round 1, record
+/// 86): its id, computed style, selector flags, inspector
+/// `matched` vec, and the cache entry to store on a miss (`None`
+/// on a hit, or when the flags exclude the entry).
+type ResolvedLevelEntry = (
+    DomId,
+    Arc<ComputedStyle>,
+    SelectorFlags,
+    Vec<MatchedRule>,
+    Option<MatchedCacheEntry>,
+);
+
 /// Resolve styles for the whole document: phase 1 from the `<html>`
 /// element, or — for a fragment without one — from the document
 /// root's element children, then phase 2 over the UA sheet + the
 /// author sheet. `LayoutTree::build` calls this with `parallel: true`.
+/// The resolve fills `cache` (and stamps its state fingerprint),
+/// so the tree built from this pass reuses the matches later.
+#[allow(clippy::too_many_arguments)]
 fn resolve_document_styles(
     dom: &Dom,
     ua: &Stylesheet,
@@ -8543,6 +8724,7 @@ fn resolve_document_styles(
     viewport: (f32, f32),
     state: &ElementState,
     theme: Theme,
+    cache: &mut MatchedCache,
 ) -> ResolvedStyles {
     let root = dom.root().expect("Dom always has a root node");
     let roots: Vec<(DomId, Option<DomId>)> = match find_element(dom, root, "html") {
@@ -8557,8 +8739,10 @@ fn resolve_document_styles(
     };
     let levels = collect_style_levels(dom, &roots);
     let index = RuleIndex::build(ua, sheet, viewport, theme);
-    let (styles, node_styles) =
-        resolve_styles(dom, &index, &levels, parallel, viewport, state, None, 16.0, theme);
+    let (styles, node_styles) = resolve_styles(
+        dom, &index, &levels, parallel, viewport, state, None, 16.0, theme, cache,
+    );
+    cache.state_fp = MatchedCache::state_fingerprint(state);
     // `::before` / `::after` generated content (Stage 26,
     // compat round 2): resolved after the element styles, since a
     // pseudo inherits from its originating element.
@@ -8572,6 +8756,7 @@ fn resolve_document_styles(
         viewport,
         root_font_size,
         overrides: &[],
+        cache: None,
     };
     let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, styles.keys().copied());
     (styles, node_styles, pseudos)
@@ -8600,6 +8785,7 @@ pub(crate) fn resolve_subtree_styles(
     root: DomId,
     retained: &SparseSecondaryMap<DomId, NodeStyle>,
     theme: Theme,
+    cache: &mut MatchedCache,
 ) -> ResolvedStyles {
     // The restyle root must have a resolvable parent style: the
     // seed for level 0 comes from the retained map, but the dirty
@@ -8643,6 +8829,12 @@ pub(crate) fn resolve_subtree_styles(
     };
     let levels = collect_style_levels(dom, &[(root, parent_element(dom, root))]);
     let index = RuleIndex::build(ua, sheet, viewport, theme);
+    // Round 1 (record 86): the subtree resolve consults the
+    // matched-rule cache (the caller invalidated it first) and
+    // stores fresh matches — unchanged elements in the subtree
+    // skip the matcher. The state fingerprint is the caller's
+    // (it validated the cache before this call); this fn does not
+    // stamp it.
     let (sub_styles, sub_node_styles) = resolve_styles(
         dom,
         &index,
@@ -8653,6 +8845,7 @@ pub(crate) fn resolve_subtree_styles(
         seed_parent_style,
         root_font_size_seed,
         theme,
+        cache,
     );
     let sub_ids: Vec<DomId> = sub_styles.keys().copied().collect();
     let mut styles: HashMap<DomId, Arc<ComputedStyle>> =
@@ -8674,6 +8867,7 @@ pub(crate) fn resolve_subtree_styles(
         viewport,
         root_font_size: root_font_size_seed,
         overrides: &[],
+        cache: None,
     };
     let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, sub_ids.into_iter());
     (styles, node_styles, pseudos)
@@ -9066,33 +9260,15 @@ fn match_pseudo_class(
 }
 
 /// Selector flags for one matched selector (invalidation-map data).
+/// The pseudo-class scan recurses into `:is()` / `:not()` /
+/// `:where()` arguments (Round 1, record 86): the flags gate the
+/// matched-rule cache, and a `:hover` (or `:nth-child`, or
+/// `:visited`) hidden inside an argument changes the match exactly
+/// like a top-level one. `:has()` arguments are skipped — the
+/// selector never matches, so no entry can depend on them.
 fn flags_for_selector(sel: &Selector) -> SelectorFlags {
     let mut flags = SelectorFlags::default();
-    for compound in &sel.compounds {
-        for part in &compound.parts {
-            if let SimpleSelector::PseudoClass(pc) = part
-                && matches!(
-                    pc,
-                    PseudoClass::Hover
-                        | PseudoClass::Active
-                        | PseudoClass::Focus
-                        | PseudoClass::FocusVisible
-                        | PseudoClass::FocusWithin
-                        // Form pseudo-classes (Stage 13 Rec 8) are
-                        // dynamic too: validity / required-ness /
-                        // checked-ness change as the user types.
-                        | PseudoClass::Valid
-                        | PseudoClass::Invalid
-                        | PseudoClass::Required
-                        | PseudoClass::Optional
-                        | PseudoClass::Disabled
-                        | PseudoClass::Checked
-                        | PseudoClass::ReadOnly
-                ) {
-                    flags.has_dynamic_pseudo = true;
-                }
-        }
-    }
+    flags_for_selector_into(sel, &mut flags);
     for comb in &sel.combinators {
         match comb {
             Combinator::NextSibling | Combinator::SubsequentSibling => {
@@ -9104,6 +9280,69 @@ fn flags_for_selector(sel: &Selector) -> SelectorFlags {
         }
     }
     flags
+}
+
+fn flags_for_selector_into(sel: &Selector, flags: &mut SelectorFlags) {
+    for compound in &sel.compounds {
+        for part in &compound.parts {
+            let SimpleSelector::PseudoClass(pc) = part else {
+                continue;
+            };
+            match pc {
+                PseudoClass::Hover
+                | PseudoClass::Active
+                | PseudoClass::Focus
+                | PseudoClass::FocusVisible
+                | PseudoClass::FocusWithin
+                // Form pseudo-classes (Stage 13 Rec 8) are
+                // dynamic too: validity / required-ness /
+                // checked-ness change as the user types.
+                | PseudoClass::Valid
+                | PseudoClass::Invalid
+                | PseudoClass::Required
+                | PseudoClass::Optional
+                | PseudoClass::Disabled
+                | PseudoClass::Checked
+                | PseudoClass::ReadOnly => {
+                    flags.has_dynamic_pseudo = true;
+                }
+                // Structural pseudo-classes: the match depends on
+                // the element's position among its siblings
+                // (`:nth-child` et al.) or on its children
+                // (`:empty`) — an insertion or removal elsewhere
+                // can change them without dirtying the element,
+                // so the matched-rule cache never stores an entry
+                // that mentions one (Round 1, record 86).
+                PseudoClass::FirstChild
+                | PseudoClass::LastChild
+                | PseudoClass::NthChild(_)
+                | PseudoClass::NthLastChild(_)
+                | PseudoClass::OnlyChild
+                | PseudoClass::Empty
+                | PseudoClass::FirstOfType
+                | PseudoClass::LastOfType
+                | PseudoClass::NthOfType(_)
+                | PseudoClass::NthLastOfType(_)
+                | PseudoClass::OnlyOfType => {
+                    flags.has_structural_pseudo = true;
+                }
+                // Link pseudo-classes: the match depends on the
+                // visited set, which `refresh_visited` rewrites
+                // without dirtying anything — the state
+                // fingerprint invalidates these entries instead
+                // (Round 1, record 86).
+                PseudoClass::Link | PseudoClass::Visited | PseudoClass::AnyLink => {
+                    flags.has_link_pseudo = true;
+                }
+                PseudoClass::Is(args) | PseudoClass::Not(args) | PseudoClass::Where(args) => {
+                    for arg in args {
+                        flags_for_selector_into(arg, flags);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 // ---- style resolution (cascade) ----
@@ -9197,18 +9436,17 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
 /// winners in ascending `CascadeKey` order (later = higher wins).
 /// `font-size` and friends apply in a first pass so `em` in margins
 /// resolves against the element's *own* computed font size.
-fn resolve_style(
+/// The rule-derived part of `resolve_style` (Round 1, record 86):
+/// the matching rules' declarations, the inline `style=""`
+/// declarations, and the SVG presentation attributes — everything
+/// except the DevTools overrides, which are applied fresh per pass.
+/// The returned bundle is what the matched-rule cache stores, so a
+/// restyle can reuse it without re-running the matcher.
+fn match_rules_bundle(
     dom: &Dom,
     id: DomId,
     ctx: &StyleCtx,
-    parent: &Arc<ComputedStyle>,
-) -> (ComputedStyle, SelectorFlags, Vec<MatchedRule>) {
-    let mut style = (**parent).clone();
-    reset_non_inherited(&mut style);
-    // `custom_properties` is inherited, NOT reset: the merged map
-    // is built below from the parent's chain plus this element's
-    // own `--*` declarations.
-
+) -> MatchedBundle {
     // Collect matching declarations with their cascade keys.
     // (Owned property/value: the inline-style sheet below is a
     // temporary, so borrowed values would not live long enough.)
@@ -9230,6 +9468,12 @@ fn resolve_style(
         }
         let f = flags_for_selector(sel);
         flags.has_dynamic_pseudo |= f.has_dynamic_pseudo;
+        // Round 1 (record 86): the structural/link flags decide
+        // cacheability — a match mentioning `:nth-child` et al.
+        // is never stored, and a `:visited`/`:link` match is
+        // dropped when the state fingerprint changes.
+        flags.has_structural_pseudo |= f.has_structural_pseudo;
+        flags.has_link_pseudo |= f.has_link_pseudo;
         flags.has_sibling_combinator |= f.has_sibling_combinator;
         flags.has_descendant_combinator |= f.has_descendant_combinator;
         // Stage 19 (M9 stage 4): retain the matched rule for
@@ -9347,6 +9591,58 @@ fn resolve_style(
             }
         }
     }
+    (decls, flags, matched, matched_keys)
+}
+
+fn resolve_style(
+    dom: &Dom,
+    id: DomId,
+    ctx: &StyleCtx,
+    parent: &Arc<ComputedStyle>,
+) -> (
+    ComputedStyle,
+    SelectorFlags,
+    Vec<MatchedRule>,
+    Option<MatchedCacheEntry>,
+) {
+    let mut style = (**parent).clone();
+    reset_non_inherited(&mut style);
+    // `custom_properties` is inherited, NOT reset: the merged map
+    // is built below from the parent's chain plus this element's
+    // own `--*` declarations.
+
+    // Round 1 (record 86): the matched-rule cache. A hit reuses
+    // the rule-derived bundle (rules + inline style + presentation
+    // attributes); a miss runs the matcher and returns the bundle
+    // for the caller to store — unless its flags exclude it (a
+    // structural pseudo), in which case the element always
+    // re-matches. DevTools overrides are applied fresh below,
+    // above the cached declarations, exactly as before.
+    let (mut decls, flags, mut matched, mut matched_keys, store) =
+        match ctx.cache.and_then(|c| c.entries.get(&id)) {
+            Some(entry) => (
+                entry.decls.clone(),
+                entry.flags,
+                entry.matched.clone(),
+                entry.matched_keys.clone(),
+                None,
+            ),
+            None => {
+                let (decls, flags, matched, matched_keys) = match_rules_bundle(dom, id, ctx);
+                let store = if flags.has_structural_pseudo {
+                    None
+                } else {
+                    Some(MatchedCacheEntry {
+                        decls: decls.clone(),
+                        matched: matched.clone(),
+                        matched_keys: matched_keys.clone(),
+                        flags,
+                    })
+                };
+                (decls, flags, matched, matched_keys, store)
+            }
+        };
+
     // Stage 19 (M9 stage 4): DevTools live-CSS overrides —
     // one entry per overridden node, applied above the whole
     // author cascade (including inline style and `!important`
@@ -9531,7 +9827,7 @@ fn resolve_style(
     if style.stroke == Paint::CurrentColor {
         style.stroke = Paint::Color(style.color);
     }
-    (style, flags, matched)
+    (style, flags, matched, store)
 }
 
 /// Resolve one `::before` / `::after` pseudo-element's computed
@@ -12521,7 +12817,7 @@ mod tests {
         let dom = parse_html(html);
         let sheet = Stylesheet::parse(css);
         let ua = Stylesheet::ua();
-        resolve_document_styles(&dom, &ua, &sheet, false, viewport, &ElementState::default(), Theme::Light).0
+        resolve_document_styles(&dom, &ua, &sheet, false, viewport, &ElementState::default(), Theme::Light, &mut MatchedCache::default()).0
     }
 
     #[test]
@@ -12543,7 +12839,7 @@ mod tests {
             (1024.0, 768.0),
             &ElementState::default(),
             Theme::Light,
-        )
+        &mut MatchedCache::default())
         .0;
         let div = dom
             .all_node_ids()
@@ -13330,9 +13626,9 @@ mod tests {
         let ua = Stylesheet::ua();
         let state = ElementState::default();
         let parallel =
-            resolve_document_styles(dom, &ua, sheet, true, (1024.0, 768.0), &state, Theme::Light).0;
+            resolve_document_styles(dom, &ua, sheet, true, (1024.0, 768.0), &state, Theme::Light, &mut MatchedCache::default()).0;
         let serial =
-            resolve_document_styles(dom, &ua, sheet, false, (1024.0, 768.0), &state, Theme::Light).0;
+            resolve_document_styles(dom, &ua, sheet, false, (1024.0, 768.0), &state, Theme::Light, &mut MatchedCache::default()).0;
         (parallel, serial)
     }
 
@@ -13451,7 +13747,7 @@ mod tests {
         let state = ElementState::default();
         let viewport = (800.0, 600.0);
         let (full_styles, _, _) =
-            resolve_document_styles(&dom, &ua, &sheet, false, viewport, &state, Theme::Light);
+            resolve_document_styles(&dom, &ua, &sheet, false, viewport, &state, Theme::Light, &mut MatchedCache::default());
         let tree = LayoutTree::build(&dom, &sheet, viewport.0, viewport.1, Theme::Light)
             .expect("layout builds");
         let root = dom.root().unwrap();
@@ -13469,7 +13765,7 @@ mod tests {
                 sub_root,
                 &tree.node_styles,
                 Theme::Light,
-            );
+            &mut MatchedCache::default());
             assert_eq!(
                 sub_styles.len(),
                 full_styles.len(),
@@ -13619,14 +13915,14 @@ mod tests {
         // No visited state: `:visited` matches nothing — both links
         // keep the UA default blue, not the green rule.
         let plain =
-            resolve_document_styles(&dom, &ua, &sheet, false, (800.0, 600.0), &ElementState::default(), Theme::Light).0;
+            resolve_document_styles(&dom, &ua, &sheet, false, (800.0, 600.0), &ElementState::default(), Theme::Light, &mut MatchedCache::default()).0;
         assert_eq!(plain[&a].color, [255, 0, 0]);
         assert_eq!(plain[&b].color, [0, 0, 0]);
         assert_eq!(plain[&visited_link].color, [0, 0, 238]);
         assert_eq!(plain[&unvisited_link].color, [0, 0, 238]);
         // One link visited: the `a:visited` rule applies to it only.
         let visited =
-            resolve_document_styles(&dom, &ua, &sheet, false, (800.0, 600.0), &ElementState::default().with_visited(visited_link), Theme::Light).0;
+            resolve_document_styles(&dom, &ua, &sheet, false, (800.0, 600.0), &ElementState::default().with_visited(visited_link), Theme::Light, &mut MatchedCache::default()).0;
         assert_eq!(visited[&visited_link].color, [0, 255, 0]);
         assert_eq!(visited[&unvisited_link].color, [0, 0, 238]);
     }
@@ -13642,7 +13938,7 @@ mod tests {
         assert_eq!(links.len(), 2);
         let (visited_link, unvisited_link) = (links[0], links[1]);
         let styles =
-            resolve_document_styles(&dom, &ua, &sheet, false, (800.0, 600.0), &ElementState::default().with_visited(visited_link), Theme::Light).0;
+            resolve_document_styles(&dom, &ua, &sheet, false, (800.0, 600.0), &ElementState::default().with_visited(visited_link), Theme::Light, &mut MatchedCache::default()).0;
         // UA sheet: `a { color: #0000EE; } a:visited { color: #551A8B; }`.
         assert_eq!(styles[&visited_link].color, [0x55, 0x1a, 0x8b]);
         assert_eq!(styles[&unvisited_link].color, [0, 0, 238]);
@@ -13671,7 +13967,7 @@ mod tests {
             (800.0, 600.0),
             &ElementState::default().with_visited(visited_link),
             Theme::Light,
-        )
+        &mut MatchedCache::default())
         .0;
         assert_eq!(styles[&visited_link].color, [0, 255, 0]);
         assert_eq!(styles[&unvisited_link].color, [255, 0, 0]);
@@ -13686,7 +13982,7 @@ mod tests {
             (800.0, 600.0),
             &ElementState::default().with_visited(visited_link),
             Theme::Light,
-        )
+        &mut MatchedCache::default())
         .0;
         assert_eq!(styles[&visited_link].color, [0, 0, 255]);
         assert_eq!(styles[&unvisited_link].color, [0, 0, 255]);
@@ -13707,7 +14003,7 @@ mod tests {
             (800.0, 600.0),
             &ElementState::default(),
             Theme::Light,
-        )
+        &mut MatchedCache::default())
         .0;
         assert_eq!(plain[&link].color, [0, 0, 238]);
         let hovered = resolve_document_styles(
@@ -13718,7 +14014,7 @@ mod tests {
             (800.0, 600.0),
             &ElementState::default().with_hover(link),
             Theme::Light,
-        )
+        &mut MatchedCache::default())
         .0;
         assert_eq!(hovered[&link].color, [255, 0, 0]);
     }
@@ -15104,7 +15400,7 @@ mod tests {
             (800.0, 600.0),
             &ElementState::default(),
             Theme::Light,
-        );
+        &mut MatchedCache::default());
         let p = find_element(&dom, dom.root().unwrap(), "p").unwrap();
         let ns = node_styles.get(p).expect("node style for <p>");
         // Cascade order: the UA `p` rule, then author `p`, `.hot`,
@@ -15165,7 +15461,7 @@ mod tests {
         };
         let (styles, node_styles, _) = resolve_document_styles(
             &dom, &ua, &sheet, false, (800.0, 600.0), &state, Theme::Light,
-        );
+        &mut MatchedCache::default());
         let pairs = styles.get(&p).unwrap().to_pairs();
         assert!(pairs
             .iter()
@@ -15206,7 +15502,7 @@ mod tests {
         };
         let (styles, node_styles, _) = resolve_document_styles(
             &dom, &ua, &sheet, false, (800.0, 600.0), &state, Theme::Light,
-        );
+        &mut MatchedCache::default());
         let pairs = styles.get(&child).unwrap().to_pairs();
         assert!(
             pairs.iter().any(|(n, v)| n == "color" && v == "#0000ff"),
@@ -16147,7 +16443,7 @@ mod tests {
             (1024.0, 768.0),
             &ElementState::default(),
             Theme::Light,
-        );
+        &mut MatchedCache::default());
         let path = find_element(&dom, dom.root().unwrap(), "path").unwrap();
         assert_eq!(styles[&path].fill, Paint::Color([255, 0, 0]));
     }
@@ -16169,7 +16465,7 @@ mod tests {
             (1024.0, 768.0),
             &ElementState::default(),
             Theme::Light,
-        );
+        &mut MatchedCache::default());
         let a = find_element(&dom, dom.root().unwrap(), "a").unwrap();
         assert_eq!(styles[&a].color, [0x12, 0x34, 0x56]);
     }
@@ -16330,7 +16626,7 @@ mod tests {
             (1920.0, 1080.0),
             &ElementState::default(),
             Theme::Light,
-        )
+        &mut MatchedCache::default())
         .0;
         // The style map is keyed by DomId, so find the ids by
         // class in the same document.
