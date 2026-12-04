@@ -411,7 +411,10 @@ async fn no_socket_renderer_loads_real_page_via_broker() {
                         });
                     }
                     RendererToBrowser::CancelResource { request_id } => {
-                        broker.cancel(request_id);
+                        // Record 105: the cancel carries the tab
+                        // too — this test drives a single renderer
+                        // spawned for tab 7, so the tab is 7.
+                        broker.cancel(7, request_id);
                     }
                     RendererToBrowser::DidCommit { url: committed_url, .. } => {
                         assert_eq!(committed_url, url, "commit is for the broker-served page");

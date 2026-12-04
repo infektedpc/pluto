@@ -173,11 +173,163 @@ pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, ImageError> {
     if raw.len() > IMAGE_CACHE_BYTE_CAP {
         return Err(ImageError::TooLarge(raw.len()));
     }
-    Ok(DecodedImage {
+    let mut image = DecodedImage {
         width,
         height,
         rgba: raw,
-    })
+    };
+    // Record 103: a JPEG with EXIF orientation paints rotated
+    // per the tag (portrait phone photos are stored landscape
+    // with orientation 6). The tag is read from the raw bytes —
+    // the decoder never applies it — and a missing or corrupt
+    // tag is orientation 1 (no transform).
+    if let Some(orientation) = jpeg_exif_orientation(bytes)
+        && orientation != 1
+    {
+        image = apply_exif_orientation(image, orientation);
+    }
+    Ok(image)
+}
+
+/// EXIF orientation of a JPEG's bytes (EXIF tag 0x0112 in IFD0),
+/// if the bytes carry one. Record 103: phone/camera photos store
+/// their pixels unrotated with this tag, and the `image` crate
+/// never applies it — without this, every portrait photo from a
+/// phone paints sideways. Hand-rolled over the JPEG segment walk
+/// (no new dependency): SOI, then segments until APP1 or SOS.
+/// `None` for non-JPEG bytes, malformed EXIF, or a missing tag —
+/// the caller treats that as orientation 1 (no transform).
+fn jpeg_exif_orientation(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        let marker = bytes[pos + 1];
+        if marker == 0xFF {
+            // Fill byte: step past one 0xFF and re-read.
+            pos += 1;
+            continue;
+        }
+        if marker == 0xDA {
+            return None; // SOS: header done, no APP1 seen.
+        }
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            pos += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        if len < 2 || pos + 2 + len > bytes.len() {
+            return None;
+        }
+        if marker == 0xE1
+            && let Some(o) = exif_orientation_in_app1(&bytes[pos + 4..pos + 2 + len])
+        {
+            return Some(o);
+        }
+        pos += 2 + len;
+    }
+    None
+}
+
+/// The orientation tag inside one APP1 segment (`Exif\0\0` +
+/// TIFF header + IFD0). TIFF is little- or big-endian per its own
+/// header; the tag is type SHORT (3), count 1, so its value is
+/// the first two bytes of the 4-byte value field.
+fn exif_orientation_in_app1(seg: &[u8]) -> Option<u16> {
+    if seg.len() < 6 || &seg[..6] != b"Exif\0\0" {
+        return None;
+    }
+    let tiff = &seg[6..];
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |b: &[u8]| {
+        if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        }
+    };
+    let u32_at = |b: &[u8]| {
+        if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+    if u16_at(&tiff[2..4]) != 42 {
+        return None;
+    }
+    let ifd0 = u32_at(&tiff[4..8]) as usize;
+    if ifd0 + 2 > tiff.len() {
+        return None;
+    }
+    let count = u16_at(&tiff[ifd0..ifd0 + 2]) as usize;
+    for i in 0..count {
+        let off = ifd0 + 2 + i * 12;
+        if off + 12 > tiff.len() {
+            return None;
+        }
+        let entry = &tiff[off..off + 12];
+        if u16_at(&entry[0..2]) != 0x0112 {
+            continue;
+        }
+        if u16_at(&entry[2..4]) != 3 || u32_at(&entry[4..8]) != 1 {
+            return None;
+        }
+        let v = u16_at(&entry[8..10]);
+        return (1..=8).contains(&v).then_some(v);
+    }
+    None
+}
+
+/// Apply an EXIF orientation to decoded pixels (EXIF §4.6.5):
+/// 1 identity, 2 flip horizontal, 3 rotate 180, 4 flip vertical,
+/// 5 transpose, 6 rotate 90° CW, 7 transverse, 8 rotate 90° CCW.
+/// Values 5–8 swap width and height. Pure and total — every value
+/// outside 1–8 is the identity — so a corrupt tag can never panic
+/// or scramble past the buffer.
+pub fn apply_exif_orientation(image: DecodedImage, orientation: u16) -> DecodedImage {
+    let (w, h) = (image.width as usize, image.height as usize);
+    if orientation == 1 || w == 0 || h == 0 {
+        return image;
+    }
+    let (nw, nh) = match orientation {
+        5..=8 => (h, w),
+        _ => (w, h),
+    };
+    let mut out = vec![0u8; nw * nh * 4];
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                8 => (w - 1 - y, x),
+                _ => (x, y),
+            };
+            let src = (sy * w + sx) * 4;
+            let dst = (y * nw + x) * 4;
+            out[dst..dst + 4].copy_from_slice(&image.rgba[src..src + 4]);
+        }
+    }
+    DecodedImage {
+        width: nw as u32,
+        height: nh as u32,
+        rgba: out,
+    }
 }
 
 /// One animated image's decoded frames (Stage 11 Rec 11): every
@@ -240,6 +392,23 @@ pub fn decode_animated(bytes: &[u8]) -> Result<AnimatedFrames, ImageError> {
             } else {
                 Ok(single(decode_image(bytes)?))
             }
+        }
+        Some(image::ImageFormat::WebP) => {
+            // Record 103: animated WebP (stickers, Giphy) — the
+            // `image` crate's WebP decoder implements
+            // `AnimationDecoder` (loop count + frames), but this
+            // fn only routed GIF/PNG through it, so an animated
+            // WebP silently played as its first frame. A static
+            // WebP yields exactly one frame here, so this arm
+            // covers both.
+            use image::codecs::webp::WebPDecoder;
+            let mut decoder = WebPDecoder::new(std::io::Cursor::new(bytes))?;
+            decoder.set_limits(decode_limits())?;
+            let loop_count = match decoder.loop_count() {
+                image::metadata::LoopCount::Infinite => None,
+                image::metadata::LoopCount::Finite(n) => Some(n.get()),
+            };
+            collect_frames(decoder, loop_count)
         }
         _ => Ok(single(decode_image(bytes)?)),
     }
@@ -1402,5 +1571,151 @@ mod tests {
         assert_eq!(one.rgba, [127, 127, 127, 255]);
         // Same size is a clone, not a resample.
         assert_eq!(resize_rgba(&image, 4, 4), image);
+    }
+
+    // --- Record 103 (images round) ---
+
+    /// Decode a checked-in fixture (`.b64` text — snapshot pushes
+    /// cannot carry binaries, so fixtures ride as base64; the
+    /// fixtures were generated with Pillow and verified by eye
+    /// through the audit probe before landing).
+    fn fixture_b64(name: &str) -> Vec<u8> {
+        let text = match name {
+            "prog-jpeg" => include_str!("../tests/fixtures/prog-jpeg.b64"),
+            "anim-webp" => include_str!("../tests/fixtures/anim-webp.b64"),
+            "exif6-jpeg" => include_str!("../tests/fixtures/exif6-jpeg.b64"),
+            "multi-ico" => include_str!("../tests/fixtures/multi-ico.b64"),
+            _ => panic!("unknown fixture {name}"),
+        };
+        b64_decode(text.trim())
+    }
+
+    fn b64_decode(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc = 0u32;
+        let mut nbits = 0;
+        for c in text.chars() {
+            let v = match c {
+                'A'..='Z' => c as u32 - 'A' as u32,
+                'a'..='z' => c as u32 - 'a' as u32 + 26,
+                '0'..='9' => c as u32 - '0' as u32 + 52,
+                '+' => 62,
+                '/' => 63,
+                '=' => break,
+                _ => continue,
+            };
+            acc = (acc << 6) | v;
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                out.push((acc >> nbits) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn record103_progressive_jpeg_decodes() {
+        // Pillow-saved progressive JPEG, 8x6, left half red,
+        // right half blue. The audit probe proved zune-jpeg
+        // handles progressive scans; this pins it so a decoder
+        // swap cannot silently regress it.
+        let img = decode_image(&fixture_b64("prog-jpeg")).expect("progressive JPEG decodes");
+        assert_eq!((img.width, img.height), (8, 6));
+        // JPEG is lossy: assert channels, not exact bytes.
+        let left = &img.rgba[0..4];
+        assert!(left[0] > 200 && left[1] < 100 && left[2] < 100, "left is red: {left:?}");
+        let right = &img.rgba[16..20];
+        assert!(right[2] > 120, "right is blue: {right:?}");
+        assert_eq!(jpeg_exif_orientation(&fixture_b64("prog-jpeg")), None);
+    }
+
+    #[test]
+    fn record103_animated_webp_plays_both_frames() {
+        // Pillow-saved animated WebP, 4x4, red frame then green
+        // frame, loop forever. Before record 103 this decoded as
+        // a single frame (the first) — the animation never played.
+        let frames =
+            decode_animated(&fixture_b64("anim-webp")).expect("animated WebP decodes");
+        assert_eq!(frames.frames.len(), 2, "both frames land");
+        assert_eq!(frames.loop_count, None, "loop=0 means forever");
+        assert_eq!(frames.delays_ms.len(), 2);
+        let first = &frames.frames[0].rgba[0..4];
+        assert!(first[0] > 200 && first[1] < 100, "frame 0 is red: {first:?}");
+        let second = &frames.frames[1].rgba[0..4];
+        assert!(second[1] > 200 && second[0] < 100, "frame 1 is green: {second:?}");
+    }
+
+    #[test]
+    fn record103_exif_orientation_rotates_jpeg() {
+        // Pillow-saved JPEG, stored 32x16 with EXIF orientation 6
+        // (rotate 90° CW), top 4 rows red, rest blue. The reader
+        // sees the tag; the decode rotates the pixels. (The
+        // fixture is wide enough that interior pixels sit far
+        // from the red/blue edge, so JPEG chroma bleed cannot
+        // flip the channel asserts.)
+        let bytes = fixture_b64("exif6-jpeg");
+        assert_eq!(jpeg_exif_orientation(&bytes), Some(6));
+        let img = decode_image(&bytes).expect("EXIF JPEG decodes");
+        assert_eq!((img.width, img.height), (16, 32), "rotated dims swap");
+        // Stored top row (red) is the right column after a 90° CW
+        // turn; stored bottom row (blue) is the left column.
+        let right_mid = &img.rgba[(8 * 16 + 15) * 4..(8 * 16 + 15) * 4 + 4];
+        assert!(right_mid[0] > 200 && right_mid[2] < 100, "right column is red: {right_mid:?}");
+        let left_mid = &img.rgba[(8 * 16) * 4..(8 * 16) * 4 + 4];
+        assert!(left_mid[2] > 150, "left column is blue: {left_mid:?}");
+        // A PNG carries no JPEG EXIF: the reader stays silent.
+        assert_eq!(jpeg_exif_orientation(&png_bytes(2, 2, &[255u8; 16])), None);
+    }
+
+    /// A 3x2 image with six distinct red-channel values, so every
+    /// orientation's pixel placement is assertable by value.
+    fn six_pixels() -> DecodedImage {
+        DecodedImage {
+            width: 3,
+            height: 2,
+            rgba: [10, 20, 30, 40, 50, 60]
+                .iter()
+                .flat_map(|&r| [r, 0, 0, 255])
+                .collect(),
+        }
+    }
+
+    fn reds(image: &DecodedImage) -> Vec<u8> {
+        image.rgba.iter().step_by(4).copied().collect()
+    }
+
+    #[test]
+    fn record103_exif_orientation_values_all_eight() {
+        assert_eq!(reds(&apply_exif_orientation(six_pixels(), 1)), vec![10, 20, 30, 40, 50, 60]);
+        assert_eq!(reds(&apply_exif_orientation(six_pixels(), 2)), vec![30, 20, 10, 60, 50, 40]);
+        assert_eq!(reds(&apply_exif_orientation(six_pixels(), 3)), vec![60, 50, 40, 30, 20, 10]);
+        assert_eq!(reds(&apply_exif_orientation(six_pixels(), 4)), vec![40, 50, 60, 10, 20, 30]);
+        let t5 = apply_exif_orientation(six_pixels(), 5);
+        assert_eq!((t5.width, t5.height), (2, 3));
+        assert_eq!(reds(&t5), vec![10, 40, 20, 50, 30, 60]);
+        let t6 = apply_exif_orientation(six_pixels(), 6);
+        assert_eq!((t6.width, t6.height), (2, 3));
+        assert_eq!(reds(&t6), vec![40, 10, 50, 20, 60, 30]);
+        let t7 = apply_exif_orientation(six_pixels(), 7);
+        assert_eq!((t7.width, t7.height), (2, 3));
+        assert_eq!(reds(&t7), vec![60, 30, 50, 20, 40, 10]);
+        let t8 = apply_exif_orientation(six_pixels(), 8);
+        assert_eq!((t8.width, t8.height), (2, 3));
+        assert_eq!(reds(&t8), vec![30, 60, 20, 50, 10, 40]);
+        // Out-of-range values are the identity, never a panic.
+        assert_eq!(apply_exif_orientation(six_pixels(), 0), six_pixels());
+        assert_eq!(apply_exif_orientation(six_pixels(), 9), six_pixels());
+    }
+
+    #[test]
+    fn record103_ico_prefers_largest_entry() {
+        // Pillow-saved multi-size ICO (16/32/48, red corner
+        // marker in the 48). The `image` crate's best-entry
+        // rule picks the largest; this pins it — a 16x16-only
+        // pick would upscale a blurry favicon to 32.
+        let img = decode_image(&fixture_b64("multi-ico")).expect("ICO decodes");
+        assert_eq!((img.width, img.height), (48, 48));
+        assert_eq!(&img.rgba[0..4], &[255, 0, 0, 255], "red corner marker survives");
     }
 }

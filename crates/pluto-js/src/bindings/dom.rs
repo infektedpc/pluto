@@ -33,6 +33,7 @@ use crate::bindings::events::{
 };
 use crate::bindings::blob;
 use crate::bindings::media;
+use crate::bindings::range;
 use crate::event_loop::{TaskKind, TaskSource};
 use crate::bindings::{
     BindingState, CANVAS_GRADIENT_SYMBOL, DOMKEY_SYMBOL, URL_SYMBOL, WINDOW_TARGET_ID,
@@ -718,6 +719,21 @@ pub fn install_prototypes<'js>(
         .set("fragment", fragment)
         .map_err(|e| format!("prototypes fragment: {e}"))?;
 
+    // --- Range.prototype (plain object: Range is not an
+    // EventTarget) ---
+    let range_proto = Object::new(ctx.clone()).map_err(|e| format!("Range prototype: {e}"))?;
+    range::install_range_methods(ctx, bindings, &range_proto)?;
+    protos
+        .set("range", range_proto)
+        .map_err(|e| format!("prototypes range: {e}"))?;
+
+    // --- Selection.prototype (plain object, same) ---
+    let selection_proto = Object::new(ctx.clone()).map_err(|e| format!("Selection prototype: {e}"))?;
+    range::install_selection_methods(ctx, bindings, &selection_proto)?;
+    protos
+        .set("selection", selection_proto)
+        .map_err(|e| format!("prototypes selection: {e}"))?;
+
     // --- DOMTokenList.prototype (classList) ---
     let token_list = Object::new(ctx.clone()).map_err(|e| format!("DOMTokenList proto: {e}"))?;
     install_token_list_methods(ctx, bindings, &token_list)?;
@@ -784,6 +800,8 @@ pub fn install_dom_constructors<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
         ("text", "Comment"),
         ("document", "Document"),
         ("fragment", "DocumentFragment"),
+        ("range", "Range"),
+        ("selection", "Selection"),
     ] {
         let proto: Object = protos
             .get(proto_name)
@@ -794,6 +812,21 @@ pub fn install_dom_constructors<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
         globals
             .set(global_name, ctor)
             .map_err(|e| format!("install {global_name}: {e}"))?;
+    }
+    // `Range` comparison constants (DOM §4.2): the `how` values
+    // for `compareBoundaryPoints`.
+    let range_ctor: Object = globals
+        .get("Range")
+        .map_err(|e| format!("Range constructor: {e}"))?;
+    for (name, value) in [
+        ("START_TO_START", 0),
+        ("START_TO_END", 1),
+        ("END_TO_END", 2),
+        ("END_TO_START", 3),
+    ] {
+        range_ctor
+            .set(name, value)
+            .map_err(|e| format!("Range.{name}: {e}"))?;
     }
     let node_list: Object = ctx
         .eval("(class NodeList {})")
@@ -928,8 +961,9 @@ const DOC_POS_IMPLEMENTATION_SPECIFIC: u32 = 32;
 
 /// Ancestor chain for `key`, self first, root last (Record 101:
 /// the shared walk behind `contains` / `compareDocumentPosition` /
-/// `isConnected` / `getRootNode`).
-fn ancestor_chain(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) -> Vec<DomKey> {
+/// `isConnected` / `getRootNode`; record 108 reuses it for range
+/// boundary comparison).
+pub(crate) fn ancestor_chain(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) -> Vec<DomKey> {
     let mut chain = vec![key];
     let mut cur = key;
     while let Some(p) = host.borrow().parent(cur) {
@@ -1497,10 +1531,14 @@ fn matches_selector<'js>(
 /// Resolve `input` against the document base URL. Returns the
 /// absolute URL, or `input` unchanged when it cannot be resolved
 /// (no base known / unparseable — the caller records it as-is).
+/// Resolve `input` against the document's effective base URL
+/// (record 106: the `<base>` URL when one is present, else the
+/// document URL). Used by the JS-side URL setters (`img.src`,
+/// media `src`, …) — the same base the host's fetch path uses.
 pub(crate) fn resolve_url(state: &Rc<RefCell<BindingState>>, input: &str) -> String {
     let base = host_of(state)
         .ok()
-        .and_then(|h| h.borrow().document_url())
+        .and_then(|h| h.borrow().effective_base_url())
         .unwrap_or_default();
     if base.is_empty() {
         return input.to_string();
@@ -5064,6 +5102,24 @@ fn install_document_methods<'js>(
     };
     def_accessor(ctx, document, "title", get_title, set_title)?;
 
+    // baseURI (record 106): the document's effective base URL —
+    // the `<base href>` URL when one is present, else the
+    // document URL. Read-only; a script that wants to move the
+    // base edits the `<base>` element, and the next read sees it
+    // (the production host computes it from the live DOM).
+    let b = Rc::clone(bindings);
+    def_getter(ctx, document, "baseURI", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let _ = dom_key_of_this(&ctx, &b, &this)?;
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js(&ctx, "")),
+        };
+        Ok(js(
+            &ctx,
+            host.borrow().effective_base_url().unwrap_or_default(),
+        ))
+    })?;
+
     // getElementById.
     let b = Rc::clone(bindings);
     let by_id = Function::new(
@@ -5371,6 +5427,33 @@ fn install_document_methods<'js>(
     .map_err(|e| format!("createComment: {e}"))?;
     def_method(ctx, document, "createComment", create_comment)?;
 
+    // createRange() (record 108): a fresh range collapsed at
+    // the document node.
+    let b = Rc::clone(bindings);
+    let create_range = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            range::create_range_object(&ctx, &b)
+        },
+    )
+    .map_err(|e| format!("createRange: {e}"))?;
+    def_method(ctx, document, "createRange", create_range)?;
+
+    // getSelection() (record 108): the document selection
+    // singleton — the same object `window.getSelection()`
+    // returns.
+    let b = Rc::clone(bindings);
+    let get_selection = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            range::get_selection_object(&ctx, &b).map(Value::from)
+        },
+    )
+    .map_err(|e| format!("document.getSelection: {e}"))?;
+    def_method(ctx, document, "getSelection", get_selection)?;
+
     // write / writeln / open / close (the parser-side insertion-point
     // stack is the parser agent's job; the binding calls the host).
     let b = Rc::clone(bindings);
@@ -5519,10 +5602,232 @@ globalThis.__pluto_dispatch_posted = function (id, origin) {
   ev.origin = origin;
   ev.source = globalThis;
   globalThis.dispatchEvent(ev);
+};
+globalThis.__pluto_dispatch_cross_tab = function (dataJson, origin, sourceTabId) {
+  const data = JSON.parse(dataJson);
+  const ev = new Event('message');
+  ev.data = data;
+  ev.origin = origin;
+  ev.source = globalThis.__pluto_window_proxy(sourceTabId);
+  globalThis.dispatchEvent(ev);
 };"#,
     )
     .map_err(|e| format!("install structuredClone: {e}"))?;
     Ok(())
+}
+
+/// The shared body of `window.postMessage` (record 102) and a
+/// `WindowProxy.postMessage` addressed at this window (record
+/// 107, the `_self` open case): clone the payload with
+/// `structuredClone`, check `target_origin` against the document
+/// origin (a mismatch drops the message silently, per spec), and
+/// queue an async dispatch — the `message` event fires on the
+/// window after the current task, never synchronously.
+fn post_message_to_self<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    data: Value<'js>,
+    target_origin: String,
+    transfer: Option<Value<'js>>,
+) -> rquickjs::Result<()> {
+    if let Some(t) = transfer {
+        // A non-empty transfer list is rejected — no
+        // transferable support yet.
+        let is_empty = t.is_null()
+            || t.is_undefined()
+            || t.as_array().map(|a| a.is_empty()).unwrap_or(true);
+        if !is_empty {
+            return Err(throw_dom(
+                ctx,
+                "DataCloneError",
+                "Transfer is not supported",
+            ));
+        }
+    }
+    let host = host_of(bindings).map_err(|e| throw_type_error(ctx, &e))?;
+    let doc_url = host.borrow().document_url().unwrap_or_default();
+    let doc_origin = blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string());
+    if target_origin != "*" && target_origin != doc_origin {
+        return Ok(()); // silently dropped
+    }
+    // Clone via structuredClone (throws DataCloneError
+    // for uncloneable values, same as the spec).
+    let globals = ctx.globals();
+    let clone_fn: Function = globals.get("structuredClone")?;
+    let cloned: Value = clone_fn.call((data,))?;
+    let id = {
+        let mut s = bindings.borrow_mut();
+        let id = s.next_posted_message_id;
+        s.next_posted_message_id += 1;
+        id
+    };
+    let map = registry_map(ctx, "postedMessages")?;
+    map_set(ctx, &map, id, cloned)?;
+    if let Some(loop_state) = bindings.borrow().loop_state.clone() {
+        let origin = doc_origin;
+        loop_state.borrow_mut().push_task(
+            TaskSource::Networking,
+            TaskKind::Host(Box::new(move |tab| {
+                let _ = tab.eval_value(&format!(
+                    "__pluto_dispatch_posted({id}, {origin:?})"
+                ));
+            })),
+        );
+    }
+    Ok(())
+}
+
+/// Clone `data` with `structuredClone` and serialise the clone
+/// to JSON (record 107: the wire form of a cross-tab
+/// `postMessage` payload). `undefined` has no JSON form — it
+/// serialises as `null` (documented deviation; the value still
+/// arrives, just null-typed). A value `JSON.stringify` cannot
+/// render (e.g. `BigInt`, which `structuredClone` accepts)
+/// throws `DataCloneError`.
+fn clone_to_json<'js>(ctx: &Ctx<'js>, data: Value<'js>) -> rquickjs::Result<String> {
+    let globals = ctx.globals();
+    let clone_fn: Function = globals.get("structuredClone")?;
+    let cloned: Value = clone_fn.call((data,))?;
+    let json: Object = globals.get("JSON")?;
+    let stringify: Function = json.get("stringify")?;
+    let text: Value = stringify.call((cloned,))?;
+    if text.is_undefined() || text.is_null() {
+        return Ok("null".to_string());
+    }
+    String::from_js(ctx, text)
+        .map_err(|_| throw_dom(ctx, "DataCloneError", "postMessage payload is not JSON-serialisable"))
+}
+
+/// What a `WindowProxy` (record 107) addresses: a resolved tab
+/// id, a pending `window.open` result (by its worker-local open
+/// id), or this window itself (a `_self` open when the host does
+/// not know its own tab id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyTarget {
+    /// A resolved tab id.
+    Tab(u64),
+    /// A pending `window.open` result, addressed by its open id
+    /// until the shell answers with the real tab id.
+    Open(u64),
+    /// This window itself.
+    Own,
+}
+
+/// Build a `WindowProxy` object for `target` (record 107): the
+/// value `window.open` returns, what `window.opener` reads, and
+/// what a cross-tab `message` event's `source` carries. A plain
+/// object with three members — `closed` (a live accessor),
+/// `close()`, and `postMessage(data, targetOrigin)` — all routed
+/// through the host, so the proxy works before the shell has
+/// answered the open (the `Open` target queues until
+/// `resolve_window_open`) and across tabs. Full cross-window
+/// scripting (reading another tab's `location` / `document`) is
+/// NOT implemented: the proxy is an opener handle, not a live
+/// window — anything else read off it is `undefined`.
+fn make_window_proxy<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    target: ProxyTarget,
+) -> rquickjs::Result<Object<'js>> {
+    let proxy = Object::new(ctx.clone())?;
+    // `closed`: live — a resolved tab reads the host's closed
+    // set; a pending open reads false until the shell answers.
+    let b = Rc::clone(bindings);
+    let get_closed = move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
+        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        let host = host.borrow();
+        Ok(match target {
+            ProxyTarget::Tab(id) => host.is_tab_closed(id),
+            ProxyTarget::Open(open_id) => host.is_open_closed(open_id),
+            ProxyTarget::Own => false,
+        })
+    };
+    proxy.prop("closed", Accessor::from(get_closed).enumerable())?;
+    // `close()`: ask the shell to close the tab (a no-op there
+    // unless it was opened by script).
+    let b = Rc::clone(bindings);
+    let close = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        match target {
+            ProxyTarget::Tab(id) => host.borrow_mut().request_window_close(Some(id)),
+            ProxyTarget::Open(open_id) => host.borrow_mut().request_open_close(open_id),
+            ProxyTarget::Own => host.borrow_mut().request_window_close(None),
+        }
+        Ok(())
+    })?;
+    proxy.set("close", close)?;
+    // `postMessage(data, targetOrigin)`: structured-clone the
+    // payload, JSON-serialise it, and route it to the other
+    // tab's window through the host. `targetOrigin` is checked
+    // by the receiving worker against its own document origin.
+    let b = Rc::clone(bindings);
+    let post = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              data: Value<'js>,
+              target_origin: Coerced<String>|
+              -> rquickjs::Result<()> {
+            match target {
+                ProxyTarget::Own => {
+                    post_message_to_self(&ctx, &b, data, target_origin.0, None)
+                }
+                ProxyTarget::Tab(id) => {
+                    let data_json = clone_to_json(&ctx, data)?;
+                    let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                    let source_origin = {
+                        let doc_url =
+                            host.borrow().document_url().unwrap_or_default();
+                        blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string())
+                    };
+                    host.borrow_mut().request_cross_tab_message(
+                        id,
+                        data_json,
+                        target_origin.0,
+                        source_origin,
+                    );
+                    Ok(())
+                }
+                ProxyTarget::Open(open_id) => {
+                    let data_json = clone_to_json(&ctx, data)?;
+                    let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                    let source_origin = {
+                        let doc_url =
+                            host.borrow().document_url().unwrap_or_default();
+                        blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string())
+                    };
+                    host.borrow_mut().request_open_message(
+                        open_id,
+                        data_json,
+                        target_origin.0,
+                        source_origin,
+                    );
+                    Ok(())
+                }
+            }
+        },
+    )?;
+    proxy.set("postMessage", post)?;
+    Ok(proxy)
+}
+
+/// Parse a `window.open` features string (record 107): a comma-
+/// separated list of `name` / `name=value` features. Only
+/// `noopener` and `noreferrer` are honoured — Pluto has no
+/// popup windows, so size / position features are parsed and
+/// ignored. Names are ASCII case-insensitive.
+fn parse_window_features(features: &str) -> (bool, bool) {
+    let mut noopener = false;
+    let mut noreferrer = false;
+    for part in features.split(',') {
+        let name = part.split('=').next().unwrap_or("").trim();
+        if name.eq_ignore_ascii_case("noopener") {
+            noopener = true;
+        }
+        if name.eq_ignore_ascii_case("noreferrer") {
+            noreferrer = true;
+        }
+    }
+    (noopener, noreferrer)
 }
 
 pub fn install_window<'js>(
@@ -5618,58 +5923,165 @@ pub fn install_window<'js>(
               target_origin: Coerced<String>,
               transfer: Opt<Value<'js>>|
               -> rquickjs::Result<()> {
-            if let Some(t) = transfer.0 {
-                // A non-empty transfer list is rejected — no
-                // transferable support yet.
-                let is_empty = t.is_null()
-                    || t.is_undefined()
-                    || t.as_array().map(|a| a.is_empty()).unwrap_or(true);
-                if !is_empty {
-                    return Err(throw_dom(
-                        &ctx,
-                        "DataCloneError",
-                        "Transfer is not supported",
-                    ));
-                }
-            }
-            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let doc_url = host.borrow().document_url().unwrap_or_default();
-            let doc_origin =
-                blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string());
-            if target_origin.0 != "*" && target_origin.0 != doc_origin {
-                return Ok(()); // silently dropped
-            }
-            // Clone via structuredClone (throws DataCloneError
-            // for uncloneable values, same as the spec).
-            let globals = ctx.globals();
-            let clone_fn: Function = globals.get("structuredClone")?;
-            let cloned: Value = clone_fn.call((data,))?;
-            let id = {
-                let mut s = b.borrow_mut();
-                let id = s.next_posted_message_id;
-                s.next_posted_message_id += 1;
-                id
-            };
-            let map = registry_map(&ctx, "postedMessages")?;
-            map_set(&ctx, &map, id, cloned)?;
-            if let Some(loop_state) = b.borrow().loop_state.clone() {
-                let origin = doc_origin;
-                loop_state.borrow_mut().push_task(
-                    TaskSource::Networking,
-                    TaskKind::Host(Box::new(move |tab| {
-                        let _ = tab.eval_value(&format!(
-                            "__pluto_dispatch_posted({id}, {origin:?})"
-                        ));
-                    })),
-                );
-            }
-            Ok(())
+            post_message_to_self(&ctx, &b, data, target_origin.0, transfer.0)
         },
     )
     .map_err(|e| format!("window.postMessage: {e}"))?;
     globals
         .set("postMessage", post_message)
         .map_err(|e| format!("install window.postMessage: {e}"))?;
+
+    // `window.getSelection()` (record 108): the document
+    // selection singleton (same object as
+    // `document.getSelection()`).
+    let b = Rc::clone(bindings);
+    let get_selection = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+            range::get_selection_object(&ctx, &b).map(Value::from)
+        },
+    )
+    .map_err(|e| format!("install window.getSelection: {e}"))?;
+    globals
+        .set("getSelection", get_selection)
+        .map_err(|e| format!("install window.getSelection: {e}"))?;
+
+    // `window.open(url, target, features)` / `window.close()` /
+    // `window.opener` / `window.name` (record 107).
+    //
+    // `open` records the request with the host — the tab thread
+    // drains it and the shell opens the tab — and returns a
+    // `WindowProxy` at once: a `_self` / `_parent` / `_top`
+    // target navigates this tab instead (via
+    // `request_navigation`) and the proxy addresses this tab;
+    // anything else opens (or reuses, for a named target) a new
+    // tab, addressed by its worker-local open id until the shell
+    // answers with the real tab id. No URL opens `about:blank`.
+    // The features string honours only `noopener` /
+    // `noreferrer`; size / position features are parsed and
+    // ignored (Pluto has no popup windows). There is no popup
+    // blocker yet: an open from a non-user-gesture context
+    // still opens (documented current behaviour).
+    let b = Rc::clone(bindings);
+    let open = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              url: Opt<Coerced<String>>,
+              target: Opt<Coerced<String>>,
+              features: Opt<Coerced<String>>|
+              -> rquickjs::Result<Object<'js>> {
+            let url = match url.0 {
+                Some(u) => resolve_url(&b, &u),
+                None => "about:blank".to_string(),
+            };
+            let target = target.0.map(|t| t.0).unwrap_or_default();
+            let lower = target.to_ascii_lowercase();
+            if matches!(lower.as_str(), "_self" | "_parent" | "_top") {
+                // Same browsing context: navigate this tab (no
+                // new tab, no shell open request) and return a
+                // proxy for this window.
+                let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                host.borrow_mut().request_navigation(&url, false);
+                let proxy_target = match host.borrow().own_tab_id() {
+                    Some(id) => ProxyTarget::Tab(id),
+                    None => ProxyTarget::Own,
+                };
+                return make_window_proxy(&ctx, &b, proxy_target);
+            }
+            let (noopener, noreferrer) = features
+                .0
+                .map(|f| parse_window_features(&f.0))
+                .unwrap_or((false, false));
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let open_id =
+                host.borrow_mut()
+                    .request_window_open(&url, &target, noopener, noreferrer);
+            make_window_proxy(&ctx, &b, ProxyTarget::Open(open_id))
+        },
+    )
+    .map_err(|e| format!("window.open: {e}"))?;
+    globals
+        .set("open", open)
+        .map_err(|e| format!("install window.open: {e}"))?;
+
+    // `window.close()`: ask the shell to close this tab. The
+    // shell only closes tabs opened by script — on a user-opened
+    // tab this is a no-op there, never an error here.
+    let b = Rc::clone(bindings);
+    let close = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        host.borrow_mut().request_window_close(None);
+        Ok(())
+    })
+    .map_err(|e| format!("window.close: {e}"))?;
+    globals
+        .set("close", close)
+        .map_err(|e| format!("install window.close: {e}"))?;
+
+    // `window.opener`: the `WindowProxy` for the tab that opened
+    // this one, or `null` when there is none (a user-opened tab,
+    // or `noopener` / `noreferrer` on the open). Read live from
+    // the host on every access — the worker sets it from
+    // `SetOpener` before the first script runs.
+    let b = Rc::clone(bindings);
+    let get_opener = move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        match host.borrow().opener_tab_id() {
+            Some(id) => Ok(Value::from(make_window_proxy(
+                &ctx,
+                &b,
+                ProxyTarget::Tab(id),
+            )?)),
+            None => Ok(js_null(&ctx)),
+        }
+    };
+    globals
+        .prop(
+            "opener",
+            Accessor::from(get_opener).enumerable().configurable(),
+        )
+        .map_err(|e| format!("install window.opener: {e}"))?;
+
+    // `window.name`: this browsing context's name. Setting it
+    // records the name with the host, so a later
+    // `window.open(url, name)` from another tab can reuse this
+    // tab as a named target.
+    let b = Rc::clone(bindings);
+    let get_name = move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
+        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        Ok(host.borrow().window_name())
+    };
+    let b = Rc::clone(bindings);
+    let set_name = move |ctx: Ctx<'js>, value: Coerced<String>| -> rquickjs::Result<()> {
+        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        host.borrow_mut().set_window_name(&value.0);
+        Ok(())
+    };
+    globals
+        .prop(
+            "name",
+            Accessor::new(get_name, set_name)
+                .enumerable()
+                .configurable(),
+        )
+        .map_err(|e| format!("install window.name: {e}"))?;
+
+    // `__pluto_window_proxy(tabId)`: build a `WindowProxy` for
+    // a resolved tab id (record 107). Not part of the web
+    // platform — the cross-tab `message` dispatcher below calls
+    // it to build the event's `source`. Hidden by convention
+    // (double-underscore name, like `__pluto_dispatch_posted`).
+    let b = Rc::clone(bindings);
+    let window_proxy_fn = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, tab_id: f64| -> rquickjs::Result<Object<'js>> {
+            make_window_proxy(&ctx, &b, ProxyTarget::Tab(tab_id as u64))
+        },
+    )
+    .map_err(|e| format!("install __pluto_window_proxy: {e}"))?;
+    globals
+        .set("__pluto_window_proxy", window_proxy_fn)
+        .map_err(|e| format!("install __pluto_window_proxy: {e}"))?;
 
     // `window.innerWidth` / `innerHeight` + `window.matchMedia`
     // (compat round 1: Apple's breakpoint code calls
@@ -6009,11 +6421,14 @@ fn install_location<'js>(
 
 /// Resolve `input` against the current location URL and record the
 /// navigation with the host. Silently ignored when the URL does
-/// not parse.
+/// not parse. Record 106: `location` navigation resolves against
+/// the document's effective base URL, like every other
+/// resolution — `location.href` itself still reads the document
+/// URL (see `location_url`).
 fn navigate_to(ctx: &Ctx<'_>, bindings: &Rc<RefCell<BindingState>>, input: &str, replace: bool) {
     let base = host_of(bindings)
         .ok()
-        .and_then(|h| h.borrow().document_url())
+        .and_then(|h| h.borrow().effective_base_url())
         .unwrap_or_else(|| "about:blank".to_string());
     let resolved = Url::parse(input)
         .ok()

@@ -249,6 +249,31 @@ pub struct AnimationInfo {
     pub finished: bool,
 }
 
+/// A queued `window.open` request (record 107): the
+/// worker-local open id plus the already-resolved URL, the raw
+/// target string, and the opener flags from the features
+/// string. The tab thread forwards it to the shell as
+/// `RendererToBrowser::WindowOpen`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowOpenRequest {
+    /// Worker-local id: the opener's `WindowProxy` addresses
+    /// the new tab by this until the shell answers with the
+    /// real tab id.
+    pub open_id: u64,
+    /// The URL to load, resolved against the document base
+    /// (`"about:blank"` when `window.open` got no URL).
+    pub url: String,
+    /// The raw target string (`""` / `"_blank"` = new tab,
+    /// `"_self"` / `"_parent"` / `"_top"` = this tab, anything
+    /// else = named target).
+    pub target: String,
+    /// `noopener` from the features string.
+    pub noopener: bool,
+    /// `noreferrer` from the features string (implies
+    /// `noopener` shell-side).
+    pub noreferrer: bool,
+}
+
 /// What the JS engine needs from the host document. Implemented in wave
 /// 2 by the per-tab worker (which owns the `Dom` and talks to the
 /// layout actor). All methods are synchronous and run on the tab's
@@ -826,6 +851,19 @@ pub trait DomHost {
         None
     }
 
+    /// The effective base URL relative URLs resolve against (record
+    /// 106): the first `<base href>` in tree order, resolved
+    /// against [`DomHost::document_url`] — or the document URL
+    /// itself when there is no usable base. The production host
+    /// computes it from the live DOM, so a script-inserted
+    /// `<base>` takes effect on the next resolution; the default
+    /// is the document URL (correct for hosts with no DOM view).
+    /// Origin, referrer, cookies, and `location` keep using
+    /// `document_url`; only *resolution* uses this.
+    fn effective_base_url(&self) -> Option<String> {
+        self.document_url()
+    }
+
     /// Ask the shell to navigate to `url` (`replace` = `location.replace`
     /// semantics, no new history entry). The realm never navigates
     /// itself: the shell performs the navigation and the next
@@ -858,6 +896,163 @@ pub trait DomHost {
     /// traversal: true }`; a delta that moves nowhere is a no-op.
     /// Default: ignore.
     fn request_history_traversal(&mut self, _delta: i32) {}
+
+    // --- Record 107: `window.open` / `window.close` / `window.name`
+    // --- / `window.opener` / cross-tab `postMessage` ---
+
+    /// Ask the shell to open `url` in a new tab (or navigate /
+    /// reuse one for a named / `_self` target — the shell decides
+    /// from `target`). Returns a worker-local open id: the shell
+    /// answers with the real tab id (`resolve_window_open`), and
+    /// until then the opener's `WindowProxy` addresses the tab by
+    /// this id. `noopener` / `noreferrer` come from the features
+    /// string (`noreferrer` implies `noopener` shell-side). The
+    /// URL is already resolved against the document base by the
+    /// binding. Default: return 0 and ignore (the proxy never
+    /// resolves — `closed` stays false, `close()` /
+    /// `postMessage()` are dropped).
+    fn request_window_open(
+        &mut self,
+        _url: &str,
+        _target: &str,
+        _noopener: bool,
+        _noreferrer: bool,
+    ) -> u64 {
+        0
+    }
+
+    /// Drain the queued `window.open` requests, in call order.
+    /// The tab thread forwards each to the shell as
+    /// `RendererToBrowser::WindowOpen`.
+    fn take_pending_window_opens(&mut self) -> Vec<WindowOpenRequest> {
+        Vec::new()
+    }
+
+    /// Record the shell's answer for `open_id`: the tab it
+    /// opened / navigated / reused. Any `close()` /
+    /// `postMessage()` the page made on the proxy before the
+    /// answer arrived flushes into the pending queues now.
+    fn resolve_window_open(&mut self, _open_id: u64, _tab_id: u64) {}
+
+    /// The real tab id for a resolved open id, or `None` while
+    /// the shell has not answered yet.
+    fn open_tab_id(&self, _open_id: u64) -> Option<u64> {
+        None
+    }
+
+    /// Whether the tab behind `open_id` is known-closed
+    /// (resolved and reported closed, or closed via this proxy).
+    fn is_open_closed(&self, _open_id: u64) -> bool {
+        false
+    }
+
+    /// Close the tab behind `open_id` (`WindowProxy.close()`):
+    /// if the shell has not answered yet, the close is queued
+    /// and fires on `resolve_window_open`.
+    fn request_open_close(&mut self, _open_id: u64) {}
+
+    /// Post a message to the tab behind `open_id`
+    /// (`WindowProxy.postMessage()`): `data_json` is the JSON
+    /// serialisation of the structured-cloned payload,
+    /// `target_origin` the expected origin of the target
+    /// document, `source_origin` this document's origin. If the
+    /// shell has not answered yet, the message is queued and
+    /// fires on `resolve_window_open`.
+    fn request_open_message(
+        &mut self,
+        _open_id: u64,
+        _data_json: String,
+        _target_origin: String,
+        _source_origin: String,
+    ) {
+    }
+
+    /// Ask the shell to close a tab (record 107,
+    /// `window.close()` / `WindowProxy.close()`): `None` closes
+    /// this tab, `Some(id)` closes that tab. The shell only
+    /// closes tabs opened by script — a close ask for a
+    /// user-opened tab is a no-op there. Default: ignore.
+    fn request_window_close(&mut self, _target_tab_id: Option<u64>) {}
+
+    /// Drain the queued close requests, in call order. The tab
+    /// thread forwards each to the shell as
+    /// `RendererToBrowser::WindowClose`.
+    fn take_pending_window_closes(&mut self) -> Vec<Option<u64>> {
+        Vec::new()
+    }
+
+    /// This browsing context's name (`window.name`): "" when
+    /// unnamed. Default: "".
+    fn window_name(&self) -> String {
+        String::new()
+    }
+
+    /// Set this browsing context's name (`window.name = ...`):
+    /// the shell records it so a later `window.open(url, name)`
+    /// can reuse this tab as a named target. Default: ignore.
+    fn set_window_name(&mut self, _name: &str) {}
+
+    /// Drain a pending name change, if `window.name` was set
+    /// since the last drain. The tab thread forwards it to the
+    /// shell as `RendererToBrowser::WindowName`.
+    fn take_pending_window_name(&mut self) -> Option<String> {
+        None
+    }
+
+    /// The tab id of this tab's opener (`window.opener`), or
+    /// `None` when there is none (a user-opened tab, or
+    /// `noopener` / `noreferrer` on the open). Set by the worker
+    /// from `BrowserToRenderer::SetOpener`. Default: `None`.
+    fn opener_tab_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// Record this tab's opener (worker-side, from
+    /// `BrowserToRenderer::SetOpener`). `noopener` true means
+    /// the opener is severed — `opener_tab_id` then reads
+    /// `None` even when an id was supplied.
+    fn set_opener(&mut self, _opener_tab_id: Option<u64>, _noopener: bool) {}
+
+    /// Whether `tab_id` is known-closed (the shell broadcast
+    /// `TabClosed`, or this tab closed it via a proxy).
+    /// Default: false.
+    fn is_tab_closed(&self, _tab_id: u64) -> bool {
+        false
+    }
+
+    /// Record `tab_id` as closed (worker-side, from
+    /// `BrowserToRenderer::TabClosed`, or a proxy `close()`).
+    fn mark_tab_closed(&mut self, _tab_id: u64) {}
+
+    /// Post a message to another tab's window
+    /// (`WindowProxy.postMessage()` to a resolved tab):
+    /// `data_json` is the JSON serialisation of the
+    /// structured-cloned payload, `target_origin` the expected
+    /// origin of the target document, `source_origin` this
+    /// document's origin. Default: ignore.
+    fn request_cross_tab_message(
+        &mut self,
+        _target_tab_id: u64,
+        _data_json: String,
+        _target_origin: String,
+        _source_origin: String,
+    ) {
+    }
+
+    /// Drain the queued cross-tab messages, in call order. The
+    /// tab thread forwards each to the shell as
+    /// `RendererToBrowser::CrossTabMessage`.
+    fn take_pending_cross_tab_messages(&mut self) -> Vec<(u64, String, String, String)> {
+        Vec::new()
+    }
+
+    /// This tab's shell-assigned id, when the host knows it
+    /// (the production host does; the test host reports what
+    /// the test set). Used for the `_self` / `_parent` /
+    /// `_top` `window.open` proxy. Default: `None`.
+    fn own_tab_id(&self) -> Option<u64> {
+        None
+    }
 
     /// Attribute names of `key`, in source order (empty for stale
     /// keys). Backs `dataset` (which needs the `data-*` subset) and

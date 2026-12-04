@@ -304,7 +304,6 @@ impl PlutoBrowser {
                         } else {
                             let title = self.tabs[index].title.clone();
                             self.close_tab(index);
-                            self.clear_flyout();
                             CliOutcome::ok(format!("closed tab: {title}"))
                         }
                     }
@@ -540,22 +539,10 @@ impl PlutoBrowser {
         None
     }
 
-    /// Activate the tab at `index`: the Ctrl+Tab arm's steps —
-    /// swap the tab, convert its video frames, retitle the
-    /// window, and ask the worker for the inspector root when
-    /// DevTools is open (see `SelectTab` for the same).
+    /// Activate the tab at `index`: the shared `select_tab`
+    /// path (a CLI switch plays the slide, like a strip click).
     fn activate_tab(&mut self, index: usize) {
-        if index >= self.tabs.len() || index == self.active_tab {
-            return;
-        }
-        self.active_tab = index;
-        self.convert_stored_video_frames(index);
-        self.sync_window_title();
-        if self.devtools_panel.is_some()
-            && !self.tabs[index].inspector_children.contains_key(&None)
-        {
-            self.request_inspector_root(index);
-        }
+        self.select_tab(index);
     }
 
     /// Navigate like the address bar (the `Navigate` arm's

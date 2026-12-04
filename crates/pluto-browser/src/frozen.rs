@@ -1,0 +1,203 @@
+//! Tab freezing (record 110, 2026-12-04): a frozen tab's state
+//! is serialized to slower disk storage under the profile dir
+//! (`$HOME/.config/pluto/frozen-tabs/tab-<id>.json`), and its
+//! renderer is shut down until the tab is unfrozen — a frozen tab
+//! does no network, no JS, no paint. Unfreezing restores the
+//! saved state from disk (URL, title, scroll, history) and
+//! re-navigates, which respawns the renderer through the normal
+//! bridge path (see `renderer::run_renderer_bridge`: a
+//! `CommitNavigation` with no live renderer spawns a fresh one).
+//!
+//! The disk file is the durable copy; the tab also keeps an
+//! in-memory copy (`Tab::frozen_state`) so unfreeze never has to
+//! re-read the disk. A frozen tab is NOT session-restore (which
+//! does not exist): its disk state only comes back when the tab
+//! is unfrozen in the same session. Reappearing after a restart
+//! is a follow-up, not this round.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The frozen-state files live in this subdir of the profile dir.
+pub const FROZEN_DIR_NAME: &str = "frozen-tabs";
+/// The only frozen-state format version written so far.
+/// `load` refuses anything else rather than guessing.
+pub const FROZEN_STATE_VERSION: u32 = 1;
+
+/// One freeze animation tick's progress step: 36 ticks ≈ 0.6 s
+/// at the 16 ms tick, the same step the hover flyout used.
+pub const FREEZE_TICK_STEP: f32 = 1.0 / 36.0;
+
+/// The frozen-blue fill's alpha at `progress` (0 = unfrozen,
+/// 1 = fully frozen): a translucent `#3E88FF` wash, never opaque
+/// — the frozen page's shape stays faintly visible under it.
+pub fn frozen_fill_alpha(progress: f32) -> f32 {
+    0.45 * progress.clamp(0.0, 1.0)
+}
+
+/// One frozen tab's durable state: everything unfreeze needs
+/// to put the tab back where it was.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrozenTabState {
+    /// Format version (`FROZEN_STATE_VERSION`).
+    pub version: u32,
+    /// The shell-assigned tab id (matches the file name).
+    pub tab_id: u64,
+    /// The committed URL the tab was on.
+    pub url: String,
+    /// The page title at freeze time.
+    pub title: String,
+    /// The scroll the page was left at.
+    pub scroll: (f32, f32),
+    /// Unix seconds when the tab was frozen.
+    pub saved_at_unix: u64,
+    /// The tab's session history (URL + scroll per entry), so
+    /// Back/Forward still work after an unfreeze.
+    pub history: Vec<FrozenHistoryEntry>,
+}
+
+/// One session-history entry in a frozen tab's state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrozenHistoryEntry {
+    pub url: String,
+    pub scroll: (f32, f32),
+}
+
+/// The frozen-state dir (`None` when `HOME` is unset — the tab
+/// still freezes in memory, it just has no disk copy).
+pub fn frozen_dir() -> Option<PathBuf> {
+    crate::security::profile_dir().map(|dir| dir.join(FROZEN_DIR_NAME))
+}
+
+fn file_name(tab_id: u64) -> String {
+    format!("tab-{tab_id}.json")
+}
+
+/// Write `state` to disk atomically (temp file + rename +
+/// fsync, the shared writer — see `crate::atomic`).
+pub fn save(dir: &Path, state: &FrozenTabState) -> std::io::Result<()> {
+    let json = serde_json::to_string(state).map_err(std::io::Error::other)?;
+    crate::atomic::write_file_atomic(dir, &file_name(state.tab_id), &json)
+}
+
+/// Read a frozen tab's state back (`None` = no file, corrupt
+/// JSON, or an unknown version — never a guess).
+pub fn load(dir: &Path, tab_id: u64) -> Option<FrozenTabState> {
+    let text = std::fs::read_to_string(dir.join(file_name(tab_id))).ok()?;
+    let state: FrozenTabState = serde_json::from_str(&text).ok()?;
+    if state.version != FROZEN_STATE_VERSION {
+        return None;
+    }
+    Some(state)
+}
+
+/// Delete a frozen tab's disk state (best-effort: a missing file
+/// is fine — the tab may never have had a disk copy).
+pub fn delete(dir: &Path, tab_id: u64) {
+    let _ = std::fs::remove_file(dir.join(file_name(tab_id)));
+}
+
+/// Unix seconds now (0 when the clock is unavailable).
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pluto-frozen-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_state() -> FrozenTabState {
+        FrozenTabState {
+            version: FROZEN_STATE_VERSION,
+            tab_id: 7,
+            url: "https://example.com/page".to_string(),
+            title: "Example Page".to_string(),
+            scroll: (0.0, 420.0),
+            saved_at_unix: 1_700_000_000,
+            history: vec![
+                FrozenHistoryEntry {
+                    url: "https://example.com/".to_string(),
+                    scroll: (0.0, 0.0),
+                },
+                FrozenHistoryEntry {
+                    url: "https://example.com/page".to_string(),
+                    scroll: (0.0, 420.0),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn frozen_state_round_trips_through_disk() {
+        let dir = test_dir();
+        let state = sample_state();
+        save(&dir, &state).unwrap();
+        let back = load(&dir, 7).expect("saved state must load back");
+        assert_eq!(back, state);
+        assert_eq!(back.history.len(), 2);
+        assert_eq!(back.scroll, (0.0, 420.0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frozen_state_missing_file_loads_nothing() {
+        let dir = test_dir();
+        assert!(load(&dir, 99).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frozen_state_corrupt_json_loads_nothing() {
+        let dir = test_dir();
+        std::fs::write(dir.join("tab-7.json"), "{not json").unwrap();
+        assert!(load(&dir, 7).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frozen_state_wrong_version_loads_nothing() {
+        let dir = test_dir();
+        let mut state = sample_state();
+        state.version = 999;
+        save(&dir, &state).unwrap();
+        assert!(load(&dir, 7).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frozen_state_delete_removes_the_file() {
+        let dir = test_dir();
+        save(&dir, &sample_state()).unwrap();
+        assert!(dir.join("tab-7.json").exists());
+        delete(&dir, 7);
+        assert!(!dir.join("tab-7.json").exists());
+        // Deleting again is fine (a tab may never have had a copy).
+        delete(&dir, 7);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frozen_fill_alpha_ramps_with_progress() {
+        assert!((frozen_fill_alpha(0.0) - 0.0).abs() < 1e-6);
+        assert!((frozen_fill_alpha(0.5) - 0.225).abs() < 1e-6);
+        assert!((frozen_fill_alpha(1.0) - 0.45).abs() < 1e-6);
+        // Out-of-range clamps, never overshoots the wash.
+        assert!((frozen_fill_alpha(2.0) - 0.45).abs() < 1e-6);
+        assert!((frozen_fill_alpha(-1.0) - 0.0).abs() < 1e-6);
+    }
+}

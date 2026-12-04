@@ -145,6 +145,19 @@ pub fn total_timeout(destination: Destination) -> Duration {
 /// the traffic).
 type DedupKey = (String, Destination, CredentialsMode, String);
 
+/// Record 105: the identity of one fetch in the shared scheduler —
+/// (tab, per-tab request id). Each tab's worker mints request ids
+/// from its own counter starting at 1, so the bare id collides
+/// across tabs in broker mode (one scheduler serves every tab);
+/// the pair is unambiguous. In direct mode each tab owns its
+/// scheduler, so the tab half is constant there and nothing
+/// changes.
+type RequestKey = (u64, u64);
+
+fn request_key(request: &ResourceRequest) -> RequestKey {
+    (request.tab_id, request.request_id)
+}
+
 fn dedup_key(request: &ResourceRequest) -> DedupKey {
     (
         request.url.clone(),
@@ -178,9 +191,9 @@ struct InFlight {
 
 struct SchedulerState {
     queue: Vec<Queued>,
-    in_flight: HashMap<u64, InFlight>,
+    in_flight: HashMap<RequestKey, InFlight>,
     by_origin: HashMap<String, usize>,
-    dedup: HashMap<DedupKey, u64>,
+    dedup: HashMap<DedupKey, RequestKey>,
     next_sequence: u64,
 }
 
@@ -467,8 +480,8 @@ impl Scheduler {
         let mut state = self.state.lock().await;
         // Dedup: an identical request already in flight gets a
         // second waiter instead of a second fetch.
-        if let Some(&id) = state.dedup.get(&key)
-            && let Some(entry) = state.in_flight.get_mut(&id)
+        if let Some(&primary) = state.dedup.get(&key)
+            && let Some(entry) = state.in_flight.get_mut(&primary)
         {
             entry.replies.push(reply_tx);
             return reply_rx;
@@ -505,23 +518,25 @@ impl Scheduler {
         reply_rx
     }
 
-    /// Cancel a queued or in-flight request by id. A queued ask is
-    /// answered `Cancelled` at once; an in-flight one has its token
-    /// cancelled and the fetch task sends `Cancelled` itself.
-    pub async fn cancel(self: &Arc<Self>, request_id: u64) {
+    /// Cancel a queued or in-flight request by (tab, id). A queued
+    /// ask is answered `Cancelled` at once; an in-flight one has
+    /// its token cancelled and the fetch task sends `Cancelled`
+    /// itself. The tab half matters: two tabs mint the same bare
+    /// id, and cancelling one tab's fetch must never cancel the
+    /// other's (record 105).
+    pub async fn cancel(self: &Arc<Self>, tab_id: u64, request_id: u64) {
+        let key = (tab_id, request_id);
         let mut state = self.state.lock().await;
-        if let Some(pos) = state
-            .queue
-            .iter()
-            .position(|q| q.request.request_id == request_id)
-        {
+        if let Some(pos) = state.queue.iter().position(|q| {
+            q.request.tab_id == tab_id && q.request.request_id == request_id
+        }) {
             let queued = state.queue.remove(pos);
             let replies = queued.replies;
             drop(state);
             send_all(replies, ResourceEvent::Cancelled { request_id }).await;
             return;
         }
-        if let Some(entry) = state.in_flight.get(&request_id) {
+        if let Some(entry) = state.in_flight.get(&key) {
             entry.cancel.cancel();
         }
     }
@@ -574,9 +589,11 @@ impl Scheduler {
         *state.by_origin.entry(origin.clone()).or_insert(0) += 1;
         let child = queued.cancel.child_token();
         let key = dedup_key(&queued.request);
-        state.dedup.insert(key.clone(), queued.request.request_id);
+        state
+            .dedup
+            .insert(key.clone(), request_key(&queued.request));
         state.in_flight.insert(
-            queued.request.request_id,
+            request_key(&queued.request),
             InFlight {
                 cancel: child.clone(),
                 origin,
@@ -589,15 +606,15 @@ impl Scheduler {
         let request = queued.request;
         tokio::spawn(async move {
             run_fetch(&scheduler, &request, &child).await;
-            scheduler.finish(request.request_id).await;
+            scheduler.finish(request_key(&request)).await;
         });
     }
 
     /// A fetch ended (any outcome): release its caps and dedup
     /// entry, then pump the queue.
-    async fn finish(self: &Arc<Self>, request_id: u64) {
+    async fn finish(self: &Arc<Self>, key: RequestKey) {
         let mut state = self.state.lock().await;
-        if let Some(entry) = state.in_flight.remove(&request_id) {
+        if let Some(entry) = state.in_flight.remove(&key) {
             if let Some(count) = state.by_origin.get_mut(&entry.origin) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
@@ -609,13 +626,16 @@ impl Scheduler {
         self.pump(&mut state);
     }
 
-    /// Send one event to every waiter of `request_id`. Returns
-    /// false when nobody is listening anymore (the fetch should
-    /// stop: its bytes have no consumer). Dead senders are pruned.
-    async fn emit(&self, request_id: u64, event: ResourceEvent) -> bool {
+    /// Send one event to every waiter of `key` (the primary's
+    /// (tab, id) — deduped waiters from other tabs are fanned out
+    /// from the primary's entry, and their serve tasks re-tag the
+    /// events to their own ids). Returns false when nobody is
+    /// listening anymore (the fetch should stop: its bytes have
+    /// no consumer). Dead senders are pruned.
+    async fn emit(&self, key: RequestKey, event: ResourceEvent) -> bool {
         let senders = {
             let state = self.state.lock().await;
-            match state.in_flight.get(&request_id) {
+            match state.in_flight.get(&key) {
                 Some(entry) => entry.replies.clone(),
                 None => return false,
             }
@@ -634,7 +654,7 @@ impl Scheduler {
             return false;
         }
         let mut state = self.state.lock().await;
-        if let Some(entry) = state.in_flight.get_mut(&request_id) {
+        if let Some(entry) = state.in_flight.get_mut(&key) {
             entry.replies = alive;
         }
         true
@@ -676,7 +696,7 @@ async fn run_fetch(
             if matches!(e, NetError::Cancelled) {
                 let delivered = scheduler
                     .emit(
-                        request.request_id,
+                        request_key(request),
                         ResourceEvent::Cancelled {
                             request_id: request.request_id,
                         },
@@ -688,7 +708,7 @@ async fn run_fetch(
                 let reason = e.to_string();
                 let delivered = scheduler
                     .emit(
-                        request.request_id,
+                        request_key(request),
                         ResourceEvent::Error {
                             request_id: request.request_id,
                             code: code.clone(),
@@ -703,7 +723,7 @@ async fn run_fetch(
             eprintln!("[pluto-broker] run_fetch timeout id={} after {:?}", request.request_id, total);
             let delivered = scheduler
                 .emit(
-                    request.request_id,
+                    request_key(request),
                     ResourceEvent::Error {
                         request_id: request.request_id,
                         code: "timeout".to_string(),
@@ -1382,7 +1402,7 @@ async fn execute_fetch(
             // are streamed at all.
             if !scheduler
                 .emit(
-                    request.request_id,
+                    request_key(request),
                     ResourceEvent::ResponseHeaders {
                         request_id: request.request_id,
                         status: 0,
@@ -1397,7 +1417,7 @@ async fn execute_fetch(
             }
             scheduler
                 .emit(
-                    request.request_id,
+                    request_key(request),
                     ResourceEvent::Done {
                         request_id: request.request_id,
                     },
@@ -1453,7 +1473,7 @@ async fn execute_fetch(
         let mut cached_body: Vec<u8> = Vec::new();
         if !scheduler
             .emit(
-                request.request_id,
+                request_key(request),
                 ResourceEvent::ResponseHeaders {
                     request_id: request.request_id,
                     status: status.as_u16(),
@@ -1507,7 +1527,7 @@ async fn execute_fetch(
                 if !decoded.is_empty()
                     && !scheduler
                         .emit(
-                            request.request_id,
+                            request_key(request),
                             ResourceEvent::BodyChunk {
                                 request_id: request.request_id,
                                 bytes: decoded,
@@ -1536,7 +1556,7 @@ async fn execute_fetch(
         if !tail.is_empty()
             && !scheduler
                 .emit(
-                    request.request_id,
+                    request_key(request),
                     ResourceEvent::BodyChunk {
                         request_id: request.request_id,
                         bytes: tail,
@@ -1576,7 +1596,7 @@ async fn execute_fetch(
         }
         scheduler
             .emit(
-                request.request_id,
+                request_key(request),
                 ResourceEvent::Done {
                     request_id: request.request_id,
                 },
@@ -1711,7 +1731,7 @@ async fn serve_cached(
         }
         if !scheduler
             .emit(
-                request.request_id,
+                request_key(request),
                 ResourceEvent::ResponseHeaders {
                     request_id: request.request_id,
                     status: 0,
@@ -1726,7 +1746,7 @@ async fn serve_cached(
         }
         scheduler
             .emit(
-                request.request_id,
+                request_key(request),
                 ResourceEvent::Done {
                     request_id: request.request_id,
                 },
@@ -1765,7 +1785,7 @@ async fn serve_cached(
     }
     if !scheduler
         .emit(
-            request.request_id,
+            request_key(request),
             ResourceEvent::ResponseHeaders {
                 request_id: request.request_id,
                 status: entry.status,
@@ -1781,7 +1801,7 @@ async fn serve_cached(
     for chunk in entry.body.chunks(64 * 1024) {
         if !scheduler
             .emit(
-                request.request_id,
+                request_key(request),
                 ResourceEvent::BodyChunk {
                     request_id: request.request_id,
                     bytes: chunk.to_vec(),
@@ -1794,7 +1814,7 @@ async fn serve_cached(
     }
     scheduler
         .emit(
-            request.request_id,
+            request_key(request),
             ResourceEvent::Done {
                 request_id: request.request_id,
             },
@@ -2772,13 +2792,86 @@ mod tests {
                 CancellationToken::new(),
             )
             .await;
-        sched.cancel(7).await;
+        sched.cancel(0, 7).await;
         let (_, _, _, terminal) = collect(queued).await;
         assert_eq!(terminal.as_deref(), Some("cancelled"));
         // Drain the saturating fetches so the test runtime ends clean.
         for rx in rxs {
             let _ = collect(rx).await;
         }
+    }
+
+    #[tokio::test]
+    async fn record105_same_id_different_tabs_are_distinct_fetches() {
+        // Record 105 at the scheduler level: two tabs minting the
+        // same bare id are two distinct fetches, not one entry
+        // overwriting the other — both complete with their own
+        // bytes. Before the fix `in_flight` was keyed by the bare
+        // id, so the second tab's `start` overwrote the first
+        // tab's entry and the first tab starved (empty body, no
+        // Done).
+        let base = test_server().await;
+        let sched = scheduler();
+        let mut req1 = request(
+            1,
+            &format!("{base}slow?id=a"),
+            Destination::Image,
+            Priority::Low,
+        );
+        req1.tab_id = 1;
+        let mut req2 = request(
+            1,
+            &format!("{base}slow?id=b"),
+            Destination::Image,
+            Priority::Low,
+        );
+        req2.tab_id = 2;
+        let rx1 = sched.submit(req1, CancellationToken::new()).await;
+        // The second tab's ask arrives while the first is still
+        // in flight (the server holds /slow 300 ms).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rx2 = sched.submit(req2, CancellationToken::new()).await;
+        let (r1, r2) = tokio::join!(collect(rx1), collect(rx2));
+        assert_eq!(r1.2, b"slow", "tab 1 completes with its bytes");
+        assert!(r1.3.is_none(), "tab 1 ends Done, not an error");
+        assert_eq!(r2.2, b"slow", "tab 2 completes with its bytes");
+        assert!(r2.3.is_none(), "tab 2 ends Done, not an error");
+    }
+
+    #[tokio::test]
+    async fn record105_cancel_by_tab_and_id_leaves_the_other_tab_alone() {
+        // Record 105 at the scheduler level: `cancel` takes the
+        // (tab, id) pair, so cancelling tab 1's fetch never
+        // touches tab 2's fetch with the same bare id.
+        let base = test_server().await;
+        let sched = scheduler();
+        let mut req1 = request(
+            1,
+            &format!("{base}slow?id=a"),
+            Destination::Image,
+            Priority::Low,
+        );
+        req1.tab_id = 1;
+        let mut req2 = request(
+            1,
+            &format!("{base}slow?id=b"),
+            Destination::Image,
+            Priority::Low,
+        );
+        req2.tab_id = 2;
+        let rx1 = sched.submit(req1, CancellationToken::new()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rx2 = sched.submit(req2, CancellationToken::new()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sched.cancel(1, 1).await;
+        let (r1, r2) = tokio::join!(collect(rx1), collect(rx2));
+        assert_eq!(
+            r1.3.as_deref(),
+            Some("cancelled"),
+            "tab 1's fetch is cancelled"
+        );
+        assert_eq!(r2.2, b"slow", "tab 2 completes with its bytes");
+        assert!(r2.3.is_none(), "tab 2 ends Done, not an error");
     }
 
     #[tokio::test]

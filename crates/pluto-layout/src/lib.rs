@@ -104,10 +104,11 @@
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Weight};
 use pluto_css::{
-    Affine, AnPlusB, Animation, AnimationDirection, AttrOp, Border, BorderRadius, BorderStyle,
-    BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, ClipPath, Combinator, CssLength, Easing,
-    FillMode, Gradient, IterationCount, Keyframes, Origin, PlayState, PseudoClass, PseudoElement,
-    ResolvedCorners, Rule, Selector, SimpleSelector, Stylesheet, SupportsCondition, TransformList,
+    mix_colors, normalize_mix_percentages, value_to_rgba, Affine, AnPlusB, Animation,
+    AnimationDirection, AttrOp, Border, BorderRadius, BorderStyle, BoxShadow, CalcCtx, CalcExpr,
+    CalcNumber, CascadeKey, ClipPath, Combinator, CssLength, Easing, FillMode, Gradient,
+    IterationCount, Keyframes, Origin, PlayState, PseudoClass, PseudoElement, ResolvedCorners,
+    Rule, Selector, SimpleSelector, Stylesheet, SupportsCondition, TransformList,
     TransformListExt, Transition, Value, parse_value,
 };
 use pluto_html::{Dom, NodeId as DomId};
@@ -160,6 +161,14 @@ pub struct TextSpan {
     pub color: [u8; 3],
     pub bold: bool,
     pub dom: Option<DomId>,
+    /// The span's own `vertical-align` (Record 109 fix): copied
+    /// from the owning inline element's computed style at span-build
+    /// time, so `shape_leaf` can shift the span's glyphs (sub/super/
+    /// length/percentage) off the shared buffer baseline. Bare text
+    /// (`dom: None`) and markers take `Baseline` — `vertical-align`
+    /// is not inherited, so a block's own value never applies to its
+    /// direct text.
+    pub vertical_align: VerticalAlign,
 }
 
 /// One word's advance, from pre-shaping: the width of the word's
@@ -377,9 +386,10 @@ pub enum DisplayKind {
 
 /// `vertical-align` (initial `baseline`, not inherited): how an
 /// inline-level box sits on its line relative to the baseline.
-/// Only the keyword forms are modelled; lengths/percentages fall
-/// back to `baseline` (noted in `apply_decl`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Keywords, lengths (a positive length raises the box) and
+/// percentages (of the element's `line-height`) — lengths and
+/// percentages used to fall back to `baseline` (Record 109).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VerticalAlign {
     Baseline,
     Sub,
@@ -389,6 +399,10 @@ pub enum VerticalAlign {
     Middle,
     Bottom,
     TextBottom,
+    /// A resolved length in px: positive raises the box.
+    Length(f32),
+    /// A fraction of the line height: positive raises the box.
+    Percentage(f32),
 }
 
 /// `overflow-wrap` / `word-wrap` (initial `normal`, not
@@ -1201,20 +1215,19 @@ impl ComputedStyle {
             }
             .to_string(),
         );
-        add(
-            "vertical-align",
-            match self.vertical_align {
-                VerticalAlign::Baseline => "baseline",
-                VerticalAlign::Sub => "sub",
-                VerticalAlign::Super => "super",
-                VerticalAlign::Top => "top",
-                VerticalAlign::TextTop => "text-top",
-                VerticalAlign::Middle => "middle",
-                VerticalAlign::Bottom => "bottom",
-                VerticalAlign::TextBottom => "text-bottom",
-            }
-            .to_string(),
-        );
+        let va = match self.vertical_align {
+            VerticalAlign::Baseline => "baseline".to_string(),
+            VerticalAlign::Sub => "sub".to_string(),
+            VerticalAlign::Super => "super".to_string(),
+            VerticalAlign::Top => "top".to_string(),
+            VerticalAlign::TextTop => "text-top".to_string(),
+            VerticalAlign::Middle => "middle".to_string(),
+            VerticalAlign::Bottom => "bottom".to_string(),
+            VerticalAlign::TextBottom => "text-bottom".to_string(),
+            VerticalAlign::Length(l) => format!("{}px", l),
+            VerticalAlign::Percentage(f) => format!("{}%", f * 100.0),
+        };
+        add("vertical-align", va);
         add(
             "visibility",
             match self.visibility {
@@ -4046,6 +4059,7 @@ impl LayoutTree {
                     color: bx.style.color,
                     bold: false,
                     dom: bx.dom,
+                    vertical_align: VerticalAlign::Baseline,
                 }],
                 font_size: bx.style.font_size,
                 line_height: bx.style.line_height,
@@ -5872,6 +5886,7 @@ impl<'a, 't> Builder<'a, 't> {
             color: style.color,
             bold: style.bold,
             dom: Some(id),
+            vertical_align: style.vertical_align,
         });
     }
 
@@ -6017,6 +6032,7 @@ impl<'a, 't> Builder<'a, 't> {
                         color: style_parent.color,
                         bold: style_parent.bold,
                         dom: None,
+                        vertical_align: VerticalAlign::Baseline,
                     });
                 } else if !text.is_empty()
                     && text.trim().is_empty()
@@ -6049,6 +6065,7 @@ impl<'a, 't> Builder<'a, 't> {
                         color: style_parent.color,
                         bold: style_parent.bold,
                         dom: None,
+                        vertical_align: VerticalAlign::Baseline,
                     });
                 }
                 continue;
@@ -6063,6 +6080,7 @@ impl<'a, 't> Builder<'a, 't> {
                     color: style_parent.color,
                     bold: false,
                     dom: None,
+                    vertical_align: VerticalAlign::Baseline,
                 });
                 continue;
             }
@@ -6303,6 +6321,7 @@ impl<'a, 't> Builder<'a, 't> {
                         color: style.color,
                         bold: style.bold,
                         dom: Some(id),
+                        vertical_align: style.vertical_align,
                     });
                 } else if !text.is_empty()
                     && text.trim().is_empty()
@@ -6322,6 +6341,7 @@ impl<'a, 't> Builder<'a, 't> {
                         color: style.color,
                         bold: style.bold,
                         dom: Some(id),
+                        vertical_align: style.vertical_align,
                     });
                 }
                 continue;
@@ -6335,6 +6355,7 @@ impl<'a, 't> Builder<'a, 't> {
                     color: style.color,
                     bold: false,
                     dom: Some(id),
+                    vertical_align: style.vertical_align,
                 });
                 continue;
             }
@@ -6702,6 +6723,7 @@ impl<'a, 't> Builder<'a, 't> {
                 color: style.color,
                 bold: style.bold,
                 dom: Some(id),
+                vertical_align: style.vertical_align,
             });
             return;
         }
@@ -6841,6 +6863,7 @@ impl<'a, 't> Builder<'a, 't> {
                             // The alt text stands in for the image
                             // itself, so it belongs to the `<img>`.
                             dom: Some(id),
+                            vertical_align: style.vertical_align,
                         }],
                         font_size: style.font_size,
                         line_height: style.line_height,
@@ -7222,6 +7245,7 @@ impl<'a, 't> Builder<'a, 't> {
                         // The control's own live value belongs to the
                         // control (its box already carries the same id).
                         dom: Some(id),
+                        vertical_align: style.vertical_align,
                     }]
                 },
                 font_size: style.font_size,
@@ -7943,6 +7967,7 @@ fn slice_spans(spans: &[TextSpan], start: usize, end: usize) -> Vec<TextSpan> {
             color: span.color,
             bold: span.bold,
             dom: span.dom,
+            vertical_align: span.vertical_align,
         });
     }
     out
@@ -8079,8 +8104,15 @@ fn atomic_resolved_size(a: &AtomicItem, content_w: f32, viewport: (f32, f32)) ->
 /// baseline math reads (see `plan_leaf_lines`). `Top` / `Bottom`
 /// are placed against the final line height instead, so they
 /// report (0, 0) here and the line height takes the atomic's full
-/// height (see the `top_bottom_max` in the planner).
-fn atomic_vertical_extent(va: VerticalAlign, h: f32, font_size: f32) -> (f32, f32) {
+/// height (see the `top_bottom_max` in the planner). A length
+/// raises the box by that many px; a percentage raises it by that
+/// fraction of the `line_height` (Record 109).
+fn atomic_vertical_extent(
+    va: VerticalAlign,
+    h: f32,
+    font_size: f32,
+    line_height: f32,
+) -> (f32, f32) {
     let ascent = font_size * 0.8;
     let descent = font_size * 0.2;
     match va {
@@ -8094,6 +8126,35 @@ fn atomic_vertical_extent(va: VerticalAlign, h: f32, font_size: f32) -> (f32, f3
         VerticalAlign::Sub => (h - font_size * 0.2, font_size * 0.2),
         VerticalAlign::Super => (h + font_size * 0.4, -font_size * 0.4),
         VerticalAlign::Top | VerticalAlign::Bottom => (0.0, 0.0),
+        VerticalAlign::Length(l) => (h + l, -l),
+        VerticalAlign::Percentage(f) => {
+            let shift = f * line_height;
+            (h + shift, -shift)
+        }
+    }
+}
+
+/// Y shift (down is positive) for a text span's `vertical-align`,
+/// in px — the text half of the Record 109 fix. `shape_leaf`
+/// shapes a whole leaf on one shared baseline, so a span's glyphs
+/// must be shifted off it by hand. The offsets match
+/// `atomic_vertical_extent` so text and atomics agree: `sub` lowers
+/// by 0.2em, `super` raises by 0.4em; a length raises by its value
+/// (positive raises, so the shift is negative); a percentage raises
+/// by that fraction of the line height. `Top` / `Bottom` /
+/// `TextTop` / `TextBottom` / `Middle` need the line's ascent and
+/// descent to place the span and are NOT shifted here — they stay on
+/// the baseline, a known gap (same as before this fix). The shift
+/// also does not grow the line box: a sub/super span can paint a
+/// little past the leaf's bottom edge, as in a real browser, where
+/// the line would grow — growing it is a later refinement.
+fn text_vertical_align_shift(va: VerticalAlign, font_size: f32, line_height: f32) -> f32 {
+    match va {
+        VerticalAlign::Sub => font_size * 0.2,
+        VerticalAlign::Super => -font_size * 0.4,
+        VerticalAlign::Length(l) => -l,
+        VerticalAlign::Percentage(f) => -f * line_height,
+        _ => 0.0,
     }
 }
 
@@ -8509,7 +8570,7 @@ fn plan_leaf_lines(
                             }
                             va => {
                                 let (t, b) =
-                                    atomic_vertical_extent(va, *height, font_size);
+                                    atomic_vertical_extent(va, *height, font_size, leaf.line_height);
                                 top = top.max(t);
                                 bottom = bottom.max(b);
                             }
@@ -8538,9 +8599,11 @@ fn plan_leaf_lines(
                         | VerticalAlign::TextTop
                         | VerticalAlign::TextBottom
                         | VerticalAlign::Sub
-                        | VerticalAlign::Super => {
+                        | VerticalAlign::Super
+                        | VerticalAlign::Length(_)
+                        | VerticalAlign::Percentage(_) => {
                             let (t, _) =
-                                atomic_vertical_extent(a.vertical_align, *atomic_h, font_size);
+                                atomic_vertical_extent(a.vertical_align, *atomic_h, font_size, leaf.line_height);
                             baseline - t
                         }
                     };
@@ -8708,6 +8771,7 @@ fn truncate_leaf_text(leaf: &mut LeafText, cut: usize) {
             color: first.color,
             bold: first.bold,
             dom: first.dom,
+            vertical_align: first.vertical_align,
         });
     }
     kept.last_mut().expect("kept span").text.push('\u{2026}');
@@ -8833,6 +8897,16 @@ fn line_clamp_cut(
 /// Takes `&mut` because `text-overflow: ellipsis` truncates the
 /// leaf's spans in place (record 99) — the truncated text is what
 /// gets shaped, so the glyphs fit the box.
+/// One span's byte range in a leaf's concatenated text, with the
+/// style facts `shape_leaf` needs per glyph: color, owner, and
+/// `vertical-align` (Record 109 fix).
+struct SpanRange {
+    range: std::ops::Range<usize>,
+    color: [u8; 3],
+    dom: Option<DomId>,
+    vertical_align: VerticalAlign,
+}
+
 fn shape_leaf(
     font_system: &mut FontSystem,
     bx: &mut LayoutBox,
@@ -8914,12 +8988,18 @@ fn shape_leaf(
     // See `measure_text`: `layout_runs` does not shape on its own.
     buffer.shape_until_scroll(font_system, false);
 
-    // Byte ranges of each span in the concatenated text, for color
-    // and owner lookup.
-    let mut ranges: Vec<(std::ops::Range<usize>, [u8; 3], Option<DomId>)> = Vec::new();
+    // Byte ranges of each span in the concatenated text, for color,
+    // owner, and `vertical-align` lookup (Record 109 fix: a span's
+    // glyphs shift off the shared baseline by its own value).
+    let mut ranges: Vec<SpanRange> = Vec::new();
     let mut off = 0;
     for span in &leaf.spans {
-        ranges.push((off..off + span.text.len(), span.color, span.dom));
+        ranges.push(SpanRange {
+            range: off..off + span.text.len(),
+            color: span.color,
+            dom: span.dom,
+            vertical_align: span.vertical_align,
+        });
         off += span.text.len();
     }
     let full_text: String = leaf.spans.iter().map(|s| s.text.as_str()).collect();
@@ -9029,11 +9109,11 @@ fn shape_leaf(
         let run_start = glyphs.len();
         for g in run.glyphs {
             let abs = line_start + g.start;
-            let (color, dom) = ranges
+            let (color, dom, va) = ranges
                 .iter()
-                .find(|(r, _, _)| r.contains(&abs))
-                .map(|(_, c, d)| (*c, *d))
-                .unwrap_or(([0, 0, 0], None));
+                .find(|r| r.range.contains(&abs))
+                .map(|r| (r.color, r.dom, r.vertical_align))
+                .unwrap_or(([0, 0, 0], None, VerticalAlign::Baseline));
             let physical = g.physical(
                 (
                     content_x + align_dx,
@@ -9049,7 +9129,13 @@ fn shape_leaf(
             glyphs.push(ShapedGlyph {
                 cache_key: physical.cache_key,
                 x: physical.x as f32,
-                y: physical.y as f32,
+                // Record 109 fix: shift this glyph off the shared
+                // buffer baseline by its span's `vertical-align`
+                // (sub/super/length/percentage). The plan pass
+                // below only adds a per-line delta, so the shift
+                // survives repositioning.
+                y: physical.y as f32
+                    + text_vertical_align_shift(va, leaf.font_size, leaf.line_height),
                 color,
                 dom,
                 // cosmic-text's `run.line_y` is the BASELINE
@@ -10038,6 +10124,16 @@ fn prev_element_sibling(dom: &Dom, id: DomId) -> Option<DomId> {
         .and_then(|i| if i > 0 { Some(siblings[i - 1]) } else { None })
 }
 
+/// Next element sibling, if any (record 104 — the `:has()`
+/// sibling-argument scope).
+fn next_element_sibling(dom: &Dom, id: DomId) -> Option<DomId> {
+    let siblings = element_siblings(dom, id);
+    siblings
+        .iter()
+        .position(|&s| s == id)
+        .and_then(|i| siblings.get(i + 1).copied())
+}
+
 /// Does `n` (1-based) satisfy `an+b`? `a == 0` means exactly `b`.
 fn nth_matches(n: i32, ab: AnPlusB) -> bool {
     if ab.a == 0 {
@@ -10069,15 +10165,15 @@ fn is_link_anchor(dom: &Dom, id: DomId) -> bool {
 /// Right-to-left complex-selector matching: test the key (rightmost)
 /// compound first, then walk ancestors / siblings per combinator.
 /// A selector with a pseudo-element never matches a real element
-/// (generated boxes are parked until Stage 8), and `:has()` never
-/// matches (`has_unimplemented`).
+/// (generated boxes are parked until Stage 8). `:has()` matches
+/// via `match_pseudo_class` (record 104).
 pub fn selector_matches(
     dom: &Dom,
     id: DomId,
     sel: &Selector,
     state: &ElementState,
 ) -> bool {
-    if sel.has_unimplemented || sel.pseudo_element.is_some() || sel.compounds.is_empty() {
+    if sel.pseudo_element.is_some() || sel.compounds.is_empty() {
         return false;
     }
     match_compound_from(dom, id, sel, sel.compounds.len() - 1, state)
@@ -10095,10 +10191,209 @@ pub fn selector_matches_pseudo(
     sel: &Selector,
     state: &ElementState,
 ) -> bool {
-    if sel.has_unimplemented || sel.pseudo_element.is_none() || sel.compounds.is_empty() {
+    if sel.pseudo_element.is_none() || sel.compounds.is_empty() {
         return false;
     }
     match_compound_from(dom, id, sel, sel.compounds.len() - 1, state)
+}
+
+/// Evaluate one `:has()` argument against the anchor element
+/// `anchor` (record 104). The argument's first combinator picks
+/// the candidate scope: a leading `+` / `~` scopes over following
+/// siblings and their descendants; anything else scopes over the
+/// anchor's descendants. Each candidate is tested with the
+/// anchored matcher, which never walks above the anchor.
+///
+/// The argument's leftmost compound is the implied subject (the
+/// anchor) exactly when it is a bare `*` followed by a combinator
+/// — the parser's rewrite for a leading combinator (`> img` ->
+/// `* > img`), or a user-written `* > img`. Any other argument
+/// (`img`, `.active`, `:nth-child(2)`, a lone `*`) is a relative
+/// selector with an implied DESCENDANT combinator before it, so
+/// the subject is prepended here and the anchored matcher stays
+/// uniform (the subject must be the anchor).
+fn match_has_arg(dom: &Dom, anchor: DomId, arg: &Selector, state: &ElementState) -> bool {
+    if arg.compounds.is_empty() {
+        return false;
+    }
+    let leading_subject = arg.compounds.len() >= 2
+        && arg.compounds[0].parts.len() == 1
+        && matches!(arg.compounds[0].parts[0], SimpleSelector::Universal);
+    let owned;
+    let arg = if leading_subject {
+        arg
+    } else {
+        owned = Selector {
+            compounds: std::iter::once(pluto_css::CompoundSelector {
+                parts: vec![SimpleSelector::Universal],
+            })
+            .chain(arg.compounds.iter().cloned())
+            .collect(),
+            combinators: std::iter::once(Combinator::Descendant)
+                .chain(arg.combinators.iter().copied())
+                .collect(),
+            pseudo_element: None,
+            has_unimplemented: arg.has_unimplemented,
+        };
+        &owned
+    };
+    let sibling_arg = matches!(
+        arg.combinators.first(),
+        Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+    );
+    if sibling_arg {
+        let mut cur = next_element_sibling(dom, anchor);
+        while let Some(s) = cur {
+            if match_compound_from_anchored(dom, s, arg, arg.compounds.len() - 1, state, anchor) {
+                return true;
+            }
+            // A sibling's descendants are candidates too (the
+            // argument may end in a descendant combinator).
+            if has_descendant_matching(dom, s, arg, state, anchor) {
+                return true;
+            }
+            cur = next_element_sibling(dom, s);
+        }
+        false
+    } else {
+        has_descendant_matching(dom, anchor, arg, state, anchor)
+    }
+}
+
+/// True when some descendant of `root` (excluding `root` itself)
+/// matches `sel` under the anchored matcher (record 104).
+/// Pre-order over element children only.
+fn has_descendant_matching(
+    dom: &Dom,
+    root: DomId,
+    sel: &Selector,
+    state: &ElementState,
+    anchor: DomId,
+) -> bool {
+    let mut stack: Vec<DomId> = dom
+        .children(root)
+        .iter()
+        .copied()
+        .filter(|&c| dom.tag(c).is_some())
+        .collect();
+    while let Some(id) = stack.pop() {
+        if match_compound_from_anchored(dom, id, sel, sel.compounds.len() - 1, state, anchor) {
+            return true;
+        }
+        for c in dom.children(id).iter().copied().filter(|&c| dom.tag(c).is_some()) {
+            stack.push(c);
+        }
+    }
+    false
+}
+
+/// Right-to-left matching anchored at `anchor` (record 104):
+/// like `match_compound_from`, except the leftmost compound is
+/// the implied subject — only the anchor itself may satisfy it —
+/// and no walk ever goes above the anchor. Used for `:has()`
+/// arguments, whose leftmost compound is the `*` the parser
+/// inserts for a leading combinator.
+fn match_compound_from_anchored(
+    dom: &Dom,
+    id: DomId,
+    sel: &Selector,
+    idx: usize,
+    state: &ElementState,
+    anchor: DomId,
+) -> bool {
+    if !match_compound(dom, id, &sel.compounds[idx], state) {
+        return false;
+    }
+    if idx == 0 {
+        // The leftmost compound is the implied subject: only the
+        // anchor itself may satisfy it.
+        return id == anchor;
+    }
+    match sel.combinators[idx - 1] {
+        Combinator::Child => match parent_element(dom, id) {
+            Some(p) => match_compound_from_anchored(dom, p, sel, idx - 1, state, anchor),
+            None => false,
+        },
+        Combinator::Descendant => {
+            let mut cur = parent_element(dom, id);
+            while let Some(p) = cur {
+                if match_compound_from_anchored(dom, p, sel, idx - 1, state, anchor) {
+                    return true;
+                }
+                // Never walk above the anchor: the remaining
+                // compounds can only match at or below it, and
+                // the anchor itself was just tested.
+                if p == anchor {
+                    break;
+                }
+                cur = parent_element(dom, p);
+            }
+            false
+        }
+        Combinator::NextSibling => match prev_element_sibling(dom, id) {
+            Some(s) => match_compound_from_anchored(dom, s, sel, idx - 1, state, anchor),
+            None => false,
+        },
+        Combinator::SubsequentSibling => {
+            let mut cur = prev_element_sibling(dom, id);
+            while let Some(s) = cur {
+                if match_compound_from_anchored(dom, s, sel, idx - 1, state, anchor) {
+                    return true;
+                }
+                if s == anchor {
+                    break;
+                }
+                cur = prev_element_sibling(dom, s);
+            }
+            false
+        }
+    }
+}
+
+/// Whether `id` could be a `:has()` anchor for `sel` (record
+/// 104): the selector's last compound, minus any `:has()` parts,
+/// matches `id` statically (tag / classes / ids / attributes /
+/// structural pseudos, which are DOM-determined). Dynamic, link
+/// and `:has()` parts cannot rule an anchor out statically, so
+/// they pass here — a `false` is definitive (the anchor cannot
+/// match), a `true` is a maybe, and the caller re-runs the full
+/// matcher. Used by the incremental path to find candidate
+/// anchors above a dirty subtree without running the full
+/// `:has()` matcher on every ancestor.
+pub fn selector_static_anchor_matches(
+    dom: &Dom,
+    id: DomId,
+    sel: &Selector,
+    state: &ElementState,
+) -> bool {
+    let Some(last) = sel.compounds.last() else {
+        return false;
+    };
+    last.parts.iter().all(|part| match part {
+        // `:has()` itself is the part being re-checked — skip it.
+        SimpleSelector::PseudoClass(PseudoClass::Has(_)) => true,
+        // Dynamic and link pseudos depend on state — they cannot
+        // rule an anchor out, so they pass here; the full
+        // matcher decides.
+        SimpleSelector::PseudoClass(
+            PseudoClass::Hover
+            | PseudoClass::Active
+            | PseudoClass::Focus
+            | PseudoClass::FocusVisible
+            | PseudoClass::FocusWithin
+            | PseudoClass::Valid
+            | PseudoClass::Invalid
+            | PseudoClass::Required
+            | PseudoClass::Optional
+            | PseudoClass::Disabled
+            | PseudoClass::Checked
+            | PseudoClass::ReadOnly
+            | PseudoClass::Link
+            | PseudoClass::Visited
+            | PseudoClass::AnyLink,
+        ) => true,
+        _ => match_simple(dom, id, part, state),
+    })
 }
 
 fn match_compound_from(
@@ -10382,20 +10677,24 @@ fn match_pseudo_class(
         PseudoClass::Is(args) | PseudoClass::Where(args) => {
             args.iter().any(|s| selector_matches(dom, id, s, state))
         }
-        // `:has()` is parsed and stored but never matches (the
-        // selector's `has_unimplemented` flag already rejects the
-        // whole selector; this arm is the belt to the braces).
-        PseudoClass::Has(_) => false,
+        // Record 104: `:has(<relative selector>)` — true when
+        // some element in the anchor's relative scope matches the
+        // argument (descendant / child / sibling, per the
+        // argument's leading combinator). The anchor is `id`
+        // itself; the argument's leftmost compound is the implied
+        // subject the parser inserts for a leading combinator.
+        PseudoClass::Has(args) => args.iter().any(|arg| match_has_arg(dom, id, arg, state)),
     }
 }
 
 /// Selector flags for one matched selector (invalidation-map data).
 /// The pseudo-class scan recurses into `:is()` / `:not()` /
-/// `:where()` arguments (Round 1, record 86): the flags gate the
-/// matched-rule cache, and a `:hover` (or `:nth-child`, or
-/// `:visited`) hidden inside an argument changes the match exactly
-/// like a top-level one. `:has()` arguments are skipped — the
-/// selector never matches, so no entry can depend on them.
+/// `:where()` arguments (Round 1, record 86) and into `:has()`
+/// arguments (record 104): the flags gate the matched-rule cache,
+/// and a `:hover` (or `:nth-child`, or `:visited`) hidden inside
+/// an argument changes the match exactly like a top-level one —
+/// `:has(:nth-child)` is structural (never cached),
+/// `:has(:hover)` is dynamic.
 fn flags_for_selector(sel: &Selector) -> SelectorFlags {
     let mut flags = SelectorFlags::default();
     flags_for_selector_into(sel, &mut flags);
@@ -10465,6 +10764,17 @@ fn flags_for_selector_into(sel: &Selector, flags: &mut SelectorFlags) {
                     flags.has_link_pseudo = true;
                 }
                 PseudoClass::Is(args) | PseudoClass::Not(args) | PseudoClass::Where(args) => {
+                    for arg in args {
+                        flags_for_selector_into(arg, flags);
+                    }
+                }
+                // Record 104: recurse into `:has()` arguments —
+                // a `:nth-child` / `:hover` inside one changes
+                // the match exactly like a top-level one, so the
+                // same structural / dynamic flags apply (and the
+                // matched-rule cache stays out for structural
+                // `:has()` rules).
+                PseudoClass::Has(args) => {
                     for arg in args {
                         flags_for_selector_into(arg, flags);
                     }
@@ -10897,6 +11207,25 @@ fn resolve_style(
     let mut custom: HashMap<String, Value> = parent.custom_properties.clone();
     for (_, property, value) in decls.iter() {
         if property.starts_with("--") {
+            // Record 104: CSS-wide keywords on a custom property.
+            // `inherit` / `unset` keep the parent's value (the
+            // map starts as the parent's clone, so skip the
+            // insert); `initial` removes the key (an unset custom
+            // property is the guaranteed-invalid value);
+            // `revert` rolls back to the previous origin layer —
+            // same as `inherit` here, since the map is seeded
+            // from the parent and declarations apply in cascade
+            // order. Custom declarations are stored raw here and
+            // resolved at use time, so the check is on the stored
+            // value itself.
+            if let Value::Keyword(k) = value
+                && matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert")
+            {
+                if k.as_str() == "initial" {
+                    custom.remove(property);
+                }
+                continue;
+            }
             custom.insert(property.clone(), value.clone());
         }
     }
@@ -10927,6 +11256,8 @@ fn resolve_style(
         };
         apply_decl(
             &mut style,
+            parent,
+            &mut custom,
             property,
             &resolved,
             parent_font_size,
@@ -10956,6 +11287,8 @@ fn resolve_style(
         };
         apply_decl(
             &mut style,
+            parent,
+            &mut custom,
             property,
             &resolved,
             parent_font_size,
@@ -10978,6 +11311,8 @@ fn resolve_style(
         };
         apply_decl(
             &mut style,
+            parent,
+            &mut custom,
             property,
             &resolved,
             parent_font_size,
@@ -10985,6 +11320,10 @@ fn resolve_style(
             viewport,
         );
     }
+    // Record 104: `all` inside `apply_decl` may have rewritten
+    // the working custom map (inherit/initial/unset) — re-sync
+    // the stored map before returning.
+    style.custom_properties = custom.clone();
     // `currentColor` post-pass (Stage 15, M7 Phase 1, Rec 6):
     // `fill` / `stroke` may have resolved to `Paint::CurrentColor`
     // in either pass, but `color` applies in cascade order too, so
@@ -11048,7 +11387,7 @@ fn resolve_pseudo_style(
     decls.sort_by_key(|(key, _, _)| *key);
     let mut style = (**element_style).clone();
     reset_non_inherited(&mut style);
-    let custom = element_style.custom_properties.clone();
+    let mut custom = element_style.custom_properties.clone();
     style.custom_properties = custom.clone();
     // Record 92 items 4 + 6 — Pass 0, as in `resolve_style`:
     // `direction` resolves before any logical property, so a
@@ -11060,6 +11399,8 @@ fn resolve_pseudo_style(
         };
         apply_decl(
             &mut style,
+            element_style,
+            &mut custom,
             property,
             &resolved,
             element_style.font_size,
@@ -11082,6 +11423,8 @@ fn resolve_pseudo_style(
             };
             apply_decl(
                 &mut style,
+                element_style,
+                &mut custom,
                 property,
                 &resolved,
                 element_style.font_size,
@@ -11090,6 +11433,9 @@ fn resolve_pseudo_style(
             );
         }
     }
+    // Record 104: `all` inside `apply_decl` may have rewritten
+    // the working custom map — re-sync the stored map.
+    style.custom_properties = custom.clone();
     if style.fill == Paint::CurrentColor {
         style.fill = Paint::Color(style.color);
     }
@@ -11190,6 +11536,33 @@ fn resolve_vars_depth(
                 } else {
                     Value::ColorA(r, g, b, *alpha)
                 }
+            })
+        }
+        // Record 104: `color-mix(in <space>, <color> [<pct>],
+        // <color> [<pct>])` — resolve both colors (each may be a
+        // `var()` or a nested mix), then mix them. An unresolvable
+        // color drops the declaration, like a bare `var()`.
+        // `currentcolor` inside a mix is unresolvable here (the
+        // element's `color` is not known at this point) and also
+        // drops it.
+        Value::ColorMix {
+            space,
+            hue,
+            c1,
+            p1,
+            c2,
+            p2,
+        } => {
+            let a = resolve_vars_depth(c1, custom, depth + 1)
+                .and_then(|v| value_to_rgba(&v))?;
+            let b = resolve_vars_depth(c2, custom, depth + 1)
+                .and_then(|v| value_to_rgba(&v))?;
+            let (pa, pb) = normalize_mix_percentages(*p1, *p2);
+            let (r, g, b, alpha) = mix_colors(*space, *hue, a, b, pa, pb);
+            Some(if alpha >= 1.0 {
+                Value::Color(r, g, b)
+            } else {
+                Value::ColorA(r, g, b, alpha)
             })
         }
         _ => Some(value.clone()),
@@ -11541,14 +11914,454 @@ fn logical_dim_pair(
     }
 }
 
+/// Whether `property` is inherited per CSS (record 104): the
+/// set `unset` consults. Restricted to what [`ComputedStyle`]
+/// models — `font-variant`, `border-collapse` and `cursor` have
+/// no field here and are no-ops in `set_property_from` below.
+fn is_inherited_property(property: &str) -> bool {
+    matches!(
+        property,
+        "font" | "font-size" | "font-family" | "font-weight" | "font-style" | "font-variant"
+            | "line-height" | "color" | "fill" | "stroke" | "stroke-width" | "stop-color"
+            | "text-align" | "white-space" | "direction" | "text-indent" | "letter-spacing"
+            | "word-spacing" | "text-transform" | "visibility" | "list-style-type"
+            | "pointer-events" | "overflow-wrap" | "word-wrap" | "border-collapse" | "cursor"
+    )
+}
+
+/// Copy one property's field(s) from `source` into `style`
+/// (record 104 — the engine of the CSS-wide keywords). Logical
+/// sides/corners resolve against `style.direction`, which Pass 0
+/// has already settled by the time Pass 2 runs. Shorthands copy
+/// their whole component set (`font` = the 5 font longhands,
+/// `flex` = grow/shrink/basis, `background` = color + image +
+/// gradient + size + repeat + position). Properties with no
+/// field here (`font-variant`, `border-collapse`, `cursor`) and
+/// unknown properties are no-ops.
+#[allow(clippy::too_many_lines)]
+fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property: &str) {
+    match property {
+        "display" => style.display = source.display,
+        "width" => style.width = source.width,
+        "height" => style.height = source.height,
+        "min-width" => style.min_width = source.min_width,
+        "max-width" => style.max_width = source.max_width,
+        "min-height" => style.min_height = source.min_height,
+        "max-height" => style.max_height = source.max_height,
+        "top" => style.inset[0] = source.inset[0],
+        "right" => style.inset[1] = source.inset[1],
+        "bottom" => style.inset[2] = source.inset[2],
+        "left" => style.inset[3] = source.inset[3],
+        "inset" => style.inset = source.inset,
+        "direction" => style.direction = source.direction,
+        "text-indent" => style.text_indent = source.text_indent,
+        "margin-inline-start" => {
+            style.margin[inline_start_idx(style.direction)] =
+                source.margin[inline_start_idx(style.direction)];
+        }
+        "margin-inline-end" => {
+            style.margin[inline_end_idx(style.direction)] =
+                source.margin[inline_end_idx(style.direction)];
+        }
+        "margin-block-start" => style.margin[0] = source.margin[0],
+        "margin-block-end" => style.margin[2] = source.margin[2],
+        "margin-inline" => {
+            style.margin[inline_start_idx(style.direction)] =
+                source.margin[inline_start_idx(style.direction)];
+            style.margin[inline_end_idx(style.direction)] =
+                source.margin[inline_end_idx(style.direction)];
+        }
+        "margin-block" => {
+            style.margin[0] = source.margin[0];
+            style.margin[2] = source.margin[2];
+        }
+        "padding-inline-start" => {
+            style.padding[inline_start_idx(style.direction)] =
+                source.padding[inline_start_idx(style.direction)];
+        }
+        "padding-inline-end" => {
+            style.padding[inline_end_idx(style.direction)] =
+                source.padding[inline_end_idx(style.direction)];
+        }
+        "padding-block-start" => style.padding[0] = source.padding[0],
+        "padding-block-end" => style.padding[2] = source.padding[2],
+        "padding-inline" => {
+            style.padding[inline_start_idx(style.direction)] =
+                source.padding[inline_start_idx(style.direction)];
+            style.padding[inline_end_idx(style.direction)] =
+                source.padding[inline_end_idx(style.direction)];
+        }
+        "padding-block" => {
+            style.padding[0] = source.padding[0];
+            style.padding[2] = source.padding[2];
+        }
+        "inset-inline-start" => {
+            style.inset[inline_start_idx(style.direction)] =
+                source.inset[inline_start_idx(style.direction)];
+        }
+        "inset-inline-end" => {
+            style.inset[inline_end_idx(style.direction)] =
+                source.inset[inline_end_idx(style.direction)];
+        }
+        "inset-block-start" => style.inset[0] = source.inset[0],
+        "inset-block-end" => style.inset[2] = source.inset[2],
+        "inset-inline" => {
+            style.inset[inline_start_idx(style.direction)] =
+                source.inset[inline_start_idx(style.direction)];
+            style.inset[inline_end_idx(style.direction)] =
+                source.inset[inline_end_idx(style.direction)];
+        }
+        "inset-block" => {
+            style.inset[0] = source.inset[0];
+            style.inset[2] = source.inset[2];
+        }
+        "margin-top" => style.margin[0] = source.margin[0],
+        "margin-right" => style.margin[1] = source.margin[1],
+        "margin-bottom" => style.margin[2] = source.margin[2],
+        "margin-left" => style.margin[3] = source.margin[3],
+        "margin" => style.margin = source.margin,
+        "padding-top" => style.padding[0] = source.padding[0],
+        "padding-right" => style.padding[1] = source.padding[1],
+        "padding-bottom" => style.padding[2] = source.padding[2],
+        "padding-left" => style.padding[3] = source.padding[3],
+        "padding" => style.padding = source.padding,
+        "font-size" => style.font_size = source.font_size,
+        "font-family" => style.font_family = source.font_family.clone(),
+        "font-weight" => style.bold = source.bold,
+        "font-style" => style.font_style = source.font_style,
+        "line-height" => style.line_height = source.line_height,
+        "font" => {
+            style.font_size = source.font_size;
+            style.font_family = source.font_family.clone();
+            style.bold = source.bold;
+            style.font_style = source.font_style;
+            style.line_height = source.line_height;
+        }
+        "color" => style.color = source.color,
+        "fill" => style.fill = source.fill.clone(),
+        "stroke" => style.stroke = source.stroke.clone(),
+        "stroke-width" => style.stroke_width = source.stroke_width,
+        "stop-color" => style.stop_color = source.stop_color,
+        "background-color" => style.background = source.background,
+        "background" => {
+            style.background = source.background;
+            style.background_image = source.background_image.clone();
+            style.background_gradient = source.background_gradient.clone();
+            style.background_size = source.background_size;
+            style.background_repeat = source.background_repeat;
+            style.background_position = source.background_position;
+        }
+        "background-image" => style.background_image = source.background_image.clone(),
+        "background-size" => style.background_size = source.background_size,
+        "background-repeat" => style.background_repeat = source.background_repeat,
+        "background-position" => style.background_position = source.background_position,
+        "text-align" => style.text_align = source.text_align,
+        "white-space" => style.white_space = source.white_space,
+        "vertical-align" => style.vertical_align = source.vertical_align,
+        "visibility" => style.visibility = source.visibility,
+        "text-overflow" => style.text_overflow = source.text_overflow,
+        "overflow-wrap" | "word-wrap" => style.overflow_wrap = source.overflow_wrap,
+        "list-style-type" => style.list_style_type = source.list_style_type,
+        "content" => style.content = source.content.clone(),
+        "contain" => style.contain_layout = source.contain_layout,
+        "overflow" => {
+            style.overflow_x = source.overflow_x;
+            style.overflow_y = source.overflow_y;
+        }
+        "overflow-x" => style.overflow_x = source.overflow_x,
+        "overflow-y" => style.overflow_y = source.overflow_y,
+        "overscroll-behavior" => {
+            style.overscroll_behavior_x = source.overscroll_behavior_x;
+            style.overscroll_behavior_y = source.overscroll_behavior_y;
+        }
+        "overscroll-behavior-x" => style.overscroll_behavior_x = source.overscroll_behavior_x,
+        "overscroll-behavior-y" => style.overscroll_behavior_y = source.overscroll_behavior_y,
+        "pointer-events" => style.pointer_events = source.pointer_events,
+        "box-sizing" => style.box_sizing = source.box_sizing,
+        "border-radius" => style.border_radius = source.border_radius,
+        "clip-path" => style.clip_path = source.clip_path.clone(),
+        "object-fit" => style.object_fit = source.object_fit,
+        "object-position" => style.object_position = source.object_position,
+        "box-shadow" => style.box_shadow = source.box_shadow.clone(),
+        "border" => style.border = source.border,
+        "border-width" => style.border.widths = source.border.widths,
+        "border-style" => style.border.style = source.border.style,
+        "border-color" => style.border.color = source.border.color,
+        "border-top" | "border-right" | "border-bottom" | "border-left"
+        | "border-inline-start" | "border-inline-end" | "border-block-start"
+        | "border-block-end" => {
+            let side = border_side_idx(property, style.direction);
+            style.border.widths[side] = source.border.widths[side];
+            style.border.style = source.border.style;
+            style.border.color = source.border.color;
+        }
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
+        | "border-inline-start-width" | "border-inline-end-width" | "border-block-start-width"
+        | "border-block-end-width" => {
+            let side = border_side_idx(property, style.direction);
+            style.border.widths[side] = source.border.widths[side];
+        }
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style"
+        | "border-inline-start-style" | "border-inline-end-style" | "border-block-start-style"
+        | "border-block-end-style" => {
+            style.border.style = source.border.style;
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color"
+        | "border-inline-start-color" | "border-inline-end-color" | "border-block-start-color"
+        | "border-block-end-color" => {
+            style.border.color = source.border.color;
+        }
+        "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius"
+        | "border-bottom-left-radius" | "border-start-start-radius" | "border-start-end-radius"
+        | "border-end-start-radius" | "border-end-end-radius" => {
+            // Same corner mapping as the radius arm in
+            // `apply_decl` (logical corners by direction).
+            let ltr = style.direction == Direction::Ltr;
+            let corner = match property {
+                "border-top-left-radius" => 0,
+                "border-top-right-radius" => 1,
+                "border-bottom-right-radius" => 2,
+                "border-bottom-left-radius" => 3,
+                "border-start-start-radius" => {
+                    if ltr {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                "border-start-end-radius" => {
+                    if ltr {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                "border-end-start-radius" => {
+                    if ltr {
+                        3
+                    } else {
+                        2
+                    }
+                }
+                _ => {
+                    if ltr {
+                        2
+                    } else {
+                        3
+                    }
+                }
+            };
+            let zero = BorderRadius {
+                top_left: CssLength::Px(0.0),
+                top_right: CssLength::Px(0.0),
+                bottom_right: CssLength::Px(0.0),
+                bottom_left: CssLength::Px(0.0),
+            };
+            let src = source.border_radius.as_ref().unwrap_or(&zero);
+            let val = match corner {
+                0 => src.top_left,
+                1 => src.top_right,
+                2 => src.bottom_right,
+                _ => src.bottom_left,
+            };
+            let mut radii = style.border_radius.unwrap_or(zero);
+            match corner {
+                0 => radii.top_left = val,
+                1 => radii.top_right = val,
+                2 => radii.bottom_right = val,
+                _ => radii.bottom_left = val,
+            }
+            style.border_radius = Some(radii);
+        }
+        "letter-spacing" => style.letter_spacing = source.letter_spacing,
+        "word-spacing" => style.word_spacing = source.word_spacing,
+        "text-transform" => style.text_transform = source.text_transform,
+        "flex-direction" => style.flex_direction = source.flex_direction,
+        "flex-wrap" => style.flex_wrap = source.flex_wrap,
+        "flex-grow" => style.flex_grow = source.flex_grow,
+        "flex-shrink" => style.flex_shrink = source.flex_shrink,
+        "flex-basis" => style.flex_basis = source.flex_basis,
+        "flex" => {
+            style.flex_grow = source.flex_grow;
+            style.flex_shrink = source.flex_shrink;
+            style.flex_basis = source.flex_basis;
+        }
+        "align-content" => style.align_content = source.align_content,
+        "align-items" => style.align_items = source.align_items,
+        "align-self" => style.align_self = source.align_self,
+        "justify-content" => style.justify_content = source.justify_content,
+        "justify-items" => style.justify_items = source.justify_items,
+        "justify-self" => style.justify_self = source.justify_self,
+        "place-content" => {
+            style.align_content = source.align_content;
+            style.justify_content = source.justify_content;
+        }
+        "place-items" => {
+            style.align_items = source.align_items;
+            style.justify_items = source.justify_items;
+        }
+        "place-self" => {
+            style.align_self = source.align_self;
+            style.justify_self = source.justify_self;
+        }
+        "order" => style.order = source.order,
+        "float" => style.float = source.float,
+        "clear" => style.clear = source.clear,
+        "grid-template-columns" => style.grid_template_columns = source.grid_template_columns.clone(),
+        "grid-template-rows" => style.grid_template_rows = source.grid_template_rows.clone(),
+        "grid-auto-rows" => style.grid_auto_rows = source.grid_auto_rows.clone(),
+        "grid-auto-columns" => style.grid_auto_columns = source.grid_auto_columns.clone(),
+        "grid-template-areas" => style.grid_template_areas = source.grid_template_areas.clone(),
+        "grid-area" => style.grid_area = source.grid_area.clone(),
+        "grid-column" => style.grid_column = source.grid_column,
+        "grid-row" => style.grid_row = source.grid_row,
+        "grid-column-start" => style.grid_column.0 = source.grid_column.0,
+        "grid-column-end" => style.grid_column.1 = source.grid_column.1,
+        "grid-row-start" => style.grid_row.0 = source.grid_row.0,
+        "grid-row-end" => style.grid_row.1 = source.grid_row.1,
+        "grid-auto-flow" => style.grid_auto_flow = source.grid_auto_flow,
+        "gap" | "grid-gap" => {
+            style.grid_gap = source.grid_gap;
+            style.column_gap = source.column_gap;
+        }
+        "row-gap" => style.grid_gap.0 = source.grid_gap.0,
+        "column-gap" => {
+            style.grid_gap.1 = source.grid_gap.1;
+            style.column_gap = source.column_gap;
+        }
+        "aspect-ratio" => style.aspect_ratio = source.aspect_ratio,
+        "break-inside" => style.break_inside = source.break_inside,
+        "column-count" => style.column_count = source.column_count,
+        "column-width" => style.column_width = source.column_width,
+        "columns" => {
+            style.column_count = source.column_count;
+            style.column_width = source.column_width;
+        }
+        "line-clamp" | "-webkit-line-clamp" => style.line_clamp = source.line_clamp,
+        "z-index" => style.z_index = source.z_index,
+        "opacity" => style.opacity = source.opacity,
+        "transform" => style.transform = source.transform.clone(),
+        "transform-origin" => style.transform_origin = source.transform_origin,
+        "transform-box" => style.transform_box = source.transform_box,
+        "will-change" => style.will_change_transform = source.will_change_transform,
+        // Transitions / animations are stored as whole lists:
+        // a css-wide keyword on one longhand copies the list.
+        "transition" | "transition-property" | "transition-duration"
+        | "transition-timing-function" | "transition-delay" => {
+            style.transitions = source.transitions.clone();
+        }
+        "animation" | "animation-name" | "animation-duration" | "animation-timing-function"
+        | "animation-delay" | "animation-iteration-count" | "animation-direction"
+        | "animation-fill-mode" | "animation-play-state" => {
+            style.animations = source.animations.clone();
+        }
+        // Unmodelled (`font-variant`, `border-collapse`,
+        // `cursor`) and unknown properties: no-op.
+        _ => {}
+    }
+}
+
+/// Apply a CSS-wide keyword (`inherit` / `initial` / `unset`;
+/// `revert` never reaches here — the caller skips the
+/// declaration) for one property (record 104). `unset` behaves
+/// as `inherit` for inherited properties and `initial` otherwise
+/// (CSS Cascade 4). `all` resets every property at once, and the
+/// working custom-property map with it (custom properties are
+/// inherited, so `all: inherit` / `all: unset` take the parent's
+/// map and `all: initial` clears it).
+fn apply_css_wide(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    custom: &mut HashMap<String, Value>,
+    property: &str,
+    keyword: &str,
+) {
+    if property == "all" {
+        match keyword {
+            "inherit" => {
+                *style = parent.clone();
+                *custom = parent.custom_properties.clone();
+            }
+            "initial" => {
+                *style = ComputedStyle::initial();
+                *custom = HashMap::new();
+            }
+            _ => {
+                // `unset`: inherited from the parent, the rest initial.
+                *style = parent.clone();
+                reset_non_inherited(style);
+                // `reset_non_inherited` leaves a few non-inherited
+                // fields at the parent's value (they leak from the
+                // parent in the normal path too — pre-existing);
+                // `all: unset` is spec-explicit, so reset them here.
+                let init = ComputedStyle::initial();
+                style.background_image = init.background_image;
+                style.background_gradient = init.background_gradient;
+                style.background_size = init.background_size;
+                style.background_repeat = init.background_repeat;
+                style.background_position = init.background_position;
+                style.overscroll_behavior_x = init.overscroll_behavior_x;
+                style.overscroll_behavior_y = init.overscroll_behavior_y;
+                style.contain_layout = init.contain_layout;
+                *custom = parent.custom_properties.clone();
+            }
+        }
+        return;
+    }
+    match keyword {
+        "inherit" => set_property_from(style, parent, property),
+        "initial" => {
+            let init = ComputedStyle::initial();
+            set_property_from(style, &init, property);
+        }
+        _ => {
+            if is_inherited_property(property) {
+                set_property_from(style, parent, property);
+            } else {
+                let init = ComputedStyle::initial();
+                set_property_from(style, &init, property);
+            }
+        }
+    }
+}
+
+/// Apply one declaration to a computed style (record 104: the
+/// `parent` + `custom` parameters serve the CSS-wide keywords —
+/// `inherit` / `initial` / `unset` copy from the parent or the
+/// initial style, and `all` rewrites the working custom map.
+/// Eight parameters trips `too_many_arguments`; a context struct
+/// refactor is out of scope for this round).
+#[allow(clippy::too_many_arguments)]
 fn apply_decl(
     style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    custom: &mut HashMap<String, Value>,
     property: &str,
     value: &Value,
     parent_font_size: f32,
     root_font_size: f32,
     viewport: (f32, f32),
 ) {
+    // Record 104: CSS-wide keywords (`inherit` / `initial` /
+    // `unset` / `revert`) on any property. `revert` rolls back to
+    // the previous origin layer — declarations apply in ascending
+    // `CascadeKey` order, so the current value IS the lower-layer
+    // value and skipping the declaration is exactly right. The
+    // interception runs after `resolve_vars`, so a `var()` fallback
+    // holding a css-wide keyword (`var(--x, inherit)`) is handled
+    // for free. NOTE: this also intercepts the `flex` shorthand's
+    // own `"initial"` keyword (`flex: initial` = `0 1 auto`) —
+    // the css-wide reading wins, which coincides: `flex: initial`
+    // as a css-wide keyword resets grow/shrink/basis to their
+    // initial values, which ARE `0 1 auto`.
+    if let Value::Keyword(k) = value
+        && matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert")
+    {
+        if k.as_str() != "revert" {
+            apply_css_wide(style, parent, custom, property, k);
+        }
+        return;
+    }
     match property {
         "display" => {
             if let Value::Keyword(k) = value {
@@ -12136,9 +12949,24 @@ fn apply_decl(
                     "middle" => VerticalAlign::Middle,
                     "bottom" => VerticalAlign::Bottom,
                     "text-bottom" => VerticalAlign::TextBottom,
-                    // Lengths / percentages are not modelled: they
-                    // fall back to the initial `baseline`.
                     _ => VerticalAlign::Baseline,
+                };
+            } else if let Some(dim) = dim_value(value, style.font_size, root_font_size, viewport) {
+                // Lengths / percentages (Record 109): a positive
+                // length raises the box; a percentage is of the
+                // line height and resolves at use time.
+                style.vertical_align = match dim {
+                    Dim::Px(v) => VerticalAlign::Length(v),
+                    Dim::Pct(f) => VerticalAlign::Percentage(f),
+                    Dim::Vh(v) => {
+                        VerticalAlign::Length(v / 100.0 * viewport.1)
+                    }
+                    Dim::Vw(v) => {
+                        VerticalAlign::Length(v / 100.0 * viewport.0)
+                    }
+                    Dim::MinContent | Dim::MaxContent | Dim::FitContent => {
+                        VerticalAlign::Baseline
+                    }
                 };
             }
         }
@@ -12248,18 +13076,30 @@ fn apply_decl(
                     style.overflow_x = o;
                     style.overflow_y = o;
                 }
+            else if let Value::Raw(raw) = value {
+                // Two-value shorthand (`overflow: hidden auto`):
+                // first is x, second (if present) is y.
+                let mut parts = raw.split_whitespace().filter_map(overflow_kind);
+                if let Some(x) = parts.next() {
+                    style.overflow_x = x;
+                    style.overflow_y = parts.next().unwrap_or(x);
+                }
+            }
+            fix_overflow_computed(style);
         }
         "overflow-x" => {
             if let Value::Keyword(k) = value
                 && let Some(o) = overflow_kind(k) {
                     style.overflow_x = o;
                 }
+            fix_overflow_computed(style);
         }
         "overflow-y" => {
             if let Value::Keyword(k) = value
                 && let Some(o) = overflow_kind(k) {
                     style.overflow_y = o;
                 }
+            fix_overflow_computed(style);
         }
         "overscroll-behavior" => {
             if let Value::Keyword(k) = value
@@ -13618,6 +14458,28 @@ fn overflow_kind(k: &str) -> Option<OverflowKind> {
     })
 }
 
+/// CSS Overflow 3 §2.2, computed values: a `visible` axis paired
+/// with a non-`visible` axis cannot stay `visible` — it computes
+/// to `auto`, except against `clip`, where it computes to `clip`.
+/// (Record 109: the rule was missing entirely, so
+/// `overflow-x: hidden; overflow-y: visible` left the box
+/// non-scrolling on y while every browser scrolls it.)
+fn fix_overflow_computed(style: &mut ComputedStyle) {
+    let fix = |vis: OverflowKind, other: OverflowKind| -> OverflowKind {
+        if vis == OverflowKind::Visible {
+            match other {
+                OverflowKind::Visible => OverflowKind::Visible,
+                OverflowKind::Clip => OverflowKind::Clip,
+                _ => OverflowKind::Auto,
+            }
+        } else {
+            vis
+        }
+    };
+    style.overflow_x = fix(style.overflow_x, style.overflow_y);
+    style.overflow_y = fix(style.overflow_y, style.overflow_x);
+}
+
 /// `overscroll-behavior` keyword to value (Stage 8 Rec 9). The
 /// two-value form (`overscroll-behavior: contain auto`) is not
 /// parsed — the shorthand takes one keyword for both axes.
@@ -14539,10 +15401,18 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
         }
         None => LengthPercentageAuto::auto(),
     };
-    s.inset.top = inset(style.inset[0]);
-    s.inset.right = inset(style.inset[1]);
-    s.inset.bottom = inset(style.inset[2]);
-    s.inset.left = inset(style.inset[3]);
+    // Record 109: a sticky box's insets do NOT shift its flow
+    // position — they only constrain where it sticks
+    // (`sticky_offsets_for` reads them from the computed style,
+    // which keeps them). Taffy has no sticky, so the box lays
+    // out as relative — and relative insets DO shift the box,
+    // which put a `top: 10px` sticky header 10px down in flow.
+    // Zero the taffy insets for sticky boxes.
+    let sticky = style.position == PositionKind::Sticky;
+    s.inset.top = if sticky { LengthPercentageAuto::auto() } else { inset(style.inset[0]) };
+    s.inset.right = if sticky { LengthPercentageAuto::auto() } else { inset(style.inset[1]) };
+    s.inset.bottom = if sticky { LengthPercentageAuto::auto() } else { inset(style.inset[2]) };
+    s.inset.left = if sticky { LengthPercentageAuto::auto() } else { inset(style.inset[3]) };
     // M6 Phase 1 (report §4 sharpest trap): taffy 0.15 cannot
     // override `is_containing_block`, so a transformed element
     // does NOT become a containing block for absolutely-positioned
@@ -15644,6 +16514,10 @@ mod tests {
         let mut found_end_end_radius_var = false;
         let mut found_letter_spacing_zero = false;
         let mut found_text_transform_lowercase = false;
+        // Record 104: a real `color-mix()` border longhand and a
+        // real css-wide border longhand, both typed now.
+        let mut found_color_mix_border = false;
+        let mut found_unset_border = false;
         for rule in &sheet.rules {
             for d in &rule.declarations {
                 let p = d.property.as_str();
@@ -15723,6 +16597,18 @@ mod tests {
                     ("text-transform", Value::Keyword(k)) if k == "lowercase" => {
                         found_text_transform_lowercase = true
                     }
+                    // Record 104: `.x1nm1xiu` tints `--base-blue`
+                    // 30% over transparent; `.x12ws5rt` is
+                    // `border-inline-start-color: unset` — both
+                    // typed now, not `Raw`.
+                    ("border-inline-start-color", Value::ColorMix { .. }) => {
+                        found_color_mix_border = true
+                    }
+                    ("border-inline-start-color", Value::Keyword(k))
+                        if k == "unset" =>
+                    {
+                        found_unset_border = true
+                    }
                     _ => {}
                 }
             }
@@ -15740,6 +16626,18 @@ mod tests {
         assert!(
             raw_longhands < 100,
             "Raw residual is only the known shapes, got {raw_longhands}"
+        );
+        // Record 104: the css-wide and color-mix border longhands
+        // are typed now — neither residual may remain.
+        assert_eq!(raw_css_wide, 0, "css-wide border longhands are typed now");
+        assert_eq!(raw_color_mix, 0, "color-mix border longhands are typed now");
+        assert!(
+            found_color_mix_border,
+            ".x1nm1xiu border-inline-start-color:color-mix(...)"
+        );
+        assert!(
+            found_unset_border,
+            ".x12ws5rt border-inline-start-color:unset"
         );
         assert!(found_top_color_var, ".x10t1j1p border-top-color:var(--primary-text)");
         assert!(
@@ -15774,6 +16672,346 @@ mod tests {
             .find(|s| s.word_spacing == -4.0)
             .expect("fieldset computes word-spacing -4px");
         assert_eq!(fs.word_spacing, -4.0);
+    }
+
+    #[test]
+    fn record104_color_mix_cascade() {
+        // Real Facebook rules, driven through the cascade (the
+        // vars live in another sheet on the real page, so the test
+        // defines them): `.x13m1crj` tints `--positive` 20% over
+        // transparent; `.x1nm1xiu` tints `--base-blue` 30% into a
+        // border color. Before this round both fell to `Raw` and
+        // the properties kept their inherited / initial values.
+        let styles = styles_for(
+            r#"<div class="x13m1crj"></div><div class="x1nm1xiu"></div><p class="mix"></p>"#,
+            ":root { --positive: #31a24c; --base-blue: #0064d1; } \
+             .x13m1crj { background-color: color-mix(in srgb, var(--positive) 20%, transparent); } \
+             .x1nm1xiu { border-inline-start-color: color-mix(in srgb, var(--base-blue) 30%, transparent); } \
+             .mix { color: color-mix(in srgb, red, blue); }",
+            (1024.0, 768.0),
+        );
+        // `--positive` #31a24c = (49, 162, 76); 20% over
+        // transparent keeps the colour (alpha is dropped by the
+        // background arm — M1 paint has no alpha channel).
+        assert!(
+            styles.values().any(|s| s.background == Some([49, 162, 76])),
+            "fb tint resolves to the positive green"
+        );
+        // The border slot keeps alpha: 30% of #0064d1.
+        assert!(
+            styles
+                .values()
+                .any(|s| s.border.color == Some((0, 100, 209, 0.3))),
+            "fb border tint resolves to 30% base-blue, got {:?}",
+            styles.values().map(|s| s.border.color).collect::<Vec<_>>()
+        );
+        // Opaque 50/50 red+blue is purple.
+        assert!(
+            styles.values().any(|s| s.color == [128, 0, 128]),
+            "opaque mix is purple"
+        );
+        // An unresolvable color drops the declaration (like a bare
+        // `var()`): no element gets the --missing tint.
+        let styles = styles_for(
+            r#"<div class="gone"></div>"#,
+            ".gone { background-color: color-mix(in srgb, var(--missing) 20%, transparent); }",
+            (1024.0, 768.0),
+        );
+        assert!(
+            styles.values().all(|s| s.background.is_none()),
+            "unresolvable color-mix drops the declaration"
+        );
+    }
+
+    #[test]
+    fn record104_css_wide_keywords() {
+        // `inherit` copies the parent, `initial` resets,
+        // `unset` is inherit-or-initial per property, `revert`
+        // rolls back to the previous layer (skips the
+        // declaration).
+        let dom = parse_html(
+            r#"<div class="parent"><div class="child"></div><div class="reset"></div><div class="revert"></div><div class="flexchild"></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".parent { color: #ff0000; font-size: 20px; width: 200px; direction: rtl; display: flex; } \
+             .child { color: inherit; font-size: inherit; width: inherit; direction: inherit; margin-bottom: unset; border-top-color: unset; } \
+             .reset { color: initial; font-size: initial; width: initial; display: initial; } \
+             .revert { color: revert; } \
+             .parent .flexchild { display: inherit; }",
+        );
+        let ua = Stylesheet::ua();
+        let styles = resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (1024.0, 768.0),
+            &ElementState::default(),
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0;
+        let init = ComputedStyle::initial();
+        let child = &styles[&find_by_class_from_root(&dom, "child")];
+        assert_eq!(child.color, [255, 0, 0], "color: inherit");
+        assert_eq!(child.font_size, 20.0, "font-size: inherit");
+        assert_eq!(child.width, Some(Dim::Px(200.0)), "width: inherit");
+        assert_eq!(child.direction, Direction::Rtl, "direction: inherit");
+        assert_eq!(
+            child.margin[2], init.margin[2],
+            "margin-bottom: unset (non-inherited) resets"
+        );
+        assert_eq!(
+            child.border.color, init.border.color,
+            "border-top-color: unset (non-inherited) resets"
+        );
+        let reset = &styles[&find_by_class_from_root(&dom, "reset")];
+        assert_eq!(reset.color, init.color, "color: initial");
+        assert_eq!(reset.font_size, init.font_size, "font-size: initial");
+        assert_eq!(reset.width, None, "width: initial");
+        assert_eq!(reset.display, init.display, "display: initial");
+        // `revert` skips the declaration: the inherited red stays.
+        assert_eq!(
+            styles[&find_by_class_from_root(&dom, "revert")].color,
+            [255, 0, 0],
+            "color: revert keeps the inherited red"
+        );
+        // `display: inherit` from a flex parent.
+        assert_eq!(
+            styles[&find_by_class_from_root(&dom, "flexchild")].display,
+            DisplayKind::Flex,
+            "display: inherit copies the flex parent"
+        );
+    }
+
+    #[test]
+    fn record104_css_wide_custom_and_all() {
+        // Custom properties: `--x: inherit` keeps the parent's
+        // value, `--x: initial` removes it (the `var()` then
+        // fails and the declaration drops). `all: unset` inherits
+        // the inherited properties and resets the rest. `font:
+        // inherit` takes the 5 font longhands. A `var()` fallback
+        // holding `inherit` works too (the interception runs after
+        // `resolve_vars`).
+        let dom = parse_html(
+            r#"<div class="parent"><div class="keep"></div><div class="drop"></div><div class="all"></div><div class="font"></div><div class="fb"></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".parent { --x: 5px; --y: 7px; color: #ff0000; font-size: 20px; width: 200px; } \
+             .keep { --x: inherit; width: var(--x); } \
+             .drop { --y: initial; height: var(--y); } \
+             .all { all: unset; } \
+             .font { font: inherit; } \
+             .fb { color: var(--missing, inherit); }",
+        );
+        let ua = Stylesheet::ua();
+        let styles = resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (1024.0, 768.0),
+            &ElementState::default(),
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0;
+        assert_eq!(
+            styles[&find_by_class_from_root(&dom, "keep")].width,
+            Some(Dim::Px(5.0)),
+            "--x: inherit keeps the parent's 5px"
+        );
+        assert_eq!(
+            styles[&find_by_class_from_root(&dom, "drop")].height,
+            None,
+            "--y: initial removes the key, so var(--y) drops the declaration"
+        );
+        let all = &styles[&find_by_class_from_root(&dom, "all")];
+        assert_eq!(all.color, [255, 0, 0], "all: unset inherits color");
+        assert_eq!(all.width, None, "all: unset resets width");
+        assert_eq!(all.font_size, 20.0, "all: unset inherits font-size");
+        assert_eq!(
+            styles[&find_by_class_from_root(&dom, "font")].font_size,
+            20.0,
+            "font: inherit takes the parent's font-size"
+        );
+        assert_eq!(
+            styles[&find_by_class_from_root(&dom, "fb")].color,
+            [255, 0, 0],
+            "var(--missing, inherit) falls back to inherit"
+        );
+    }
+
+    /// Find an element by class (walk from the document root).
+    /// Record 104 helper — the module already has a `find_by_class`
+    /// taking an explicit root (used by the older tests).
+    fn find_by_class_from_root(dom: &Dom, class: &str) -> DomId {
+        let mut stack = vec![dom.root().unwrap()];
+        while let Some(id) = stack.pop() {
+            if dom
+                .attr(id, "class")
+                .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+            {
+                return id;
+            }
+            stack.extend(dom.children(id).iter().copied());
+        }
+        panic!("no .{class}");
+    }
+
+    #[test]
+    fn record104_has_matching() {
+        // Real forms: Facebook `:has(>span:only-child:empty)` and
+        // Apple `:has(:nth-child(2))`, plus descendant / child /
+        // sibling relations and a nested `:has()`.
+        let dom = parse_html(
+            r#"<div class="a"><img></div><div class="b"><span></span></div><ul><li><span class="active"></span></li><li></li></ul><div class="c"></div><p></p><div class="g"></div><span></span><p></p><div class="d"><span></span><span></span></div><div class="e"><span></span></div><div class="f"><span></span><span></span></div><div class="h"><span></span></div><div class="outer"><div class="inner"><img></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".a:has(> img) { color: #ff0000; } \
+             .b:has(img) { color: #00ff00; } \
+             li:has(.active) { color: #0000ff; } \
+             .c:has(+ p) { color: #ff00ff; } \
+             .g:has(~ p) { color: #ff8000; } \
+             .g:has(+ p) { color: #800080; } \
+             .d:has(:nth-child(2)) { color: #00ffff; } \
+             .e:has(> span:only-child:empty) { color: #ffff00; } \
+             .f:has(> span:only-child:empty) { color: #008000; } \
+             .h:has(*) { color: #000080; } \
+             .outer:has(div:has(> img)) { color: #800000; }",
+        );
+        let ua = Stylesheet::ua();
+        let styles = resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (1024.0, 768.0),
+            &ElementState::default(),
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0;
+        let color_of = |class: &str| styles[&find_by_class_from_root(&dom, class)].color;
+        assert_eq!(color_of("a"), [255, 0, 0], ".a:has(> img)");
+        // `.b` has a span, no img: the rule must NOT apply.
+        assert!(
+            styles.values().all(|s| s.color != [0, 255, 0]),
+            ".b:has(img) must not match without an img"
+        );
+        let li = find_by_class_from_root(&dom, "active");
+        let li_parent = dom.get(li).and_then(|n| n.parent).unwrap();
+        assert_eq!(
+            styles[&li_parent].color,
+            [0, 0, 255],
+            "li:has(.active)"
+        );
+        assert_eq!(color_of("c"), [255, 0, 255], ".c:has(+ p)");
+        assert_eq!(color_of("g"), [255, 128, 0], ".g:has(~ p)");
+        assert!(
+            styles.values().all(|s| s.color != [128, 0, 128]),
+            ".g:has(+ p) must not match across the span"
+        );
+        assert_eq!(color_of("d"), [0, 255, 255], ".d:has(:nth-child(2))");
+        assert_eq!(color_of("e"), [255, 255, 0], ".e:has(> span:only-child:empty)");
+        assert!(
+            styles.values().all(|s| s.color != [0, 128, 0]),
+            ".f:has(> span:only-child:empty) must not match two spans"
+        );
+        assert_eq!(color_of("h"), [0, 0, 128], ".h:has(*)");
+        assert_eq!(
+            color_of("outer"),
+            [128, 0, 0],
+            ".outer:has(div:has(> img)) nests"
+        );
+    }
+
+    #[test]
+    fn record104_has_focus_visible_arg() {
+        // Facebook's `:has(:focus-visible)` form: the anchor
+        // matches when a descendant holds focus (focus-visible
+        // reads the same state set as focus here).
+        let dom = parse_html(r#"<div class="wrap"><input></div><div class="plain"><input></div>"#);
+        let wrap = find_by_class_from_root(&dom, "wrap");
+        let input = dom
+            .children(wrap)
+            .iter()
+            .copied()
+            .find(|&c| dom.tag(c) == Some("input"))
+            .unwrap();
+        let mut state = ElementState::default();
+        state.focus.insert(input);
+        let sheet = Stylesheet::parse(".wrap:has(:focus-visible) { color: #ff0000; }");
+        let ua = Stylesheet::ua();
+        let styles = resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (1024.0, 768.0),
+            &state,
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0;
+        assert_eq!(
+            styles[&wrap].color,
+            [255, 0, 0],
+            ".wrap:has(:focus-visible) matches a focused descendant"
+        );
+        let plain = find_by_class_from_root(&dom, "plain");
+        assert_eq!(
+            styles[&plain].color,
+            ComputedStyle::initial().color,
+            "the unfocused wrap does not match"
+        );
+    }
+
+    #[test]
+    fn record104_has_apple_rule() {
+        // Real Apple rule (28 `:has(` uses in the mirrored
+        // apple.com CSS): a tile headline whose only child is a
+        // visually-hidden span gets a fixed height. The second
+        // headline has two children, so `:only-child` fails and
+        // the rule must not apply.
+        let dom = parse_html(
+            r#"<div class="tile-headline"><span class="visuallyhidden">x</span></div><div class="tile-headline"><span class="visuallyhidden">x</span><span>y</span></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".tile-headline:has(.visuallyhidden:only-child), .tile-subhead:has(.visuallyhidden:only-child) { height: 49px; }",
+        );
+        let ua = Stylesheet::ua();
+        let styles = resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (1024.0, 768.0),
+            &ElementState::default(),
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0;
+        // The two headlines are body's two div children, in order.
+        let body = find_by_class_from_root(&dom, "tile-headline");
+        let parent = dom.get(body).and_then(|n| n.parent).unwrap();
+        let headlines: Vec<DomId> = dom
+            .children(parent)
+            .iter()
+            .copied()
+            .filter(|&c| dom.tag(c) == Some("div"))
+            .collect();
+        assert_eq!(headlines.len(), 2);
+        let (first, second) = (headlines[0], headlines[1]);
+        assert_eq!(
+            styles[&first].height,
+            Some(Dim::Px(49.0)),
+            "apple :has(.visuallyhidden:only-child) matches"
+        );
+        assert_eq!(
+            styles[&second].height, None,
+            "two children: :only-child fails, no match"
+        );
     }
 
     #[test]
@@ -18435,6 +19673,7 @@ mod tests {
                 color: [0, 0, 0],
                 bold: false,
                 dom: None,
+                vertical_align: VerticalAlign::Baseline,
             }],
             font_size: 16.0,
             line_height: 19.2,
@@ -21803,4 +23042,312 @@ mod tests {
         let hit = tree.hit_test(10.0, 10.0);
         assert_ne!(hit, Some(hid), "hidden box is not the hit: {hit:?}");
     }
+
+    // Record 109 audit probes: layout candidates the record-99
+    // audit did not probe, ranked by real-bytes usage in the
+    // archived mirrors (transform 1535, overflow ~180, z-index
+    // 178, vertical-align ~50, sticky 18, fixed 20,
+    // column-rule 0). Each drives one candidate through parse
+    // -> cascade -> taffy and asserts the geometry a browser
+    // would produce. Probes that fail name the round's work;
+    // probes that pass stay as regression tests.
+
+    #[test]
+    fn record109_audit_overflow_mixed_axes_visible_becomes_auto() {
+        // CSS Overflow 3 §2.2: when one axis is not `visible`,
+        // the other axis's computed value becomes `auto` if it
+        // was `visible` — so `overflow-x: hidden;
+        // overflow-y: visible` scrolls vertically.
+        let dom = parse_html(r#"<div class="box"><div class="tall">x</div></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .box { width: 200px; height: 100px; overflow-x: hidden; overflow-y: visible; } \
+             .tall { height: 300px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let bx = record98_at(&tree, &dom, root, "box");
+        assert_eq!(
+            bx.style.overflow_y,
+            OverflowKind::Auto,
+            "overflow-y computes to auto, got {:?}",
+            bx.style.overflow_y
+        );
+        let box_id = bx.dom.unwrap();
+        assert_eq!(
+            tree.scrollable_size(box_id),
+            Some((0.0, 200.0)),
+            "box scrolls vertically by its 300px content minus 100px height"
+        );
+    }
+
+    #[test]
+    fn record109_audit_overflow_mixed_axes_reverse() {
+        // Same rule, other axis: `overflow-x: visible;
+        // overflow-y: hidden` scrolls horizontally.
+        let dom = parse_html(r#"<div class="box"><div class="wide">x</div></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .box { width: 200px; height: 100px; overflow-x: visible; overflow-y: hidden; } \
+             .wide { width: 400px; height: 10px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let bx = record98_at(&tree, &dom, root, "box");
+        assert_eq!(
+            bx.style.overflow_x,
+            OverflowKind::Auto,
+            "overflow-x computes to auto, got {:?}",
+            bx.style.overflow_x
+        );
+        let box_id = bx.dom.unwrap();
+        assert_eq!(
+            tree.scrollable_size(box_id),
+            Some((200.0, 0.0)),
+            "box scrolls horizontally by its 400px content minus 200px width"
+        );
+    }
+
+    #[test]
+    fn dbg109_va_length() {
+        let html = r#"<p class="t">text <img class="ic"> more</p>"#;
+        let tree = LayoutTree::build(
+            &parse_html(html),
+            &Stylesheet::parse(".ic { width: 40px; height: 40px; vertical-align: -2px; }"),
+            800.0,
+            600.0,
+            Theme::Light,
+        )
+        .expect("layout builds");
+        let dom = parse_html(html);
+        let root = dom.root().unwrap();
+        let ic = find_by_class(&dom, root, "ic").unwrap();
+        for (i, b) in tree.boxes.iter().enumerate() {
+            if b.dom == Some(ic) {
+                eprintln!("box {i}: y={} h={} va={:?}", b.y, b.height, b.style.vertical_align);
+            }
+        }
+        for (i, b) in tree.boxes.iter().enumerate() {
+            if let Some(text) = &b.text {
+                eprintln!("leaf {i}: atomics={:?}", text.atomics.iter().map(|a| (a.dom, a.vertical_align)).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn record109_audit_vertical_align_length_atomic() {
+        // `vertical-align: -2px` lowers an inline replaced
+        // element 2px below its baseline-aligned position
+        // (a positive length raises it).
+        // CORRECTION (Record 109 fix): the audit as written used
+        // a 40px image, and a 40px image DETERMINES the line
+        // height — the line box top is the topmost box top
+        // (CSS Inline Layout 3 §2 / CSS2.1 §10.8), so the
+        // image's top IS the line top and its absolute y cannot
+        // move: the shift shows in the line height instead
+        // (probe: leaf h 45 -> 43, img y 16 -> 16, the extent
+        // math in `atomic_vertical_extent` already working).
+        // A 10px image leaves the strut in charge of the line,
+        // so the same assertion measures what it claims: the
+        // image drops 2px against a fixed baseline.
+        let html = r#"<p class="t">text <img class="ic"> more</p>"#;
+        let base = LayoutTree::build(
+            &parse_html(html),
+            &Stylesheet::parse(".ic { width: 10px; height: 10px; }"),
+            800.0,
+            600.0,
+            Theme::Light,
+        )
+        .expect("layout builds");
+        let len = LayoutTree::build(
+            &parse_html(html),
+            &Stylesheet::parse(".ic { width: 10px; height: 10px; vertical-align: -2px; }"),
+            800.0,
+            600.0,
+            Theme::Light,
+        )
+        .expect("layout builds");
+        let img_y = |tree: &LayoutTree, dom: &Dom| {
+            let root = dom.root().unwrap();
+            let ic = find_by_class(dom, root, "ic").unwrap();
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(ic))
+                .unwrap()
+                .y
+        };
+        let dom_base = parse_html(html);
+        let dom_len = parse_html(html);
+        let (y_base, y_len) = (img_y(&base, &dom_base), img_y(&len, &dom_len));
+        assert!(
+            (y_len - y_base - 2.0).abs() < 0.5,
+            "length -2px lowers the image 2px: base y {y_base}, length y {y_len}"
+        );
+    }
+
+    #[test]
+    fn record109_audit_vertical_align_sub_text() {
+        // `vertical-align: sub` on inline text shifts that
+        // run's glyphs below the line baseline (super shifts
+        // them above). Text runs share one buffer baseline
+        // today, so the span's glyphs sit on the baseline.
+        let dom = parse_html(r#"<p class="t">base <span class="s">sub</span> end</p>"#);
+        let sheet = Stylesheet::parse(".s { vertical-align: sub; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let span = find_by_class(&dom, root, "s").unwrap();
+        let leaf = tree.boxes.iter().find(|b| b.text.is_some()).unwrap();
+        let base_y = leaf
+            .glyphs
+            .iter()
+            .find(|g| g.dom.is_none())
+            .map(|g| g.y)
+            .expect("base glyphs exist");
+        let sub_y = leaf
+            .glyphs
+            .iter()
+            .find(|g| g.dom == Some(span))
+            .map(|g| g.y)
+            .expect("span glyphs exist");
+        assert!(
+            sub_y > base_y,
+            "sub glyphs sit below the baseline: base y {base_y}, sub y {sub_y}"
+        );
+    }
+
+    #[test]
+    fn record109_audit_sticky_top_ten_sticks() {
+        // Two sticky truths, both easy to get backwards:
+        // (a) a sticky box's insets do NOT shift its flow
+        // position — they only constrain where it sticks.
+        // Taffy has no sticky, so the box lays out as
+        // relative, and relative insets DO shift the box: a
+        // mid-page `top: 10px` sticky header used to render
+        // 10px below its flow position at rest. (Record 109:
+        // the taffy insets are zeroed for sticky boxes;
+        // `sticky_offsets_for` still reads the real insets
+        // from the computed style.)
+        // (b) a sticky box whose flow position is already
+        // above its stick line starts stuck: `top: 10px` at
+        // flow y=0 renders at y=10 even at scroll 0 (spec /
+        // Gecko / WebKit — "Should the StickyPosition apply
+        // if the static StickyBox.top is already above
+        // initially? Yes").
+        let dom = parse_html(
+            r#"<div class="spacer"></div><nav class="nav">Nav</nav><div class="tall"></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .spacer { height: 200px; } \
+             .nav { position: sticky; top: 10px; height: 40px; } \
+             .tall { height: 2000px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let nav_id = find_by_class(&dom, root, "nav").unwrap();
+        let nav_y = |t: &LayoutTree| {
+            t.boxes
+                .iter()
+                .find(|b| b.dom == Some(nav_id))
+                .map(|b| b.y)
+                .unwrap()
+        };
+        // At rest the nav sits at its flow position (200),
+        // not 210.
+        assert_eq!(nav_y(&tree), 200.0);
+        // Scrolled 250px the nav is stuck 10px below the
+        // viewport top (document y 260).
+        tree.set_viewport_scroll(0.0, 250.0);
+        assert_eq!(nav_y(&tree), 260.0);
+    }
+
+    #[test]
+    fn record109_audit_sticky_at_top_starts_stuck() {
+        // The (b) half from the test above, on its own: a
+        // sticky box at flow y=0 with `top: 10px` renders at
+        // y=10 at scroll 0 — it is already stuck, not at 0.
+        let dom = parse_html(r#"<nav class="nav">Nav</nav><div class="tall"></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .nav { position: sticky; top: 10px; height: 40px; } \
+             .tall { height: 2000px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let nav_id = find_by_class(&dom, root, "nav").unwrap();
+        let nav_y = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(nav_id))
+            .map(|b| b.y)
+            .unwrap();
+        assert_eq!(nav_y, 10.0);
+    }
+
+    #[test]
+    fn record109_audit_fixed_ignores_viewport_scroll() {
+        // A `fixed` box does not move with the viewport scroll.
+        let dom = parse_html(r#"<div class="page"></div><div class="fixed">F</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .page { height: 2000px; } \
+             .fixed { position: fixed; top: 30px; left: 40px; width: 50px; height: 20px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let fixed = |tree: &LayoutTree| {
+            tree.boxes
+                .iter()
+                .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("fixed")))
+                .unwrap()
+                .clone()
+        };
+        assert_eq!((fixed(&tree).x, fixed(&tree).y), (40.0, 30.0));
+        tree.set_viewport_scroll(0.0, 500.0);
+        assert_eq!(
+            (fixed(&tree).x, fixed(&tree).y),
+            (40.0, 30.0),
+            "fixed box stays put while the viewport scrolls"
+        );
+    }
+
+    #[test]
+    fn record109_audit_z_index_negative_before_inflow() {
+        // Appendix E, and the subtlety it carries: within a
+        // stacking context, a negative `z-index` child paints
+        // in step 2, in-flow content in step 3, and a positioned
+        // `z-index: auto` parent in step 8 — so the positioned
+        // parent's own box paints AFTER its in-flow child, not
+        // before it. (The first version of this probe asserted
+        // root < neg < flow; that is the wrong order — the
+        // parent's background really does paint over its
+        // in-flow child's, in every browser.)
+        let dom = parse_html(
+            r#"<div class="root"><div class="neg">N</div><div class="flow">F</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .root { position: relative; width: 200px; height: 200px; } \
+             .neg { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: -1; } \
+             .flow { width: 50px; height: 50px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let idx = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes
+                .iter()
+                .position(|b| b.dom == Some(id))
+                .unwrap()
+        };
+        let order = tree.paint_order();
+        let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
+        assert!(
+            pos("neg") < pos("flow") && pos("flow") < pos("root"),
+            "paint order neg < flow < root: {:?}",
+            order
+        );
+    }
+
+
 }

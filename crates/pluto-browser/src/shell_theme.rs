@@ -68,10 +68,10 @@ pub fn white(theme: &cosmic::Theme) -> Color {
 }
 
 /// The "+" new-tab glyph's colour (record 72): white idle,
-/// theme accent on hover. The glyph's explicit colour wins over
-/// the button style, so the hover state is tracked in the app
-/// (see `Message::PlusHovered`) and the colour is resolved
-/// here, from the theme, at the point of use.
+/// theme accent on hover. The colour is resolved from the
+/// button's style closure at the point of use (see
+/// `plus_button_style` in lib.rs), so no app hover tracking
+/// is needed.
 pub fn plus_glyph_color(theme: &cosmic::Theme, hovered: bool) -> Color {
     if hovered {
         accent(theme)

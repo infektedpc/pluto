@@ -146,6 +146,26 @@ pub enum Value {
         val: Box<CalcExpr>,
         max: Box<CalcExpr>,
     },
+    /// `color-mix(in <space>, <color> [<pct>], <color> [<pct>])`
+    /// (record 104 — Facebook uses it 67 times, all `in srgb`,
+    /// almost always `var(--x) N%, transparent`). The colors are
+    /// stored as parsed [`Value`]s so `var()` inside resolves at
+    /// cascade time in `resolve_vars` (layout) to a plain
+    /// `Color`/`ColorA`; percentages default to 50/50 and
+    /// normalize to sum 100%. Supported spaces: `srgb`,
+    /// `srgb-linear`, `hsl`, `hwb` (the hue method rides `hue`,
+    /// default `Shorter`); any other space fails the parse and
+    /// the declaration falls back to `Raw`. A color that does not
+    /// resolve to an RGBA color at cascade time drops the
+    /// declaration, like a bare `var()`.
+    ColorMix {
+        space: ColorMixSpace,
+        hue: HueMethod,
+        c1: Box<Value>,
+        p1: Option<f32>,
+        c2: Box<Value>,
+        p2: Option<f32>,
+    },
     /// A CSS gradient (`linear-gradient()` / `radial-gradient()`),
     /// parsed to stops + geometry (Stage 15, M7 Phase 2, Rec 7).
     /// Stop offsets are resolved 0..=1 at parse time (missing
@@ -207,6 +227,30 @@ pub enum GradientKind {
         shape: RadialShape,
         extent: RadialExtent,
     },
+}
+
+/// The interpolation color space of a `color-mix()` (record
+/// 104). Only the four spaces below are supported; `lab` /
+/// `lch` / `oklab` / `oklch` / `xyz` fail the parse (the
+/// declaration falls back to `Raw`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMixSpace {
+    Srgb,
+    SrgbLinear,
+    Hsl,
+    Hwb,
+}
+
+/// How the hue channel interpolates in an `hsl` / `hwb`
+/// `color-mix()` (CSS Color 5). `Shorter` is the default when no
+/// method is written (`in hsl` == `in hsl shorter hue`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HueMethod {
+    Shorter,
+    Longer,
+    Increasing,
+    Decreasing,
+    Specified,
 }
 
 impl Gradient {
@@ -1714,9 +1758,11 @@ pub struct Selector {
     pub compounds: Vec<CompoundSelector>,
     pub combinators: Vec<Combinator>,
     pub pseudo_element: Option<PseudoElement>,
-    /// True when the selector contains `:has(...)`. `:has()` is parsed
-    /// and stored, but matching is NOT implemented: a selector with
-    /// this flag must never be treated as matching.
+    /// True when the selector contains `:has(...)`. `:has()` is
+    /// parsed and stored, and matched by layout's
+    /// `selector_matches` (record 104); the compound-only
+    /// `Selector::matches` helper below still returns false for
+    /// it — that helper cannot see the DOM around the element.
     pub has_unimplemented: bool,
 }
 
@@ -2510,11 +2556,11 @@ impl std::ops::BitOrAssign for PseudoReach {
 ///
 /// The `has` field (Stage 10 Rec 4) is the same idea for `:has()`:
 /// parse-time bookkeeping of which simple selectors appear in each
-/// `:has()` argument, so a later `:has()` build can ask
-/// [`HasInvalidationIndex::could_affect`] before walking ancestors.
-/// Matching is still NOT implemented — a selector containing
-/// `:has()` never matches — so `has` records bookkeeping only and
-/// changes no restyle behaviour.
+/// `:has()` argument, so a change can ask
+/// [`HasInvalidationIndex::could_affect`] before walking ancestors
+/// to re-check anchors. Matching is implemented in layout
+/// (`selector_matches`, record 104); `has` is the inventory the
+/// incremental path consults so the walk is cheap.
 #[derive(Debug, Clone, Default)]
 pub struct PseudoClassIndex {
     pub hover: Vec<usize>,
@@ -2530,27 +2576,30 @@ pub struct PseudoClassIndex {
     /// How far a `:has()`-relevant change can reach: ancestors
     /// only — a `:has()` anchor is always an ancestor of the
     /// element its argument matches. Set (ancestors) exactly when
-    /// `has` is non-empty; the anchor re-check itself is still a
-    /// stub (see [`HasInvalidationIndex::recheck_anchors`]).
+    /// `has` is non-empty.
     pub has_reach: PseudoReach,
 }
 
 impl PseudoClassIndex {
     /// Build the index for `rules` (rule indices are positions in
-    /// the slice). `:has()` arguments are skipped — a selector
-    /// containing `:has()` never matches, so its rules can never
-    /// apply. `:is()`/`:not()`/`:where()` arguments are scanned:
-    /// they match, so a pseudo-class inside one counts, with the
-    /// reach taken from the argument's own combinators after the
-    /// pseudo plus (conservatively) the outer combinators after
-    /// the compound holding the argument.
+    /// the slice). `:has()` arguments are skipped — a pseudo-class
+    /// inside an argument reaches only via its anchor (ancestors),
+    /// so it belongs in the `has` inventory, not the outer index.
+    /// The outer pseudos of a `:has()` selector ARE scanned:
+    /// `div:has(...)` restyles its anchor when the anchor itself
+    /// is hovered/focused. `:is()`/`:not()`/`:where()` arguments
+    /// are scanned: they match, so a pseudo-class inside one
+    /// counts, with the reach taken from the argument's own
+    /// combinators after the pseudo plus (conservatively) the outer
+    /// combinators after the compound holding the argument.
     pub fn for_rules(rules: &[Rule]) -> Self {
         let mut index = Self::default();
         for (i, rule) in rules.iter().enumerate() {
             for selector in &rule.selectors {
-                if selector.has_unimplemented {
-                    continue;
-                }
+                // Record 104: `:has()` selectors are scanned like
+                // any other now that they match (layout's
+                // `selector_matches`). The scan itself still skips
+                // the `:has()` arguments (see `scan_selector`).
                 let mut scan = ScanOut::default();
                 scan_selector(selector, &mut scan, None);
                 if scan.hover {
@@ -2568,9 +2617,9 @@ impl PseudoClassIndex {
             }
         }
         // `:has()` bookkeeping (Stage 10 Rec 4) is built from the
-        // same rules, in the same rebuild: selectors with `:has()`
-        // were skipped above (they never match), but their argument
-        // inventory is recorded here for the later matching build.
+        // same rules, in the same rebuild: the argument inventory
+        // is recorded here for the anchor re-check
+        // (`recheck_anchors`) and the incremental path.
         index.has = HasInvalidationIndex::for_rules(rules);
         if !index.has.is_empty() {
             index.has_reach.ancestors = true;
@@ -2636,7 +2685,9 @@ fn scan_selector(sel: &Selector, out: &mut ScanOut, outer_after: Option<&[Combin
                         scan_selector(arg, out, Some(after_here));
                     }
                 }
-                // `:has()` never matches — skip its arguments.
+                // `:has()` arguments are skipped: a pseudo inside
+                // an argument reaches only via its anchor, so it
+                // is indexed in the `has` inventory, not here.
                 // Everything else is static (structural/link) and
                 // cannot change on hover/active/focus.
                 _ => {}
@@ -2661,19 +2712,16 @@ fn reach_from(after_here: &[Combinator], outer_after: Option<&[Combinator]>) -> 
 
 // ---- Stage 10 Rec 4: `:has()` parse-time invalidation bookkeeping ----
 //
-// `:has()` matching is NOT implemented (a selector containing it
-// never matches — see `Selector::has_unimplemented`), and a naive
-// implementation would re-run matching on every ancestor after
-// every DOM/state change, multiplying the cost of the full restyle
-// M2 already does on every build. This section records, at parse
-// time, only what a later matching build needs to avoid that scan:
-// for each `:has()` rule, which simple selectors appear in its
-// arguments. On a change the engine asks
+// `:has()` matching is implemented in layout (`selector_matches`,
+// record 104), and a naive implementation would re-run matching on
+// every ancestor after every DOM/state change, multiplying the cost
+// of the full restyle M2 already does on every build. This section
+// records, at parse time, only what the matching build needs to
+// avoid that scan: for each `:has()` rule, which simple selectors
+// appear in its arguments. On a change the engine asks
 // `HasInvalidationIndex::could_affect` first, and only walks up the
 // ancestors re-checking anchors when the changed feature appears
-// in some argument. The walk itself is still a stub
-// (`HasInvalidationIndex::recheck_anchors` returns empty), so this
-// changes no behaviour whatsoever.
+// in some argument (`recheck_anchors` returns those rules).
 
 /// One simple-selector feature that a DOM or state change can
 /// alter, and that a `:has()` argument may mention. The query side
@@ -2917,19 +2965,24 @@ impl HasInvalidationIndex {
             .collect()
     }
 
-    /// TODO(Stage 10 Rec 4): the anchor re-check. For a change
-    /// carrying `features`, walk each changed node's ancestors and
-    /// re-match the candidate `:has()` anchors
-    /// (`candidate_rules`), returning the rule indices whose
-    /// anchors need restyling. NOT IMPLEMENTED: `:has()` matching
-    /// is stubbed (`selector_matches` rejects `has_unimplemented`;
-    /// `PseudoClass::Has(_) => false`), so no anchor can match
-    /// today and this returns empty — behaviour identical to
-    /// before this bookkeeping existed. The later matching build
-    /// replaces this body; the gate (`could_affect`) and the
-    /// inventories above are already complete for it.
-    pub fn recheck_anchors(&self, _features: &[HasArgFeature]) -> Vec<usize> {
-        Vec::new()
+    /// The anchor re-check (record 104): rule indices whose
+    /// `:has()` arguments mention any of `features` (or contain
+    /// a real `*`), in rule order — the candidate rules a change
+    /// carrying those features may have flipped. Pure
+    /// bookkeeping: no matching is performed here; the caller
+    /// walks the changed nodes' ancestors and re-matches these
+    /// rules' selectors against them.
+    pub fn recheck_anchors(&self, features: &[HasArgFeature]) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for f in features {
+            for rule in self.candidate_rules(f) {
+                if !out.contains(&rule) {
+                    out.push(rule);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
     }
 }
 
@@ -4693,7 +4746,23 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                 match single {
                     Some(v) => rule.declarations.push(decl(prop, v, important)),
                     None => match parse_value(raw) {
-                        Value::Var { .. } | Value::Calc(_) | Value::Clamp { .. } | Value::ColorVar { .. } => {
+                        Value::Var { .. }
+                        | Value::Calc(_)
+                        | Value::Clamp { .. }
+                        | Value::ColorVar { .. }
+                        | Value::ColorMix { .. } => {
+                            rule.declarations.push(decl(prop, parse_value(raw), important))
+                        }
+                        // Record 104: a CSS-wide keyword on a
+                        // border longhand (`border-top-color:
+                        // unset`) is a valid declaration the
+                        // cascade handles, not a `Raw` drop.
+                        Value::Keyword(k)
+                            if matches!(
+                                k.as_str(),
+                                "inherit" | "initial" | "unset" | "revert"
+                            ) =>
+                        {
                             rule.declarations.push(decl(prop, parse_value(raw), important))
                         }
                         _ => rule
@@ -4802,7 +4871,23 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                 match single {
                     Some(v) => rule.declarations.push(decl(prop, v, important)),
                     None => match parse_value(raw) {
-                        Value::Var { .. } | Value::Calc(_) | Value::Clamp { .. } | Value::ColorVar { .. } => {
+                        Value::Var { .. }
+                        | Value::Calc(_)
+                        | Value::Clamp { .. }
+                        | Value::ColorVar { .. }
+                        | Value::ColorMix { .. } => {
+                            rule.declarations.push(decl(prop, parse_value(raw), important))
+                        }
+                        // Record 104: a CSS-wide keyword on a
+                        // border longhand (`border-top-color:
+                        // unset`) is a valid declaration the
+                        // cascade handles, not a `Raw` drop.
+                        Value::Keyword(k)
+                            if matches!(
+                                k.as_str(),
+                                "inherit" | "initial" | "unset" | "revert"
+                            ) =>
+                        {
                             rule.declarations.push(decl(prop, parse_value(raw), important))
                         }
                         _ => rule
@@ -4857,6 +4942,24 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                                     parse_value(raw),
                                     important,
                                 )),
+                                // Record 104: a CSS-wide keyword
+                                // on a radius corner
+                                // (`border-start-start-radius:
+                                // inherit`, 5 uses in fb-main.css)
+                                // is a valid declaration the
+                                // cascade handles, not a `Raw` drop.
+                                Value::Keyword(k)
+                                    if matches!(
+                                        k.as_str(),
+                                        "inherit" | "initial" | "unset" | "revert"
+                                    ) =>
+                                {
+                                    rule.declarations.push(decl(
+                                        prop,
+                                        parse_value(raw),
+                                        important,
+                                    ))
+                                }
                                 _ => rule.declarations.push(decl(
                                     prop,
                                     Value::Raw(raw.to_string()),
@@ -5588,6 +5691,16 @@ pub fn parse_value(raw: &str) -> Value {
     // main stylesheet: `color`, `background-color`, and the
     // border color longhands).
     if let Some(v) = parse_color_var(s) {
+        return v;
+    }
+    // Record 104: `color-mix(...)` (Facebook: 67 uses, all
+    // `in srgb`, mostly `var(--x) N%, transparent`). Parsed
+    // before the generic function branch below, which would
+    // otherwise claim it as a transform list.
+    if lower.starts_with("color-mix(")
+        && lower.ends_with(')')
+        && let Some(v) = parse_color_mix(s)
+    {
         return v;
     }
     if lower.starts_with("rgb(")
@@ -6535,6 +6648,110 @@ fn parse_color_var(s: &str) -> Option<Value> {
     })
 }
 
+/// Parse `color-mix(in <space> [<hue-method> hue], <color>
+/// [<pct>], <color> [<pct>])` into a [`Value::ColorMix`]
+/// (record 104). The colors are kept as parsed [`Value`]s
+/// (usually `Var` / `Color` / `ColorA` / `Keyword("transparent")`)
+/// for cascade-time resolution in `resolve_vars`. Percentages
+/// are stored as fractions 0..=1 (`50%` -> `Some(0.5)`),
+/// clamped to that range. `None` when the space is unsupported,
+/// the shape is wrong, or a color part does not parse.
+fn parse_color_mix(s: &str) -> Option<Value> {
+    let lower = s.to_ascii_lowercase();
+    let inner = if lower.starts_with("color-mix(") && lower.ends_with(')') {
+        &s[10..s.len() - 1]
+    } else {
+        return None;
+    };
+    let parts = split_top_level(inner, ',');
+    if parts.len() != 3 {
+        return None;
+    }
+    // `in <space> [<method> hue]`.
+    let prelude: Vec<&str> = parts[0].split_whitespace().collect();
+    if prelude.len() < 2 || !prelude[0].eq_ignore_ascii_case("in") {
+        return None;
+    }
+    let space = match prelude[1].to_ascii_lowercase().as_str() {
+        "srgb" => ColorMixSpace::Srgb,
+        "srgb-linear" => ColorMixSpace::SrgbLinear,
+        "hsl" => ColorMixSpace::Hsl,
+        "hwb" => ColorMixSpace::Hwb,
+        _ => return None,
+    };
+    let mut hue = HueMethod::Shorter;
+    if prelude.len() > 2 {
+        // `in hsl longer hue`: a method word plus the literal
+        // `hue`. Only hsl/hwb take one.
+        if !matches!(space, ColorMixSpace::Hsl | ColorMixSpace::Hwb) {
+            return None;
+        }
+        let (method, hue_word) = match prelude.as_slice() {
+            [_, _, m, h] => (*m, *h),
+            _ => return None,
+        };
+        if !hue_word.eq_ignore_ascii_case("hue") {
+            return None;
+        }
+        hue = match method.to_ascii_lowercase().as_str() {
+            "shorter" => HueMethod::Shorter,
+            "longer" => HueMethod::Longer,
+            "increasing" => HueMethod::Increasing,
+            "decreasing" => HueMethod::Decreasing,
+            "specified" => HueMethod::Specified,
+            _ => return None,
+        };
+    }
+    let (c1, p1) = parse_color_mix_part(parts[1])?;
+    let (c2, p2) = parse_color_mix_part(parts[2])?;
+    Some(Value::ColorMix {
+        space,
+        hue,
+        c1: Box::new(c1),
+        p1,
+        c2: Box::new(c2),
+        p2,
+    })
+}
+
+/// Parse one `color-mix()` color part: `<color> [<pct>]`. The
+/// color is `parse_value`d (so `var(--x)`, hex, named colors,
+/// `rgb()` / `hsl()`, `transparent` all survive typed); a part
+/// that parses to `Raw` is not a color and fails the mix.
+fn parse_color_mix_part(part: &str) -> Option<(Value, Option<f32>)> {
+    let toks = split_top_level_ws(part);
+    if toks.is_empty() || toks.len() > 2 {
+        return None;
+    }
+    let (color_toks, pct) = if toks.len() == 2 {
+        let pct = toks[1]
+            .trim()
+            .strip_suffix('%')
+            .and_then(|n| n.trim().parse::<f32>().ok())?;
+        (&toks[..1], Some((pct / 100.0).clamp(0.0, 1.0)))
+    } else {
+        (&toks[..], None)
+    };
+    let color = parse_value(&color_toks.join(" "));
+    // Only real colors survive: a bare word that is not a color
+    // keyword is not a color (`parse_value` would call it a
+    // `Keyword`, so reject it here rather than at cascade time).
+    // Nested `color-mix()` is legal and resolves recursively.
+    let is_color = match &color {
+        Value::Var { .. }
+        | Value::Color(..)
+        | Value::ColorA(..)
+        | Value::ColorVar { .. }
+        | Value::ColorMix { .. } => true,
+        Value::Keyword(k) => matches!(k.as_str(), "transparent" | "currentcolor"),
+        _ => false,
+    };
+    if !is_color {
+        return None;
+    }
+    Some((color, pct))
+}
+
 /// `hsl(h, s%, l%)` / `hsla(h, s%, l%, a)`. Hue may carry a `deg`
 /// suffix; `s`/`l` are percentages.
 fn parse_hsl(inner: &str, with_alpha: bool) -> Option<(u8, u8, u8, f32)> {
@@ -6575,6 +6792,226 @@ fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> (u8, u8, u8) {
     };
     let conv = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
     (conv(r), conv(g), conv(b))
+}
+
+/// Convert an sRGB channel (0..=1) to linear light (record 104,
+/// for `color-mix(in srgb-linear, ...)`).
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Convert a linear-light channel (0..=1) back to sRGB.
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// sRGB (0..=1 floats) to HSL: (hue degrees 0..360, s 0..=1,
+/// l 0..=1).
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    if (max - min).abs() < f32::EPSILON {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+/// sRGB (0..=1 floats) to HWB: (hue degrees, whiteness 0..=1,
+/// blackness 0..=1).
+fn rgb_to_hwb(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let (h, _, _) = rgb_to_hsl(r, g, b);
+    let w = r.min(g).min(b);
+    let bl = 1.0 - r.max(g).max(b);
+    (h, w.clamp(0.0, 1.0), bl.clamp(0.0, 1.0))
+}
+
+/// HWB to sRGB (0..=1 floats): hue to RGB at full saturation,
+/// then mix toward white by `w` and toward black by `b`. When
+/// `w + b >= 1` the result is the gray `w / (w + b)` (CSS Color
+/// 4 § HWB).
+fn hwb_to_rgb(h_deg: f32, w: f32, b: f32) -> (f32, f32, f32) {
+    let w = w.clamp(0.0, 1.0);
+    let b = b.clamp(0.0, 1.0);
+    if w + b >= 1.0 {
+        let gray = w / (w + b);
+        return (gray, gray, gray);
+    }
+    let (r, g, bl) = hsl_to_rgb(h_deg, 1.0, 0.5);
+    let f = |v: u8| ((v as f32 / 255.0) * (1.0 - w - b) + w).clamp(0.0, 1.0);
+    (f(r), f(g), f(bl))
+}
+
+/// Interpolate a hue angle from `h1` to `h2` by `t` (0..=1)
+/// under `method` (CSS Color 5 hue interpolation).
+fn interpolate_hue(h1: f32, h2: f32, t: f32, method: HueMethod) -> f32 {
+    let d = match method {
+        HueMethod::Shorter => ((h2 - h1 + 540.0).rem_euclid(360.0)) - 180.0,
+        HueMethod::Longer => {
+            let d = (h2 - h1).rem_euclid(360.0);
+            if d > 180.0 || d == 0.0 {
+                d
+            } else {
+                d - 360.0
+            }
+        }
+        HueMethod::Increasing => (h2 - h1).rem_euclid(360.0),
+        HueMethod::Decreasing => (h2 - h1).rem_euclid(360.0) - 360.0,
+        HueMethod::Specified => h2 - h1,
+    };
+    (h1 + d * t).rem_euclid(360.0)
+}
+
+/// Normalize two `color-mix()` percentages (fractions, `None` =
+/// unspecified) to proportions summing to 1: one missing value
+/// takes the complement; both missing is 50/50; both present
+/// scale to sum 1. A zero total yields (0, 0) — the caller
+/// treats that as transparent black.
+pub fn normalize_mix_percentages(p1: Option<f32>, p2: Option<f32>) -> (f32, f32) {
+    match (p1, p2) {
+        (None, None) => (0.5, 0.5),
+        (Some(a), None) => (a.clamp(0.0, 1.0), 1.0 - a.clamp(0.0, 1.0)),
+        (None, Some(b)) => (1.0 - b.clamp(0.0, 1.0), b.clamp(0.0, 1.0)),
+        (Some(a), Some(b)) => {
+            let (a, b) = (a.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+            let sum = a + b;
+            if sum <= 0.0 {
+                (0.0, 0.0)
+            } else {
+                (a / sum, b / sum)
+            }
+        }
+    }
+}
+
+/// Mix two RGBA colors (channels 0..=1, alpha 0..=1) per
+/// `color-mix()` in `space`, with `p1`/`p2` the (already
+/// normalized) proportions. Channels interpolate premultiplied
+/// by alpha (CSS Color 5); hue interpolates directly under
+/// `hue`. Returns (r, g, b, a) as 0..=255 bytes + alpha float.
+/// A zero total alpha yields transparent black.
+pub fn mix_colors(
+    space: ColorMixSpace,
+    hue: HueMethod,
+    c1: (f32, f32, f32, f32),
+    c2: (f32, f32, f32, f32),
+    p1: f32,
+    p2: f32,
+) -> (u8, u8, u8, f32) {
+    let a_out = c1.3 * p1 + c2.3 * p2;
+    if a_out <= 0.0 {
+        return (0, 0, 0, 0.0);
+    }
+    // Premultiply each channel by its alpha, interpolate, then
+    // divide by the mixed alpha. Hue is an angle, not a channel:
+    // it interpolates directly.
+    let premix = |x1: f32, a1: f32, x2: f32, a2: f32| (x1 * a1 * p1 + x2 * a2 * p2) / a_out;
+    let (r, g, b) = match space {
+        ColorMixSpace::Srgb => (
+            premix(c1.0, c1.3, c2.0, c2.3),
+            premix(c1.1, c1.3, c2.1, c2.3),
+            premix(c1.2, c1.3, c2.2, c2.3),
+        ),
+        ColorMixSpace::SrgbLinear => {
+            let l1 = (
+                srgb_to_linear(c1.0),
+                srgb_to_linear(c1.1),
+                srgb_to_linear(c1.2),
+            );
+            let l2 = (
+                srgb_to_linear(c2.0),
+                srgb_to_linear(c2.1),
+                srgb_to_linear(c2.2),
+            );
+            (
+                linear_to_srgb(premix(l1.0, c1.3, l2.0, c2.3)),
+                linear_to_srgb(premix(l1.1, c1.3, l2.1, c2.3)),
+                linear_to_srgb(premix(l1.2, c1.3, l2.2, c2.3)),
+            )
+        }
+        ColorMixSpace::Hsl => {
+            let (h1, s1, l1) = rgb_to_hsl(c1.0, c1.1, c1.2);
+            let (h2, s2, l2) = rgb_to_hsl(c2.0, c2.1, c2.2);
+            // Hue goes from h1 (t=0) to h2 (t=1); c2's
+            // proportion p2 is the distance from h1.
+            let h = interpolate_hue(h1, h2, p2, hue);
+            let (r, g, b) = hsl_to_rgb(
+                h,
+                premix(s1, c1.3, s2, c2.3),
+                premix(l1, c1.3, l2, c2.3),
+            );
+            (
+                r as f32 / 255.0,
+                g as f32 / 255.0,
+                b as f32 / 255.0,
+            )
+        }
+        ColorMixSpace::Hwb => {
+            let (h1, w1, b1) = rgb_to_hwb(c1.0, c1.1, c1.2);
+            let (h2, w2, b2) = rgb_to_hwb(c2.0, c2.1, c2.2);
+            let h = interpolate_hue(h1, h2, p2, hue);
+            hwb_to_rgb(
+                h,
+                premix(w1, c1.3, w2, c2.3),
+                premix(b1, c1.3, b2, c2.3),
+            )
+        }
+    };
+    let conv = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (conv(r), conv(g), conv(b), a_out.clamp(0.0, 1.0))
+}
+
+/// Read an RGBA color out of a resolved [`Value`]: `Color` /
+/// `ColorA` directly, `Keyword("transparent")`, or a `Raw`
+/// `r, g, b` triplet (the stored form of a triplet custom
+/// property). `None` for anything else — the caller drops the
+/// declaration.
+pub fn value_to_rgba(value: &Value) -> Option<(f32, f32, f32, f32)> {
+    match value {
+        Value::Color(r, g, b) => Some((
+            *r as f32 / 255.0,
+            *g as f32 / 255.0,
+            *b as f32 / 255.0,
+            1.0,
+        )),
+        Value::ColorA(r, g, b, a) => Some((
+            *r as f32 / 255.0,
+            *g as f32 / 255.0,
+            *b as f32 / 255.0,
+            *a,
+        )),
+        Value::Keyword(k) if k == "transparent" => Some((0.0, 0.0, 0.0, 0.0)),
+        Value::Raw(r) => parse_rgb(r).map(|(r, g, b)| {
+            (
+                r as f32 / 255.0,
+                g as f32 / 255.0,
+                b as f32 / 255.0,
+                1.0,
+            )
+        }),
+        _ => None,
+    }
 }
 
 fn named_color(name: &str) -> Option<(u8, u8, u8)> {
@@ -6934,6 +7371,38 @@ impl fmt::Display for Value {
                     write!(f, "{s}")
                 }
             },
+            Value::ColorMix {
+                space,
+                hue,
+                c1,
+                p1,
+                c2,
+                p2,
+            } => {
+                let space = match space {
+                    ColorMixSpace::Srgb => "srgb",
+                    ColorMixSpace::SrgbLinear => "srgb-linear",
+                    ColorMixSpace::Hsl => "hsl",
+                    ColorMixSpace::Hwb => "hwb",
+                };
+                let hue = match hue {
+                    HueMethod::Shorter => "",
+                    HueMethod::Longer => " longer hue",
+                    HueMethod::Increasing => " increasing hue",
+                    HueMethod::Decreasing => " decreasing hue",
+                    HueMethod::Specified => " specified hue",
+                };
+                let pct = |p: &Option<f32>| match p {
+                    Some(p) => format!(" {}%", p * 100.0),
+                    None => String::new(),
+                };
+                write!(
+                    f,
+                    "color-mix(in {space}{hue}, {c1}{}, {c2}{})",
+                    pct(p1),
+                    pct(p2)
+                )
+            }
             Value::Raw(r) => write!(f, "{r}"),
         }
     }
@@ -8731,8 +9200,11 @@ mod tests {
         assert!(!index.hover_reach.ancestors);
         assert!(!index.active_reach.descendants && !index.active_reach.siblings);
         assert!(index.focus_reach.ancestors); // `:focus-within`
-        // `:has()` never matches, so its `:hover` is not indexed.
+        // The `:hover` inside `div:has(a:hover)` is not in the
+        // outer hover index: argument pseudos reach only via
+        // their anchor, so they live in the `has` inventory.
         assert!(!index.hover.contains(&7));
+        assert!(index.has.could_affect(&HasArgFeature::type_selector("a")));
     }
 
     #[test]
@@ -8937,11 +9409,14 @@ mod tests {
     }
 
     #[test]
-    fn has_selectors_still_never_match() {
-        // Regression (Stage 10 Rec 4): bookkeeping must not change
-        // behaviour — `:has()` selectors still never match, and
-        // the stubbed anchor re-check returns nothing even when
-        // the gate passes.
+    fn has_anchor_recheck_returns_candidate_rules() {
+        // Record 104: the anchor re-check is implemented — the
+        // gate and the candidate rules agree, and `recheck_anchors`
+        // returns exactly the rules whose arguments mention the
+        // changed feature (the compound-only `Selector::matches`
+        // helper still returns false for `:has()` selectors — it
+        // cannot see the DOM around the element; real matching
+        // lives in layout's `selector_matches`).
         let sheet = Stylesheet::parse(
             "div:has(> img) { color: red; } \
              li:has(.active) { color: blue; } \
@@ -8960,11 +9435,18 @@ mod tests {
         let img = HasArgFeature::type_selector("img");
         assert!(index.could_affect(&img));
         assert_eq!(index.candidate_rules(&img), vec![0]);
-        // ... but the re-check is still the not-yet-implemented
-        // stub: no anchor is ever re-checked, no rule restyles.
-        assert!(index.recheck_anchors(&[img]).is_empty());
+        // ... and the re-check returns exactly those rules.
+        assert_eq!(index.recheck_anchors(&[img]), vec![0]);
+        assert_eq!(
+            index.recheck_anchors(&[HasArgFeature::class("active")]),
+            vec![1]
+        );
+        assert_eq!(
+            index.recheck_anchors(&[HasArgFeature::type_selector("div")]),
+            vec![2]
+        );
         assert!(index
-            .recheck_anchors(&[HasArgFeature::class("active")])
+            .recheck_anchors(&[HasArgFeature::type_selector("span")])
             .is_empty());
         // And a sheet with no `:has()` at all gates everything off.
         let plain = Stylesheet::parse("p { color: red; }");
@@ -8973,6 +9455,176 @@ mod tests {
             .pseudo_class_index
             .has
             .could_affect(&HasArgFeature::type_selector("img")));
+    }
+
+    // Record 104: `color-mix()` parsing + mix math.
+
+    #[test]
+    fn color_mix_parses_srgb_and_defaults() {
+        // 50/50 red+blue in srgb, percentages default.
+        let v = parse_value("color-mix(in srgb, red, blue)");
+        match &v {
+            Value::ColorMix {
+                space,
+                hue,
+                c1,
+                p1,
+                c2,
+                p2,
+            } => {
+                assert_eq!(*space, ColorMixSpace::Srgb);
+                assert_eq!(*hue, HueMethod::Shorter);
+                assert_eq!(**c1, Value::Color(255, 0, 0));
+                assert_eq!(**c2, Value::Color(0, 0, 255));
+                assert_eq!(*p1, None);
+                assert_eq!(*p2, None);
+            }
+            other => panic!("expected ColorMix, got {other:?}"),
+        }
+        // The Facebook form: var + percentage + transparent.
+        let v = parse_value(
+            "color-mix(in srgb, var(--surface-background) 24%, transparent)",
+        );
+        match &v {
+            Value::ColorMix { c1, p1, c2, p2, .. } => {
+                assert!(matches!(**c1, Value::Var { .. }));
+                assert_eq!(*p1, Some(0.24));
+                assert_eq!(**c2, Value::Keyword("transparent".to_string()));
+                assert_eq!(*p2, None);
+            }
+            other => panic!("expected ColorMix, got {other:?}"),
+        }
+        // Hue method + hsl/hwb spaces parse.
+        assert!(matches!(
+            parse_value("color-mix(in hsl longer hue, red, blue)"),
+            Value::ColorMix {
+                space: ColorMixSpace::Hsl,
+                hue: HueMethod::Longer,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_value("color-mix(in hwb, red 30%, blue 70%)"),
+            Value::ColorMix {
+                space: ColorMixSpace::Hwb,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_value("color-mix(in srgb-linear, black, white)"),
+            Value::ColorMix {
+                space: ColorMixSpace::SrgbLinear,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn color_mix_math_srgb_and_alpha() {
+        // 50/50 red + blue = purple (128, 0, 128).
+        let (r, g, b, a) = mix_colors(
+            ColorMixSpace::Srgb,
+            HueMethod::Shorter,
+            (1.0, 0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0, 1.0),
+            0.5,
+            0.5,
+        );
+        assert_eq!((r, g, b), (128, 0, 128));
+        assert!((a - 1.0).abs() < 1e-6);
+        // The Facebook tint: 24% white over transparent is 24%
+        // white (premultiplied alpha: the color stays white, the
+        // alpha is 0.24).
+        let (r, g, b, a) = mix_colors(
+            ColorMixSpace::Srgb,
+            HueMethod::Shorter,
+            (1.0, 1.0, 1.0, 1.0),
+            (0.0, 0.0, 0.0, 0.0),
+            0.24,
+            0.76,
+        );
+        assert_eq!((r, g, b), (255, 255, 255));
+        assert!((a - 0.24).abs() < 1e-6);
+        // Percentages normalize: 25% + 25% = 50/50.
+        assert_eq!(
+            normalize_mix_percentages(Some(0.25), Some(0.25)),
+            (0.5, 0.5)
+        );
+        assert_eq!(normalize_mix_percentages(None, None), (0.5, 0.5));
+        assert_eq!(
+            normalize_mix_percentages(Some(0.75), None),
+            (0.75, 0.25)
+        );
+        // Both zero -> transparent black.
+        assert_eq!(
+            mix_colors(
+                ColorMixSpace::Srgb,
+                HueMethod::Shorter,
+                (1.0, 0.0, 0.0, 1.0),
+                (0.0, 0.0, 1.0, 1.0),
+                0.0,
+                0.0
+            ),
+            (0, 0, 0, 0.0)
+        );
+    }
+
+    #[test]
+    fn color_mix_math_hsl_hwb_and_linear() {
+        // hsl: red (0 deg) + blue (240 deg), shorter arc goes
+        // through magenta (300 deg).
+        let (r, g, b, _) = mix_colors(
+            ColorMixSpace::Hsl,
+            HueMethod::Shorter,
+            (1.0, 0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0, 1.0),
+            0.5,
+            0.5,
+        );
+        assert_eq!((r, g, b), (255, 0, 255));
+        // hwb: red + white 50/50 is light red.
+        let (r, g, b, _) = mix_colors(
+            ColorMixSpace::Hwb,
+            HueMethod::Shorter,
+            (1.0, 0.0, 0.0, 1.0),
+            (1.0, 1.0, 1.0, 1.0),
+            0.5,
+            0.5,
+        );
+        assert_eq!((r, g, b), (255, 128, 128));
+        // srgb-linear: black + white 50/50 is lighter than
+        // mid-grey in sRGB (linear 0.5 -> sRGB ~0.735).
+        let (r, g, b, _) = mix_colors(
+            ColorMixSpace::SrgbLinear,
+            HueMethod::Shorter,
+            (0.0, 0.0, 0.0, 1.0),
+            (1.0, 1.0, 1.0, 1.0),
+            0.5,
+            0.5,
+        );
+        assert!((r as i32 - 188).abs() <= 1, "r={r}");
+        assert_eq!((g, b), (r, r));
+    }
+
+    #[test]
+    fn color_mix_invalid_forms_fall_back_to_raw() {
+        // Unsupported space, wrong arity, non-color part, extra part.
+        assert!(matches!(
+            parse_value("color-mix(in lab, red, blue)"),
+            Value::Raw(_)
+        ));
+        assert!(matches!(
+            parse_value("color-mix(in srgb, red)"),
+            Value::Raw(_)
+        ));
+        assert!(matches!(
+            parse_value("color-mix(in srgb, nonsense-color, blue)"),
+            Value::Raw(_)
+        ));
+        assert!(matches!(
+            parse_value("color-mix(in srgb, red 30%, blue 40%, green)"),
+            Value::Raw(_)
+        ));
     }
 
     // Stage 11 Rec 3: background-image parsing + URL collection.

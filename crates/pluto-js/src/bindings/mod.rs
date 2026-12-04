@@ -72,6 +72,7 @@ pub mod history;
 pub mod media;
 pub mod observers;
 pub mod permissions;
+pub mod range;
 pub mod storage;
 pub mod streams;
 pub mod websocket;
@@ -272,6 +273,17 @@ pub struct BindingState {
     /// `revokeObjectURL`. No fetch support yet — the mapping is
     /// the bookkeeping; `fetch(blob:…)` is a follow-up.
     pub blob_urls: HashMap<String, u64>,
+    /// Next `Range` id (record 108).
+    pub next_range_id: u64,
+    /// Live `Range` boundaries, by id (the JS wrapper holds
+    /// only the id — see `range.rs` — and is `===`-stable
+    /// through the registry's `ranges` Map).
+    pub ranges: HashMap<u64, range::RangeData>,
+    /// The document `Selection` (record 108): anchor/focus
+    /// plus the primary range id and any extra ranges from
+    /// `addRange`. The singleton wrapper lives in the
+    /// registry's `selection` Map.
+    pub selection: range::SelectionData,
     /// Next posted-message id (record 102, `window.postMessage`):
     /// the cloned payload waits in the `postedMessages` registry
     /// map until the async dispatch runs.
@@ -433,6 +445,9 @@ impl BindingState {
             response_urls: HashMap::new(),
             next_blob_id: 1,
             blobs: HashMap::new(),
+            next_range_id: 1,
+            ranges: HashMap::new(),
+            selection: range::SelectionData::default(),
             next_blob_url_id: 1,
             blob_urls: HashMap::new(),
             next_posted_message_id: 1,
@@ -569,6 +584,12 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         // `resolve_xhr_stream_event` / `fire_xhr_timeout` look the
         // object up here (same shape as `webSockets` above).
         "xmlHttpRequests",
+        // Record 108: live `Range` wrappers, by range id, so the
+        // same Range reads `===` to itself (`getRangeAt` /
+        // `cloneRange`); and the singleton `Selection` wrapper,
+        // under key 0.
+        "ranges",
+        "selection",
         // Record 102: cloned `window.postMessage` payloads, by
         // posted-message id — the clone waits here until the
         // async dispatch task runs `__pluto_dispatch_posted`.

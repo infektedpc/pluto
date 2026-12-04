@@ -2051,6 +2051,18 @@ struct TabState {
     /// Tick of the last animation-visibility check (every ~30
     /// ticks, ~0.5 s).
     last_animation_check_tick: u64,
+    /// Pending lazy-image `Geometry` replies (record 103):
+    /// (node, request, receiver). Polled non-blockingly every
+    /// tick, like the animation-visibility replies above — a
+    /// reply whose rect is near the viewport fires the fetch.
+    lazy_geometry_pending: Vec<(
+        NodeId,
+        crate::images::ImageRequest,
+        std::sync::mpsc::Receiver<Option<pluto_js::Geometry>>,
+    )>,
+    /// Tick of the last lazy-image check (every ~30 ticks, ~0.5 s
+    /// — the backstop; layout and scroll also trigger checks).
+    last_lazy_check_tick: u64,
     /// The tokio runtime handle the `fetch()` backend spawns its
     /// network tasks on (the tab thread's current-thread runtime —
     /// see `tab_thread_main`).
@@ -2182,6 +2194,24 @@ struct TabState {
     /// async drain updates the URL in place, scrolls to the anchor,
     /// and dispatches `hashchange` — no fetch, no new entry.
     pending_same_document: Option<(String, String)>,
+    /// `window.open` requests staged by the sync host drain
+    /// (record 107): the async drain forwards them to the shell
+    /// as `RendererToBrowser::WindowOpen`. Staged, not sent,
+    /// because the sync drain has no event sender.
+    staged_window_opens: Vec<pluto_js::host::WindowOpenRequest>,
+    /// Close requests staged by the sync host drain (record 107):
+    /// `None` = this tab, `Some(id)` = that tab. The async drain
+    /// forwards them as `RendererToBrowser::WindowClose`.
+    staged_window_closes: Vec<Option<u64>>,
+    /// `window.name` staged by the sync host drain (record 107):
+    /// the async drain forwards it as
+    /// `RendererToBrowser::WindowName`.
+    staged_window_name: Option<String>,
+    /// Cross-tab `postMessage` requests staged by the sync host
+    /// drain (record 107): `(target_tab_id, data_json,
+    /// target_origin, source_origin)`. The async drain forwards
+    /// them as `RendererToBrowser::CrossTabMessage`.
+    staged_cross_tab: Vec<(u64, String, String, String)>,
     /// The tab's event sender (to the shell): the `WebSocket`
     /// backend forwards `WebSocketOpen` / `Send` / `Close` through
     /// it (Stage 16 Phase 3, Rec 11).
@@ -2295,6 +2325,7 @@ impl TabState {
             "",
             Rc::clone(&errors),
             Rc::clone(&render_requested),
+            tab_id,
         )));
         let (exec_tx, exec_rx) = tokio::sync::mpsc::unbounded_channel();
         let (load_outcome_tx, load_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2378,6 +2409,8 @@ impl TabState {
             animation_visible: HashSet::new(),
             animation_geometry_pending: Vec::new(),
             last_animation_check_tick: 0,
+            lazy_geometry_pending: Vec::new(),
+            last_lazy_check_tick: 0,
             tab_js: None,
             host,
             fetch_backend: None,
@@ -2413,6 +2446,10 @@ impl TabState {
             staged_scrolls: Vec::new(),
             staged_viewport_scroll: None,
             pending_same_document: None,
+            staged_window_opens: Vec::new(),
+            staged_window_closes: Vec::new(),
+            staged_window_name: None,
+            staged_cross_tab: Vec::new(),
             events,
             load_handle: None,
             exec_tx,
@@ -2696,6 +2733,17 @@ async fn tab_main(
                     state.last_animation_check_tick = state.tick_count;
                     check_animation_visibility(&mut state);
                 }
+                // Record 103: poll the pending lazy-image geometry
+                // replies every tick (same as the animation
+                // replies above), and re-check for new lazy
+                // images on the same ~30-tick cadence — the
+                // backstop for images that appear without a
+                // relayout or a scroll.
+                poll_lazy_geometry(&mut state);
+                if state.tick_count - state.last_lazy_check_tick >= 30 {
+                    state.last_lazy_check_tick = state.tick_count;
+                    check_lazy_images(&mut state);
+                }
                 let now = std::time::Instant::now();
                 let advanced = state
                     .images
@@ -2797,6 +2845,11 @@ async fn tab_main(
                 if visible && dirty {
                     state.render_requested.set(false);
                     relayout_and_submit(&mut state, &events, tick_started).await;
+                    // Record 103: a fresh layout may have put a
+                    // lazy image near the viewport (first paint,
+                    // DOM mutation, resize) — check now, don't
+                    // wait for the 30-tick backstop.
+                    check_lazy_images(&mut state);
                 } else if !visible && dirty {
                     // Perf (Stage 8 Rec 5): a hidden tab that
                     // would have re-laid out counts the skip.
@@ -3064,6 +3117,71 @@ async fn handle_single_command(
                 None => "No page loaded yet.".to_string(),
             };
             let _ = events.try_send(RendererToBrowser::DevToolsEvalResult { result });
+        }
+        BrowserToRenderer::SetOpener {
+            opener_tab_id,
+            noopener,
+        } => {
+            // Record 107: the shell tells a new tab its opener
+            // (sent before the first `CommitNavigation`, so
+            // `window.opener` is correct from the first script
+            // run). The opener belongs to the browsing context,
+            // not the document — it survives navigation, so this
+            // is recorded on the host, never reset.
+            state
+                .host
+                .lock()
+                .unwrap()
+                .set_opener(opener_tab_id, noopener);
+        }
+        BrowserToRenderer::WindowOpened { open_id, tab_id } => {
+            // Record 107: the shell's answer to a `window.open`
+            // from this tab — resolve the opener's `WindowProxy`
+            // against the real tab id. Anything the page did on
+            // the proxy before the answer (a `close()` / a
+            // `postMessage()`) flushes into the pending queues
+            // inside `resolve_window_open` and goes out on the
+            // next tick drain.
+            state
+                .host
+                .lock()
+                .unwrap()
+                .resolve_window_open(open_id, tab_id);
+        }
+        BrowserToRenderer::TabClosed { tab_id } => {
+            // Record 107: some tab closed — record it so a
+            // `WindowProxy` held by this tab reads `closed ===
+            // true` for it.
+            state.host.lock().unwrap().mark_tab_closed(tab_id);
+        }
+        BrowserToRenderer::CrossTabMessage {
+            source_tab_id,
+            data_json,
+            target_origin,
+            source_origin,
+        } => {
+            // Record 107: a `postMessage` from another tab's
+            // window. `target_origin` is enforced here, against
+            // this document's origin — a mismatch drops the
+            // message silently, per spec (the check belongs to
+            // the receiving agent, which alone knows its own
+            // origin). On a match, dispatch a `message` event on
+            // this window with `source` a `WindowProxy` for the
+            // sender tab. No realm yet (no page loaded) drops
+            // the message — there is no window to receive it.
+            let own_origin = {
+                let host = state.host.lock().unwrap();
+                host.document_url()
+                    .map(|u| origin_of(&u))
+                    .unwrap_or_else(|| "null".to_string())
+            };
+            if target_origin != "*" && target_origin != own_origin {
+                // Wrong target origin: silently dropped.
+            } else if let Some(js) = state.tab_js.as_mut() {
+                let _ = js.eval_value(&format!(
+                    "__pluto_dispatch_cross_tab({data_json:?}, {source_origin:?}, {source_tab_id})"
+                ));
+            }
         }
         BrowserToRenderer::DevToolsDomChildren { node, epoch } => {
             // Stage 18 (M9 stage 3): the lazy DOM tree — answered
@@ -3586,6 +3704,27 @@ fn drain_host_requests(state: &mut TabState) {
             host.take_pending_viewport_scroll(),
         )
     };
+    // Record 107: `window.open` / `window.close` / `window.name`
+    // / cross-tab `postMessage` requests stage here and the
+    // async drain forwards them to the shell — the sync drain
+    // has no event sender, like the history requests above.
+    // (`take_pending_window_opens` and friends are `DomHost`
+    // trait methods — the drain needs the trait in scope.)
+    let (window_opens, window_closes, window_name, cross_tab) = {
+        let mut host = state.host.lock().unwrap();
+        (
+            host.take_pending_window_opens(),
+            host.take_pending_window_closes(),
+            host.take_pending_window_name(),
+            host.take_pending_cross_tab_messages(),
+        )
+    };
+    state.staged_window_opens.extend(window_opens);
+    state.staged_window_closes.extend(window_closes);
+    if let Some(name) = window_name {
+        state.staged_window_name = Some(name);
+    }
+    state.staged_cross_tab.extend(cross_tab);
     // Stage 16 Phase 3, Rec 8 (finisher): the sync drain has no
     // event sender, so history requests stage here and the async
     // drain forwards them to the shell.
@@ -3710,6 +3849,52 @@ async fn drain_host_requests_async(
     }
     for delta in std::mem::take(&mut state.staged_history_traversal) {
         if !emit_tab(events, RendererToBrowser::HistoryGo { delta }).await {
+            return;
+        }
+    }
+    // Record 107: forward the staged `window.open` / close /
+    // name / cross-tab requests to the shell, in page order per
+    // kind. A failed send means the tab is dead; stop.
+    for req in std::mem::take(&mut state.staged_window_opens) {
+        if !emit_tab(
+            events,
+            RendererToBrowser::WindowOpen {
+                open_id: req.open_id,
+                url: req.url,
+                target: req.target,
+                noopener: req.noopener,
+                noreferrer: req.noreferrer,
+            },
+        )
+        .await
+        {
+            return;
+        }
+    }
+    for target_tab_id in std::mem::take(&mut state.staged_window_closes) {
+        if !emit_tab(events, RendererToBrowser::WindowClose { target_tab_id }).await {
+            return;
+        }
+    }
+    if let Some(name) = state.staged_window_name.take()
+        && !emit_tab(events, RendererToBrowser::WindowName { name }).await
+    {
+        return;
+    }
+    for (target_tab_id, data_json, target_origin, source_origin) in
+        std::mem::take(&mut state.staged_cross_tab)
+    {
+        if !emit_tab(
+            events,
+            RendererToBrowser::CrossTabMessage {
+                target_tab_id,
+                data_json,
+                target_origin,
+                source_origin,
+            },
+        )
+        .await
+        {
             return;
         }
     }
@@ -4486,10 +4671,13 @@ async fn submit_form(
         eprintln!("[pluto] form target {target} not supported in M5 — submission dropped");
         return;
     }
+    // Record 106: a form's action resolves against the effective
+    // base (the `<base>` URL); an empty action submits to the
+    // effective base itself.
     let base_url = state
         .document
         .as_ref()
-        .map(|doc| doc.base_url().to_string())
+        .map(|doc| doc.effective_base_url().to_string())
         .unwrap_or_default();
     let url = if action.trim().is_empty() {
         base_url.clone()
@@ -4872,6 +5060,9 @@ fn start_navigation_with_body(
     state.last_canvas_announced.clear();
     state.animation_visible.clear();
     state.animation_geometry_pending.clear();
+    // Record 103: a new page drops the old page's pending lazy
+    // geometry replies (their node ids belong to the old DOM).
+    state.lazy_geometry_pending.clear();
     // The shell resets its scroll on commit; mirror it here (the
     // viewport scroll is mirrored, not messaged — see
     // `viewport_scroll`). A traversal / reload restores the
@@ -5028,6 +5219,12 @@ async fn handle_nav_outcome(
                 .insert(visited_key(&final_url).to_string());
             state.document = Some((*document).clone());
             state.document_epoch = Some(epoch);
+            // Record 106: the fetch backend resolves `fetch()`
+            // URLs against the committed document's effective
+            // base (the `<base>` URL) from here on.
+            if let Some(backend) = &state.fetch_backend {
+                backend.set_effective_base_url(document.effective_base_url());
+            }
             // Stage 11 Rec 7: determine the favicon now that the
             // document is committed — link[rel=icon], else the
             // origin's /favicon.ico, once per origin per session.
@@ -5068,11 +5265,9 @@ async fn handle_nav_outcome(
                 epoch,
                 // Record 100: the committed document's
                 // `<meta http-equiv="refresh">`, if any — the
-                // shell schedules the redirect.
-                meta_refresh: crate::page::find_meta_refresh(
-                    document.as_ref(),
-                    document.base_url(),
-                ),
+                // shell schedules the redirect. Record 106: it
+                // resolves against the document's effective base.
+                meta_refresh: crate::page::find_meta_refresh(document.as_ref()),
             })
             .await
             {
@@ -5118,7 +5313,9 @@ fn maybe_request_favicon(state: &mut TabState, final_url: &str) {
     let Some(doc) = state.document.as_ref() else {
         return;
     };
-    let Some(favicon_url) = ImageStore::favicon_url_for(doc.dom(), final_url) else {
+    // Record 106: a favicon `<link href>` resolves against the
+    // effective base (the `<base>` URL).
+    let Some(favicon_url) = ImageStore::favicon_url_for(doc.dom(), doc.effective_base_url()) else {
         return;
     };
     let origin = origin_of(final_url);
@@ -5158,7 +5355,16 @@ fn maybe_request_font_faces(state: &mut TabState) {
     let Some(doc) = state.document.as_ref() else {
         return;
     };
-    let base_url = doc.base_url().to_string();
+    // Record 106: `@font-face` sources in an inline `<style>`
+    // resolve against the document's effective base (the `<base>`
+    // URL). Known approximation, unchanged by this round: a
+    // face from an *external* sheet should resolve against that
+    // sheet's URL, but the merged sheet drops per-rule sheet
+    // provenance — follow-up. The fetch request's own base stays
+    // the document URL: it is the fetch's *origin*, not a
+    // resolution base.
+    let base_url = doc.effective_base_url().to_string();
+    let origin_url = doc.base_url().to_string();
     let mut count = 0;
     for face in doc.sheet().font_faces.iter() {
         if count >= 16 {
@@ -5178,7 +5384,7 @@ fn maybe_request_font_faces(state: &mut TabState) {
         }
         count += 1;
         let request =
-            page::font_resource_request(&url, &base_url, state.tab_id, state.nav_epoch);
+            page::font_resource_request(&url, &origin_url, state.tab_id, state.nav_epoch);
         let fetch = state.fetch_source.clone();
         let cancel = state
             .nav_cancel
@@ -5375,7 +5581,16 @@ fn maybe_request_background_images(state: &mut TabState) {
     let Some(doc) = state.document.as_ref() else {
         return;
     };
-    let base_url = doc.base_url().to_string();
+    // Record 106: a stylesheet `url()` resolves against the
+    // document's effective base (the `<base>` URL) — correct
+    // for inline `<style>`; a URL from an *external* sheet
+    // should resolve against that sheet's URL, but the merged
+    // sheet drops per-rule provenance (same approximation as
+    // fonts — follow-up). The `ImageRequest`'s own `base_url`
+    // stays the document URL: it is the fetch's *origin*, not
+    // a resolution base.
+    let base_url = doc.effective_base_url().to_string();
+    let origin_url = doc.base_url().to_string();
     for (count, raw) in state
         .images
         .document_background_urls(doc.dom(), doc.sheet())
@@ -5390,7 +5605,7 @@ fn maybe_request_background_images(state: &mut TabState) {
             state,
             ImageRequest {
                 url,
-                base_url: base_url.clone(),
+                base_url: origin_url.clone(),
                 is_imageset: false,
                 integrity: None,
             },
@@ -6363,7 +6578,9 @@ async fn layout_and_submit(
             Some(doc) => state.images.build_image_map(
                 doc.dom(),
                 doc.sheet(),
-                doc.base_url(),
+                // Record 106: `<img>` / `<picture>` sources
+                // resolve against the effective base.
+                doc.effective_base_url(),
                 state.viewport.0,
                 1.0,
             ),
@@ -6902,6 +7119,100 @@ fn check_animation_visibility(state: &mut TabState) {
             return;
         }
         state.animation_geometry_pending.push((id, rx));
+    }
+}
+
+/// Record 103: ask the layout actor for the geometry of every
+/// lazy image in the live document that has not been requested
+/// yet, so the poll step can fetch the ones near the viewport.
+/// Mirrors `check_animation_visibility` (one `Geometry` job per
+/// node, replies polled by the tick): nodes already pending or
+/// whose URL the store already handled are not re-asked. Runs
+/// after a relayout, on scroll, and every ~30 ticks as a
+/// backstop — a lazy image is never fetched by the scanner, so
+/// this is its only fetch trigger.
+fn check_lazy_images(state: &mut TabState) {
+    if !state.has_document {
+        return;
+    }
+    let Some(doc) = state.document.as_ref() else {
+        return;
+    };
+    let pending: HashSet<NodeId> = state
+        .lazy_geometry_pending
+        .iter()
+        .map(|(id, _, _)| *id)
+        .collect();
+    let requests = crate::images::lazy_image_requests(
+        doc.dom(),
+        // Record 106: lazy `<img>` sources resolve against the
+        // effective base.
+        doc.effective_base_url(),
+        state.viewport.0,
+        1.0,
+    );
+    for (node, req) in requests {
+        if pending.contains(&node) || state.images.has_request(&req.url) {
+            continue;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if state
+            .layout_tx
+            .send(LayoutJob::Geometry { id: node, reply: tx })
+            .is_err()
+        {
+            return;
+        }
+        state.lazy_geometry_pending.push((node, req, rx));
+    }
+}
+
+/// Record 103: poll the pending lazy-image `Geometry` replies
+/// (non-blocking, every tick — same shape as
+/// `poll_animation_geometry`). A reply whose rect is near the
+/// viewport (viewport expanded by `LAZY_LOAD_MARGIN_PX` on every
+/// side) fires the fetch; a node with no box is dropped (the
+/// next check re-asks it — it may gain a box later); a dead
+/// reply channel fails open to a fetch, like the animation
+/// check, rather than freezing the image forever.
+fn poll_lazy_geometry(state: &mut TabState) {
+    let (vx, vy) = state.viewport_scroll;
+    let (vw, vh) = state.viewport;
+    let margin = crate::images::LAZY_LOAD_MARGIN_PX;
+    let mut i = 0;
+    while i < state.lazy_geometry_pending.len() {
+        let recv_result = {
+            let (_, _, rx) = &state.lazy_geometry_pending[i];
+            rx.try_recv()
+        };
+        match recv_result {
+            Ok(geometry) => {
+                let visible = match geometry {
+                    Some(g) => {
+                        let x0 = g.x as f32;
+                        let y0 = g.y as f32;
+                        let x1 = x0 + g.width as f32;
+                        let y1 = y0 + g.height as f32;
+                        x1 > vx - margin
+                            && x0 < vx + vw + margin
+                            && y1 > vy - margin
+                            && y0 < vy + vh + margin
+                    }
+                    None => false,
+                };
+                let (_, req, _) = state.lazy_geometry_pending.remove(i);
+                if visible {
+                    handle_image_request(state, req);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                i += 1;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let (_, req, _) = state.lazy_geometry_pending.remove(i);
+                handle_image_request(state, req);
+            }
+        }
     }
 }
 
@@ -7782,6 +8093,9 @@ async fn handle_wheel(
     // re-layout — the step reads the tree as it stands).
     if scrolled || rx != 0.0 || ry != 0.0 {
         run_intersection_observer_step(state).await;
+        // Record 103: the same scroll may have moved a lazy
+        // image into the prefetch margin — check now.
+        check_lazy_images(state);
     }
 }
 
@@ -12954,6 +13268,176 @@ mod tests {
         }
     }
 
+    /// Record 107: the sync drain stages a `window.open`
+    /// request from the host, and the async drain forwards it
+    /// to the shell as `RendererToBrowser::WindowOpen`.
+    #[tokio::test]
+    async fn record107_drain_forwards_window_open() {
+        let _home = worker_home();
+        let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(100);
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            events_tx,
+        );
+        let js = state.tab_js();
+        js.eval_script(
+            "window.open('https://a.example/x', '_blank', 'noopener');",
+            "test.js",
+        )
+        .unwrap();
+        js.run_until_idle().unwrap();
+        drain_host_requests(&mut state);
+        assert_eq!(state.staged_window_opens.len(), 1);
+        let req = &state.staged_window_opens[0];
+        assert_eq!(req.open_id, 1);
+        assert_eq!(req.url, "https://a.example/x");
+        assert_eq!(req.target, "_blank");
+        assert!(req.noopener);
+        assert!(!req.noreferrer);
+        let events = state.events.clone();
+        drain_host_requests_async(&mut state, &events).await;
+        assert!(state.staged_window_opens.is_empty());
+        let event = events_rx.recv().await.expect("WindowOpen forwarded");
+        match event {
+            RendererToBrowser::WindowOpen {
+                open_id,
+                url,
+                target,
+                noopener,
+                noreferrer,
+            } => {
+                assert_eq!(open_id, 1);
+                assert_eq!(url, "https://a.example/x");
+                assert_eq!(target, "_blank");
+                assert!(noopener);
+                assert!(!noreferrer);
+            }
+            other => panic!("expected WindowOpen, got {other:?}"),
+        }
+    }
+
+    /// Record 107: `SetOpener` / `WindowOpened` / `TabClosed`
+    /// update the host's opener and closed sets, so a
+    /// `WindowProxy` held by this tab reads them live.
+    #[tokio::test]
+    async fn record107_commands_set_opener_and_resolve_open() {
+        let _home = worker_home();
+        let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(100);
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            events_tx,
+        );
+        let events = state.events.clone();
+        assert_eq!(state.host.lock().unwrap().opener_tab_id(), None);
+        handle_single_command(
+            &mut state,
+            &events,
+            BrowserToRenderer::SetOpener {
+                opener_tab_id: Some(3),
+                noopener: false,
+            },
+        )
+        .await;
+        assert_eq!(state.host.lock().unwrap().opener_tab_id(), Some(3));
+        // A `window.open` from this tab, then the shell's answer.
+        let js = state.tab_js();
+        js.eval_script("window.open('https://a.example/x', '_blank');", "test.js")
+            .unwrap();
+        js.run_until_idle().unwrap();
+        drain_host_requests(&mut state);
+        assert_eq!(state.staged_window_opens.len(), 1);
+        handle_single_command(
+            &mut state,
+            &events,
+            BrowserToRenderer::WindowOpened {
+                open_id: 1,
+                tab_id: 7,
+            },
+        )
+        .await;
+        assert!(!state.host.lock().unwrap().is_open_closed(1));
+        handle_single_command(
+            &mut state,
+            &events,
+            BrowserToRenderer::TabClosed { tab_id: 7 },
+        )
+        .await;
+        assert!(state.host.lock().unwrap().is_open_closed(1));
+    }
+
+    /// Record 107: a `CrossTabMessage` whose target origin
+    /// matches this document's origin dispatches a `message`
+    /// event on the window; a mismatch drops it silently.
+    #[tokio::test]
+    async fn record107_cross_tab_message_dispatch_and_origin_check() {
+        let _home = worker_home();
+        let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(100);
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            events_tx,
+        );
+        let events = state.events.clone();
+        let js = state.tab_js();
+        js.eval_script(
+            "globalThis.__got = null; \
+             window.addEventListener('message', (e) => { __got = e.data; });",
+            "test.js",
+        )
+        .unwrap();
+        js.run_until_idle().unwrap();
+        // No document loaded: this tab's origin is "null", so a
+        // "null" target origin matches and dispatches.
+        handle_single_command(
+            &mut state,
+            &events,
+            BrowserToRenderer::CrossTabMessage {
+                source_tab_id: 9,
+                data_json: "{\"ping\":1}".to_string(),
+                target_origin: "null".to_string(),
+                source_origin: "https://other.example".to_string(),
+            },
+        )
+        .await;
+        let ping = state
+            .tab_js()
+            .eval_value("__got.ping")
+            .expect("message dispatched");
+        assert_eq!(ping, pluto_js::JsValue::Number(1.0));
+        // A target origin that is not this tab's drops silently
+        // — the listener never sees the second message.
+        handle_single_command(
+            &mut state,
+            &events,
+            BrowserToRenderer::CrossTabMessage {
+                source_tab_id: 9,
+                data_json: "{\"ping\":2}".to_string(),
+                target_origin: "https://nope.example".to_string(),
+                source_origin: "https://other.example".to_string(),
+            },
+        )
+        .await;
+        let ping = state
+            .tab_js()
+            .eval_value("__got.ping")
+            .expect("listener state reads back");
+        assert_eq!(ping, pluto_js::JsValue::Number(1.0));
+    }
+
     #[test]
     fn visited_key_strips_fragment() {
         assert_eq!(visited_key("https://example.com/a#b"), "https://example.com/a");
@@ -14523,6 +15007,127 @@ mod tests {
         for text in &console {
             eprintln!("[probe] console-history: {text}");
         }
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 103 diagnostic probe (ignored in the gate): drive a
+    /// page with two `loading="lazy"` images through the real
+    /// worker and watch the server's hit log — the above-fold
+    /// image fetches, the one 5000 px down does not, and after a
+    /// navigation that restores scroll 5000 the far image fetches
+    /// too. Before this round every image fetched eagerly: the
+    /// scanner discovered lazy imgs like any other.
+    #[tokio::test]
+    #[ignore]
+    async fn record103_lazy_images_fetch_only_near_viewport() {
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, ImageEncoder};
+        // A 2x2 red PNG for both images (same bytes, different
+        // URLs — the store dedups by URL, so each fetches once).
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[255u8, 0, 0, 255].repeat(4), 2, 2, ExtendedColorType::Rgba8)
+            .expect("test PNG encodes");
+        let page = "<!doctype html><html><head><title>lazy</title></head><body>\
+            <img src=\"/above.png\" loading=\"lazy\" width=\"10\" height=\"10\">\
+            <div style=\"height:5000px\"></div>\
+            <img src=\"/below.png\" loading=\"lazy\" width=\"10\" height=\"10\">\
+            </body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            ("/above.png".to_string(), "image/png".to_string(), png.clone()),
+            ("/below.png".to_string(), "image/png".to_string(), png),
+        ]);
+        let hits: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        {
+            let routes = std::sync::Arc::clone(&routes);
+            let hits = std::sync::Arc::clone(&hits);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let routes = std::sync::Arc::clone(&routes);
+                    let hits = std::sync::Arc::clone(&hits);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        let request = String::from_utf8_lossy(&buf[..n]);
+                        let path = request
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        hits.lock().unwrap().push(path.clone());
+                        let (content_type, body): (String, Vec<u8>) = routes
+                            .iter()
+                            .find(|(p, _, _)| *p == path)
+                            .map(|(_, ct, b)| (ct.clone(), b.clone()))
+                            .unwrap_or_else(|| {
+                                ("text/plain".to_string(), b"not found".to_vec())
+                            });
+                        let status = if body == b"not found" { "404 Not Found" } else { "200 OK" };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let mut response = response.into_bytes();
+                        response.extend_from_slice(&body);
+                        let _ = stream.write_all(&response).await;
+                    });
+                }
+            });
+        }
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let base = format!("http://127.0.0.1:{}/", addr.port());
+        let nav = |scroll: (f32, f32)| BrowserToRenderer::CommitNavigation {
+            url: base.clone(),
+            state_json: None,
+            traversal: false,
+            scroll,
+        };
+        // Drain events until a deadline so the worker's tick
+        // loop keeps running and its event channel never blocks.
+        async fn drain(rx: &mut mpsc::Receiver<crate::Message>, secs: u64) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+            while std::time::Instant::now() < deadline {
+                let _ = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+            }
+        }
+        cmd_tx.send(nav((0.0, 0.0))).expect("worker takes the command");
+        drain(&mut event_rx, 12).await;
+        let hits_now = hits.lock().unwrap().clone();
+        eprintln!("[probe] phase 1 hits={hits_now:?}");
+        assert!(
+            hits_now.iter().any(|p| p == "/above.png"),
+            "above-fold lazy image fetches, got {hits_now:?}"
+        );
+        assert!(
+            !hits_now.iter().any(|p| p == "/below.png"),
+            "below-fold lazy image must NOT fetch yet, got {hits_now:?}"
+        );
+        // A fresh navigation restoring scroll 5000 puts the far
+        // image in view: the lazy check (backstop cadence) must
+        // fetch it now.
+        cmd_tx.send(nav((0.0, 5000.0))).expect("worker takes the command");
+        drain(&mut event_rx, 12).await;
+        let hits_now = hits.lock().unwrap().clone();
+        eprintln!("[probe] phase 2 hits={hits_now:?}");
+        assert!(
+            hits_now.iter().any(|p| p == "/below.png"),
+            "scrolled-into-view lazy image fetches, got {hits_now:?}"
+        );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");

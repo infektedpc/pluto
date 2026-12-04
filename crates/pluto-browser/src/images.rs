@@ -279,6 +279,14 @@ impl ImageStore {
         matches!(self.by_url.get(url), Some(ImageState::Broken))
     }
 
+    /// True when this URL is already in flight, decoded, or
+    /// broken (record 103): the lazy sweep uses it to skip
+    /// images it already handled — a re-check never re-asks
+    /// for a URL whose fetch is running or done.
+    pub fn has_request(&self, url: &str) -> bool {
+        self.by_url.contains_key(url)
+    }
+
     /// Fetch + decode one image on detached tasks (call only
     /// after [`request`](Self::request) returned `true`). The
     /// fetch runs through the loader (all Stage 9 gates apply);
@@ -701,6 +709,79 @@ impl ImageStore {
     }
 }
 
+/// How far outside the viewport a lazy image may sit and still
+/// fetch (record 103): the prefetch margin, in CSS px. The HTML
+/// spec leaves the distance to the user agent — browsers pick
+/// roughly a viewport or two of lookahead so an image is decoded
+/// by the time the user scrolls it into view; 1000 px is that
+/// order of magnitude on a desktop viewport, and it is one
+/// named constant so the tradeoff is tunable in one place.
+pub const LAZY_LOAD_MARGIN_PX: f32 = 1000.0;
+
+/// The document's lazy images (record 103): every `<img
+/// loading="lazy">` with a resolvable URL, as (node, request)
+/// pairs in document order. The scanner never discovers these
+/// (see `pluto_html::scanner`), so this DOM walk is the only
+/// fetch trigger — the tab thread's lazy sweep asks the layout
+/// actor for each node's geometry and fetches the ones near the
+/// viewport. Selection is the same as the eager path
+/// (`select_img_url_from_dom`: picture sources, then srcset,
+/// then src), with the scanner's plain-`src` fallback for a
+/// `data:` src (which `select_img_url` excludes).
+pub fn lazy_image_requests(
+    dom: &Dom,
+    base_url: &str,
+    viewport_width: f32,
+    dpr: f32,
+) -> Vec<(NodeId, ImageRequest)> {
+    let mut out = Vec::new();
+    if let Some(root) = dom.root() {
+        collect_lazy_img_nodes(dom, root, base_url, viewport_width, dpr, &mut out);
+    }
+    out
+}
+
+fn collect_lazy_img_nodes(
+    dom: &Dom,
+    id: NodeId,
+    base_url: &str,
+    viewport_width: f32,
+    dpr: f32,
+    out: &mut Vec<(NodeId, ImageRequest)>,
+) {
+    if dom.tag(id) == Some("img")
+        && dom
+            .attr(id, "loading")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"))
+    {
+        let (url, is_imageset) = match select_img_url_from_dom(dom, id, viewport_width, dpr) {
+            Some((url, is_imageset)) => (url, is_imageset),
+            None => match dom.attr(id, "src") {
+                Some(src) if !src.trim().is_empty() => (src.to_string(), false),
+                _ => {
+                    // No URL at all: nothing to fetch, ever.
+                    for &child in dom.children(id) {
+                        collect_lazy_img_nodes(dom, child, base_url, viewport_width, dpr, out);
+                    }
+                    return;
+                }
+            },
+        };
+        out.push((
+            id,
+            ImageRequest {
+                url: pluto_html::resolve_url(base_url, &url),
+                base_url: base_url.to_string(),
+                is_imageset,
+                integrity: dom.attr(id, "integrity").map(str::to_string),
+            },
+        ));
+    }
+    for &child in dom.children(id) {
+        collect_lazy_img_nodes(dom, child, base_url, viewport_width, dpr, out);
+    }
+}
+
 fn collect_favicon_links(
     dom: &Dom,
     id: NodeId,
@@ -1083,5 +1164,72 @@ mod tests {
         assert_eq!(req.destination, Destination::Image);
         assert_eq!(req.origin, "https://example.com");
         assert_eq!(req.top_level_site, "https://example.com");
+    }
+
+    // --- Record 103 (images round): lazy loading ---
+
+    #[test]
+    fn record103_lazy_image_requests_collects_only_lazy_imgs() {
+        let dom = parse(
+            "<img src=\"/eager.png\">\
+             <img src=\"/lazy.png\" loading=\"lazy\">\
+             <img src=\"/lazy2.png\" loading=\" LAZY \">\
+             <img src=\"/eager2.png\" loading=\"eager\">\
+             <img src=\"/lazy-srcset.png\" srcset=\"/lazy-small.png 1x, /lazy-big.png 2x\" loading=\"lazy\">",
+        );
+        let reqs = lazy_image_requests(&dom, "https://example.com/", 1024.0, 1.0);
+        assert_eq!(reqs.len(), 3, "only the three lazy imgs");
+        assert_eq!(reqs[0].1.url, "https://example.com/lazy.png");
+        assert!(!reqs[0].1.is_imageset);
+        assert_eq!(reqs[1].1.url, "https://example.com/lazy2.png");
+        // A lazy srcset selects exactly one candidate, like the
+        // eager path (1x at DPR 1).
+        assert_eq!(reqs[2].1.url, "https://example.com/lazy-small.png");
+        assert!(reqs[2].1.is_imageset);
+        // Nodes are distinct and in document order.
+        assert_ne!(reqs[0].0, reqs[1].0);
+        assert_ne!(reqs[1].0, reqs[2].0);
+    }
+
+    #[test]
+    fn record103_lazy_image_requests_picture_and_data_fallback() {
+        let dom = parse(
+            "<picture><source srcset=\"/pic.webp\" type=\"image/webp\">\
+             <img src=\"/fallback.png\" loading=\"lazy\"></picture>",
+        );
+        let reqs = lazy_image_requests(&dom, "https://example.com/", 1024.0, 1.0);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].1.url, "https://example.com/pic.webp");
+        assert!(reqs[0].1.is_imageset, "picture source is an imageset");
+        // A lazy data: img still gets a request (decoded inline
+        // when it nears the viewport, like any data: image).
+        let dom = parse("<img src=\"data:image/png;base64,iVBORw0KGgo=\" loading=\"lazy\">");
+        let reqs = lazy_image_requests(&dom, "https://example.com/", 1024.0, 1.0);
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].1.url.starts_with("data:image/png"));
+        // A lazy img with no URL at all yields nothing.
+        let dom = parse("<img loading=\"lazy\" alt=\"nothing\">");
+        assert!(lazy_image_requests(&dom, "https://example.com/", 1024.0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn record103_has_request_tracks_all_store_states() {
+        let mut store = ImageStore::new();
+        let url = "https://example.com/a.png";
+        assert!(!store.has_request(url));
+        store.request(&ImageRequest {
+            url: url.to_string(),
+            base_url: "https://example.com/page".to_string(),
+            is_imageset: false,
+            integrity: None,
+        });
+        assert!(store.has_request(url), "in-flight counts");
+        let frames = decode_animated(&png_2x2_red()).expect("PNG decodes");
+        store
+            .apply_outcome(ImageOutcome::Decoded { url: url.to_string(), epoch: 1, frames }, false)
+            .expect("applies");
+        assert!(store.has_request(url), "ready counts");
+        store.apply_outcome(ImageOutcome::Failed { url: "https://example.com/b.png".to_string(), epoch: 1 }, false);
+        assert!(store.has_request("https://example.com/b.png"), "broken counts");
     }
 }

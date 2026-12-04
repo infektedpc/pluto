@@ -171,7 +171,18 @@ pub const FEED_CHUNK_BYTES: usize = 4096;
 pub struct Document {
     dom: Dom,
     sheet: Stylesheet,
+    /// The document URL (final URL after redirects): the origin,
+    /// referrer, and storage identity. Never the `<base>` URL.
     base_url: String,
+    /// The effective base URL for resolving relative URLs (links,
+    /// images, scripts, stylesheets, forms): the first `<base
+    /// href>` in tree order, resolved against `base_url` — or
+    /// `base_url` itself when there is no usable base (record
+    /// 106; see `pluto_html::effective_base_url`). Computed at
+    /// construction and recomputed by `with_dom` / `from_parts`
+    /// from the DOM they carry, so a script-mutated `<base>` is
+    /// honoured by the next sync.
+    effective_base_url: String,
     /// `defer` (and `type="module"`) scripts, in document order: run
     /// after the parse, before `DOMContentLoaded` (Stage 7).
     pub defer_scripts: Vec<NodeId>,
@@ -214,11 +225,24 @@ impl Document {
         &self.base_url
     }
 
+    /// The effective base URL relative URLs resolve against: the
+    /// first `<base href>` in tree order, resolved against
+    /// [`Document::base_url`] — or the document URL itself when
+    /// there is no usable base (record 106). Origin, referrer,
+    /// and storage keep using `base_url`; only *resolution* uses
+    /// this.
+    pub fn effective_base_url(&self) -> &str {
+        &self.effective_base_url
+    }
+
     /// A copy of this document with `dom` swapped in (the wave-2b
     /// integration re-syncs the `Document` from the host's live
-    /// `Dom` after scripts have mutated it).
+    /// `Dom` after scripts have mutated it). The effective base
+    /// is recomputed from the new DOM, so a script-inserted or
+    /// -changed `<base>` takes effect on the next sync.
     pub fn with_dom(&self, dom: Dom) -> Document {
         let mut doc = self.clone();
+        doc.effective_base_url = pluto_html::effective_base_url(&dom, &doc.base_url);
         doc.dom = dom;
         doc
     }
@@ -226,9 +250,11 @@ impl Document {
     /// A document from its parts (the JS host builds the document
     /// the layout actor should lay out from the live `Dom`). No
     /// external sheets were fetched on this path, so nothing is
-    /// pending and the cache is empty.
+    /// pending and the cache is empty. The effective base is
+    /// computed from the DOM, so a live `<base>` is honoured.
     pub fn from_parts(dom: Dom, sheet: Stylesheet, base_url: &str) -> Document {
         Document {
+            effective_base_url: pluto_html::effective_base_url(&dom, base_url),
             dom,
             sheet,
             base_url: base_url.to_string(),
@@ -265,7 +291,7 @@ impl Document {
         }
         self.pending_stylesheets
             .retain(|u| !fetched.contains_key(u));
-        self.sheet = merge_sources(&self.style_sources, &self.sheet_cache, &self.base_url);
+        self.sheet = merge_sources(&self.style_sources, &self.sheet_cache, &self.effective_base_url);
         true
     }
 }
@@ -1738,7 +1764,13 @@ impl<'h> StreamingLoad<'h> {
         // in both fetch modes.
         let origin = Origin::from_url(&self.base_url);
         let sources = collect_style_sources(&dom, Some((&self.csp, &origin)));
-        let sheet = merge_sources(&sources, &self.sheet_cache, &self.base_url);
+        // Record 106: external stylesheet hrefs resolve against
+        // the effective base (the `<base>` URL), not the document
+        // URL — the fetch cache is keyed by the resolved URL the
+        // streaming discoveries used, so resolving here against
+        // anything else would miss the cache and drop the sheet.
+        let effective_base_url = pluto_html::effective_base_url(&dom, &self.base_url);
+        let sheet = merge_sources(&sources, &self.sheet_cache, &effective_base_url);
         // Site-compat round: external sheets still in flight when
         // the render-blocking deadline fired are pending, not
         // failed — the tab thread fetches them after commit and
@@ -1748,7 +1780,7 @@ impl<'h> StreamingLoad<'h> {
             .iter()
             .filter_map(|source| match source {
                 StyleSource::External { href, .. } => {
-                    let resolved = resolve_url(&self.base_url, href);
+                    let resolved = resolve_url(&effective_base_url, href);
                     self.sheet_timed_out
                         .contains(&resolved)
                         .then_some(resolved)
@@ -1758,7 +1790,7 @@ impl<'h> StreamingLoad<'h> {
             .collect();
         let held_scripts = held_scripts(
             &dom,
-            &self.base_url,
+            &effective_base_url,
             &parsed.defer_scripts,
             &parsed.async_scripts,
             &self.paused_scripts,
@@ -1768,6 +1800,7 @@ impl<'h> StreamingLoad<'h> {
             dom,
             sheet,
             base_url: self.base_url,
+            effective_base_url,
             defer_scripts: parsed.defer_scripts,
             async_scripts: parsed.async_scripts,
             held_scripts,
@@ -1896,17 +1929,21 @@ pub fn parse_document(html: &str) -> Document {
 }
 
 /// Like [`parse_document`], with the base URL relative URLs resolve
-/// against (the document's final URL after redirects).
+/// against (the document's final URL after redirects). The
+/// effective base is computed from the parsed DOM's first
+/// `<base href>` (record 106).
 pub fn parse_document_with_base(html: &str, base_url: &str) -> Document {
     let dom = pluto_html::parse(html);
     // No policies known on this path (see `collect_style_sources`):
     // inline `<style>` blocks are allowed, as before.
     let sources = collect_style_sources(&dom, None);
-    let sheet = merge_sources(&sources, &HashMap::new(), base_url);
+    let effective_base_url = pluto_html::effective_base_url(&dom, base_url);
+    let sheet = merge_sources(&sources, &HashMap::new(), &effective_base_url);
     Document {
         dom,
         sheet,
         base_url: base_url.to_string(),
+        effective_base_url,
         defer_scripts: Vec::new(),
         async_scripts: Vec::new(),
         held_scripts: Vec::new(),
@@ -1977,7 +2014,10 @@ pub fn find_link_href(doc: &Document, mut id: NodeId) -> Option<String> {
             if let Some(href) = href
                 && !href.trim().is_empty()
             {
-                return Some(resolve_url(&doc.base_url, href));
+                // Record 106: a click resolves against the
+                // effective base (the `<base>` URL), not the
+                // document URL.
+                return Some(resolve_url(doc.effective_base_url(), href));
             }
             return None;
         }
@@ -1988,10 +2028,9 @@ pub fn find_link_href(doc: &Document, mut id: NodeId) -> Option<String> {
 
 /// The first `<meta http-equiv="refresh">` in the document, if
 /// any: `(delay, url)` — the delay in whole milliseconds and the
-/// URL to navigate to, resolved against the document's base URL
-/// (record 100: this was entirely unimplemented — pages that
-/// redirect via meta refresh, like Google's JS-disabled retry
-/// page, showed a dead "click here" link forever).
+/// URL to navigate to, resolved against the document's effective
+/// base URL (record 106: the `<base>` URL when one is present,
+/// else the document URL).
 ///
 /// Parsing follows the WHATWG refresh algorithm: leading
 /// whitespace, a number (digits and at most one `.`, seconds as a
@@ -2003,7 +2042,7 @@ pub fn find_link_href(doc: &Document, mut id: NodeId) -> Option<String> {
 /// — is not a refresh. The first refresh meta in tree order wins;
 /// the delay is capped at one day so an absurd value cannot park
 /// a navigation forever.
-pub fn find_meta_refresh(doc: &Document, base_url: &str) -> Option<(u64, String)> {
+pub fn find_meta_refresh(doc: &Document) -> Option<(u64, String)> {
     let root = doc.dom.root()?;
     let mut stack = vec![root];
     let mut meta: Option<NodeId> = None;
@@ -2026,8 +2065,8 @@ pub fn find_meta_refresh(doc: &Document, base_url: &str) -> Option<(u64, String)
     let content = doc.dom.attr(meta?, "content")?;
     let (delay_ms, url) = parse_meta_refresh_content(content)?;
     let target = match url {
-        Some(u) if !u.is_empty() => resolve_url(base_url, &u),
-        _ => base_url.to_string(),
+        Some(u) if !u.is_empty() => resolve_url(doc.effective_base_url(), &u),
+        _ => doc.base_url().to_string(),
     };
     Some((delay_ms, target))
 }
@@ -3464,7 +3503,7 @@ mod tests {
             "https://example.com/start",
         );
         assert_eq!(
-            find_meta_refresh(&doc, "https://example.com/start"),
+            find_meta_refresh(&doc),
             Some((5000, "https://example.com/next".to_string()))
         );
         // Bare delay reloads the document URL.
@@ -3473,7 +3512,7 @@ mod tests {
             "https://example.com/start",
         );
         assert_eq!(
-            find_meta_refresh(&doc, "https://example.com/start"),
+            find_meta_refresh(&doc),
             Some((0, "https://example.com/start".to_string()))
         );
         // Case-insensitive `http-equiv` and `URL`, quoted URL,
@@ -3483,7 +3522,7 @@ mod tests {
             "https://example.com/start",
         );
         assert_eq!(
-            find_meta_refresh(&doc, "https://example.com/start"),
+            find_meta_refresh(&doc),
             Some((2500, "https://other.example/x".to_string()))
         );
         // First refresh meta wins.
@@ -3492,7 +3531,7 @@ mod tests {
             "https://example.com/start",
         );
         assert_eq!(
-            find_meta_refresh(&doc, "https://example.com/start"),
+            find_meta_refresh(&doc),
             Some((1000, "https://example.com/first".to_string()))
         );
         // Not refreshes: no digits, junk after the number, `;`
@@ -3509,13 +3548,130 @@ mod tests {
                 &format!("<!doctype html><html><head>{bad}</head><body></body></html>"),
                 "https://example.com/start",
             );
-            assert_eq!(find_meta_refresh(&doc, "https://example.com/start"), None, "{bad}");
+            assert_eq!(find_meta_refresh(&doc), None, "{bad}");
         }
         // No meta at all.
         let doc = parse_document_with_base(
             "<!doctype html><html><head><title>t</title></head><body></body></html>",
             "https://example.com/start",
         );
-        assert_eq!(find_meta_refresh(&doc, "https://example.com/start"), None);
+        assert_eq!(find_meta_refresh(&doc), None);
+    }
+
+    /// Record 106: `<base href>` — the document carries both
+    /// URLs: `base_url()` stays the document URL (origin /
+    /// referrer / storage) while `effective_base_url()` is the
+    /// `<base>` URL, and every resolution site uses it.
+    #[test]
+    fn record106_base_href_splits_document_and_effective_base() {
+        // The record-100 probe case, verbatim: a link that
+        // resolved against the document URL before this round.
+        let doc = parse_document_with_base(
+            "<!doctype html><html><head><base href=\"https://cdn.example/assets/\"></head>\
+             <body><a href=\"page.html\">x</a></body></html>",
+            "https://example.com/dir/page.html",
+        );
+        assert_eq!(doc.base_url(), "https://example.com/dir/page.html");
+        assert_eq!(doc.effective_base_url(), "https://cdn.example/assets/");
+        let a = find_node(&doc, |dom, id| dom.tag(id) == Some("a")).expect("a");
+        assert_eq!(
+            find_link_href(&doc, a).as_deref(),
+            Some("https://cdn.example/assets/page.html")
+        );
+        // No base: the effective base IS the document URL, and
+        // resolution is unchanged.
+        let doc = parse_document_with_base(
+            "<!doctype html><html><head></head><body><a href=\"page.html\">x</a></body></html>",
+            "https://example.com/dir/page.html",
+        );
+        assert_eq!(doc.base_url(), "https://example.com/dir/page.html");
+        assert_eq!(doc.effective_base_url(), "https://example.com/dir/page.html");
+        let a = find_node(&doc, |dom, id| dom.tag(id) == Some("a")).expect("a");
+        assert_eq!(
+            find_link_href(&doc, a).as_deref(),
+            Some("https://example.com/dir/page.html")
+        );
+        // Second base ignored; meta refresh resolves against the
+        // effective base too; a bare delay still reloads the
+        // document URL, not the base.
+        let doc = parse_document_with_base(
+            "<!doctype html><html><head><base href=\"https://cdn.example/\"><base href=\"https://other.example/\">\
+             <meta http-equiv=\"refresh\" content=\"0;url=next\"></head><body></body></html>",
+            "https://example.com/dir/page.html",
+        );
+        assert_eq!(doc.effective_base_url(), "https://cdn.example/");
+        assert_eq!(
+            find_meta_refresh(&doc),
+            Some((0, "https://cdn.example/next".to_string()))
+        );
+        let doc = parse_document_with_base(
+            "<!doctype html><html><head><base href=\"https://cdn.example/\">\
+             <meta http-equiv=\"refresh\" content=\"0\"></head><body></body></html>",
+            "https://example.com/dir/page.html",
+        );
+        assert_eq!(
+            find_meta_refresh(&doc),
+            Some((0, "https://example.com/dir/page.html".to_string()))
+        );
+        // An external stylesheet href resolves against the
+        // effective base when the merge looks it up in the fetch
+        // cache (the streaming discoveries fetch it from there).
+        let dom = pluto_html::parse(
+            "<!doctype html><html><head><base href=\"https://cdn.example/assets/\">\
+             <link rel=\"stylesheet\" href=\"main.css\"></head><body></body></html>",
+        );
+        let sources = collect_style_sources(&dom, None);
+        let mut cache = HashMap::new();
+        cache.insert(
+            "https://cdn.example/assets/main.css".to_string(),
+            "p { color: red; }".to_string(),
+        );
+        let sheet = merge_sources(
+            &sources,
+            &cache,
+            &pluto_html::effective_base_url(&dom, "https://example.com/dir/page.html"),
+        );
+        assert_eq!(
+            sheet.rules.len(),
+            1,
+            "sheet from the base-resolved URL merges"
+        );
+        // The same cache keyed under the document-URL resolution
+        // would NOT merge — the pre-106 behaviour that dropped
+        // the sheet.
+        let sheet = merge_sources(&sources, &cache, "https://example.com/dir/page.html");
+        assert!(
+            sheet.rules.is_empty(),
+            "document-URL resolution misses the cache"
+        );
+    }
+
+    /// Record 106: `with_dom` / `from_parts` recompute the
+    /// effective base from the DOM they carry, so a
+    /// script-inserted `<base>` takes effect on the next sync
+    /// while the document URL never moves.
+    #[test]
+    fn record106_with_dom_recomputes_effective_base() {
+        let doc = parse_document_with_base(
+            "<!doctype html><html><head></head><body></body></html>",
+            "https://example.com/dir/page.html",
+        );
+        assert_eq!(doc.effective_base_url(), "https://example.com/dir/page.html");
+        let dom = pluto_html::parse(
+            "<!doctype html><html><head><base href=\"https://cdn.example/\"></head><body></body></html>",
+        );
+        // Simulate a script mutation: the live DOM gains a base
+        // after the parse — `with_dom` must see it.
+        let doc = doc.with_dom(dom);
+        assert_eq!(doc.base_url(), "https://example.com/dir/page.html");
+        assert_eq!(doc.effective_base_url(), "https://cdn.example/");
+        let doc = Document::from_parts(
+            pluto_html::parse(
+                "<!doctype html><html><head><base href=\"/assets/\"></head><body></body></html>",
+            ),
+            Stylesheet::default(),
+            "https://example.com/dir/page.html",
+        );
+        assert_eq!(doc.effective_base_url(), "https://example.com/assets/");
     }
 }

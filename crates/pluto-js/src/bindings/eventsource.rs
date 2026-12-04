@@ -278,9 +278,11 @@ fn event_source_new<'js>(
 ) -> rquickjs::Result<Value<'js>> {
     let url_str = to_dom_string(ctx, &url)?;
     let host = host_of(bindings).map_err(|e| throw_type_error(ctx, &e))?;
+    // Record 106: the EventSource URL resolves against the
+    // document's effective base URL (the `<base>` URL).
     let base = host
         .borrow()
-        .document_url()
+        .effective_base_url()
         .unwrap_or_else(|| "about:blank".to_string());
     let parsed = url::Url::parse(&url_str)
         .ok()

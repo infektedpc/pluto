@@ -25,7 +25,7 @@ use pluto_html::{Dom, NodeId, NodeKind, SeedKey, parse, parse_fragment};
 use crate::host::{
     AnimateSpec, AnimationInfo, BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
     CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry, QueryCache,
-    WaapiOp,
+    WaapiOp, WindowOpenRequest,
 };
 
 /// Host-visible side effects the test host records (navigation +
@@ -57,6 +57,20 @@ pub struct TestHostLog {
     pub waapi_controls: Vec<(DomKey, u64, WaapiOp)>,
     /// CSS-animation play-state controls, as `(element, name, op)`.
     pub css_controls: Vec<(DomKey, String, WaapiOp)>,
+    /// `window.open` requests (record 107), in order.
+    /// `take_pending_window_opens` drains this same vec, so a
+    /// test asserts from it OR drains it, not both.
+    pub window_opens: Vec<WindowOpenRequest>,
+    /// `window.close()` / `WindowProxy.close()` requests
+    /// (record 107), as the target tab id (`None` = this tab),
+    /// in order.
+    pub window_closes: Vec<Option<u64>>,
+    /// Cross-tab `postMessage` requests (record 107), as
+    /// `(target_tab_id, data_json, target_origin,
+    /// source_origin)` in order.
+    pub cross_tab_messages: Vec<(u64, String, String, String)>,
+    /// `window.name` assignments (record 107), in order.
+    pub window_names: Vec<String>,
 }
 
 // ------------------------------------------------------------------ host
@@ -85,6 +99,11 @@ pub struct TestHost {
     pub geometry_growth: Cell<f64>,
     /// The document's URL (Stage 12 Rec 7: `window.location` base).
     pub document_url: String,
+    /// The effective base URL (record 106, test-only): when set,
+    /// [`DomHost::effective_base_url`] returns it instead of the
+    /// document URL, so binding tests can exercise the `<base>`
+    /// path; `None` (the default) falls back to `document_url`.
+    pub effective_base_url: Option<String>,
     /// Shared side-effect log (navigation + image requests).
     pub log: Arc<Mutex<TestHostLog>>,
     /// Custom validity messages set by `setCustomValidity`.
@@ -140,6 +159,39 @@ pub struct TestHost {
     /// real range to work against (the default geometry has no
     /// overflow — scroll size equals client size).
     pub metrics_scroll_size: Cell<Option<(f64, f64)>>,
+    /// Next worker-local open id for `request_window_open`
+    /// (record 107).
+    pub next_open_id: u64,
+    /// Resolved open ids → real tab ids (record 107): the
+    /// test simulates the shell's `WindowOpened` answer by
+    /// writing here through `resolve_window_open`.
+    pub open_resolutions: std::collections::HashMap<u64, u64>,
+    /// `close()` calls on not-yet-resolved opens (record 107):
+    /// flushed into `window_closes` on `resolve_window_open`.
+    pub open_close_pending: std::collections::HashSet<u64>,
+    /// `postMessage()` calls on not-yet-resolved opens (record
+    /// 107): flushed into `cross_tab_messages` on
+    /// `resolve_window_open`.
+    pub open_message_pending: Vec<(u64, String, String, String)>,
+    /// Tab ids known-closed (record 107): the test writes here
+    /// through `mark_tab_closed` to simulate the shell's
+    /// `TabClosed` broadcast.
+    pub closed_tabs: std::collections::HashSet<u64>,
+    /// This tab's opener tab id (record 107): the test sets it
+    /// directly to exercise `window.opener`.
+    pub opener_tab_id: Option<u64>,
+    /// Whether the opener is severed (record 107): the test
+    /// sets it directly to exercise `noopener`.
+    pub opener_noopener: bool,
+    /// This tab's shell-assigned id (record 107): the test sets
+    /// it directly to exercise the `_self` `window.open`
+    /// proxy. `None` (the default) exercises the `Own` proxy.
+    pub tab_id: Option<u64>,
+    /// This browsing context's name (`window.name`, record 107).
+    pub window_name: String,
+    /// Pending name change for `take_pending_window_name`
+    /// (record 107).
+    pub pending_window_name: Option<String>,
 }
 
 impl TestHost {
@@ -159,6 +211,7 @@ impl TestHost {
             flushes: 0,
             geometry_growth: Cell::new(0.0),
             document_url: "https://example.com/".to_string(),
+            effective_base_url: None,
             log,
             custom_validity: std::collections::HashMap::new(),
             pending_form_submits: Vec::new(),
@@ -177,6 +230,16 @@ impl TestHost {
             scroll_offsets: std::collections::HashMap::new(),
             viewport_scroll: (0.0, 0.0),
             metrics_scroll_size: Cell::new(None),
+            next_open_id: 1,
+            open_resolutions: std::collections::HashMap::new(),
+            open_close_pending: std::collections::HashSet::new(),
+            open_message_pending: Vec::new(),
+            closed_tabs: std::collections::HashSet::new(),
+            opener_tab_id: None,
+            opener_noopener: false,
+            tab_id: None,
+            window_name: String::new(),
+            pending_window_name: None,
         }
     }
 
@@ -1361,6 +1424,14 @@ impl DomHost for TestHost {
         Some(self.document_url.clone())
     }
 
+    fn effective_base_url(&self) -> Option<String> {
+        Some(
+            self.effective_base_url
+                .clone()
+                .unwrap_or_else(|| self.document_url.clone()),
+        )
+    }
+
     fn request_navigation(&mut self, url: &str, replace: bool) {
         self.log
             .lock()
@@ -1395,6 +1466,184 @@ impl DomHost for TestHost {
             .unwrap()
             .history_traversals
             .push(delta);
+    }
+
+    // --- Record 107: `window.open` / `window.close` / `window.name`
+    // --- / `window.opener` / cross-tab `postMessage` ---
+
+    fn request_window_open(
+        &mut self,
+        url: &str,
+        target: &str,
+        noopener: bool,
+        noreferrer: bool,
+    ) -> u64 {
+        let open_id = self.next_open_id;
+        self.next_open_id += 1;
+        self.log.lock().unwrap().window_opens.push(WindowOpenRequest {
+            open_id,
+            url: url.to_string(),
+            target: target.to_string(),
+            noopener,
+            noreferrer,
+        });
+        open_id
+    }
+
+    fn take_pending_window_opens(&mut self) -> Vec<WindowOpenRequest> {
+        std::mem::take(&mut self.log.lock().unwrap().window_opens)
+    }
+
+    fn resolve_window_open(&mut self, open_id: u64, tab_id: u64) {
+        self.open_resolutions.insert(open_id, tab_id);
+        // Flush anything the page did on the proxy before the
+        // shell answered: a queued close, then queued messages,
+        // in call order.
+        if self.open_close_pending.remove(&open_id) {
+            self.log
+                .lock()
+                .unwrap()
+                .window_closes
+                .push(Some(tab_id));
+        }
+        let mut kept = Vec::new();
+        for (oid, data_json, target_origin, source_origin) in
+            std::mem::take(&mut self.open_message_pending)
+        {
+            if oid == open_id {
+                self.log.lock().unwrap().cross_tab_messages.push((
+                    tab_id,
+                    data_json,
+                    target_origin,
+                    source_origin,
+                ));
+            } else {
+                kept.push((oid, data_json, target_origin, source_origin));
+            }
+        }
+        self.open_message_pending = kept;
+    }
+
+    fn open_tab_id(&self, open_id: u64) -> Option<u64> {
+        self.open_resolutions.get(&open_id).copied()
+    }
+
+    fn is_open_closed(&self, open_id: u64) -> bool {
+        self.open_tab_id(open_id)
+            .map(|id| self.closed_tabs.contains(&id))
+            .unwrap_or(false)
+    }
+
+    fn request_open_close(&mut self, open_id: u64) {
+        match self.open_tab_id(open_id) {
+            Some(tab_id) => {
+                self.log.lock().unwrap().window_closes.push(Some(tab_id));
+            }
+            None => {
+                self.open_close_pending.insert(open_id);
+            }
+        }
+    }
+
+    fn request_open_message(
+        &mut self,
+        open_id: u64,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+    ) {
+        match self.open_tab_id(open_id) {
+            Some(tab_id) => {
+                self.log.lock().unwrap().cross_tab_messages.push((
+                    tab_id,
+                    data_json,
+                    target_origin,
+                    source_origin,
+                ));
+            }
+            None => {
+                self.open_message_pending.push((
+                    open_id,
+                    data_json,
+                    target_origin,
+                    source_origin,
+                ));
+            }
+        }
+    }
+
+    fn request_window_close(&mut self, target_tab_id: Option<u64>) {
+        self.log
+            .lock()
+            .unwrap()
+            .window_closes
+            .push(target_tab_id);
+    }
+
+    fn take_pending_window_closes(&mut self) -> Vec<Option<u64>> {
+        std::mem::take(&mut self.log.lock().unwrap().window_closes)
+    }
+
+    fn window_name(&self) -> String {
+        self.window_name.clone()
+    }
+
+    fn set_window_name(&mut self, name: &str) {
+        self.window_name = name.to_string();
+        self.pending_window_name = Some(name.to_string());
+        self.log
+            .lock()
+            .unwrap()
+            .window_names
+            .push(name.to_string());
+    }
+
+    fn take_pending_window_name(&mut self) -> Option<String> {
+        self.pending_window_name.take()
+    }
+
+    fn opener_tab_id(&self) -> Option<u64> {
+        if self.opener_noopener {
+            None
+        } else {
+            self.opener_tab_id
+        }
+    }
+
+    fn set_opener(&mut self, opener_tab_id: Option<u64>, noopener: bool) {
+        self.opener_tab_id = opener_tab_id;
+        self.opener_noopener = noopener;
+    }
+
+    fn is_tab_closed(&self, tab_id: u64) -> bool {
+        self.closed_tabs.contains(&tab_id)
+    }
+
+    fn mark_tab_closed(&mut self, tab_id: u64) {
+        self.closed_tabs.insert(tab_id);
+    }
+
+    fn request_cross_tab_message(
+        &mut self,
+        target_tab_id: u64,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+    ) {
+        self.log.lock().unwrap().cross_tab_messages.push((
+            target_tab_id,
+            data_json,
+            target_origin,
+            source_origin,
+        ));
+    }
+
+    fn take_pending_cross_tab_messages(&mut self) -> Vec<(u64, String, String, String)> {
+        std::mem::take(&mut self.log.lock().unwrap().cross_tab_messages)
+    }
+
+    fn own_tab_id(&self) -> Option<u64> {
+        self.tab_id
     }
 
     fn attribute_names(&self, key: DomKey) -> Vec<String> {

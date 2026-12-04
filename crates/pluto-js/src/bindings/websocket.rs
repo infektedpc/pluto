@@ -191,11 +191,12 @@ fn websocket_new<'js>(
     // Resolve against the document base; a bad URL is a
     // `SyntaxError`, and a non-`ws:`/`wss:` scheme is a
     // `SyntaxError` too (spec: the URL must use a WebSocket
-    // scheme).
+    // scheme). Record 106: the base is the effective base URL
+    // (the `<base>` URL when one is present).
     let host = host_of(bindings).map_err(|e| throw_type_error(ctx, &e))?;
     let base = host
         .borrow()
-        .document_url()
+        .effective_base_url()
         .unwrap_or_else(|| "about:blank".to_string());
     let parsed = url::Url::parse(&url_str)
         .ok()

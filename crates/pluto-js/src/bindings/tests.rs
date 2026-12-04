@@ -2758,6 +2758,298 @@ fn image_constructor_and_document_images() {
     );
 }
 
+/// Record 106: `document.baseURI` reads the effective base URL,
+/// and a relative `img.src` resolves against it — while the
+/// image request's origin base stays the document URL.
+#[test]
+fn record106_document_base_uri_and_image_src_use_effective_base() {
+    let log = Arc::new(Mutex::new(TestHostLog::default()));
+    let mut host = TestHost::from_html_with_log(DOC, Arc::clone(&log));
+    host.document_url = "https://example.com/dir/page.html".to_string();
+    host.effective_base_url = Some("https://cdn.example/assets/".to_string());
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(host));
+    run(
+        &mut tab,
+        "globalThis.__base = document.baseURI; \
+         const img = new Image(); \
+         img.src = 'pic.png'; \
+         globalThis.__src = img.src;",
+    );
+    assert_eq!(read_str(&mut tab, "__base"), "https://cdn.example/assets/");
+    assert_eq!(
+        read_str(&mut tab, "__src"),
+        "https://cdn.example/assets/pic.png"
+    );
+    assert_eq!(
+        log.lock().unwrap().image_requests,
+        vec![(
+            "https://cdn.example/assets/pic.png".to_string(),
+            "https://example.com/dir/page.html".to_string()
+        )]
+    );
+    // Without an effective-base override, baseURI is the
+    // document URL.
+    let mut tab = test_tab();
+    run(&mut tab, "globalThis.__base = document.baseURI;");
+    assert_eq!(read_str(&mut tab, "__base"), "https://example.com/");
+}
+
+/// Record 107: `window.open` records a request on the host and
+/// returns a `WindowProxy` at once — `closed` false, with the
+/// opener link live on the proxy.
+#[test]
+fn record107_open_records_request_and_returns_proxy() {
+    let log = Arc::new(Mutex::new(TestHostLog::default()));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    run(
+        &mut tab,
+        "globalThis.__w = window.open('https://example.com/next', '_blank'); \
+         globalThis.__closed = __w.closed; \
+         globalThis.__typeof = typeof __w; \
+         globalThis.__has_close = typeof __w.close; \
+         globalThis.__has_pm = typeof __w.postMessage;",
+    );
+    assert!(!read_bool(&mut tab, "__closed"));
+    assert_eq!(read_str(&mut tab, "__typeof"), "object");
+    assert_eq!(read_str(&mut tab, "__has_close"), "function");
+    assert_eq!(read_str(&mut tab, "__has_pm"), "function");
+    let requests = log.lock().unwrap().window_opens.clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].open_id, 1);
+    assert_eq!(requests[0].url, "https://example.com/next");
+    assert_eq!(requests[0].target, "_blank");
+    assert!(!requests[0].noopener);
+    assert!(!requests[0].noreferrer);
+}
+
+/// Record 107: `window.open()` with no URL opens `about:blank`,
+/// and a relative URL resolves against the document URL.
+#[test]
+fn record107_open_no_url_opens_about_blank() {
+    let log = Arc::new(Mutex::new(TestHostLog::default()));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    run(
+        &mut tab,
+        "window.open(); window.open('/rel'); window.open('https://a.example/x', '');",
+    );
+    let requests = log.lock().unwrap().window_opens.clone();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].url, "about:blank");
+    assert_eq!(requests[0].target, "");
+    assert_eq!(requests[1].url, "https://example.com/rel");
+    assert_eq!(requests[2].url, "https://a.example/x");
+    assert_eq!(requests[2].target, "");
+}
+
+/// Record 107: a `_self` (and `_parent` / `_top`) target
+/// navigates this tab instead of opening one — no shell open
+/// request — and returns a proxy for this window.
+#[test]
+fn record107_open_self_navigates_current_tab() {
+    let log = Arc::new(Mutex::new(TestHostLog::default()));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    run(
+        &mut tab,
+        "globalThis.__w = window.open('https://example.com/self', '_self'); \
+         window.open('https://example.com/parent', '_PARENT'); \
+         window.open('https://example.com/top', '_top'); \
+         globalThis.__closed = __w.closed;",
+    );
+    assert!(log.lock().unwrap().window_opens.is_empty());
+    assert_eq!(
+        log.lock().unwrap().navigation_requests,
+        vec![
+            ("https://example.com/self".to_string(), false),
+            ("https://example.com/parent".to_string(), false),
+            ("https://example.com/top".to_string(), false),
+        ]
+    );
+    // No tab id is known in the test realm, so the `_self`
+    // proxy addresses this window itself — never closed.
+    assert!(!read_bool(&mut tab, "__closed"));
+}
+
+/// Record 107: the features string honours `noopener` and
+/// `noreferrer` (case-insensitive, `name` or `name=value`
+/// forms); size / position features are parsed and ignored.
+#[test]
+fn record107_open_features_noopener_and_noreferrer() {
+    let log = Arc::new(Mutex::new(TestHostLog::default()));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    run(
+        &mut tab,
+        "window.open('https://a.example/1', '_blank', 'width=800,height=600,NoOpener'); \
+         window.open('https://a.example/2', '_blank', 'noreferrer=1'); \
+         window.open('https://a.example/3', '_blank', 'left=10,top=20');",
+    );
+    let requests = log.lock().unwrap().window_opens.clone();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].noopener);
+    assert!(!requests[0].noreferrer);
+    assert!(!requests[1].noopener);
+    assert!(requests[1].noreferrer);
+    assert!(!requests[2].noopener);
+    assert!(!requests[2].noreferrer);
+}
+
+/// Record 107: a proxy's `close()` and `postMessage()` queue
+/// with the host until the shell answers the open — the drain
+/// flushes them once the open resolves.
+#[test]
+fn record107_open_proxy_close_and_postmessage_queue() {
+    let log = Arc::new(Mutex::new(TestHostLog::default()));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    run(
+        &mut tab,
+        "globalThis.__w = window.open('https://a.example/x', '_blank'); \
+         __w.postMessage({ hello: 'world' }, 'https://a.example'); \
+         __w.close();",
+    );
+    // Nothing flushed yet — the shell has not answered.
+    assert!(log.lock().unwrap().window_closes.is_empty());
+    assert!(log.lock().unwrap().cross_tab_messages.is_empty());
+    // The shell answers: open 1 is tab 7. The queued close and
+    // message flush into the log on resolve.
+    let host = tab.dom_host().unwrap();
+    host.borrow_mut().resolve_window_open(1, 7);
+    assert_eq!(log.lock().unwrap().window_closes, vec![Some(7)]);
+    let messages = log.lock().unwrap().cross_tab_messages.clone();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, 7);
+    assert_eq!(messages[0].1, "{\"hello\":\"world\"}");
+    assert_eq!(messages[0].2, "https://a.example");
+    assert_eq!(messages[0].3, "https://example.com");
+}
+
+/// Record 107: a proxy reads `closed` live — false while the
+/// open is pending and after it resolves, true once the shell
+/// reports that tab closed.
+#[test]
+fn record107_open_proxy_closed_after_resolve_and_tab_close() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__w = window.open('https://a.example/x', '_blank'); \
+         globalThis.__c0 = __w.closed;",
+    );
+    assert!(!read_bool(&mut tab, "__c0"));
+    let host = tab.dom_host().unwrap();
+    host.borrow_mut().resolve_window_open(1, 7);
+    run(&mut tab, "globalThis.__c1 = __w.closed;");
+    assert!(!read_bool(&mut tab, "__c1"));
+    host.borrow_mut().mark_tab_closed(7);
+    run(&mut tab, "globalThis.__c2 = __w.closed;");
+    assert!(read_bool(&mut tab, "__c2"));
+}
+
+/// Record 107: `window.opener` is `null` on a user-opened tab,
+/// and a live `WindowProxy` for the opener tab once the shell
+/// sets it (`SetOpener`); a `noopener` open sets no opener.
+#[test]
+fn record107_window_opener_null_then_proxy() {
+    let mut tab = test_tab();
+    run(&mut tab, "globalThis.__o0 = window.opener;");
+    assert_eq!(read_str(&mut tab, "String(__o0)"), "null");
+    let host = tab.dom_host().unwrap();
+    host.borrow_mut().set_opener(Some(42), false);
+    run(
+        &mut tab,
+        "globalThis.__o1 = window.opener; \
+         globalThis.__closed = __o1.closed; \
+         globalThis.__typeof = typeof __o1;",
+    );
+    assert_eq!(read_str(&mut tab, "__typeof"), "object");
+    assert!(!read_bool(&mut tab, "__closed"));
+    // The opener proxy closes a tab by id — a no-op here until
+    // the shell answers, but it must record the request.
+    host.borrow_mut().set_opener(None, true);
+    run(&mut tab, "globalThis.__o2 = window.opener;");
+    assert_eq!(read_str(&mut tab, "String(__o2)"), "null");
+}
+
+/// Record 107: `window.name` reads and writes live — setting
+/// it records the name with the host, and an empty name clears
+/// it.
+#[test]
+fn record107_window_name_set_get_and_pending() {
+    let log = Arc::new(Mutex::new(TestHostLog::default()));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    run(
+        &mut tab,
+        "window.name = 'chat'; globalThis.__n0 = window.name; \
+         window.name = ''; globalThis.__n1 = window.name;",
+    );
+    assert_eq!(read_str(&mut tab, "__n0"), "chat");
+    assert_eq!(read_str(&mut tab, "__n1"), "");
+    assert_eq!(
+        log.lock().unwrap().window_names,
+        vec!["chat".to_string(), "".to_string()]
+    );
+}
+
+/// Record 107: `window.close()` asks the shell to close this
+/// tab (`None` target) — the shell decides whether it may.
+#[test]
+fn record107_window_close_requests_own_tab() {
+    let log = Arc::new(Mutex::new(TestHostLog::default()));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    run(&mut tab, "window.close();");
+    assert_eq!(log.lock().unwrap().window_closes, vec![None]);
+}
+
+/// Record 107 (regression): `window.name` is installed as a
+/// configurable global accessor, so a page's top-level
+/// `let name` still declares — a non-configurable accessor
+/// made QuickJS reject the whole script at instantiation
+/// (silently: `eval_script` returned Ok while nothing ran),
+/// which broke `wrong_this_throws_type_error` and
+/// `stale_keys_read_null_and_setters_throw`. The lexical
+/// binding shadows the accessor for bare `name`; `window.name`
+/// still reads the accessor.
+#[test]
+fn record107_top_level_let_name_still_declares() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "window.name = 'ctx'; \
+         let name = 'local'; \
+         globalThis.__r = [name, window.name].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "local|ctx");
+}
+
+/// Record 107: a cross-tab `message` event dispatches with
+/// `data` parsed from JSON and `source` a `WindowProxy` for the
+/// sender tab — and a `targetOrigin` mismatch drops it (the
+/// receive-side check lives in the worker; the dispatcher
+/// itself is exercised here with a matching origin).
+#[test]
+fn record107_cross_tab_dispatch_delivers_message_event() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__got = null; \
+         globalThis.__src = null; \
+         window.addEventListener('message', (e) => { \
+             __got = e.data; __src = e.source; }); \
+         __pluto_dispatch_cross_tab('{\"ping\":1}', 'https://example.com', 9); \
+         globalThis.__data = __got.ping; \
+         globalThis.__src_closed = __src.closed; \
+         globalThis.__src_type = typeof __src;",
+    );
+    assert_eq!(read_num(&mut tab, "__data"), 1.0);
+    assert_eq!(read_str(&mut tab, "__src_type"), "object");
+    assert!(!read_bool(&mut tab, "__src_closed"));
+}
+
 #[test]
 fn image_constructor_no_args() {
     // Stage 12 wiring follow-up: `new Image()` with no arguments
@@ -4594,4 +4886,445 @@ fn record101_jquery_ajax_probe() {
         "#;
         let out = read_str(&mut tab, probe);
         eprintln!("RECORD102 AUDIT:\n{out}");
+    }
+
+    /// Record 108: a fresh range is collapsed at the document.
+    #[test]
+    fn record108_range_defaults() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const r = document.createRange();
+            window.__a = (r.startContainer === document) + '|' + r.startOffset + '|' + r.endOffset + '|' + r.collapsed + '|' + r.toString() + '|' + (r.commonAncestorContainer === document);
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "true|0|0|true||true");
+    }
+
+    /// Record 108: setStart / setEnd + toString on one text node.
+    #[test]
+    fn record108_range_set_and_to_string() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const text = document.getElementById('para').firstChild;
+            const r = document.createRange();
+            r.setStart(text, 1);
+            r.setEnd(text, 4);
+            window.__a = r.toString() + '|' + r.startOffset + '|' + r.endOffset + '|' + r.collapsed + '|' + (r.startContainer === text);
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "ell|1|4|false|true");
+    }
+
+    /// Record 108: a range spanning two text nodes, and the
+    /// normalisation when a new boundary crosses the other end.
+    #[test]
+    fn record108_range_spanning_text() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const div = document.createElement('div');
+            const t1 = document.createTextNode('Hello ');
+            const t2 = document.createTextNode('world');
+            div.appendChild(t1);
+            div.appendChild(t2);
+            document.body.appendChild(div);
+            const r = document.createRange();
+            r.setStart(t1, 0);
+            r.setEnd(t2, 5);
+            window.__a = r.toString();
+            r.setStart(t2, 3);
+            window.__b = r.startOffset + '|' + r.endOffset + '|' + r.collapsed + '|' + r.toString();
+            r.setEnd(t1, 2);
+            window.__c = r.collapsed + '|' + r.toString();
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "Hello world");
+        assert_eq!(read_str(&mut tab, "window.__b"), "3|5|false|ld");
+        assert_eq!(read_str(&mut tab, "window.__c"), "true|");
+    }
+
+    /// Record 108: commonAncestorContainer inside one text node
+    /// and across two elements.
+    #[test]
+    fn record108_range_common_ancestor() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const para = document.getElementById('para');
+            const text = para.firstChild;
+            const r1 = document.createRange();
+            r1.setStart(text, 1);
+            r1.setEnd(text, 3);
+            window.__a = (r1.commonAncestorContainer === text);
+            const btn = document.getElementById('btn');
+            const r2 = document.createRange();
+            r2.setStart(text, 0);
+            r2.setEnd(btn.firstChild, 2);
+            window.__b = (r2.commonAncestorContainer === document.getElementById('app'));
+        "#,
+        );
+        assert!(read_bool(&mut tab, "window.__a"));
+        assert!(read_bool(&mut tab, "window.__b"));
+    }
+
+    /// Record 108: cloneContents leaves the original alone,
+    /// deleteContents removes the text, extractContents moves it.
+    #[test]
+    fn record108_range_clone_delete_extract() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const para = document.getElementById('para');
+            const text = para.firstChild;
+            const r = document.createRange();
+            r.setStart(text, 1);
+            r.setEnd(text, 4);
+            const frag = r.cloneContents();
+            window.__a = frag.textContent + '|' + para.textContent;
+            r.deleteContents();
+            window.__b = para.textContent;
+            const r2 = document.createRange();
+            r2.setStart(para.firstChild, 0);
+            r2.setEnd(para.firstChild, 1);
+            const frag2 = r2.extractContents();
+            window.__c = frag2.textContent + '|' + para.textContent;
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "ell|Hello");
+        assert_eq!(read_str(&mut tab, "window.__b"), "Ho");
+        assert_eq!(read_str(&mut tab, "window.__c"), "H|o");
+    }
+
+    /// Record 108: insertNode splits the text at the boundary;
+    /// surroundContents wraps the selection; a partially
+    /// selected non-text node throws BadBoundaryPointsError.
+    #[test]
+    fn record108_range_insert_surround() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const para = document.getElementById('para');
+            const text = para.firstChild;
+            const r = document.createRange();
+            r.setStart(text, 2);
+            r.setEnd(text, 2);
+            const b = document.createElement('b');
+            b.textContent = 'X';
+            r.insertNode(b);
+            window.__a = para.textContent;
+            window.__b = para.childNodes.length + '|' + para.childNodes[1].nodeName;
+            const r2 = document.createRange();
+            r2.setStart(para.childNodes[2], 0);
+            r2.setEnd(para.childNodes[2], 2);
+            const i = document.createElement('i');
+            r2.surroundContents(i);
+            window.__c = para.textContent;
+            window.__d = para.childNodes[2].nodeName + '|' + para.childNodes[2].textContent;
+            const r3 = document.createRange();
+            r3.setStart(b.firstChild, 0);
+            r3.setEnd(para.childNodes[3], 1);
+            try { r3.surroundContents(document.createElement('u')); window.__e = 'no-throw'; } catch (e) { window.__e = e.name; }
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "HeXllo");
+        assert_eq!(read_str(&mut tab, "window.__b"), "3|B");
+        assert_eq!(read_str(&mut tab, "window.__c"), "HeXllo");
+        assert_eq!(read_str(&mut tab, "window.__d"), "I|ll");
+        assert_eq!(read_str(&mut tab, "window.__e"), "BadBoundaryPointsError");
+    }
+
+    /// Record 108: compareBoundaryPoints + the Range constants.
+    #[test]
+    fn record108_range_compare_boundary_points() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const text = document.getElementById('para').firstChild;
+            const r1 = document.createRange();
+            r1.setStart(text, 1);
+            r1.setEnd(text, 4);
+            const r2 = document.createRange();
+            r2.setStart(text, 2);
+            r2.setEnd(text, 3);
+            window.__a = [Range.START_TO_START, Range.START_TO_END, Range.END_TO_END, Range.END_TO_START].join(',');
+            window.__b = [r1.compareBoundaryPoints(0, r2), r1.compareBoundaryPoints(1, r2), r1.compareBoundaryPoints(2, r2), r1.compareBoundaryPoints(3, r2)].join(',');
+            window.__c = [r2.compareBoundaryPoints(0, r1), r1.compareBoundaryPoints(0, r1)].join(',');
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "0,1,2,3");
+        assert_eq!(read_str(&mut tab, "window.__b"), "-1,-1,1,1");
+        assert_eq!(read_str(&mut tab, "window.__c"), "1,0");
+    }
+
+    /// Record 108: selectNode / selectNodeContents.
+    #[test]
+    fn record108_range_select_node() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const para = document.getElementById('para');
+            const app = document.getElementById('app');
+            const r = document.createRange();
+            r.selectNode(para);
+            window.__a = (r.startContainer === app) + '|' + r.startOffset + '|' + r.endOffset;
+            r.selectNodeContents(para);
+            window.__b = (r.startContainer === para) + '|' + r.startOffset + '|' + r.endOffset + '|' + r.toString();
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "true|0|1");
+        assert_eq!(read_str(&mut tab, "window.__b"), "true|0|1|Hello");
+    }
+
+    /// Record 108: collapse + cloneRange independence.
+    #[test]
+    fn record108_range_collapse_clone() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const text = document.getElementById('para').firstChild;
+            const r = document.createRange();
+            r.setStart(text, 1);
+            r.setEnd(text, 4);
+            const c = r.cloneRange();
+            window.__a = (c !== r) + '|' + c.toString() + '|' + (c.startContainer === text);
+            c.collapse(true);
+            window.__b = c.collapsed + '|' + c.toString() + '|' + r.toString();
+            r.collapse(false);
+            window.__c = r.startOffset + '|' + r.endOffset;
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "true|ell|true");
+        assert_eq!(read_str(&mut tab, "window.__b"), "true||ell");
+        assert_eq!(read_str(&mut tab, "window.__c"), "4|4");
+    }
+
+    /// Record 108: out-of-range offsets and non-nodes throw the
+    /// right DOMException names.
+    #[test]
+    fn record108_range_invalid_boundary() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const text = document.getElementById('para').firstChild;
+            const r = document.createRange();
+            const names = [];
+            try { r.setStart(text, 99); } catch (e) { names.push(e.name); }
+            try { r.setStart({}, 0); } catch (e) { names.push(e.name); }
+            try { r.setStart(text, -1); } catch (e) { names.push(e.name); }
+            try { r.selectNode(document); } catch (e) { names.push(e.name); }
+            window.__a = names.join(',');
+        "#,
+        );
+        assert_eq!(
+            read_str(&mut tab, "window.__a"),
+            "IndexSizeError,TypeError,IndexSizeError,InvalidNodeTypeError"
+        );
+    }
+
+    /// Record 108: the selection is a singleton, empty at first.
+    #[test]
+    fn record108_selection_basics() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const s1 = window.getSelection();
+            const s2 = document.getSelection();
+            const s3 = window.getSelection();
+            window.__a = (s1 === s2) + '|' + (s1 === s3) + '|' + s1.rangeCount + '|' + s1.type + '|' + s1.isCollapsed + '|' + s1.toString() + '|' + (s1.anchorNode === null);
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "true|true|0|None|true||true");
+    }
+
+    /// Record 108: collapse / extend, direction, collapseToEnd.
+    #[test]
+    fn record108_selection_collapse_extend() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const s = window.getSelection();
+            const text = document.getElementById('para').firstChild;
+            s.collapse(text, 1);
+            s.extend(text, 4);
+            window.__a = s.toString() + '|' + s.rangeCount + '|' + s.anchorOffset + '|' + s.focusOffset + '|' + s.type + '|' + s.direction + '|' + s.isCollapsed;
+            s.extend(text, 0);
+            window.__b = s.toString() + '|' + s.direction + '|' + s.anchorOffset + '|' + s.focusOffset;
+            s.collapseToEnd();
+            window.__c = s.anchorOffset + '|' + s.isCollapsed + '|' + s.type;
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "ell|1|1|4|Range|forward|false");
+        assert_eq!(read_str(&mut tab, "window.__b"), "H|backward|1|0");
+        assert_eq!(read_str(&mut tab, "window.__c"), "1|true|Caret");
+    }
+
+    /// Record 108: addRange / getRangeAt identity / removeRange /
+    /// removeAllRanges.
+    #[test]
+    fn record108_selection_add_remove_ranges() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const s = window.getSelection();
+            const text = document.getElementById('para').firstChild;
+            const r1 = document.createRange();
+            r1.setStart(text, 0);
+            r1.setEnd(text, 2);
+            const r2 = document.createRange();
+            r2.setStart(text, 2);
+            r2.setEnd(text, 5);
+            s.addRange(r1);
+            window.__a = s.rangeCount + '|' + (s.getRangeAt(0) === r1) + '|' + s.toString();
+            s.addRange(r2);
+            window.__b = s.rangeCount + '|' + (s.getRangeAt(1) === r2) + '|' + s.toString();
+            s.removeRange(r1);
+            window.__c = s.rangeCount + '|' + (s.getRangeAt(0) === r2) + '|' + s.toString();
+            try { s.getRangeAt(5); window.__d = 'no-throw'; } catch (e) { window.__d = e.name; }
+            s.removeAllRanges();
+            window.__e = s.rangeCount + '|' + s.type;
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "1|true|He");
+        assert_eq!(read_str(&mut tab, "window.__b"), "2|true|Hello");
+        assert_eq!(read_str(&mut tab, "window.__c"), "1|true|llo");
+        assert_eq!(read_str(&mut tab, "window.__d"), "IndexSizeError");
+        assert_eq!(read_str(&mut tab, "window.__e"), "0|None");
+    }
+
+    /// Record 108: selectAllChildren + containsNode (full and
+    /// partial).
+    #[test]
+    fn record108_selection_select_all_children_contains() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const s = window.getSelection();
+            const para = document.getElementById('para');
+            const btn = document.getElementById('btn');
+            s.selectAllChildren(para);
+            window.__a = s.toString() + '|' + s.rangeCount;
+            window.__b = [s.containsNode(para), s.containsNode(para.firstChild), s.containsNode(btn), s.containsNode(document.getElementById('list'))].join(',');
+            window.__c = s.containsNode(document.getElementById('app'));
+            window.__d = s.containsNode(document.getElementById('app'), true);
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "Hello|1");
+        assert_eq!(read_str(&mut tab, "window.__b"), "true,true,false,false");
+        assert!(!read_bool(&mut tab, "window.__c"));
+        assert!(read_bool(&mut tab, "window.__d"));
+    }
+
+    /// Record 108: deleteFromDocument removes the selected text
+    /// and collapses the selection to the start.
+    #[test]
+    fn record108_selection_delete_from_document() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const s = window.getSelection();
+            const para = document.getElementById('para');
+            const text = para.firstChild;
+            const r = document.createRange();
+            r.setStart(text, 1);
+            r.setEnd(text, 4);
+            s.addRange(r);
+            s.deleteFromDocument();
+            window.__a = para.textContent + '|' + s.isCollapsed + '|' + s.anchorOffset;
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "Ho|true|1");
+    }
+
+    /// Record 108: range rects come back through the geometry
+    /// path (the test host reports a 100x50 box per node).
+    #[test]
+    fn record108_range_rects() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const text = document.getElementById('para').firstChild;
+            const r = document.createRange();
+            r.setStart(text, 0);
+            r.setEnd(text, 5);
+            const rect = r.getBoundingClientRect();
+            window.__a = [typeof rect.x, typeof rect.width, rect.width, rect.height].join(',');
+            const rects = r.getClientRects();
+            window.__b = rects.length + '|' + rects[0].width;
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "number,number,100,50");
+        assert_eq!(read_str(&mut tab, "window.__b"), "1|100");
+    }
+
+    /// Record 108: setStartBefore / setEndAfter + setBaseAndExtent
+    /// (backward direction).
+    #[test]
+    fn record108_range_set_before_after() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            const para = document.getElementById('para');
+            const app = document.getElementById('app');
+            const r = document.createRange();
+            r.setStartBefore(para);
+            r.setEndAfter(para);
+            window.__a = (r.startContainer === app) + '|' + r.startOffset + '|' + r.endOffset + '|' + r.toString();
+            const s = window.getSelection();
+            s.setBaseAndExtent(para.firstChild, 4, para.firstChild, 1);
+            window.__b = s.toString() + '|' + s.direction + '|' + s.anchorOffset + '|' + s.focusOffset;
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "true|0|1|Hello");
+        assert_eq!(read_str(&mut tab, "window.__b"), "ell|backward|4|1");
+    }
+
+    /// Record 108: a rangy-style "select the word at the offset"
+    /// helper, then wrap the word — the shape real libraries use.
+    #[test]
+    fn record108_real_script_select_word() {
+        let mut tab = test_tab();
+        run(
+            &mut tab,
+            r#"
+            function selectWord(node, offset) {
+              const text = node.data;
+              let s = offset, e = offset;
+              while (s > 0 && /\S/.test(text[s - 1])) s--;
+              while (e < text.length && /\S/.test(text[e])) e++;
+              const r = document.createRange();
+              r.setStart(node, s);
+              r.setEnd(node, e);
+              return r;
+            }
+            const text = document.getElementById('para').firstChild;
+            const r = selectWord(text, 2);
+            const sel = window.getSelection();
+            sel.addRange(r);
+            window.__a = sel.toString() + '|' + r.startOffset + '|' + r.endOffset;
+            const b = document.createElement('b');
+            r.surroundContents(b);
+            window.__b = document.getElementById('para').innerHTML;
+        "#,
+        );
+        assert_eq!(read_str(&mut tab, "window.__a"), "Hello|0|5");
+        assert_eq!(read_str(&mut tab, "window.__b"), "<b>Hello</b>");
     }

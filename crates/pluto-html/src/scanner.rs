@@ -57,6 +57,7 @@
 //!   treats noscript content as raw text while the scanner may
 //!   over-fetch from it. Wasted bandwidth, not a correctness bug.
 
+use crate::Dom;
 use crate::builder::{NS_HTML, NS_SVG};
 use crate::scripts::{ScriptTypeKind, classify_script_type};
 use crate::tokenizer::{Token, Tokenizer};
@@ -160,6 +161,52 @@ pub fn resolve_url(base: &str, raw: &str) -> String {
         Some(i) => format!("{}{}", &base[..i + 1], raw),
         None => raw.to_string(),
     }
+}
+
+/// The effective base URL for resolving relative URLs in `dom`:
+/// the first `<base href>` in tree order, resolved against
+/// `document_url` — or the document URL itself when there is no
+/// usable base (no `<base>`, empty `href`, or a base without one).
+///
+/// This is the same first-`<base>`-wins rule the parser's builder
+/// records during the parse (`builder.base_href`) and the preload
+/// scanner uses, so the finished document, the streaming
+/// discoveries, and the scanner can never disagree about what a
+/// relative URL means. One deliberate simplification, matching the
+/// builder: any `<base>` in the tree counts, head or not — the
+/// spec restricts it to `<head>`, but Pluto's parser never
+/// enforced that, and tightening it here alone would split the
+/// two paths.
+///
+/// Behaviour for a *finished* document: the first base in the
+/// whole tree wins for every resolution, even for elements that
+/// appear before it in the source. During a streaming parse the
+/// rule is different by necessity — a resource discovered before
+/// the `<base>` arrives resolves against the document URL (see
+/// the scanner's blind-spot note) — but once the parse finishes,
+/// the document's base is the finished-tree answer here.
+///
+/// The document URL itself (origin, referrer, storage) is
+/// untouched by this: only *resolution* uses the effective base.
+pub fn effective_base_url(dom: &Dom, document_url: &str) -> String {
+    let Some(root) = dom.root() else {
+        return document_url.to_string();
+    };
+    // Tree-order walk (children pushed reversed so the pop order
+    // is document order); the first `<base href>` wins.
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if dom.tag(id) == Some("base")
+            && let Some(href) = dom.attr(id, "href")
+            && !href.trim().is_empty()
+        {
+            return resolve_url(document_url, href);
+        }
+        for &child in dom.children(id).iter().rev() {
+            stack.push(child);
+        }
+    }
+    document_url.to_string()
 }
 
 /// A fetchable attribute on one element, before URL resolution:
@@ -522,9 +569,22 @@ pub fn source_type_supported(type_: Option<&str>) -> bool {
         return true;
     };
     let mime = type_.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    // Record 103: BMP and ICO decode in `pluto-paint` but were
+    // missing here, so a `<source type="image/bmp">` (or ICO)
+    // fell through to the img fallback instead of selecting.
+    // AVIF stays out deliberately: no AVIF decoder exists in
+    // this tree (the `image` crate's AVIF decode needs dav1d,
+    // which is not in the offline cargo cache).
     matches!(
         mime.as_str(),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml"
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/svg+xml"
+            | "image/bmp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
     )
 }
 
@@ -757,6 +817,18 @@ pub fn classify_element(
                 }
         }
         "img" => {
+            // Record 103: `loading="lazy"` defers the fetch until
+            // the image is near the viewport — the tab thread's
+            // lazy sweep (renderer.rs) fetches it then, so the
+            // scanner must not discover it eagerly here (or in
+            // the preload scan's in-picture branch below). The
+            // value is ASCII case-insensitive per the HTML spec;
+            // anything else (absent, `eager`, garbage) is eager.
+            // 215 lazy imgs in the sampled real pages — the
+            // highest-use gap in this round's audit.
+            if attr(attrs, "loading").is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy")) {
+                return out;
+            }
             // Stage 11 Rec 10: an <img> inside a <picture> emits
             // nothing here — the caller selects from the picture's
             // <source> siblings + this img (see the fn docs).
@@ -1197,6 +1269,15 @@ pub fn scan_with_viewport(
                         continue;
                     }
                     if name == "img" && in_picture {
+                        // Record 103: `loading="lazy"` — same
+                        // deferral as `classify_element`'s img arm
+                        // (the tab thread's lazy sweep fetches it
+                        // when it nears the viewport).
+                        if attr(&tag.attrs, "loading")
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"))
+                        {
+                            continue;
+                        }
                         // Stage 11 Rec 10: one selected candidate
                         // for the whole <picture> (source media /
                         // type first, then the img's own srcset,
@@ -1653,6 +1734,68 @@ mod tests {
         );
     }
 
+    /// Record 106: the effective base URL — first `<base href>`
+    /// in tree order wins, resolved against the document URL;
+    /// no usable base means the document URL itself.
+    #[test]
+    fn record106_effective_base_url_first_base_wins() {
+        let dom = crate::parse(
+            "<html><head><base href=\"https://cdn.example/assets/\"></head>\
+             <body><a href=\"page.html\">x</a></body></html>",
+        );
+        assert_eq!(
+            effective_base_url(&dom, "https://example.com/dir/page.html"),
+            "https://cdn.example/assets/"
+        );
+        // No base: the document URL.
+        let dom = crate::parse("<html><head></head><body><a href=\"page.html\">x</a></body></html>");
+        assert_eq!(
+            effective_base_url(&dom, "https://example.com/dir/page.html"),
+            "https://example.com/dir/page.html"
+        );
+        // Second base ignored; empty href ignored; base without
+        // href ignored.
+        let dom = crate::parse(
+            "<html><head><base href=\"https://first.example/\"><base href=\"https://second.example/\"></head><body></body></html>",
+        );
+        assert_eq!(
+            effective_base_url(&dom, "https://example.com/dir/page.html"),
+            "https://first.example/"
+        );
+        let dom = crate::parse(
+            "<html><head><base href=\"   \"><base href=\"https://cdn.example/\"></head><body></body></html>",
+        );
+        assert_eq!(
+            effective_base_url(&dom, "https://example.com/dir/page.html"),
+            "https://cdn.example/"
+        );
+        let dom = crate::parse(
+            "<html><head><base target=\"_blank\"><base href=\"https://cdn.example/\"></head><body></body></html>",
+        );
+        assert_eq!(
+            effective_base_url(&dom, "https://example.com/dir/page.html"),
+            "https://cdn.example/"
+        );
+        // Relative base href resolves against the document URL.
+        let dom = crate::parse(
+            "<html><head><base href=\"/assets/\"></head><body></body></html>",
+        );
+        assert_eq!(
+            effective_base_url(&dom, "https://example.com/dir/page.html"),
+            "https://example.com/assets/"
+        );
+        // A base after the link still applies to the finished
+        // document (streaming discoveries made before it arrived
+        // already resolved — see the scanner blind-spot note).
+        let dom = crate::parse(
+            "<html><head></head><body><a href=\"page.html\">x</a><base href=\"https://cdn.example/\"></body></html>",
+        );
+        assert_eq!(
+            effective_base_url(&dom, "https://example.com/dir/page.html"),
+            "https://cdn.example/"
+        );
+    }
+
     // Stage 11 Rec 10: srcset / sizes / <picture> selection.
 
     #[test]
@@ -1759,9 +1902,19 @@ mod tests {
             1.0,
         );
         assert_eq!(urls(&found), vec!["https://example.com/dir/big.png"]);
-        // An unsupported type is skipped even when its media holds.
+        // Record 103: BMP is a supported type now (pluto-paint
+        // decodes it) — a BMP <source> wins over the img
+        // fallback. AVIF is the unsupported type now (no AVIF
+        // decoder exists in this tree).
         let found = scan_with_viewport(
             br#"<picture><source srcset="vector.bmp" type="image/bmp"><img src="fallback.png"></picture>"#,
+            DOC,
+            1024.0,
+            1.0,
+        );
+        assert_eq!(urls(&found), vec!["https://example.com/dir/vector.bmp"]);
+        let found = scan_with_viewport(
+            br#"<picture><source srcset="photo.avif" type="image/avif"><img src="fallback.png"></picture>"#,
             DOC,
             1024.0,
             1.0,
@@ -1778,7 +1931,7 @@ mod tests {
         );
         assert_eq!(urls(&found), vec!["https://example.com/dir/vector.svg"]);
         assert!(source_type_supported(Some("image/svg+xml")));
-        assert!(!source_type_supported(Some("image/bmp")));
+        assert!(!source_type_supported(Some("image/avif")));
     }
 
     #[test]
@@ -1826,5 +1979,75 @@ mod tests {
         // No hints on a page without them — and a stylesheet is
         // not a hint.
         assert!(scan_hints(br#"<link rel="stylesheet" href="a.css">"#, DOC).is_empty());
+    }
+
+    // --- Record 103 (images round) ---
+
+    fn img_attrs(src: &str, loading: Option<&str>) -> Vec<(String, String)> {
+        let mut attrs = vec![("src".to_string(), src.to_string())];
+        if let Some(loading) = loading {
+            attrs.push(("loading".to_string(), loading.to_string()));
+        }
+        attrs
+    }
+
+    fn raw_urls(found: &[RawDiscovery]) -> Vec<&str> {
+        found.iter().map(|d| d.url.as_str()).collect()
+    }
+
+    #[test]
+    fn record103_lazy_img_is_not_discovered() {
+        // `loading="lazy"` defers the fetch to the tab thread's
+        // lazy sweep — neither the preload scan nor the parser
+        // report may discover it eagerly.
+        assert!(
+            classify_element("img", "", &img_attrs("/a.png", Some("lazy")), false, None, 1024.0, 1.0)
+                .is_empty(),
+            "lazy img classifies to nothing"
+        );
+        // Case-insensitive, and surrounding whitespace is trimmed.
+        assert!(
+            classify_element("img", "", &img_attrs("/a.png", Some(" LAZY ")), false, None, 1024.0, 1.0)
+                .is_empty()
+        );
+        // A lazy img inside a <picture> is skipped by the scan path.
+        let found = scan(
+            br#"<picture><source srcset="/webp.webp" type="image/webp"><img src="/a.png" loading="lazy"></picture>"#,
+            DOC,
+        );
+        assert!(found.is_empty(), "lazy picture img discovers nothing: {:?}", urls(&found));
+        // Eager / absent / invalid loading still discovers.
+        for loading in [None, Some("eager"), Some("auto"), Some("")] {
+            let found = classify_element("img", "", &img_attrs("/a.png", loading), false, None, 1024.0, 1.0);
+            assert_eq!(raw_urls(&found), vec!["/a.png"], "loading={loading:?} still discovers");
+        }
+        let found = scan(br#"<img src="/a.png" loading="lazy"><img src="/b.png">"#, DOC);
+        assert_eq!(urls(&found), vec!["https://example.com/b.png"], "only the eager img scans");
+    }
+
+    #[test]
+    fn record103_source_type_bmp_and_ico_select() {
+        // BMP and ICO decode in pluto-paint but were missing from
+        // the supported-type list, so a <source> naming them fell
+        // through to the img fallback.
+        assert!(source_type_supported(Some("image/bmp")));
+        assert!(source_type_supported(Some("image/x-icon")));
+        assert!(source_type_supported(Some("image/vnd.microsoft.icon")));
+        assert!(source_type_supported(Some("image/webp")));
+        assert!(!source_type_supported(Some("image/avif")), "no AVIF decoder exists");
+        assert!(!source_type_supported(Some("image/tiff")));
+        let dom = crate::parse(
+            "<picture><source srcset=\"/icon.ico\" type=\"image/x-icon\"><img src=\"/fallback.png\"></picture>",
+        );
+        let img = dom
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| dom.tag(id) == Some("img"))
+            .expect("img node");
+        assert_eq!(
+            select_img_url_from_dom(&dom, img, 1024.0, 1.0),
+            Some(("/icon.ico".to_string(), true)),
+            "ICO source wins over the fallback"
+        );
     }
 }

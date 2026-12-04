@@ -156,14 +156,21 @@ fn history_push_replace<'js>(
         .borrow()
         .document_url()
         .unwrap_or_else(|| "about:blank".to_string());
-    // Resolve the new URL against the current one (when given);
-    // an unparseable URL throws `SecurityError` per WebIDL
-    // (`pushState` with a bad URL is a `SecurityError`, not a
-    // no-op — unlike `location.assign`).
+    // Record 106: the new URL resolves against the document's
+    // effective base URL (the `<base>` URL) — the same-origin
+    // check below still compares against the document URL.
+    let effective = host
+        .borrow()
+        .effective_base_url()
+        .unwrap_or_else(|| "about:blank".to_string());
+    // Resolve the new URL against the effective base (when
+    // given); an unparseable URL throws `SecurityError` per
+    // WebIDL (`pushState` with a bad URL is a `SecurityError`,
+    // not a no-op — unlike `location.assign`).
     let target = match url {
         Some(value) => {
             let input = to_dom_string(ctx, &value)?;
-            let base = url::Url::parse(&current).map_err(|_| {
+            let base = url::Url::parse(&effective).map_err(|_| {
                 throw_dom(ctx, "SecurityError", "history: current URL is not parseable")
             })?;
             base.join(&input).map_err(|_| {

@@ -41,11 +41,16 @@ use tokio_util::sync::CancellationToken;
 /// by every tab, answering `RequestResource` over IPC.
 pub struct NetworkBroker {
     loader: Arc<ResourceLoader>,
-    /// In-flight fetch cancellation tokens, by request id. A
-    /// std mutex, not a tokio one: `cancel` must be callable from
+    /// In-flight fetch cancellation tokens, by (tab, request
+    /// id). Record 105: each tab's worker mints request ids from
+    /// its own counter starting at 1, so the bare id collides
+    /// across tabs — keyed by id alone, the second tab's token
+    /// overwrote the first's, and cancelling one tab's fetch
+    /// cancelled (or could never cancel) the other's. A std
+    /// mutex, not a tokio one: `cancel` must be callable from
     /// the shell's synchronous `update()` (no await there), and
     /// the lock is never held across an await.
-    pending: std::sync::Mutex<HashMap<u64, CancellationToken>>,
+    pending: std::sync::Mutex<HashMap<(u64, u64), CancellationToken>>,
     /// DevTools network log (Stage 20, M9 stage 5): per-tab
     /// request records for the waterfall. A std Mutex for the
     /// same reason as `pending` — the shell's synchronous
@@ -122,10 +127,14 @@ impl NetworkBroker {
         eprintln!("[pluto-broker] serve start id={} url={}", request.request_id, request.url);
         let cancel = CancellationToken::new();
         let request_id = request.request_id;
+        // Record 105: keyed by (tab, id) — the bare id collides
+        // across tabs (each worker mints from 1). Captured here:
+        // `request` moves into `fetch_stream` below.
+        let tab_id = request.tab_id;
         self.pending
             .lock()
             .unwrap()
-            .insert(request_id, cancel.clone());
+            .insert((tab_id, request_id), cancel.clone());
         // Stage 20 (M9 stage 5): the record this task updates —
         // its own, or the primary's when this ask is a duplicate
         // waiter for an identical in-flight fetch (the scheduler
@@ -173,15 +182,26 @@ impl NetworkBroker {
         // forever. A no-op when the record already finished, or
         // was cleared by a navigation.
         self.network.lock().unwrap().finish_orphan(record_key);
-        self.pending.lock().unwrap().remove(&request_id);
+        self.pending
+            .lock()
+            .unwrap()
+            .remove(&(tab_id, request_id));
         crate::cookies::save_from(&self.loader);
     }
 
-    /// Cancel an in-flight (or queued) fetch by request id
-    /// (`RendererToBrowser::CancelResource`). Synchronous by
-    /// design (see the `pending` field note).
-    pub fn cancel(&self, request_id: u64) {
-        if let Some(token) = self.pending.lock().unwrap().remove(&request_id) {
+    /// Cancel an in-flight (or queued) fetch by (tab, request
+    /// id) (`RendererToBrowser::CancelResource`). Synchronous by
+    /// design (see the `pending` field note). The tab half is
+    /// load-bearing: two tabs mint the same bare id, and a
+    /// cancel for one tab must never touch the other's fetch
+    /// (record 105).
+    pub fn cancel(&self, tab_id: u64, request_id: u64) {
+        if let Some(token) = self
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&(tab_id, request_id))
+        {
             token.cancel();
         }
     }
@@ -702,14 +722,17 @@ pub enum WsCommand {
 /// every fetch pipeline — the document/preload fetches in
 /// `page.rs`, the image fetches in `images.rs`, the media fetches
 /// in `renderer.rs`, and this handle's `fetch` /
-/// `fetch_with_progress` / `fetch_stream`. The broker and the
-/// scheduler key responses by request id alone, so separate
-/// per-module counters all starting at 1 collided: in the
-/// Wikipedia worker probe the @2x globe fetch (images id 3) was
-/// cancelled by the gt-ie9.js script fetch (page id 3), and
+/// `fetch_with_progress` / `fetch_stream`. Separate per-module
+/// counters all starting at 1 collided within one process: in
+/// the Wikipedia worker probe the @2x globe fetch (images id 3)
+/// was cancelled by the gt-ie9.js script fetch (page id 3), and
 /// index.js starved against the favicon (id 2). Every mint site
-/// draws from this counter; the per-handle counter it replaces
-/// minted from 1 per worker, so two tabs collided the same way.
+/// draws from this counter. Record 105: the counter is
+/// per-PROCESS, so two tabs (two renderer processes) still mint
+/// the same ids — the browser-side maps key by (tab, id) to
+/// disambiguate, while this handle's own `pending` stays
+/// per-process and id-keyed (its renderer routes by id alone
+/// within its own process).
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The next process-wide request id (see `NEXT_REQUEST_ID`).
@@ -1328,11 +1351,19 @@ mod tests {
                     // Record 90: `/slow` answers after 500 ms,
                     // so a second identical ask can dedup onto
                     // the first while it is still in flight.
-                    if path == "/slow" {
+                    // Record 105: `/slow-a` and `/slow-b` are
+                    // the same slow shape with distinct bodies,
+                    // so two tabs asking at the same time with
+                    // colliding ids can be told apart by bytes.
+                    if path == "/slow" || path == "/slow-a" || path == "/slow-b" {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                     let response = if path == "/csp-doc" {
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: img-src 'none'\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndoc"
+                    } else if path == "/slow-a" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 5\r\nConnection: close\r\n\r\nalpha"
+                    } else if path == "/slow-b" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbravo"
                     } else if path == "/slow" {
                         "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
                     } else {
@@ -1477,6 +1508,204 @@ mod tests {
             1,
             "duplicate waiter shares the primary's row"
         );
+    }
+
+    /// Fold a drained event stream into its body bytes plus the
+    /// terminal kind: "done" / "error" / "cancelled", or "ended"
+    /// when the channel closed with no terminal event — a
+    /// starved fetch (its events went to another waiter's
+    /// receiver, or its entry was overwritten).
+    fn body_and_terminal(events: Vec<ResourceEvent>) -> (Vec<u8>, &'static str) {
+        let mut body = Vec::new();
+        let mut terminal = "ended";
+        for event in events {
+            match event {
+                ResourceEvent::BodyChunk { bytes, .. } => body.extend_from_slice(&bytes),
+                ResourceEvent::Done { .. } => terminal = "done",
+                ResourceEvent::Error { .. } => terminal = "error",
+                ResourceEvent::Cancelled { .. } => terminal = "cancelled",
+                ResourceEvent::ResponseHeaders { .. } => {}
+            }
+        }
+        (body, terminal)
+    }
+
+    /// Local server that counts how many times `/slow` was
+    /// actually fetched (record 105 dedup probe): the counter is
+    /// the proof the second tab's identical ask shared the first
+    /// tab's fetch instead of opening a second one.
+    async fn counting_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    if path == "/slow" {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (
+            format!("http://127.0.0.1:{}/", addr.port()),
+            hits,
+        )
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // held across `serve.await` on purpose; see `serve_records_a_completed_fetch`.
+    async fn record105_two_tabs_with_colliding_ids_get_their_own_bodies() {
+        // Record 105: two tabs' workers mint request ids from
+        // their own counters starting at 1, so tab 1 and tab 2
+        // both ask with request id 1 at the same time. Before
+        // the fix the browser-side maps (`NetworkBroker::pending`,
+        // the scheduler's `in_flight`) were keyed by request id
+        // alone, so the second tab's fetch overwrote the first's:
+        // the first tab starved (channel ends, no terminal) and
+        // the second tab received the first tab's bytes. Keyed by
+        // (tab, id), each tab receives exactly its own response.
+        let _home_lock = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let base = local_server().await;
+        let broker = Arc::new(NetworkBroker::new(Arc::new(ResourceLoader::new())));
+        let first = request(1, 1, &format!("{base}slow-a"), Destination::Stylesheet);
+        let second = request(1, 2, &format!("{base}slow-b"), Destination::Stylesheet);
+        let (tx1, rx1) = tokio::sync::mpsc::channel(64);
+        let (tx2, rx2) = tokio::sync::mpsc::channel(64);
+        let b1 = Arc::clone(&broker);
+        let serve1 = tokio::spawn(async move { b1.serve(first, tx1).await });
+        // The second tab's ask arrives while the first is still
+        // in flight (the server holds /slow-a 500 ms).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let b2 = Arc::clone(&broker);
+        let serve2 = tokio::spawn(async move { b2.serve(second, tx2).await });
+        let drain1 = tokio::spawn(async move { drain(rx1).await });
+        let drain2 = tokio::spawn(async move { drain(rx2).await });
+        let done = tokio::time::timeout(Duration::from_secs(10), async {
+            serve1.await.unwrap();
+            serve2.await.unwrap();
+            (drain1.await.unwrap(), drain2.await.unwrap())
+        })
+        .await;
+        let (events1, events2) = done.expect("both serves finish within the timeout");
+        let (body1, term1) = body_and_terminal(events1);
+        let (body2, term2) = body_and_terminal(events2);
+        assert_eq!(term1, "done", "tab 1's fetch completes");
+        assert_eq!(body1, b"alpha", "tab 1 receives its own bytes");
+        assert_eq!(term2, "done", "tab 2's fetch completes");
+        assert_eq!(body2, b"bravo", "tab 2 receives its own bytes, not tab 1's");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // held across `serve.await` on purpose; see `serve_records_a_completed_fetch`.
+    async fn record105_two_tabs_same_url_dedup_to_one_fetch() {
+        // Record 105: the cross-tab dedup must SURVIVE the
+        // re-keying — two tabs asking for the same URL at the
+        // same time still share one fetch (the server sees one
+        // hit), and BOTH tabs receive the bytes. The hit counter
+        // is the proof: two independent fetches would hit twice.
+        let _home_lock = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (base, hits) = counting_server().await;
+        let broker = Arc::new(NetworkBroker::new(Arc::new(ResourceLoader::new())));
+        let url = format!("{base}slow");
+        let first = request(1, 1, &url, Destination::Stylesheet);
+        let second = request(1, 2, &url, Destination::Stylesheet);
+        let (tx1, rx1) = tokio::sync::mpsc::channel(64);
+        let (tx2, rx2) = tokio::sync::mpsc::channel(64);
+        let b1 = Arc::clone(&broker);
+        let serve1 = tokio::spawn(async move { b1.serve(first, tx1).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let b2 = Arc::clone(&broker);
+        let serve2 = tokio::spawn(async move { b2.serve(second, tx2).await });
+        let drain1 = tokio::spawn(async move { drain(rx1).await });
+        let drain2 = tokio::spawn(async move { drain(rx2).await });
+        let done = tokio::time::timeout(Duration::from_secs(10), async {
+            serve1.await.unwrap();
+            serve2.await.unwrap();
+            (drain1.await.unwrap(), drain2.await.unwrap())
+        })
+        .await;
+        let (events1, events2) = done.expect("both serves finish within the timeout");
+        let (body1, term1) = body_and_terminal(events1);
+        let (body2, term2) = body_and_terminal(events2);
+        assert_eq!(term1, "done", "first waiter completes");
+        assert_eq!(body1, b"hello", "first waiter gets the bytes");
+        assert_eq!(term2, "done", "deduped waiter completes");
+        assert_eq!(body2, b"hello", "deduped waiter gets the bytes too");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one fetch served both tabs"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // held across `serve.await` on purpose; see `serve_records_a_completed_fetch`.
+    async fn record105_cancel_affects_only_the_cancelling_tab() {
+        // Record 105: cancelling tab 1's fetch must not touch
+        // tab 2's fetch with the same bare id. Before the fix
+        // the broker's `pending` map held one token per bare id,
+        // so the cancel landed on the other tab's token instead
+        // (and the cancelled tab's own token was unreachable).
+        let _home_lock = crate::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let base = local_server().await;
+        let broker = Arc::new(NetworkBroker::new(Arc::new(ResourceLoader::new())));
+        let first = request(1, 1, &format!("{base}slow-a"), Destination::Stylesheet);
+        let second = request(1, 2, &format!("{base}slow-b"), Destination::Stylesheet);
+        let (tx1, rx1) = tokio::sync::mpsc::channel(64);
+        let (tx2, rx2) = tokio::sync::mpsc::channel(64);
+        let b1 = Arc::clone(&broker);
+        let serve1 = tokio::spawn(async move { b1.serve(first, tx1).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let b2 = Arc::clone(&broker);
+        let serve2 = tokio::spawn(async move { b2.serve(second, tx2).await });
+        // Both fetches are in flight (the server holds each slow
+        // path 500 ms): cancel tab 1's only.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        broker.cancel(1, 1);
+        let drain1 = tokio::spawn(async move { drain(rx1).await });
+        let drain2 = tokio::spawn(async move { drain(rx2).await });
+        let done = tokio::time::timeout(Duration::from_secs(10), async {
+            serve1.await.unwrap();
+            serve2.await.unwrap();
+            (drain1.await.unwrap(), drain2.await.unwrap())
+        })
+        .await;
+        let (events1, events2) = done.expect("both serves finish within the timeout");
+        let (body1, term1) = body_and_terminal(events1);
+        let (body2, term2) = body_and_terminal(events2);
+        assert_eq!(term1, "cancelled", "tab 1's fetch is cancelled");
+        assert!(body1.is_empty(), "tab 1 receives no bytes after cancel");
+        assert_eq!(term2, "done", "tab 2's fetch completes untouched");
+        assert_eq!(body2, b"bravo", "tab 2 receives its own bytes");
     }
 
     #[test]

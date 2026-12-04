@@ -38,7 +38,7 @@ use pluto_js::bindings::fetch::FetchStreamEvent;
 use pluto_js::bindings::websocket::{WebSocketBackend, WsConnectRequest, WsEvent};
 use pluto_js::host::{
     AnimateSpec, AnimationInfo, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
-    CanvasOutcome, CanvasPaintSpec, QueryCache, WaapiOp,
+    CanvasOutcome, CanvasPaintSpec, QueryCache, WaapiOp, WindowOpenRequest,
 };
 use pluto_js::{
     BoxMetrics, DomHost, DomHostError, DomKey, FetchBackend, FetchCompletion, FetchError,
@@ -220,6 +220,52 @@ pub struct BrowserDomHost {
     /// CSS-animation play-state controls queued by JS (same ops,
     /// by animation name): drained per tick.
     pending_css_control: Vec<(DomKey, String, WaapiOp)>,
+    /// `window.open` requests queued by JS (record 107): the tab
+    /// thread drains these and forwards them to the shell as
+    /// `RendererToBrowser::WindowOpen`.
+    pending_window_opens: Vec<pluto_js::host::WindowOpenRequest>,
+    /// Close requests queued by JS (`window.close()` /
+    /// `WindowProxy.close()`, record 107): `None` = this tab,
+    /// `Some(id)` = that tab. Drained per tick.
+    pending_window_closes: Vec<Option<u64>>,
+    /// `window.name` set from JS since the last drain (record
+    /// 107): forwarded to the shell as
+    /// `RendererToBrowser::WindowName`.
+    pending_window_name: Option<String>,
+    /// Cross-tab `postMessage` requests queued by JS (record
+    /// 107): `(target_tab_id, data_json, target_origin,
+    /// source_origin)`. Drained per tick.
+    pending_cross_tab: Vec<(u64, String, String, String)>,
+    /// Next worker-local open id for `request_window_open`
+    /// (record 107).
+    next_open_id: u64,
+    /// Resolved open ids → real tab ids (record 107): the
+    /// shell's `WindowOpened` answer lands here.
+    open_resolutions: std::collections::HashMap<u64, u64>,
+    /// `close()` calls on not-yet-resolved opens (record 107):
+    /// flushed into `pending_window_closes` on
+    /// `resolve_window_open`.
+    open_close_pending: std::collections::HashSet<u64>,
+    /// `postMessage()` calls on not-yet-resolved opens (record
+    /// 107): flushed into `pending_cross_tab` on
+    /// `resolve_window_open`.
+    open_message_pending: Vec<(u64, String, String, String)>,
+    /// Tab ids known-closed (record 107): the shell's
+    /// `TabClosed` broadcast lands here, so a `WindowProxy`
+    /// held by this tab reads `closed === true`.
+    closed_tabs: std::collections::HashSet<u64>,
+    /// This tab's opener tab id (record 107): set from
+    /// `BrowserToRenderer::SetOpener` at tab creation.
+    opener_tab_id: Option<u64>,
+    /// Whether the opener is severed (record 107): `noopener` /
+    /// `noreferrer` on the open — `opener_tab_id` then reads
+    /// `None` even when an id was supplied.
+    opener_noopener: bool,
+    /// This browsing context's name (`window.name`, record 107).
+    window_name: String,
+    /// This tab's shell-assigned id (record 107): the `_self`
+    /// `window.open` proxy addresses this tab through it.
+    tab_id: u64,
     /// Next WAAPI animation id (host-allocated, monotonic across
     /// navigations — a stale id can never address a new animation).
     next_waapi_id: u64,
@@ -291,6 +337,7 @@ type PendingHistory = (
 impl BrowserDomHost {
     /// Create a host over `dom` (the parser's shared `Dom` at
     /// navigation start).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         dom: Arc<Mutex<Dom>>,
         layout_tx: mpsc::Sender<LayoutJob>,
@@ -299,6 +346,7 @@ impl BrowserDomHost {
         base_url: &str,
         errors: Rc<std::sync::Mutex<Vec<String>>>,
         render_requested: Rc<Cell<bool>>,
+        tab_id: u64,
     ) -> Self {
         Self {
             dom,
@@ -330,6 +378,19 @@ impl BrowserDomHost {
             pending_animate: Vec::new(),
             pending_waapi_control: Vec::new(),
             pending_css_control: Vec::new(),
+            pending_window_opens: Vec::new(),
+            pending_window_closes: Vec::new(),
+            pending_window_name: None,
+            pending_cross_tab: Vec::new(),
+            next_open_id: 1,
+            open_resolutions: std::collections::HashMap::new(),
+            open_close_pending: std::collections::HashSet::new(),
+            open_message_pending: Vec::new(),
+            closed_tabs: std::collections::HashSet::new(),
+            opener_tab_id: None,
+            opener_noopener: false,
+            window_name: String::new(),
+            tab_id,
             next_waapi_id: 1,
             waapi_known: std::collections::HashMap::new(),
             css_animations: std::collections::HashMap::new(),
@@ -705,7 +766,9 @@ impl BrowserDomHost {
     /// about the stale load.
     pub fn image_targets(&self, url: &str) -> Vec<DomKey> {
         let dom = self.dom.lock().unwrap();
-        let base = self.base_url.clone();
+        // Record 106: an <img> src resolves against the effective
+        // base (the `<base>` URL), like the fetch did.
+        let base = pluto_html::effective_base_url(&dom, &self.base_url);
         dom.all_node_ids()
             .into_iter()
             .filter(|&id| {
@@ -1939,6 +2002,22 @@ impl DomHost for BrowserDomHost {
         }
     }
 
+    /// Record 106: the effective base URL, computed from the live
+    /// DOM on every call — the first `<base href>` in tree order,
+    /// resolved against the document URL. Lazy on purpose: a
+    /// fragment navigation keeps the DOM (and its base), a
+    /// `pushState` moves the document URL the base resolves
+    /// against, and a script-inserted `<base>` takes effect on
+    /// the next resolution — none of which a stored value would
+    /// track without an update at every one of those sites.
+    fn effective_base_url(&self) -> Option<String> {
+        if self.base_url.is_empty() {
+            return None;
+        }
+        let dom = self.dom.lock().unwrap();
+        Some(pluto_html::effective_base_url(&dom, &self.base_url))
+    }
+
     fn request_navigation(&mut self, url: &str, replace: bool) {
         // Recorded, not performed: the realm never navigates
         // itself — the tab thread drains this after the JS run
@@ -1968,6 +2047,172 @@ impl DomHost for BrowserDomHost {
 
     fn request_history_traversal(&mut self, delta: i32) {
         self.pending_history_traversal.push(delta);
+    }
+
+    // --- Record 107: `window.open` / `window.close` /
+    // --- `window.name` / `window.opener` / cross-tab `postMessage` ---
+
+    fn request_window_open(
+        &mut self,
+        url: &str,
+        target: &str,
+        noopener: bool,
+        noreferrer: bool,
+    ) -> u64 {
+        let open_id = self.next_open_id;
+        self.next_open_id += 1;
+        self.pending_window_opens.push(WindowOpenRequest {
+            open_id,
+            url: url.to_string(),
+            target: target.to_string(),
+            noopener,
+            noreferrer,
+        });
+        open_id
+    }
+
+    fn take_pending_window_opens(&mut self) -> Vec<WindowOpenRequest> {
+        std::mem::take(&mut self.pending_window_opens)
+    }
+
+    fn resolve_window_open(&mut self, open_id: u64, tab_id: u64) {
+        self.open_resolutions.insert(open_id, tab_id);
+        // Flush anything the page did on the proxy before the
+        // shell answered: a queued close, then queued messages,
+        // in call order. They join the regular pending queues,
+        // so the next tick drain forwards them.
+        if self.open_close_pending.remove(&open_id) {
+            self.pending_window_closes.push(Some(tab_id));
+        }
+        let mut kept = Vec::new();
+        for (oid, data_json, target_origin, source_origin) in
+            std::mem::take(&mut self.open_message_pending)
+        {
+            if oid == open_id {
+                self.pending_cross_tab.push((
+                    tab_id,
+                    data_json,
+                    target_origin,
+                    source_origin,
+                ));
+            } else {
+                kept.push((oid, data_json, target_origin, source_origin));
+            }
+        }
+        self.open_message_pending = kept;
+    }
+
+    fn open_tab_id(&self, open_id: u64) -> Option<u64> {
+        self.open_resolutions.get(&open_id).copied()
+    }
+
+    fn is_open_closed(&self, open_id: u64) -> bool {
+        self.open_tab_id(open_id)
+            .map(|id| self.closed_tabs.contains(&id))
+            .unwrap_or(false)
+    }
+
+    fn request_open_close(&mut self, open_id: u64) {
+        match self.open_tab_id(open_id) {
+            Some(tab_id) => {
+                self.pending_window_closes.push(Some(tab_id));
+            }
+            None => {
+                self.open_close_pending.insert(open_id);
+            }
+        }
+    }
+
+    fn request_open_message(
+        &mut self,
+        open_id: u64,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+    ) {
+        match self.open_tab_id(open_id) {
+            Some(tab_id) => {
+                self.pending_cross_tab.push((
+                    tab_id,
+                    data_json,
+                    target_origin,
+                    source_origin,
+                ));
+            }
+            None => {
+                self.open_message_pending.push((
+                    open_id,
+                    data_json,
+                    target_origin,
+                    source_origin,
+                ));
+            }
+        }
+    }
+
+    fn request_window_close(&mut self, target_tab_id: Option<u64>) {
+        self.pending_window_closes.push(target_tab_id);
+    }
+
+    fn take_pending_window_closes(&mut self) -> Vec<Option<u64>> {
+        std::mem::take(&mut self.pending_window_closes)
+    }
+
+    fn window_name(&self) -> String {
+        self.window_name.clone()
+    }
+
+    fn set_window_name(&mut self, name: &str) {
+        self.window_name = name.to_string();
+        self.pending_window_name = Some(name.to_string());
+    }
+
+    fn take_pending_window_name(&mut self) -> Option<String> {
+        self.pending_window_name.take()
+    }
+
+    fn opener_tab_id(&self) -> Option<u64> {
+        if self.opener_noopener {
+            None
+        } else {
+            self.opener_tab_id
+        }
+    }
+
+    fn set_opener(&mut self, opener_tab_id: Option<u64>, noopener: bool) {
+        self.opener_tab_id = opener_tab_id;
+        self.opener_noopener = noopener;
+    }
+
+    fn is_tab_closed(&self, tab_id: u64) -> bool {
+        self.closed_tabs.contains(&tab_id)
+    }
+
+    fn mark_tab_closed(&mut self, tab_id: u64) {
+        self.closed_tabs.insert(tab_id);
+    }
+
+    fn request_cross_tab_message(
+        &mut self,
+        target_tab_id: u64,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+    ) {
+        self.pending_cross_tab.push((
+            target_tab_id,
+            data_json,
+            target_origin,
+            source_origin,
+        ));
+    }
+
+    fn take_pending_cross_tab_messages(&mut self) -> Vec<(u64, String, String, String)> {
+        std::mem::take(&mut self.pending_cross_tab)
+    }
+
+    fn own_tab_id(&self) -> Option<u64> {
+        Some(self.tab_id)
     }
 
     fn attribute_names(&self, key: DomKey) -> Vec<String> {
@@ -3071,6 +3316,9 @@ impl DomHost for SharedHost {
     fn document_url(&self) -> Option<String> {
         self.0.lock().unwrap().document_url()
     }
+    fn effective_base_url(&self) -> Option<String> {
+        self.0.lock().unwrap().effective_base_url()
+    }
     fn request_navigation(&mut self, url: &str, replace: bool) {
         self.0.lock().unwrap().request_navigation(url, replace)
     }
@@ -3095,6 +3343,94 @@ impl DomHost for SharedHost {
     }
     fn request_history_traversal(&mut self, delta: i32) {
         self.0.lock().unwrap().request_history_traversal(delta)
+    }
+    fn request_window_open(
+        &mut self,
+        url: &str,
+        target: &str,
+        noopener: bool,
+        noreferrer: bool,
+    ) -> u64 {
+        self.0
+            .lock()
+            .unwrap()
+            .request_window_open(url, target, noopener, noreferrer)
+    }
+    fn take_pending_window_opens(&mut self) -> Vec<WindowOpenRequest> {
+        self.0.lock().unwrap().take_pending_window_opens()
+    }
+    fn resolve_window_open(&mut self, open_id: u64, tab_id: u64) {
+        self.0.lock().unwrap().resolve_window_open(open_id, tab_id)
+    }
+    fn open_tab_id(&self, open_id: u64) -> Option<u64> {
+        self.0.lock().unwrap().open_tab_id(open_id)
+    }
+    fn is_open_closed(&self, open_id: u64) -> bool {
+        self.0.lock().unwrap().is_open_closed(open_id)
+    }
+    fn request_open_close(&mut self, open_id: u64) {
+        self.0.lock().unwrap().request_open_close(open_id)
+    }
+    fn request_open_message(
+        &mut self,
+        open_id: u64,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+    ) {
+        self.0.lock().unwrap().request_open_message(
+            open_id,
+            data_json,
+            target_origin,
+            source_origin,
+        )
+    }
+    fn request_window_close(&mut self, target_tab_id: Option<u64>) {
+        self.0.lock().unwrap().request_window_close(target_tab_id)
+    }
+    fn take_pending_window_closes(&mut self) -> Vec<Option<u64>> {
+        self.0.lock().unwrap().take_pending_window_closes()
+    }
+    fn window_name(&self) -> String {
+        self.0.lock().unwrap().window_name()
+    }
+    fn set_window_name(&mut self, name: &str) {
+        self.0.lock().unwrap().set_window_name(name)
+    }
+    fn take_pending_window_name(&mut self) -> Option<String> {
+        self.0.lock().unwrap().take_pending_window_name()
+    }
+    fn opener_tab_id(&self) -> Option<u64> {
+        self.0.lock().unwrap().opener_tab_id()
+    }
+    fn set_opener(&mut self, opener_tab_id: Option<u64>, noopener: bool) {
+        self.0.lock().unwrap().set_opener(opener_tab_id, noopener)
+    }
+    fn is_tab_closed(&self, tab_id: u64) -> bool {
+        self.0.lock().unwrap().is_tab_closed(tab_id)
+    }
+    fn mark_tab_closed(&mut self, tab_id: u64) {
+        self.0.lock().unwrap().mark_tab_closed(tab_id)
+    }
+    fn request_cross_tab_message(
+        &mut self,
+        target_tab_id: u64,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+    ) {
+        self.0.lock().unwrap().request_cross_tab_message(
+            target_tab_id,
+            data_json,
+            target_origin,
+            source_origin,
+        )
+    }
+    fn take_pending_cross_tab_messages(&mut self) -> Vec<(u64, String, String, String)> {
+        self.0.lock().unwrap().take_pending_cross_tab_messages()
+    }
+    fn own_tab_id(&self) -> Option<u64> {
+        self.0.lock().unwrap().own_tab_id()
     }
     fn attribute_names(&self, key: DomKey) -> Vec<String> {
         self.0.lock().unwrap().attribute_names(key)
@@ -3389,6 +3725,11 @@ pub struct PlutoFetchBackend {
     handle: tokio::runtime::Handle,
     /// Document base URL, updated by the tab thread on navigation.
     base_url: Arc<Mutex<String>>,
+    /// Effective base URL for resolving `fetch()` URLs (record
+    /// 106): the first `<base href>`, resolved against
+    /// `base_url`. Reset to the document URL on navigation; the
+    /// tab thread sets it from the committed document.
+    effective_base_url: Arc<Mutex<String>>,
     /// Document origin, from `base_url` via
     /// [`Origin::for_document`] (top-level navigation, no creator):
     /// a top-level `about:blank` or `data:` document is opaque, a
@@ -3421,6 +3762,7 @@ impl PlutoFetchBackend {
             fetch,
             handle,
             base_url: Arc::new(Mutex::new(base_url.to_string())),
+            effective_base_url: Arc::new(Mutex::new(base_url.to_string())),
             origin: Arc::new(Mutex::new(Origin::from_url(base_url))),
             epoch: Arc::new(AtomicU64::new(0)),
             next_request_id: AtomicU64::new(1),
@@ -3434,10 +3776,23 @@ impl PlutoFetchBackend {
 
     /// Re-point the gate at a new document (top-level navigation):
     /// the origin is the document origin of `url` with no creator
-    /// (see [`Origin::for_document`]).
+    /// (see [`Origin::for_document`]). The effective base resets
+    /// to the document URL — no `<base>` is known until the new
+    /// document commits; the tab thread then calls
+    /// [`PlutoFetchBackend::set_effective_base_url`].
     pub fn set_base_url(&self, url: &str) {
         *self.base_url.lock().unwrap() = url.to_string();
+        *self.effective_base_url.lock().unwrap() = url.to_string();
         *self.origin.lock().unwrap() = Origin::for_document(url, None, false);
+    }
+
+    /// Point `fetch()` URL resolution at the committed document's
+    /// effective base (record 106): the tab thread calls this at
+    /// commit with `document.effective_base_url()`. The origin
+    /// and the mixed-content scheme check keep using the document
+    /// URL — only resolution moves.
+    pub fn set_effective_base_url(&self, url: &str) {
+        *self.effective_base_url.lock().unwrap() = url.to_string();
     }
 
     /// Re-point the gate at a new document created by another
@@ -3455,6 +3810,7 @@ impl PlutoFetchBackend {
         sandboxed: bool,
     ) {
         *self.base_url.lock().unwrap() = url.to_string();
+        *self.effective_base_url.lock().unwrap() = url.to_string();
         *self.origin.lock().unwrap() = Origin::for_document(url, creator, sandboxed);
     }
 
@@ -3622,7 +3978,12 @@ impl PlutoFetchBackend {
         destination: Destination,
     ) -> Result<ResourceRequest, FetchError> {
         let base = self.base_url.lock().unwrap().clone();
-        let absolute = resolve_url(&base, &request.url);
+        // Record 106: `fetch()` URLs resolve against the
+        // effective base (the `<base>` URL); the mixed-content
+        // scheme check below still uses the document URL's
+        // scheme, and the origin checks use the document origin.
+        let resolve_base = self.effective_base_url.lock().unwrap().clone();
+        let absolute = resolve_url(&resolve_base, &request.url);
         if !absolute.starts_with("http://") && !absolute.starts_with("https://") {
             return Err(FetchError::InvalidUrl(format!(
                 "fetch: unsupported URL scheme in {absolute}"
@@ -4194,13 +4555,20 @@ impl ScriptExecutor {
                 .is_some_and(|t| t.eq_ignore_ascii_case("module"))
         };
         // An inline module's imports resolve against the document
-        // URL (Stage 12 Rec 1) — "inline.js" is not a URL, so the
-        // resolver could never join against it. A classic inline
+        // base URL (Stage 12 Rec 1) — "inline.js" is not a URL, so
+        // the resolver could never join against it. A classic inline
         // script keeps the friendly name (it only labels errors).
+        // Record 106: the document base URL is the *effective*
+        // base (the `<base>` URL when one is present).
         let inline = src.is_none();
         let url = match src {
             Some(src) => src,
-            None if is_module => self.host.lock().unwrap().base_url().to_string(),
+            None if is_module => self
+                .host
+                .lock()
+                .unwrap()
+                .effective_base_url()
+                .unwrap_or_default(),
             None => "inline.js".to_string(),
         };
         if is_module {
@@ -4297,6 +4665,7 @@ mod tests {
             "http://127.0.0.1/",
             Rc::new(std::sync::Mutex::new(Vec::new())),
             Rc::new(Cell::new(false)),
+            0,
         );
         let host_rc = Rc::new(std::sync::Mutex::new(host));
         let mut tab = TabJs::new(&RealmConfig::default()).expect("realm");
@@ -4506,6 +4875,85 @@ mod tests {
         assert_eq!(read_str(&mut tab, "__got"), "ping");
     }
 
+    /// Record 106: the production host's effective base comes
+    /// from the live DOM's `<base>` — `document_url()` stays the
+    /// document URL, `image_targets` resolves against the base,
+    /// `document.baseURI` reads the base, and a `pushState`
+    /// re-resolves a relative base href against the new URL.
+    #[test]
+    fn record106_effective_base_through_the_production_host() {
+        let (mut tab, host) = wiring_setup(
+            "<!doctype html><html><head><base href=\"https://cdn.example/assets/\"></head>\
+             <body><img id=\"pic\" src=\"pic.png\"></body></html>",
+            "https://example.com/dir/page.html",
+        );
+        {
+            let host = host.lock().unwrap();
+            assert_eq!(
+                host.document_url().as_deref(),
+                Some("https://example.com/dir/page.html")
+            );
+            assert_eq!(
+                host.effective_base_url().as_deref(),
+                Some("https://cdn.example/assets/")
+            );
+            let targets = host.image_targets("https://cdn.example/assets/pic.png");
+            assert_eq!(targets.len(), 1);
+            assert!(host.image_targets("https://example.com/dir/pic.png").is_empty());
+        }
+        tab.eval_script(
+            "globalThis.__base = document.baseURI; \
+             globalThis.__href = location.href;",
+            "record106.js",
+        )
+        .expect("baseURI script runs");
+        assert_eq!(read_str(&mut tab, "__base"), "https://cdn.example/assets/");
+        assert_eq!(
+            read_str(&mut tab, "__href"),
+            "https://example.com/dir/page.html"
+        );
+        // A pushState moves the document URL; an absolute base
+        // href is unaffected.
+        {
+            let mut host = host.lock().unwrap();
+            host.set_document_url("https://example.com/other/page.html");
+        }
+        {
+            let host = host.lock().unwrap();
+            assert_eq!(
+                host.document_url().as_deref(),
+                Some("https://example.com/other/page.html")
+            );
+            assert_eq!(
+                host.effective_base_url().as_deref(),
+                Some("https://cdn.example/assets/")
+            );
+        }
+        // A relative base href follows the document URL.
+        let (_tab, host) = wiring_setup(
+            "<!doctype html><html><head><base href=\"assets/\"></head><body></body></html>",
+            "https://example.com/dir/page.html",
+        );
+        {
+            let host = host.lock().unwrap();
+            assert_eq!(
+                host.effective_base_url().as_deref(),
+                Some("https://example.com/dir/assets/")
+            );
+        }
+        {
+            let mut host = host.lock().unwrap();
+            host.set_document_url("https://example.com/other/page.html");
+        }
+        {
+            let host = host.lock().unwrap();
+            assert_eq!(
+                host.effective_base_url().as_deref(),
+                Some("https://example.com/other/assets/")
+            );
+        }
+    }
+
     // ------------------------------------------- Stage 12 Rec 7 wiring
     //
     // The binding batch (location, dataset, cloneNode, Image(),
@@ -4527,6 +4975,7 @@ mod tests {
             base_url,
             Rc::new(std::sync::Mutex::new(Vec::new())),
             Rc::new(Cell::new(false)),
+            0,
         );
         // Record 102: take the finished document's stylesheet, so
         // author `<style>` rules apply (a host built from a bare
@@ -5143,6 +5592,53 @@ mod tests {
         );
     }
 
+    /// Record 106: `fetch()` URLs resolve against the effective
+    /// base (the `<base>` URL), not the document URL. Proved
+    /// through the same-origin gate, which answers synchronously:
+    /// a relative URL that resolves cross-origin rejects at once,
+    /// while the same URL without a base set passes the gate.
+    #[test]
+    fn record106_fetch_resolves_against_effective_base() {
+        let (backend, _rt) = fetch_backend("https://example.com/dir/page.html");
+        let answer_with_mode = |url: &str, mode: RequestMode| {
+            let (tx, rx) = mpsc::channel();
+            let mut request = fetch_request(url);
+            request.mode = mode;
+            backend.start_fetch(request, tx);
+            rx.try_recv().ok().map(|c| c.result)
+        };
+        // No base set: `api.json` resolves against the document
+        // URL (same origin — no synchronous rejection).
+        assert!(
+            answer_with_mode("api.json", RequestMode::SameOrigin).is_none(),
+            "relative fetch resolves against the document URL with no base"
+        );
+        // With a cross-origin effective base, the same relative
+        // URL resolves cross-origin and the same-origin gate
+        // rejects it synchronously.
+        backend.set_effective_base_url("https://cdn.example/assets/");
+        assert!(
+            matches!(
+                answer_with_mode("api.json", RequestMode::SameOrigin),
+                Some(Err(FetchError::InvalidUrl(_)))
+            ),
+            "relative fetch resolves against the effective base"
+        );
+        // An absolute same-origin URL still passes the gate.
+        assert!(
+            answer_with_mode("https://example.com/dir/api.json", RequestMode::SameOrigin)
+                .is_none(),
+            "absolute same-origin fetch still passes"
+        );
+        // A navigation resets the effective base to the document
+        // URL.
+        backend.set_base_url("https://example.com/dir/page.html");
+        assert!(
+            answer_with_mode("api.json", RequestMode::SameOrigin).is_none(),
+            "navigation resets the effective base"
+        );
+    }
+
     /// Tiny local server for the CORS round-trip test: `/data` is
     /// granted to any origin, `/no-cors` to none.
     async fn serve_cors(listener: tokio::net::TcpListener) {
@@ -5283,6 +5779,7 @@ mod tests {
             "https://example.com/",
             Rc::new(std::sync::Mutex::new(Vec::new())),
             Rc::new(Cell::new(false)),
+            0,
         );
         // Mark the first link visited in the host's element state.
         let snapshot = host.dom_snapshot();
@@ -5344,6 +5841,7 @@ mod tests {
                 "http://127.0.0.1/",
                 Rc::new(std::sync::Mutex::new(Vec::new())),
                 Rc::new(Cell::new(false)),
+                0,
             );
             let host_rc = Rc::new(std::sync::Mutex::new(host));
             let mut tab = TabJs::new(&RealmConfig::default()).expect("realm");

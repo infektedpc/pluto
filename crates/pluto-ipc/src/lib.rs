@@ -141,7 +141,7 @@ pub mod transport;
 /// `SetFocused` and `ScrollViewport`. v2 bytes are rejected by
 /// [`decode_message`] — Pluto ships one binary, so a bump is a
 /// clean break, not a migration.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -318,6 +318,51 @@ pub enum BrowserToRenderer {
         value: String,
         enabled: bool,
         epoch: u64,
+    },
+    /// The opener of this tab's browsing context (record 107,
+    /// `window.open`): sent to a new tab's worker at creation,
+    /// before its first `CommitNavigation`, so `window.opener`
+    /// is correct from the first script run. `None` = no opener
+    /// (a user-opened tab, or `noopener` / `noreferrer`); the
+    /// id is the shell's tab id of the opener. The opener
+    /// survives navigation — it belongs to the browsing
+    /// context, not the document — so this is sent once per tab,
+    /// never on later navigations. Appended at the end so
+    /// existing variants keep their postcard discriminants.
+    SetOpener {
+        opener_tab_id: Option<u64>,
+        noopener: bool,
+    },
+    /// The shell's answer to `RendererToBrowser::WindowOpen`
+    /// (record 107): the real tab id of the tab the shell
+    /// opened (or navigated / reused) for `open_id`. The
+    /// opener's worker resolves its `WindowProxy` against this
+    /// id, and flushes any `close()` / `postMessage()` the
+    /// page made on the proxy before the answer arrived.
+    /// Appended at the end so existing variants keep their
+    /// postcard discriminants.
+    WindowOpened { open_id: u64, tab_id: u64 },
+    /// A tab closed (record 107): the shell broadcasts this to
+    /// every remaining tab's worker when any tab closes — user
+    /// close, script close, or crash — so a `WindowProxy`
+    /// held by another tab's page reads `closed === true`
+    /// without polling. Appended at the end so existing
+    /// variants keep their postcard discriminants.
+    TabClosed { tab_id: u64 },
+    /// A `postMessage` from another tab's window to this tab's
+    /// window (record 107): the shell forwards
+    /// `RendererToBrowser::CrossTabMessage` here. The worker
+    /// checks `target_origin` against its own document origin
+    /// (dropping on mismatch) and dispatches a `message` event
+    /// on its window with `source` a `WindowProxy` for
+    /// `source_tab_id` and `origin` = `source_origin`.
+    /// Appended at the end so existing variants keep their
+    /// postcard discriminants.
+    CrossTabMessage {
+        source_tab_id: u64,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
     },
 }
 
@@ -629,6 +674,58 @@ pub enum RendererToBrowser {
     /// 2026-11-29). Appended at the end so existing variants
     /// keep their postcard discriminants.
     CursorChanged { kind: CursorKind },
+    /// Ask the shell to open a URL in a new tab (record 107,
+    /// `window.open`): the worker recorded the request from
+    /// script and the tab thread drains it here. `open_id` is
+    /// the worker-local id the opener's realm uses to address
+    /// the new tab before the shell answers with its real id
+    /// (`BrowserToRenderer::WindowOpened`); `target` is the raw
+    /// target string (`""` / `"_blank"` = new tab, `"_self"` /
+    /// `"_parent"` / `"_top"` = navigate this tab, anything else
+    /// = named target, reused when a tab with that name exists);
+    /// `noopener` / `noreferrer` come from the features string
+    /// (`noreferrer` implies `noopener`). Appended at the end so
+    /// existing variants keep their postcard discriminants.
+    WindowOpen {
+        open_id: u64,
+        url: String,
+        target: String,
+        noopener: bool,
+        noreferrer: bool,
+    },
+    /// Ask the shell to close a tab (record 107,
+    /// `window.close()` / `WindowProxy.close()`): `None` closes
+    /// the tab the request came from, `Some(id)` closes that
+    /// tab. The shell only closes tabs opened by script — a
+    /// close ask for a user-opened tab is a no-op. Appended at
+    /// the end so existing variants keep their postcard
+    /// discriminants.
+    WindowClose { target_tab_id: Option<u64> },
+    /// `window.name` was set from script (record 107): the
+    /// shell records the browsing-context name on the tab, so a
+    /// later `window.open(url, name)` can reuse it as a named
+    /// target. Appended at the end so existing variants keep
+    /// their postcard discriminants.
+    WindowName { name: String },
+    /// A `postMessage` from this tab's window to another tab's
+    /// window (record 107, `WindowProxy.postMessage`): the shell
+    /// forwards it to the target tab's worker as
+    /// `BrowserToRenderer::CrossTabMessage`. `data_json` is the
+    /// JSON serialisation of the structured-cloned payload;
+    /// `target_origin` is the expected origin of the target
+    /// document (`"*"` = any); `source_origin` is this
+    /// document's origin, carried so the target's `message`
+    /// event reports the right `origin`. The target worker
+    /// enforces `target_origin` against its own document
+    /// origin and drops the message on a mismatch. Appended at
+    /// the end so existing variants keep their postcard
+    /// discriminants.
+    CrossTabMessage {
+        target_tab_id: u64,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+    },
 }
 
 /// The mouse cursor shape for the page area (Stage 25): the
@@ -1482,11 +1579,15 @@ mod tests {
         // over text), 18 -> 19 (Site-compat Round 3:
         // `LoadFailed` gains the worker's navigation `epoch`, so
         // a stale failure can no longer overwrite the tab's
-        // status during a superseded navigation), and 19 -> 20
+        // status during a superseded navigation), 19 -> 20
         // (Record 100: `DidCommit` gains the committed
         // document's `<meta http-equiv="refresh">`, so the shell
-        // can schedule the redirect).
-        assert_eq!(PROTOCOL_VERSION, 20);
+        // can schedule the redirect), and 20 -> 21 (Record 107:
+        // `window.open` gains `WindowOpen` / `WindowClose` /
+        // `WindowName` / `CrossTabMessage` worker-to-shell and
+        // `SetOpener` / `WindowOpened` / `TabClosed` /
+        // `CrossTabMessage` shell-to-worker).
+        assert_eq!(PROTOCOL_VERSION, 21);
     }
 
     #[test]

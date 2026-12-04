@@ -831,6 +831,153 @@ fn axis_delta(
     }
 }
 
+/// Structural pseudo-class names (record 104): a `:has()`
+/// argument mentioning one can flip when the DOM structure
+/// changes (insertion / removal / reorder) without any feature
+/// on the changed element itself, so the anchor walk treats any
+/// dirty element as a possible trigger for such rules.
+const HAS_STRUCTURAL_PSEUDOS: [&str; 11] = [
+    "first-child",
+    "last-child",
+    "nth-child",
+    "nth-last-child",
+    "only-child",
+    "empty",
+    "first-of-type",
+    "last-of-type",
+    "nth-of-type",
+    "nth-last-of-type",
+    "only-of-type",
+];
+
+/// The `:has()` change features one dirty element carries
+/// (record 104): its tag, classes, id, attribute names, and the
+/// dynamic-state features it currently holds. A focused dirty
+/// element also carries `focus-within` — an ancestor's
+/// `:has(:focus-within)` can match through it.
+fn has_features_for_dirty(
+    dom: &Dom,
+    id: DomId,
+    state: &ElementState,
+) -> Vec<pluto_css::HasArgFeature> {
+    use pluto_css::HasArgFeature;
+    let mut out: Vec<HasArgFeature> = Vec::new();
+    if let Some(tag) = dom.tag(id) {
+        out.push(HasArgFeature::type_selector(tag));
+    }
+    if let Some(node) = dom.get(id) {
+        for (name, value) in &node.attrs {
+            let lname = name.to_ascii_lowercase();
+            if lname == "class" {
+                for cls in value.split_whitespace() {
+                    out.push(HasArgFeature::class(cls));
+                }
+            } else if lname == "id" {
+                out.push(HasArgFeature::id(value));
+            }
+            out.push(HasArgFeature::attribute(&lname));
+        }
+    }
+    if state.hover.contains(&id) {
+        out.push(HasArgFeature::pseudo_class("hover"));
+    }
+    if state.active.contains(&id) {
+        out.push(HasArgFeature::pseudo_class("active"));
+    }
+    if state.focus.contains(&id) {
+        out.push(HasArgFeature::pseudo_class("focus"));
+        // An ancestor's `:has(:focus-within)` can match through
+        // a focused descendant.
+        out.push(HasArgFeature::pseudo_class("focus-within"));
+    }
+    if state.visited.contains(&id) {
+        out.push(HasArgFeature::pseudo_class("visited"));
+    }
+    out
+}
+
+/// The `:has()` anchor augmentation (record 104): when the
+/// sheet's `:has()` inventory is non-empty, walk the ancestors
+/// of every dirty element and keep those that statically match
+/// a candidate rule's last compound — a `:has()` anchor above
+/// the dirty LCA would otherwise go stale, because
+/// `invalidate_matched_cache` drops only dirty subtrees and
+/// following siblings, never ancestors. Returns the dirty set
+/// with the anchors added to `style` (they need restyling, not
+/// re-layout — their boxes only move if the match flips a
+/// layout property, which the damage diff then sees).
+fn augment_dirty_set_for_has(
+    dom: &Dom,
+    sheet: &Stylesheet,
+    dirty: &DirtySet,
+    extra: &[DomId],
+    state: &ElementState,
+) -> DirtySet {
+    let index = &sheet.pseudo_class_index.has;
+    if index.is_empty() {
+        return dirty.clone();
+    }
+    // Features for every dirty element (plus `extra` damage).
+    let mut features: Vec<pluto_css::HasArgFeature> = Vec::new();
+    for &id in dirty
+        .style
+        .iter()
+        .chain(dirty.layout.iter())
+        .chain(extra.iter())
+    {
+        if dom.tag(id).is_none() {
+            continue;
+        }
+        features.extend(has_features_for_dirty(dom, id, state));
+    }
+    // A structural pseudo anywhere in the inventory makes any
+    // dirty element a possible trigger (insertion / removal /
+    // reorder flips `:nth-child` et al. with no feature on the
+    // changed element itself).
+    if index
+        .all
+        .pseudo_classes
+        .iter()
+        .any(|p| HAS_STRUCTURAL_PSEUDOS.contains(&p.as_str()))
+    {
+        features.push(pluto_css::HasArgFeature::Universal);
+    }
+    if !index.could_affect_any(&features) {
+        return dirty.clone();
+    }
+    let candidates = index.recheck_anchors(&features);
+    if candidates.is_empty() {
+        return dirty.clone();
+    }
+    let mut augmented = dirty.clone();
+    // Walk ancestors of every dirty element; keep those that
+    // statically match a candidate rule's last compound.
+    let mut seen: HashSet<DomId> = HashSet::new();
+    for &id in dirty
+        .style
+        .iter()
+        .chain(dirty.layout.iter())
+        .chain(extra.iter())
+    {
+        let mut cur = dom.get(id).and_then(|n| n.parent);
+        while let Some(anc) = cur {
+            if dom.tag(anc).is_some() && seen.insert(anc) {
+                for &rule_idx in &candidates {
+                    let rule = &sheet.rules[rule_idx];
+                    if rule.selectors.iter().any(|sel| {
+                        super::selector_static_anchor_matches(dom, anc, sel, state)
+                    }) {
+                        augmented.style.insert(anc);
+                        break;
+                    }
+                }
+            }
+            cur = dom.get(anc).and_then(|n| n.parent);
+        }
+    }
+    augmented
+}
+
 impl LayoutTree {
     /// Re-lay out `dom` against this tree's retained taffy tree,
     /// using the dirty set Stage 7 populated on the DOM. `dom` is the
@@ -974,6 +1121,13 @@ impl LayoutTree {
                 "dirty set is empty",
             ));
         }
+        // Record 104: `:has()` anchors above the dirty LCA would
+        // go stale — the cache invalidation below drops only dirty
+        // subtrees and following siblings, never ancestors. Augment
+        // the dirty set with candidate anchors first, so the LCA
+        // and the invalidation both cover them.
+        let augmented = augment_dirty_set_for_has(dom, sheet, dirty, &image_changed, state);
+        let dirty = &augmented;
         // The dirty LCA comes first: the restyle roots at it
         // (Stage 12 Rec 6), so only the dirty subtree pays the
         // cascade.
@@ -3440,6 +3594,84 @@ mod tests {
         assert!(
             leaf.glyphs.iter().any(|g| g.color == [0, 0, 255]),
             "glyphs carry the new blue"
+        );
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    /// Find an element by class (record 104 helper).
+    fn by_class(dom: &Dom, class: &str) -> DomId {
+        let mut stack = vec![dom.root().unwrap()];
+        while let Some(id) = stack.pop() {
+            if dom
+                .attr(id, "class")
+                .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+            {
+                return id;
+            }
+            stack.extend(dom.children(id).iter().copied());
+        }
+        panic!("no .{class}");
+    }
+
+    fn box_width(tree: &LayoutTree, id: DomId) -> f32 {
+        tree.boxes
+            .iter()
+            .find(|b| b.dom == Some(id))
+            .unwrap_or_else(|| panic!("no box for {id:?}"))
+            .width
+    }
+
+    #[test]
+    fn record104_has_anchor_restyles_on_append() {
+        // `:has()` anchor above the dirty node: appending an <img>
+        // to `.inner` must flip `.wrap:has(> .inner > img)` — the
+        // anchor sits ABOVE the dirty LCA, so without the
+        // record-104 augmentation its cached style would go stale
+        // and the width would stay auto. Geometry must equal a
+        // cold build (the debug cold-twin assertion also runs
+        // inside the relayout).
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="box"><div class="wrap"><div class="inner"><p>text</p></div></div></div>"#,
+            ".box { width: 300px; height: 200px; overflow: hidden; } .wrap:has(> .inner > img) { width: 100px; }",
+        );
+        let wrap = by_class(&dom, "wrap");
+        assert_eq!(box_width(&tree, wrap), 300.0, "wrap starts auto-width");
+        let inner = by_class(&dom, "inner");
+        let img = dom.create_element("img");
+        dom.append_child(inner, img);
+        dom.mark_dirty(inner);
+        let _out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(
+            box_width(&tree, wrap),
+            100.0,
+            "appending the img flips the :has() anchor"
+        );
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    #[test]
+    fn record104_has_anchor_restyles_on_remove() {
+        // The reverse: removing the <img> un-flips the anchor.
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="box"><div class="wrap"><div class="inner"><img><p>text</p></div></div></div>"#,
+            ".box { width: 300px; height: 200px; overflow: hidden; } .wrap:has(> .inner > img) { width: 100px; }",
+        );
+        let wrap = by_class(&dom, "wrap");
+        assert_eq!(box_width(&tree, wrap), 100.0, "wrap starts matched");
+        let inner = by_class(&dom, "inner");
+        let img = dom
+            .children(inner)
+            .iter()
+            .copied()
+            .find(|&c| dom.tag(c) == Some("img"))
+            .expect("img child");
+        dom.remove_child(inner, img);
+        dom.mark_dirty(inner);
+        let _out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(
+            box_width(&tree, wrap),
+            300.0,
+            "removing the img un-flips the :has() anchor"
         );
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }

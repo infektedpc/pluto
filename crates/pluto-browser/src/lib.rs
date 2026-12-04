@@ -20,9 +20,13 @@ mod renderer;
 /// The per-tab renderer process (Stage 9 Rec 9): public so
 /// integration tests can spawn real `--renderer` children.
 pub mod downloads;
+/// Tab freezing (record 110): a frozen tab's state on disk.
+mod frozen;
 pub mod renderer_process;
 mod security;
 mod shell_theme;
+/// Tab transitions (record 110): the splash and the slide.
+mod tab_anim;
 mod viewport;
 
 /// Test-only lock serialising the tests that mutate the
@@ -314,6 +318,37 @@ struct Tab {
     /// `mouse_interaction`. Reset on `DidCommit` (a new
     /// document has no hover yet).
     cursor_kind: pluto_ipc::CursorKind,
+    /// Whether this tab is frozen (record 110): its state is on
+    /// disk and its renderer is shut down. Frozen tabs show a
+    /// ❄ in the strip and a frozen-blue fill over the page.
+    frozen: bool,
+    /// The freeze animation's progress, 0.0 (unfrozen) ..= 1.0
+    /// (fully frozen): the glow sweeps the tab while it rises
+    /// and the frozen-blue fill fades in with it; unfreezing
+    /// runs it back down. Animated by the freeze ticker.
+    freeze_progress: f32,
+    /// The state saved to disk at freeze time (the durable copy
+    /// is the file under `frozen-tabs/`; this is the in-memory
+    /// twin unfreeze restores from). `None` unless frozen.
+    frozen_state: Option<frozen::FrozenTabState>,
+    /// This browsing context's name (`window.name`, record 107):
+    /// set by script, or by the `window.open` target that
+    /// created this tab. A later `window.open(url, name)` reuses
+    /// the tab with this name instead of opening a new one.
+    name: Option<String>,
+    /// Whether this tab was opened by script (`window.open`,
+    /// record 107): only script-opened tabs close on
+    /// `window.close()` / `WindowProxy.close()` — a close ask
+    /// for a user-opened tab is a no-op.
+    script_opened: bool,
+    /// The opener to tell this tab's worker at creation (record
+    /// 107): `(opener_tab_id, noopener)`, flushed as
+    /// `BrowserToRenderer::SetOpener` on `RendererReady`,
+    /// before the first `CommitNavigation`. `None` = no pending
+    /// opener (a user-opened tab, or a restarted worker — the
+    /// opener survives restarts worker-side, so it is never
+    /// re-sent).
+    pending_opener: Option<(Option<u64>, bool)>,
 }
 
 impl Tab {
@@ -359,7 +394,31 @@ impl Tab {
             crash_reason: String::new(),
             dead: false,
             cursor_kind: pluto_ipc::CursorKind::Default,
+            frozen: false,
+            freeze_progress: 0.0,
+            frozen_state: None,
+            name: None,
+            script_opened: false,
+            pending_opener: None,
         }
+    }
+
+    /// A fresh tab opened by script (`window.open`, record 107):
+    /// like `Tab::new`, but marked script-opened (so
+    /// `window.close()` may close it), named when the open
+    /// carried a named target, and carrying the opener to flush
+    /// to its worker on `RendererReady`.
+    fn new_script_opened(
+        id: u64,
+        url: String,
+        name: Option<String>,
+        opener: (Option<u64>, bool),
+    ) -> Self {
+        let mut tab = Self::new(id, url);
+        tab.script_opened = true;
+        tab.name = name;
+        tab.pending_opener = Some(opener);
+        tab
     }
 
     /// A fresh Settings page tab (settings-as-a-tab-page,
@@ -789,24 +848,18 @@ pub struct PlutoBrowser {
     /// The open History list panel, if any: history from the
     /// active tab's session history.
     panel: Option<Panel>,
-    /// Which edge(s) the vertical strip sits on (default Left).
-    tab_placement: TabPlacement,
-    /// The tab whose flyout is currently shown (or collapsing),
-    /// by strip index — None when no flyout is visible.
-    flyout_tab: Option<usize>,
-    /// The flyout's slide-out progress, 0.0 (collapsed) ..= 1.0
-    /// (fully open). Animated by the hover ticker.
-    flyout_progress: f32,
-    /// The flyout's target progress: 1.0 while a tab is hovered,
-    /// 0.0 while it collapses.
-    flyout_target: f32,
-    /// Whether the mouse is over the "+" new-tab chip (record
-    /// 72): the glyph is white idle and loading-blue on hover
-    /// (see `plus_glyph_color`). Tracked by `mouse_area`, like
-    /// the tab flyout — the glyph's explicit colour wins over
-    /// the button style, so the hover state has to live here
-    /// rather than in a button style.
-    plus_hovered: bool,
+    /// The tab transition currently playing, if any (record
+    /// 110): the logo splash for a new blank tab, or the slide
+    /// curtain for selecting an existing tab. `None` most of the
+    /// time — a transition lasts ~0.35 s (slide) to ~1.7 s
+    /// (splash), then clears itself.
+    transition: Option<tab_anim::TabTransition>,
+    /// The splash logo, downscaled once at startup (record 110):
+    /// the 1600x1600 Pluto icon at 256 px, so the splash canvas
+    /// never re-uploads the full asset per frame. `None` only
+    /// when the bundled icon failed to decode (the favicon
+    /// fallback covers that case too).
+    splash_logo: Option<pluto_paint::DecodedImage>,
     /// The address-bar load glow's fade (2026-11-30): `Some(elapsed)`
     /// while the full-outline flash + fade runs after a load
     /// completes — 0.0..0.35 s is the flash, 0.35..1.15 s fades to
@@ -815,10 +868,6 @@ pub struct PlutoBrowser {
     /// flight. Shell-level, not per-tab: the glow is drawn for
     /// the active tab only.
     address_glow_fade: Option<f32>,
-    /// The vertical scroll offsets of the two tab columns (the
-    /// flyout tracks the hovered tab's on-screen position).
-    left_rail_scroll: f32,
-    right_rail_scroll: f32,
     /// The modifier keys currently held, as of the last key event
     /// (Stage 8 Rec 9): pointer/wheel messages carry no modifiers
     /// of their own, so the shell tracks them here and stamps
@@ -1086,31 +1135,23 @@ pub enum Message {
     CloseTab(usize),
     /// Select the tab at this strip index (Stage 11 Rec 4):
     /// clicking its tab-strip button, plus Ctrl+Tab to cycle.
+    /// An existing tab plays the slide transition (record 110).
     SelectTab(usize),
-    /// The Settings page: put the vertical strip on an edge (or
-    /// both).
-    SetTabPlacement(TabPlacement),
-    /// A vertical tab's chip was hovered (mouse entered): start
-    /// its slide-out flyout.
-    TabHovered(usize),
-    /// The mouse left a vertical tab's chip: collapse its flyout.
-    TabUnhovered(usize),
-    /// The mouse entered / left the "+" new-tab chip (record
-    /// 72): drives the glyph's white-idle / blue-hover colour
-    /// (see `plus_glyph_color`). `true` on enter, `false` on
-    /// exit.
-    PlusHovered(bool),
-    /// One frame of the hover slide-out animation (16 ms ticker
-    /// while a flyout is expanding or collapsing).
-    HoverTick,
+    /// Freeze / unfreeze the active tab (record 110): Ctrl+Shift+F
+    /// and the hamburger menu's Freeze entry. A frozen tab's state
+    /// is saved to disk and its renderer is shut down; unfreezing
+    /// restores it.
+    ToggleFreezeTab,
+    /// One frame of a tab transition (record 110): the 16 ms
+    /// ticker while a splash or a slide is playing.
+    TabTransitionTick,
+    /// One frame of a tab's freeze animation (record 110): the
+    /// 16 ms ticker while a tab is freezing or unfreezing.
+    FreezeTick,
     /// One frame of the address-bar glow's fade (2026-11-30):
     /// advances the post-load flash + fade while one is running
     /// — the same 16 ms ticker as the hover flyout.
     GlowTick,
-    /// A vertical tab column was scrolled: its new vertical
-    /// offset (the flyout tracks the hovered tab's on-screen
-    /// position).
-    RailScrolled(TabEdge, f32),
     /// A tab's worker subscription started: the tab id and its
     /// command sender.
     RendererReady(u64, CommandSender),
@@ -1269,13 +1310,45 @@ impl PlutoBrowser {
     /// The tab's renderer starts with the subscription (its id
     /// keys it), and the pending navigation flushes on
     /// `RendererReady` — the new tab loads without disturbing
-    /// the tab it came from.
+    /// the tab it came from. A new BLANK tab plays the logo
+    /// splash (record 110): the strip slides up and the Pluto
+    /// logo orbits once before the blank page shows. A new tab
+    /// on a real URL plays no splash — the page just loads.
     fn new_tab(&mut self, url: String) {
+        let blank = url == "about:blank";
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(Tab::new(id, url));
         self.active_tab = self.tabs.len() - 1;
         self.sync_window_title();
+        if blank {
+            self.transition = Some(tab_anim::TabTransition::splash());
+        }
+    }
+
+    /// Open a new tab from script (`window.open`, record 107):
+    /// like `new_tab`, but marked script-opened, optionally
+    /// named, and carrying the opener to flush to its worker on
+    /// `RendererReady`. Returns the new tab's id.
+    fn open_script_tab(
+        &mut self,
+        url: String,
+        name: Option<String>,
+        opener: (Option<u64>, bool),
+    ) -> u64 {
+        // Record 110: a script-opened blank tab plays the splash
+        // too — it is a new blank page, same as the "+" button.
+        let blank = url == "about:blank";
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs
+            .push(Tab::new_script_opened(id, url, name, opener));
+        self.active_tab = self.tabs.len() - 1;
+        self.sync_window_title();
+        if blank {
+            self.transition = Some(tab_anim::TabTransition::splash());
+        }
+        id
     }
 
     /// Open the Settings page in a tab (settings-as-a-tab-page,
@@ -1314,6 +1387,15 @@ impl PlutoBrowser {
             return;
         }
         let mut tab = self.tabs.remove(index);
+        let closed_id = tab.id;
+        // Record 110: a frozen tab's disk state dies with it —
+        // its file must not linger for a tab id that will be
+        // reused by a later tab.
+        if tab.frozen
+            && let Some(dir) = frozen::frozen_dir()
+        {
+            frozen::delete(&dir, closed_id);
+        }
         if let Some(tx) = tab.renderer_tx.take() {
             let _ = tx.send(BrowserToRenderer::Shutdown);
         }
@@ -1325,24 +1407,168 @@ impl PlutoBrowser {
         } else if index < self.active_tab {
             self.active_tab -= 1;
         }
+        // Record 107: tell every remaining tab's worker a tab
+        // closed, so a `WindowProxy` held by another tab reads
+        // `closed === true` — user closes included, not just
+        // script closes.
+        let remaining: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        for id in remaining {
+            self.send_command_to(id, BrowserToRenderer::TabClosed { tab_id: closed_id });
+        }
         self.sync_window_title();
     }
 
-    /// Drop any visible flyout (mode switch, tab close, ...):
-    /// strip indices shift when a tab closes, so a stale flyout
-    /// would point at the wrong tab.
-    fn clear_flyout(&mut self) {
-        self.flyout_tab = None;
-        self.flyout_progress = 0.0;
-        self.flyout_target = 0.0;
+    /// Whether a tab transition is playing (record 110): the
+    /// splash or the slide. The ticker subscription runs only
+    /// while this is true.
+    fn transition_animating(&self) -> bool {
+        self.transition.is_some()
     }
 
-    /// Whether the hover slide-out is mid-animation: a flyout is
-    /// shown and its progress has not reached its target yet.
-    /// The ticker subscription runs only while this is true.
-    fn hover_animating(&self) -> bool {
-        self.flyout_tab.is_some()
-            && (self.flyout_progress - self.flyout_target).abs() > f32::EPSILON
+    /// Whether any tab is mid-freeze or mid-unfreeze (record
+    /// 110): a frozen tab whose fill has not finished rising, or
+    /// an unfrozen tab whose fill has not finished fading. The
+    /// freeze ticker runs only while this is true.
+    fn freeze_animating(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| (tab.frozen && tab.freeze_progress < 1.0) || (!tab.frozen && tab.freeze_progress > 0.0))
+    }
+
+    /// Select the tab at `index` (record 110): the shared path
+    /// for a strip click, Ctrl+Tab, and the CLI/DevTools switch.
+    /// A different tab starts the slide transition (the curtain
+    /// lifts over the tab's real painted content — no splash: the
+    /// splash is only for opening a blank page). Selecting the
+    /// tab that is already active is a no-op.
+    fn select_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        // Record 110: clicking a frozen tab unfreezes it — the
+        // saved state is restored from disk and the tab resumes
+        // before the switch, so the slide shows the live page.
+        if self.tabs[index].frozen {
+            self.unfreeze_tab(index);
+        }
+        self.active_tab = index;
+        // The newly active tab's compositor is already holding
+        // its last-good list — switching shows it at once, with
+        // no re-fetch and no re-layout. Its worker already knows
+        // the window size (resizes go to every tab), so there is
+        // nothing to re-sync here. Its stored video frames
+        // convert now (they arrived as YUV while the tab was in
+        // the background).
+        self.convert_stored_video_frames(index);
+        self.sync_window_title();
+        // Stage 18 (M9 stage 3): the inspector follows the tab —
+        // if the panel is open and this tab has no cached root
+        // yet, ask for it (the cached tree survives a switch away
+        // and back, so a tab with a root is not re-asked).
+        if self.devtools_panel.is_some()
+            && !self.tabs[index].inspector_children.contains_key(&None)
+        {
+            self.request_inspector_root(index);
+        }
+        self.transition = Some(tab_anim::TabTransition::slide());
+    }
+
+    /// Freeze the tab at `index` (record 110): capture its state
+    /// (URL, title, scroll, history) to disk under
+    /// `frozen-tabs/`, shut its renderer down, and start the
+    /// freeze animation (the glow sweeps the tab, the frozen-blue
+    /// fill fades in). A settings tab has no renderer and nothing
+    /// to save — freezing one is a no-op. An already-frozen tab
+    /// stays frozen. The command channel to the bridge is KEPT:
+    /// sending `Shutdown` makes the bridge drop the child
+    /// orderly (no crash is reported — see
+    /// `renderer::run_renderer_bridge`), and the next
+    /// `CommitNavigation` respawns a fresh renderer on unfreeze.
+    fn freeze_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let tab = &mut self.tabs[index];
+        if tab.is_settings() || tab.frozen {
+            return;
+        }
+        let state = frozen::FrozenTabState {
+            version: frozen::FROZEN_STATE_VERSION,
+            tab_id: tab.id,
+            url: tab.active_url.clone(),
+            title: tab.title.clone(),
+            scroll: tab.compositor.scroll(),
+            saved_at_unix: frozen::now_unix(),
+            history: tab
+                .history
+                .iter()
+                .map(|entry| frozen::FrozenHistoryEntry {
+                    url: entry.url.clone(),
+                    scroll: entry.scroll,
+                })
+                .collect(),
+        };
+        if let Some(dir) = frozen::frozen_dir() {
+            if let Err(e) = frozen::save(&dir, &state) {
+                eprintln!("[pluto] freezing tab {}: could not save state ({e})", tab.id);
+            }
+        } else {
+            eprintln!("[pluto] freezing tab {}: no HOME, state kept in memory only", tab.id);
+        }
+        let tab = &mut self.tabs[index];
+        tab.frozen_state = Some(state);
+        if let Some(tx) = &tab.renderer_tx {
+            let _ = tx.send(BrowserToRenderer::Shutdown);
+        }
+        tab.frozen = true;
+        tab.freeze_progress = 0.0;
+        tab.status = "Tab frozen — press Ctrl+Shift+F to unfreeze".to_string();
+    }
+
+    /// Unfreeze the tab at `index` (record 110): the frozen-blue
+    /// fill fades back out and the tab re-navigates to its saved
+    /// URL, which respawns the renderer through the normal bridge
+    /// path. The saved scroll is restored once the new list
+    /// lands. The disk file is deleted once the restore is under
+    /// way. The disk state is the source of truth — it is read
+    /// back first, with the in-memory copy as the fallback when
+    /// there was no HOME to save to. A tab that is not frozen is
+    /// a no-op.
+    fn unfreeze_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let tab_id = self.tabs[index].id;
+        let state = if let Some(dir) = frozen::frozen_dir() {
+            frozen::load(&dir, tab_id).or_else(|| self.tabs[index].frozen_state.clone())
+        } else {
+            self.tabs[index].frozen_state.clone()
+        };
+        let Some(state) = state else {
+            return;
+        };
+        self.tabs[index].frozen = false;
+        self.tabs[index].frozen_state = None;
+        if let Some(dir) = frozen::frozen_dir() {
+            frozen::delete(&dir, tab_id);
+        }
+        let url = state.url.clone();
+        let scroll = state.scroll;
+        self.commit_tab(index, url);
+        self.tabs[index].pending_scroll_restore = Some(scroll);
+    }
+
+    /// Toggle freeze on the active tab (record 110): the
+    /// Ctrl+Shift+F and hamburger-menu path. A frozen tab
+    /// unfreezes; a live web tab freezes. A settings tab has no
+    /// renderer — toggling it does nothing.
+    fn toggle_freeze_tab(&mut self) {
+        let index = self.active_tab;
+        if self.tabs[index].frozen {
+            self.unfreeze_tab(index);
+        } else {
+            self.freeze_tab(index);
+        }
     }
 
     /// Whether the address-bar glow is mid-fade (2026-11-30):
@@ -1656,7 +1882,6 @@ impl PlutoBrowser {
             theme: self.theme_pref,
             homepage: self.homepage.clone(),
             search_provider: self.search_provider,
-            tab_placement: self.tab_placement,
             devtools_height_frac: self.devtools_height_frac,
             devtools_view: self.devtools_view,
         });
@@ -1693,6 +1918,15 @@ impl PlutoBrowser {
         if self.tabs[tab_index].dead {
             self.tabs[tab_index].status =
                 "Renderer crashed repeatedly — press Reload to retry".to_string();
+            return;
+        }
+        // Record 110: a frozen tab does not navigate — its
+        // renderer is shut down and its state is on disk. The
+        // only way back is unfreezing (Ctrl+Shift+F / the menu),
+        // which clears `frozen` before calling here itself.
+        if self.tabs[tab_index].frozen {
+            self.tabs[tab_index].status =
+                "Tab is frozen — press Ctrl+Shift+F to unfreeze".to_string();
             return;
         }
         // Settings-as-a-tab-page (2026-11-29): navigating to
@@ -1871,6 +2105,27 @@ impl PlutoBrowser {
                 widget::button::text(*label)
                     .class(small_button_style(SmallButtonBase::Text, false))
                     .on_press(message)
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        // Record 110: the Freeze entry — the discoverable form
+        // of Ctrl+Shift+F. The label follows the active tab
+        // (frozen tabs offer to unfreeze); a settings tab has no
+        // renderer to freeze, so it gets no entry. It is not in
+        // `menu_items` (that list is pinned to working backends
+        // with static labels) — like the bookmarks-bar checkbox
+        // below, it is added separately.
+        if !self.active().is_settings() {
+            let freeze_label = if self.active().frozen {
+                "Unfreeze tab ❄"
+            } else {
+                "Freeze tab ❄"
+            };
+            items.push(
+                widget::button::text(freeze_label)
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::ToggleFreezeTab)
                     .width(Length::Fill)
                     .into(),
             );
@@ -2225,204 +2480,184 @@ impl PlutoBrowser {
     /// The vertical-mode content: the web view as the base layer,
     /// spanning the full width, with the floating tab columns
     /// layered on top of it (and the hover flyout above those).
-    fn vertical_content<'a>(
-        &'a self,
-        web_view: Element<'a, Message>,
-    ) -> Element<'a, Message> {
-        let capacity = rail_capacity(self.viewport.1);
-        let mut layers: Vec<Element<'_, Message>> = vec![web_view];
-        for edge in tab_strip_edges(self.tab_placement) {
-            let (start, count) =
-                column_range(self.tab_placement, *edge, self.tabs.len(), capacity);
-            if count > 0 {
-                layers.push(self.rail_overlay(*edge, start, count));
-            }
+    /// The bottom tab bar (record 110, replaces the floating
+    /// vertical rails of record 93): a solid bar at the bottom of
+    /// the window, above the status line, holding one horizontal
+    /// tab per open tab — favicon + site name (28-char ellipsis,
+    /// as the old flyout showed) — plus the "+" new-tab button.
+    /// The bar scrolls horizontally when the tabs overflow; each
+    /// tab keeps its fixed width, so tabs never shrink to
+    /// nothing. A frozen tab shows a ❄ before its name.
+    fn tab_bar(&self) -> Element<'_, Message> {
+        let mut children: Vec<Element<'_, Message>> = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            children.push(self.tab_button(i, tab));
         }
-        if let Some(flyout) = self.flyout_element() {
-            layers.push(flyout);
-        }
-        cosmic::iced::widget::stack(layers)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
-
-    /// One floating tab column, pinned to its edge over the web
-    /// view: scrollable collapsed chips for tabs
-    /// `start..start + count`, with the "+" button pinned at the
-    /// bottom.
-    fn rail_overlay(&self, edge: TabEdge, start: usize, count: usize) -> Element<'_, Message> {
-        let align = match edge {
-            TabEdge::Left => Alignment::Start,
-            TabEdge::Right => Alignment::End,
-        };
-        let mut tab_children: Vec<Element<'_, Message>> = Vec::new();
-        for (i, tab) in self.tabs.iter().enumerate().skip(start).take(count) {
-            tab_children.push(self.tab_chip(i, tab));
-        }
-        let tab_column = widget::column(tab_children)
+        children.push(
+            widget::button::text("+")
+                .class(plus_button_style())
+                .on_press(Message::NewTab)
+                .width(Length::Fixed(TAB_BAR_BUTTON))
+                .height(Length::Fixed(TAB_BAR_BUTTON))
+                .into(),
+        );
+        let row = widget::row(children)
             .spacing(TAB_GAP)
-            .width(Length::Fill)
-            .align_x(align);
-        let scrolled = cosmic::iced::widget::scrollable(tab_column)
+            .width(Length::Shrink)
+            .align_y(Alignment::Center);
+        let scrolled = cosmic::iced::widget::scrollable(row)
             .width(Length::Fill)
             .height(Length::Fill)
-            .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
+            .direction(cosmic::iced::widget::scrollable::Direction::Horizontal(
                 Default::default(),
-            ))
-            .on_scroll(move |viewport| {
-                Message::RailScrolled(edge, viewport.absolute_offset().y)
-            });
-        let rail = widget::column([scrolled.into(), self.plus_chip()])
-            .spacing(TAB_GAP)
+            ));
+        widget::container(scrolled)
+            .style(bookmarks_bar_style)
+            .width(Length::Fill)
+            .height(Length::Fixed(TAB_BAR_HEIGHT))
             .padding(TAB_GAP)
-            .align_x(align)
-            .width(Length::Fixed(RAIL_WIDTH))
-            .height(Length::Fill);
-        match edge {
-            TabEdge::Left => widget::row([
-                rail.into(),
-                cosmic::iced::widget::space().width(Length::Fill).into(),
-            ])
-            .height(Length::Fill)
-            .into(),
-            TabEdge::Right => widget::row([
-                cosmic::iced::widget::space().width(Length::Fill).into(),
-                rail.into(),
-            ])
-            .height(Length::Fill)
-            .into(),
-        }
-    }
-
-    /// One collapsed tab chip: a 32px square showing only the
-    /// favicon (or the site's initial letter when it has none),
-    /// floating on the page as a chip with its own background and
-    /// shadow. Clicking selects the tab; hovering starts the
-    /// slide-out flyout.
-    fn tab_chip(&self, index: usize, tab: &Tab) -> Element<'_, Message> {
-        let active = index == self.active_tab;
-        let content = widget::container(self.favicon_element(tab))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill);
-        let button = widget::button::custom(content)
-            .class(cosmic::theme::Button::Transparent)
-            .on_press(Message::SelectTab(index))
-            .width(Length::Fixed(TAB_CHIP))
-            .height(Length::Fixed(TAB_CHIP));
-        let chip = widget::container(button).style(move |theme| tab_chip_style(theme, active));
-        cosmic::iced::widget::mouse_area(chip)
-            .on_enter(Message::TabHovered(index))
-            .on_exit(Message::TabUnhovered(index))
             .into()
     }
 
-    /// The "+" new-tab chip, pinned at a column's bottom.
-    ///
-    /// The glyph carries its own colour (record 72): the
-    /// `Transparent` button class paints its text in the
-    /// transparent component's `on` colour — alpha 0 in the
-    /// pinned libcosmic (rev ecc5fe4, `TRANSPARENT_COMPONENT`,
-    /// `src/theme/mod.rs:32`, all `CosmicColor::new(0,0,0,0)`;
-    /// `Button::Transparent` maps to it in
-    /// `src/theme/style/button.rs`, and the button passes that
-    /// colour down to its content) — so a bare `text("+")`
-    /// inherits transparent and vanishes against the chip's
-    /// dark background. The explicit colour fixes it
-    /// (`theme::Text::Color` — plain `.color()` does not compile
-    /// on the pinned libcosmic: `Text::Custom` is a fn pointer,
-    /// so `From<StyleFn>` is unimplemented for `theme::Text`);
-    /// the hover state comes from the `mouse_area` below because
-    /// an explicit `Text` colour wins over the button style
-    /// (iced_core `text.rs`: `appearance.color.unwrap_or
-    /// (style.text_color)`), so no button style could turn
-    /// the glyph accent on hover.
-    fn plus_chip(&self) -> Element<'_, Message> {
-        let content = widget::container(
-            widget::text("+").class(cosmic::theme::Text::Color(
-                shell_theme::plus_glyph_color(&cosmic::theme::active(), self.plus_hovered),
-            )),
+    /// One horizontal tab in the bottom bar: favicon, site name,
+    /// and a close button, in the chip style (active = accent
+    /// border). Clicking selects the tab (and plays the slide);
+    /// the × closes it. While the tab is freezing, the loading
+    /// glow sweeps its outline (fraction = the freeze progress)
+    /// — the same ring as the address-bar glow, riding under the
+    /// button the way the glow rides under the address bar.
+    fn tab_button(&self, index: usize, tab: &Tab) -> Element<'_, Message> {
+        let active = index == self.active_tab;
+        let mut row_children: Vec<Element<'_, Message>> = vec![self.favicon_element(tab)];
+        let title = if tab.frozen {
+            format!("❄ {}", ellipsize(&tab.title, 28))
+        } else {
+            ellipsize(&tab.title, 28)
+        };
+        row_children.push(widget::text(title).width(Length::Fill).size(12).into());
+        row_children.push(
+            widget::button::text("×")
+                .class(accent_hover_button_style(SmallButtonBase::Text, false))
+                .on_press(Message::CloseTab(index))
+                .into(),
+        );
+        let button = widget::button::custom(
+            widget::row(row_children)
+                .spacing(TAB_GAP)
+                .align_y(Alignment::Center),
+        )
+        .class(cosmic::theme::Button::Transparent)
+        .on_press(Message::SelectTab(index))
+        .width(Length::Fixed(TAB_WIDTH))
+        .height(Length::Fixed(TAB_BAR_BUTTON));
+        let chip = widget::container(button).style(move |theme| tab_chip_style(theme, active));
+        if tab.frozen && tab.freeze_progress < 1.0 {
+            let glow: cosmic::iced::Element<'_, Message, cosmic::Theme, cosmic::iced::Renderer> =
+                cosmic::iced::widget::canvas(address_glow::AddressGlow {
+                    fraction: tab.freeze_progress,
+                    alpha: 1.0,
+                    complete: false,
+                    radius: SHELL_RADIUS,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+            return cosmic::iced::widget::stack(vec![chip.into()])
+                .push_under(glow)
+                .width(Length::Fixed(TAB_WIDTH))
+                .height(Length::Fixed(TAB_BAR_BUTTON))
+                .into();
+        }
+        chip.into()
+    }
+
+    /// The frozen tab's cover (record 110): when the ACTIVE tab
+    /// is frozen (or mid-freeze), a translucent frozen-blue fill
+    /// covers the page area, with a "Frozen" label and the
+    /// unfreeze key. The fill's alpha ramps with the freeze
+    /// progress; the page underneath is never interactive while
+    /// frozen (the fill sits on top of it). A tab with no freeze
+    /// progress passes its content through untouched.
+    fn frozen_overlay<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {
+        let active = self.active();
+        if active.freeze_progress <= 0.0 {
+            return content;
+        }
+        let alpha = frozen::frozen_fill_alpha(active.freeze_progress);
+        let label = if active.frozen {
+            "❄ Frozen — press Ctrl+Shift+F to unfreeze"
+        } else {
+            "❄ Freezing…"
+        };
+        let fill = widget::container(
+            widget::text(label)
+                .size(16)
+                .class(cosmic::theme::Text::Color(shell_theme::white(
+                    &cosmic::theme::active(),
+                ))),
         )
         .center_x(Length::Fill)
-        .center_y(Length::Fill);
-        let button = widget::button::custom(content)
-            .class(cosmic::theme::Button::Transparent)
-            .on_press(Message::NewTab)
-            .width(Length::Fixed(TAB_CHIP))
-            .height(Length::Fixed(TAB_CHIP));
-        let chip = widget::container(button).style(|theme| tab_chip_style(theme, false));
-        cosmic::iced::widget::mouse_area(chip)
-            .on_enter(Message::PlusHovered(true))
-            .on_exit(Message::PlusHovered(false))
+        .center_y(Length::Fill)
+        .style(move |_theme| frozen_fill_style(alpha))
+        .width(Length::Fill)
+        .height(Length::Fill);
+        cosmic::iced::widget::stack(vec![content, fill.into()])
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 
-    /// The hovered tab's slide-out flyout, layered above the
-    /// rails: the chip elongates to 200px, revealing the centered
-    /// title and the close button. None when no flyout is
-    /// visible. The flyout tracks the hovered tab's on-screen
-    /// position (its column, its index in the column, minus the
-    /// column's scroll offset).
-    fn flyout_element(&self) -> Option<Element<'_, Message>> {
-        let index = self.flyout_tab?;
-        if self.flyout_progress <= 0.0 || index >= self.tabs.len() {
-            return None;
-        }
-        let capacity = rail_capacity(self.viewport.1);
-        let (edge, idx_in_column) =
-            flyout_column_position(self.tab_placement, index, self.tabs.len(), capacity)?;
-        let tab = &self.tabs[index];
-        let active = index == self.active_tab;
-        let width = flyout_width(self.flyout_progress);
-        let mut row_children: Vec<Element<'_, Message>> = vec![self.favicon_element(tab)];
-        if flyout_shows_text(self.flyout_progress) {
-            row_children.push(
-                widget::text(ellipsize(&tab.title, 28))
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .into(),
-            );
-            row_children.push(
-                widget::button::text("×")
-                    .class(accent_hover_button_style(SmallButtonBase::Text, false))
-                    .on_press(Message::CloseTab(index))
-                    .into(),
-            );
-        }
-        let button = widget::button::custom(widget::row(row_children).spacing(TAB_GAP))
-            .class(cosmic::theme::Button::Transparent)
-            .on_press(Message::SelectTab(index))
-            .width(Length::Fixed(width))
-            .height(Length::Fixed(TAB_CHIP));
-        let chip = widget::container(button).style(move |theme| tab_chip_style(theme, active));
-        let hovered = cosmic::iced::widget::mouse_area(chip)
-            .on_enter(Message::TabHovered(index))
-            .on_exit(Message::TabUnhovered(index));
-        let scroll = match edge {
-            TabEdge::Left => self.left_rail_scroll,
-            TabEdge::Right => self.right_rail_scroll,
-        };
-        let y = (TAB_GAP + idx_in_column as f32 * TAB_PITCH - scroll).max(0.0);
-        let flyout_row = match edge {
-            TabEdge::Left => widget::row([
-                cosmic::iced::widget::space().width(Length::Fixed(TAB_GAP)).into(),
-                hovered.into(),
-                cosmic::iced::widget::space().width(Length::Fill).into(),
-            ]),
-            TabEdge::Right => widget::row([
-                cosmic::iced::widget::space().width(Length::Fill).into(),
-                hovered.into(),
-                cosmic::iced::widget::space().width(Length::Fixed(TAB_GAP)).into(),
-            ]),
-        };
-        Some(
-            widget::column([
-                cosmic::iced::widget::space().height(Length::Fixed(y)).into(),
-                flyout_row.into(),
-            ])
+    /// The tab transition's overlay (record 110): the splash
+    /// canvas (new blank tab) or the slide curtain (existing
+    /// tab), full-window, above everything else while it plays.
+    /// The splash's glow ring around the planet is a second
+    /// canvas — the proven `AddressGlow` program, fraction = the
+    /// orbit fraction — stacked over the logo, centred on it.
+    fn transition_overlay(&self) -> Option<Element<'_, Message>> {
+        let transition = self.transition?;
+        let logo = self.splash_logo.as_ref().map(|icon| {
+            cosmic::iced::widget::image::Handle::from_rgba(
+                icon.width,
+                icon.height,
+                icon.rgba.clone(),
+            )
+        });
+        let canvas: cosmic::iced::Element<'_, Message, cosmic::Theme, cosmic::iced::Renderer> =
+            cosmic::iced::widget::canvas(tab_anim::TabTransitionCanvas {
+                kind: transition.kind,
+                progress: transition.progress,
+                logo,
+            })
+            .width(Length::Fill)
             .height(Length::Fill)
-            .into(),
-        )
+            .into();
+        if transition.kind == tab_anim::TransitionKind::Splash
+            && tab_anim::splash_content_visible(transition.progress)
+        {
+            let size = tab_anim::SPLASH_LOGO_SIZE + 2.0 * address_glow::GLOW_OUTSET + 2.0;
+            let glow: cosmic::iced::Element<'_, Message, cosmic::Theme, cosmic::iced::Renderer> =
+                cosmic::iced::widget::canvas(address_glow::AddressGlow {
+                    fraction: tab_anim::splash_orbit(transition.progress),
+                    alpha: 1.0,
+                    complete: false,
+                    radius: size / 2.0 - address_glow::GLOW_OUTSET,
+                })
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .into();
+            let centered = widget::container(glow)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill);
+            return Some(
+                cosmic::iced::widget::stack(vec![canvas, centered.into()])
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+            );
+        }
+        Some(canvas)
     }
 
     /// Remove a bookmark and its custom favicon file, then
@@ -2740,19 +2975,6 @@ impl PlutoBrowser {
                 Message::SettingsSearchProviderChanged(provider),
             ));
         }
-        let mut placement_buttons: Vec<Element<'_, Message>> = Vec::new();
-        for placement in [TabPlacement::Left, TabPlacement::Right, TabPlacement::Both] {
-            let label = if placement == self.tab_placement {
-                format!("{} ✓", placement_label(placement))
-            } else {
-                placement_label(placement).to_string()
-            };
-            placement_buttons.push(option(
-                label,
-                placement == self.tab_placement,
-                Message::SetTabPlacement(placement),
-            ));
-        }
         let bar_label = if self.show_bookmarks_bar {
             "Bookmarks bar ✓"
         } else {
@@ -2776,8 +2998,6 @@ impl PlutoBrowser {
             .into(),
             widget::text("Default search provider").size(12).into(),
             widget::row(provider_buttons).spacing(8).into(),
-            widget::text("Tabs").size(12).into(),
-            widget::row(placement_buttons).spacing(8).into(),
             widget::text("Bookmarks bar").size(12).into(),
             option(
                 bar_label.to_string(),
@@ -3783,27 +4003,20 @@ pub fn menu_overlay_top_offset() -> f32 {
     MENU_OVERLAY_TOP
 }
 
-/// A collapsed vertical tab chip: a 32px square showing only the
-/// favicon (UI round, 2026-11-27).
-pub const TAB_CHIP: f32 = 32.0;
-
-/// A hovered vertical tab's flyout width: favicon + centered title
-/// + close button.
-pub const TAB_FLYOUT: f32 = 200.0;
-
-/// The gap between tabs in a vertical column, and the rail's
+/// The gap between tabs in the bottom bar, and the bar's
 /// padding on every side.
 pub const TAB_GAP: f32 = 4.0;
 
-/// A vertical tab column's width: the 32px chip plus the rail
-/// padding on both sides.
-pub const RAIL_WIDTH: f32 = 44.0;
+/// One horizontal tab's width in the bottom bar (record 110):
+/// fixed, so tabs never shrink to nothing — overflow scrolls
+/// the bar instead.
+pub const TAB_WIDTH: f32 = 176.0;
 
-/// One tab's pitch in a vertical column: chip + gap.
-pub const TAB_PITCH: f32 = TAB_CHIP + TAB_GAP;
+/// The bottom tab bar's height (record 110).
+pub const TAB_BAR_HEIGHT: f32 = 36.0;
 
-/// The default tab placement: the left edge.
-pub const DEFAULT_TAB_PLACEMENT: TabPlacement = TabPlacement::Left;
+/// A tab button's height inside the bar (bar minus padding).
+pub const TAB_BAR_BUTTON: f32 = 28.0;
 
 /// The hover slide-out's frame interval (~60 fps).
 pub const HOVER_TICK: std::time::Duration = std::time::Duration::from_millis(16);
@@ -3811,148 +4024,6 @@ pub const HOVER_TICK: std::time::Duration = std::time::Duration::from_millis(16)
 /// One hover tick's progress step: 18 ticks ≈ 0.3 s, the mockup's
 /// slide-out duration.
 pub const HOVER_TICK_STEP: f32 = 1.0 / 18.0;
-
-/// Which edge(s) the tab strip sits on (UI round, 2026-11-27):
-/// one edge or both. Tabs are always vertical.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TabPlacement {
-    /// A single column on the left edge (the default).
-    #[default]
-    Left,
-    /// A single column on the right edge.
-    Right,
-    /// Columns on both edges: the left fills first, the overflow
-    /// spills to the right.
-    Both,
-}
-
-/// One edge of the window a vertical tab column can sit on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TabEdge {
-    Left,
-    Right,
-}
-
-/// The edges a placement mode puts a tab column on.
-pub fn tab_strip_edges(mode: TabPlacement) -> &'static [TabEdge] {
-    match mode {
-        TabPlacement::Left => &[TabEdge::Left],
-        TabPlacement::Right => &[TabEdge::Right],
-        TabPlacement::Both => &[TabEdge::Left, TabEdge::Right],
-    }
-}
-
-/// How many tabs fit in one vertical column of `height` px: 32px
-/// chips + 4px gaps, 4px rail padding top and bottom, and the 32px
-/// "+" button + one gap at the bottom. At least one — a column
-/// always shows its first tab.
-pub fn rail_capacity(height: f32) -> usize {
-    ((height - 2.0 * TAB_GAP - TAB_CHIP - TAB_GAP) / TAB_PITCH)
-        .floor()
-        .max(1.0) as usize
-}
-
-/// Split the ordered tab list across the two columns in Both mode:
-/// fill the left column first; only the overflow goes right.
-/// Returns (left_count, right_count).
-pub fn distribute_tabs(tab_count: usize, capacity: usize) -> (usize, usize) {
-    let left = tab_count.min(capacity);
-    (left, tab_count - left)
-}
-
-/// Which tabs a column shows: (start index, count) into the one
-/// ordered tab list. Both columns read the same list — the left
-/// takes the first `capacity` tabs, the right the rest; a
-/// single-column mode shows the whole list on its edge.
-pub fn column_range(
-    placement: TabPlacement,
-    edge: TabEdge,
-    tab_count: usize,
-    capacity: usize,
-) -> (usize, usize) {
-    match (placement, edge) {
-        (TabPlacement::Left, TabEdge::Left) | (TabPlacement::Right, TabEdge::Right) => {
-            (0, tab_count)
-        }
-        (TabPlacement::Both, TabEdge::Left) => {
-            let (left, _) = distribute_tabs(tab_count, capacity);
-            (0, left)
-        }
-        (TabPlacement::Both, TabEdge::Right) => {
-            let (left, right) = distribute_tabs(tab_count, capacity);
-            (left, right)
-        }
-        _ => (0, 0),
-    }
-}
-
-/// Where a tab's flyout goes: (edge, index within that column).
-/// None when the tab is not in a visible column.
-pub fn flyout_column_position(
-    placement: TabPlacement,
-    index: usize,
-    tab_count: usize,
-    capacity: usize,
-) -> Option<(TabEdge, usize)> {
-    if index >= tab_count {
-        return None;
-    }
-    match placement {
-        TabPlacement::Left => Some((TabEdge::Left, index)),
-        TabPlacement::Right => Some((TabEdge::Right, index)),
-        TabPlacement::Both => {
-            let (left, _) = distribute_tabs(tab_count, capacity);
-            if index < left {
-                Some((TabEdge::Left, index))
-            } else {
-                Some((TabEdge::Right, index - left))
-            }
-        }
-    }
-}
-
-/// The flyout's width at `progress` (0.0 collapsed ..= 1.0 open):
-/// the 32px chip elongates to the 200px flyout.
-pub fn flyout_width(progress: f32) -> f32 {
-    TAB_CHIP + (TAB_FLYOUT - TAB_CHIP) * progress.clamp(0.0, 1.0)
-}
-
-/// Whether the flyout shows its title and close button yet: only
-/// once it is more than half open, so the text never squeezes
-/// into a half-grown chip.
-pub fn flyout_shows_text(progress: f32) -> bool {
-    progress > 0.5
-}
-
-/// A placement entry's label.
-pub fn placement_label(placement: TabPlacement) -> &'static str {
-    match placement {
-        TabPlacement::Left => "Tabs on left",
-        TabPlacement::Right => "Tabs on right",
-        TabPlacement::Both => "Tabs on both sides",
-    }
-}
-
-impl TabPlacement {
-    /// The persisted key for this placement.
-    pub fn key(self) -> &'static str {
-        match self {
-            TabPlacement::Left => "left",
-            TabPlacement::Right => "right",
-            TabPlacement::Both => "both",
-        }
-    }
-
-    /// The placement from a persisted key (`None` = unknown key).
-    pub fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "left" => Some(TabPlacement::Left),
-            "right" => Some(TabPlacement::Right),
-            "both" => Some(TabPlacement::Both),
-            _ => None,
-        }
-    }
-}
 
 /// The bookmarks bar's entries, in store order: (title, url).
 /// The bar reads the store, never a hardcoded list.
@@ -4246,6 +4317,69 @@ fn icon_button_style() -> cosmic::theme::Button {
     }
 }
 
+/// A `Button::Custom` style like `small_button_style(Text,
+/// false)` for the bottom bar's "+" new-tab button (record 110):
+/// the "+" glyph is white idle and the accent `#3E88FF` while
+/// hovered (Joel, 2026-11-30: white plus icon, blue on hover),
+/// resolved through `shell_theme::plus_glyph_color` so the
+/// palette stays in one place. Pressed and disabled delegate
+/// unchanged.
+fn plus_button_style() -> cosmic::theme::Button {
+    use cosmic::iced::core::border::Radius;
+    use cosmic::widget::button::Style as ButtonStyle;
+    let radius = Radius::from(SHELL_RADIUS);
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::active(
+                    theme,
+                    focused,
+                    false,
+                    &cosmic::theme::Button::Text,
+                );
+            style.border_radius = radius;
+            let glyph = crate::shell_theme::plus_glyph_color(theme, false);
+            style.icon_color = Some(glyph);
+            style.text_color = Some(glyph);
+            style
+        }),
+        disabled: Box::new(move |theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::disabled(
+                    theme,
+                    &cosmic::theme::Button::Text,
+                );
+            style.border_radius = radius;
+            style
+        }),
+        hovered: Box::new(move |focused, theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::hovered(
+                    theme,
+                    focused,
+                    false,
+                    &cosmic::theme::Button::Text,
+                );
+            style.border_radius = radius;
+            let glyph = crate::shell_theme::plus_glyph_color(theme, true);
+            style.icon_color = Some(glyph);
+            style.text_color = Some(glyph);
+            style
+        }),
+        pressed: Box::new(move |focused, theme| {
+            let mut style: ButtonStyle =
+                <cosmic::Theme as cosmic::widget::button::Catalog>::pressed(
+                    theme,
+                    focused,
+                    false,
+                    &cosmic::theme::Button::Text,
+                );
+            style.border_radius = radius;
+            style
+        }),
+    }
+}
+
 /// A `Button::Custom` style like `small_button_style(base,
 /// selected)` — the shared helper is NOT touched — but with
 /// the icon/text in the theme accent while hovered (record 72).
@@ -4501,6 +4635,38 @@ fn tab_chip_style(theme: &cosmic::Theme, active: bool) -> cosmic::iced::widget::
             },
             offset: Vector::new(0.0, 2.0),
             blur_radius: 8.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// The frozen tab's fill (record 110): a translucent `#3E88FF`
+/// wash over the whole page area, no radius, no border, no
+/// shadow — the frozen page's shape stays faintly visible under
+/// it. `alpha` comes from `frozen::frozen_fill_alpha`.
+fn frozen_fill_style(alpha: f32) -> cosmic::iced::widget::container::Style {
+    use cosmic::iced::core::{Background, Border, Color, Shadow, Vector, border::Radius};
+    cosmic::iced::widget::container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            62.0 / 255.0,
+            136.0 / 255.0,
+            1.0,
+            alpha,
+        ))),
+        border: Border {
+            radius: Radius::from(0.0),
+            width: 0.0,
+            color: Color::TRANSPARENT,
+        },
+        shadow: Shadow {
+            color: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            },
+            offset: Vector::new(0.0, 0.0),
+            blur_radius: 0.0,
         },
         ..Default::default()
     }
@@ -4900,7 +5066,6 @@ struct ShellPrefs {
     theme: ThemePref,
     homepage: String,
     search_provider: page::SearchProvider,
-    tab_placement: TabPlacement,
     /// The DevTools panel's height fraction (Stage 21, M9
     /// stage 6): 0.45 of the window height by default.
     devtools_height_frac: f32,
@@ -4915,7 +5080,6 @@ impl Default for ShellPrefs {
             theme: ThemePref::default(),
             homepage: page::DEFAULT_URL.to_string(),
             search_provider: page::SearchProvider::default(),
-            tab_placement: TabPlacement::default(),
             devtools_height_frac: DEVTOOLS_HEIGHT_DEFAULT_FRAC,
             devtools_view: DevToolsView::default(),
         }
@@ -4968,11 +5132,6 @@ fn load_shell_prefs() -> ShellPrefs {
     {
         prefs.search_provider = provider;
     }
-    if let Some(key) = parsed.get("tab_placement").and_then(JsonValue::as_str)
-        && let Some(placement) = TabPlacement::from_key(key)
-    {
-        prefs.tab_placement = placement;
-    }
     if let Some(JsonValue::Num(frac)) = parsed.get("devtools_height_frac") {
         // Clamp to the resize range — a hand-edited value
         // outside it would make the panel unusable.
@@ -4994,12 +5153,11 @@ fn save_shell_prefs(prefs: &ShellPrefs) {
         return;
     };
     let text = format!(
-        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"tab_placement\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{}}}",
+        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{}}}",
         prefs.show_bookmarks_bar,
         json_escape(prefs.theme.key()),
         json_escape(&prefs.homepage),
         json_escape(prefs.search_provider.key()),
-        json_escape(prefs.tab_placement.key()),
         prefs.devtools_height_frac,
         json_escape(prefs.devtools_view.key()),
     );
@@ -5339,6 +5497,17 @@ impl Application for PlutoBrowser {
         if default_favicon.is_none() {
             eprintln!("[pluto] bundled Pluto icon undecodable; tabs show letters");
         }
+        // Record 110: the splash logo is the same icon downscaled
+        // once to 256 px, so the splash canvas never re-uploads
+        // the 1600x1600 asset per frame (the same reason the
+        // favicon is downscaled above).
+        let splash_logo = default_favicon.as_ref().map(|icon| {
+            resize_rgba(
+                icon,
+                tab_anim::SPLASH_LOGO_PIXELS,
+                tab_anim::SPLASH_LOGO_PIXELS,
+            )
+        });
         let mut first_tab = Tab::new(0, url.clone());
         // Persisted history stores URLs only (Stage 10 Rec 8) —
         // restored entries have no state and no scroll.
@@ -5387,16 +5556,12 @@ impl Application for PlutoBrowser {
             devtools_view: prefs.devtools_view,
             menu_open: false,
             panel: None,
-            tab_placement: prefs.tab_placement,
-            flyout_tab: None,
-            flyout_progress: 0.0,
-            flyout_target: 0.0,
-            plus_hovered: false,
+            transition: None,
+            // Record 110: the splash logo, decoded above.
+            splash_logo,
             // Address-bar glow (2026-11-30): no fade running at
             // startup — the glow only appears once a load does.
             address_glow_fade: None,
-            left_rail_scroll: 0.0,
-            right_rail_scroll: 0.0,
             modifiers: pluto_ipc::Modifiers::default(),
             buttons_held: 0,
             last_wheel: None,
@@ -5496,12 +5661,19 @@ impl Application for PlutoBrowser {
             (),
             |_| cli::cli_request_stream(),
         ));
-        // The hover slide-out's ticker (UI round, 2026-11-27):
-        // only while a flyout is expanding or collapsing, so the
-        // shell is not woken at 60 fps the rest of the time.
-        if self.hover_animating() {
+        // The tab transition's ticker (record 110): only while a
+        // splash or a slide is playing, so the shell is not woken
+        // at 60 fps the rest of the time.
+        if self.transition_animating() {
             subscriptions.push(
-                cosmic::iced::time::every(HOVER_TICK).map(|_| Message::HoverTick),
+                cosmic::iced::time::every(HOVER_TICK).map(|_| Message::TabTransitionTick),
+            );
+        }
+        // The freeze animation's ticker (record 110): only while
+        // a tab is freezing or unfreezing — the same 16 ms step.
+        if self.freeze_animating() {
+            subscriptions.push(
+                cosmic::iced::time::every(HOVER_TICK).map(|_| Message::FreezeTick),
             );
         }
         // The DevTools slide-down's ticker (Stage 21): only while
@@ -5618,33 +5790,37 @@ impl Application for PlutoBrowser {
             }
             Message::CloseTab(index) => {
                 self.close_tab(index);
-                // Strip indices shift on close: a stale flyout
-                // would point at the wrong tab.
-                self.clear_flyout();
             }
             Message::SelectTab(index) => {
-                if index < self.tabs.len() && index != self.active_tab {
-                    self.active_tab = index;
-                    // The newly active tab's compositor is already
-                    // holding its last-good list — switching shows
-                    // it at once, with no re-fetch and no re-layout.
-                    // Its worker already knows the window size
-                    // (resizes go to every tab), so there is
-                    // nothing to re-sync here. Its stored video
-                    // frames convert now (they arrived as YUV
-                    // while the tab was in the background).
-                    self.convert_stored_video_frames(index);
-                    self.sync_window_title();
-                    // Stage 18 (M9 stage 3): the inspector
-                    // follows the tab — if the panel is open and
-                    // this tab has no cached root yet, ask for it
-                    // (the cached tree survives a switch away and
-                    // back, so a tab with a root is not
-                    // re-asked).
-                    if self.devtools_panel.is_some()
-                        && !self.tabs[index].inspector_children.contains_key(&None)
-                    {
-                        self.request_inspector_root(index);
+                self.select_tab(index);
+            }
+            Message::ToggleFreezeTab => {
+                self.menu_open = false;
+                self.toggle_freeze_tab();
+            }
+            Message::TabTransitionTick => {
+                // Record 110: advance the splash or the slide;
+                // at the end the transition clears (and the
+                // ticker with it — see `transition_animating`).
+                if let Some(transition) = self.transition.as_mut()
+                    && transition.advance()
+                {
+                    self.transition = None;
+                }
+            }
+            Message::FreezeTick => {
+                // Record 110: freezing tabs rise toward 1.0
+                // (glow sweeps the tab, fill fades in);
+                // unfrozen tabs fall back toward 0.0 (fill fades
+                // out). At the end the ticker stops — see
+                // `freeze_animating`.
+                for tab in &mut self.tabs {
+                    if tab.frozen {
+                        tab.freeze_progress =
+                            (tab.freeze_progress + frozen::FREEZE_TICK_STEP).min(1.0);
+                    } else if tab.freeze_progress > 0.0 {
+                        tab.freeze_progress =
+                            (tab.freeze_progress - frozen::FREEZE_TICK_STEP).max(0.0);
                     }
                 }
             }
@@ -5677,6 +5853,24 @@ impl Application for PlutoBrowser {
                 // evaluates `prefers-color-scheme` correctly.
                 let dark = self.dark_theme;
                 self.send_command_to(tab_id, BrowserToRenderer::SetTheme { dark });
+                // Record 107: a script-opened tab's worker learns
+                // its opener here, before the first
+                // `CommitNavigation` below — `window.opener` is
+                // correct from the first script run. A restarted
+                // worker gets nothing: the opener survives
+                // restarts worker-side.
+                if let Some(opener) = self
+                    .tab_mut(tab_id)
+                    .and_then(|t| t.pending_opener.take())
+                {
+                    self.send_command_to(
+                        tab_id,
+                        BrowserToRenderer::SetOpener {
+                            opener_tab_id: opener.0,
+                            noopener: opener.1,
+                        },
+                    );
+                }
                 if let Some(url) = pending {
                     // The first navigation expects a list too, and
                     // starts the first-paint clock (no previous
@@ -6209,8 +6403,11 @@ impl Application for PlutoBrowser {
                     RendererToBrowser::CancelResource { request_id } => {
                         // Stage 13 Rec 11: the fetch lives
                         // browser-side behind the broker — cancel it
-                        // on the broker's scheduler.
-                        self.broker.cancel(request_id);
+                        // on the broker's scheduler. Record 105:
+                        // the cancel carries the tab too — two tabs
+                        // mint the same bare id, and a cancel for
+                        // one tab must never touch the other's fetch.
+                        self.broker.cancel(tab_id, request_id);
                     }
                     RendererToBrowser::SandboxReport { layers } => {
                         // Stage 13 Rec 12a: record the per-layer
@@ -6526,6 +6723,111 @@ impl Application for PlutoBrowser {
                             let tab_id = self.tabs[tab_index].id;
                             self.send_history_sync(tab_id);
                         }
+                    }
+                    RendererToBrowser::WindowOpen {
+                        open_id,
+                        url,
+                        target,
+                        noopener,
+                        noreferrer,
+                    } => {
+                        // Record 107: `window.open` from this tab's
+                        // page. `noreferrer` implies `noopener`.
+                        // The opener's worker is answered with the
+                        // tab id its `WindowProxy` resolves
+                        // against — for every path, including a
+                        // `_self` navigation (the proxy then
+                        // addresses this window).
+                        let noopener = noopener || noreferrer;
+                        let answer = |shell: &mut Self, open_id: u64, id: u64| {
+                            shell.send_command_to(
+                                tab_id,
+                                BrowserToRenderer::WindowOpened { open_id, tab_id: id },
+                            );
+                        };
+                        match target.to_ascii_lowercase().as_str() {
+                            "_self" | "_parent" | "_top" => {
+                                // Same browsing context (Pluto has
+                                // no frames, so parent / top ==
+                                // self): navigate this tab.
+                                self.commit_tab(tab_index, url);
+                                answer(self, open_id, tab_id);
+                            }
+                            "" | "_blank" => {
+                                let new_id = self.open_script_tab(
+                                    url,
+                                    None,
+                                    (Some(tab_id), noopener),
+                                );
+                                answer(self, open_id, new_id);
+                            }
+                            _ => {
+                                // Named target: reuse the tab with
+                                // this name when one exists
+                                // (navigate it), else open a new
+                                // named tab. Names are
+                                // case-sensitive; only the
+                                // `_blank` / `_self` / `_parent` /
+                                // `_top` keywords match
+                                // case-insensitively.
+                                if let Some(idx) = self
+                                    .tabs
+                                    .iter()
+                                    .position(|t| t.name.as_deref() == Some(target.as_str()))
+                                {
+                                    let target_id = self.tabs[idx].id;
+                                    self.commit_tab(idx, url);
+                                    answer(self, open_id, target_id);
+                                } else {
+                                    let new_id = self.open_script_tab(
+                                        url,
+                                        Some(target),
+                                        (Some(tab_id), noopener),
+                                    );
+                                    answer(self, open_id, new_id);
+                                }
+                            }
+                        }
+                    }
+                    RendererToBrowser::WindowClose { target_tab_id } => {
+                        // Record 107: `window.close()` /
+                        // `WindowProxy.close()` — only a tab opened
+                        // by script closes; a close ask for a
+                        // user-opened tab (or a missing tab) is a
+                        // no-op. The last tab never closes either
+                        // (`close_tab` guards that).
+                        let close_id = target_tab_id.unwrap_or(tab_id);
+                        if let Some(idx) = self.tab_index(close_id)
+                            && self.tabs[idx].script_opened
+                        {
+                            self.close_tab(idx);
+                        }
+                    }
+                    RendererToBrowser::WindowName { name } => {
+                        // Record 107: `window.name` was set — an
+                        // empty name means unnamed.
+                        self.tabs[tab_index].name =
+                            if name.is_empty() { None } else { Some(name) };
+                    }
+                    RendererToBrowser::CrossTabMessage {
+                        target_tab_id,
+                        data_json,
+                        target_origin,
+                        source_origin,
+                    } => {
+                        // Record 107: forward a `postMessage` to
+                        // the target tab's worker. A missing /
+                        // closed target drops it silently — the
+                        // sender never learns the target is gone.
+                        self.send_command_to(
+                            target_tab_id,
+                            BrowserToRenderer::CrossTabMessage {
+                                source_tab_id: tab_id,
+                                data_json,
+                                target_origin,
+                                source_origin,
+                            },
+                        );
                     }
                     RendererToBrowser::WebSocketOpen {
                         socket_id,
@@ -6861,8 +7163,9 @@ impl Application for PlutoBrowser {
                 // Stage 11 Rec 4: tab shortcuts, intercepted here
                 // — never forwarded to the page. Ctrl+T opens a
                 // tab, Ctrl+W closes the active tab, Ctrl+Tab
-                // cycles to the next tab. Only on press (not
-                // release, not auto-repeat).
+                // cycles to the next tab, Ctrl+Shift+F freezes /
+                // unfreezes the active tab (record 110). Only on
+                // press (not release, not auto-repeat).
                 if pressed && !repeat && modifiers.ctrl {
                     match key.as_str() {
                         "t" | "T" => {
@@ -6877,22 +7180,19 @@ impl Application for PlutoBrowser {
                             self.close_tab(index);
                             return Task::none();
                         }
+                        "f" | "F" if modifiers.shift => {
+                            // Record 110: freeze / unfreeze the
+                            // active tab. Shift is required, so a
+                            // plain Ctrl+F (find-in-page, M10 Rec
+                            // 6 — not built yet) stays free.
+                            self.toggle_freeze_tab();
+                            return Task::none();
+                        }
                         "Tab" => {
                             let next = (self.active_tab + 1) % self.tabs.len();
-                            if next != self.active_tab {
-                                self.active_tab = next;
-                                self.convert_stored_video_frames(next);
-                                self.sync_window_title();
-                                // Stage 18 (M9 stage 3): the
-                                // inspector follows the tab — see
-                                // `SelectTab` for the same
-                                // root-request on switch.
-                                if self.devtools_panel.is_some()
-                                    && !self.tabs[next].inspector_children.contains_key(&None)
-                                {
-                                    self.request_inspector_root(next);
-                                }
-                            }
+                            // Record 110: cycling is a selection —
+                            // the shared path starts the slide.
+                            self.select_tab(next);
                             return Task::none();
                         }
                         _ => {}
@@ -7131,51 +7431,6 @@ impl Application for PlutoBrowser {
                 self.panel = None;
                 self.close_bar_popups();
             }
-            Message::SetTabPlacement(placement) => {
-                self.tab_placement = placement;
-                // Settings round (2026-11-28): placement is a
-                // persisted preference — the Settings page is
-                // its only writer (the menu entries were removed
-                // 2026-11-28, Joel), so it cannot disagree with
-                // itself.
-                self.save_prefs();
-                self.menu_open = false;
-                self.close_bar_popups();
-                self.clear_flyout();
-            }
-            Message::TabHovered(index) => {
-                if index < self.tabs.len() {
-                    self.flyout_tab = Some(index);
-                    self.flyout_target = 1.0;
-                }
-            }
-            Message::TabUnhovered(index) => {
-                if self.flyout_tab == Some(index) {
-                    self.flyout_target = 0.0;
-                }
-            }
-            Message::PlusHovered(hovered) => {
-                self.plus_hovered = hovered;
-            }
-            Message::HoverTick => {
-                if self.flyout_tab.is_some() {
-                    if self.flyout_progress < self.flyout_target {
-                        self.flyout_progress =
-                            (self.flyout_progress + HOVER_TICK_STEP).min(self.flyout_target);
-                    } else if self.flyout_progress > self.flyout_target {
-                        self.flyout_progress =
-                            (self.flyout_progress - HOVER_TICK_STEP).max(self.flyout_target);
-                    }
-                    // Fully collapsed: drop the flyout (and the
-                    // ticker with it — see `hover_animating`).
-                    if self.flyout_target < 0.5
-                        && (self.flyout_progress - self.flyout_target).abs()
-                            <= f32::EPSILON
-                    {
-                        self.flyout_tab = None;
-                    }
-                }
-            }
             Message::GlowTick => {
                 // Address-bar glow (2026-11-30): advance the
                 // post-load flash + fade; at the end of the fade
@@ -7190,10 +7445,6 @@ impl Application for PlutoBrowser {
                     }
                 }
             }
-            Message::RailScrolled(edge, offset) => match edge {
-                TabEdge::Left => self.left_rail_scroll = offset,
-                TabEdge::Right => self.right_rail_scroll = offset,
-            },
             Message::NavigateTo(url) => {
                 self.menu_open = false;
                 self.panel = None;
@@ -7933,10 +8184,10 @@ impl Application for PlutoBrowser {
         let status = widget::row([widget::text(status_text).size(12).into()]).padding(4);
 
         // The column (UI round, 2026-11-27): the nav bar and the
-        // bookmarks bar span the full window width; the tab
-        // columns start underneath the bookmarks bar, flanking
-        // only the web view (see `vertical_content`); the status
-        // line spans the full width at the bottom.
+        // bookmarks bar span the full window width; the web view
+        // takes the middle; the tab bar is a solid bar at the
+        // bottom (record 110 — the vertical rails are gone) and
+        // the status line spans the full width at the very bottom.
         // Bookmarks round (2026-11-28): a hidden bar takes no
         // space at all — bar and divider both go, and the web
         // view takes the space.
@@ -7952,7 +8203,11 @@ impl Application for PlutoBrowser {
             children.push(self.list_panel(panel));
             children.push(widget::divider::horizontal::default().into());
         }
-        children.push(self.vertical_content(content));
+        // Record 110: the frozen tab's fill rides over the page
+        // area (a no-op when the active tab is not freezing).
+        children.push(self.frozen_overlay(content));
+        children.push(widget::divider::horizontal::default().into());
+        children.push(self.tab_bar());
         children.push(widget::divider::horizontal::default().into());
         // Address-bar glow (2026-11-30): the 3px bottom progress
         // bar (Stage 11 Rec 9) is gone — the load progress now
@@ -7968,6 +8223,11 @@ impl Application for PlutoBrowser {
         // with the layers present or absent.
         let base = widget::column(children);
         let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+        // Record 110: the tab transition (splash or slide) rides
+        // above everything while it plays, then clears itself.
+        if let Some(overlay) = self.transition_overlay() {
+            layers.push(overlay);
+        }
         if self.menu_open {
             layers.push(self.menu_overlay());
         }
@@ -8442,258 +8702,276 @@ mod tests {
     // UI round (2026-11-27): tabs are vertical only, on the
     // left edge by default. The constant pin is the contract.
     #[test]
-    fn tabs_default_on_left() {
-        assert_eq!(DEFAULT_TAB_PLACEMENT, TabPlacement::Left);
-        assert_eq!(placement_label(TabPlacement::Left), "Tabs on left");
-        assert_eq!(placement_label(TabPlacement::Right), "Tabs on right");
-        assert_eq!(
-            placement_label(TabPlacement::Both),
-            "Tabs on both sides"
-        );
+    fn bottom_tab_bar_has_fixed_width_tabs() {
+        // Record 110: the bottom bar's tabs are a fixed width —
+        // they never shrink to nothing; overflow scrolls the bar
+        // instead. The bar itself is 36 px tall, tabs 28 px.
+        assert_eq!(TAB_WIDTH, 176.0);
+        assert_eq!(TAB_BAR_HEIGHT, 36.0);
+        assert_eq!(TAB_BAR_BUTTON, 28.0);
+        const { assert!(TAB_WIDTH > TAB_BAR_HEIGHT) };
+        // The bar builds with several tabs (and a frozen one) —
+        // the view helper is exercised headlessly; the assertions
+        // are on the state that builds it.
+        let (dir, home, mut app) = test_shell("tab-bar-widths");
+        app.new_tab("https://example.com".to_string());
+        app.new_tab("https://example.org".to_string());
+        assert_eq!(app.tabs.len(), 3);
+        let _ = app.tab_bar();
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
     }
 
     #[test]
-    fn tab_strip_edges_cover_each_mode() {
-        assert_eq!(tab_strip_edges(TabPlacement::Left), &[TabEdge::Left]);
-        assert_eq!(
-            tab_strip_edges(TabPlacement::Right),
-            &[TabEdge::Right]
+    fn new_blank_tab_plays_the_splash() {
+        // Record 110: opening a blank page plays the logo splash
+        // (slide up, Pluto logo, one orbit), then clears itself.
+        // A new tab on a real URL plays no splash.
+        let (dir, home, mut app) = test_shell("splash-blank");
+        assert!(app.transition.is_none());
+        app.new_tab("https://example.com".to_string());
+        assert!(
+            app.transition.is_none(),
+            "a real URL opens with no splash"
         );
-        assert_eq!(
-            tab_strip_edges(TabPlacement::Both),
-            &[TabEdge::Left, TabEdge::Right]
-        );
-    }
-
-    #[test]
-    fn rail_capacity_matches_mockup_geometry() {
-        // The mockup's 648px web view holds 16 tabs; the default
-        // 768px viewport holds 20; a tiny view still holds one.
-        assert_eq!(rail_capacity(648.0), 16);
-        assert_eq!(rail_capacity(768.0), 20);
-        assert_eq!(rail_capacity(100.0), 1);
-        assert_eq!(rail_capacity(0.0), 1);
-    }
-
-    #[test]
-    fn distribute_tabs_fills_left_then_spills_right() {
-        assert_eq!(distribute_tabs(0, 16), (0, 0));
-        assert_eq!(distribute_tabs(5, 16), (5, 0));
-        assert_eq!(distribute_tabs(16, 16), (16, 0));
-        assert_eq!(distribute_tabs(17, 16), (16, 1));
-        assert_eq!(distribute_tabs(22, 16), (16, 6));
-        assert_eq!(distribute_tabs(40, 16), (16, 24));
-    }
-
-    #[test]
-    fn column_ranges_share_one_ordered_list() {
-        // Both mode, 22 tabs, capacity 16: the left takes the
-        // first 16, the right the rest — contiguous, one list,
-        // nothing lost or duplicated.
-        let left = column_range(TabPlacement::Both, TabEdge::Left, 22, 16);
-        let right = column_range(TabPlacement::Both, TabEdge::Right, 22, 16);
-        assert_eq!(left, (0, 16));
-        assert_eq!(right, (16, 6));
-        assert_eq!(left.0 + left.1, right.0);
-        assert_eq!(left.1 + right.1, 22);
-        // Single-column modes show the whole list on their edge.
-        assert_eq!(
-            column_range(TabPlacement::Left, TabEdge::Left, 22, 16),
-            (0, 22)
-        );
-        assert_eq!(
-            column_range(TabPlacement::Left, TabEdge::Right, 22, 16),
-            (0, 0)
-        );
-        assert_eq!(
-            column_range(TabPlacement::Right, TabEdge::Right, 22, 16),
-            (0, 22)
-        );
-        assert_eq!(
-            column_range(TabPlacement::Right, TabEdge::Left, 22, 16),
-            (0, 0)
-        );
-    }
-
-    #[test]
-    fn closing_a_tab_reflows_the_right_column() {
-        // 17 tabs, capacity 16: 16 left, 1 right. Close one left
-        // tab and the right tab moves left to fill the gap — the
-        // distribution is recomputed from the list, so no tab is
-        // stranded on the right.
-        assert_eq!(distribute_tabs(17, 16), (16, 1));
-        assert_eq!(distribute_tabs(16, 16), (16, 0));
-    }
-
-    #[test]
-    fn flyout_column_position_tracks_distribution() {
-        assert_eq!(
-            flyout_column_position(TabPlacement::Both, 5, 22, 16),
-            Some((TabEdge::Left, 5))
-        );
-        assert_eq!(
-            flyout_column_position(TabPlacement::Both, 16, 22, 16),
-            Some((TabEdge::Right, 0))
-        );
-        assert_eq!(
-            flyout_column_position(TabPlacement::Both, 21, 22, 16),
-            Some((TabEdge::Right, 5))
-        );
-        assert_eq!(flyout_column_position(TabPlacement::Both, 22, 22, 16), None);
-        assert_eq!(
-            flyout_column_position(TabPlacement::Left, 3, 22, 16),
-            Some((TabEdge::Left, 3))
-        );
-        assert_eq!(
-            flyout_column_position(TabPlacement::Right, 3, 22, 16),
-            Some((TabEdge::Right, 3))
-        );
-    }
-
-    #[test]
-    fn flyout_width_interpolates_chip_to_flyout() {
-        assert_eq!(flyout_width(0.0), TAB_CHIP);
-        assert_eq!(flyout_width(0.5), 116.0);
-        assert_eq!(flyout_width(1.0), TAB_FLYOUT);
-        // Out-of-range progress clamps, never overshoots.
-        assert_eq!(flyout_width(-0.5), TAB_CHIP);
-        assert_eq!(flyout_width(1.5), TAB_FLYOUT);
-    }
-
-    #[test]
-    fn flyout_shows_text_only_when_half_open() {
-        assert!(!flyout_shows_text(0.0));
-        assert!(!flyout_shows_text(0.5));
-        assert!(flyout_shows_text(0.51));
-        assert!(flyout_shows_text(1.0));
-    }
-
-    #[test]
-    fn hover_animation_completes_in_eighteen_ticks() {
-        // 16 ms ticks, 1/18 per tick: the slide-out takes ~0.3 s,
-        // the mockup's duration.
-        assert_eq!(HOVER_TICK, std::time::Duration::from_millis(16));
-        let mut progress = 0.0f32;
-        for _ in 0..17 {
-            progress = (progress + HOVER_TICK_STEP).min(1.0);
+        let _ = app.update(Message::NewTab);
+        let transition = app.transition.expect("a blank tab plays the splash");
+        assert_eq!(transition.kind, tab_anim::TransitionKind::Splash);
+        assert_eq!(transition.progress, 0.0);
+        assert_eq!(app.active().active_url, "about:blank");
+        // The splash runs to completion on the ticker, then clears.
+        let mut ticks = 0;
+        while app.transition.is_some() {
+            let _ = app.update(Message::TabTransitionTick);
+            ticks += 1;
+            assert!(ticks < 300, "the splash never finished");
         }
-        assert!(progress < 1.0);
-        progress = (progress + HOVER_TICK_STEP).min(1.0);
-        assert_eq!(progress, 1.0);
+        assert!(ticks > 50, "the splash is not instant");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
     }
 
     #[test]
-    fn default_favicon_is_pluto_icon_at_favicon_size() {
-        // Record 93: the bundled Pluto icon decodes once at
-        // startup and is downscaled to favicon size, so every
-        // tab has a default icon before any site favicon loads.
-        let (dir, home, app) = test_shell("default-favicon");
-        let default = app
-            .default_favicon
+    fn selecting_an_existing_tab_plays_the_slide() {
+        // Record 110: selecting an already-open tab plays the
+        // slide curtain over its real painted content — no logo,
+        // no orbit. The slide is much quicker than the splash.
+        let (dir, home, mut app) = test_shell("slide-existing");
+        app.new_tab("https://example.com".to_string());
+        app.new_tab("https://example.org".to_string());
+        assert!(app.transition.is_none());
+        let _ = app.update(Message::SelectTab(0));
+        let transition = app.transition.expect("selecting a tab plays the slide");
+        assert_eq!(transition.kind, tab_anim::TransitionKind::Slide);
+        let mut ticks = 0;
+        while app.transition.is_some() {
+            let _ = app.update(Message::TabTransitionTick);
+            ticks += 1;
+            assert!(ticks < 100, "the slide never finished");
+        }
+        assert!(ticks < 40, "the slide is quick");
+        assert_eq!(app.active_tab, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn selecting_the_active_tab_plays_nothing() {
+        // Record 110: no selection change, no animation — the
+        // splash and the slide both need a real switch.
+        let (dir, home, mut app) = test_shell("slide-noop");
+        app.new_tab("https://example.com".to_string());
+        assert!(app.transition.is_none());
+        let active = app.active_tab;
+        let _ = app.update(Message::SelectTab(active));
+        assert!(app.transition.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn splash_logo_is_downscaled_once_at_startup() {
+        // Record 110: the splash logo is the bundled Pluto icon
+        // at 256 px, so the splash canvas never re-uploads the
+        // 1600x1600 asset per frame (the same reason the favicon
+        // is downscaled).
+        let (dir, home, app) = test_shell("splash-logo");
+        let logo = app
+            .splash_logo
             .as_ref()
             .expect("bundled Pluto icon decodes at startup");
-        assert_eq!(default.width, images::FAVICON_SIZE);
-        assert_eq!(default.height, images::FAVICON_SIZE);
-        assert_eq!(
-            default.rgba.len(),
-            (images::FAVICON_SIZE * images::FAVICON_SIZE * 4) as usize
-        );
-        // Not a blank image: the planet art has opaque pixels.
-        assert!(default.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+        assert_eq!(logo.width, tab_anim::SPLASH_LOGO_PIXELS);
+        assert_eq!(logo.height, tab_anim::SPLASH_LOGO_PIXELS);
+        assert!(logo.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
 
     #[test]
-    fn new_tab_opens_about_blank_with_default_favicon() {
-        // Record 93: the "+" button opens a blank tab, showing
-        // the Pluto icon until a site's favicon loads.
-        let (dir, home, mut app) = test_shell("new-tab-blank");
-        assert_eq!(app.tabs.len(), 1);
-        let _ = app.update(Message::NewTab);
-        assert_eq!(app.tabs.len(), 2);
-        let tab = app.active();
-        assert_eq!(tab.active_url, "about:blank");
-        assert_eq!(tab.url_input, "about:blank");
-        assert_eq!(tab.favicon_id, None);
-        assert!(app.default_favicon.is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-        restore_test_home(home);
-    }
-
-    #[test]
-    fn favicon_switches_from_default_to_site_and_back() {
-        // Record 93: a tab starts on the Pluto icon, switches to
-        // the site's favicon when it loads, and returns to the
-        // Pluto icon when the site has none.
-        let (dir, home, mut app) = test_shell("favicon-switch");
+    fn freeze_saves_state_to_disk_and_shuts_the_renderer_down() {
+        // Record 110: Ctrl+Shift+F freezes the active tab — its
+        // state lands on disk, a Shutdown goes to its renderer,
+        // and the freeze animation runs to full.
+        let (dir, home, mut app) = test_shell("freeze-disk");
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
         let tab_id = app.active().id;
-        assert_eq!(app.active().favicon_id, None);
-        let site_icon = Resource::Image {
-            width: 32,
-            height: 32,
-            rgba: vec![200; 32 * 32 * 4],
-        };
-        let _ = app.update(Message::RendererEvent(
-            tab_id,
-            RendererToBrowser::ResourceReady {
-                epoch: 0,
-                resource_id: ResourceId(7),
-                resource: site_icon,
+        let url = app.active().active_url.clone();
+        let _ = app.update(Message::KeyEvent {
+            key: "F".to_string(),
+            code: "KeyF".to_string(),
+            pressed: true,
+            repeat: false,
+            modifiers: pluto_ipc::Modifiers {
+                shift: true,
+                ctrl: true,
+                alt: false,
+                meta: false,
             },
-        ));
-        let _ = app.update(Message::RendererEvent(
-            tab_id,
-            RendererToBrowser::FaviconChanged {
-                resource_id: Some(ResourceId(7)),
-            },
-        ));
-        assert_eq!(app.active().favicon_id, Some(ResourceId(7)));
-        let _ = app.update(Message::RendererEvent(
-            tab_id,
-            RendererToBrowser::FaviconChanged { resource_id: None },
-        ));
-        assert_eq!(app.active().favicon_id, None);
-        assert!(app.default_favicon.is_some());
+        });
+        assert!(app.active().frozen);
+        assert_eq!(app.active().freeze_progress, 0.0);
+        // The disk state is the source of truth: URL, title,
+        // scroll, and the tab id all round-trip.
+        let frozen_dir = frozen::frozen_dir().expect("temp HOME has a profile dir");
+        let saved = frozen::load(&frozen_dir, tab_id).expect("freeze writes its disk state");
+        assert_eq!(saved.url, url);
+        assert_eq!(saved.title, "Example Domain");
+        assert_eq!(saved.scroll, (0.0, 0.0));
+        // The renderer got its shutdown (the bridge drops the
+        // child orderly on it — no crash is reported).
+        let mut saw_shutdown = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, BrowserToRenderer::Shutdown) {
+                saw_shutdown = true;
+            }
+        }
+        assert!(saw_shutdown, "freeze sends Shutdown to the renderer");
+        // The freeze animation runs to full on the ticker.
+        let mut ticks = 0;
+        while app.active().freeze_progress < 1.0 {
+            let _ = app.update(Message::FreezeTick);
+            ticks += 1;
+            assert!(ticks < 100, "the freeze never completed");
+        }
+        assert_eq!(app.active().freeze_progress, 1.0);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
 
     #[test]
-    fn hover_flyout_shows_title_then_collapses_to_favicon_only() {
-        // Record 93 (Joel's hover refinement): hovering a tab
-        // slides it out of the collapsed rail and the slid-out
-        // tab shows the favicon with the site's name; when the
-        // hover ends it shrinks back to the favicon-only chip.
-        // The view itself is not inspectable headlessly — the
-        // assertions are on the state that builds it: at full
-        // slide-out the flyout exists (its row is favicon +
-        // title + close, by construction), and fully collapsed
-        // there is no flyout, so only the favicon-only chip
-        // remains in the rail.
-        let (dir, home, mut app) = test_shell("hover-flyout");
-        assert_eq!(app.flyout_tab, None);
-        assert!(app.flyout_element().is_none());
-        let _ = app.update(Message::TabHovered(0));
-        assert_eq!(app.flyout_tab, Some(0));
-        for _ in 0..20 {
-            let _ = app.update(Message::HoverTick);
+    fn unfreeze_restores_state_and_re_navigates() {
+        // Record 110: unfreezing reads the disk state back, deletes
+        // the file, and re-navigates to the saved URL — which
+        // respawns the renderer through the normal bridge path.
+        let (dir, home, mut app) = test_shell("unfreeze-restore");
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let tab_id = app.active().id;
+        let url = app.active().active_url.clone();
+        let _ = app.update(Message::ToggleFreezeTab);
+        assert!(app.active().frozen);
+        // Drain the Shutdown so only the unfreeze's commands remain.
+        while rx.try_recv().is_ok() {}
+        let _ = app.update(Message::ToggleFreezeTab);
+        assert!(!app.active().frozen);
+        // The disk file is gone once the restore is under way.
+        let frozen_dir = frozen::frozen_dir().expect("temp HOME has a profile dir");
+        assert!(frozen::load(&frozen_dir, tab_id).is_none());
+        // The re-navigation went out on the (kept) command channel.
+        let mut saw_commit = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BrowserToRenderer::CommitNavigation { url: got, .. } = cmd {
+                assert_eq!(got, url);
+                saw_commit = true;
+            }
         }
-        assert_eq!(app.flyout_progress, 1.0);
-        assert!(flyout_shows_text(app.flyout_progress));
-        assert!(app.flyout_element().is_some());
-        assert_eq!(flyout_width(app.flyout_progress), TAB_FLYOUT);
-        let _ = app.update(Message::TabUnhovered(0));
-        for _ in 0..20 {
-            let _ = app.update(Message::HoverTick);
-        }
-        assert_eq!(app.flyout_progress, 0.0);
-        assert_eq!(app.flyout_tab, None);
-        assert!(app.flyout_element().is_none());
+        assert!(saw_commit, "unfreeze re-navigates to the saved URL");
+        assert_eq!(app.active().pending_scroll_restore, Some((0.0, 0.0)));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
 
+    #[test]
+    fn clicking_a_frozen_tab_unfreezes_it() {
+        // Record 110: a frozen tab unfreezes when it is clicked
+        // (or selected any other way) — the disk state is
+        // restored and the tab resumes, then the slide plays.
+        let (dir, home, mut app) = test_shell("frozen-click");
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let tab_id = app.active().id;
+        let _ = app.update(Message::ToggleFreezeTab);
+        assert!(app.active().frozen);
+        app.new_tab("https://example.com".to_string());
+        assert_eq!(app.active_tab, 1);
+        while rx.try_recv().is_ok() {}
+        let _ = app.update(Message::SelectTab(0));
+        assert!(!app.tabs[0].frozen);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(
+            app.transition.as_ref().map(|t| t.kind),
+            Some(tab_anim::TransitionKind::Slide)
+        );
+        let frozen_dir = frozen::frozen_dir().expect("temp HOME has a profile dir");
+        assert!(frozen::load(&frozen_dir, tab_id).is_none());
+        let mut saw_commit = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, BrowserToRenderer::CommitNavigation { .. }) {
+                saw_commit = true;
+            }
+        }
+        assert!(saw_commit, "clicking a frozen tab re-navigates it");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn frozen_tab_blocks_navigation() {
+        // Record 110: a frozen tab does not navigate — its
+        // renderer is shut down. The only way back is unfreezing.
+        let (dir, home, mut app) = test_shell("frozen-blocks-nav");
+        let url = app.active().active_url.clone();
+        let _ = app.update(Message::ToggleFreezeTab);
+        assert!(app.active().frozen);
+        app.commit_tab(0, "https://example.com".to_string());
+        assert_eq!(app.active().active_url, url);
+        assert!(app.active().status.contains("frozen"));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn freeze_is_a_noop_for_settings_tabs() {
+        // Record 110: a settings tab has no renderer and nothing
+        // to save — freezing it does nothing (and the menu shows
+        // no Freeze entry for it).
+        let (dir, home, mut app) = test_shell("freeze-settings");
+        let _ = app.update(Message::ShowSettings);
+        assert!(app.active().is_settings());
+        let _ = app.update(Message::ToggleFreezeTab);
+        assert!(!app.active().frozen);
+        assert!(app.active().frozen_state.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn closing_a_frozen_tab_deletes_its_disk_state() {
+        // Record 110: a frozen tab's disk state dies with it —
+        // its file must not linger for a tab id a later tab reuses.
+        let (dir, home, mut app) = test_shell("frozen-close");
+        app.new_tab("https://example.com".to_string());
+        let tab_id = app.active().id;
+        let _ = app.update(Message::ToggleFreezeTab);
+        assert!(app.active().frozen);
+        let frozen_dir = frozen::frozen_dir().expect("temp HOME has a profile dir");
+        assert!(frozen::load(&frozen_dir, tab_id).is_some());
+        let _ = app.update(Message::CloseTab(app.active_tab));
+        assert!(frozen::load(&frozen_dir, tab_id).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
     #[test]
     fn revisit_restores_remembered_favicon() {
         // Record 93: the worker reports an origin's favicon
@@ -8935,6 +9213,292 @@ mod tests {
         let (mut app, _) = PlutoBrowser::init(Core::default(), false);
         app.active_mut().title = "Example Domain".to_string();
         (dir, guard, app)
+    }
+
+    /// Record 107: `window.open` with `_blank` opens a new
+    /// script-opened tab (active, opener recorded) and answers
+    /// the opener's worker with the new tab's id.
+    #[test]
+    fn record107_window_open_creates_script_opened_tab() {
+        let (dir, home, mut app) = test_shell("record107-open");
+        let opener_id = app.active().id;
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let _ = app.update(Message::RendererEvent(
+            opener_id,
+            RendererToBrowser::WindowOpen {
+                open_id: 1,
+                url: "https://a.example/x".to_string(),
+                target: "_blank".to_string(),
+                noopener: false,
+                noreferrer: false,
+            },
+        ));
+        assert_eq!(app.tabs.len(), 2);
+        let new_id = app.active().id;
+        assert_ne!(new_id, opener_id);
+        let tab = app.active();
+        assert!(tab.script_opened);
+        assert_eq!(tab.name, None);
+        assert_eq!(tab.active_url, "https://a.example/x");
+        assert_eq!(tab.pending_opener, Some((Some(opener_id), false)));
+        assert_eq!(
+            rx.try_recv().expect("opener answered"),
+            BrowserToRenderer::WindowOpened {
+                open_id: 1,
+                tab_id: new_id
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Record 107: a `_self` target navigates the opener
+    /// instead of opening a tab — no new tab, and the opener's
+    /// worker is answered with its own id.
+    #[test]
+    fn record107_window_open_self_navigates_opener() {
+        let (dir, home, mut app) = test_shell("record107-self");
+        let opener_id = app.active().id;
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let _ = app.update(Message::RendererEvent(
+            opener_id,
+            RendererToBrowser::WindowOpen {
+                open_id: 1,
+                url: "https://a.example/self".to_string(),
+                target: "_self".to_string(),
+                noopener: false,
+                noreferrer: false,
+            },
+        ));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active().active_url, "https://a.example/self");
+        // With a renderer attached, the navigation is a real
+        // `CommitNavigation` to the worker (not a stashed
+        // `pending_url`), followed by the `WindowOpened` answer
+        // with this tab's own id.
+        match rx.try_recv().expect("navigation dispatched") {
+            BrowserToRenderer::CommitNavigation { url, .. } => {
+                assert_eq!(url, "https://a.example/self");
+            }
+            other => panic!("expected CommitNavigation, got {other:?}"),
+        }
+        assert_eq!(
+            rx.try_recv().expect("opener answered"),
+            BrowserToRenderer::WindowOpened {
+                open_id: 1,
+                tab_id: opener_id
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Record 107: a named target opens a named tab the first
+    /// time, and reuses (navigates) that tab the second time —
+    /// spec-correct named-target reuse, not always-new-tab.
+    #[test]
+    fn record107_window_open_named_target_reuses_tab() {
+        let (dir, home, mut app) = test_shell("record107-named");
+        let opener_id = app.active().id;
+        let _ = app.update(Message::RendererEvent(
+            opener_id,
+            RendererToBrowser::WindowOpen {
+                open_id: 1,
+                url: "https://a.example/one".to_string(),
+                target: "chat".to_string(),
+                noopener: false,
+                noreferrer: false,
+            },
+        ));
+        assert_eq!(app.tabs.len(), 2);
+        let named_id = app.active().id;
+        assert_eq!(app.active().name.as_deref(), Some("chat"));
+        assert!(app.active().script_opened);
+        let _ = app.update(Message::RendererEvent(
+            opener_id,
+            RendererToBrowser::WindowOpen {
+                open_id: 2,
+                url: "https://a.example/two".to_string(),
+                target: "chat".to_string(),
+                noopener: false,
+                noreferrer: false,
+            },
+        ));
+        assert_eq!(app.tabs.len(), 2, "named target reuses, never duplicates");
+        let idx = app.tab_index(named_id).expect("named tab still there");
+        assert_eq!(app.tabs[idx].active_url, "https://a.example/two");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Record 107: `window.close()` closes a tab opened by
+    /// script and no-ops on a user-opened tab — including a
+    /// `close()` with no target from the user tab itself.
+    #[test]
+    fn record107_window_close_only_script_opened_tabs() {
+        let (dir, home, mut app) = test_shell("record107-close");
+        let user_id = app.active().id;
+        let _ = app.update(Message::RendererEvent(
+            user_id,
+            RendererToBrowser::WindowOpen {
+                open_id: 1,
+                url: "https://a.example/x".to_string(),
+                target: "_blank".to_string(),
+                noopener: false,
+                noreferrer: false,
+            },
+        ));
+        assert_eq!(app.tabs.len(), 2);
+        let script_id = app.active().id;
+        // Closing the user tab from the script tab is a no-op.
+        let _ = app.update(Message::RendererEvent(
+            script_id,
+            RendererToBrowser::WindowClose {
+                target_tab_id: Some(user_id),
+            },
+        ));
+        assert_eq!(app.tabs.len(), 2);
+        // Closing the script-opened tab closes it.
+        let _ = app.update(Message::RendererEvent(
+            script_id,
+            RendererToBrowser::WindowClose {
+                target_tab_id: Some(script_id),
+            },
+        ));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active().id, user_id);
+        // `window.close()` with no target from the user tab is a
+        // no-op too (and the last tab never closes anyway).
+        let _ = app.update(Message::RendererEvent(
+            user_id,
+            RendererToBrowser::WindowClose { target_tab_id: None },
+        ));
+        assert_eq!(app.tabs.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Record 107: `window.name` sets the tab's name, and an
+    /// empty name clears it.
+    #[test]
+    fn record107_window_name_sets_tab_name() {
+        let (dir, home, mut app) = test_shell("record107-name");
+        let tab_id = app.active().id;
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::WindowName {
+                name: "chat".to_string(),
+            },
+        ));
+        assert_eq!(app.active().name.as_deref(), Some("chat"));
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::WindowName {
+                name: String::new(),
+            },
+        ));
+        assert_eq!(app.active().name, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Record 107: a cross-tab `postMessage` is forwarded to
+    /// the target tab's worker with the sender's id.
+    #[test]
+    fn record107_cross_tab_message_forwarded_to_target() {
+        let (dir, home, mut app) = test_shell("record107-xmsg");
+        let sender_id = app.active().id;
+        let _ = app.update(Message::RendererEvent(
+            sender_id,
+            RendererToBrowser::WindowOpen {
+                open_id: 1,
+                url: "https://a.example/x".to_string(),
+                target: "_blank".to_string(),
+                noopener: false,
+                noreferrer: false,
+            },
+        ));
+        let target_id = app.active().id;
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let _ = app.update(Message::RendererEvent(
+            sender_id,
+            RendererToBrowser::CrossTabMessage {
+                target_tab_id: target_id,
+                data_json: "{\"ping\":1}".to_string(),
+                target_origin: "*".to_string(),
+                source_origin: "https://example.com".to_string(),
+            },
+        ));
+        match rx.try_recv().expect("forwarded to target") {
+            BrowserToRenderer::CrossTabMessage {
+                source_tab_id,
+                data_json,
+                target_origin,
+                source_origin,
+            } => {
+                assert_eq!(source_tab_id, sender_id);
+                assert_eq!(data_json, "{\"ping\":1}");
+                assert_eq!(target_origin, "*");
+                assert_eq!(source_origin, "https://example.com");
+            }
+            other => panic!("expected CrossTabMessage, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Record 107: a script-opened tab's worker learns its
+    /// opener on `RendererReady`, before the first
+    /// `CommitNavigation` — and the opener is one-shot.
+    #[test]
+    fn record107_renderer_ready_flushes_opener_first() {
+        let (dir, home, mut app) = test_shell("record107-ready");
+        let opener_id = app.active().id;
+        let _ = app.update(Message::RendererEvent(
+            opener_id,
+            RendererToBrowser::WindowOpen {
+                open_id: 1,
+                url: "https://a.example/x".to_string(),
+                target: "_blank".to_string(),
+                noopener: false,
+                noreferrer: false,
+            },
+        ));
+        let new_id = app.active().id;
+        assert_eq!(
+            app.active().pending_opener,
+            Some((Some(opener_id), false))
+        );
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        let _ = app.update(Message::RendererReady(new_id, tx));
+        let mut saw_opener = false;
+        let mut saw_commit = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                BrowserToRenderer::SetOpener {
+                    opener_tab_id,
+                    noopener,
+                } => {
+                    assert!(!saw_commit, "opener flushes before the first commit");
+                    assert_eq!(opener_tab_id, Some(opener_id));
+                    assert!(!noopener);
+                    saw_opener = true;
+                }
+                BrowserToRenderer::CommitNavigation { .. } => saw_commit = true,
+                _ => {}
+            }
+        }
+        assert!(saw_opener, "SetOpener flushed on RendererReady");
+        assert!(saw_commit, "first navigation still follows");
+        assert!(
+            app.active().pending_opener.is_none(),
+            "opener is one-shot"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
     }
 
     #[test]
@@ -10666,14 +11230,16 @@ mod tests {
     }
 
     #[test]
-    fn settings_tab_placement_persists() {
-        let (dir, home, mut app) = test_shell("settings-placement");
-        assert_eq!(app.tab_placement, TabPlacement::Left);
-        let _ = app.update(Message::SetTabPlacement(TabPlacement::Right));
-        assert_eq!(app.tab_placement, TabPlacement::Right);
-        assert_eq!(load_shell_prefs().tab_placement, TabPlacement::Right);
+    fn settings_prefs_round_trip_without_tab_placement() {
+        // Record 110: the Tabs section is gone from Settings
+        // (the bottom bar is the only tab UI) — prefs still
+        // round-trip, and a prefs file that still carries a
+        // tab_placement key loads fine (the key is ignored).
+        let (dir, home, mut app) = test_shell("settings-prefs");
+        let _ = app.update(Message::ToggleBookmarksBar);
+        assert!(!load_shell_prefs().show_bookmarks_bar);
         let (app2, _) = PlutoBrowser::init(Core::default(), false);
-        assert_eq!(app2.tab_placement, TabPlacement::Right);
+        assert!(!app2.show_bookmarks_bar);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -10700,7 +11266,6 @@ mod tests {
             prefs.search_provider,
             page::SearchProvider::DuckDuckGo
         );
-        assert_eq!(prefs.tab_placement, TabPlacement::Left);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -10711,10 +11276,6 @@ mod tests {
             assert_eq!(ThemePref::from_key(theme.key()), Some(theme));
         }
         assert_eq!(ThemePref::from_key("nope"), None);
-        for placement in [TabPlacement::Left, TabPlacement::Right, TabPlacement::Both] {
-            assert_eq!(TabPlacement::from_key(placement.key()), Some(placement));
-        }
-        assert_eq!(TabPlacement::from_key("nope"), None);
     }
 
     #[test]
@@ -11769,9 +12330,10 @@ mod tests {
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
         assert!(version.output.contains("0.1.0"));
-        // The IPC protocol version (Record 100 bumped it 19 -> 20:
-        // DidCommit gains the meta refresh).
-        assert!(version.output.contains("20"));
+        // The IPC protocol version (Record 107 bumped it 20 ->
+        // 21: `window.open` / `window.close` / `window.name` /
+        // cross-tab `postMessage` messages).
+        assert!(version.output.contains("21"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

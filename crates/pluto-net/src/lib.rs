@@ -339,9 +339,11 @@ impl ResourceLoader {
         self.scheduler.submit(request, cancel).await
     }
 
-    /// Cancel an in-flight or queued request by id.
-    pub async fn cancel(&self, request_id: u64) {
-        self.scheduler.cancel(request_id).await;
+    /// Cancel an in-flight or queued request by (tab, id) —
+    /// the tab half matters, two tabs mint the same bare id
+    /// (record 105).
+    pub async fn cancel(&self, tab_id: u64, request_id: u64) {
+        self.scheduler.cancel(tab_id, request_id).await;
     }
 
     /// The shared HSTS store this loader's scheduler consults
