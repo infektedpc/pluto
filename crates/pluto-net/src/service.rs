@@ -1817,6 +1817,29 @@ async fn serve_cached(
 /// CORS-mode requests also carry the UA-appended `Origin` header
 /// (see `origin_header_for` in `cors.rs`): script never sets it —
 /// it is a forbidden request-header name.
+/// Record 95: the User-Agent for one request. Google serves
+/// Pluto's `Pluto/0.1.0` UA a legacy fallback homepage (89 KB, no
+/// textarea, no modern JS bundles) while the same URL with a
+/// Chrome UA returns the modern page (219 KB, textarea search
+/// box, xjs bundles) — proven by byte comparison against the
+/// live site (round95). Joel's call: use a Chrome UA on Google's
+/// own search pages only; every other host keeps `Pluto/0.1.0`.
+/// Host-scoped, never global. The Chrome string is the exact one
+/// the probe used, so the modern payload it returns is the one
+/// proven, not assumed. (`navigator.userAgent` in JS still
+/// reports `Pluto/0.1.0` everywhere — a deliberate split for
+/// now; if Google's JS gates on it, that is the next step.)
+fn user_agent_for(url: &Uri) -> &'static str {
+    let is_google = url
+        .host()
+        .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"));
+    if is_google {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    } else {
+        "Pluto/0.1.0"
+    }
+}
+
 fn build_request(
     method: &Method,
     url: &Uri,
@@ -1850,7 +1873,7 @@ fn build_request(
     let mut headers = header::HeaderMap::new();
     headers.insert(
         header::USER_AGENT,
-        header::HeaderValue::from_static("Pluto/0.1.0"),
+        header::HeaderValue::from_static(user_agent_for(url)),
     );
     headers.insert(
         header::ACCEPT,
@@ -2029,6 +2052,30 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// Record 95: the UA override is host-scoped to google.com.
+    /// google.com and its subdomains get the Chrome UA; everything
+    /// else — including lookalike hosts — keeps `Pluto/0.1.0`.
+    #[test]
+    fn record95_user_agent_scoped_to_google_com() {
+        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let google = "https://www.google.com/".parse::<Uri>().unwrap();
+        assert_eq!(user_agent_for(&google), chrome);
+        let bare = "https://google.com/search?q=x".parse::<Uri>().unwrap();
+        assert_eq!(user_agent_for(&bare), chrome);
+        let sub = "https://maps.google.com/".parse::<Uri>().unwrap();
+        assert_eq!(user_agent_for(&sub), chrome);
+        for other in [
+            "https://example.com/",
+            "https://www.wikipedia.org/",
+            "https://google.com.evil.com/",
+            "https://notgoogle.com/",
+            "https://www.gstatic.com/",
+        ] {
+            let uri = other.parse::<Uri>().unwrap();
+            assert_eq!(user_agent_for(&uri), "Pluto/0.1.0", "{other}");
+        }
+    }
 
     /// Local server: every request gets a canned response by path.
     /// Slow paths sleep, so scheduler behaviour (caps, priority,

@@ -311,7 +311,11 @@ impl PlutoBrowser {
                     None => CliOutcome::err(format!("no tab '{target}'")),
                 },
                 TabAction::Open { url } => {
-                    let url = url.unwrap_or_else(|| self.homepage.clone());
+                    // Record 94: a bare `tab open` opens a blank
+                    // tab, like the "+" button and Ctrl+T — the
+                    // homepage is for startup and the empty
+                    // address bar, not for new tabs.
+                    let url = url.unwrap_or_else(|| "about:blank".to_string());
                     self.new_tab(url.clone());
                     CliOutcome::ok(format!(
                         "opened tab {}: {}",

@@ -459,6 +459,9 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     for name in [
         "timers",
         "raf",
+        // Record 95: idle callbacks (`requestIdleCallback`),
+        // alongside the timers they ride on.
+        "idle",
         "listeners",
         "fetches",
         "responses",

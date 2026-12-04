@@ -1409,6 +1409,107 @@ fn microtask_runs_before_timeout_with_dom() {
     assert_eq!(read_str(&mut tab, "__order.join(',')"), "micro,promise,timeout");
 }
 
+// ---------------------------------------------------------------- Record 95: requestIdleCallback + indexedDB stub
+
+/// Record 95: `requestIdleCallback` fires on the loop's next idle
+/// point with a real IdleDeadline (`didTimeout` false, a numeric
+/// `timeRemaining()` inside the spec's 0..=50 ms cap). It is a
+/// real scheduling hook, not a stub: the callback does not run
+/// synchronously.
+#[test]
+fn record95_request_idle_callback_runs_with_deadline() {
+    let mut tab = test_tab();
+    assert_eq!(
+        read_str(&mut tab, "typeof requestIdleCallback"),
+        "function"
+    );
+    run(
+        &mut tab,
+        "window.__idle = null; window.__ranSync = false; \
+         requestIdleCallback(function (d) { \
+           window.__idle = { didTimeout: d.didTimeout, remaining: d.timeRemaining(), hasFn: typeof d.timeRemaining }; \
+         }); \
+         window.__ranSync = (window.__idle !== null);",
+    );
+    // Not synchronous: the flag read right after registration is false.
+    assert!(!read_bool(&mut tab, "window.__ranSync"));
+    assert_eq!(read_str(&mut tab, "typeof window.__idle"), "object");
+    assert!(!read_bool(&mut tab, "window.__idle.didTimeout"));
+    assert_eq!(read_str(&mut tab, "window.__idle.hasFn"), "function");
+    let remaining = read_num(&mut tab, "window.__idle.remaining");
+    assert!(
+        (0.0..=50.0).contains(&remaining),
+        "timeRemaining {remaining} outside 0..=50"
+    );
+}
+
+/// Record 95: `cancelIdleCallback` prevents the callback from
+/// running, and a non-function argument is a TypeError.
+#[test]
+fn record95_cancel_idle_callback_prevents_run() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "window.__idle = false; \
+         var id = requestIdleCallback(function () { window.__idle = true; }); \
+         cancelIdleCallback(id); \
+         window.__err = null; \
+         try { requestIdleCallback(42); } catch (e) { window.__err = e.name; }",
+    );
+    assert!(!read_bool(&mut tab, "window.__idle"));
+    assert_eq!(read_str(&mut tab, "window.__err"), "TypeError");
+}
+
+/// Record 95: the indexedDB stub. `open()` no longer throws
+/// synchronously — the script runs to completion — and the failure
+/// arrives through the spec'd async `onerror` path instead, with
+/// an `UnknownError` and `readyState` 'done'. Nothing is stored.
+#[test]
+fn record95_indexeddb_stub_fails_via_onerror_not_throw() {
+    let mut tab = test_tab();
+    assert_eq!(read_str(&mut tab, "typeof indexedDB"), "object");
+    run(
+        &mut tab,
+        "window.__ran = false; window.__errName = null; window.__state = null; \
+         var req = indexedDB.open('x'); \
+         req.onerror = function (e) { \
+           window.__errName = e.target.error ? e.target.error.name : 'no-error'; \
+           window.__state = e.target.readyState; \
+         }; \
+         window.__ran = true;",
+    );
+    assert!(read_bool(&mut tab, "window.__ran"));
+    assert_eq!(read_str(&mut tab, "window.__errName"), "UnknownError");
+    assert_eq!(read_str(&mut tab, "window.__state"), "done");
+    assert!(tab.script_errors().is_empty(), "{:?}", tab.script_errors());
+}
+
+/// Record 95: `form.action` returns the resolved URL, not
+/// `undefined` (the probe found the gap on Google's fallback
+/// form: `<form action="/search">` read `undefined` from JS
+/// even though submission used the attribute and worked).
+#[test]
+fn record95_form_action_returns_resolved_url() {
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html(
+        "<!doctype html><html><body>\
+         <form id=\"f\" action=\"/search\"><input name=\"q\"></form>\
+         <form id=\"g\"><input name=\"q\"></form></body></html>",
+    )));
+    run(
+        &mut tab,
+        "globalThis.__r = [ \
+           document.getElementById('f').action, \
+           document.getElementById('g').action, \
+           document.querySelector('input').action \
+         ].join('|');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "https://example.com/search|https://example.com/|"
+    );
+}
+
 // ---------------------------------------------------------------- fetch
 
 #[test]

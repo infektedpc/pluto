@@ -26,7 +26,7 @@
 //! Rust closures. That keeps drop order trivial (no engine value can
 //! outlive its runtime).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// A task source (HTML §8.1.7.4, "generic task sources"). Each source
@@ -131,6 +131,22 @@ pub enum TaskKind {
         /// creation, `performance.now()` clock).
         timestamp_ms: f64,
     },
+    /// Fire an idle callback (`requestIdleCallback`, Record 95):
+    /// look it up in the realm's registry `idle` Map and call it
+    /// with an IdleDeadline. Idle callbacks ride the timer wheel
+    /// as delay-0 timers and are re-tagged at fire time, so they
+    /// fire on the loop's next timer sweep — the loop's idle
+    /// point — never synchronously and never ahead of queued work.
+    IdleCallback {
+        /// Callback id (same namespace as timer ids).
+        id: u64,
+        /// Whether the callback fired because its `timeout`
+        /// elapsed. Pluto schedules idle callbacks with delay 0,
+        /// which always beats any timeout, so this is always
+        /// false today — but the field is carried so a future
+        /// timeout-aware schedule needs no signature change.
+        did_timeout: bool,
+    },
     /// A Rust-side task. The closure receives the whole `TabJs` so it
     /// can enqueue work, evaluate scripts, or touch the host — it runs
     /// outside any engine entry, so calling into the realm is safe.
@@ -156,6 +172,11 @@ impl std::fmt::Debug for TaskKind {
                 .debug_struct("AnimationFrame")
                 .field("id", id)
                 .field("timestamp_ms", timestamp_ms)
+                .finish(),
+            TaskKind::IdleCallback { id, did_timeout } => f
+                .debug_struct("IdleCallback")
+                .field("id", id)
+                .field("did_timeout", did_timeout)
                 .finish(),
             TaskKind::Host(_) => f.debug_tuple("Host").field(&"<fn>").finish(),
         }
@@ -262,6 +283,11 @@ pub struct LoopState {
     pub timers: Vec<TimerEntry>,
     /// Next timer id to hand out.
     pub next_timer_id: u64,
+    /// Timer ids that are idle callbacks (`requestIdleCallback`,
+    /// Record 95): they ride the timer wheel as delay-0 timers
+    /// and are re-tagged as `TaskKind::IdleCallback` when they
+    /// fire, instead of as plain timers.
+    pub idle: HashSet<u64>,
     /// Pending rAF callbacks, in registration order.
     pub raf: Vec<RafEntry>,
     /// Next rAF id to hand out.
@@ -310,6 +336,7 @@ impl LoopState {
             microtasks: VecDeque::new(),
             timers: Vec::new(),
             next_timer_id: 1,
+            idle: HashSet::new(),
             raf: Vec::new(),
             next_raf_id: 1,
             current_nesting: 0,
@@ -329,6 +356,7 @@ impl LoopState {
         }
         self.microtasks.clear();
         self.timers.clear();
+        self.idle.clear();
         self.raf.clear();
         self.current_nesting = 0;
         self.render_requested = false;
@@ -452,6 +480,20 @@ impl LoopState {
                     nesting,
                     epoch: entry.epoch,
                 });
+            }
+            if self.idle.remove(&entry.id) {
+                // An idle callback fires as an IdleCallback task, not
+                // a Timer task (Record 95). Idle entries never repeat.
+                self.queues[TaskSource::Timer.index()].push_back(Task::new(
+                    TaskSource::Timer,
+                    entry.epoch,
+                    TaskKind::IdleCallback {
+                        id: entry.id,
+                        did_timeout: false,
+                    },
+                ));
+                queued += 1;
+                continue;
             }
             self.queues[TaskSource::Timer.index()].push_back(Task::new(
                 TaskSource::Timer,

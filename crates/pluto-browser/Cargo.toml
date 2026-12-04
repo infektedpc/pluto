@@ -32,6 +32,11 @@ libc.workspace = true
 # as the temp file is written). ring 0.17 is already in the lock
 # via rustls; named directly here.
 ring = "0.17"
+# Record 96: `base64` decodes the bundled Pluto icon at startup —
+# the icon rides as `assets/pluto-icon.png.b64` because the
+# snapshot push route is text-only (the binary PNG never reaches
+# GitHub). 0.22 is already in the lock via pluto-net.
+base64 = "0.22"
 # Stage 9 Rec 13: `http` types (`Uri`, `HeaderMap`) for the mixed-
 # download check, which reuses `pluto_net::mixed::is_mixed_download`.
 http.workspace = true

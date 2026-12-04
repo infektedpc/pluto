@@ -363,6 +363,73 @@ impl TabRealm {
         classified
     }
 
+    /// Call an idle callback from the registry's `idle` Map with a
+    /// real IdleDeadline object (Record 95): `{ didTimeout,
+    /// timeRemaining() }`. `time_remaining_ms` is the time until
+    /// the next rendering opportunity, already clamped to the
+    /// spec's 50 ms cap by the caller. Mirrors
+    /// [`Self::call_map_function`], except the argument is the
+    /// deadline object instead of a timestamp. A cancelled (or
+    /// already run) callback is a no-op returning `Undefined`.
+    pub(crate) fn call_idle_callback(
+        &mut self,
+        id: u64,
+        did_timeout: bool,
+        time_remaining_ms: f64,
+    ) -> Result<JsValue, JsError> {
+        self.check_usable()?;
+        self.arm_budget(self.script_budget);
+        let result = self.with_ctx(|ctx| {
+            let map: Object = match crate::bindings::registry_map(&ctx, "idle") {
+                Ok(map) => map,
+                Err(e) => {
+                    return Err(format!("callback map idle missing: {e}"));
+                }
+            };
+            let get: Function = match map.get("get") {
+                Ok(get) => get,
+                Err(e) => return Err(format!("Map.get missing: {e}")),
+            };
+            // Map methods are extracted then called, so `this` must be
+            // passed explicitly — an unbound `Map.prototype.get` throws
+            // "Map object expected".
+            let value: Value = match get.call((This(map.clone()), id as f64)) {
+                Ok(value) => value,
+                Err(e) => return Err(format!("Map.get failed: {e}")),
+            };
+            if !value.is_function() {
+                // Cancelled (or already run): nothing to call.
+                return Ok(JsValue::Undefined);
+            }
+            let func = Function::from_js(&ctx, value)
+                .map_err(|e| format!("callback is not a function: {e}"))?;
+            let deadline = Object::new(ctx.clone())
+                .map_err(|e| format!("deadline object: {e}"))?;
+            deadline
+                .set("didTimeout", did_timeout)
+                .map_err(|e| format!("deadline didTimeout: {e}"))?;
+            let remaining = time_remaining_ms;
+            let time_remaining = Function::new(ctx.clone(), move || -> rquickjs::Result<f64> {
+                Ok(remaining)
+            })
+            .map_err(|e| format!("deadline timeRemaining: {e}"))?;
+            deadline
+                .set("timeRemaining", time_remaining)
+                .map_err(|e| format!("deadline timeRemaining: {e}"))?;
+            let result: rquickjs::Result<Value> =
+                func.call((This(ctx.globals()), deadline));
+            match result.catch(&ctx) {
+                Ok(value) => Ok(value_to_js(&ctx, value)),
+                Err(caught) => Err(caught.to_string()),
+            }
+        });
+        // Classify while the budget is still armed: `budget_tripped`
+        // is only meaningful before `disarm_budget`.
+        let classified = self.classify_call_result(result);
+        self.disarm_budget();
+        classified
+    }
+
     /// Remove a callback from one of the realm's callback Maps.
     pub(crate) fn remove_map_function(&mut self, map_name: &str, id: u64) {
         if self.poisoned {

@@ -1486,6 +1486,29 @@ impl TabJs {
                     Err(e) => self.record_or_propagate(e),
                 }
             }
+            TaskKind::IdleCallback { id, did_timeout } => {
+                // The idle budget is the time until the next
+                // rendering opportunity, capped at the spec's
+                // 50 ms. When the frame is already due the budget
+                // is honestly 0 — the callback ran at the last
+                // moment before rendering work.
+                let remaining = self
+                    .state
+                    .borrow()
+                    .next_frame_at
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    * 1000.0;
+                let remaining = remaining.clamp(0.0, 50.0);
+                let result = self
+                    .realm
+                    .call_idle_callback(id, did_timeout, remaining);
+                self.realm.remove_map_function("idle", id);
+                match result {
+                    Ok(_) => Ok(()),
+                    Err(e) => self.record_or_propagate(e),
+                }
+            }
             TaskKind::Host(task) => {
                 task(self);
                 Ok(())
@@ -1866,6 +1889,121 @@ fn install_globals_in<'js>(
     globals
         .set("cancelAnimationFrame", cancel_raf)
         .map_err(|e| format!("install cancelAnimationFrame: {e}"))?;
+
+    // requestIdleCallback / cancelIdleCallback (Record 95).
+    // The callback runs at the loop's next idle point: it is
+    // scheduled as a delay-0 timer, so it fires on the next
+    // timer sweep after the current task — never synchronously,
+    // and never ahead of queued work. The `timeout` option is
+    // accepted but does not change the schedule: a delay-0
+    // firing always beats it, so `didTimeout` is false (the
+    // callback ran idle, not late). Timers keep running when
+    // the tab is hidden, so idle callbacks do too.
+    let state_idle = Rc::clone(state);
+    let request_idle = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              cb: Function<'js>,
+              _options: Opt<Object<'js>>|
+              -> rquickjs::Result<f64> {
+            let nesting = state_idle.borrow().current_nesting.saturating_add(1);
+            let id = state_idle
+                .borrow_mut()
+                .schedule_timer(Duration::ZERO, None, nesting);
+            state_idle.borrow_mut().idle.insert(id);
+            if let Err(e) = store_callback(&ctx, "idle", id, cb) {
+                state_idle.borrow_mut().cancel_timer(id);
+                state_idle.borrow_mut().idle.remove(&id);
+                return Err(e);
+            }
+            Ok(id as f64)
+        },
+    )
+    .map_err(|e| format!("install requestIdleCallback: {e}"))?;
+    globals
+        .set("requestIdleCallback", request_idle)
+        .map_err(|e| format!("install requestIdleCallback: {e}"))?;
+    let state_cancel_idle = Rc::clone(state);
+    let cancel_idle = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'_>, id: f64| -> rquickjs::Result<()> {
+            state_cancel_idle.borrow_mut().cancel_timer(id as u64);
+            state_cancel_idle.borrow_mut().idle.remove(&(id as u64));
+            remove_callback(&ctx, "idle", id as u64);
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("install cancelIdleCallback: {e}"))?;
+    globals
+        .set("cancelIdleCallback", cancel_idle)
+        .map_err(|e| format!("install cancelIdleCallback: {e}"))?;
+
+    // indexedDB — minimal stub, NOT a real IndexedDB (Record 95).
+    // The feature is deferred pending Joel's scoping decision, but
+    // a missing global makes any script that touches it die with a
+    // ReferenceError (the record-91 jQuery mechanism). This stub
+    // stops that throw and routes the failure through the spec'd
+    // async error path instead: `open()` / `deleteDatabase()`
+    // return a request object whose `onerror` fires on the next
+    // microtask with an `UnknownError`. No data is ever stored,
+    // no transaction, cursor, or object store exists, and code
+    // that requires a successful open still fails — through its
+    // own error handling, not a script-killing throw.
+    ctx.eval::<(), _>(
+        r#"
+        globalThis.indexedDB = (function () {
+          function makeRequest() {
+            var listeners = {};
+            var req = {
+              result: undefined,
+              error: null,
+              readyState: 'pending',
+              transaction: null,
+              onsuccess: null,
+              onerror: null,
+              onupgradeneeded: null,
+              addEventListener: function (type, cb) {
+                if (typeof cb !== 'function') return;
+                (listeners[type] = listeners[type] || []).push(cb);
+              },
+              removeEventListener: function (type, cb) {
+                var list = listeners[type];
+                if (!list) return;
+                var i = list.indexOf(cb);
+                if (i >= 0) list.splice(i, 1);
+              },
+            };
+            return { req: req, listeners: listeners };
+          }
+          function fail(req, listeners) {
+            var err = new Error('IndexedDB is not available in Pluto');
+            err.name = 'UnknownError';
+            req.error = err;
+            req.readyState = 'done';
+            var event = { target: req, type: 'error' };
+            if (typeof req.onerror === 'function') {
+              try { req.onerror(event); } catch (e) {}
+            }
+            var list = listeners['error'] || [];
+            for (var i = 0; i < list.length; i++) {
+              try { list[i](event); } catch (e) {}
+            }
+          }
+          function open(name, version) {
+            var pair = makeRequest();
+            queueMicrotask(function () { fail(pair.req, pair.listeners); });
+            return pair.req;
+          }
+          function deleteDatabase(name) {
+            var pair = makeRequest();
+            queueMicrotask(function () { fail(pair.req, pair.listeners); });
+            return pair.req;
+          }
+          return { open: open, deleteDatabase: deleteDatabase };
+        })();
+        "#,
+    )
+    .map_err(|e| format!("install indexedDB stub: {e}"))?;
 
     // performance.now(): ms since this realm was created.
     let state_now = Rc::clone(state);

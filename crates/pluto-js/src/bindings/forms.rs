@@ -29,7 +29,7 @@ use crate::bindings::{
     registry, throw_type_error, to_dom_string,
 };
 use crate::bindings::dom::{
-    def_accessor, def_getter, def_method, elements_array, host_of, wrap_node,
+    def_accessor, def_getter, def_method, elements_array, host_of, resolve_url, wrap_node,
 };
 use crate::host::{DomHost, DomKey};
 
@@ -569,6 +569,31 @@ pub fn install_form_methods<'js>(
             return Ok(Value::from(Array::new(ctx.clone())?));
         }
         elements_array(&ctx, &b, host.borrow().form_controls(key))
+    })?;
+
+    // .action (Record 95 — the probe found `form.action` returned
+    // `undefined` on Google's fallback form, though submission
+    // itself reads the attribute and worked). Per spec this is the
+    // action attribute resolved against the document URL, or the
+    // document's URL when the attribute is absent — `resolve_url`
+    // of "" is the base URL, so one call covers both.
+    let b = Rc::clone(bindings);
+    def_getter(ctx, element, "action", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js(&ctx, ""));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js(&ctx, "")),
+        };
+        if host.borrow().tag_name(key).as_deref() != Some("form") {
+            return Ok(js(&ctx, ""));
+        }
+        let action = host
+            .borrow()
+            .get_attribute(key, "action")
+            .unwrap_or_default();
+        Ok(js(&ctx, resolve_url(&b, &action)))
     })?;
 
     // .name / .type / .disabled / .placeholder / .maxLength.

@@ -758,8 +758,9 @@ pub struct PlutoBrowser {
     /// the workers); this is what the user chose.
     theme_pref: ThemePref,
     /// The default homepage (settings round, 2026-11-28):
-    /// the page opened at startup, for a new tab, and for an
-    /// empty address bar. A normalized URL, persisted.
+    /// the page opened at startup and for an empty address
+    /// bar. New tabs open a blank page (records 93–94). A
+    /// normalized URL, persisted.
     homepage: String,
     /// The default search provider (settings round,
     /// 2026-11-28): address-bar input that is a query rather
@@ -2758,7 +2759,7 @@ impl PlutoBrowser {
                 .width(Length::Fill)
                 .into(),
             widget::text(
-                "The page Pluto opens at startup, for a new tab, and for an empty address bar.",
+                "The page Pluto opens at startup and for an empty address bar. New tabs open a blank page.",
             )
             .size(12)
             .into(),
@@ -5025,6 +5026,26 @@ fn bundled_icon(bytes: &'static [u8]) -> widget::icon::Handle {
     widget::icon::from_svg_bytes(bytes).symbolic(true)
 }
 
+/// Decode the bundled Pluto icon (PNG bytes) for the default tab favicon.
+///
+/// Record 96: the icon is stored base64-encoded
+/// (`assets/pluto-icon.png.b64`) because the snapshot push route
+/// is text-only — the binary PNG never reaches GitHub, so
+/// `include_bytes!` of it broke every fresh checkout (CI
+/// doc/clippy/test all died at compile on head `695f67ad`).
+/// The `.b64` decodes byte-identically to the PNG (SHA-256
+/// `e3ca3d91…`). Returns `None` on any failure; the caller falls
+/// back to letter favicons.
+fn bundled_pluto_icon_png() -> Option<Vec<u8>> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let text = include_str!("../assets/pluto-icon.png.b64");
+    let clean: Vec<u8> = text
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    STANDARD.decode(clean).ok()
+}
+
 /// The window-focus filter for the visibility subscription
 /// (Stage 8 Rec 1): focus/unfocus map to visibility, everything
 /// else is discarded. `listen_with` takes a plain function, so
@@ -5296,14 +5317,17 @@ impl Application for PlutoBrowser {
         // decoded once at startup and downscaled to favicon size
         // (the asset is 1600x1600; a full-size copy in every tab
         // strip frame would be ~10 MB of re-upload per frame).
-        // A failure here is non-fatal: tabs fall back to the
-        // initial letter, as before.
-        let default_favicon = decode_image(include_bytes!("../assets/pluto-icon.png"))
-            .map(|decoded| resize_rgba(&decoded, images::FAVICON_SIZE, images::FAVICON_SIZE))
-            .map_err(|err| {
-                eprintln!("[pluto] bundled Pluto icon undecodable ({err}); tabs show letters");
-            })
-            .ok();
+        // Record 96: the bytes come from the base64 text copy, not
+        // the binary PNG — the snapshot push route is text-only, so
+        // the PNG never reaches GitHub and `include_bytes!` of it
+        // broke every fresh checkout. A failure here is non-fatal:
+        // tabs fall back to the initial letter, as before.
+        let default_favicon = bundled_pluto_icon_png()
+            .and_then(|png| decode_image(&png).ok())
+            .map(|decoded| resize_rgba(&decoded, images::FAVICON_SIZE, images::FAVICON_SIZE));
+        if default_favicon.is_none() {
+            eprintln!("[pluto] bundled Pluto icon undecodable; tabs show letters");
+        }
         let mut first_tab = Tab::new(0, url.clone());
         // Persisted history stores URLs only (Stage 10 Rec 8) —
         // restored entries have no state and no scroll.
@@ -9794,6 +9818,499 @@ mod tests {
         restore_test_home(home);
     }
 
+    /// Record 94 item 1 — end-to-end reproduction attempt for
+    /// the on-box stale title: a REAL worker attached to the
+    /// test shell's tab, driven through the REAL typed path
+    /// (`Message::Navigate` after setting `url_input`, exactly
+    /// what the address bar does on Enter), then Reload.
+    /// Google first, then Facebook, then Reload on Facebook.
+    /// The worker-level probes pass and the synthetic shell
+    /// probe above passes — this is the wiring between them.
+    /// Diagnostic probe (kept, not ignored): it LOGS the full
+    /// event sequence, so a failure names the exact event that
+    /// clobbers the title.
+    #[test]
+    fn record94_typed_navigation_title_end_to_end() {
+        let (dir, home, mut app) = test_shell("record94-typed-nav");
+        let tab_id = app.active().id;
+        let google = "<!doctype html><html><head><title>Google</title></head><body><p>google</p></body></html>";
+        let facebook = "<!doctype html><html><head><title>Facebook</title></head><body><p>facebook</p></body></html>";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let routes = std::sync::Arc::new(vec![
+                (
+                    "/".to_string(),
+                    "text/html".to_string(),
+                    google.as_bytes().to_vec(),
+                ),
+                (
+                    "/fb".to_string(),
+                    "text/html".to_string(),
+                    facebook.as_bytes().to_vec(),
+                ),
+            ]);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(record94_serve_routes(listener, routes));
+            let (cmd_tx, cmd_rx) = pluto_ipc::command_channel();
+            let shutdown_tx = cmd_tx.clone();
+            let (event_tx, mut event_rx) =
+                cosmic::iced::futures::channel::mpsc::channel(100);
+            let handle = tokio::spawn(crate::renderer::run_worker(
+                tab_id, cmd_rx, event_tx,
+            ));
+            app.active_mut().renderer_tx = Some(cmd_tx);
+            // Phase 1: type the Google URL, Enter.
+            app.active_mut().url_input =
+                format!("http://127.0.0.1:{}/", addr.port());
+            let _ = app.update(Message::Navigate);
+            assert!(
+                record94_pump_until_title(&mut app, &mut event_rx, "Google", 15).await,
+                "Google title never lands; final title={:?} nav_epoch={} title_epoch={}",
+                app.active().title,
+                app.active().nav_epoch,
+                app.active().title_epoch
+            );
+            // Phase 2: type the Facebook URL, Enter. This is
+            // Joel's exact on-box sequence — the title must
+            // follow to "Facebook".
+            app.active_mut().url_input =
+                format!("http://127.0.0.1:{}/fb", addr.port());
+            let _ = app.update(Message::Navigate);
+            assert!(
+                record94_pump_until_title(&mut app, &mut event_rx, "Facebook", 15).await,
+                "Facebook title never lands after typed navigation; final title={:?} nav_epoch={} title_epoch={}",
+                app.active().title,
+                app.active().nav_epoch,
+                app.active().title_epoch
+            );
+            // Phase 3: Reload on Facebook — the title must stay
+            // "Facebook" (Joel: Reload leaves it stuck on
+            // "Google" on-box).
+            let _ = app.update(Message::Reload);
+            // Reload re-emits the title; wait for the commit to
+            // settle, then check the title is still Facebook.
+            record94_pump_until_title(&mut app, &mut event_rx, "Facebook", 10).await;
+            assert_eq!(
+                app.active().title,
+                "Facebook",
+                "title after Reload: nav_epoch={} title_epoch={}",
+                app.active().nav_epoch,
+                app.active().title_epoch
+            );
+            let _ = shutdown_tx.send(BrowserToRenderer::Shutdown);
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                handle,
+            )
+            .await;
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Record 94 item 1 — the same typed navigation, but with
+    /// the worker behind the BROKER-mode stack: `run_worker_
+    /// transport` over a channel transport pair (the exact code
+    /// the child renderer process runs, minus the process
+    /// spawn), with a bridge task mirroring `run_renderer_
+    /// bridge` (commands in, events out, document asks answered
+    /// from the route table). The in-process probe above passes;
+    /// this is the leg the on-box browser actually uses, and
+    /// the one no probe had ever driven a title through.
+    #[test]
+    fn record94_typed_navigation_title_via_transport() {
+        let (dir, home, mut app) = test_shell("record94-typed-nav-transport");
+        let tab_id = app.active().id;
+        let google = "<!doctype html><html><head><title>Google</title></head><body><p>google</p></body></html>";
+        let facebook = "<!doctype html><html><head><title>Facebook</title></head><body><p>facebook</p></body></html>";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let routes = std::sync::Arc::new(vec![
+                (
+                    "/".to_string(),
+                    "text/html".to_string(),
+                    google.as_bytes().to_vec(),
+                ),
+                (
+                    "/fb".to_string(),
+                    "text/html".to_string(),
+                    facebook.as_bytes().to_vec(),
+                ),
+            ]);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(record94_serve_routes(listener, routes.clone()));
+            let (browser_t, renderer_t) =
+                pluto_ipc::transport::channel_transport_pair();
+            let (cmd_tx, cmd_rx) = pluto_ipc::command_channel();
+            let shutdown_tx = cmd_tx.clone();
+            let (event_tx, mut event_rx) =
+                cosmic::iced::futures::channel::mpsc::channel(100);
+            let worker_handle = tokio::spawn(crate::renderer::run_worker_transport(
+                renderer_t, tab_id,
+            ));
+            let bridge_handle = tokio::spawn(record94_bridge(
+                browser_t, cmd_rx, event_tx, tab_id, routes,
+            ));
+            app.active_mut().renderer_tx = Some(cmd_tx);
+            // Phase 1: type the Google URL, Enter.
+            app.active_mut().url_input =
+                format!("http://127.0.0.1:{}/", addr.port());
+            let _ = app.update(Message::Navigate);
+            assert!(
+                record94_pump_until_title(&mut app, &mut event_rx, "Google", 15).await,
+                "Google title never lands via transport; final title={:?} nav_epoch={} title_epoch={}",
+                app.active().title,
+                app.active().nav_epoch,
+                app.active().title_epoch
+            );
+            // Phase 2: type the Facebook URL, Enter.
+            app.active_mut().url_input =
+                format!("http://127.0.0.1:{}/fb", addr.port());
+            let _ = app.update(Message::Navigate);
+            assert!(
+                record94_pump_until_title(&mut app, &mut event_rx, "Facebook", 15).await,
+                "Facebook title never lands via transport after typed navigation; final title={:?} nav_epoch={} title_epoch={}",
+                app.active().title,
+                app.active().nav_epoch,
+                app.active().title_epoch
+            );
+            // Phase 3: Reload on Facebook.
+            let _ = app.update(Message::Reload);
+            record94_pump_until_title(&mut app, &mut event_rx, "Facebook", 10).await;
+            assert_eq!(
+                app.active().title,
+                "Facebook",
+                "title after Reload via transport: nav_epoch={} title_epoch={}",
+                app.active().nav_epoch,
+                app.active().title_epoch
+            );
+            let _ = shutdown_tx.send(BrowserToRenderer::Shutdown);
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                worker_handle,
+            )
+            .await;
+            bridge_handle.abort();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Record 94 item 1 — multi-tab discrimination: two tabs,
+    /// each with its own worker, Google on both, then the FIRST
+    /// tab types Facebook while the second tab sits on Google.
+    /// If worker events are misrouted between tabs, tab 0 keeps
+    /// "Google" (or tab 1 flips to "Facebook") — the single-tab
+    /// probes above all pass, so a cross-tab mix-up is the main
+    /// structural difference left on-box, where Joel runs
+    /// several Google tabs at once.
+    #[test]
+    fn record94_typed_navigation_title_two_tabs() {
+        let (dir, home, mut app) = test_shell("record94-typed-nav-two-tabs");
+        let tab0_id = app.active().id;
+        let google = "<!doctype html><html><head><title>Google</title></head><body><p>google</p></body></html>";
+        let facebook = "<!doctype html><html><head><title>Facebook</title></head><body><p>facebook</p></body></html>";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let routes = std::sync::Arc::new(vec![
+                (
+                    "/".to_string(),
+                    "text/html".to_string(),
+                    google.as_bytes().to_vec(),
+                ),
+                (
+                    "/fb".to_string(),
+                    "text/html".to_string(),
+                    facebook.as_bytes().to_vec(),
+                ),
+            ]);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(record94_serve_routes(listener, routes));
+            // Worker A for tab 0.
+            let (cmd_a, cmd_rx_a) = pluto_ipc::command_channel();
+            let shutdown_a = cmd_a.clone();
+            let (event_tx_a, mut event_rx_a) =
+                cosmic::iced::futures::channel::mpsc::channel(100);
+            let handle_a = tokio::spawn(crate::renderer::run_worker(
+                tab0_id, cmd_rx_a, event_tx_a,
+            ));
+            app.active_mut().renderer_tx = Some(cmd_a);
+            // Tab 0 to Google.
+            app.active_mut().url_input =
+                format!("http://127.0.0.1:{}/", addr.port());
+            let _ = app.update(Message::Navigate);
+            assert!(
+                record94_pump_until_title(&mut app, &mut event_rx_a, "Google", 15).await,
+                "tab 0 Google title never lands; title={:?}",
+                app.active().title
+            );
+            // Open tab 1 (+ button) and give it its own worker.
+            let _ = app.update(Message::NewTab);
+            let tab1_id = app.active().id;
+            let (cmd_b, cmd_rx_b) = pluto_ipc::command_channel();
+            let shutdown_b = cmd_b.clone();
+            let (event_tx_b, mut event_rx_b) =
+                cosmic::iced::futures::channel::mpsc::channel(100);
+            let handle_b = tokio::spawn(crate::renderer::run_worker(
+                tab1_id, cmd_rx_b, event_tx_b,
+            ));
+            app.active_mut().renderer_tx = Some(cmd_b);
+            app.active_mut().pending_url = None;
+            // Tab 1 to Google as well.
+            app.active_mut().url_input =
+                format!("http://127.0.0.1:{}/", addr.port());
+            let _ = app.update(Message::Navigate);
+            assert!(
+                record94_pump_until_title(&mut app, &mut event_rx_b, "Google", 15).await,
+                "tab 1 Google title never lands; title={:?}",
+                app.active().title
+            );
+            // Back to tab 0; type Facebook, Enter.
+            let _ = app.update(Message::SelectTab(0));
+            app.active_mut().url_input =
+                format!("http://127.0.0.1:{}/fb", addr.port());
+            let _ = app.update(Message::Navigate);
+            assert!(
+                record94_pump_until_title(&mut app, &mut event_rx_a, "Facebook", 15).await,
+                "tab 0 Facebook title never lands with two tabs; tab0 title={:?} nav_epoch={} title_epoch={} tab1 title={:?}",
+                app.tabs[0].title,
+                app.tabs[0].nav_epoch,
+                app.tabs[0].title_epoch,
+                app.tabs[1].title
+            );
+            assert_eq!(
+                app.tabs[1].title, "Google",
+                "tab 1 must keep Google while tab 0 goes to Facebook"
+            );
+            let _ = shutdown_a.send(BrowserToRenderer::Shutdown);
+            let _ = shutdown_b.send(BrowserToRenderer::Shutdown);
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                handle_a,
+            )
+            .await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                handle_b,
+            )
+            .await;
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Bridge task for the record-94 transport probe: forwards
+    /// shell commands to the worker transport, answers document
+    /// `RequestResource` asks from the probe's route table, and
+    /// forwards every other worker event to the shell's pump
+    /// channel. Mirrors `run_renderer_bridge` minus the process
+    /// spawn and watchdog.
+    async fn record94_bridge(
+        mut browser: pluto_ipc::transport::ChannelTransport,
+        mut cmd_rx: pluto_ipc::CommandReceiver,
+        mut event_tx: cosmic::iced::futures::channel::mpsc::Sender<Message>,
+        tab_id: u64,
+        routes: std::sync::Arc<Vec<(String, String, Vec<u8>)>>,
+    ) {
+        use cosmic::iced::futures::SinkExt;
+        use pluto_ipc::transport::{recv_renderer_message, Transport};
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else { return; };
+                    if browser.send_message(&cmd).await.is_err() {
+                        return;
+                    }
+                }
+                ev = recv_renderer_message(&mut browser) => {
+                    let Ok(Some(event)) = ev else {
+                        return;
+                    };
+                    if let RendererToBrowser::RequestResource(request) = event {
+                        let path = request
+                            .url
+                            .split("://")
+                            .nth(1)
+                            .unwrap_or("")
+                            .split('/')
+                            .skip(1)
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        let path = format!("/{path}");
+                        match routes.iter().find(|(p, _, _)| *p == path) {
+                            Some((_, ct, body)) => {
+                                let _ = browser
+                                    .send_message(&BrowserToRenderer::ResourceEvent(
+                                        pluto_ipc::ResourceEvent::ResponseHeaders {
+                                            request_id: request.request_id,
+                                            status: 200,
+                                            url: request.url.clone(),
+                                            headers: vec![(
+                                                "content-type".to_string(),
+                                                ct.clone(),
+                                            )],
+                                            content_length: Some(body.len() as u64),
+                                        },
+                                    ))
+                                    .await;
+                                let _ = browser
+                                    .send_message(&BrowserToRenderer::ResourceEvent(
+                                        pluto_ipc::ResourceEvent::BodyChunk {
+                                            request_id: request.request_id,
+                                            bytes: body.clone(),
+                                        },
+                                    ))
+                                    .await;
+                                let _ = browser
+                                    .send_message(&BrowserToRenderer::ResourceEvent(
+                                        pluto_ipc::ResourceEvent::Done {
+                                            request_id: request.request_id,
+                                        },
+                                    ))
+                                    .await;
+                            }
+                            None => {
+                                let _ = browser
+                                    .send_message(&BrowserToRenderer::ResourceEvent(
+                                        pluto_ipc::ResourceEvent::Error {
+                                            request_id: request.request_id,
+                                            code: "not_found".to_string(),
+                                            reason: "probe has no such route".to_string(),
+                                        },
+                                    ))
+                                    .await;
+                            }
+                        }
+                    } else if event_tx
+                        .send(Message::RendererEvent(tab_id, event))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pump worker events into the shell until the active tab's
+    /// title equals `want`, or `secs` pass. Logs every
+    /// DidCommit / TitleChanged / LoadFailed / crash so a
+    /// failure names the exact event in the sequence.
+    async fn record94_pump_until_title(
+        app: &mut PlutoBrowser,
+        event_rx: &mut cosmic::iced::futures::channel::mpsc::Receiver<Message>,
+        want: &str,
+        secs: u64,
+    ) -> bool {
+        use cosmic::iced::futures::StreamExt;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            if app.active().title == want {
+                return true;
+            }
+            let Some(msg) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                event_rx.next(),
+            )
+            .await
+            .ok()
+            .flatten()
+            else {
+                continue;
+            };
+            if let Message::RendererEvent(id, ref event) = msg {
+                match event {
+                    RendererToBrowser::DidCommit { url, epoch, .. } => {
+                        eprintln!(
+                            "[probe94] DidCommit tab={id} epoch={epoch} url={url}"
+                        );
+                    }
+                    RendererToBrowser::TitleChanged { title, epoch } => {
+                        eprintln!(
+                            "[probe94] TitleChanged tab={id} epoch={epoch} title={title:?}"
+                        );
+                    }
+                    RendererToBrowser::LoadFailed {
+                        url, reason, epoch, ..
+                    } => {
+                        eprintln!(
+                            "[probe94] LoadFailed tab={id} epoch={epoch} url={url} reason={reason}"
+                        );
+                    }
+                    RendererToBrowser::RendererCrashed { reason } => {
+                        eprintln!("[probe94] RendererCrashed tab={id} reason={reason}");
+                    }
+                    _ => {}
+                }
+            }
+            let _ = app.update(msg);
+            if app.active().title == want {
+                return true;
+            }
+        }
+        app.active().title == want
+    }
+
+    /// Minimal localhost route server for the record-94 probe
+    /// (the renderer's `serve_bytes_routes` lives in its test
+    /// module and is not reachable from here).
+    async fn record94_serve_routes(
+        listener: tokio::net::TcpListener,
+        routes: std::sync::Arc<Vec<(String, String, Vec<u8>)>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let routes = std::sync::Arc::clone(&routes);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let (content_type, body): (String, Vec<u8>) = routes
+                    .iter()
+                    .find(|(p, _, _)| *p == path)
+                    .map(|(_, ct, b)| (ct.clone(), b.clone()))
+                    .unwrap_or_else(|| ("text/plain".to_string(), b"not found".to_vec()));
+                let status = if body == b"not found" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    }
+
     #[test]
     fn load_failed_stale_epoch_is_ignored_and_current_adopts() {
         // Site-compat Round 3: `LoadFailed` carries the worker's
@@ -10973,6 +11490,61 @@ mod tests {
             });
         assert!(!missing.ok);
         assert_eq!(missing.output, "no tab '99'");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn record96_bundled_icon_decodes_from_base64() {
+        // Record 96: the default tab favicon must not depend on the
+        // binary PNG — the snapshot push route is text-only, so the
+        // PNG never reaches a fresh checkout (CI doc/clippy/test
+        // all died at compile on head `695f67ad`). The base64 text
+        // copy is the only source; it must decode to the real
+        // 1600x1600 Pluto icon.
+        let png = bundled_pluto_icon_png().expect("bundled icon .b64 decodes");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded = decode_image(&png).expect("bundled icon PNG decodes");
+        assert_eq!(decoded.width, 1600);
+        assert_eq!(decoded.height, 1600);
+    }
+
+    #[test]
+    fn record94_cli_tab_open_without_url_is_about_blank() {
+        // Record 94 item 2: the second new-tab path — the
+        // DevTools terminal / external CLI `tab open` with no URL
+        // used to open the homepage (Google for Joel). Like the
+        // "+" button and Ctrl+T, it now opens about:blank with
+        // the Pluto icon.
+        let (dir, home, mut app) = test_shell("record94-cli-tab-open-blank");
+        assert_eq!(app.tabs.len(), 1);
+        let opened = app.execute_cli_command(pluto_cli_core::CliCommand::Tab {
+            action: pluto_cli_core::TabAction::Open { url: None },
+        });
+        assert!(opened.ok);
+        assert_eq!(app.tabs.len(), 2);
+        let tab = app.active();
+        assert_eq!(tab.active_url, "about:blank");
+        assert_eq!(tab.url_input, "about:blank");
+        assert_eq!(tab.favicon_id, None);
+        assert!(app.default_favicon.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn record94_cli_tab_open_with_url_keeps_url() {
+        // Record 94 item 2: `tab open <url>` still opens exactly
+        // the URL given — only the no-URL default changed.
+        let (dir, home, mut app) = test_shell("record94-cli-tab-open-url");
+        let opened = app.execute_cli_command(pluto_cli_core::CliCommand::Tab {
+            action: pluto_cli_core::TabAction::Open {
+                url: Some("https://example.com".to_string()),
+            },
+        });
+        assert!(opened.ok);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active().active_url, "https://example.com");
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

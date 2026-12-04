@@ -8457,6 +8457,35 @@ mod tests {
             .expect("worker takes the pointer up");
     }
 
+    /// Record 95 helper: evaluate one snippet in the worker's realm
+    /// and return the formatted result. Console lines arriving
+    /// meanwhile are collected into `console` (the drain fires
+    /// once, so a line consumed here never arrives again).
+    async fn record95_eval(
+        cmd_tx: &pluto_ipc::CommandSender,
+        event_rx: &mut mpsc::Receiver<crate::Message>,
+        console: &mut Vec<String>,
+        source: &str,
+    ) -> String {
+        cmd_tx
+            .send(BrowserToRenderer::DevToolsEval {
+                source: source.to_string(),
+            })
+            .expect("worker takes DevToolsEval");
+        loop {
+            match next_renderer_event(event_rx).await {
+                Some(RendererToBrowser::DevToolsEvalResult { result }) => return result,
+                Some(RendererToBrowser::ConsoleLines { lines }) => {
+                    for (_, text) in lines {
+                        console.push(text);
+                    }
+                }
+                Some(_) => continue,
+                None => return "<no result: worker went quiet>".to_string(),
+            }
+        }
+    }
+
     /// Send one wheel event at page coordinates (Stage 8 Rec 9):
     /// a `Began` pixel-mode wheel, as the shell synthesises for a
     /// first wheel after idle.
@@ -13454,6 +13483,195 @@ mod tests {
         }
     }
 
+    /// Record 94 item 1 — the child-process leg: drive a REAL
+    /// renderer child process through `run_renderer_bridge`
+    /// with the shell's typed-navigation commands
+    /// (`CommitNavigation`), answering document asks from the
+    /// route table, and log the full DidCommit/TitleChanged
+    /// sequence for Google -> Facebook -> Reload. The
+    /// in-process, channel-transport, and multi-tab probes all
+    /// pass; the child process + socket transport is the one
+    /// leg no probe had ever driven a title through. Skipped
+    /// when the pluto-browser binary is not built.
+    #[tokio::test]
+    async fn record94_title_via_child_process() {
+        let exe = match std::env::current_exe() {
+            Ok(path) => path
+                .parent()
+                .and_then(|deps| deps.parent())
+                .map(|debug| debug.join("pluto-browser"))
+                .filter(|p| p.exists()),
+            Err(_) => None,
+        };
+        let Some(exe) = exe else {
+            eprintln!("[pluto] skipping record94 child probe: pluto-browser binary not built");
+            return;
+        };
+        let _home = worker_home();
+        let google = "<!doctype html><html><head><title>Google</title></head><body><p>google</p></body></html>";
+        let facebook = "<!doctype html><html><head><title>Facebook</title></head><body><p>facebook</p></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                google.as_bytes().to_vec(),
+            ),
+            (
+                "/fb".to_string(),
+                "text/html".to_string(),
+                facebook.as_bytes().to_vec(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes_routes(listener, routes.clone()));
+        let (cmd_tx, cmd_rx) = pluto_ipc::command_channel();
+        let (out_tx, mut out_rx) = mpsc::channel::<crate::Message>(100);
+        let bridge = tokio::spawn(async move {
+            run_renderer_bridge(0, &exe, cmd_rx, out_tx, false).await
+        });
+        let nav = |url: String| BrowserToRenderer::CommitNavigation {
+            url,
+            state_json: None,
+            traversal: false,
+            scroll: (0.0, 0.0),
+        };
+        // Answer document asks from the route table (the
+        // broker's job on-box); anything else fails the fetch.
+        let answer_tx = cmd_tx.clone();
+        let answer_routes = std::sync::Arc::clone(&routes);
+        let answer = move |request: &pluto_ipc::ResourceRequest| {
+            let path = request
+                .url
+                .split("://")
+                .nth(1)
+                .unwrap_or("")
+                .split('/')
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("/");
+            let path = format!("/{path}");
+            match answer_routes.iter().find(|(p, _, _)| *p == path) {
+                Some((_, ct, body)) => {
+                    let _ = answer_tx.send(BrowserToRenderer::ResourceEvent(
+                        pluto_ipc::ResourceEvent::ResponseHeaders {
+                            request_id: request.request_id,
+                            status: 200,
+                            url: request.url.clone(),
+                            headers: vec![("content-type".to_string(), ct.clone())],
+                            content_length: Some(body.len() as u64),
+                        },
+                    ));
+                    let _ = answer_tx.send(BrowserToRenderer::ResourceEvent(
+                        pluto_ipc::ResourceEvent::BodyChunk {
+                            request_id: request.request_id,
+                            bytes: body.clone(),
+                        },
+                    ));
+                    let _ = answer_tx.send(BrowserToRenderer::ResourceEvent(
+                        pluto_ipc::ResourceEvent::Done {
+                            request_id: request.request_id,
+                        },
+                    ));
+                }
+                None => {
+                    let _ = answer_tx.send(BrowserToRenderer::ResourceEvent(
+                        pluto_ipc::ResourceEvent::Error {
+                            request_id: request.request_id,
+                            code: "not_found".to_string(),
+                            reason: "probe has no such route".to_string(),
+                        },
+                    ));
+                }
+            }
+        };
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        cmd_tx
+            .send(nav(format!("{base}/")))
+            .expect("first navigation sends");
+        let mut saw_google = false;
+        let mut saw_facebook = false;
+        let mut saw_google_again = false;
+        let mut reloaded = false;
+        let mut saw_facebook_after_reload = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            let msg = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                out_rx.recv(),
+            )
+            .await;
+            let Ok(Ok(crate::Message::RendererEvent(_, event))) = msg else {
+                continue;
+            };
+            match event {
+                RendererToBrowser::DidCommit { url, epoch, .. } => {
+                    eprintln!("[probe94-child] DidCommit epoch={epoch} url={url}");
+                }
+                RendererToBrowser::TitleChanged { title, epoch } => {
+                    eprintln!("[probe94-child] TitleChanged epoch={epoch} title={title:?}");
+                    if title == "Google" && saw_facebook {
+                        saw_google_again = true;
+                    }
+                    if title == "Google" && !saw_google {
+                        saw_google = true;
+                        cmd_tx
+                            .send(nav(format!("{base}/fb")))
+                            .expect("second navigation sends");
+                    } else if title == "Facebook" && !saw_facebook {
+                        // First Facebook title (epoch 2): send the
+                        // Reload now — the reload's own title
+                        // (epoch 3) is what ends the probe. (An
+                        // earlier draft waited for a second
+                        // Facebook title before sending the reload,
+                        // which deadlocked: nothing re-titles
+                        // Facebook until the reload commits.)
+                        saw_facebook = true;
+                        reloaded = true;
+                        cmd_tx
+                            .send(nav(format!("{base}/fb")))
+                            .expect("reload sends");
+                    } else if title == "Facebook" && epoch > 2 {
+                        saw_facebook_after_reload = true;
+                        break;
+                    }
+                }
+                RendererToBrowser::RequestResource(request) => {
+                    answer(&request);
+                }
+                RendererToBrowser::RendererCrashed { reason } => {
+                    eprintln!("[probe94-child] RendererCrashed reason={reason}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        eprintln!(
+            "[probe94-child] saw_google={saw_google} saw_facebook={saw_facebook} saw_google_again={saw_google_again} reloaded={reloaded} saw_facebook_after_reload={saw_facebook_after_reload}"
+        );
+        assert!(saw_google, "the child never titled the Google page");
+        assert!(saw_facebook, "the child never titled the Facebook page");
+        assert!(
+            !saw_google_again,
+            "Google re-emitted after the Facebook title landed"
+        );
+        assert!(reloaded, "the Reload commit was never sent");
+        assert!(
+            saw_facebook_after_reload,
+            "the Reload commit never re-titled Facebook"
+        );
+        let _ = cmd_tx.send(BrowserToRenderer::Shutdown);
+        // The bridge only exits when the command channel closes
+        // — and the `answer` closure holds a clone of the sender,
+        // so it must be dropped too, or the bridge waits forever.
+        drop(answer);
+        drop(cmd_tx);
+        tokio::time::timeout(std::time::Duration::from_secs(10), bridge)
+            .await
+            .expect("bridge exits after Shutdown")
+            .expect("bridge task joins");
+    }
+
     // M6 Phase 3 (Rec 12): `@font-face` source parsing — the first
     // `url(...)` wins, `local(...)` is never fetched, empty urls
     // are skipped.
@@ -13999,6 +14217,172 @@ mod tests {
             Some("Facebook"),
             "the last title the worker sends is Facebook, got {titles:?}"
         );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 95 diagnostic probe (ignored in the gate): drive the
+    /// real google.com homepage bytes Google serves to Pluto's UA
+    /// through the worker and capture what the page throws, what
+    /// the search box is, and whether typing + Enter submits it.
+    /// The served page is the legacy fallback: no textarea, no
+    /// external script bundles, plain `<input name="q">` in
+    /// `<form action="/search">` — see
+    /// `pluto-archives/round95/google-pluto-ua.html` (89,043 B,
+    /// vs 219,416 B for the same URL with a Chrome UA).
+    #[tokio::test]
+    #[ignore]
+    async fn record95_google_fallback_probe() {
+        let dir = std::env::var("PLUTO_RECORD95_DIR")
+            .unwrap_or_else(|_| "../../../pluto-archives/round95".to_string());
+        let google = std::fs::read(format!("{dir}/google-pluto-ua.html"))
+            .unwrap_or_else(|e| panic!("record95 probe needs {dir}/google-pluto-ua.html: {e}"));
+        let results = "<!doctype html><html><head><title>rust browser - Google Search</title></head><body><p>results</p></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), google),
+            (
+                "/search?q=rust+browser".to_string(),
+                "text/html".to_string(),
+                results.as_bytes().to_vec(),
+            ),
+            (
+                "/search?q=rust%20browser".to_string(),
+                "text/html".to_string(),
+                results.as_bytes().to_vec(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let base = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url: base,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+            })
+            .expect("worker takes the command");
+        // Phase 1: load — collect console lines (JS throws) for
+        // 25 s, plus commits / titles / submit counts.
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        let mut console: Vec<String> = vec![];
+        let mut commits = 0;
+        let mut submits = 0;
+        while std::time::Instant::now() < deadline {
+            match next_renderer_event(&mut event_rx).await {
+                Some(RendererToBrowser::DidCommit { url, epoch, .. }) => {
+                    eprintln!("[probe] DidCommit epoch={epoch} url={url}");
+                    commits += 1;
+                }
+                Some(RendererToBrowser::TitleChanged { title, epoch }) => {
+                    eprintln!("[probe] TitleChanged epoch={epoch} title={title:?}");
+                }
+                Some(RendererToBrowser::SubmitDisplayList { epoch, .. }) => {
+                    submits += 1;
+                    eprintln!("[probe] submit epoch={epoch}");
+                }
+                Some(RendererToBrowser::ConsoleLines { lines }) => {
+                    for (level, text) in lines {
+                        eprintln!("[probe] console {level}: {text}");
+                        console.push(text);
+                    }
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        eprintln!("[probe] load phase: commits={commits} submits={submits} console_lines={}", console.len());
+        // Phase 2: realm diagnostics via the DevTools REPL path.
+        let checks = [
+            "typeof indexedDB",
+            "typeof requestIdleCallback",
+            "typeof MutationObserver",
+            "typeof ResizeObserver",
+            "typeof AbortController",
+            "typeof queueMicrotask",
+            "document.querySelectorAll('textarea').length",
+            "document.querySelectorAll('input[name=q]').length",
+            "document.querySelector('input[name=q]') ? document.querySelector('input[name=q]').tagName + '/' + document.querySelector('input[name=q]').type : 'missing'",
+            "document.forms.length",
+            "document.forms[0] ? document.forms[0].action : 'no form'",
+        ];
+        for source in checks {
+            let result = record95_eval(&cmd_tx, &mut event_rx, &mut console, source).await;
+            eprintln!("[probe] eval {source} => {result}");
+        }
+        // Phase 3: type into the fallback search box and submit.
+        // Focus via eval (the box's page coordinates are not known
+        // to the probe), then send real Key events and Enter, and
+        // watch for a navigation to /search.
+        let focused = record95_eval(
+            &cmd_tx,
+            &mut event_rx,
+            &mut console,
+            "var q = document.querySelector('input[name=q]'); if (q) { q.focus(); 'focused:' + (document.activeElement === q); } else { 'no q input'; }",
+        )
+        .await;
+        eprintln!("[probe] focus => {focused}");
+        // The JS focus() queues a pending-focus request the worker
+        // drains on its next tick — wait a second so `state.focused`
+        // is set before the keys arrive (typing immediately after
+        // the eval would race the drain and prove nothing).
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let no_modifiers = pluto_ipc::Modifiers::default();
+        for ch in "rust browser".chars() {
+            let code = match ch {
+                ' ' => "Space".to_string(),
+                c => format!("Key{}", c.to_ascii_uppercase()),
+            };
+            send_key(&cmd_tx, &ch.to_string(), &code, no_modifiers);
+            send_key_release(&cmd_tx, &ch.to_string(), &code, no_modifiers);
+        }
+        let value_mid = record95_eval(
+            &cmd_tx,
+            &mut event_rx,
+            &mut console,
+            "var q = document.querySelector('input[name=q]'); q ? q.value : 'no q input'",
+        )
+        .await;
+        eprintln!("[probe] q value after typing (before Enter) => {value_mid:?}");
+        send_key(&cmd_tx, "Enter", "Enter", no_modifiers);
+        send_key_release(&cmd_tx, "Enter", "Enter", no_modifiers);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut searched = false;
+        while std::time::Instant::now() < deadline && !searched {
+            match next_renderer_event(&mut event_rx).await {
+                Some(RendererToBrowser::DidCommit { url, epoch, .. }) => {
+                    eprintln!("[probe] post-type DidCommit epoch={epoch} url={url}");
+                    if url.contains("/search?") {
+                        searched = true;
+                    }
+                }
+                Some(RendererToBrowser::ConsoleLines { lines }) => {
+                    for (level, text) in lines {
+                        eprintln!("[probe] console {level}: {text}");
+                        console.push(text);
+                    }
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        let value = record95_eval(
+            &cmd_tx,
+            &mut event_rx,
+            &mut console,
+            "var q = document.querySelector('input[name=q]'); q ? q.value : 'no q input'",
+        )
+        .await;
+        eprintln!("[probe] q value after typing => {value:?}");
+        eprintln!("[probe] search submitted: {searched}");
+        eprintln!("[probe] total console lines: {}", console.len());
+        for text in &console {
+            eprintln!("[probe] console-history: {text}");
+        }
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");
