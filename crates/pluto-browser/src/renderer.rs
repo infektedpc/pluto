@@ -128,8 +128,16 @@ fn worker_stream(tab_id: u64) -> impl cosmic::iced::futures::stream::Stream<Item
             .await;
         match std::env::current_exe() {
             Ok(exe) => {
-                run_renderer_bridge(tab_id, &exe, cmd_rx, output, inprocess_fallback_allowed())
-                    .await
+                run_renderer_bridge(
+                    tab_id,
+                    &exe,
+                    cmd_rx,
+                    output,
+                    inprocess_fallback_allowed(),
+                    watchdog_timeout(),
+                    &[],
+                )
+                .await
             }
             Err(e) => {
                 // Stage 13 Rec 12d: no executable to spawn and the
@@ -146,8 +154,16 @@ fn worker_stream(tab_id: u64) -> impl cosmic::iced::futures::stream::Stream<Item
                     );
                     run_worker(tab_id, cmd_rx, output).await;
                 } else {
-                    run_renderer_bridge(tab_id, std::path::Path::new(""), cmd_rx, output, allow)
-                        .await;
+                    run_renderer_bridge(
+                        tab_id,
+                        std::path::Path::new(""),
+                        cmd_rx,
+                        output,
+                        allow,
+                        watchdog_timeout(),
+                        &[],
+                    )
+                    .await;
                 }
             }
         }
@@ -172,23 +188,42 @@ fn worker_stream(tab_id: u64) -> impl cosmic::iced::futures::stream::Stream<Item
 /// the in-process fallback runs only with
 /// `PLUTO_ALLOW_INPROCESS_FALLBACK=1`, loudly logged, never
 /// silent).
+/// `watchdog` is the silence budget passed explicitly by the
+/// caller — production passes `watchdog_timeout()` (the
+/// `PLUTO_WATCHDOG_SECS` override, read once where the env is
+/// stable); tests pass an explicit value. It is NEVER read from
+/// process env inside the bridge: a parallel test mutating the
+/// env var would shrink another bridge's budget mid-flight
+/// (record 111: `bridge_watchdog_kills_hung_renderer` used to
+/// set `PLUTO_WATCHDOG_SECS=2` process-wide, and the record 94
+/// child probe's bridge picked it up — 0-for-4 in CI, killed
+/// after 2 s before the child could send anything).
+///
+/// `child_env` is likewise passed explicitly and set on the
+/// spawned child only (via `spawn_with_env`): the hang hook
+/// used to ride process env too, so a parallel test's child
+/// could inherit it and hang. Production passes `&[]`.
 async fn run_renderer_bridge(
     tab_id: u64,
     exe: &std::path::Path,
     mut commands: CommandReceiver,
     mut output: mpsc::Sender<crate::Message>,
     allow_inprocess_fallback: bool,
+    watchdog: Option<Duration>,
+    child_env: &[(&str, &str)],
 ) {
     // Stage 13 Rec 12b: the watchdog — the last instant any
     // event (heartbeat or otherwise) arrived from the renderer.
-    let timeout = watchdog_timeout();
+    let timeout = watchdog;
     let mut last_progress = tokio::time::Instant::now();
     let mut watchdog_tick = tokio::time::interval(Duration::from_secs(1));
     // Consume the immediate first tick: the first real check is
     // one second in.
     watchdog_tick.tick().await;
     let mut renderer =
-        match crate::renderer_process::RendererProcess::spawn(exe, tab_id).await {
+        match crate::renderer_process::RendererProcess::spawn_with_env(exe, child_env, tab_id)
+            .await
+        {
             Ok(renderer) => Some(renderer),
             Err(e) => {
                 eprintln!("[pluto] renderer process spawn failed ({e})");
@@ -252,7 +287,11 @@ async fn run_renderer_bridge(
                 } else if matches!(cmd, BrowserToRenderer::CommitNavigation { .. }) {
                     // No renderer alive: a navigation revives it —
                     // a fresh child for a fresh page.
-                    match crate::renderer_process::RendererProcess::spawn(exe, tab_id).await {
+                    match crate::renderer_process::RendererProcess::spawn_with_env(
+                        exe, child_env, tab_id,
+                    )
+                    .await
+                    {
                         Ok(mut fresh) => {
                             if fresh.send(&cmd).await.is_err() {
                                 report_renderer_crash(
@@ -8739,6 +8778,8 @@ mod tests {
             cmd_rx,
             output_tx,
             false,
+            Some(Duration::from_secs(WATCHDOG_SECS_DEFAULT)),
+            &[],
         ));
         let event = tokio::time::timeout(Duration::from_secs(20), next_event(&mut output_rx))
             .await
@@ -8795,6 +8836,8 @@ mod tests {
             cmd_rx,
             output_tx,
             true,
+            Some(Duration::from_secs(WATCHDOG_SECS_DEFAULT)),
+            &[],
         ));
         cmd_tx
             .send(BrowserToRenderer::CommitNavigation {
@@ -14040,12 +14083,17 @@ mod tests {
 
 
     /// Stage 13 Rec 12b: the bridge watchdog kills a hung renderer.
-    /// The child hangs after its handshake (`PLUTO_TEST_RENDERER_HANG`),
-    /// so it never sends a heartbeat or any event; with
-    /// `PLUTO_WATCHDOG_SECS=2` the bridge must report a watchdog
+    /// The child hangs after its handshake (the hang hook, set on
+    /// the child only), so it never sends a heartbeat or any event;
+    /// with a 2 s watchdog budget the bridge must report a watchdog
     /// crash within a few seconds instead of waiting forever.
-    /// The env vars are set on this test process (the child inherits
-    /// them) and removed afterwards; no other test reads them.
+    /// Record 111: the budget and the hang hook are passed
+    /// explicitly — never via process env. The old code set
+    /// `PLUTO_WATCHDOG_SECS=2` and `PLUTO_TEST_RENDERER_HANG=1`
+    /// on the test process, and a parallel test's bridge read
+    /// the 2 s budget (or its child inherited the hang hook):
+    /// the record 94 child probe went 0-for-4 in CI, killed
+    /// after 2 s before its child could send anything.
     #[tokio::test]
     async fn bridge_watchdog_kills_hung_renderer() {
         // The child binary: the test executable lives in
@@ -14064,16 +14112,19 @@ mod tests {
             eprintln!("[pluto] skipping watchdog test: pluto-browser binary not built");
             return;
         };
-        // SAFETY: single-threaded test setup — no other thread
-        // reads these vars while this test runs.
-        unsafe {
-            std::env::set_var(crate::renderer_process::TEST_HANG_ENV, "1");
-            std::env::set_var(WATCHDOG_ENV, "2");
-        }
         let (cmd_tx, cmd_rx) = pluto_ipc::command_channel();
         let (out_tx, mut out_rx) = mpsc::channel::<crate::Message>(100);
         let bridge = tokio::spawn(async move {
-            run_renderer_bridge(77, &exe, cmd_rx, out_tx, false).await
+            run_renderer_bridge(
+                77,
+                &exe,
+                cmd_rx,
+                out_tx,
+                false,
+                Some(Duration::from_secs(2)),
+                &[(crate::renderer_process::TEST_HANG_ENV, "1")],
+            )
+            .await
         });
         let crashed = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -14101,10 +14152,6 @@ mod tests {
             .await
             .expect("bridge exits after the command channel closes")
             .expect("bridge task joins");
-        unsafe {
-            std::env::remove_var(crate::renderer_process::TEST_HANG_ENV);
-            std::env::remove_var(WATCHDOG_ENV);
-        }
     }
 
     /// Record 94 item 1 — the child-process leg: drive a REAL
@@ -14152,7 +14199,20 @@ mod tests {
         let (cmd_tx, cmd_rx) = pluto_ipc::command_channel();
         let (out_tx, mut out_rx) = mpsc::channel::<crate::Message>(100);
         let bridge = tokio::spawn(async move {
-            run_renderer_bridge(0, &exe, cmd_rx, out_tx, false).await
+            // Record 111: the watchdog budget is the production
+            // default, passed explicitly — never read from process
+            // env, where a parallel test could shrink it (the old
+            // code went 0-for-4 in CI on a leaked 2 s budget).
+            run_renderer_bridge(
+                0,
+                &exe,
+                cmd_rx,
+                out_tx,
+                false,
+                Some(Duration::from_secs(WATCHDOG_SECS_DEFAULT)),
+                &[],
+            )
+            .await
         });
         let nav = |url: String| BrowserToRenderer::CommitNavigation {
             url,
