@@ -62,6 +62,7 @@
 //! hand-written per interface; a generator would replace them when
 //! the binding surface grows (forms, storage, workers).
 
+pub mod blob;
 pub mod dom;
 pub mod events;
 pub mod eventsource;
@@ -74,6 +75,7 @@ pub mod permissions;
 pub mod storage;
 pub mod streams;
 pub mod websocket;
+pub mod xhr;
 #[cfg(test)]
 pub mod test_host;
 #[cfg(test)]
@@ -259,6 +261,21 @@ pub struct BindingState {
     /// `make_response`; read by the `url` / `redirected` accessors
     /// and by `Response.clone()`).
     pub response_urls: HashMap<u64, (String, bool)>,
+    /// Next `Blob` id (record 102).
+    pub next_blob_id: u64,
+    /// `Blob` data, by id (bytes + MIME type). The JS object
+    /// holds only the id (see `blob.rs`).
+    pub blobs: HashMap<u64, blob::BlobData>,
+    /// Next `blob:` URL serial (record 102).
+    pub next_blob_url_id: u64,
+    /// `blob:` URL → `Blob` id, for `URL.createObjectURL` /
+    /// `revokeObjectURL`. No fetch support yet — the mapping is
+    /// the bookkeeping; `fetch(blob:…)` is a follow-up.
+    pub blob_urls: HashMap<String, u64>,
+    /// Next posted-message id (record 102, `window.postMessage`):
+    /// the cloned payload waits in the `postedMessages` registry
+    /// map until the async dispatch runs.
+    pub next_posted_message_id: u64,
     /// `Image()` / `<img>` load state, by node key: whether the
     /// current `src` has loaded, and its intrinsic size.
     pub image_states: HashMap<DomKey, dom::ImageLoadState>,
@@ -360,6 +377,21 @@ pub struct BindingState {
     /// The SSE parser per `EventSource` id (Stage 16 Phase 3, Rec
     /// 12): line buffer + the in-progress event fields.
     pub sse_parsers: HashMap<u64, eventsource::SseParser>,
+    /// Next `XMLHttpRequest` id (Record 101).
+    pub next_xhr_id: u64,
+    /// `XMLHttpRequest` state, by id: readyState / method / url /
+    /// headers / status / accumulated body — the JS object holds
+    /// only the id, like `Response`.
+    pub xhr_states: HashMap<u64, xhr::XhrState>,
+    /// Stream-fetch id → `XMLHttpRequest` id (Record 101): the
+    /// stream-event router checks this after `EventSource` — an
+    /// XHR fetch feeds the XHR state machine, anything else feeds
+    /// a `fetch()` response stream.
+    pub xhr_fetches: HashMap<u64, u64>,
+    /// The tab's timer wheel (Record 101): `XMLHttpRequest`
+    /// timeouts schedule on it and cancel from it. Set by
+    /// `install_xhr`; `None` until then.
+    pub loop_state: Option<Rc<RefCell<LoopState>>>,
 }
 
 impl BindingState {
@@ -399,6 +431,11 @@ impl BindingState {
             next_url_id: 1,
             url_entries: HashMap::new(),
             response_urls: HashMap::new(),
+            next_blob_id: 1,
+            blobs: HashMap::new(),
+            next_blob_url_id: 1,
+            blob_urls: HashMap::new(),
+            next_posted_message_id: 1,
             image_states: HashMap::new(),
             media_states: HashMap::new(),
             next_animation_id: 1,
@@ -423,6 +460,10 @@ impl BindingState {
             event_sources: HashMap::new(),
             event_source_fetches: HashMap::new(),
             sse_parsers: HashMap::new(),
+            next_xhr_id: 1,
+            xhr_states: HashMap::new(),
+            xhr_fetches: HashMap::new(),
+            loop_state: None,
         }
     }
 }
@@ -524,6 +565,14 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         // Stage 16 Phase 3 (Rec 12): live `EventSource` objects,
         // by id — reconnect and `close()` look the object up here.
         "eventSources",
+        // Record 101: live `XMLHttpRequest` objects, by XHR id —
+        // `resolve_xhr_stream_event` / `fire_xhr_timeout` look the
+        // object up here (same shape as `webSockets` above).
+        "xmlHttpRequests",
+        // Record 102: cloned `window.postMessage` payloads, by
+        // posted-message id — the clone waits here until the
+        // async dispatch task runs `__pluto_dispatch_posted`.
+        "postedMessages",
         // Stage 16 Phase 3 (Rec 11/12): standalone `EventTarget`
         // objects (`WebSocket` / `EventSource` — no `DomKey`), by
         // registry id, so dispatch can find them; and the `on*`
@@ -852,11 +901,14 @@ fn install_bindings_in<'js>(
     // The registry first: everything else stores into it.
     let _ = registry(&ctx).map_err(|e| format!("install registry: {e}"))?;
     events::install_events(&ctx, bindings).map_err(|e| format!("install events: {e}"))?;
+    blob::install_blob(&ctx, bindings).map_err(|e| format!("install Blob: {e}"))?;
     dom::install_prototypes(&ctx, bindings).map_err(|e| format!("install prototypes: {e}"))?;
     dom::install_dom_constructors(&ctx).map_err(|e| format!("install DOM constructors: {e}"))?;
     dom::install_window(&ctx, bindings).map_err(|e| format!("install window: {e}"))?;
     dom::install_console(&ctx, bindings).map_err(|e| format!("install console: {e}"))?;
     dom::install_url(&ctx, bindings).map_err(|e| format!("install URL: {e}"))?;
+    dom::install_clone_helpers(&ctx, bindings)
+        .map_err(|e| format!("install structuredClone: {e}"))?;
     dom::install_dataset_helpers(&ctx, bindings)
         .map_err(|e| format!("install dataset helpers: {e}"))?;
     fetch::install_fetch(&ctx, state, bindings, fetch_tx, stream_tx.clone())
@@ -865,8 +917,10 @@ fn install_bindings_in<'js>(
     history::install_history(&ctx, bindings).map_err(|e| format!("install history: {e}"))?;
     websocket::install_websocket(&ctx, bindings, ws_tx)
         .map_err(|e| format!("install websocket: {e}"))?;
-    eventsource::install_event_source(&ctx, bindings, stream_tx)
+    eventsource::install_event_source(&ctx, bindings, stream_tx.clone())
         .map_err(|e| format!("install eventsource: {e}"))?;
+    xhr::install_xhr(&ctx, state, bindings, stream_tx)
+        .map_err(|e| format!("install xhr: {e}"))?;
     forms::install_form_data(&ctx, bindings).map_err(|e| format!("install FormData: {e}"))?;
     storage::install_storage(&ctx, bindings).map_err(|e| format!("install storage: {e}"))?;
     permissions::install_permissions(&ctx, bindings).map_err(|e| format!("install permissions: {e}"))?;

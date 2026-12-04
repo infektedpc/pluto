@@ -4665,6 +4665,7 @@ dependencies = [
 name = "pluto-html"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "slotmap",
  "thiserror 2.0.21",
  "url",
@@ -4690,10 +4691,12 @@ dependencies = [
 name = "pluto-js"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "pluto-css",
  "pluto-html",
  "pluto-ipc",
  "pluto-media",
+ "pluto-net",
  "pluto-paint",
  "regex",
  "rquickjs",

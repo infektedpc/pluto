@@ -104,11 +104,11 @@
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Weight};
 use pluto_css::{
-    Affine, AnPlusB, Animation, AnimationDirection, AttrOp, Border, BorderRadius,
-    BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, Combinator, Easing, FillMode, Gradient,
-    IterationCount, Keyframes, Origin, PlayState, PseudoClass, PseudoElement, ResolvedCorners,
-    Rule, Selector, SimpleSelector, Stylesheet, SupportsCondition, TransformList, TransformListExt,
-    Transition, Value, parse_value,
+    Affine, AnPlusB, Animation, AnimationDirection, AttrOp, Border, BorderRadius, BorderStyle,
+    BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, ClipPath, Combinator, CssLength, Easing,
+    FillMode, Gradient, IterationCount, Keyframes, Origin, PlayState, PseudoClass, PseudoElement,
+    ResolvedCorners, Rule, Selector, SimpleSelector, Stylesheet, SupportsCondition, TransformList,
+    TransformListExt, Transition, Value, parse_value,
 };
 use pluto_html::{Dom, NodeId as DomId};
 use rayon::prelude::*;
@@ -220,6 +220,22 @@ pub struct LeafText {
     /// wraps to a second line. `false` for textareas (multi-line)
     /// and ordinary text.
     pub single_line: bool,
+    /// `line-clamp` in lines at leaf-build time (record 99),
+    /// or `None` when unset — copied from the leaf's computed
+    /// style ONLY when the overflow is non-visible, which is
+    /// when the clamp takes effect. `measure_text` clamps the
+    /// leaf's height to it and `shape_leaf` truncates the spans
+    /// to it. `None` for form controls, markers and alt text.
+    pub line_clamp: Option<u32>,
+    /// `letter-spacing` in px at leaf-build time (record 97) —
+    /// the shaper applies it per glyph, so measure and paint
+    /// agree. Copied from the leaf's computed style; kept on
+    /// the leaf (not re-read from the style) so
+    /// `preshape_leaves` and the paint path use the same value.
+    pub letter_spacing: f32,
+    /// `word-spacing` in px at leaf-build time (record 97) —
+    /// folded into the shaped `space_width`.
+    pub word_spacing: f32,
 }
 
 /// One inline replaced element recorded as a token in a text
@@ -267,6 +283,14 @@ pub enum Dim {
     Vh(f32),
     /// Fraction of the viewport width — a *used* value.
     Vw(f32),
+    /// Intrinsic sizing (record 99): the longest word
+    /// (`min-content`), the longest line (`max-content`), or the
+    /// smaller of the two clamped by the available space
+    /// (`fit-content`). Mapped to Taffy's `Dimension`
+    /// constructors in `to_taffy_style`.
+    MinContent,
+    MaxContent,
+    FitContent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -304,6 +328,9 @@ impl Dim {
             Dim::Pct(f) => format!("{}%", fmt_num(f * 100.0)),
             Dim::Vh(f) => format!("{}vh", fmt_num(f * 100.0)),
             Dim::Vw(f) => format!("{}vw", fmt_num(f * 100.0)),
+            Dim::MinContent => "min-content".to_string(),
+            Dim::MaxContent => "max-content".to_string(),
+            Dim::FitContent => "fit-content".to_string(),
         }
     }
 }
@@ -372,6 +399,45 @@ pub enum OverflowWrap {
     Normal,
     BreakWord,
     Anywhere,
+}
+
+/// `visibility` (initial `visible`, INHERITED — deliberately NOT
+/// reset in `reset_non_inherited`): `hidden` paints nothing for
+/// the box or its subtree but keeps its layout space; a
+/// descendant with `visible` paints again. `collapse` behaves
+/// like `hidden` here (the table row/column collapsing is not
+/// modelled). Record 99 — Facebook uses it 105 times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Visible,
+    Hidden,
+    Collapse,
+}
+
+/// `text-overflow` (initial `clip`, not inherited): what a block
+/// container does with inline content that overflows it when the
+/// overflow is not visible — `clip` cuts it, `ellipsis` truncates
+/// the last line with `…`. Record 99 — Facebook's search field
+/// and Wikipedia's infobox cells use `ellipsis` (7 uses in the
+/// sampled bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextOverflow {
+    #[default]
+    Clip,
+    Ellipsis,
+}
+
+/// `object-fit` (initial `fill`, not inherited): how a replaced
+/// element's content (`<img>`, `<video>` poster/frame) is sized
+/// inside its content box. Record 99 — Facebook uses `cover` /
+/// `contain` on its images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectFit {
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
 }
 
 /// `break-inside` (initial `auto`, not inherited): whether a box
@@ -478,6 +544,18 @@ pub enum WhiteSpace {
 /// resolve against this: LTR inline-start is left, RTL it is
 /// right; block-start is always top (horizontal writing modes
 /// only — Pluto has no `writing-mode` support).
+/// `text-transform` keyword (record 97). `None` is the initial
+/// value; `Capitalize` uppercases the first cased character of
+/// each word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextTransform {
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+/// `direction` (initial `ltr`, INHERITED).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Ltr,
@@ -625,6 +703,34 @@ pub struct ComputedStyle {
     /// label hides behind `text-indent: -9999px`; without it the
     /// word "Search" painted inside the 22px icon box.
     pub text_indent: Option<Dim>,
+    /// `letter-spacing` in px (initial `normal` = 0, INHERITED —
+    /// deliberately NOT reset in `reset_non_inherited`): extra
+    /// space after each glyph. Record 97 — Facebook uses it 180
+    /// times, Apple 460; the shaper (cosmic-text `Attrs`)
+    /// applies it, so measure and paint agree.
+    pub letter_spacing: f32,
+    /// `word-spacing` in px (initial `normal` = 0, INHERITED —
+    /// deliberately NOT reset in `reset_non_inherited`): extra
+    /// space between words (negative is legal — Wikipedia's
+    /// search fieldset uses `word-spacing: -4px` to pull its
+    /// inline children together). Folded into the shaped
+    /// `space_width`, so wrap and paint agree.
+    pub word_spacing: f32,
+    /// `text-transform` (initial `none`, INHERITED — deliberately
+    /// NOT reset in `reset_non_inherited`): case-mapping applied
+    /// to the text as laid out (the DOM text is untouched).
+    /// Record 97 — Facebook uses `lowercase` on its
+    /// all-caps labels.
+    pub text_transform: TextTransform,
+    /// `visibility` (initial `visible`, INHERITED — deliberately
+    /// NOT reset in `reset_non_inherited`): `hidden` / `collapse`
+    /// paint nothing for the box or its subtree (a descendant
+    /// with `visible` paints again) but keep the layout space.
+    /// Record 99.
+    pub visibility: Visibility,
+    /// `text-overflow` (initial `clip`, not inherited — reset in
+    /// `reset_non_inherited`). Record 99.
+    pub text_overflow: TextOverflow,
     /// `vertical-align` (initial `baseline`, not inherited): how
     /// an inline-level box sits on its line. Drives the line-box
     /// model's atomic placement.
@@ -635,6 +741,14 @@ pub struct ComputedStyle {
     /// `column-count` (initial `auto` = `None`, not inherited):
     /// the number of columns; `None` means no count constraint.
     pub column_count: Option<u16>,
+    /// `line-clamp` (initial `none`, not inherited — reset in
+    /// `reset_non_inherited`): the maximum number of lines a block
+    /// container shows before truncating with `…` (Chrome adds
+    /// the ellipsis on the last line). Only takes effect with a
+    /// non-visible overflow — the leaf records it only then (see
+    /// the text-leaf construction). Record 99 — Facebook's feed
+    /// cards and Wikipedia's infoboxes clamp to 2–3 lines.
+    pub line_clamp: Option<u32>,
     /// `column-width` (initial `auto` = `None`, not inherited):
     /// the optimal column width; the used count derives from it
     /// when `column-count` is `auto`.
@@ -669,6 +783,20 @@ pub struct ComputedStyle {
     /// `border-radius` corners in px (percentages resolve against the
     /// box at paint time, so they are kept as `CssLength` here).
     pub border_radius: Option<BorderRadius>,
+    /// `clip-path` (initial `none` = `None`, not inherited):
+    /// `inset()` clips the element's own box (and its descendants)
+    /// to the inset rect at layout time; `round` radii ride the
+    /// clip as `clip_radii`. Record 99.
+    pub clip_path: Option<ClipPath>,
+    /// `object-fit` (initial `fill`, not inherited): how a
+    /// replaced element's content is sized inside its content
+    /// box. Record 99.
+    pub object_fit: ObjectFit,
+    /// `object-position` (initial `50% 50%`, not inherited): where
+    /// the content sits inside the content box when it does not
+    /// fill it — same axes as `background-position`, but centred
+    /// by default. Record 99.
+    pub object_position: (BackgroundPosition, BackgroundPosition),
     /// `border` (per-side widths, one style, one color — see
     /// `pluto_css::Border`): paints the ring, and taffy counts
     /// the widths in the box (see `to_taffy_style`).
@@ -813,9 +941,15 @@ impl ComputedStyle {
             white_space: WhiteSpace::Normal,
             direction: Direction::Ltr,
             text_indent: None,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            text_transform: TextTransform::None,
+            visibility: Visibility::Visible,
+            text_overflow: TextOverflow::Clip,
             vertical_align: VerticalAlign::Baseline,
             overflow_wrap: OverflowWrap::Normal,
             column_count: None,
+            line_clamp: None,
             column_width: None,
             column_gap: None,
             break_inside: BreakInside::Auto,
@@ -829,6 +963,9 @@ impl ComputedStyle {
             position: PositionKind::Static,
             box_sizing: BoxSizingKind::ContentBox,
             border_radius: None,
+            clip_path: None,
+            object_fit: ObjectFit::Fill,
+            object_position: (BackgroundPosition::Center, BackgroundPosition::Center),
             border: Border::none(),
             box_shadow: Vec::new(),
             flex_direction: FlexDirection::Row,
@@ -1079,6 +1216,26 @@ impl ComputedStyle {
             .to_string(),
         );
         add(
+            "visibility",
+            match self.visibility {
+                Visibility::Visible => "visible",
+                Visibility::Hidden => "hidden",
+                Visibility::Collapse => "collapse",
+            }
+            .to_string(),
+        );
+        add(
+            "text-overflow",
+            match self.text_overflow {
+                TextOverflow::Clip => "clip",
+                TextOverflow::Ellipsis => "ellipsis",
+            }
+            .to_string(),
+        );
+        if let Some(n) = self.line_clamp {
+            add("line-clamp", n.to_string());
+        }
+        add(
             "overflow-wrap",
             match self.overflow_wrap {
                 OverflowWrap::Normal => "normal",
@@ -1149,6 +1306,72 @@ impl ComputedStyle {
                 ),
             );
         }
+        if let Some(ClipPath::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            round,
+        }) = &self.clip_path
+        {
+            let mut v = format!("inset({top} {right} {bottom} {left}");
+            if let Some(round) = round {
+                v.push_str(&format!(
+                    " round {} {} {} {}",
+                    round.top_left, round.top_right, round.bottom_right, round.bottom_left
+                ));
+            }
+            v.push(')');
+            add("clip-path", v);
+        }
+        add(
+            "object-fit",
+            match self.object_fit {
+                ObjectFit::Fill => "fill",
+                ObjectFit::Contain => "contain",
+                ObjectFit::Cover => "cover",
+                ObjectFit::None => "none",
+                ObjectFit::ScaleDown => "scale-down",
+            }
+            .to_string(),
+        );
+        {
+            let pos = |p: BackgroundPosition| match p {
+                BackgroundPosition::Start => "0%".to_string(),
+                BackgroundPosition::Center => "50%".to_string(),
+                BackgroundPosition::End => "100%".to_string(),
+                BackgroundPosition::Length(d) => d.to_css(),
+            };
+            add(
+                "object-position",
+                format!(
+                    "{} {}",
+                    pos(self.object_position.0),
+                    pos(self.object_position.1)
+                ),
+            );
+        }
+        // Record 97: the new text properties, so the DevTools
+        // matched-rules readout shows what the cascade actually
+        // produced.
+        add(
+            "letter-spacing",
+            format!("{}px", fmt_num(self.letter_spacing)),
+        );
+        add(
+            "word-spacing",
+            format!("{}px", fmt_num(self.word_spacing)),
+        );
+        add(
+            "text-transform",
+            match self.text_transform {
+                TextTransform::None => "none",
+                TextTransform::Uppercase => "uppercase",
+                TextTransform::Lowercase => "lowercase",
+                TextTransform::Capitalize => "capitalize",
+            }
+            .to_string(),
+        );
         if !self.box_shadow.is_empty() {
             let layers: Vec<String> = self
                 .box_shadow
@@ -1460,6 +1683,9 @@ impl TransformOrigin {
                 Dim::Pct(f) => f * size,
                 Dim::Vh(v) => v / 100.0 * viewport.1,
                 Dim::Vw(v) => v / 100.0 * viewport.0,
+                // Record 99: intrinsic keywords are meaningless
+                // for an origin length — resolve to 0.
+                Dim::MinContent | Dim::MaxContent | Dim::FitContent => 0.0,
             },
             OriginComponent::Percentage(p) => p / 100.0 * size,
             OriginComponent::Keyword(k) => match k {
@@ -2077,6 +2303,11 @@ pub struct LayoutBox {
     /// M3). The id is a plain `u32` — paint re-wraps it as
     /// `ResourceId`.
     pub image: Option<u32>,
+    /// Intrinsic size of the `<img>` / `<video>` content for this
+    /// box (`None` when there is no content or it has not arrived
+    /// yet), from the [`ImageMap`] — paint needs it for
+    /// `object-fit` (Record 99).
+    pub image_size: Option<(u32, u32)>,
     /// Background-image resource id for this box, plus the
     /// intrinsic size paint needs for `cover` / `contain` /
     /// `no-repeat` placement (Stage 11 Rec 3). `None` when the
@@ -2422,6 +2653,56 @@ pub struct TextSelection {
 struct HitDetail {
     dom: DomId,
     from_glyph: bool,
+}
+
+/// CSSOM layout metrics for one element (record 102): the border
+/// box plus the values `clientWidth` / `scrollWidth` / `offsetTop`
+/// and friends read. All values are CSS px in page coordinates,
+/// unrounded — the JS binding rounds the integer-valued ones, like
+/// `offsetWidth` already does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutMetrics {
+    /// Border-box origin, page coordinates.
+    pub x: f32,
+    /// Border-box origin, page coordinates.
+    pub y: f32,
+    /// Border-box size.
+    pub width: f32,
+    /// Border-box size.
+    pub height: f32,
+    /// Border widths, in CSS px (record 102: `scrollIntoView`
+    /// aligns to the padding origin, so it needs these).
+    pub border_top: f32,
+    pub border_left: f32,
+    pub border_right: f32,
+    pub border_bottom: f32,
+    /// Padding-box size (border box minus borders).
+    pub client_width: f32,
+    /// Padding-box size (border box minus borders).
+    pub client_height: f32,
+    /// Content width: max(client width, farthest descendant edge).
+    pub scroll_width: f32,
+    /// Content height: max(client height, farthest descendant edge).
+    pub scroll_height: f32,
+    /// Retained scroll offset (viewport scroll for `<html>`).
+    pub scroll_top: f32,
+    /// Retained scroll offset (viewport scroll for `<html>`).
+    pub scroll_left: f32,
+    /// Border-box origin relative to the offset parent's padding box.
+    pub offset_top: f32,
+    /// Border-box origin relative to the offset parent's padding box.
+    pub offset_left: f32,
+    /// Nearest positioned ancestor, `<body>` when none, `None` for
+    /// `<body>` / `<html>` / `position: fixed` / no parent found.
+    pub offset_parent: Option<DomId>,
+}
+
+/// Lowercase tag of a DOM node, or `None` for non-elements.
+fn tag_of(dom: &Dom, id: DomId) -> Option<&str> {
+    match &dom.get(id)?.kind {
+        pluto_html::NodeKind::Element { tag } => Some(tag.as_str()),
+        _ => None,
+    }
 }
 
 impl LayoutTree {
@@ -3180,6 +3461,9 @@ impl LayoutTree {
                     Dim::Vh(v) => Some(v / 100.0 * viewport.1),
                     Dim::Vw(v) => Some(v / 100.0 * viewport.0),
                     Dim::Pct(_) => None,
+                    // Record 99: an intrinsic height cannot feed
+                    // the balance — fall back to balancing.
+                    Dim::MinContent | Dim::MaxContent | Dim::FitContent => None,
                 })
                 .filter(|h| *h > 0.0)
             } else {
@@ -3768,7 +4052,10 @@ impl LayoutTree {
                 shaped: None,
                 control_width: None,
                 single_line: false,
+                line_clamp: None,
                 atomics: Vec::new(),
+                letter_spacing: bx.style.letter_spacing,
+                word_spacing: bx.style.word_spacing,
             });
             marker_box.glyphs = Vec::new();
             markers.push(marker_box);
@@ -3790,7 +4077,11 @@ impl LayoutTree {
             .expect("LayoutTree holds a FontSystem outside a full rebuild");
         for (bx, plan) in boxes.iter_mut().zip(plans.iter()) {
             if bx.text.is_some() {
-                bx.glyphs = shape_leaf(fs, bx, self.viewport, plan.as_ref());
+                // Record 99: `shape_leaf` takes `&mut` (ellipsis
+                // truncation) — compute the glyphs first, then
+                // assign, so the call does not borrow `bx` twice.
+                let glyphs = shape_leaf(fs, bx, self.viewport, plan.as_ref());
+                bx.glyphs = glyphs;
             }
         }
         // Multi-column fragmentation (multicol round): slice the
@@ -3840,6 +4131,24 @@ impl LayoutTree {
                         .get(a.dom)
                         .map(|ns| ns.computed.as_ref().clone())
                         .unwrap_or_else(|| bx.style.clone());
+                    // Record 99: the clone carries the parent's
+                    // resolved radii; an atomic with its own
+                    // `border-radius` resolves them against its
+                    // own box (a rounded `<img>` needs them for
+                    // its `object-fit: cover` clip).
+                    abox.radii = abox
+                        .style
+                        .border_radius
+                        .map(|br| {
+                            br.resolve(
+                                abox.width,
+                                abox.height,
+                                abox.style.font_size,
+                                self.root_font_size,
+                                self.viewport,
+                            )
+                        })
+                        .unwrap_or(ResolvedCorners::ZERO);
                     abox.svg_canvas = match a.kind {
                         AtomicKind::Img | AtomicKind::Audio => None,
                         AtomicKind::Svg => Some(SvgCanvasKind::Svg),
@@ -3851,6 +4160,21 @@ impl LayoutTree {
                         .by_node
                         .get(&a.dom)
                         .map(|i| i.resource);
+                    // Record 99: the atomic's intrinsic size, for
+                    // `object-fit` in paint — the clone above
+                    // carries the parent's (None), like `image`
+                    // it must come from the map.
+                    abox.image_size = self
+                        .images
+                        .by_node
+                        .get(&a.dom)
+                        .map(|i| (i.width, i.height))
+                        .or_else(|| {
+                            self.images
+                                .videos
+                                .get(&a.dom)
+                                .map(|v| (v.width, v.height))
+                        });
                     abox.video_live = self
                         .images
                         .videos
@@ -4019,6 +4343,9 @@ impl LayoutTree {
                     Dim::Pct(f) => f * basis,
                     Dim::Vh(v) => v / 100.0 * self.viewport.1,
                     Dim::Vw(v) => v / 100.0 * self.viewport.0,
+                    // Record 99: an intrinsic inset is invalid CSS
+                    // — degrade to 0.
+                    Dim::MinContent | Dim::MaxContent | Dim::FitContent => 0.0,
                 })
             };
             let cb_w = if cb_right.is_finite() {
@@ -4227,6 +4554,225 @@ impl LayoutTree {
         ))
     }
 
+    /// CSSOM layout metrics for one element (record 102): the border
+    /// box plus the values `clientWidth` / `scrollWidth` /
+    /// `offsetTop` and friends read. All values are CSS px in page
+    /// coordinates, unrounded — the JS binding rounds the
+    /// integer-valued ones, like `offsetWidth` already does.
+    /// `None` when the element has no box (`display: none`).
+    pub fn box_metrics(&self, id: DomId, dom: &Dom) -> Option<LayoutMetrics> {
+        let bx = *self.boxes_for_dom(id).first()?;
+        let font_size = bx.style.font_size;
+        let border = |i: usize| {
+            bx.style.border.widths[i].resolve_px(font_size, 16.0, self.viewport, 0.0)
+        };
+        let (bl, br, bt, bb) = (border(3), border(1), border(0), border(2));
+        let client_width = (bx.width - bl - br).max(0.0);
+        let client_height = (bx.height - bt - bb).max(0.0);
+        // The document element's scroll position IS the viewport
+        // scroll; every other element reads its retained offset.
+        let (scroll_left, scroll_top) = if self.is_document_element(dom, id) {
+            self.viewport_scroll
+        } else {
+            self.scroll_offsets.get(&id).copied().unwrap_or((0.0, 0.0))
+        };
+        let (content_w, content_h) = self.scroll_content_extent(bx, id, bl, bt);
+        let (offset_top, offset_left, offset_parent) =
+            self.offset_for(bx, id, dom);
+        Some(LayoutMetrics {
+            x: bx.x,
+            y: bx.y,
+            width: bx.width,
+            height: bx.height,
+            border_top: bt,
+            border_left: bl,
+            border_right: br,
+            border_bottom: bb,
+            client_width,
+            client_height,
+            scroll_width: content_w.max(client_width),
+            scroll_height: content_h.max(client_height),
+            scroll_top,
+            scroll_left,
+            offset_top,
+            offset_left,
+            offset_parent,
+        })
+    }
+
+    /// Scrollable content extent of `bx` (record 102): the farthest
+    /// descendant edge from the padding-box origin, per axis — the
+    /// content size `scrollWidth` / `scrollHeight` are measured
+    /// against. Unlike [`LayoutTree::scrollable_size`] this walks
+    /// the taffy children, not `scroll_ancestor`, so an
+    /// `overflow: visible` element with overflowing content still
+    /// reports it (its descendants' `scroll_ancestor` points above
+    /// it). A nested scroll container contributes its own border
+    /// box, not its inner content; viewport-fixed subtrees are
+    /// excluded, like `scrollable_size`. Stored box coordinates
+    /// already carry the container's own scroll offset (applied in
+    /// `recollect`), so it is added back — the same correction
+    /// `scrollable_size` makes.
+    fn scroll_content_extent(
+        &self,
+        bx: &LayoutBox,
+        id: DomId,
+        border_left: f32,
+        border_top: f32,
+    ) -> (f32, f32) {
+        let by_taffy: HashMap<TaffyId, &LayoutBox> =
+            self.boxes.iter().map(|b| (b.taffy, b)).collect();
+        let (ox, oy) = self
+            .scroll_offsets
+            .get(&id)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        // Viewport-fixed boxes are not content of any scroll
+        // container — same exclusion as `scrollable_size`.
+        let mut fixed: HashSet<TaffyId> = HashSet::new();
+        let mut stack: Vec<TaffyId> = self
+            .boxes
+            .iter()
+            .filter(|b| b.is_viewport_fixed)
+            .map(|b| b.taffy)
+            .collect();
+        while let Some(node) = stack.pop() {
+            if !fixed.insert(node) {
+                continue;
+            }
+            if let Some(m) = self.meta.get(&node) {
+                stack.extend(m.children.iter().copied());
+            }
+        }
+        let pad_x = bx.x + border_left;
+        let pad_y = bx.y + border_top;
+        let mut max_right = 0.0f32;
+        let mut max_bottom = 0.0f32;
+        let mut walk: Vec<TaffyId> = self
+            .meta
+            .get(&bx.taffy)
+            .map(|m| m.children.clone())
+            .unwrap_or_default();
+        while let Some(node) = walk.pop() {
+            if fixed.contains(&node) {
+                continue;
+            }
+            let Some(b) = by_taffy.get(&node) else {
+                continue;
+            };
+            max_right = max_right.max(b.x + b.width + ox - pad_x);
+            max_bottom = max_bottom.max(b.y + b.height + oy - pad_y);
+            // A nested scroll container's inner content scrolls
+            // inside it — do not descend past its border box.
+            if b.style.overflow_x.is_scroll_container()
+                || b.style.overflow_y.is_scroll_container()
+            {
+                continue;
+            }
+            if let Some(m) = self.meta.get(&node) {
+                walk.extend(m.children.iter().copied());
+            }
+        }
+        (max_right, max_bottom)
+    }
+
+    /// `offsetTop` / `offsetLeft` / `offsetParent` for `bx`
+    /// (record 102, CSSOM View): the nearest ancestor with a
+    /// non-`static` `position`, else `<body>`. `position: fixed`
+    /// and `<body>` / `<html>` have a null offset parent; a fixed
+    /// element's offsets are viewport-relative. Scroll offsets of
+    /// containers between the element and its offset parent are
+    /// added back — stored box coordinates already carry them, so
+    /// a raw stored difference would shrink as the parent scrolls.
+    fn offset_for(
+        &self,
+        bx: &LayoutBox,
+        id: DomId,
+        dom: &Dom,
+    ) -> (f32, f32, Option<DomId>) {
+        if bx.style.position == PositionKind::Fixed {
+            return (
+                bx.y - self.viewport_scroll.1,
+                bx.x - self.viewport_scroll.0,
+                None,
+            );
+        }
+        if self.is_document_element(dom, id) || self.is_body(dom, id) {
+            return (0.0, 0.0, None);
+        }
+        // Scroll offsets of the containers between the element and
+        // its offset parent (offset parent included): they shift
+        // the element's stored box but not the parent's own box.
+        let mut between = (0.0f32, 0.0f32);
+        let mut cur = dom.get(id).and_then(|n| n.parent);
+        while let Some(anc) = cur {
+            if let Some((sx, sy)) = self.scroll_offsets.get(&anc) {
+                between.0 += sx;
+                between.1 += sy;
+            }
+            if let Some(abx) = self.boxes_for_dom(anc).first()
+                && abx.style.position != PositionKind::Static
+            {
+                let font_size = abx.style.font_size;
+                let abl = abx.style.border.widths[3]
+                    .resolve_px(font_size, 16.0, self.viewport, 0.0);
+                let abt = abx.style.border.widths[0]
+                    .resolve_px(font_size, 16.0, self.viewport, 0.0);
+                return (
+                    bx.y + between.1 - (abx.y + abt),
+                    bx.x + between.0 - (abx.x + abl),
+                    Some(anc),
+                );
+            }
+            cur = dom.get(anc).and_then(|n| n.parent);
+        }
+        // No positioned ancestor: the offset parent is `<body>`.
+        if let Some(body) = self.body_id(dom)
+            && body != id
+            && let Some(bbx) = self.boxes_for_dom(body).first()
+        {
+            let font_size = bbx.style.font_size;
+            let bbl = bbx.style.border.widths[3]
+                .resolve_px(font_size, 16.0, self.viewport, 0.0);
+            let bbt = bbx.style.border.widths[0]
+                .resolve_px(font_size, 16.0, self.viewport, 0.0);
+            return (
+                bx.y + between.1 - (bbx.y + bbt),
+                bx.x + between.0 - (bbx.x + bbl),
+                Some(body),
+            );
+        }
+        (bx.y, bx.x, None)
+    }
+
+    /// The `<html>` element's id, if the document has one.
+    fn html_id(&self, dom: &Dom) -> Option<DomId> {
+        let root = dom.root()?;
+        dom.get(root)?
+            .children
+            .iter()
+            .copied()
+            .find(|&c| tag_of(dom, c) == Some("html"))
+    }
+
+    /// The `<body>` element's id, if the document has one.
+    fn body_id(&self, dom: &Dom) -> Option<DomId> {
+        let html = self.html_id(dom)?;
+        dom.get(html)?
+            .children
+            .iter()
+            .copied()
+            .find(|&c| tag_of(dom, c) == Some("body"))
+    }
+
+    fn is_document_element(&self, dom: &Dom, id: DomId) -> bool {
+        self.html_id(dom) == Some(id)
+    }
+
+    fn is_body(&self, dom: &Dom, id: DomId) -> bool {
+        self.body_id(dom) == Some(id)
+    }
+
     /// Hit-test: the topmost box (in *paint* order, M6 Phase 2
     /// Rec 4 — paint order and hit order must never disagree)
     /// whose rect contains `(x, y)`. Boxes already carry their
@@ -4355,6 +4901,16 @@ impl LayoutTree {
             // this the overlay swallowed every click meant for
             // the field and typing did nothing.
             if b.style.pointer_events == PointerEvents::None {
+                continue;
+            }
+            // Record 99: `visibility: hidden` / `collapse` is
+            // transparent to hit-testing too — the box paints
+            // nothing, so a click falls through to whatever is
+            // below (a `visible` descendant keeps its own hit).
+            if matches!(
+                b.style.visibility,
+                Visibility::Hidden | Visibility::Collapse
+            ) {
                 continue;
             }
             if let Some(clip) = b.clip
@@ -5423,6 +5979,10 @@ impl<'a, 't> Builder<'a, 't> {
                 if let Some(processed) =
                     process_text(text, style_parent.white_space)
                 {
+                    // Record 97: `text-transform` maps the laid-out
+                    // copy (the DOM text is untouched).
+                    let processed =
+                        apply_text_transform(processed, style_parent.text_transform);
                     // Record 92 item 2 (Français "000+ articles"):
                     // `process_text` drops a non-empty node's
                     // trailing space, so the next inline element's
@@ -5709,6 +6269,9 @@ impl<'a, 't> Builder<'a, 't> {
         for (idx, &child) in kids.iter().enumerate() {
             if let Some(text) = self.dom.text(child) {
                 if let Some(processed) = process_text(text, style.white_space) {
+                    // Record 97: `text-transform` maps the laid-out
+                    // copy (the DOM text is untouched).
+                    let processed = apply_text_transform(processed, style.text_transform);
                     // Record 92 item 2 — same trailing-space rule
                     // as the block collector above: the Français
                     // count lives in a `<small>` whose text node
@@ -6270,7 +6833,9 @@ impl<'a, 't> Builder<'a, 't> {
                 && let Some(alt) = self.dom.attr(id, "alt").filter(|a| !a.trim().is_empty()) {
                     let leaf = LeafText {
                         spans: vec![TextSpan {
-                            text: alt.to_string(),
+                            // Record 97: alt text is laid-out text,
+                            // so `text-transform` applies to it too.
+                            text: apply_text_transform(alt.to_string(), style.text_transform),
                             color: style.color,
                             bold: style.bold,
                             // The alt text stands in for the image
@@ -6282,7 +6847,10 @@ impl<'a, 't> Builder<'a, 't> {
                         shaped: None,
                         control_width: None,
                         single_line: false,
+                        line_clamp: None,
                         atomics: Vec::new(),
+                        letter_spacing: style.letter_spacing,
+                        word_spacing: style.word_spacing,
                     };
                     let node = self
                         .taffy
@@ -6583,7 +7151,26 @@ impl<'a, 't> Builder<'a, 't> {
             shaped: None,
             control_width: None,
             single_line: false,
+            // Record 99: the clamp rides the leaf only when the
+            // overflow is non-visible — that is when it takes
+            // effect (see the `line_clamp` field docs).
+            line_clamp: match style.line_clamp {
+                Some(n)
+                    if matches!(
+                        style.overflow_x,
+                        OverflowKind::Hidden | OverflowKind::Clip
+                    ) || matches!(
+                        style.overflow_y,
+                        OverflowKind::Hidden | OverflowKind::Clip
+                    ) =>
+                {
+                    Some(n)
+                }
+                _ => None,
+            },
             atomics,
+            letter_spacing: style.letter_spacing,
+            word_spacing: style.word_spacing,
         };
         let node = self
             .taffy
@@ -6642,7 +7229,10 @@ impl<'a, 't> Builder<'a, 't> {
                 shaped: None,
                 control_width,
                 single_line,
+                line_clamp: None,
                 atomics: Vec::new(),
+                letter_spacing: style.letter_spacing,
+                word_spacing: style.word_spacing,
             })
         };
         let has_text = leaf.is_some();
@@ -6686,7 +7276,25 @@ impl<'a, 't> Builder<'a, 't> {
             shaped: None,
             control_width: None,
             single_line: false,
+            // Record 99: same overflow-gated clamp as the
+            // block text leaf above.
+            line_clamp: match parent_style.line_clamp {
+                Some(n)
+                    if matches!(
+                        parent_style.overflow_x,
+                        OverflowKind::Hidden | OverflowKind::Clip
+                    ) || matches!(
+                        parent_style.overflow_y,
+                        OverflowKind::Hidden | OverflowKind::Clip
+                    ) =>
+                {
+                    Some(n)
+                }
+                _ => None,
+            },
             atomics: std::mem::take(atomics),
+            letter_spacing: parent_style.letter_spacing,
+            word_spacing: parent_style.word_spacing,
         };
         let node = self
             .taffy
@@ -6726,6 +7334,38 @@ fn ends_with_collapsible_ws(text: &str) -> bool {
 /// still happens, so they collapse like `normal` here except that
 /// `pre-line` keeps newlines. Returns `None` for text that contributes
 /// nothing.
+/// Apply `text-transform` to laid-out text (record 97): the DOM
+/// text is untouched — only the copy that reaches the leaf is
+/// mapped. `Capitalize` uppercases the first cased character of
+/// each word and leaves the rest alone (CSS does not lowercase
+/// the remainder). A word starts after whitespace or a
+/// separator; an apostrophe is mid-word (`don't` → `Don't`,
+/// `hello-world` → `Hello-World`).
+fn apply_text_transform(text: String, transform: TextTransform) -> String {
+    match transform {
+        TextTransform::None => text,
+        TextTransform::Uppercase => text.to_uppercase(),
+        TextTransform::Lowercase => text.to_lowercase(),
+        TextTransform::Capitalize => {
+            let mut out = String::with_capacity(text.len());
+            let mut word_start = true;
+            for c in text.chars() {
+                if c.is_whitespace() || (!c.is_alphanumeric() && c != '\'' && c != '\u{2019}') {
+                    word_start = true;
+                    out.push(c);
+                } else if word_start && c.is_alphabetic() {
+                    out.extend(c.to_uppercase());
+                    word_start = false;
+                } else {
+                    word_start = false;
+                    out.push(c);
+                }
+            }
+            out
+        }
+    }
+}
+
 fn process_text(text: &str, ws: WhiteSpace) -> Option<String> {
     match ws {
         WhiteSpace::Pre => {
@@ -6910,6 +7550,13 @@ fn shape_text(font_system: &mut FontSystem, leaf: &LeafText) -> ShapedText {
         .flatten()
         .map(|w| w.advance)
         .fold(0.0f32, f32::max);
+    // Record 97: `word-spacing` adds to every inter-word gap.
+    // The space glyph's width already carries `letter-spacing`
+    // (the shaper adds it after every glyph, spaces included),
+    // so word-spacing is the only extra term — and it can be
+    // negative (Wikipedia's `-4px`), clamped so a gap never
+    // goes below zero.
+    let space_width = (space_width + leaf.word_spacing).max(0.0);
     ShapedText {
         segments,
         space_width,
@@ -6942,6 +7589,11 @@ fn preshape_leaves(
         }
         leaf.font_size.to_bits().hash(&mut hasher);
         leaf.line_height.to_bits().hash(&mut hasher);
+        // Record 97: spacing changes the shaped advances, so
+        // leaves that differ only in spacing must not share a
+        // shaped result.
+        leaf.letter_spacing.to_bits().hash(&mut hasher);
+        leaf.word_spacing.to_bits().hash(&mut hasher);
         let key = hasher.finish();
         unique.entry(key).or_insert_with(|| (leaf, Vec::new())).1.push(id);
     }
@@ -7205,6 +7857,14 @@ fn measure_text(
     } else {
         height
     };
+    // Record 99: `line-clamp` caps the measured height at that
+    // many lines (a definite style height still wins — the clamp
+    // only bounds the text-derived height). The leaf's clamp is
+    // already overflow-gated at construction.
+    let height = match leaf.line_clamp {
+        Some(n) if known_h.is_none() => height.min(n as f32 * leaf.line_height + pad_y),
+        _ => height,
+    };
     LayoutOutput {
         size: Size { width, height },
         ..LayoutOutput::HIDDEN
@@ -7393,6 +8053,9 @@ fn resolve_dim(dim: Dim, basis: f32, viewport: (f32, f32)) -> f32 {
         Dim::Pct(f) => f * basis,
         Dim::Vh(f) => f / 100.0 * viewport.1,
         Dim::Vw(f) => f / 100.0 * viewport.0,
+        // Record 99: an intrinsic length in a length context is
+        // invalid CSS — resolve to 0.
+        Dim::MinContent | Dim::MaxContent | Dim::FitContent => 0.0,
     }
 }
 
@@ -7478,6 +8141,8 @@ fn resolve_text_indent(style: &ComputedStyle, content_w: f32, viewport: (f32, f3
         Some(Dim::Pct(f)) => f * content_w,
         Some(Dim::Vh(v)) => v / 100.0 * viewport.1,
         Some(Dim::Vw(v)) => v / 100.0 * viewport.0,
+        // Record 99: an intrinsic indent is invalid CSS — 0.
+        Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent) => 0.0,
     }
 }
 
@@ -7962,32 +8627,202 @@ fn wrap_height(shaped: &ShapedText, width: f32) -> f32 {
 
 /// Fill a `Buffer` with a leaf's spans (single span: `set_text`,
 /// several: `set_rich_text` so wrapping sees the whole paragraph).
+/// Fill a cosmic-text buffer from a leaf. Record 97: the leaf's
+/// `letter_spacing` rides on the `Attrs` (cosmic-text
+/// `letter_spacing_opt` / `letter_spacing(f32)`) so the shaper
+/// inserts the extra advance after every glyph — the same
+/// buffer is used for measure and paint, so both agree. The
+/// multi-span path passes the same `Attrs` as the rich-text
+/// default: `letter-spacing` is a per-leaf (per-element)
+/// property, not a per-span one.
+///
+/// Units trap (proven by probe, not assumed): cosmic-text
+/// 0.19's `LetterSpacing` is in EM units — `shape.rs` adds
+/// `spacing.0` raw to an advance already divided by
+/// `units_per_em`, so `letter_spacing(4.0)` means 4em (64px at
+/// 16px), not 4px. The leaf stores px, so divide by the font
+/// size here.
 fn set_buffer_text(buffer: &mut Buffer, leaf: &LeafText) {
+    let attrs_for = |bold: bool| {
+        let attrs = Attrs::new().weight(if bold { Weight::BOLD } else { Weight::NORMAL });
+        if leaf.letter_spacing != 0.0 && leaf.font_size > 0.0 {
+            attrs.letter_spacing(leaf.letter_spacing / leaf.font_size)
+        } else {
+            attrs
+        }
+    };
     if leaf.spans.len() == 1 {
         let span = &leaf.spans[0];
-        let attrs = Attrs::new().weight(if span.bold {
-            Weight::BOLD
-        } else {
-            Weight::NORMAL
-        });
-        buffer.set_text(&span.text, &attrs, Shaping::Advanced, None);
+        buffer.set_text(&span.text, &attrs_for(span.bold), Shaping::Advanced, None);
     } else {
         let spans: Vec<(&str, Attrs)> = leaf
             .spans
             .iter()
-            .map(|span| {
-                (
-                    span.text.as_str(),
-                    Attrs::new().weight(if span.bold {
-                        Weight::BOLD
-                    } else {
-                        Weight::NORMAL
-                    }),
-                )
-            })
+            .map(|span| (span.text.as_str(), attrs_for(span.bold)))
             .collect();
-        buffer.set_rich_text(spans, &Attrs::new(), Shaping::Advanced, None);
+        buffer.set_rich_text(spans, &attrs_for(false), Shaping::Advanced, None);
     }
+}
+
+/// Width of a lone `…` in the leaf's font (record 99): a plain
+/// scratch buffer — the leaf's spans carry the weight, and `…`
+/// has no bold variant in practice.
+fn ellipsis_width(font_system: &mut FontSystem, font_size: f32, line_height: f32) -> f32 {
+    let mut ellipsis = Buffer::new(font_system, Metrics::new(font_size, line_height));
+    ellipsis.set_text("\u{2026}", &Attrs::new(), Shaping::Advanced, None);
+    ellipsis.set_size(None, None);
+    ellipsis.set_wrap(cosmic_text::Wrap::None);
+    ellipsis.shape_until_scroll(font_system, false);
+    ellipsis
+        .layout_runs()
+        .next()
+        .map(|r| r.line_w)
+        .unwrap_or(0.0)
+}
+
+/// Truncate a leaf's spans at byte `cut` and append `…` to the
+/// last kept span (record 99 — shared by `text-overflow:
+/// ellipsis` and `line-clamp`). Span colors survive: whole
+/// spans before the cut stay whole, the spanning span is
+/// sliced, later spans drop. `cut == 0` leaves the ellipsis
+/// alone in the first span's style. The pre-shape cache holds
+/// the full text's shaping and is cleared.
+fn truncate_leaf_text(leaf: &mut LeafText, cut: usize) {
+    let mut kept: Vec<TextSpan> = Vec::new();
+    let mut off = 0usize;
+    for span in &leaf.spans {
+        if off >= cut {
+            break;
+        }
+        let end = (off + span.text.len()).min(cut);
+        let mut s = span.clone();
+        s.text = span.text[..end - off].to_string();
+        kept.push(s);
+        off += span.text.len();
+    }
+    if kept.is_empty() {
+        // Nothing fit: the ellipsis alone, in the first span's style.
+        let first = leaf.spans.first().cloned().expect("span exists");
+        kept.push(TextSpan {
+            text: String::new(),
+            color: first.color,
+            bold: first.bold,
+            dom: first.dom,
+        });
+    }
+    kept.last_mut().expect("kept span").text.push('\u{2026}');
+    leaf.spans = kept;
+    leaf.shaped = None;
+}
+
+/// Byte offset at which a nowrap leaf's text must be cut so the
+/// kept prefix + `…` fits `content_w` (record 99), or `None`
+/// when the full text already fits. Shapes a scratch buffer
+/// with the same metrics the paint buffer uses and walks its
+/// glyphs; the ellipsis width is measured in the same font.
+/// `None` also when the leaf has more than one `\n` segment —
+/// per-line ellipsis is not modelled yet.
+fn ellipsis_cut(
+    font_system: &mut FontSystem,
+    leaf: &LeafText,
+    content_w: f32,
+) -> Option<usize> {
+    let full: String = leaf.spans.iter().map(|s| s.text.as_str()).collect();
+    if full.contains('\n') {
+        return None;
+    }
+    let mut buffer = Buffer::new(font_system, Metrics::new(leaf.font_size, leaf.line_height));
+    set_buffer_text(&mut buffer, leaf);
+    buffer.set_size(Some(content_w + 0.5), None);
+    buffer.set_wrap(cosmic_text::Wrap::None);
+    buffer.shape_until_scroll(font_system, false);
+    let run = buffer.layout_runs().next()?;
+    if run.line_w <= content_w {
+        return None;
+    }
+    let ellipsis_w = ellipsis_width(font_system, leaf.font_size, leaf.line_height);
+    let available = (content_w - ellipsis_w).max(0.0);
+    let mut cut = 0usize;
+    for g in run.glyphs {
+        if g.x + g.w <= available + 0.5 {
+            cut = cut.max(g.end);
+        } else {
+            break;
+        }
+    }
+    // Trim trailing spaces before the ellipsis, like Chrome.
+    while cut > 0 && full.as_bytes().get(cut - 1).is_some_and(|b| *b == b' ' || *b == b'\t') {
+        cut -= 1;
+    }
+    Some(cut)
+}
+
+/// Byte offset at which a wrapping leaf's text must be cut so
+/// the kept prefix + `…` fits on its first `lines` lines
+/// (record 99 — `line-clamp`), or `None` when the text already
+/// fits in that many lines. Shapes a scratch buffer with the
+/// same wrap the paint buffer uses and walks the last kept
+/// line's glyphs, reserving room for the ellipsis. `None` also
+/// when the leaf has more than one `\n` segment.
+fn line_clamp_cut(
+    font_system: &mut FontSystem,
+    leaf: &LeafText,
+    style: &ComputedStyle,
+    lines: u32,
+    content_w: f32,
+) -> Option<usize> {
+    let full: String = leaf.spans.iter().map(|s| s.text.as_str()).collect();
+    if full.contains('\n') {
+        return None;
+    }
+    let mut buffer = Buffer::new(font_system, Metrics::new(leaf.font_size, leaf.line_height));
+    set_buffer_text(&mut buffer, leaf);
+    buffer.set_size(Some(content_w + 0.5), None);
+    buffer.set_wrap(match style.white_space {
+        WhiteSpace::Nowrap | WhiteSpace::Pre => cosmic_text::Wrap::None,
+        _ => match style.overflow_wrap {
+            OverflowWrap::BreakWord | OverflowWrap::Anywhere => {
+                cosmic_text::Wrap::WordOrGlyph
+            }
+            _ => cosmic_text::Wrap::Word,
+        },
+    });
+    buffer.shape_until_scroll(font_system, false);
+    let runs: Vec<_> = buffer.layout_runs().collect();
+    if runs.len() <= lines as usize {
+        return None;
+    }
+    let ellipsis_w = ellipsis_width(font_system, leaf.font_size, leaf.line_height);
+    // The last kept line — walk back past any empty run (a
+    // trailing blank line has no glyphs to cut at).
+    let mut target = (lines as usize).saturating_sub(1);
+    while target > 0 && runs[target].glyphs.is_empty() {
+        target -= 1;
+    }
+    let run = &runs[target];
+    let mut cut = 0usize;
+    for g in run.glyphs {
+        if g.x + g.w + ellipsis_w <= content_w + 0.5 {
+            cut = cut.max(g.end);
+        } else {
+            break;
+        }
+    }
+    // If the last line held only the ellipsis room (or less),
+    // fall back to the previous line's end — the text is cut
+    // there instead of showing a bare `…` on the last line.
+    if cut == 0 && target > 0 {
+        cut = runs[..target]
+            .iter()
+            .rev()
+            .find_map(|r| r.glyphs.last().map(|g| g.end))
+            .unwrap_or(0);
+    }
+    // Trim trailing spaces before the ellipsis, like Chrome.
+    while cut > 0 && full.as_bytes().get(cut - 1).is_some_and(|b| *b == b' ' || *b == b'\t') {
+        cut -= 1;
+    }
+    Some(cut)
 }
 
 /// Shape one laid-out text box into glyphs at its final size, on the
@@ -7995,15 +8830,18 @@ fn set_buffer_text(buffer: &mut Buffer, leaf: &LeafText) {
 /// the pre-shape pass, so positions agree with layout. `text-align`
 /// is applied when *placing* lines (R10): each run is offset within
 /// the box width (center/right); `justify` renders as left in M2.
+/// Takes `&mut` because `text-overflow: ellipsis` truncates the
+/// leaf's spans in place (record 99) — the truncated text is what
+/// gets shaped, so the glyphs fit the box.
 fn shape_leaf(
     font_system: &mut FontSystem,
-    bx: &LayoutBox,
+    bx: &mut LayoutBox,
     viewport: (f32, f32),
     plan: Option<&LinePlan>,
 ) -> Vec<ShapedGlyph> {
-    let Some(leaf) = bx.text.as_ref() else {
+    if bx.text.is_none() {
         return Vec::new();
-    };
+    }
     // Text lives in the CONTENT box: the leaf's box is the border
     // box, so shape at the content width and offset the glyph
     // origins by the border + padding (google.com's "Sign in"
@@ -8011,6 +8849,44 @@ fn shape_leaf(
     // at the border-box origin). Shared with the line-box planner
     // (`leaf_content_rect`) so both agree on the content box.
     let (content_x, content_y, content_w, _) = leaf_content_rect(bx, viewport);
+    // Record 99: `text-overflow: ellipsis` — a nowrap leaf whose
+    // text overflows a hidden/clip box is truncated in place (its
+    // spans end with `…`) before shaping, so the glyphs fit. Only
+    // the no-plan path: a plan's byte ranges were computed on the
+    // full text, and a planned leaf has floats / atomics that the
+    // cut cannot see. Runs before the `leaf` borrow below, so the
+    // truncated spans are what the rest of this function sees.
+    if plan.is_none()
+        && bx.style.text_overflow == TextOverflow::Ellipsis
+        && matches!(bx.style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
+        && matches!(
+            bx.style.overflow_x,
+            OverflowKind::Hidden | OverflowKind::Clip
+        )
+    {
+        let leaf_ref = bx.text.as_ref().expect("leaf exists");
+        if let Some(cut) = ellipsis_cut(font_system, leaf_ref, content_w) {
+            truncate_leaf_text(bx.text.as_mut().expect("leaf exists"), cut);
+        }
+    }
+    // Record 99: `line-clamp` — a wrapping leaf with more lines
+    // than the clamp is truncated at the end of the last kept
+    // line, with `…` appended (Chrome behaviour). Same no-plan
+    // limitation as the ellipsis above, and the leaf's
+    // `line_clamp` is already overflow-gated at construction.
+    if plan.is_none()
+        && let Some(lines) = bx.text.as_ref().and_then(|l| l.line_clamp)
+    {
+        let leaf_ref = bx.text.as_ref().expect("leaf exists");
+        if let Some(cut) =
+            line_clamp_cut(font_system, leaf_ref, &bx.style, lines, content_w)
+        {
+            truncate_leaf_text(bx.text.as_mut().expect("leaf exists"), cut);
+        }
+    }
+    let Some(leaf) = bx.text.as_ref() else {
+        return Vec::new();
+    };
     let mut buffer = Buffer::new(
         font_system,
         Metrics::new(leaf.font_size, leaf.line_height),
@@ -8369,6 +9245,9 @@ fn collect_boxes(
                 Dim::Pct(f) => f * basis,
                 Dim::Vh(v) => v / 100.0 * viewport.1,
                 Dim::Vw(v) => v / 100.0 * viewport.0,
+                // Record 99: an intrinsic inset is invalid CSS —
+                // degrade to 0.
+                Dim::MinContent | Dim::MaxContent | Dim::FitContent => 0.0,
             })
         };
         let inset = m.style.inset;
@@ -8411,17 +9290,57 @@ fn collect_boxes(
     // padding box — with no borders modelled, the border box.
     let clips_content = m.style.overflow_x != OverflowKind::Visible
         || m.style.overflow_y != OverflowKind::Visible;
-    let (clip, clip_radii, clip_source) = if clips_content {
+    let mut clip = parent_clip;
+    let mut clip_radii = parent_clip_radii;
+    let mut clip_source = parent_clip_source;
+    if clips_content {
         let own_rect = [x, y, width, height];
-        let clip = Some(match parent_clip {
+        clip = Some(match clip {
             Some(pc) => intersect_clip(pc, own_rect),
             None => own_rect,
         });
-        let clip_radii = if radii.is_zero() { None } else { Some(radii) };
-        (clip, clip_radii, Some(node))
-    } else {
-        (parent_clip, parent_clip_radii, parent_clip_source)
-    };
+        clip_radii = if radii.is_zero() { None } else { Some(radii) };
+        clip_source = Some(node);
+    }
+    // Record 99: `clip-path: inset()` clips the element's own box
+    // (and, through the clip handed down, its descendants) to the
+    // inset rect — percentages of the box's own width (left/right)
+    // and height (top/bottom). `round` radii ride the clip as
+    // `clip_radii` (the overflow border radii when no round is
+    // given). Negative insets expand the rect.
+    if let Some(ClipPath::Inset {
+        top,
+        right,
+        bottom,
+        left,
+        round,
+    }) = &m.style.clip_path
+    {
+        let t = top.resolve_px(m.style.font_size, root_font_size, viewport, height);
+        let r = right.resolve_px(m.style.font_size, root_font_size, viewport, width);
+        let b = bottom.resolve_px(m.style.font_size, root_font_size, viewport, height);
+        let l = left.resolve_px(m.style.font_size, root_font_size, viewport, width);
+        let inset_rect = [
+            x + l,
+            y + t,
+            (width - l - r).max(0.0),
+            (height - t - b).max(0.0),
+        ];
+        clip = Some(match clip {
+            Some(pc) => intersect_clip(pc, inset_rect),
+            None => inset_rect,
+        });
+        if let Some(round) = round {
+            clip_radii = Some(round.resolve(
+                width,
+                height,
+                m.style.font_size,
+                root_font_size,
+                viewport,
+            ));
+        }
+        clip_source = Some(node);
+    }
     // Only a real scroll container becomes a scroll ancestor:
     // `overflow: clip` clips but never scrolls. A viewport-fixed
     // box is its own scroll root (M6 Phase 3, Rec 1): its
@@ -8443,6 +9362,18 @@ fn collect_boxes(
     // computed style; paint needs its intrinsic size for
     // cover/contain placement, so both ride the box.
     let image = m.dom.and_then(|d| images.by_node.get(&d)).map(|i| i.resource);
+    // Record 99: the `<img>` / `<video>` intrinsic size, for
+    // `object-fit` in paint (like `background_image_size` above:
+    // paint cannot look it up, so it rides the box).
+    let image_size = m
+        .dom
+        .and_then(|d| images.by_node.get(&d))
+        .map(|i| (i.width, i.height))
+        .or_else(|| {
+            m.dom
+                .and_then(|d| images.videos.get(&d))
+                .map(|v| (v.width, v.height))
+        });
     // Stage 16 Phase 2 (Rec 5): a video box is live when the
     // map says a frame is presentable for its node.
     let video_live = m
@@ -8509,6 +9440,7 @@ fn collect_boxes(
         radii,
         scroll_ancestor,
         image,
+        image_size,
         background_image,
         background_image_size,
         svg_canvas: m.svg_canvas,
@@ -9572,6 +10504,15 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     style.position = PositionKind::Static;
     style.box_sizing = BoxSizingKind::ContentBox;
     style.border_radius = None;
+    // Record 102: `border` is NOT inherited per CSS — omitting it
+    // here cloned a bordered parent's widths down the whole
+    // subtree, so every child of a bordered element grew by the
+    // border on every side (a 4px border made a 250px child 258px).
+    style.border = Border::none();
+    style.clip_path = None;
+    style.object_fit = ObjectFit::Fill;
+    style.text_overflow = TextOverflow::Clip;
+    style.object_position = (BackgroundPosition::Center, BackgroundPosition::Center);
     style.box_shadow = Vec::new();
     style.flex_direction = FlexDirection::Row;
     style.flex_wrap = FlexWrap::NoWrap;
@@ -9604,6 +10545,7 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     style.column_count = None;
     style.column_width = None;
     style.column_gap = None;
+    style.line_clamp = None;
     style.break_inside = BreakInside::Auto;
     style.content = None;
     // `list-style-type` is NOT reset: it inherits.
@@ -10227,7 +11169,71 @@ fn resolve_vars_depth(
             val: Box::new(resolve_calc_vars(val, custom, depth)?),
             max: Box::new(resolve_calc_vars(max, custom, depth)?),
         }),
+        // Record 97: `rgb(var(--name))` — the var holds an
+        // `r, g, b` triplet, resolved to a plain color here so
+        // every consumer below (border colors, `color`,
+        // `background-color`, …) sees an ordinary `Color` /
+        // `ColorA`. Undefined var with no fallback drops the
+        // declaration, like a bare `var()`.
+        Value::ColorVar {
+            name,
+            alpha,
+            fallback,
+        } => {
+            let triplet = custom
+                .get(name)
+                .and_then(|v| triplet_from_value(v, custom, depth))
+                .or_else(|| fallback.as_deref().and_then(parse_rgb_triplet));
+            triplet.map(|(r, g, b)| {
+                if *alpha >= 1.0 {
+                    Value::Color(r, g, b)
+                } else {
+                    Value::ColorA(r, g, b, *alpha)
+                }
+            })
+        }
         _ => Some(value.clone()),
+    }
+}
+
+/// Parse an `r, g, b` triplet (numbers 0–255, or percentages)
+/// from text — the stored form of a triplet custom property
+/// (`--web-always-white: 255, 255, 255` parses to `Raw`, since
+/// a comma list is not a single value).
+fn parse_rgb_triplet(text: &str) -> Option<(u8, u8, u8)> {
+    let parts: Vec<&str> = text.split(',').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut out = [0u8; 3];
+    for (i, p) in parts.iter().enumerate() {
+        let p = p.trim();
+        if let Some(pct) = p.strip_suffix('%') {
+            let v: f32 = pct.trim().parse().ok()?;
+            out[i] = (v / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8;
+        } else {
+            let v: f32 = p.parse().ok()?;
+            out[i] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Some((out[0], out[1], out[2]))
+}
+
+/// Read an `r, g, b` triplet out of a stored custom-property
+/// value: a `Raw` triplet string, or a `Var` pointing at one
+/// (resolved recursively, depth-limited like `resolve_vars`).
+fn triplet_from_value(
+    value: &Value,
+    custom: &HashMap<String, Value>,
+    depth: usize,
+) -> Option<(u8, u8, u8)> {
+    match value {
+        Value::Raw(r) => parse_rgb_triplet(r),
+        Value::Var { .. } => {
+            let resolved = resolve_vars_depth(value, custom, depth + 1)?;
+            triplet_from_value(&resolved, custom, depth + 1)
+        }
+        _ => None,
     }
 }
 
@@ -10427,6 +11433,62 @@ fn inline_end_idx(direction: Direction) -> usize {
     }
 }
 
+/// Physical border slot (0=top, 1=right, 2=bottom, 3=left) of a
+/// border side named by a physical or logical longhand
+/// (record 97). Block sides are top/bottom in the horizontal
+/// writing mode Pluto supports; inline sides resolve against
+/// `direction`, like `inline_start_idx`/`inline_end_idx`.
+fn border_side_idx(property: &str, direction: Direction) -> usize {
+    match property {
+        "border-top-width" | "border-top-style" | "border-top-color" => 0,
+        "border-right-width" | "border-right-style" | "border-right-color" => 1,
+        "border-bottom-width" | "border-bottom-style" | "border-bottom-color" => 2,
+        "border-left-width" | "border-left-style" | "border-left-color" => 3,
+        "border-inline-start-width" | "border-inline-start-style"
+        | "border-inline-start-color" => inline_start_idx(direction),
+        "border-inline-end-width" | "border-inline-end-style"
+        | "border-inline-end-color" => inline_end_idx(direction),
+        "border-block-start-width" | "border-block-start-style"
+        | "border-block-start-color" => 0,
+        _ => 2, // `border-block-end-*`
+    }
+}
+
+/// Map a `border-style` keyword to its style (record 97: the
+/// per-side style longhands arrive as plain keywords after
+/// `var()` resolution; the CSS parser owns the same table for
+/// the shorthand path).
+fn border_style_keyword(kw: &str) -> Option<BorderStyle> {
+    Some(match kw {
+        "none" => BorderStyle::None,
+        "hidden" => BorderStyle::Hidden,
+        "dotted" => BorderStyle::Dotted,
+        "dashed" => BorderStyle::Dashed,
+        "solid" => BorderStyle::Solid,
+        "double" => BorderStyle::Double,
+        "groove" => BorderStyle::Groove,
+        "ridge" => BorderStyle::Ridge,
+        "inset" => BorderStyle::Inset,
+        "outset" => BorderStyle::Outset,
+        _ => return None,
+    })
+}
+
+/// Resolve a `letter-spacing` / `word-spacing` value to px
+/// (record 97): `normal` = 0; percentages are invalid for
+/// these properties and read as 0.
+fn spacing_px(value: &Value, font_size: f32, root_font_size: f32, viewport: (f32, f32)) -> f32 {
+    if let Value::Keyword(k) = value
+        && k == "normal"
+    {
+        return 0.0;
+    }
+    match dim_value(value, font_size, root_font_size, viewport) {
+        Some(Dim::Px(v)) => v,
+        _ => 0.0,
+    }
+}
+
 /// Record 92 items 4 + 6: parse a 1–2 value logical shorthand
 /// (`margin-inline`, `padding-block`, …) into a (start, end)
 /// pair — one value sets both sides, two set start then end.
@@ -10502,13 +11564,21 @@ fn apply_decl(
                     "contents" => DisplayKind::Contents,
                     "list-item" => DisplayKind::ListItem,
                     "none" => DisplayKind::None,
-                    // Taffy has no table layout: table boxes lay out
-                    // as blocks in M2 (documented limitation).
-                    "table" | "table-row" | "table-cell"
-                    | "table-caption" | "table-header-group" | "table-row-group"
+                    // Taffy has no table layout: a table lays out
+                    // as a block, and its rows as flex rows with
+                    // the cells as flex items (Record 99) — the
+                    // common geometry (cells side by side in a
+                    // row, rows stacked) without a table algorithm.
+                    // `colspan` / `rowspan` / `border-collapse`
+                    // are not modelled; a cell that is a direct
+                    // child of the table (no row — browsers insert
+                    // an anonymous row) lays out as a block child.
+                    "table" | "table-caption" | "table-header-group" | "table-row-group"
                     | "table-footer-group" | "table-column" | "table-column-group" => {
                         DisplayKind::Block
                     }
+                    "table-row" => DisplayKind::Flex,
+                    "table-cell" => DisplayKind::Block,
                     _ => return,
                 };
             }
@@ -11072,6 +12142,27 @@ fn apply_decl(
                 };
             }
         }
+        "visibility" => {
+            if let Value::Keyword(k) = value {
+                style.visibility = match k.as_str() {
+                    "hidden" => Visibility::Hidden,
+                    "collapse" => Visibility::Collapse,
+                    _ => Visibility::Visible,
+                };
+            }
+        }
+        // Record 99: `text-overflow` — the two-value form
+        // (`ellipsis ellipsis`) is a block-start / block-end
+        // pair; the inline end is what a horizontal line
+        // truncates with, so take the first keyword.
+        "text-overflow" => {
+            if let Value::Keyword(k) = value {
+                style.text_overflow = match k.as_str() {
+                    "ellipsis" => TextOverflow::Ellipsis,
+                    _ => TextOverflow::Clip,
+                };
+            }
+        }
         "overflow-wrap" | "word-wrap" => {
             if let Value::Keyword(k) = value {
                 style.overflow_wrap = match k.as_str() {
@@ -11215,6 +12306,64 @@ fn apply_decl(
                 style.border_radius = Some(*br);
             }
         }
+        "clip-path" => {
+            if let Value::ClipPath(cp) = value {
+                style.clip_path = match cp {
+                    ClipPath::None => None,
+                    ClipPath::Inset { .. } => Some(cp.clone()),
+                };
+            }
+        }
+        "object-fit" => {
+            if let Value::Keyword(k) = value {
+                style.object_fit = match k.as_str() {
+                    "contain" => ObjectFit::Contain,
+                    "cover" => ObjectFit::Cover,
+                    "none" => ObjectFit::None,
+                    "scale-down" => ObjectFit::ScaleDown,
+                    _ => ObjectFit::Fill,
+                };
+            }
+        }
+        "object-position" => {
+            // Same grammar as `background-position`, but the
+            // initial is `50% 50%` (centred on both axes).
+            let parse_pos = |tok: &str, axis_is_x: bool| -> Option<BackgroundPosition> {
+                match tok {
+                    "left" if axis_is_x => Some(BackgroundPosition::Start),
+                    "top" if !axis_is_x => Some(BackgroundPosition::Start),
+                    "center" => Some(BackgroundPosition::Center),
+                    "right" if axis_is_x => Some(BackgroundPosition::End),
+                    "bottom" if !axis_is_x => Some(BackgroundPosition::End),
+                    _ => dim_value(&parse_value(tok), style.font_size, root_font_size, viewport)
+                        .map(BackgroundPosition::Length),
+                }
+            };
+            let (x, y) = match value {
+                Value::Keyword(k) => (
+                    parse_pos(k, true).unwrap_or(BackgroundPosition::Center),
+                    BackgroundPosition::Center,
+                ),
+                Value::Raw(raw) => {
+                    let mut parts = raw.split_whitespace();
+                    let first = parts.next().unwrap_or("center");
+                    let second = parts.next();
+                    let x = parse_pos(first, true).unwrap_or(BackgroundPosition::Center);
+                    let y = match second {
+                        Some(tok) => parse_pos(tok, false).unwrap_or(BackgroundPosition::Center),
+                        None => BackgroundPosition::Center,
+                    };
+                    (x, y)
+                }
+                v => (
+                    dim_value(v, style.font_size, root_font_size, viewport)
+                        .map(BackgroundPosition::Length)
+                        .unwrap_or(BackgroundPosition::Center),
+                    BackgroundPosition::Center,
+                ),
+            };
+            style.object_position = (x, y);
+        }
         "box-shadow" => {
             if let Value::BoxShadow(shadows) = value {
                 style.box_shadow = shadows.clone();
@@ -11257,6 +12406,212 @@ fn apply_decl(
                 if let Some(c) = color {
                     style.border.color = *c;
                 }
+            }
+        }
+        // Record 97: per-side border longhands
+        // (`border-top-width`, `border-bottom-color`, …).
+        // The value is a `BorderSide` (concrete token) or a
+        // single resolved value (`var()` resolved by
+        // `resolve_vars` before this runs — Facebook's
+        // `border-top-color: var(--primary-text)` arrives as a
+        // plain color). The side comes from the property name.
+        "border-top-width" | "border-right-width" | "border-bottom-width"
+        | "border-left-width" | "border-inline-start-width"
+        | "border-inline-end-width" | "border-block-start-width"
+        | "border-block-end-width" => {
+            let side = border_side_idx(property, style.direction);
+            match value {
+                Value::BorderSide { width: Some(w), .. } => {
+                    style.border.widths[side] = *w;
+                }
+                Value::BorderLogicalSide { width: Some(w), .. } => {
+                    style.border.widths[side] = *w;
+                }
+                _ => {
+                    if let Some(Dim::Px(v)) =
+                        dim_value(value, style.font_size, root_font_size, viewport)
+                    {
+                        style.border.widths[side] = CssLength::Px(v);
+                    }
+                }
+            }
+        }
+        "border-top-style" | "border-right-style" | "border-bottom-style"
+        | "border-left-style" | "border-inline-start-style"
+        | "border-inline-end-style" | "border-block-start-style"
+        | "border-block-end-style" => {
+            // The style is uniform across sides (record 92's
+            // `Border` design), so the side itself is unused
+            // here — only which part the value carries matters.
+            match value {
+                Value::BorderSide { style: Some(s), .. } => {
+                    style.border.style = *s;
+                }
+                Value::BorderLogicalSide { style: Some(s), .. } => {
+                    style.border.style = *s;
+                }
+                Value::Keyword(k) => {
+                    if let Some(s) = border_style_keyword(k) {
+                        style.border.style = s;
+                    }
+                }
+                _ => {}
+            }
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color"
+        | "border-left-color" | "border-inline-start-color"
+        | "border-inline-end-color" | "border-block-start-color"
+        | "border-block-end-color" => {
+            match value {
+                Value::BorderSide { color: Some(c), .. } => {
+                    style.border.color = *c;
+                }
+                Value::BorderLogicalSide { color: Some(c), .. } => {
+                    style.border.color = *c;
+                }
+                Value::Color(r, g, b) => {
+                    style.border.color = Some((*r, *g, *b, 1.0));
+                }
+                Value::ColorA(r, g, b, a) => {
+                    style.border.color = Some((*r, *g, *b, *a));
+                }
+                Value::Keyword(k) if k == "currentcolor" => {
+                    style.border.color = None;
+                }
+                Value::Keyword(k) if k == "transparent" => {
+                    style.border.color = Some((0, 0, 0, 0.0));
+                }
+                _ => {}
+            }
+        }
+        // Record 97: logical border sides
+        // (`border-inline-start`, `border-block-end`, …). The
+        // physical slot resolves against `direction` at apply
+        // time, exactly like the record-92 margin/padding
+        // logicals.
+        "border-inline-start" | "border-inline-end" | "border-block-start"
+        | "border-block-end" => {
+            let side = match property {
+                "border-inline-start" => inline_start_idx(style.direction),
+                "border-inline-end" => inline_end_idx(style.direction),
+                "border-block-start" => 0,
+                _ => 2,
+            };
+            if let Value::BorderLogicalSide {
+                width,
+                style: s,
+                color,
+                ..
+            } = value
+            {
+                if let Some(w) = width {
+                    style.border.widths[side] = *w;
+                }
+                if let Some(s) = s {
+                    style.border.style = *s;
+                }
+                if let Some(c) = color {
+                    style.border.color = *c;
+                }
+            }
+        }
+        // Record 97: single-corner `border-radius` longhands —
+        // physical (`border-top-left-radius`) and logical
+        // (`border-start-start-radius`). Logical corners resolve
+        // against `direction` (horizontal writing mode only).
+        "border-top-left-radius" | "border-top-right-radius"
+        | "border-bottom-right-radius" | "border-bottom-left-radius"
+        | "border-start-start-radius" | "border-start-end-radius"
+        | "border-end-start-radius" | "border-end-end-radius" => {
+            let ltr = style.direction == Direction::Ltr;
+            let corner = match property {
+                "border-top-left-radius" => 0,
+                "border-top-right-radius" => 1,
+                "border-bottom-right-radius" => 2,
+                "border-bottom-left-radius" => 3,
+                "border-start-start-radius" => {
+                    if ltr {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                "border-start-end-radius" => {
+                    if ltr {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                "border-end-start-radius" => {
+                    if ltr {
+                        3
+                    } else {
+                        2
+                    }
+                }
+                _ => {
+                    if ltr {
+                        2
+                    } else {
+                        3
+                    }
+                }
+            };
+            if let Some(l) = match value {
+                // Record 97: the parser stores a corner longhand
+                // as `BorderCorner`; a `var()`-resolved value
+                // arrives as a plain length instead — and a
+                // `calc()` radius (`calc(var(--size-small) / 2)`,
+                // Facebook) evaluates through `dim_value`.
+                Value::BorderCorner(l) => Some(*l),
+                _ => CssLength::from_value(value).or_else(|| match dim_value(
+                    value,
+                    style.font_size,
+                    root_font_size,
+                    viewport,
+                ) {
+                    Some(Dim::Px(v)) => Some(CssLength::Px(v)),
+                    _ => None,
+                }),
+            } {
+                let mut radii = style.border_radius.unwrap_or(BorderRadius {
+                    top_left: CssLength::Px(0.0),
+                    top_right: CssLength::Px(0.0),
+                    bottom_right: CssLength::Px(0.0),
+                    bottom_left: CssLength::Px(0.0),
+                });
+                match corner {
+                    0 => radii.top_left = l,
+                    1 => radii.top_right = l,
+                    2 => radii.bottom_right = l,
+                    _ => radii.bottom_left = l,
+                }
+                style.border_radius = Some(radii);
+            }
+        }
+        // Record 97: `letter-spacing` / `word-spacing`
+        // (`normal` = 0; percentages are invalid for these
+        // properties and read as 0).
+        "letter-spacing" => {
+            style.letter_spacing =
+                spacing_px(value, style.font_size, root_font_size, viewport);
+        }
+        "word-spacing" => {
+            style.word_spacing =
+                spacing_px(value, style.font_size, root_font_size, viewport);
+        }
+        // Record 97: `text-transform` — case-mapping applied to
+        // the text as laid out (the DOM text is untouched; see
+        // `apply_text_transform` at the leaf-build sites).
+        "text-transform" => {
+            if let Value::Keyword(k) = value {
+                style.text_transform = match k.as_str() {
+                    "uppercase" => TextTransform::Uppercase,
+                    "lowercase" => TextTransform::Lowercase,
+                    "capitalize" => TextTransform::Capitalize,
+                    _ => TextTransform::None,
+                };
             }
         }
         "flex-direction" => {
@@ -11403,20 +12758,10 @@ fn apply_decl(
             }
         }
         "justify-content" => {
-            if let Value::Keyword(k) = value {
-                style.justify_content = match k.as_str() {
-                    "normal" => JustifyContent::NORMAL,
-                    "start" | "left" => JustifyContent::START,
-                    "end" | "right" => JustifyContent::END,
-                    "flex-start" => JustifyContent::FLEX_START,
-                    "flex-end" => JustifyContent::FLEX_END,
-                    "center" => JustifyContent::CENTER,
-                    "space-between" => JustifyContent::SPACE_BETWEEN,
-                    "space-around" => JustifyContent::SPACE_AROUND,
-                    "space-evenly" => JustifyContent::SPACE_EVENLY,
-                    "stretch" => JustifyContent::STRETCH,
-                    _ => style.justify_content,
-                };
+            if let Value::Keyword(k) = value
+                && let Some(v) = parse_justify_content_keyword(k)
+            {
+                style.justify_content = v;
             }
         }
         "align-items" => {
@@ -11450,20 +12795,10 @@ fn apply_decl(
             }
         }
         "align-content" => {
-            if let Value::Keyword(k) = value {
-                style.align_content = match k.as_str() {
-                    "normal" => AlignContent::NORMAL,
-                    "start" | "left" => AlignContent::START,
-                    "end" | "right" => AlignContent::END,
-                    "flex-start" => AlignContent::FLEX_START,
-                    "flex-end" => AlignContent::FLEX_END,
-                    "center" => AlignContent::CENTER,
-                    "space-between" => AlignContent::SPACE_BETWEEN,
-                    "space-around" => AlignContent::SPACE_AROUND,
-                    "space-evenly" => AlignContent::SPACE_EVENLY,
-                    "stretch" => AlignContent::STRETCH,
-                    _ => style.align_content,
-                };
+            if let Value::Keyword(k) = value
+                && let Some(v) = parse_align_content_keyword(k)
+            {
+                style.align_content = v;
             }
         }
         "grid-template-columns" => {
@@ -11531,6 +12866,25 @@ fn apply_decl(
                 // claims Lengths, so a `190px` count must not
                 // land here (it is an invalid count, ignored).
                 style.column_count = Some(n as u16);
+            }
+        }
+        // Record 99: `line-clamp` (and the `-webkit-line-clamp`
+        // alias — the modern property works standalone, no
+        // `-webkit-box` / `box-orient` dance required). `none`
+        // clears it; a bare integer 1..=1000 clamps to that many
+        // lines. Takes effect only with a non-visible overflow
+        // (the leaf records it only then).
+        "line-clamp" | "-webkit-line-clamp" => {
+            if let Value::Keyword(k) = value {
+                if k == "none" {
+                    style.line_clamp = None;
+                }
+            } else if matches!(value, Value::Raw(_))
+                && let Some(n) = number_value(value)
+                && n.fract() == 0.0
+                && (1.0..=1000.0).contains(&n)
+            {
+                style.line_clamp = Some(n as u32);
             }
         }
         "column-width" => {
@@ -11750,6 +13104,50 @@ fn apply_decl(
                 _ => return,
             };
             if let Some(v) = parse_align_items_keyword(raw) {
+                style.justify_self = v;
+            }
+        }
+        // `place-items` / `place-content` / `place-self` (Record 98):
+        // shorthands — one value sets both axes, two values set
+        // (align, justify). An unknown keyword drops that axis only;
+        // `auto` is valid only for `place-self` (the self properties
+        // keep it as their `None` initial).
+        "place-items" => {
+            let (first, second) = place_pair(value);
+            if let Some(tok) = first
+                && let Some(Some(v)) = parse_align_items_keyword(tok)
+            {
+                style.align_items = v;
+            }
+            if let Some(tok) = second
+                && let Some(Some(v)) = parse_align_items_keyword(tok)
+            {
+                style.justify_items = v;
+            }
+        }
+        "place-content" => {
+            let (first, second) = place_pair(value);
+            if let Some(tok) = first
+                && let Some(v) = parse_align_content_keyword(tok)
+            {
+                style.align_content = v;
+            }
+            if let Some(tok) = second
+                && let Some(v) = parse_justify_content_keyword(tok)
+            {
+                style.justify_content = v;
+            }
+        }
+        "place-self" => {
+            let (first, second) = place_pair(value);
+            if let Some(tok) = first
+                && let Some(v) = parse_align_items_keyword(tok)
+            {
+                style.align_self = v;
+            }
+            if let Some(tok) = second
+                && let Some(v) = parse_align_items_keyword(tok)
+            {
                 style.justify_self = v;
             }
         }
@@ -12052,7 +13450,7 @@ fn apply_decl(
         // Deliberately unmodelled in M2 (stored nowhere, never an
         // error): float/clear (no float layout yet), border widths
         // (no border painting yet), text-decoration, list-style-type,
-        // visibility, cursor, content. They are ignored
+        // cursor, content. They are ignored
         // here; adding them is data, not a rewrite.
         // (`justify-content` / `align-items` / `justify-items` /
         // `align-content` used to sit in this list; they are stored
@@ -12292,6 +13690,10 @@ fn dim_value_with_basis(
         Value::Vh(v) => Some(Dim::Vh(*v)),
         Value::Vw(v) => Some(Dim::Vw(*v)),
         Value::Keyword(k) if k == "auto" => None,
+        // Record 99: intrinsic sizing keywords.
+        Value::Keyword(k) if k == "min-content" => Some(Dim::MinContent),
+        Value::Keyword(k) if k == "max-content" => Some(Dim::MaxContent),
+        Value::Keyword(k) if k == "fit-content" => Some(Dim::FitContent),
         Value::Calc(expr) => {
             let ctx = CalcCtx {
                 font_size,
@@ -12359,11 +13761,14 @@ fn spacing_value(
         Value::Vw(v) => Some(Spacing::Vw(*v)),
         Value::Keyword(k) if k == "auto" => Some(Spacing::Auto),
         Value::Calc(_) | Value::Clamp { .. } => {
-            dim_value(value, font_size, root_font_size, viewport).map(|d| match d {
-                Dim::Px(v) => Spacing::Px(v),
-                Dim::Pct(f) => Spacing::Pct(f),
-                Dim::Vh(v) => Spacing::Vh(v),
-                Dim::Vw(v) => Spacing::Vw(v),
+            dim_value(value, font_size, root_font_size, viewport).and_then(|d| match d {
+                Dim::Px(v) => Some(Spacing::Px(v)),
+                Dim::Pct(f) => Some(Spacing::Pct(f)),
+                Dim::Vh(v) => Some(Spacing::Vh(v)),
+                Dim::Vw(v) => Some(Spacing::Vw(v)),
+                // Record 99: an intrinsic keyword is not a valid
+                // margin/padding — drop the declaration.
+                Dim::MinContent | Dim::MaxContent | Dim::FitContent => None,
             })
         }
         Value::Raw(raw) => parse_spacing_single(raw, font_size, root_font_size, viewport),
@@ -12708,7 +14113,17 @@ fn parse_grid_areas(raw: &str) -> Option<Vec<Vec<String>>> {
 /// Parse `aspect-ratio`: `<number> [ / <number> ]` (`auto` alone is
 /// `None` — no ratio). `16 / 9`, `2/1`, `1` all parse.
 fn parse_aspect_ratio(raw: &str) -> Option<(f32, f32)> {
-    let parts: Vec<&str> = raw.split('/').map(str::trim).collect();
+    // `auto` may lead the ratio (`aspect-ratio: auto 16 / 9`):
+    // drop that token, then parse `<w> / <h>`. A bare `auto`
+    // never reaches here (the caller maps it to None).
+    let mut toks = raw.split_whitespace();
+    let first = toks.next()?;
+    let ratio = if first.eq_ignore_ascii_case("auto") {
+        toks.collect::<Vec<_>>().join(" ")
+    } else {
+        raw.trim().to_string()
+    };
+    let parts: Vec<&str> = ratio.split('/').map(str::trim).collect();
     let w: f32 = parts.first()?.parse().ok()?;
     if !w.is_finite() || w <= 0.0 {
         return None;
@@ -12740,6 +14155,58 @@ fn parse_align_items_keyword(raw: &str) -> Option<Option<AlignItems>> {
         "stretch" => Some(AlignItems::STRETCH),
         _ => return None,
     })
+}
+
+/// One `align-content` keyword (Record 98: shared by the
+/// `align-content` longhand and `place-content`). Unknown keywords
+/// are `None` and the caller keeps the previous value.
+fn parse_align_content_keyword(raw: &str) -> Option<AlignContent> {
+    Some(match raw.trim().to_ascii_lowercase().as_str() {
+        "normal" => AlignContent::NORMAL,
+        "start" | "left" => AlignContent::START,
+        "end" | "right" => AlignContent::END,
+        "flex-start" => AlignContent::FLEX_START,
+        "flex-end" => AlignContent::FLEX_END,
+        "center" => AlignContent::CENTER,
+        "space-between" => AlignContent::SPACE_BETWEEN,
+        "space-around" => AlignContent::SPACE_AROUND,
+        "space-evenly" => AlignContent::SPACE_EVENLY,
+        "stretch" => AlignContent::STRETCH,
+        _ => return None,
+    })
+}
+
+/// One `justify-content` keyword (Record 98: shared by the
+/// `justify-content` longhand and `place-content`). Unknown keywords
+/// are `None` and the caller keeps the previous value.
+fn parse_justify_content_keyword(raw: &str) -> Option<JustifyContent> {
+    Some(match raw.trim().to_ascii_lowercase().as_str() {
+        "normal" => JustifyContent::NORMAL,
+        "start" | "left" => JustifyContent::START,
+        "end" | "right" => JustifyContent::END,
+        "flex-start" => JustifyContent::FLEX_START,
+        "flex-end" => JustifyContent::FLEX_END,
+        "center" => JustifyContent::CENTER,
+        "space-between" => JustifyContent::SPACE_BETWEEN,
+        "space-around" => JustifyContent::SPACE_AROUND,
+        "space-evenly" => JustifyContent::SPACE_EVENLY,
+        "stretch" => JustifyContent::STRETCH,
+        _ => return None,
+    })
+}
+
+/// Split a `place-*` value into its (align, justify) tokens: one
+/// token sets both axes, two tokens set (align, justify).
+fn place_pair(value: &Value) -> (Option<&str>, Option<&str>) {
+    let raw = match value {
+        Value::Keyword(k) => k.as_str(),
+        Value::Raw(raw) => raw.as_str(),
+        _ => return (None, None),
+    };
+    let mut toks = raw.split_whitespace();
+    let first = toks.next();
+    let second = toks.next().or(first);
+    (first, second)
 }
 
 /// Parse `grid-auto-flow`: `[ row | column ] || dense` — `row`,
@@ -12836,6 +14303,23 @@ fn track_size_to_taffy(
             Dim::Vw(v) => (
                 MinTrackSizingFunction::length(v / 100.0 * viewport.0),
                 MaxTrackSizingFunction::length(v / 100.0 * viewport.0),
+            ),
+            // Record 99: an intrinsic track size written as a
+            // `Fixed` dim (the track parser normally makes
+            // `TrackSize::MinContent` / `MaxContent` directly) —
+            // same mapping as those variants; `fit-content()`
+            // degrades to `auto` (record 98 follow-up).
+            Dim::MinContent => (
+                MinTrackSizingFunction::min_content(),
+                MaxTrackSizingFunction::min_content(),
+            ),
+            Dim::MaxContent => (
+                MinTrackSizingFunction::max_content(),
+                MaxTrackSizingFunction::max_content(),
+            ),
+            Dim::FitContent => (
+                MinTrackSizingFunction::auto(),
+                MaxTrackSizingFunction::auto(),
             ),
         },
         TrackSize::Fraction(f) => (
@@ -12979,16 +14463,27 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
         Dim::Pct(f) => Dimension::percent(f),
         Dim::Vh(v) => Dimension::length(v / 100.0 * viewport.1),
         Dim::Vw(v) => Dimension::length(v / 100.0 * viewport.0),
+        // Record 99: intrinsic sizing — Taffy 0.15 resolves these
+        // from the leaf's min/max-content (the measure path).
+        Dim::MinContent => Dimension::min_content(),
+        Dim::MaxContent => Dimension::max_content(),
+        Dim::FitContent => Dimension::fit_content(),
     };
     let dim_opt = |d: Option<Dim>| d.map(dim).unwrap_or(Dimension::auto());
     s.size.width = dim_opt(style.width);
     s.size.height = dim_opt(style.height);
     // min/max sizes are `LengthPercentageAuto` in taffy, not `Dimension`.
+    // Intrinsic keywords have no `LengthPercentageAuto` form — a
+    // `min-width: min-content` degrades to `auto` (the measure
+    // path's min-content already bounds the shrink below).
     let lpa = |d: Option<Dim>| match d {
         Some(Dim::Px(v)) => LengthPercentageAuto::length(v),
         Some(Dim::Pct(f)) => LengthPercentageAuto::percent(f),
         Some(Dim::Vh(v)) => LengthPercentageAuto::length(v / 100.0 * viewport.1),
         Some(Dim::Vw(v)) => LengthPercentageAuto::length(v / 100.0 * viewport.0),
+        Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent) => {
+            LengthPercentageAuto::auto()
+        }
         None => LengthPercentageAuto::auto(),
     };
     s.min_size.width = lpa(style.min_width);
@@ -13038,6 +14533,10 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
         Some(Dim::Pct(f)) => LengthPercentageAuto::percent(f),
         Some(Dim::Vh(v)) => LengthPercentageAuto::length(v / 100.0 * viewport.1),
         Some(Dim::Vw(v)) => LengthPercentageAuto::length(v / 100.0 * viewport.0),
+        // Record 99: an intrinsic inset is invalid CSS — auto.
+        Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent) => {
+            LengthPercentageAuto::auto()
+        }
         None => LengthPercentageAuto::auto(),
     };
     s.inset.top = inset(style.inset[0]);
@@ -13176,6 +14675,8 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
         Dim::Pct(f) => LengthPercentage::percent(f),
         Dim::Vh(v) => LengthPercentage::length(v / 100.0 * viewport.1),
         Dim::Vw(v) => LengthPercentage::length(v / 100.0 * viewport.0),
+        // Record 99: an intrinsic gap is invalid CSS — 0.
+        Dim::MinContent | Dim::MaxContent | Dim::FitContent => LengthPercentage::length(0.0),
     };
     s.gap.width = gap(style.grid_gap.1);
     s.gap.height = gap(style.grid_gap.0);
@@ -13753,6 +15254,529 @@ mod tests {
     }
 
     #[test]
+    fn record97_border_side_longhands() {
+        // Record 97: per-side border longhands — the most-used
+        // missing border properties in Facebook's stylesheet
+        // (~2,550 color longhands, ~730 width longhands). A lone
+        // part parses to a `BorderSide`; a `var()` resolves
+        // through the custom property (`--primary-text` from
+        // `:root`, exactly Facebook's shape).
+        let dom = parse_html(
+            r#"<div class="a" style="border-top-width:2px;border-top-color:#ff0000;border-bottom-width:3px;border-left-style:dashed"></div><div class="b" style="border-top-color:var(--primary-text)"></div>"#,
+        );
+        let sheet = Stylesheet::parse(":root { --primary-text: #050505; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let style_of = |class: &str| {
+            tree.boxes
+                .iter()
+                .find(|b| {
+                    b.dom.is_some_and(|id| {
+                        dom.attr(id, "class")
+                            .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+                    })
+                })
+                .expect("box exists")
+                .style
+                .clone()
+        };
+        let a = style_of("a");
+        assert_eq!(
+            a.border.widths,
+            [
+                CssLength::Px(2.0),
+                CssLength::Px(0.0),
+                CssLength::Px(3.0),
+                CssLength::Px(0.0)
+            ],
+            "top 2px, bottom 3px, others 0"
+        );
+        assert_eq!(a.border.color, Some((255, 0, 0, 1.0)), "top color red");
+        assert_eq!(
+            a.border.style,
+            BorderStyle::Dashed,
+            "left style dashed (uniform slot)"
+        );
+        assert_eq!(
+            style_of("b").border.color,
+            Some((5, 5, 5, 1.0)),
+            "var(--primary-text) resolves to #050505"
+        );
+    }
+
+    #[test]
+    fn record97_border_logical_sides_and_radius() {
+        // Record 97: logical border sides and corners resolve
+        // against `direction` — LTR inline-start is left, RTL it
+        // is right; start-start is top-left in LTR, top-right in
+        // RTL. Facebook's `border-inline-start-width: 0`,
+        // `border-inline-end-color: var(--xbot0hz)` and
+        // `border-end-end-radius: var(--x18vtcxu)` are this shape.
+        let dom = parse_html(
+            r#"<div class="a" style="border-inline-start-width:6px;border-inline-end-color:#00ff00;border-block-start-width:1px;border-start-start-radius:8px;border-end-end-radius:4px"></div><div class="b" dir="rtl" style="border-inline-start-width:6px;border-start-start-radius:8px"></div>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let style_of = |class: &str| {
+            tree.boxes
+                .iter()
+                .find(|b| {
+                    b.dom.is_some_and(|id| {
+                        dom.attr(id, "class")
+                            .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+                    })
+                })
+                .expect("box exists")
+                .style
+                .clone()
+        };
+        let a = style_of("a");
+        assert_eq!(
+            a.border.widths,
+            [
+                CssLength::Px(1.0),
+                CssLength::Px(0.0),
+                CssLength::Px(0.0),
+                CssLength::Px(6.0)
+            ],
+            "LTR: block-start=top 1px, inline-start=left 6px"
+        );
+        assert_eq!(
+            a.border.color,
+            Some((0, 255, 0, 1.0)),
+            "inline-end color green"
+        );
+        let radii = a.border_radius.expect("radius set");
+        assert_eq!(radii.top_left, CssLength::Px(8.0), "start-start = top-left");
+        assert_eq!(radii.bottom_right, CssLength::Px(4.0), "end-end = bottom-right");
+        assert_eq!(radii.top_right, CssLength::Px(0.0), "other corners 0");
+        let b = style_of("b");
+        assert_eq!(
+            b.border.widths[1],
+            CssLength::Px(6.0),
+            "RTL: inline-start is right"
+        );
+        assert_eq!(
+            b.border.widths[3],
+            CssLength::Px(0.0),
+            "RTL: left untouched"
+        );
+        assert_eq!(
+            b.border_radius.expect("radius set").top_right,
+            CssLength::Px(8.0),
+            "RTL: start-start = top-right"
+        );
+    }
+
+    #[test]
+    fn record97_border_axis_shorthands() {
+        // Record 97: `border-inline` / `border-block` expand to
+        // their two sides (like `margin`/`padding` do).
+        let dom = parse_html(
+            r#"<div class="a" style="border-inline:2px solid red;border-block:1px dashed blue"></div>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let style = tree
+            .boxes
+            .iter()
+            .find(|b| {
+                b.dom.is_some_and(|id| {
+                    dom.attr(id, "class")
+                        .is_some_and(|c| c.split_whitespace().any(|x| x == "a"))
+                })
+            })
+            .expect("box exists")
+            .style
+            .clone();
+        assert_eq!(
+            style.border.widths,
+            [
+                CssLength::Px(1.0),
+                CssLength::Px(2.0),
+                CssLength::Px(1.0),
+                CssLength::Px(2.0)
+            ],
+            "inline 2px (left/right), block 1px (top/bottom)"
+        );
+        assert_eq!(
+            style.border.style,
+            BorderStyle::Dashed,
+            "block (later) style wins the uniform slot"
+        );
+        assert_eq!(
+            style.border.color,
+            Some((0, 0, 255, 1.0)),
+            "block (later) color wins the uniform slot"
+        );
+    }
+
+    #[test]
+    fn record97_letter_spacing_widens_text() {
+        // Record 97: `letter-spacing` adds its advance after
+        // every glyph (cosmic-text `Attrs::letter_spacing`), so
+        // the shaped line grows by one spacing per glyph —
+        // measure and paint agree because both read the same
+        // buffer.
+        let width_of = |ls: &str| {
+            let dom = parse_html(&format!(
+                r#"<div style="letter-spacing:{ls}">ab</div>"#
+            ));
+            let sheet = Stylesheet::parse("");
+            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+            let leaf = tree
+                .boxes
+                .iter()
+                .find_map(|b| b.text.as_ref())
+                .expect("text leaf");
+            leaf.shaped
+                .as_ref()
+                .expect("preshaped")
+                .max_content
+        };
+        let w0 = width_of("0px");
+        let w4 = width_of("4px");
+        // Two glyphs, 4px each: the line grows by 8px.
+        assert!(
+            (w4 - w0 - 8.0).abs() < 1.0,
+            "letter-spacing 4px on 'ab' grows the line by 8px, got w0 {w0} w4 {w4}"
+        );
+    }
+
+    #[test]
+    fn record97_word_spacing_shifts_space_width() {
+        // Record 97: `word-spacing` adds to every inter-word gap
+        // — Wikipedia's search fieldset uses `word-spacing:-4px`.
+        // The shaped `space_width` is the natural space width
+        // plus the spacing (clamped at zero).
+        let space_of = |ws: &str| {
+            let dom = parse_html(&format!(
+                r#"<div style="word-spacing:{ws}">a b c</div>"#
+            ));
+            let sheet = Stylesheet::parse("");
+            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+            let leaf = tree
+                .boxes
+                .iter()
+                .find_map(|b| b.text.as_ref())
+                .expect("text leaf");
+            leaf.shaped.as_ref().expect("preshaped").space_width
+        };
+        let natural = space_of("0px");
+        assert!(
+            (space_of("6px") - natural - 6.0).abs() < 0.5,
+            "word-spacing 6px widens gaps by 6px (natural {natural})"
+        );
+        assert!(
+            (space_of("-4px") - natural + 4.0).abs() < 0.5,
+            "word-spacing -4px narrows gaps by 4px (natural {natural})"
+        );
+        assert!(
+            space_of("-100px") >= 0.0,
+            "a huge negative spacing never makes a negative gap"
+        );
+    }
+
+    #[test]
+    fn record97_text_transform_maps_leaf_text() {
+        // Record 97: `text-transform` maps the laid-out copy —
+        // the DOM text is untouched, only the leaf's spans
+        // change. Facebook lowercases its all-caps labels this
+        // way.
+        let texts_of = |transform: &str, text: &str| {
+            let dom = parse_html(&format!(
+                r#"<div style="text-transform:{transform}">{text}</div>"#
+            ));
+            let sheet = Stylesheet::parse("");
+            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+            tree.boxes
+                .iter()
+                .filter_map(|b| b.text.as_ref())
+                .map(|t| t.spans.iter().map(|s| s.text.clone()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            texts_of("lowercase", "HELLO WORLD").iter().any(|t| t == "hello world"),
+            "lowercase maps the leaf text"
+        );
+        assert!(
+            texts_of("uppercase", "hello world").iter().any(|t| t == "HELLO WORLD"),
+            "uppercase maps the leaf text"
+        );
+        assert!(
+            texts_of("capitalize", "hello world").iter().any(|t| t == "Hello World"),
+            "capitalize maps the leaf text"
+        );
+        assert!(
+            texts_of("capitalize", "don't stop").iter().any(|t| t == "Don't Stop"),
+            "capitalize keeps an apostrophe mid-word"
+        );
+    }
+
+    #[test]
+    fn record97_rgb_var_color_resolves() {
+        // Record 97: `rgb(var(--name))` resolves the triplet
+        // custom property to a plain color — for border colors,
+        // text `color`, and backgrounds alike. An undefined var
+        // with no fallback drops the declaration; a fallback
+        // triplet is used instead.
+        let dom = parse_html(
+            r#"<div class="a" style="border-top-color:rgb(var(--web-always-white));color:rgb(var(--ink))"></div><div class="b" style="border-top-color:rgba(var(--web-always-white),0.5)"></div><div class="c" style="border-top-color:rgb(var(--missing,1,2,3))"></div><div class="d" style="border-top-color:rgb(var(--missing))"></div>"#,
+        );
+        let sheet =
+            Stylesheet::parse(":root { --web-always-white: 255, 255, 255; --ink: 5, 5, 5; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let style_of = |class: &str| {
+            tree.boxes
+                .iter()
+                .find(|b| {
+                    b.dom.is_some_and(|id| {
+                        dom.attr(id, "class")
+                            .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+                    })
+                })
+                .expect("box exists")
+                .style
+                .clone()
+        };
+        assert_eq!(
+            style_of("a").border.color,
+            Some((255, 255, 255, 1.0)),
+            "rgb(var(--web-always-white)) resolves to white"
+        );
+        assert_eq!(
+            style_of("a").color,
+            [5, 5, 5],
+            "color: rgb(var(--ink)) resolves too"
+        );
+        assert_eq!(
+            style_of("b").border.color,
+            Some((255, 255, 255, 0.5)),
+            "rgba(var(), 0.5) keeps its alpha"
+        );
+        assert_eq!(
+            style_of("c").border.color,
+            Some((1, 2, 3, 1.0)),
+            "fallback triplet is used when the var is missing"
+        );
+        assert_eq!(
+            style_of("d").border.color, None,
+            "undefined var with no fallback drops the declaration (current color)"
+        );
+    }
+
+    #[test]
+    fn record97_to_pairs_shows_new_properties() {
+        // Record 97: the DevTools computed-style readout shows
+        // the new properties, so an inspector look at a Facebook
+        // node reports what the cascade actually produced.
+        let dom = parse_html("<html><body><div>hi</div></body></html>");
+        let styles = styles_for(
+            "<html><body><div>hi</div></body></html>",
+            "div { letter-spacing: 2px; word-spacing: -1px; text-transform: uppercase; }",
+            (1024.0, 768.0),
+        );
+        let div = dom
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| dom.tag(id) == Some("div"))
+            .expect("div exists");
+        let style = styles.get(&div).expect("div has a style");
+        let pairs: HashMap<String, String> = style.to_pairs().into_iter().collect();
+        assert_eq!(
+            pairs.get("letter-spacing").map(String::as_str),
+            Some("2px"),
+            "letter-spacing in the readout"
+        );
+        assert_eq!(
+            pairs.get("word-spacing").map(String::as_str),
+            Some("-1px"),
+            "word-spacing in the readout"
+        );
+        assert_eq!(
+            pairs.get("text-transform").map(String::as_str),
+            Some("uppercase"),
+            "text-transform in the readout"
+        );
+    }
+
+    /// Real-bytes probe (record 97): parse Facebook's actual
+    /// `fb-main.css` (1.4 MB, `$PLUTO_RECORD92_DIR`) and show
+    /// the new longhands arrive as typed values — before this
+    /// round every one of these fell to `Raw` (ignored) or to a
+    /// collapsed uniform slot. Also drives Wikipedia's real
+    /// `word-spacing:-4px` fieldset rule through the cascade.
+    /// `#[ignore]`d: needs the archive on disk.
+    #[test]
+    #[ignore]
+    fn record97_facebook_border_longhands_probe() {
+        let dir = std::env::var("PLUTO_RECORD92_DIR")
+            .unwrap_or_else(|_| "../../../pluto-archives/record92".to_string());
+        let css = std::fs::read_to_string(format!("{dir}/fb-main.css"))
+            .unwrap_or_else(|e| panic!("record97 probe needs {dir}/fb-main.css: {e}"));
+        let sheet = Stylesheet::parse(&css);
+        // NOTE: `sheet.errors` is NOT empty for real Facebook
+        // CSS — `@property`, `@container`, `:-webkit-autofill`,
+        // `::backdrop` and friends are pre-existing parser gaps,
+        // unrelated to this round. The probe asserts only that
+        // the border longhands themselves parse to typed values.
+        let mut color_longhands = 0;
+        let mut width_longhands = 0;
+        let mut radius_corners = 0;
+        let mut raw_longhands = 0;
+        // Residual Raw shapes (all pre-existing gaps or invalid
+        // declarations — none of them is a longhand this round
+        // should have parsed):
+        let mut raw_css_wide = 0; // `unset`/`initial`/`inherit`: valid, but a cross-cutting feature
+        let mut raw_none = 0; // `none` as a width: invalid, correctly dropped
+        let mut raw_color_mix = 0; // `color-mix(...)`: unsupported color function
+        let mut raw_system = 0; // `CanvasText` etc.: CSS system colors, theme-dependent, unsupported
+        let mut raw_invalid_multi = 0; // multi-part value on a single-part longhand: invalid, correctly dropped
+        let mut raw_other = 0;
+        let mut found_top_color_var = false;
+        let mut found_inline_start_width_zero = false;
+        let mut found_end_end_radius_var = false;
+        let mut found_letter_spacing_zero = false;
+        let mut found_text_transform_lowercase = false;
+        for rule in &sheet.rules {
+            for d in &rule.declarations {
+                let p = d.property.as_str();
+                let is_color = p.ends_with("-color")
+                    && (p.starts_with("border-top-")
+                        || p.starts_with("border-right-")
+                        || p.starts_with("border-bottom-")
+                        || p.starts_with("border-left-")
+                        || p.starts_with("border-inline-")
+                        || p.starts_with("border-block-"));
+                let is_width = p.ends_with("-width")
+                    && (p.starts_with("border-top-")
+                        || p.starts_with("border-right-")
+                        || p.starts_with("border-bottom-")
+                        || p.starts_with("border-left-")
+                        || p.starts_with("border-inline-")
+                        || p.starts_with("border-block-"));
+                let is_corner = p.ends_with("-radius")
+                    && (p.starts_with("border-top-")
+                        || p.starts_with("border-bottom-")
+                        || p.starts_with("border-start-")
+                        || p.starts_with("border-end-"));
+                if is_color {
+                    color_longhands += 1;
+                }
+                if is_width {
+                    width_longhands += 1;
+                }
+                if is_corner {
+                    radius_corners += 1;
+                }
+                if (is_color || is_width || is_corner)
+                    && let Value::Raw(r) = &d.value
+                {
+                    raw_longhands += 1;
+                    match r.as_str() {
+                        "unset" | "initial" | "inherit" | "revert" => raw_css_wide += 1,
+                        "none" => raw_none += 1,
+                        // CSS system colors (theme-dependent).
+                        "Canvas" | "CanvasText" | "LinkText" | "VisitedText"
+                        | "ActiveText" | "ButtonFace" | "ButtonText" | "ButtonBorder"
+                        | "Field" | "FieldText" | "Highlight" | "HighlightText"
+                        | "SelectedItem" | "SelectedItemText" | "Mark" | "MarkText"
+                        | "GrayText" | "AccentColor" | "AccentColorText" => raw_system += 1,
+                        _ if r.starts_with("color-mix(") => raw_color_mix += 1,
+                        _ if r.contains(' ') => raw_invalid_multi += 1,
+                        _ => {
+                            raw_other += 1;
+                            eprintln!("[probe] RAW-OTHER {} = {r:?}", d.property);
+                        }
+                    }
+                    if raw_longhands <= 12 {
+                        eprintln!("[probe] RAW {} = {:?}", d.property, r);
+                    }
+                }
+                match (&d.property[..], &d.value) {
+                    ("border-top-color", Value::Var { name, .. })
+                        if name == "--primary-text" =>
+                    {
+                        found_top_color_var = true
+                    }
+                    (
+                        "border-inline-start-width",
+                        Value::BorderLogicalSide {
+                            width: Some(CssLength::Px(0.0)),
+                            ..
+                        },
+                    ) => found_inline_start_width_zero = true,
+                    ("border-end-end-radius", Value::Var { name, .. })
+                        if name == "--x18vtcxu" =>
+                    {
+                        found_end_end_radius_var = true
+                    }
+                    ("letter-spacing", Value::Length(0.0)) => {
+                        found_letter_spacing_zero = true
+                    }
+                    ("text-transform", Value::Keyword(k)) if k == "lowercase" => {
+                        found_text_transform_lowercase = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+        eprintln!(
+            "[probe] fb border longhands: color={color_longhands} width={width_longhands} radius={radius_corners} raw={raw_longhands} (css-wide={raw_css_wide} none={raw_none} color-mix={raw_color_mix} system={raw_system} invalid-multi={raw_invalid_multi} other={raw_other})"
+        );
+        assert!(color_longhands > 2000, "fb color longhands, got {color_longhands}");
+        assert!(width_longhands > 500, "fb width longhands, got {width_longhands}");
+        assert!(radius_corners > 1500, "fb radius corners, got {radius_corners}");
+        assert_eq!(
+            raw_other, 0,
+            "every Raw longhand is a known shape (css-wide / none / color-mix / system / invalid multi-part)"
+        );
+        assert!(
+            raw_longhands < 100,
+            "Raw residual is only the known shapes, got {raw_longhands}"
+        );
+        assert!(found_top_color_var, ".x10t1j1p border-top-color:var(--primary-text)");
+        assert!(
+            found_inline_start_width_zero,
+            ".x14e42zd border-inline-start-width:0"
+        );
+        assert!(
+            found_end_end_radius_var,
+            ".x110lhbt border-end-end-radius:var(--x18vtcxu)"
+        );
+        assert!(found_letter_spacing_zero, ".x12oo3zp letter-spacing:0");
+        assert!(
+            found_text_transform_lowercase,
+            ".x1kyqaxf text-transform:lowercase"
+        );
+        // Wikipedia's real fieldset rule, driven through the
+        // cascade: the file really does carry it, and the
+        // computed value is -4px.
+        let wiki = std::fs::read_to_string(format!("{dir}/wikipedia.html"))
+            .unwrap_or_else(|e| panic!("record97 probe needs {dir}/wikipedia.html: {e}"));
+        assert!(
+            wiki.contains("word-spacing:-4px"),
+            "wikipedia.html carries the -4px fieldset rule"
+        );
+        let styles = styles_for(
+            r#"<div class="search-container"><fieldset><input></fieldset></div>"#,
+            ".search-container fieldset { word-spacing: -4px; }",
+            (1024.0, 768.0),
+        );
+        let fs = styles
+            .values()
+            .find(|s| s.word_spacing == -4.0)
+            .expect("fieldset computes word-spacing -4px");
+        assert_eq!(fs.word_spacing, -4.0);
+    }
+
+    #[test]
     fn inter_inline_whitespace_is_one_space_not_nothing() {
         // Facebook on-box (video, 2026-11-30): "Explore the
         // thingsyou love." and footer links running together
@@ -13960,6 +15984,141 @@ mod tests {
         assert_eq!(tree.scrollable_size(outer), Some((0.0, 0.0)));
         let hidden = find_element(&dom, dom.root().unwrap(), "div").unwrap();
         assert_eq!(tree.scrollable_size(hidden), None);
+    }
+
+    /// `box_metrics` (record 102): client size is the border box
+    /// minus borders; scroll size is the content extent; the
+    /// offset parent is the nearest positioned ancestor (body when
+    /// none); offsets are relative to its padding box.
+    #[test]
+    fn record102_box_metrics_client_scroll_and_offset_parent() {
+        let dom = parse_html(
+            r#"<div class="wrap"><div class="outer"><div class="tall"></div><div class="wide"></div></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".wrap { position: relative; } \
+             .outer { box-sizing: border-box; height: 100px; width: 200px; overflow: auto; border: 4px solid black; } \
+             .tall { height: 250px; } .wide { width: 900px; height: 10px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let outer = id_of_class(&tree, &dom, "outer");
+        let wrap = id_of_class(&tree, &dom, "wrap");
+        let m = tree.box_metrics(outer, &dom).expect("outer has metrics");
+        // Border box 200x100 with a 4px border: client 192x92.
+        assert_eq!((m.client_width, m.client_height), (192.0, 92.0));
+        // Content: wide child 900 wide, tall child 250 + wide 10 = 260
+        // tall; measured from the padding-box origin, so the scroll
+        // size is the full content extent, not the offset maximum.
+        assert_eq!((m.scroll_width, m.scroll_height), (900.0, 260.0));
+        assert_eq!((m.scroll_top, m.scroll_left), (0.0, 0.0));
+        // Offset parent is the positioned .wrap; the outer's border
+        // box sits at the wrap's padding origin (both at the body's
+        // top-left once the 8px body margin cancels).
+        assert_eq!(m.offset_parent, Some(wrap));
+        assert_eq!((m.offset_top, m.offset_left), (0.0, 0.0));
+        // The tall child: offset parent is .outer (nearest
+        // positioned ancestor is .wrap, but .outer is not
+        // positioned — so the child's offset parent is .wrap too).
+        let tall = id_of_class(&tree, &dom, "tall");
+        let tm = tree.box_metrics(tall, &dom).expect("tall has metrics");
+        assert_eq!(tm.offset_parent, Some(wrap));
+        assert_eq!(tm.offset_top, 4.0);
+        assert_eq!(tm.offset_left, 4.0);
+    }
+
+    /// `border` is NOT inherited (record 102): a bordered parent's
+    /// children must resolve to zero border widths — before the fix
+    /// the parent's 4px border cloned down the subtree and every
+    /// child grew by 8px on each axis.
+    #[test]
+    fn record102_border_does_not_inherit_to_children() {
+        let dom = parse_html(
+            r#"<div class="outer"><div class="child"></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".outer { border: 4px solid black; } .child { height: 50px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let child = id_of_class(&tree, &dom, "child");
+        let child_boxes = tree.boxes_for_dom(child);
+        let widths = child_boxes.first().unwrap().style.border.widths;
+        assert!(
+            widths.iter().all(|w| matches!(w, CssLength::Px(0.0))),
+            "child must have zero border widths, got {widths:?}"
+        );
+        let child_box = child_boxes.first().unwrap();
+        assert_eq!(child_box.height, 50.0);
+    }
+
+    /// `box_metrics` (record 102): `overflow: visible` content
+    /// still counts toward scroll size, and a `display: none`
+    /// element has no metrics at all.
+    #[test]
+    fn record102_box_metrics_visible_overflow_and_display_none() {
+        let dom = parse_html(
+            r#"<div class="hide"></div><div class="plain"><div class="wide"></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".hide { display: none; } \
+             .plain { height: 100px; } .wide { width: 900px; height: 10px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let plain = id_of_class(&tree, &dom, "plain");
+        let m = tree.box_metrics(plain, &dom).expect("plain has metrics");
+        assert_eq!(m.scroll_width, 900.0);
+        assert_eq!(m.scroll_height, 100.0);
+        // Full width minus the 8px body margins on each side.
+        assert_eq!(m.client_width, 784.0);
+        let hidden = find_element(&dom, dom.root().unwrap(), "div").unwrap();
+        assert_eq!(tree.box_metrics(hidden, &dom), None);
+    }
+
+    /// `box_metrics` (record 102): a scrolled container reports
+    /// its retained offset, and the offset parent of a `fixed`
+    /// element is null with viewport-relative offsets.
+    #[test]
+    fn record102_box_metrics_scroll_offsets_and_fixed() {
+        let dom = parse_html(
+            r#"<div class="outer"><div class="tall"></div></div><div class="fixed"></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".outer { height: 100px; overflow: auto; } .tall { height: 250px; } \
+             .fixed { position: fixed; top: 30px; left: 40px; width: 50px; height: 20px; }",
+        );
+        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let outer = id_of_class(&tree, &dom, "outer");
+        tree.set_scroll_offset(outer, 0.0, 60.0);
+        let m = tree.box_metrics(outer, &dom).expect("outer has metrics");
+        assert_eq!((m.scroll_top, m.scroll_left), (60.0, 0.0));
+        // Scrolling the outer does not change its child's offset
+        // relative to it: the offset is a layout position.
+        let tall = id_of_class(&tree, &dom, "tall");
+        let tm = tree.box_metrics(tall, &dom).expect("tall has metrics");
+        assert_eq!((tm.offset_top, tm.offset_left), (0.0, 0.0));
+        let fixed = id_of_class(&tree, &dom, "fixed");
+        let fm = tree.box_metrics(fixed, &dom).expect("fixed has metrics");
+        assert_eq!(fm.offset_parent, None);
+        assert_eq!((fm.offset_top, fm.offset_left), (30.0, 40.0));
+    }
+
+    /// `box_metrics` (record 102): `<body>` / `<html>` have a null
+    /// offset parent and zero offsets; the document element's
+    /// scroll position is the viewport scroll.
+    #[test]
+    fn record102_box_metrics_body_and_document_element() {
+        let dom = parse_html(r#"<div class="box"></div>"#);
+        let sheet = Stylesheet::parse(".box { height: 50px; }");
+        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        tree.set_viewport_scroll(0.0, 120.0);
+        let html = tree.html_id(&dom).expect("html");
+        let hm = tree.box_metrics(html, &dom).expect("html has metrics");
+        assert_eq!(hm.offset_parent, None);
+        assert_eq!((hm.offset_top, hm.offset_left), (0.0, 0.0));
+        assert_eq!((hm.scroll_top, hm.scroll_left), (120.0, 0.0));
+        let body = tree.body_id(&dom).expect("body");
+        let bm = tree.box_metrics(body, &dom).expect("body has metrics");
+        assert_eq!(bm.offset_parent, None);
+        assert_eq!((bm.offset_top, bm.offset_left), (0.0, 0.0));
     }
 
     // ---- M6 Phase 3 (Rec 1/2/3): fixed / absolute / sticky ----
@@ -16282,7 +18441,10 @@ mod tests {
             shaped: None,
             control_width: None,
             single_line: false,
+            line_clamp: None,
             atomics: Vec::new(),
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
         };
         let shaped = fs.shape_text(&leaf);
         assert_eq!(shaped.segments.len(), 1);
@@ -18830,5 +20992,815 @@ mod tests {
                 max_x
             );
         }
+    }
+
+    // Record 98 audit probe: flex/grid gaps vs real-world usage.
+    // Each test drives one candidate through the real pipeline
+    // (parse -> cascade -> taffy) and asserts box geometry.
+    fn record98_at(tree: &LayoutTree, dom: &Dom, root: DomId, class: &str) -> LayoutBox {
+        let id = find_by_class(dom, root, class).unwrap();
+        tree.boxes
+            .iter()
+            .find(|b| b.dom == Some(id))
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn record98_flex_gap_applies() {
+        let dom = parse_html(
+            r#"<div class="row"><div class="a">A</div><div class="b">B</div><div class="c">C</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .row { display: flex; gap: 10px; width: 300px; } .a, .b, .c { width: 50px; height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b, c) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+            record98_at(&tree, &dom, root, "c"),
+        );
+        assert!((b.x - (a.x + 60.0)).abs() < 0.5, "b x {} (gap 10 after 50px a)", b.x);
+        assert!((c.x - (a.x + 120.0)).abs() < 0.5, "c x {}", c.x);
+    }
+
+    #[test]
+    fn record98_flex_row_and_column_gap() {
+        let dom = parse_html(
+            r#"<div class="row"><div class="a">A</div><div class="b">B</div><div class="c">C</div><div class="d">D</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .row { display: flex; flex-wrap: wrap; row-gap: 20px; column-gap: 10px; width: 120px; } .a, .b, .c, .d { width: 50px; height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b, c, d) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+            record98_at(&tree, &dom, root, "c"),
+            record98_at(&tree, &dom, root, "d"),
+        );
+        // Two per line: a b / c d. Column gap 10, row gap 20.
+        assert!((b.x - (a.x + 60.0)).abs() < 0.5, "b x {}", b.x);
+        assert!((c.y - (a.y + 40.0)).abs() < 0.5, "c y {} (20px row gap)", c.y);
+        assert!((d.x - (c.x + 60.0)).abs() < 0.5, "d x {}", d.x);
+        assert!((d.y - (c.y)).abs() < 0.5, "d y {}", d.y);
+    }
+
+    #[test]
+    fn record98_grid_auto_fill_explicit() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="a">A</div><div class="b">B</div><div class="c">C</div><div class="d">D</div><div class="e">E</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); width: 1000px; } .a, .b, .c, .d, .e { height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b, c, d, e) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+            record98_at(&tree, &dom, root, "c"),
+            record98_at(&tree, &dom, root, "d"),
+            record98_at(&tree, &dom, root, "e"),
+        );
+        // 1000px / 200px min = 5 tracks of 200px.
+        assert!((a.width - 200.0).abs() < 0.5, "a width {}", a.width);
+        assert!((b.x - 200.0).abs() < 0.5, "b x {}", b.x);
+        assert!((c.x - 400.0).abs() < 0.5, "c x {}", c.x);
+        assert!((d.x - 600.0).abs() < 0.5, "d x {}", d.x);
+        assert!((e.x - 800.0).abs() < 0.5, "e x {}", e.x);
+    }
+
+    #[test]
+    fn record98_grid_auto_fit_explicit() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); width: 1000px; } .a, .b { height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+        );
+        // auto-fit collapses the 3 empty tracks: 2 tracks of 500px.
+        assert!((a.width - 500.0).abs() < 0.5, "a width {}", a.width);
+        assert!((b.x - 500.0).abs() < 0.5, "b x {}", b.x);
+    }
+
+    #[test]
+    fn record98_place_items_center() {
+        let dom = parse_html(r#"<div class="grid"><div class="a">A</div></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .grid { display: grid; place-items: center; width: 200px; height: 200px; } .a { width: 50px; height: 50px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let a = record98_at(&tree, &dom, root, "a");
+        assert!((a.x - 75.0).abs() < 0.5, "a x {} (centered in 200px)", a.x);
+        assert!((a.y - 75.0).abs() < 0.5, "a y {}", a.y);
+    }
+
+    #[test]
+    fn record98_place_content_center() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .grid { display: grid; grid-template-columns: 50px 50px; place-content: center; width: 200px; height: 200px; } .a, .b { height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+        );
+        // Tracks 100px wide in a 200px grid: x offset 50. One 20px
+        // row in a 200px grid: y offset 90.
+        assert!((a.x - 50.0).abs() < 0.5, "a x {}", a.x);
+        assert!((a.y - 90.0).abs() < 0.5, "a y {}", a.y);
+        assert!((b.x - 100.0).abs() < 0.5, "b x {}", b.x);
+    }
+
+    #[test]
+    fn record98_place_self_center() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .grid { display: grid; grid-template-columns: 100px 100px; width: 200px; height: 200px; } .a { width: 50px; height: 50px; place-self: center; } .b { width: 50px; height: 50px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+        );
+        // a centers in its 100x200 cell: x 25, y 75. b stays top-left
+        // of its cell: x 100, y 0.
+        assert!((a.x - 25.0).abs() < 0.5, "a x {}", a.x);
+        assert!((a.y - 75.0).abs() < 0.5, "a y {}", a.y);
+        assert!((b.x - 100.0).abs() < 0.5, "b x {}", b.x);
+        assert!((b.y - 0.0).abs() < 0.5, "b y {}", b.y);
+    }
+
+    #[test]
+    fn record98_place_items_two_values() {
+        let dom = parse_html(r#"<div class="grid"><div class="a">A</div></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .grid { display: grid; place-items: end start; width: 200px; height: 200px; } .a { width: 50px; height: 50px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let a = record98_at(&tree, &dom, root, "a");
+        // align-items end -> y 150; justify-items start -> x 0.
+        assert!((a.x - 0.0).abs() < 0.5, "a x {}", a.x);
+        assert!((a.y - 150.0).abs() < 0.5, "a y {}", a.y);
+    }
+
+    #[test]
+    fn record98_place_content_two_values() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .grid { display: grid; grid-template-columns: 50px 50px; place-content: end space-between; width: 200px; height: 200px; } .a, .b { height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+        );
+        // align-content end -> the one row sits at y 180;
+        // justify-content space-between -> tracks at x 0 and x 150.
+        assert!((a.x - 0.0).abs() < 0.5, "a x {}", a.x);
+        assert!((a.y - 180.0).abs() < 0.5, "a y {}", a.y);
+        assert!((b.x - 150.0).abs() < 0.5, "b x {}", b.x);
+        assert!((b.y - 180.0).abs() < 0.5, "b y {}", b.y);
+    }
+
+    #[test]
+    fn record98_aspect_ratio_auto_with_ratio() {
+        let dom = parse_html(r#"<div class="box"></div>"#);
+        let sheet = Stylesheet::parse("body { margin: 0; } .box { width: 160px; aspect-ratio: auto 16 / 9; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let b = record98_at(&tree, &dom, root, "box");
+        assert!((b.height - 90.0).abs() < 0.5, "height {} (160 at 16/9)", b.height);
+    }
+
+    #[test]
+    fn record98_flex_wrap_align_content_center() {
+        let dom = parse_html(
+            r#"<div class="row"><div class="a">A</div><div class="b">B</div><div class="c">C</div><div class="d">D</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .row { display: flex; flex-wrap: wrap; align-content: center; width: 200px; height: 200px; } .a, .b, .c, .d { width: 100px; height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, c) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "c"),
+        );
+        // Two 20px lines = 40px content, centered in 200px: lines
+        // at y 80 and y 100.
+        assert!((a.y - 80.0).abs() < 0.5, "a y {}", a.y);
+        assert!((c.y - 100.0).abs() < 0.5, "c y {}", c.y);
+    }
+
+    #[test]
+    fn record98_flex_wrap_reverse() {
+        let dom = parse_html(
+            r#"<div class="row"><div class="a">A</div><div class="b">B</div><div class="c">C</div><div class="d">D</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .row { display: flex; flex-wrap: wrap-reverse; align-content: flex-start; width: 200px; height: 200px; } .a, .b, .c, .d { width: 100px; height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, c) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "c"),
+        );
+        // Lines stack from the bottom: first line y 180, second 160.
+        assert!((a.y - 180.0).abs() < 0.5, "a y {}", a.y);
+        assert!((c.y - 160.0).abs() < 0.5, "c y {}", c.y);
+    }
+
+    #[test]
+    fn record98_grid_negative_line_span() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .grid { display: grid; grid-template-columns: 100px 100px 100px; width: 300px; } .a { grid-column: 1 / -1; height: 20px; } .b { height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let a = record98_at(&tree, &dom, root, "a");
+        assert!((a.width - 300.0).abs() < 0.5, "a width {} (spans all 3 tracks)", a.width);
+        assert!((a.x - 0.0).abs() < 0.5, "a x {}", a.x);
+    }
+
+    #[test]
+    fn record98_justify_content_space_evenly() {
+        let dom = parse_html(
+            r#"<div class="row"><div class="a">A</div><div class="b">B</div><div class="c">C</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .row { display: flex; justify-content: space-evenly; width: 300px; } .a, .b, .c { width: 50px; height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b, c) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+            record98_at(&tree, &dom, root, "c"),
+        );
+        // 150px free / 4 gaps = 37.5 each; taffy rounds half-pixels
+        // up in the final positions (38 / 125 / 213), so the
+        // tolerance here is a whole pixel, not half.
+        assert!((a.x - 37.5).abs() < 1.0, "a x {}", a.x);
+        assert!((b.x - 125.0).abs() < 1.0, "b x {}", b.x);
+        assert!((c.x - 212.5).abs() < 1.0, "c x {}", c.x);
+    }
+
+    #[test]
+    fn record98_flex_basis_content() {
+        let dom = parse_html(r#"<div class="row"><div class="a">Hello world, this is long</div><div class="b">B</div></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .row { display: flex; width: 300px; } .a { flex-basis: content; height: 20px; } .b { width: 50px; height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let a = record98_at(&tree, &dom, root, "a");
+        // `content` sizes to the text, not to zero: the box must be
+        // wider than a bare flex-basis fallback would give it.
+        assert!(a.width > 50.0, "a width {} (content-sized, not collapsed)", a.width);
+    }
+
+    #[test]
+    fn record98_flex_basis_grow_interplay() {
+        let dom = parse_html(
+            r#"<div class="row"><div class="a">A</div><div class="b">B</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .row { display: flex; width: 300px; } .a, .b { flex-basis: 100px; flex-grow: 1; height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+        );
+        // 100px free shared equally: 150px each.
+        assert!((a.width - 150.0).abs() < 0.5, "a width {}", a.width);
+        assert!((b.x - 150.0).abs() < 0.5, "b x {}", b.x);
+        assert!((b.width - 150.0).abs() < 0.5, "b width {}", b.width);
+    }
+
+    #[test]
+    fn record98_grid_template_areas_named() {
+        let dom = parse_html(
+            r#"<div class="grid"><div class="head">H</div><div class="main">M</div><div class="side">S</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .grid { display: grid; grid-template-areas: \"head head\" \"main side\"; grid-template-columns: 200px 100px; grid-template-rows: 40px 60px; width: 300px; } .head { grid-area: head; } .main { grid-area: main; } .side { grid-area: side; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (h, m, s) = (
+            record98_at(&tree, &dom, root, "head"),
+            record98_at(&tree, &dom, root, "main"),
+            record98_at(&tree, &dom, root, "side"),
+        );
+        assert!((h.width - 300.0).abs() < 0.5, "head width {}", h.width);
+        assert!((h.height - 40.0).abs() < 0.5, "head height {}", h.height);
+        assert!((m.x - 0.0).abs() < 0.5, "main x {}", m.x);
+        assert!((m.y - 40.0).abs() < 0.5, "main y {}", m.y);
+        assert!((m.width - 200.0).abs() < 0.5, "main width {}", m.width);
+        assert!((s.x - 200.0).abs() < 0.5, "side x {}", s.x);
+        assert!((s.y - 40.0).abs() < 0.5, "side y {}", s.y);
+        assert!((s.width - 100.0).abs() < 0.5, "side width {}", s.width);
+    }
+
+    // Record 99 audit probes: layout candidates vs real-world
+    // usage. Each drives one candidate through parse -> cascade
+    // -> taffy and asserts the geometry a browser would produce.
+    // Probes that fail name the round's work; probes that pass
+    // stay as regression tests.
+
+    #[test]
+    fn record99_audit_table_two_by_two() {
+        // A 2x2 table: cells share rows, not a vertical stack.
+        let dom = parse_html(
+            r#"<div class="t"><div class="r1"><div class="a">A</div><div class="b">B</div></div><div class="r2"><div class="c">C</div><div class="d">D</div></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { display: table; width: 200px; } \
+             .r1, .r2 { display: table-row; } \
+             .a, .b, .c, .d { display: table-cell; width: 100px; height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b, c, d) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+            record98_at(&tree, &dom, root, "c"),
+            record98_at(&tree, &dom, root, "d"),
+        );
+        assert!((b.x - 100.0).abs() < 0.5, "b right of a: b x {}", b.x);
+        assert!((b.y - a.y).abs() < 0.5, "b same row as a: b y {}", b.y);
+        assert!((c.y - 20.0).abs() < 0.5, "c second row: c y {}", c.y);
+        assert!((c.x - a.x).abs() < 0.5, "c under a: c x {}", c.x);
+        assert!((d.x - 100.0).abs() < 0.5, "d right of c: d x {}", d.x);
+        assert!((d.y - c.y).abs() < 0.5, "d same row as c: d y {}", d.y);
+    }
+
+    #[test]
+    fn record99_table_real_markup_two_by_two() {
+        // Real `<table>` markup: the UA stylesheet supplies
+        // `display: table` / `table-row` / `table-cell`, so the
+        // same row geometry must come out without author CSS.
+        let dom = parse_html(
+            r#"<table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>"#,
+        );
+        let sheet = Stylesheet::parse("body { margin: 0; } table { width: 200px; } td { width: 100px; height: 20px; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        // Cells hold text leaves; the cell boxes are their parents.
+        let cell_of = |text: &str| -> LayoutBox {
+            let leaf = tree
+                .boxes
+                .iter()
+                .find(|b| {
+                    b.text.as_ref().is_some_and(|t| {
+                        t.spans.iter().any(|s| s.text.trim() == text)
+                    })
+                })
+                .unwrap();
+            let parent = leaf.parent.unwrap();
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(parent))
+                .unwrap()
+                .clone()
+        };
+        let (a, b, c, d) = (
+            cell_of("A"),
+            cell_of("B"),
+            cell_of("C"),
+            cell_of("D"),
+        );
+        assert!((b.x - 100.0).abs() < 0.5, "B right of A: B x {}", b.x);
+        assert!((b.y - a.y).abs() < 0.5, "B same row as A: B y {}", b.y);
+        // Row height 22: 20px content + the UA sheet's 1px td
+        // padding top and bottom.
+        assert!((c.y - 22.0).abs() < 0.5, "C second row: C y {}", c.y);
+        assert!((d.x - 100.0).abs() < 0.5, "D right of C: D x {}", d.x);
+    }
+
+    #[test]
+    fn record99_audit_clip_path_inset() {
+        // `clip-path: inset()` clips the element's own box (and
+        // its descendants) to the inset rect.
+        let dom = parse_html(r#"<div class="clip"><div class="tall">hello</div></div>"#);
+        let sheet = Stylesheet::parse(
+            ".clip { width: 200px; height: 100px; clip-path: inset(10px 20px 30px 40px); } \
+             .tall { height: 200px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let tall = find_by_class(&dom, root, "tall").unwrap();
+        let tall_box = tree.boxes.iter().find(|b| b.dom == Some(tall)).unwrap();
+        // Box at (8, 8) (body margin); inset 10/20/30/40 leaves
+        // x=48, y=18, w=140, h=60.
+        assert_eq!(tall_box.clip, Some([48.0, 18.0, 140.0, 60.0]));
+    }
+
+    #[test]
+    fn record99_clip_path_inset_round_radii() {
+        // `inset(0 round 19px)`: no geometric clip (all zeros),
+        // but the clip carries the round radii.
+        let dom = parse_html(r#"<div class="clip"><div class="tall">hello</div></div>"#);
+        let sheet = Stylesheet::parse(
+            ".clip { width: 200px; height: 100px; clip-path: inset(0 round 19px); } \
+             .tall { height: 200px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let tall = find_by_class(&dom, root, "tall").unwrap();
+        let tall_box = tree.boxes.iter().find(|b| b.dom == Some(tall)).unwrap();
+        assert_eq!(tall_box.clip, Some([8.0, 8.0, 200.0, 100.0]));
+        assert_eq!(
+            tall_box.clip_radii.map(|r| r.top_left),
+            Some((19.0, 19.0))
+        );
+    }
+
+    #[test]
+    fn record99_clip_path_inset_fifty_percent_empties() {
+        // `inset(50%)` — the visually-hidden idiom — clips to an
+        // empty rect.
+        let dom = parse_html(r#"<div class="clip">hello</div>"#);
+        let sheet = Stylesheet::parse(
+            ".clip { width: 200px; height: 100px; clip-path: inset(50%); }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let clip = find_by_class(&dom, root, "clip").unwrap();
+        let clip_box = tree.boxes.iter().find(|b| b.dom == Some(clip)).unwrap();
+        assert_eq!(clip_box.clip, Some([108.0, 58.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn record99_audit_text_overflow_ellipsis() {
+        // `white-space: nowrap` + `overflow: hidden` +
+        // `text-overflow: ellipsis`: the leaf is truncated with
+        // an ellipsis and its glyphs fit the 100px box.
+        let dom = parse_html(r#"<div class="t">Hello world this is a long line</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: 100px; white-space: nowrap; overflow: hidden; \
+             text-overflow: ellipsis; font-size: 16px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| {
+                b.text.as_ref().is_some_and(|t| {
+                    t.spans.iter().any(|s| s.text.contains("Hello"))
+                })
+            })
+            .expect("text leaf exists");
+        let text: String = leaf
+            .text
+            .as_ref()
+            .map(|t| t.spans.iter().map(|s| s.text.as_str()).collect())
+            .unwrap_or_default();
+        assert!(text.ends_with('\u{2026}'), "leaf text ends with ellipsis: {text:?}");
+        let max_x = leaf
+            .glyphs
+            .iter()
+            .map(|g| g.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_x <= 100.0, "glyphs fit the box: max_x {max_x}");
+    }
+
+    /// Shared leaf-text reader for the ellipsis regression tests:
+    /// the first text leaf containing `needle`.
+    fn leaf_text_of(tree: &LayoutTree, needle: &str) -> (String, Vec<ShapedGlyph>) {
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| {
+                b.text.as_ref().is_some_and(|t| {
+                    t.spans.iter().any(|s| s.text.contains(needle))
+                })
+            })
+            .expect("text leaf exists");
+        let text: String = leaf
+            .text
+            .as_ref()
+            .map(|t| t.spans.iter().map(|s| s.text.as_str()).collect())
+            .unwrap_or_default();
+        (text, leaf.glyphs.clone())
+    }
+
+    #[test]
+    fn record99_text_overflow_clip_does_not_truncate() {
+        // `text-overflow: clip` (the initial value) never
+        // truncates: the full text stays, glyphs overflow.
+        let dom = parse_html(r#"<div class="t">Hello world this is a long line</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: 100px; white-space: nowrap; overflow: hidden; \
+             text-overflow: clip; font-size: 16px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let (text, glyphs) = leaf_text_of(&tree, "Hello");
+        assert_eq!(text, "Hello world this is a long line", "clip keeps full text");
+        let max_x = glyphs.iter().map(|g| g.x).fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_x > 100.0, "clip glyphs overflow: max_x {max_x}");
+    }
+
+    #[test]
+    fn record99_text_overflow_visible_overflow_no_ellipsis() {
+        // Ellipsis needs a non-visible overflow: with
+        // `overflow: visible` the text is not truncated even
+        // when `text-overflow: ellipsis` is set.
+        let dom = parse_html(r#"<div class="t">Hello world this is a long line</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: 100px; white-space: nowrap; overflow: visible; \
+             text-overflow: ellipsis; font-size: 16px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let (text, _) = leaf_text_of(&tree, "Hello");
+        assert_eq!(text, "Hello world this is a long line", "visible keeps full text");
+    }
+
+    #[test]
+    fn record99_text_overflow_fitting_text_untouched() {
+        // Text that fits is never ellipsized.
+        let dom = parse_html(r#"<div class="t">Hello world</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: 100px; white-space: nowrap; overflow: hidden; \
+             text-overflow: ellipsis; font-size: 16px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let (text, _) = leaf_text_of(&tree, "Hello");
+        assert_eq!(text, "Hello world", "fitting text untouched");
+    }
+
+    #[test]
+    fn record99_audit_line_clamp_three() {
+        // `line-clamp: 3` + `overflow: hidden`: six lines of text
+        // clamp to three (20px lines, body margin 8).
+        let dom = parse_html(
+            r#"<div class="t">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two twenty-three twenty-four twenty-five twenty-six twenty-seven twenty-eight twenty-nine thirty</div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: 200px; font-size: 16px; line-height: 20px; \
+             overflow: hidden; line-clamp: 3; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| {
+                b.text
+                    .as_ref()
+                    .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("one")))
+            })
+            .expect("text leaf exists");
+        let max_y = leaf
+            .glyphs
+            .iter()
+            .map(|g| g.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_y < 68.0, "only three lines of glyphs: max_y {max_y}");
+    }
+
+    #[test]
+    fn record99_line_clamp_ellipsis_and_height() {
+        // The clamped text ends with `…` and the box itself is
+        // three lines tall (60px), not six.
+        let dom = parse_html(
+            r#"<div class="t">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two twenty-three twenty-four twenty-five twenty-six twenty-seven twenty-eight twenty-nine thirty</div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: 200px; font-size: 16px; line-height: 20px; \
+             overflow: hidden; line-clamp: 3; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let (text, _) = leaf_text_of(&tree, "one");
+        assert!(text.ends_with('\u{2026}'), "clamped text ends with ellipsis: {text:?}");
+        let root = dom.root().unwrap();
+        let t = record98_at(&tree, &dom, root, "t");
+        assert!((t.height - 60.0).abs() < 0.5, "box is three lines tall: {}", t.height);
+    }
+
+    #[test]
+    fn record99_line_clamp_fitting_text_untouched() {
+        // Text that fits in the clamp is never truncated.
+        let dom = parse_html(r#"<div class="t">one two three</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: 200px; font-size: 16px; line-height: 20px; \
+             overflow: hidden; line-clamp: 3; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let (text, _) = leaf_text_of(&tree, "one");
+        assert_eq!(text, "one two three", "fitting text untouched");
+    }
+
+    #[test]
+    fn record99_line_clamp_visible_overflow_no_clamp() {
+        // The clamp only takes effect with a non-visible overflow.
+        let dom = parse_html(
+            r#"<div class="t">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two twenty-three twenty-four twenty-five twenty-six twenty-seven twenty-eight twenty-nine thirty</div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: 200px; font-size: 16px; line-height: 20px; \
+             overflow: visible; line-clamp: 3; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let (text, glyphs) = leaf_text_of(&tree, "one");
+        assert!(!text.ends_with('\u{2026}'), "visible overflow not clamped: {text:?}");
+        let max_y = glyphs.iter().map(|g| g.y).fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_y > 68.0, "all six lines present: max_y {max_y}");
+    }
+
+    #[test]
+    fn record99_line_clamp_webkit_alias() {
+        // `-webkit-line-clamp` is the same clamp (Chrome's
+        // original spelling, still the one most pages use).
+        let dom = parse_html(
+            r#"<div class="t">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two twenty-three twenty-four twenty-five twenty-six twenty-seven twenty-eight twenty-nine thirty</div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: 200px; font-size: 16px; line-height: 20px; \
+             overflow: hidden; -webkit-line-clamp: 2; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let (text, glyphs) = leaf_text_of(&tree, "one");
+        assert!(text.ends_with('\u{2026}'), "webkit alias clamps: {text:?}");
+        let max_y = glyphs.iter().map(|g| g.y).fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_y < 48.0, "only two lines of glyphs: max_y {max_y}");
+    }
+
+    #[test]
+    fn record99_audit_float_left_side_by_side() {
+        let dom = parse_html(r#"<div class="a">A</div><div class="b">B</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .a, .b { float: left; width: 50px; height: 20px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+        );
+        assert!((b.x - 50.0).abs() < 0.5, "b right of a: b x {}", b.x);
+        assert!((b.y - a.y).abs() < 0.5, "b same row as a: b y {}", b.y);
+    }
+
+    #[test]
+    fn record99_audit_min_content_width() {
+        // `width: min-content` on "hello world" is the longest
+        // word ("hello", ~40px at 16px), not the whole phrase.
+        let dom = parse_html(r#"<div class="t">hello world</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: min-content; font-size: 16px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let t = record98_at(&tree, &dom, root, "t");
+        assert!(t.width > 20.0 && t.width < 60.0, "min-content width {}", t.width);
+    }
+
+    #[test]
+    fn record99_max_content_width() {
+        // `width: max-content` on "hello world" is the whole
+        // phrase on one line (~85px at 16px), not the wrapped
+        // width.
+        let dom = parse_html(r#"<div class="t">hello world</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .t { width: max-content; font-size: 16px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let t = record98_at(&tree, &dom, root, "t");
+        assert!(t.width > 70.0 && t.width < 120.0, "max-content width {}", t.width);
+    }
+
+    #[test]
+    fn record99_fit_content_width() {
+        // `width: fit-content` on "hello world" in a 60px parent
+        // clamps the max-content size to the available width:
+        // wider than min-content, no wider than the parent.
+        let dom = parse_html(r#"<div class="p"><div class="t">hello world</div></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .p { width: 60px; } .t { width: fit-content; font-size: 16px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let t = record98_at(&tree, &dom, root, "t");
+        assert!(t.width > 40.0 && t.width <= 60.5, "fit-content width {}", t.width);
+    }
+
+    #[test]
+    fn record99_audit_transform_translate() {
+        // `transform: translate(10px, 20px)` moves the box's own
+        // matrix: local (0,0) maps to (10,20).
+        let dom = parse_html(r#"<div class="t">x</div>"#);
+        let sheet = Stylesheet::parse(
+            ".t { width: 50px; height: 50px; transform: translate(10px, 20px); }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let t_id = find_by_class(&dom, root, "t").unwrap();
+        let t_box = tree.boxes.iter().find(|b| b.dom == Some(t_id)).unwrap();
+        let (x, y) = t_box.matrix.apply(0.0, 0.0);
+        assert!(
+            (x - 10.0).abs() < 0.01 && (y - 20.0).abs() < 0.01,
+            "translated origin {x} {y}"
+        );
+    }
+
+    #[test]
+    fn record99_audit_visibility_hidden_keeps_space() {
+        // `visibility: hidden` keeps the box (and its size) in
+        // layout — it only hides the paint.
+        let dom = parse_html(r#"<div class="hid"></div><div class="vis"></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .hid { width: 100px; height: 50px; visibility: hidden; } \
+             .vis { width: 100px; height: 50px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (hid, vis) = (
+            record98_at(&tree, &dom, root, "hid"),
+            record98_at(&tree, &dom, root, "vis"),
+        );
+        assert!((hid.width - 100.0).abs() < 0.5, "hidden keeps width {}", hid.width);
+        assert!((hid.height - 50.0).abs() < 0.5, "hidden keeps height {}", hid.height);
+        assert!((vis.y - 50.0).abs() < 0.5, "visible sibling sits below: y {}", vis.y);
+    }
+
+    #[test]
+    fn record99_visibility_hidden_not_hittable() {
+        // A hidden box is transparent to hit-testing: a click on
+        // it does not resolve to it.
+        let dom = parse_html(r#"<div class="hid"></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .hid { width: 100px; height: 50px; visibility: hidden; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let hid = find_by_class(&dom, root, "hid").unwrap();
+        let hit = tree.hit_test(10.0, 10.0);
+        assert_ne!(hit, Some(hid), "hidden box is not the hit: {hit:?}");
     }
 }

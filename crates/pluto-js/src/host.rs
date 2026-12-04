@@ -96,6 +96,81 @@ pub struct Geometry {
     pub height: f64,
 }
 
+/// CSSOM layout metrics for one element (record 102): the border
+/// box plus the values `clientWidth` / `scrollWidth` / `offsetTop`
+/// and friends read. All values are CSS px in page coordinates,
+/// unrounded — the binding rounds the integer-valued ones, like
+/// `offsetWidth` already does. `offset_parent` is `None` for
+/// `<body>` / `<html>` / `position: fixed` / no box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxMetrics {
+    /// Border-box origin and size (same as [`Geometry`]).
+    pub x: f64,
+    /// Border-box origin and size (same as [`Geometry`]).
+    pub y: f64,
+    /// Border-box origin and size (same as [`Geometry`]).
+    pub width: f64,
+    /// Border-box origin and size (same as [`Geometry`]).
+    pub height: f64,
+    /// Border widths, in CSS px (record 102: `scrollIntoView`
+    /// aligns to the padding origin, so it needs these).
+    pub border_top: f64,
+    pub border_left: f64,
+    pub border_right: f64,
+    pub border_bottom: f64,
+    /// Padding-box width (border box minus borders).
+    pub client_width: f64,
+    /// Padding-box height (border box minus borders).
+    pub client_height: f64,
+    /// Content width: max(client width, farthest descendant edge).
+    pub scroll_width: f64,
+    /// Content height: max(client height, farthest descendant edge).
+    pub scroll_height: f64,
+    /// Retained scroll offset (viewport scroll for `<html>`).
+    pub scroll_top: f64,
+    /// Retained scroll offset (viewport scroll for `<html>`).
+    pub scroll_left: f64,
+    /// Border-box origin relative to the offset parent's padding box.
+    pub offset_top: f64,
+    /// Border-box origin relative to the offset parent's padding box.
+    pub offset_left: f64,
+    /// Nearest positioned ancestor, `<body>` when none.
+    pub offset_parent: Option<DomKey>,
+}
+
+/// The default `box_metrics` derivation (record 102): what can be
+/// read from `geometry()` alone — the border box is the client and
+/// scroll boxes, zero scroll offsets, no borders, and a null offset
+/// parent. A free function (not a trait default body) so an
+/// overriding host can build on it: calling
+/// `DomHost::box_metrics(self, …)` from an override resolves to
+/// the override itself and recurses forever.
+pub(crate) fn box_metrics_from_geometry<H: DomHost + ?Sized>(
+    host: &mut H,
+    key: DomKey,
+) -> Option<BoxMetrics> {
+    let g = host.geometry(key)?;
+    Some(BoxMetrics {
+        x: g.x,
+        y: g.y,
+        width: g.width,
+        height: g.height,
+        border_top: 0.0,
+        border_left: 0.0,
+        border_right: 0.0,
+        border_bottom: 0.0,
+        client_width: g.width,
+        client_height: g.height,
+        scroll_width: g.width,
+        scroll_height: g.height,
+        scroll_top: 0.0,
+        scroll_left: 0.0,
+        offset_top: g.y,
+        offset_left: g.x,
+        offset_parent: None,
+    })
+}
+
 /// Why a host tree operation failed, so the binding can raise the
 /// right DOMException name (WebIDL: tree surgery throws
 /// `HierarchyRequestError` / `NotFoundError`, never a bare bool).
@@ -269,6 +344,35 @@ pub trait DomHost {
     /// tests (wave 2 wires it to the layout actor).
     fn forced_flush_count(&self) -> u64;
 
+    /// Full CSSOM layout metrics for `key` (record 102): the border
+    /// box plus client / scroll / offset values. Same forced-flush
+    /// contract as [`DomHost::geometry`]. The default derives what
+    /// it can from `geometry()` (a host with no layout tree reports
+    /// the border box as the client and scroll boxes, zero scroll
+    /// offsets, and a null offset parent); the production host
+    /// asks the layout actor for the real values. `None` when the
+    /// key is stale or the element has no box (`display: none`).
+    fn box_metrics(&mut self, key: DomKey) -> Option<BoxMetrics> {
+        box_metrics_from_geometry(self, key)
+    }
+    /// Set a scroll container's scroll offset (record 102):
+    /// `scrollTop` / `scrollLeft` setters and `Element.scrollTo`.
+    /// The production host records it for the tab thread, which
+    /// applies it (clamped to the container's maximum) and
+    /// re-collects the display list; a host that cannot scroll
+    /// returns false and the binding leaves the offset unchanged.
+    /// `x` / `y` are the desired offsets in CSS px.
+    fn set_scroll_offset(&mut self, _key: DomKey, _x: f64, _y: f64) -> bool {
+        false
+    }
+
+    /// Request a viewport scroll (record 102): `window.scrollTo` /
+    /// `scrollBy` and `scrollIntoView` reaching the viewport. The
+    /// production host records it for the tab thread, which clamps
+    /// it to the page maximum and applies it; a host that cannot
+    /// scroll ignores it.
+    fn request_viewport_scroll(&mut self, _x: f64, _y: f64) {}
+
     // --- Wave-2a extensions (additive; defaults report "not present") ---
 
     /// The `Document` node itself (the root of the arena), if any.
@@ -381,6 +485,12 @@ pub trait DomHost {
 
     /// Create a detached text node.
     fn create_text_node(&mut self, _data: &str) -> Option<DomKey> {
+        None
+    }
+
+    /// Create a detached comment node (Record 101:
+    /// `document.createComment`). Default: not present.
+    fn create_comment(&mut self, _data: &str) -> Option<DomKey> {
         None
     }
 

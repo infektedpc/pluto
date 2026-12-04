@@ -1986,6 +1986,133 @@ pub fn find_link_href(doc: &Document, mut id: NodeId) -> Option<String> {
     }
 }
 
+/// The first `<meta http-equiv="refresh">` in the document, if
+/// any: `(delay, url)` — the delay in whole milliseconds and the
+/// URL to navigate to, resolved against the document's base URL
+/// (record 100: this was entirely unimplemented — pages that
+/// redirect via meta refresh, like Google's JS-disabled retry
+/// page, showed a dead "click here" link forever).
+///
+/// Parsing follows the WHATWG refresh algorithm: leading
+/// whitespace, a number (digits and at most one `.`, seconds as a
+/// float), then either end-of-input (reload the document URL) or
+/// `;`, optional whitespace, `url` (ASCII case-insensitive),
+/// optional whitespace, optional `=`, optional whitespace, and
+/// the URL (optionally quoted with `'` or `"`). Anything else —
+/// no digits, junk after the number, a `;` not followed by `url`
+/// — is not a refresh. The first refresh meta in tree order wins;
+/// the delay is capped at one day so an absurd value cannot park
+/// a navigation forever.
+pub fn find_meta_refresh(doc: &Document, base_url: &str) -> Option<(u64, String)> {
+    let root = doc.dom.root()?;
+    let mut stack = vec![root];
+    let mut meta: Option<NodeId> = None;
+    while let Some(id) = stack.pop() {
+        if doc.dom.tag(id) == Some("meta")
+            && doc
+                .dom
+                .attr(id, "http-equiv")
+                .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
+            && doc.dom.attr(id, "content").is_some()
+        {
+            meta = Some(id);
+            break;
+        }
+        // Push children reversed so the pop order is tree order.
+        for &child in doc.dom.children(id).iter().rev() {
+            stack.push(child);
+        }
+    }
+    let content = doc.dom.attr(meta?, "content")?;
+    let (delay_ms, url) = parse_meta_refresh_content(content)?;
+    let target = match url {
+        Some(u) if !u.is_empty() => resolve_url(base_url, &u),
+        _ => base_url.to_string(),
+    };
+    Some((delay_ms, target))
+}
+
+/// Parse a meta-refresh `content` value: `(delay_ms, url)` where
+/// `url` is `None` for a bare delay (reload). `None` when the
+/// value is not a refresh at all.
+fn parse_meta_refresh_content(content: &str) -> Option<(u64, Option<String>)> {
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    let is_ws = |c: u8| matches!(c, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
+    while i < bytes.len() && is_ws(bytes[i]) {
+        i += 1;
+    }
+    // The delay: ASCII digits with at most one '.'; at least one
+    // digit required.
+    let num_start = i;
+    let mut seen_dot = false;
+    let mut seen_digit = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'0'..=b'9' => {
+                seen_digit = true;
+                i += 1;
+            }
+            b'.' if !seen_dot => {
+                seen_dot = true;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    let delay_secs: f64 = content[num_start..i].parse().ok()?;
+    if !delay_secs.is_finite() || delay_secs < 0.0 {
+        return None;
+    }
+    // Cap at one day: an absurd delay must not park a navigation
+    // for longer than the tab can plausibly live.
+    let delay_ms = (delay_secs * 1000.0).min(86_400_000.0) as u64;
+    while i < bytes.len() && is_ws(bytes[i]) {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return Some((delay_ms, None));
+    }
+    if bytes[i] != b';' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && is_ws(bytes[i]) {
+        i += 1;
+    }
+    // `url`, ASCII case-insensitive.
+    if i + 3 > bytes.len() || !content[i..i + 3].eq_ignore_ascii_case("url") {
+        return None;
+    }
+    i += 3;
+    while i < bytes.len() && is_ws(bytes[i]) {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'=' {
+        i += 1;
+        while i < bytes.len() && is_ws(bytes[i]) {
+            i += 1;
+        }
+    }
+    if i >= bytes.len() {
+        return Some((delay_ms, None));
+    }
+    let rest = &content[i..];
+    let url = if rest.starts_with('"') || rest.starts_with('\'') {
+        let quote = rest.as_bytes()[0];
+        match rest[1..].find(quote as char) {
+            Some(end) => rest[1..1 + end].to_string(),
+            None => rest[1..].to_string(),
+        }
+    } else {
+        rest.trim_end_matches(['\t', '\n', '\x0c', '\r', ' ']).to_string()
+    };
+    Some((delay_ms, Some(url)))
+}
+
 /// Collect the document's style sources in document order: inline
 /// `<style>` text (with its `media` attribute, if any) and external
 /// `<link rel="stylesheet">` (href + media). `data:` hrefs and links
@@ -3325,5 +3452,70 @@ mod tests {
             2
         );
         assert_eq!(collect_style_sources(&dom, None).len(), 2);
+    }
+
+    /// Record 100: `<meta http-equiv="refresh">` — the delay and
+    /// URL parse, the first meta wins, and non-refresh values are
+    /// not refreshes.
+    #[test]
+    fn record100_meta_refresh_parses_delay_and_url() {
+        let doc = parse_document_with_base(
+            "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"5; url=/next\"></head><body></body></html>",
+            "https://example.com/start",
+        );
+        assert_eq!(
+            find_meta_refresh(&doc, "https://example.com/start"),
+            Some((5000, "https://example.com/next".to_string()))
+        );
+        // Bare delay reloads the document URL.
+        let doc = parse_document_with_base(
+            "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0\"></head><body></body></html>",
+            "https://example.com/start",
+        );
+        assert_eq!(
+            find_meta_refresh(&doc, "https://example.com/start"),
+            Some((0, "https://example.com/start".to_string()))
+        );
+        // Case-insensitive `http-equiv` and `URL`, quoted URL,
+        // fractional delay.
+        let doc = parse_document_with_base(
+            "<!doctype html><html><head><meta HTTP-EQUIV=\"Refresh\" content=\" 2.5 ; URL = 'https://other.example/x' \"></head><body></body></html>",
+            "https://example.com/start",
+        );
+        assert_eq!(
+            find_meta_refresh(&doc, "https://example.com/start"),
+            Some((2500, "https://other.example/x".to_string()))
+        );
+        // First refresh meta wins.
+        let doc = parse_document_with_base(
+            "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"1;url=/first\"><meta http-equiv=\"refresh\" content=\"2;url=/second\"></head><body></body></html>",
+            "https://example.com/start",
+        );
+        assert_eq!(
+            find_meta_refresh(&doc, "https://example.com/start"),
+            Some((1000, "https://example.com/first".to_string()))
+        );
+        // Not refreshes: no digits, junk after the number, `;`
+        // not followed by `url`, wrong http-equiv.
+        for bad in [
+            "<meta http-equiv=\"refresh\" content=\"soon\">",
+            "<meta http-equiv=\"refresh\" content=\"5 foo\">",
+            "<meta http-equiv=\"refresh\" content=\"5; http://example.com/x\">",
+            "<meta http-equiv=\"refresh\" content=\"\">",
+            "<meta http-equiv=\"content-type\" content=\"5;url=/x\">",
+            "<meta http-equiv=\"refresh\">",
+        ] {
+            let doc = parse_document_with_base(
+                &format!("<!doctype html><html><head>{bad}</head><body></body></html>"),
+                "https://example.com/start",
+            );
+            assert_eq!(find_meta_refresh(&doc, "https://example.com/start"), None, "{bad}");
+        }
+        // No meta at all.
+        let doc = parse_document_with_base(
+            "<!doctype html><html><head><title>t</title></head><body></body></html>",
+            "https://example.com/start",
+        );
+        assert_eq!(find_meta_refresh(&doc, "https://example.com/start"), None);
     }
 }

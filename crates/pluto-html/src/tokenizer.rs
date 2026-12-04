@@ -237,6 +237,27 @@ impl Tokenizer {
         n
     }
 
+    /// Seed the tokenizer's initial state for a standalone tokenize
+    /// run (html5lib tokenizer corpus harness,
+    /// `tests/tokenizer.rs`): `model` is the content model to start
+    /// in and `tag` is the last start tag whose end tag closes it
+    /// (the corpus's `initialStates` / `lastStartTag`); `cdata`
+    /// starts inside a `<![CDATA[` section (foreign content only).
+    /// Data state is the default (all `None` / `false`). The model
+    /// is applied as pending content on the next pull, exactly like
+    /// a start tag the tree builder just processed.
+    pub fn set_initial_state(&mut self, model: Option<ContentModel>, tag: Option<&str>, cdata: bool) {
+        if cdata {
+            self.state = State::Cdata;
+            self.cdata_allowed = true;
+            return;
+        }
+        if let Some(cm) = model {
+            self.pending_content = Some(cm);
+            self.raw_tag = tag.map(str::to_string);
+        }
+    }
+
     /// Seed the content model for a fragment parse from the
     /// context element's tag (spec: the tokenizer starts in the
     /// context element's content model, e.g. RCDATA for <title>).
@@ -900,6 +921,14 @@ impl Tokenizer {
                     name.push(c.to_ascii_lowercase());
                     self.pos += 1;
                 }
+                Some('\0') => {
+                    // Spec 13.2.5.32: NUL in an attribute name is a
+                    // parse error, replaced by U+FFFD (record 100:
+                    // `<a a\u{0}>` kept the raw NUL).
+                    self.error("null in attribute name");
+                    name.push('\u{FFFD}');
+                    self.pos += 1;
+                }
                 Some(c) => {
                     name.push(c.to_ascii_lowercase());
                     self.pos += 1;
@@ -1312,6 +1341,12 @@ impl Tokenizer {
                                     return Some(Token::Comment(data));
                                 }
                                 None if self.eof => {
+                                    // `--!` at EOF is the end marker
+                                    // (comment end bang state at EOF
+                                    // emits): consume it, the comment
+                                    // ends here (record 100: `<!----!`
+                                    // was leaking `--!` as text).
+                                    self.pos += 3;
                                     return Some(Token::Comment(data));
                                 }
                                 None => {
@@ -1427,6 +1462,10 @@ impl Tokenizer {
         }
         // Name.
         let mut n = String::new();
+        // True once a system identifier was read: trailing junk is
+        // then ignored without quirks (spec 13.2.5.66, after DOCTYPE
+        // system identifier state).
+        let mut after_system = false;
         loop {
             match self.peek() {
                 Some(c) if c.is_ascii_whitespace() || c == '>' => break,
@@ -1437,7 +1476,15 @@ impl Tokenizer {
                     return None;
                 }
                 Some(c) => {
-                    n.push(c.to_ascii_lowercase());
+                    // Spec 13.2.5.55: NUL in a doctype name is a
+                    // parse error, replaced by U+FFFD (record 100:
+                    // `<!DOCTYPE\u{0}` kept the raw NUL).
+                    if c == '\0' {
+                        self.error("null in doctype name");
+                        n.push('\u{FFFD}');
+                    } else {
+                        n.push(c.to_ascii_lowercase());
+                    }
                     self.pos += 1;
                 }
             }
@@ -1481,7 +1528,41 @@ impl Tokenizer {
                     return None;
                 }
                 Some(_) => {
-                    if self.starts_with_ignore_case("public") {
+                    if after_system {
+                        // Spec 13.2.5.66 (after DOCTYPE system
+                        // identifier): junk switches to the bogus
+                        // DOCTYPE state — ignore everything until
+                        // '>' or EOF, and EOF there does NOT force
+                        // quirks (record 100: 62 corpus cases, e.g.
+                        // `<!DOCTYPE a SYSTEM''!` is correct while
+                        // bare `<!DOCTYPE a SYSTEM''` at EOF is not).
+                        self.error("unexpected character after doctype system identifier");
+                        loop {
+                            match self.peek() {
+                                Some('>') => {
+                                    self.pos += 1;
+                                    return Some(Token::Doctype {
+                                        name,
+                                        public_id,
+                                        system_id,
+                                        force_quirks,
+                                    });
+                                }
+                                None => {
+                                    if self.eof {
+                                        return Some(Token::Doctype {
+                                            name,
+                                            public_id,
+                                            system_id,
+                                            force_quirks,
+                                        });
+                                    }
+                                    return None;
+                                }
+                                _ => self.pos += 1,
+                            }
+                        }
+                    } else if self.starts_with_ignore_case("public") {
                         if self.peek_at(5).is_none() && !self.eof {
                             return None;
                         }
@@ -1489,14 +1570,25 @@ impl Tokenizer {
                         match self.read_doctype_id() {
                             None => return None,
                             Some((id, q)) => {
-                                public_id = Some(id);
+                                // A SYSTEM keyword or quote where the
+                                // public id should be is bogus-doctype
+                                // junk, not a system id (spec
+                                // 13.2.5.58): only look for a system
+                                // id when a public id was read.
+                                let have_public = id.is_some();
+                                public_id = id;
                                 force_quirks = force_quirks || q;
                                 // Optional SYSTEM after PUBLIC.
-                                match self.maybe_system_id() {
-                                    None => return None,
-                                    Some((sid, q2)) => {
-                                        system_id = sid;
-                                        force_quirks = force_quirks || q2;
+                                if have_public {
+                                    match self.maybe_system_id() {
+                                        None => return None,
+                                        Some((sid, q2)) => {
+                                            if sid.is_some() {
+                                                after_system = true;
+                                            }
+                                            system_id = sid;
+                                            force_quirks = force_quirks || q2;
+                                        }
                                     }
                                 }
                             }
@@ -1509,7 +1601,10 @@ impl Tokenizer {
                         match self.read_doctype_id() {
                             None => return None,
                             Some((id, q)) => {
-                                system_id = Some(id);
+                                if id.is_some() {
+                                    after_system = true;
+                                }
+                                system_id = id;
                                 force_quirks = force_quirks || q;
                             }
                         }
@@ -1549,14 +1644,19 @@ impl Tokenizer {
     }
 
     /// After PUBLIC/SYSTEM keyword: skip ws, read a quoted (or
-    /// missing-quote) identifier. Returns (id, force_quirks).
-    fn read_doctype_id(&mut self) -> Option<(String, bool)> {
+    /// missing-quote) identifier. Returns (id, force_quirks) where
+    /// `id` is `None` when the identifier is missing entirely
+    /// (EOF / `>` / unquoted junk after the keyword) — the corpus
+    /// distinguishes a missing id (`null`) from an empty one (`""`),
+    /// and the old code returned `""` for both (record 100: 143
+    /// corpus cases). A quoted id is `Some`, even when empty.
+    fn read_doctype_id(&mut self) -> Option<(Option<String>, bool)> {
         loop {
             match self.peek() {
                 Some(c) if c.is_ascii_whitespace() => self.pos += 1,
                 None => {
                     if self.eof {
-                        return Some((String::new(), true));
+                        return Some((None, true));
                     }
                     return None;
                 }
@@ -1571,17 +1671,22 @@ impl Tokenizer {
                     match self.peek() {
                         None => {
                             if self.eof {
-                                return Some((id, true));
+                                return Some((Some(id), true));
                             }
                             return None;
                         }
                         Some(c) if c == q => {
                             self.pos += 1;
-                            return Some((id, false));
+                            return Some((Some(id), false));
                         }
                         Some('>') => {
                             self.error("unexpected > in doctype id");
-                            return Some((id, true));
+                            return Some((Some(id), true));
+                        }
+                        Some('\0') => {
+                            self.error("null in doctype id");
+                            id.push('\u{FFFD}');
+                            self.pos += 1;
                         }
                         Some(c) => {
                             id.push(c);
@@ -1592,11 +1697,11 @@ impl Tokenizer {
             }
             Some('>') => {
                 self.error("missing doctype id");
-                Some((String::new(), true))
+                Some((None, true))
             }
             _ => {
                 self.error("missing quotes in doctype id");
-                Some((String::new(), true))
+                Some((None, true))
             }
         }
     }
@@ -1620,11 +1725,11 @@ impl Tokenizer {
                 return None;
             }
             self.consume_str_ignore_case("system");
-            self.read_doctype_id().map(|(id, q)| (Some(id), q))
+            self.read_doctype_id()
         } else if matches!(self.peek(), Some('"') | Some('\'')) {
             // The system identifier may follow the public identifier
             // without a SYSTEM keyword.
-            self.read_doctype_id().map(|(id, q)| (Some(id), q))
+            self.read_doctype_id()
         } else {
             Some((None, false))
         }

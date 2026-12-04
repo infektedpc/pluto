@@ -50,8 +50,35 @@ pub enum Value {
     /// alpha channel is preserved here; consumers that cannot paint
     /// alpha yet should use the RGB channels and note the drop.
     ColorA(u8, u8, u8, f32),
+    /// `rgb(var(--name))` / `rgba(var(--name), a)` — a color whose
+    /// channels come from a custom property holding an `r, g, b`
+    /// triplet (Facebook's standard palette shape:
+    /// `--web-always-white: 255, 255, 255`). It cannot be a plain
+    /// `Var`: the var's value is a triplet, not a single value.
+    /// Resolved in `resolve_vars` (layout) to `Color`/`ColorA`;
+    /// when the var is undefined and there is no fallback the
+    /// declaration is dropped, like a bare `var()`. The fallback
+    /// is the raw triplet text (`rgb(var(--x, 1, 2, 3))`),
+    /// parsed at resolve time.
+    ColorVar {
+        name: String,
+        alpha: f32,
+        fallback: Option<String>,
+    },
     /// `border-radius: 1-4 lengths` (elliptical `/` radii are dropped).
     BorderRadius(BorderRadius),
+    /// `clip-path: inset(<top> <right> <bottom> <left> [round <radii>])`
+    /// (record 99 — the dominant real-world form: Facebook's
+    /// `clip-path` uses are overwhelmingly `inset()`). `none`
+    /// clears it. `circle()` / `ellipse()` / `polygon()` /
+    /// `path()` / `url()` / `var()` / `calc()`-bearing values are
+    /// not modelled and stay `Raw` (the declaration is dropped).
+    ClipPath(ClipPath),
+    /// One `border-top-left-radius` / `border-start-start-radius`
+    /// (etc.) corner: a single length. The corner it lands on is
+    /// resolved at apply time (logical corners against the
+    /// element's `direction`).
+    BorderCorner(CssLength),
     /// `box-shadow: <shadow>, ...` (`none` is the empty list).
     BoxShadow(Vec<BoxShadow>),
     /// `border: <width> <style> <color>` — the full shorthand
@@ -73,6 +100,19 @@ pub enum Value {
     /// The side's style/color collapse to the uniform ones, v1.
     BorderSide {
         side: usize,
+        width: Option<CssLength>,
+        style: Option<BorderStyle>,
+        color: Option<Option<(u8, u8, u8, f32)>>,
+    },
+    /// `border-inline-start|end` / `border-block-start|end`:
+    /// `<width> <style> <color>` — one LOGICAL side's parts.
+    /// The physical side is resolved at apply time against the
+    /// element's `direction` (record 97: the CSS parser does
+    /// not know the direction, so it cannot be a `BorderSide`
+    /// yet). Same `None` conventions as `BorderSide`.
+    BorderLogicalSide {
+        inline: bool,
+        start: bool,
         width: Option<CssLength>,
         style: Option<BorderStyle>,
         color: Option<Option<(u8, u8, u8, f32)>>,
@@ -1283,6 +1323,23 @@ pub struct BorderRadius {
     pub bottom_left: CssLength,
 }
 
+/// `clip-path` (record 99): only `inset()` is modelled. The four
+/// offsets resolve against the element's own border box at layout
+/// time (percentages of its width for left/right, height for
+/// top/bottom); `round` reuses `BorderRadius` (horizontal radii
+/// only — the `/` vertical set is dropped, like `border-radius`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipPath {
+    None,
+    Inset {
+        top: CssLength,
+        right: CssLength,
+        bottom: CssLength,
+        left: CssLength,
+        round: Option<BorderRadius>,
+    },
+}
+
 /// One `box-shadow` layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxShadow {
@@ -2051,6 +2108,9 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "justify-content",
     "align-items",
     "align-content",
+    "place-items",
+    "place-content",
+    "place-self",
     "grid",
     "grid-template-columns",
     "grid-template-rows",
@@ -2072,6 +2132,12 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "float",
     "clear",
     "visibility",
+    "text-overflow",
+    "line-clamp",
+    "-webkit-line-clamp",
+    "clip-path",
+    "object-fit",
+    "object-position",
     "opacity",
     "z-index",
     "cursor",
@@ -4526,6 +4592,12 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                     .declarations
                     .push(decl(prop, Value::Raw(raw.to_string()), important)),
             },
+            "clip-path" => match parse_clip_path(raw) {
+                Some(v) => rule.declarations.push(decl(prop, v, important)),
+                None => rule
+                    .declarations
+                    .push(decl(prop, Value::Raw(raw.to_string()), important)),
+            },
             "box-shadow" => match parse_box_shadow(raw) {
                 Some(v) => rule.declarations.push(decl(prop, v, important)),
                 None => rule
@@ -4568,6 +4640,231 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                     None => rule
                         .declarations
                         .push(decl(prop, Value::Raw(raw.to_string()), important)),
+                }
+            }
+            // Record 97: per-side border longhands
+            // (`border-top-width`, `border-bottom-color`, …).
+            // A lone part parses to a `BorderSide` via
+            // `parse_border_side` — but only when it carries
+            // exactly that part: `border-top-width: 2px solid`
+            // is invalid and must not smuggle the style in.
+            // A `var()` / `calc()` value is kept typed so
+            // `resolve_vars` can resolve it before `apply_decl`
+            // (a `Raw` fallback would never resolve — see
+            // `resolve_vars`). Facebook uses these longhands
+            // with `var(--…)` pervasively
+            // (`border-top-color: var(--primary-text)`), so the
+            // typed path is the one that matters on real pages.
+            "border-top-width" | "border-right-width" | "border-bottom-width"
+            | "border-left-width" | "border-top-style" | "border-right-style"
+            | "border-bottom-style" | "border-left-style" | "border-top-color"
+            | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+                let side = match prop.as_str() {
+                    "border-top-width" | "border-top-style" | "border-top-color" => 0,
+                    "border-right-width" | "border-right-style" | "border-right-color" => 1,
+                    "border-bottom-width" | "border-bottom-style" | "border-bottom-color" => 2,
+                    _ => 3,
+                };
+                let want = if prop.ends_with("-width") {
+                    "width"
+                } else if prop.ends_with("-style") {
+                    "style"
+                } else {
+                    "color"
+                };
+                let single = match parse_border_side(raw, side) {
+                    Some(Value::BorderSide {
+                        width, style, color, ..
+                    }) => {
+                        let only = match want {
+                            "width" => width.is_some() && style.is_none() && color.is_none(),
+                            "style" => style.is_some() && width.is_none() && color.is_none(),
+                            _ => color.is_some() && width.is_none() && style.is_none(),
+                        };
+                        only.then_some(Value::BorderSide {
+                            side,
+                            width,
+                            style,
+                            color,
+                        })
+                    }
+                    _ => None,
+                };
+                match single {
+                    Some(v) => rule.declarations.push(decl(prop, v, important)),
+                    None => match parse_value(raw) {
+                        Value::Var { .. } | Value::Calc(_) | Value::Clamp { .. } | Value::ColorVar { .. } => {
+                            rule.declarations.push(decl(prop, parse_value(raw), important))
+                        }
+                        _ => rule
+                            .declarations
+                            .push(decl(prop, Value::Raw(raw.to_string()), important)),
+                    },
+                }
+            }
+            // Record 97: logical border sides
+            // (`border-inline-start`, `border-block-end`, …) and
+            // the axis shorthands (`border-inline`,
+            // `border-block`, expanded to their two sides like
+            // `margin`/`padding` are). The physical side is
+            // resolved at apply time against `direction`.
+            "border-inline-start" | "border-inline-end" | "border-block-start"
+            | "border-block-end" => {
+                let (inline, start) = match prop.as_str() {
+                    "border-inline-start" => (true, true),
+                    "border-inline-end" => (true, false),
+                    "border-block-start" => (false, true),
+                    _ => (false, false),
+                };
+                match parse_border_logical_side(raw, inline, start) {
+                    Some(v) => rule.declarations.push(decl(prop, v, important)),
+                    None => rule
+                        .declarations
+                        .push(decl(prop, Value::Raw(raw.to_string()), important)),
+                }
+            }
+            "border-inline" | "border-block" => {
+                let inline = prop == "border-inline";
+                let start_name = if inline {
+                    "border-inline-start"
+                } else {
+                    "border-block-start"
+                };
+                let end_name = if inline {
+                    "border-inline-end"
+                } else {
+                    "border-block-end"
+                };
+                match (
+                    parse_border_logical_side(raw, inline, true),
+                    parse_border_logical_side(raw, inline, false),
+                ) {
+                    (Some(a), Some(b)) => {
+                        rule.declarations
+                            .push(decl(start_name.to_string(), a, important));
+                        rule.declarations
+                            .push(decl(end_name.to_string(), b, important));
+                    }
+                    _ => rule
+                        .declarations
+                        .push(decl(prop, Value::Raw(raw.to_string()), important)),
+                }
+            }
+            // Record 97: logical per-side border longhands
+            // (`border-inline-start-width`,
+            // `border-block-end-color`, …) — same shape as the
+            // physical longhands above, with the axis+start
+            // instead of a physical side. Facebook uses
+            // `border-inline-start-width: 0` and
+            // `border-inline-end-color: var(--xbot0hz)` in its
+            // main stylesheet.
+            "border-inline-start-width" | "border-inline-end-width"
+            | "border-block-start-width" | "border-block-end-width"
+            | "border-inline-start-style" | "border-inline-end-style"
+            | "border-block-start-style" | "border-block-end-style"
+            | "border-inline-start-color" | "border-inline-end-color"
+            | "border-block-start-color" | "border-block-end-color" => {
+                let (inline, start) = match prop.as_str() {
+                    "border-inline-start-width" | "border-inline-start-style"
+                    | "border-inline-start-color" => (true, true),
+                    "border-inline-end-width" | "border-inline-end-style"
+                    | "border-inline-end-color" => (true, false),
+                    "border-block-start-width" | "border-block-start-style"
+                    | "border-block-start-color" => (false, true),
+                    _ => (false, false),
+                };
+                let want = if prop.ends_with("-width") {
+                    "width"
+                } else if prop.ends_with("-style") {
+                    "style"
+                } else {
+                    "color"
+                };
+                let single = match parse_border_logical_side(raw, inline, start) {
+                    Some(Value::BorderLogicalSide {
+                        width, style, color, ..
+                    }) => {
+                        let only = match want {
+                            "width" => width.is_some() && style.is_none() && color.is_none(),
+                            "style" => style.is_some() && width.is_none() && color.is_none(),
+                            _ => color.is_some() && width.is_none() && style.is_none(),
+                        };
+                        only.then_some(Value::BorderLogicalSide {
+                            inline,
+                            start,
+                            width,
+                            style,
+                            color,
+                        })
+                    }
+                    _ => None,
+                };
+                match single {
+                    Some(v) => rule.declarations.push(decl(prop, v, important)),
+                    None => match parse_value(raw) {
+                        Value::Var { .. } | Value::Calc(_) | Value::Clamp { .. } | Value::ColorVar { .. } => {
+                            rule.declarations.push(decl(prop, parse_value(raw), important))
+                        }
+                        _ => rule
+                            .declarations
+                            .push(decl(prop, Value::Raw(raw.to_string()), important)),
+                    },
+                }
+            }
+            // Record 97: single-corner `border-radius` longhands
+            // — physical (`border-top-left-radius`) and logical
+            // (`border-start-start-radius`, ~2090 uses in
+            // Facebook's stylesheet). One length; the corner it
+            // lands on is resolved at apply time. A `var()` /
+            // `calc()` value is kept typed for `resolve_vars`.
+            "border-top-left-radius" | "border-top-right-radius"
+            | "border-bottom-right-radius" | "border-bottom-left-radius"
+            | "border-start-start-radius" | "border-start-end-radius"
+            | "border-end-start-radius" | "border-end-end-radius" => {
+                match CssLength::from_value(&parse_value(raw)) {
+                    Some(l) => rule
+                        .declarations
+                        .push(decl(prop, Value::BorderCorner(l), important)),
+                    None => {
+                        // `8px 8px` — horizontal + vertical radii
+                        // for one corner; Pluto stores one length
+                        // per corner (no elliptical radii, same as
+                        // the shorthand's `/` drop), so take the
+                        // horizontal (first) value.
+                        let parts = split_top_level_ws(raw);
+                        let two = match parts.as_slice() {
+                            [a, b] => match (
+                                CssLength::from_value(&parse_value(a)),
+                                CssLength::from_value(&parse_value(b)),
+                            ) {
+                                (Some(la), Some(_)) => Some(la),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        match two {
+                            Some(l) => rule.declarations.push(decl(
+                                prop,
+                                Value::BorderCorner(l),
+                                important,
+                            )),
+                            None => match parse_value(raw) {
+                                Value::Var { .. }
+                                | Value::Calc(_)
+                                | Value::Clamp { .. }
+                                | Value::ColorVar { .. } => rule.declarations.push(decl(
+                                    prop,
+                                    parse_value(raw),
+                                    important,
+                                )),
+                                _ => rule.declarations.push(decl(
+                                    prop,
+                                    Value::Raw(raw.to_string()),
+                                    important,
+                                )),
+                            },
+                        }
+                    }
                 }
             }
             // M6 Rec 10: transition / animation shorthands expand
@@ -4811,6 +5108,56 @@ fn expand_font_shorthand(raw: &str, important: bool) -> Option<Vec<Declaration>>
 
 /// Parse `border-radius: 1-4 lengths`. The elliptical part after `/`
 /// is dropped (not modelled yet). `None` keeps the `Raw` fallback.
+/// Parse `clip-path: inset(...)` / `none`. `None` keeps the `Raw`
+/// fallback (the declaration is dropped). Only `inset()` is
+/// modelled; `circle()` / `polygon()` / `path()` / `url()` /
+/// `var()` and `calc()`-bearing values drop.
+fn parse_clip_path(raw: &str) -> Option<Value> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("none") {
+        return Some(Value::ClipPath(ClipPath::None));
+    }
+    let inner = raw
+        .strip_prefix("inset(")
+        .and_then(|s| s.strip_suffix(')'))?;
+    if inner.contains("calc(") || inner.contains("var(") {
+        return None;
+    }
+    let (offsets, round) = match inner.split_once("round") {
+        Some((o, r)) => (o, Some(r)),
+        None => (inner, None),
+    };
+    let tokens: Vec<&str> = offsets.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 4 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(tokens.len());
+    for t in &tokens {
+        vals.push(CssLength::from_value(&parse_value(t))?);
+    }
+    let (top, right, bottom, left) = match vals.len() {
+        1 => (vals[0], vals[0], vals[0], vals[0]),
+        2 => (vals[0], vals[1], vals[0], vals[1]),
+        3 => (vals[0], vals[1], vals[2], vals[1]),
+        4 => (vals[0], vals[1], vals[2], vals[3]),
+        _ => unreachable!(),
+    };
+    let round = match round {
+        Some(r) => Some(match parse_border_radius(r.trim())? {
+            Value::BorderRadius(br) => br,
+            _ => return None,
+        }),
+        None => None,
+    };
+    Some(Value::ClipPath(ClipPath::Inset {
+        top,
+        right,
+        bottom,
+        left,
+        round,
+    }))
+}
+
 fn parse_border_radius(raw: &str) -> Option<Value> {
     let before_slash = raw.split('/').next()?;
     let tokens: Vec<&str> = before_slash.split_whitespace().collect();
@@ -5061,6 +5408,47 @@ fn parse_border_side(raw: &str, side: usize) -> Option<Value> {
     })
 }
 
+/// Parse `border-inline-start|end` / `border-block-start|end`:
+/// `<width> <style> <color>` — same token walk as
+/// [`parse_border_side`], but the physical side is resolved at
+/// apply time, so the result is a `BorderLogicalSide`.
+fn parse_border_logical_side(raw: &str, inline: bool, start: bool) -> Option<Value> {
+    let mut width = None;
+    let mut style = None;
+    let mut color: Option<Option<(u8, u8, u8, f32)>> = None;
+    for tok in split_top_level_ws(raw) {
+        if width.is_none()
+            && let Some(w) = parse_border_width_token(tok)
+        {
+            width = Some(w);
+            continue;
+        }
+        if style.is_none()
+            && let Some(s) = parse_border_style_keyword(tok)
+        {
+            style = Some(s);
+            continue;
+        }
+        if color.is_none()
+            && let Some(c) = parse_border_color_token(tok)
+        {
+            color = Some(c);
+            continue;
+        }
+        return None;
+    }
+    if width.is_none() && style.is_none() && color.is_none() {
+        return None;
+    }
+    Some(Value::BorderLogicalSide {
+        inline,
+        start,
+        width,
+        style,
+        color,
+    })
+}
+
 // ---- values ----
 
 /// Interpret one raw value string as a typed [`Value`].
@@ -5096,6 +5484,39 @@ pub fn parse_value(raw: &str) -> Value {
         && let Ok(v) = num.trim().parse::<f32>()
     {
         return Value::Length(v);
+    }
+    // Record 97: absolute lengths convert to px (1in = 96px,
+    // 1pt = 1/72in, 1pc = 12pt, 1cm = 96/2.54px, 1mm = 96/25.4px,
+    // 1q = 96/101.6px). Facebook's radii use `pt` (`23.5pt`).
+    if let Some(num) = lower.strip_suffix("pt")
+        && let Ok(v) = num.trim().parse::<f32>()
+    {
+        return Value::Length(v * 96.0 / 72.0);
+    }
+    if let Some(num) = lower.strip_suffix("pc")
+        && let Ok(v) = num.trim().parse::<f32>()
+    {
+        return Value::Length(v * 16.0);
+    }
+    if let Some(num) = lower.strip_suffix("in")
+        && let Ok(v) = num.trim().parse::<f32>()
+    {
+        return Value::Length(v * 96.0);
+    }
+    if let Some(num) = lower.strip_suffix("cm")
+        && let Ok(v) = num.trim().parse::<f32>()
+    {
+        return Value::Length(v * 96.0 / 2.54);
+    }
+    if let Some(num) = lower.strip_suffix("mm")
+        && let Ok(v) = num.trim().parse::<f32>()
+    {
+        return Value::Length(v * 96.0 / 25.4);
+    }
+    if let Some(num) = lower.strip_suffix('q')
+        && let Ok(v) = num.trim().parse::<f32>()
+    {
+        return Value::Length(v * 96.0 / 101.6);
     }
     if let Some(num) = lower.strip_suffix('%')
         && let Ok(v) = num.trim().parse::<f32>()
@@ -5160,6 +5581,14 @@ pub fn parse_value(raw: &str) -> Value {
         && let Some(c) = parse_rgba(&lower[5..lower.len() - 1])
     {
         return Value::ColorA(c.0, c.1, c.2, c.3);
+    }
+    // Record 97: `rgb(var(--name))` / `rgba(var(--name), a)` —
+    // the var holds an `r, g, b` triplet, so this is a typed
+    // `ColorVar`, not `Raw` (Facebook uses it 583 times in its
+    // main stylesheet: `color`, `background-color`, and the
+    // border color longhands).
+    if let Some(v) = parse_color_var(s) {
+        return v;
     }
     if lower.starts_with("rgb(")
         && lower.ends_with(')')
@@ -6055,6 +6484,57 @@ fn parse_rgba(inner: &str) -> Option<(u8, u8, u8, f32)> {
     Some((r, g, b, a))
 }
 
+/// Parse `rgb(var(--name))`, `rgba(var(--name), a)` and the
+/// `var(--name, r, g, b)` fallback form into a [`Value::ColorVar`]
+/// (record 97). The var's value is an `r, g, b` triplet, not a
+/// single value, so `parse_rgb`/`parse_rgba` cannot handle it —
+/// and a plain `Value::Var` would resolve to the triplet text,
+/// which no color consumer could read. The custom property
+/// name is case-sensitive and kept verbatim (only the
+/// `rgb(`/`rgba(` function name is matched case-insensitively).
+/// Both spellings of the alpha take it: `rgba(var(--x), a)`
+/// and the legacy 4-arg `rgb(var(--x), a)`; `rgba(var(--x))`
+/// with no alpha reads as opaque.
+fn parse_color_var(s: &str) -> Option<Value> {
+    let lower = s.to_ascii_lowercase();
+    let inner = if lower.starts_with("rgb(") && lower.ends_with(')') {
+        &s[4..s.len() - 1]
+    } else if lower.starts_with("rgba(") && lower.ends_with(')') {
+        &s[5..s.len() - 1]
+    } else {
+        return None;
+    };
+    let parts = split_top_level(inner, ',');
+    let (var_part, alpha) = match parts.as_slice() {
+        [v] => (*v, 1.0),
+        [v, a] => (*v, parse_alpha(a)?),
+        _ => return None,
+    };
+    let inner = var_part.trim();
+    if !inner.to_ascii_lowercase().starts_with("var(") || !inner.ends_with(')') {
+        return None;
+    }
+    let var_inner = &inner[4..inner.len() - 1];
+    let (name, fallback) = match split_top_level_once(var_inner, ',') {
+        Some((n, f)) => (n.trim(), Some(f.trim().to_string())),
+        None => (var_inner.trim(), None),
+    };
+    if !name.starts_with("--") || name.len() < 3 {
+        return None;
+    }
+    // A fallback, when present, must be a triplet ("1, 2, 3").
+    if let Some(f) = &fallback
+        && f.split(',').count() != 3
+    {
+        return None;
+    }
+    Some(Value::ColorVar {
+        name: name.to_string(),
+        alpha,
+        fallback,
+    })
+}
+
 /// `hsl(h, s%, l%)` / `hsla(h, s%, l%, a)`. Hue may carry a `deg`
 /// suffix; `s`/`l` are percentages.
 fn parse_hsl(inner: &str, with_alpha: bool) -> Option<(u8, u8, u8, f32)> {
@@ -6167,6 +6647,19 @@ impl fmt::Display for Value {
             Value::Vw(v) => write!(f, "{v}vw"),
             Value::Color(r, g, b) => write!(f, "rgb({r}, {g}, {b})"),
             Value::ColorA(r, g, b, a) => write!(f, "rgba({r}, {g}, {b}, {a})"),
+            Value::ColorVar {
+                name,
+                alpha,
+                fallback,
+            } => {
+                if let Some(fb) = fallback {
+                    write!(f, "rgb(var({name}, {fb}))")
+                } else if *alpha >= 1.0 {
+                    write!(f, "rgb(var({name}))")
+                } else {
+                    write!(f, "rgba(var({name}), {alpha})")
+                }
+            }
             Value::BorderRadius(br) => {
                 let corners = [br.top_left, br.top_right, br.bottom_right, br.bottom_left];
                 if corners.iter().all(|c| *c == corners[0]) {
@@ -6287,6 +6780,37 @@ impl fmt::Display for Value {
                 }
                 Ok(())
             }
+            Value::BorderLogicalSide {
+                inline,
+                start,
+                width,
+                style,
+                color,
+            } => {
+                let axis = if *inline { "inline" } else { "block" };
+                let end = if *start { "start" } else { "end" };
+                write!(f, "border-{axis}-{end}:")?;
+                if let Some(w) = width {
+                    write!(f, " {w}")?;
+                }
+                if let Some(s) = style {
+                    write!(f, " {s}")?;
+                }
+                if let Some(c) = color {
+                    match c {
+                        Some((r, g, b, a)) => {
+                            if *a >= 1.0 {
+                                write!(f, " rgb({r}, {g}, {b})")?;
+                            } else {
+                                write!(f, " rgba({r}, {g}, {b}, {a})")?;
+                            }
+                        }
+                        None => write!(f, " currentcolor")?,
+                    }
+                }
+                Ok(())
+            }
+            Value::BorderCorner(l) => write!(f, "{l}"),
             Value::Time(v) => write!(f, "{v}s"),
             Value::Angle(v) => write!(f, "{v}deg"),
             Value::Transform(list) => {
@@ -6390,6 +6914,26 @@ impl fmt::Display for Value {
                     ),
                 }
             }
+            Value::ClipPath(cp) => match cp {
+                ClipPath::None => write!(f, "none"),
+                ClipPath::Inset {
+                    top,
+                    right,
+                    bottom,
+                    left,
+                    round,
+                } => {
+                    let mut s = format!("inset({top} {right} {bottom} {left}");
+                    if let Some(round) = round {
+                        s.push_str(&format!(
+                            " round {} {} {} {}",
+                            round.top_left, round.top_right, round.bottom_right, round.bottom_left
+                        ));
+                    }
+                    s.push(')');
+                    write!(f, "{s}")
+                }
+            },
             Value::Raw(r) => write!(f, "{r}"),
         }
     }
@@ -7756,6 +8300,306 @@ mod tests {
     }
 
     #[test]
+    fn record99_clip_path_inset_parses() {
+        // Record 99: `clip-path: inset()` parses to a typed
+        // `ClipPath`; `none` clears it; `polygon()` / `circle()` /
+        // `calc()`-bearing values stay `Raw` (the declaration is
+        // dropped at apply time).
+        let sheet = Stylesheet::parse(
+            "a { clip-path: inset(10px 20px 30px 40px); } \
+             b { clip-path: inset(0 round 19px); } \
+             c { clip-path: inset(50%); } \
+             d { clip-path: none; } \
+             e { clip-path: polygon(0 0, 100% 0, 0 100%); } \
+             f { clip-path: inset(9px calc(100% - 20px) 9px 0); }",
+        );
+        assert!(sheet.errors.is_empty(), "errors: {:?}", sheet.errors);
+        assert_eq!(
+            decl(&sheet.rules[0], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Inset {
+                top: CssLength::Px(10.0),
+                right: CssLength::Px(20.0),
+                bottom: CssLength::Px(30.0),
+                left: CssLength::Px(40.0),
+                round: None,
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[1], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Inset {
+                top: CssLength::Px(0.0),
+                right: CssLength::Px(0.0),
+                bottom: CssLength::Px(0.0),
+                left: CssLength::Px(0.0),
+                round: Some(BorderRadius {
+                    top_left: CssLength::Px(19.0),
+                    top_right: CssLength::Px(19.0),
+                    bottom_right: CssLength::Px(19.0),
+                    bottom_left: CssLength::Px(19.0),
+                }),
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[2], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Inset {
+                top: CssLength::Percentage(50.0),
+                right: CssLength::Percentage(50.0),
+                bottom: CssLength::Percentage(50.0),
+                left: CssLength::Percentage(50.0),
+                round: None,
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[3], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::None))
+        );
+        assert!(matches!(decl(&sheet.rules[4], "clip-path"), Some(Value::Raw(_))));
+        assert!(matches!(decl(&sheet.rules[5], "clip-path"), Some(Value::Raw(_))));
+        assert!(KNOWN_PROPERTIES.contains(&"clip-path"));
+    }
+
+    #[test]
+    fn record97_border_side_longhands_parse() {
+        // Record 97: per-side border longhands — a lone part
+        // parses to a `BorderSide`; a `var()` / `calc()` value is
+        // kept typed for `resolve_vars` (a `Raw` fallback would
+        // never resolve); a longhand carrying the wrong part
+        // (`border-top-width: 2px solid`) is invalid and drops.
+        let sheet = Stylesheet::parse(
+            "a { border-top-width: 2px; border-top-color: #ff0000; border-bottom-style: dashed; } \
+             b { border-top-color: var(--primary-text); border-top-width: var(--w); } \
+             c { border-top-width: 2px solid; } \
+             d { border-inline-start-width: 0; border-inline-end-color: rgb(var(--x)); border-block-end-style: dotted; } \
+             e { border-inline: 2px solid red; border-block: 1px dashed blue; }",
+        );
+        assert!(sheet.errors.is_empty(), "errors: {:?}", sheet.errors);
+        assert_eq!(
+            decl(&sheet.rules[0], "border-top-width"),
+            Some(&Value::BorderSide {
+                side: 0,
+                width: Some(CssLength::Px(2.0)),
+                style: None,
+                color: None,
+            })
+        );
+        assert_eq!(
+            decl(&sheet.rules[0], "border-top-color"),
+            Some(&Value::BorderSide {
+                side: 0,
+                width: None,
+                style: None,
+                color: Some(Some((255, 0, 0, 1.0))),
+            })
+        );
+        assert_eq!(
+            decl(&sheet.rules[0], "border-bottom-style"),
+            Some(&Value::BorderSide {
+                side: 2,
+                width: None,
+                style: Some(BorderStyle::Dashed),
+                color: None,
+            })
+        );
+        assert!(matches!(
+            decl(&sheet.rules[1], "border-top-color"),
+            Some(Value::Var { name, .. }) if name == "--primary-text"
+        ));
+        assert!(matches!(
+            decl(&sheet.rules[1], "border-top-width"),
+            Some(Value::Var { name, .. }) if name == "--w"
+        ));
+        assert!(
+            matches!(decl(&sheet.rules[2], "border-top-width"), Some(Value::Raw(_))),
+            "a width longhand carrying a style is invalid and drops"
+        );
+        assert_eq!(
+            decl(&sheet.rules[3], "border-inline-start-width"),
+            Some(&Value::BorderLogicalSide {
+                inline: true,
+                start: true,
+                width: Some(CssLength::Px(0.0)),
+                style: None,
+                color: None,
+            })
+        );
+        assert!(matches!(
+            decl(&sheet.rules[3], "border-inline-end-color"),
+            Some(Value::ColorVar { name, .. }) if name == "--x"
+        ));
+        assert_eq!(
+            decl(&sheet.rules[3], "border-block-end-style"),
+            Some(&Value::BorderLogicalSide {
+                inline: false,
+                start: false,
+                width: None,
+                style: Some(BorderStyle::Dotted),
+                color: None,
+            })
+        );
+        // Axis shorthands expand to their two sides.
+        assert_eq!(
+            decl(&sheet.rules[4], "border-inline-start"),
+            Some(&Value::BorderLogicalSide {
+                inline: true,
+                start: true,
+                width: Some(CssLength::Px(2.0)),
+                style: Some(BorderStyle::Solid),
+                color: Some(Some((255, 0, 0, 1.0))),
+            })
+        );
+        assert_eq!(
+            decl(&sheet.rules[4], "border-inline-end"),
+            Some(&Value::BorderLogicalSide {
+                inline: true,
+                start: false,
+                width: Some(CssLength::Px(2.0)),
+                style: Some(BorderStyle::Solid),
+                color: Some(Some((255, 0, 0, 1.0))),
+            })
+        );
+        assert_eq!(
+            decl(&sheet.rules[4], "border-block-start"),
+            Some(&Value::BorderLogicalSide {
+                inline: false,
+                start: true,
+                width: Some(CssLength::Px(1.0)),
+                style: Some(BorderStyle::Dashed),
+                color: Some(Some((0, 0, 255, 1.0))),
+            })
+        );
+    }
+
+    #[test]
+    fn record97_border_radius_corners_parse() {
+        // Record 97: single-corner `border-radius` longhands —
+        // physical and logical; a `var()` stays typed; `8px 8px`
+        // takes the horizontal radius; `pt` converts to px.
+        let sheet = Stylesheet::parse(
+            "a { border-top-left-radius: 8px; border-start-start-radius: 4px; } \
+             b { border-end-end-radius: var(--r); } \
+             c { border-end-start-radius: 8px 8px; } \
+             d { border-start-end-radius: 23.5pt; }",
+        );
+        assert!(sheet.errors.is_empty(), "errors: {:?}", sheet.errors);
+        assert_eq!(
+            decl(&sheet.rules[0], "border-top-left-radius"),
+            Some(&Value::BorderCorner(CssLength::Px(8.0)))
+        );
+        assert_eq!(
+            decl(&sheet.rules[0], "border-start-start-radius"),
+            Some(&Value::BorderCorner(CssLength::Px(4.0)))
+        );
+        assert!(matches!(
+            decl(&sheet.rules[1], "border-end-end-radius"),
+            Some(Value::Var { name, .. }) if name == "--r"
+        ));
+        assert_eq!(
+            decl(&sheet.rules[2], "border-end-start-radius"),
+            Some(&Value::BorderCorner(CssLength::Px(8.0)))
+        );
+        // 23.5pt = 23.5 * 96/72 px.
+        assert!(
+            matches!(
+                decl(&sheet.rules[3], "border-start-end-radius"),
+                Some(Value::BorderCorner(CssLength::Px(v))) if (*v - 31.333332).abs() < 0.01
+            ),
+            "23.5pt converts to px, got {:?}",
+            decl(&sheet.rules[3], "border-start-end-radius")
+        );
+    }
+
+    #[test]
+    fn record97_color_var_parses() {
+        // Record 97: `rgb(var(--name))` is a typed `ColorVar`,
+        // not `Raw` — the var holds an `r, g, b` triplet.
+        assert_eq!(
+            parse_value("rgb(var(--web-always-white))"),
+            Value::ColorVar {
+                name: "--web-always-white".to_string(),
+                alpha: 1.0,
+                fallback: None,
+            }
+        );
+        assert_eq!(
+            parse_value("rgba(var(--x), 0.5)"),
+            Value::ColorVar {
+                name: "--x".to_string(),
+                alpha: 0.5,
+                fallback: None,
+            }
+        );
+        assert_eq!(
+            parse_value("rgba(var(--x))"),
+            Value::ColorVar {
+                name: "--x".to_string(),
+                alpha: 1.0,
+                fallback: None,
+            }
+        );
+        assert_eq!(
+            parse_value("rgb(var(--x), 0.25)"),
+            Value::ColorVar {
+                name: "--x".to_string(),
+                alpha: 0.25,
+                fallback: None,
+            }
+        );
+        assert_eq!(
+            parse_value("rgb(var(--x, 1, 2, 3))"),
+            Value::ColorVar {
+                name: "--x".to_string(),
+                alpha: 1.0,
+                fallback: Some("1, 2, 3".to_string()),
+            }
+        );
+        // Plain rgb() is unchanged.
+        assert_eq!(parse_value("rgb(1, 2, 3)"), Value::Color(1, 2, 3));
+        assert_eq!(
+            parse_value("rgba(1, 2, 3, 0.5)"),
+            Value::ColorA(1, 2, 3, 0.5)
+        );
+        // Not a triplet var: a bare number inside rgb() is not a
+        // var at all, and a non-var single arg is not a ColorVar.
+        assert!(matches!(parse_value("rgb(255, 0, 0)"), Value::Color(..)));
+        assert!(matches!(
+            parse_value("rgb(var(--x, red))"),
+            Value::Raw(_)
+        ));
+        // Display round-trips.
+        assert_eq!(
+            format!("{}", parse_value("rgb(var(--web-always-white))")),
+            "rgb(var(--web-always-white))"
+        );
+    }
+
+    #[test]
+    fn record97_absolute_length_units_parse() {
+        // Record 97: `pt` / `pc` / `in` / `cm` / `mm` / `q`
+        // convert to px (1in = 96px).
+        assert_eq!(parse_value("72pt"), Value::Length(96.0));
+        assert_eq!(parse_value("1pc"), Value::Length(16.0));
+        assert_eq!(parse_value("0.5in"), Value::Length(48.0));
+        assert!((match parse_value("2.54cm") {
+            Value::Length(v) => v,
+            _ => -1.0,
+        } - 96.0)
+            .abs()
+            < 0.01);
+        assert!((match parse_value("25.4mm") {
+            Value::Length(v) => v,
+            _ => -1.0,
+        } - 96.0)
+            .abs()
+            < 0.01);
+        assert!((match parse_value("101.6q") {
+            Value::Length(v) => v,
+            _ => -1.0,
+        } - 96.0)
+            .abs()
+            < 0.01);
+    }
+
+    #[test]
     fn grid_and_flex_properties_accepted() {
         let sheet = Stylesheet::parse(
             "div { display: grid; grid-template-columns: 1fr 2fr; grid-template-rows: auto; \
@@ -7786,6 +8630,9 @@ mod tests {
         // parser consumes: single keywords as `Keyword`, the
         // two-word forms as `Raw`.
         assert!(KNOWN_PROPERTIES.contains(&"grid-auto-flow"));
+        assert!(KNOWN_PROPERTIES.contains(&"place-items"));
+        assert!(KNOWN_PROPERTIES.contains(&"place-content"));
+        assert!(KNOWN_PROPERTIES.contains(&"place-self"));
         assert_eq!(parse_value("column"), Value::Keyword("column".into()));
         assert_eq!(parse_value("dense"), Value::Keyword("dense".into()));
         assert_eq!(

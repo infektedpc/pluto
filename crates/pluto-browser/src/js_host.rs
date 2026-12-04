@@ -41,8 +41,8 @@ use pluto_js::host::{
     CanvasOutcome, CanvasPaintSpec, QueryCache, WaapiOp,
 };
 use pluto_js::{
-    DomHost, DomHostError, DomKey, FetchBackend, FetchCompletion, FetchError, FetchRequest,
-    FetchResponse, Geometry, JsError, RealmConfig, ResponseType, TabJs,
+    BoxMetrics, DomHost, DomHostError, DomKey, FetchBackend, FetchCompletion, FetchError,
+    FetchRequest, FetchResponse, Geometry, JsError, RealmConfig, ResponseType, TabJs,
 };
 use pluto_layout::{ElementState, selector_matches};
 use pluto_paint::perf;
@@ -257,6 +257,27 @@ pub struct BrowserDomHost {
     /// most another 64 MiB in the pathological all-images-drawn
     /// case.
     canvas_image_pixels: std::collections::HashMap<DomKey, (u32, u32, Vec<u8>, bool)>,
+    /// Scroll offsets queued by JS (`scrollTop` / `scrollLeft`
+    /// setters, `Element.scrollTo` — record 102): the tab thread
+    /// drains these and applies them through `apply_scrolls`
+    /// (clamped to each container's maximum). Last write per
+    /// element wins — a script that scrolls twice in one turn
+    /// applies the last offset only.
+    pending_scrolls: Vec<(DomKey, f32, f32)>,
+    /// Viewport scroll queued by JS (`window.scrollTo` /
+    /// `scrollBy`, `scrollIntoView` reaching the viewport —
+    /// record 102): drained by the tab thread, clamped to the
+    /// page maximum. Last request wins.
+    pending_viewport_scroll: Option<(f32, f32)>,
+    /// Read-your-writes overlay for scroll offsets (record 102):
+    /// a `scrollTop` getter in the same script turn as the setter
+    /// reads the queued offset, not the stale retained one. Keyed
+    /// entries clear when the tab thread drains them.
+    scroll_overlay: std::collections::HashMap<DomKey, (f32, f32)>,
+    /// Read-your-writes overlay for the viewport scroll (record
+    /// 102): `documentElement.scrollTop` after a `window.scrollTo`
+    /// in the same turn reads the queued value.
+    viewport_scroll_overlay: Option<(f32, f32)>,
 }
 
 /// Pending JS history requests (Stage 16 Phase 3, Rec 8):
@@ -319,6 +340,10 @@ impl BrowserDomHost {
             canvas_gradients: std::collections::HashMap::new(),
             next_canvas_gradient_id: 1,
             canvas_image_pixels: std::collections::HashMap::new(),
+            pending_scrolls: Vec::new(),
+            pending_viewport_scroll: None,
+            scroll_overlay: std::collections::HashMap::new(),
+            viewport_scroll_overlay: None,
         }
     }
 
@@ -480,6 +505,25 @@ impl BrowserDomHost {
     /// (Stage 13 Rec 3).
     pub fn take_pending_focus(&mut self) -> Option<Option<DomKey>> {
         self.pending_focus.take()
+    }
+
+    /// Take JS-queued container scrolls for the tab thread to
+    /// apply (record 102): also clears the read-your-writes
+    /// overlay entries for the drained keys — the retained tree
+    /// now holds the applied offsets.
+    pub fn take_pending_scrolls(&mut self) -> Vec<(DomKey, f32, f32)> {
+        let scrolls = std::mem::take(&mut self.pending_scrolls);
+        for (key, _, _) in &scrolls {
+            self.scroll_overlay.remove(key);
+        }
+        scrolls
+    }
+
+    /// Take a JS-queued viewport scroll for the tab thread to
+    /// apply (record 102): also clears the viewport overlay.
+    pub fn take_pending_viewport_scroll(&mut self) -> Option<(f32, f32)> {
+        self.viewport_scroll_overlay = None;
+        self.pending_viewport_scroll.take()
     }
 
     /// Mirror a tab-thread focus change (pointer-down / Tab key)
@@ -1383,6 +1427,10 @@ impl DomHost for BrowserDomHost {
         Some(self.dom.lock().unwrap().create_text(data))
     }
 
+    fn create_comment(&mut self, data: &str) -> Option<DomKey> {
+        Some(self.dom.lock().unwrap().create_comment(data))
+    }
+
     fn append_child(&mut self, parent: DomKey, child: DomKey) -> Result<(), DomHostError> {
         let mut dom = self.dom.lock().unwrap();
         if dom.get(parent).is_none() || dom.get(child).is_none() {
@@ -1795,6 +1843,80 @@ impl DomHost for BrowserDomHost {
         rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()
     }
 
+    /// Full CSSOM layout metrics (record 102): the same forced-flush
+    /// contract as [`DomHost::geometry`], answered by the layout
+    /// actor's retained tree (`LayoutTree::box_metrics`). A scroll
+    /// offset queued earlier in this script turn (see
+    /// [`BrowserDomHost::set_scroll_offset`]) overlays the retained
+    /// value, so a getter after a setter reads the new value.
+    fn box_metrics(&mut self, key: DomKey) -> Option<BoxMetrics> {
+        if !self.validate(key) {
+            return None;
+        }
+        let dirty = self.dom_is_dirty();
+        let (tx, rx) = mpsc::channel();
+        if dirty {
+            self.forced_flushes += 1;
+            if let Ok(mut counters) = perf::global().lock() {
+                counters.forced_flushes += 1;
+            }
+            let document = self.current_document();
+            if self
+                .layout_tx
+                .send(LayoutJob::FlushBoxMetrics {
+                    document: Box::new(document),
+                    viewport: self.viewport,
+                    state: self.element_state.clone(),
+                    id: key,
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return None;
+            }
+        } else if self
+            .layout_tx
+            .send(LayoutJob::BoxMetrics { id: key, reply: tx })
+            .is_err()
+        {
+            return None;
+        }
+        let mut m = rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()?;
+        if self.document_element() == Some(key) {
+            if let Some((x, y)) = self.viewport_scroll_overlay {
+                m.scroll_left = x as f64;
+                m.scroll_top = y as f64;
+            }
+        } else if let Some((x, y)) = self.scroll_overlay.get(&key) {
+            m.scroll_left = *x as f64;
+            m.scroll_top = *y as f64;
+        }
+        Some(m)
+    }
+
+    /// Record a container scroll for the tab thread (record 102):
+    /// `scrollTop` / `scrollLeft` setters and `Element.scrollTo`.
+    /// Last write per element wins; the overlay makes the getter
+    /// read the queued value until the drain applies it.
+    fn set_scroll_offset(&mut self, key: DomKey, x: f64, y: f64) -> bool {
+        if !self.validate(key) {
+            return false;
+        }
+        self.pending_scrolls.retain(|(k, _, _)| *k != key);
+        self.pending_scrolls.push((key, x as f32, y as f32));
+        self.scroll_overlay.insert(key, (x as f32, y as f32));
+        true
+    }
+
+    /// Record a viewport scroll for the tab thread (record 102):
+    /// `window.scrollTo` / `scrollBy`, `scrollIntoView` reaching
+    /// the viewport. Last request wins; the overlay makes
+    /// `documentElement.scrollTop` read the queued value.
+    fn request_viewport_scroll(&mut self, x: f64, y: f64) {
+        self.pending_viewport_scroll = Some((x as f32, y as f32));
+        self.viewport_scroll_overlay = Some((x as f32, y as f32));
+    }
+
     fn forced_flush_count(&self) -> u64 {
         self.forced_flushes
     }
@@ -1906,14 +2028,33 @@ impl DomHost for BrowserDomHost {
     // M6 Phase 3 (Rec 11): computed style + WAAPI. The tab thread
     // owns the engine; this host is the queue + the read cache.
     fn computed_style(&self, key: DomKey, property: &str) -> Option<String> {
-        self.computed_styles
+        if let Some(v) = self
+            .computed_styles
             .get(&key)
             .and_then(|pairs| pairs.iter().find(|(p, _)| p == property))
             .map(|(_, v)| v.clone())
+        {
+            return Some(v);
+        }
+        // Inline-style fallback (record 102): the cache only holds
+        // properties a restyle actually changed, so an element
+        // hidden from the start (`style="display:none"`) would
+        // otherwise read as displayed. The cache wins when it has
+        // the property (it already reflects the inline style).
+        self.inline_style_declarations(key)
+            .into_iter()
+            .find(|(p, _)| p == property)
+            .map(|(_, v)| v)
     }
 
     fn computed_styles(&self, key: DomKey) -> Vec<(String, String)> {
-        self.computed_styles.get(&key).cloned().unwrap_or_default()
+        let mut out = self.computed_styles.get(&key).cloned().unwrap_or_default();
+        for (p, v) in self.inline_style_declarations(key) {
+            if !out.iter().any(|(op, _)| op == &p) {
+                out.push((p, v));
+            }
+        }
+        out
     }
 
     fn request_animate(&mut self, key: DomKey, spec: AnimateSpec) -> Option<u64> {
@@ -2710,6 +2851,40 @@ impl BrowserDomHost {
         }
         dom.mark_dirty(html);
     }
+
+    /// Inline `style` declarations for `key`, parsed from the
+    /// element's `style` attribute (record 102): property names
+    /// lowercased, values trimmed (case preserved — a computed
+    /// value like a font name is case-sensitive). `!important`
+    /// is stripped: a stylesheet `!important` beating inline is
+    /// the known gap of this fallback.
+    fn inline_style_declarations(&self, key: DomKey) -> Vec<(String, String)> {
+        let dom = self.dom.lock().unwrap();
+        let Some(node) = dom.get(key) else {
+            return Vec::new();
+        };
+        let Some(style) = node
+            .attrs
+            .iter()
+            .find(|(k, _)| k == "style")
+            .map(|(_, v)| v.clone())
+        else {
+            return Vec::new();
+        };
+        style
+            .split(';')
+            .filter_map(|decl| {
+                let (prop, val) = decl.split_once(':')?;
+                let prop = prop.trim().to_ascii_lowercase();
+                let val = val.split('!').next().unwrap_or("").trim().to_string();
+                if prop.is_empty() || val.is_empty() {
+                    None
+                } else {
+                    Some((prop, val))
+                }
+            })
+            .collect()
+    }
 }
 
 /// A shareable handle to one [`BrowserDomHost`]: the tab thread
@@ -2755,6 +2930,25 @@ impl DomHost for SharedHost {
     }
     fn geometry(&mut self, key: DomKey) -> Option<Geometry> {
         self.0.lock().unwrap().geometry(key)
+    }
+    fn box_metrics(&mut self, key: DomKey) -> Option<BoxMetrics> {
+        self.0.lock().unwrap().box_metrics(key)
+    }
+    // Record 102: these were missing — the tab holds a
+    // `SharedHost`, so without the forward `getComputedStyle`
+    // and `innerText`'s `display: none` check read the trait
+    // default (`None`) even though `BrowserDomHost` knows.
+    fn computed_style(&self, key: DomKey, property: &str) -> Option<String> {
+        self.0.lock().unwrap().computed_style(key, property)
+    }
+    fn computed_styles(&self, key: DomKey) -> Vec<(String, String)> {
+        self.0.lock().unwrap().computed_styles(key)
+    }
+    fn set_scroll_offset(&mut self, key: DomKey, x: f64, y: f64) -> bool {
+        self.0.lock().unwrap().set_scroll_offset(key, x, y)
+    }
+    fn request_viewport_scroll(&mut self, x: f64, y: f64) {
+        self.0.lock().unwrap().request_viewport_scroll(x, y)
     }
     fn forced_flush_count(&self) -> u64 {
         self.0.lock().unwrap().forced_flush_count()
@@ -2806,6 +3000,9 @@ impl DomHost for SharedHost {
     }
     fn create_text_node(&mut self, data: &str) -> Option<DomKey> {
         self.0.lock().unwrap().create_text_node(data)
+    }
+    fn create_comment(&mut self, data: &str) -> Option<DomKey> {
+        self.0.lock().unwrap().create_comment(data)
     }
     fn append_child(&mut self, parent: DomKey, child: DomKey) -> Result<(), DomHostError> {
         self.0.lock().unwrap().append_child(parent, child)
@@ -4070,6 +4267,21 @@ mod tests {
     use pluto_js::{JsValue, RealmConfig, TabJs};
     use std::sync::mpsc;
 
+    /// Serialises the flush-driving tests (record 102): forced
+    /// flushes bump the process-wide perf counter, so the thrash
+    /// test's exact global delta (`== 6`) only holds when no
+    /// other test flushes inside its window. Every test that
+    /// drives a forced flush holds this guard for its whole body
+    /// (poisoning-tolerant: a panicking holder must not wedge
+    /// the rest of the suite).
+    static FLUSH_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn flush_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        FLUSH_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A `TabJs` over a real layout actor thread, with the host's
     /// `Dom` holding `<div id="box">start</div>`.
     fn thrash_setup() -> (TabJs, Rc<std::sync::Mutex<BrowserDomHost>>) {
@@ -4098,14 +4310,14 @@ mod tests {
     /// once, on the single read at the end.
     #[test]
     fn layout_thrash_read_write_loop_flushes_per_iteration() {
+        let _guard = flush_test_guard();
         let (mut tab, host) = thrash_setup();
         // Stage 12 Rec 11: the host count routes into the
         // process-wide perf counters too — the delta across these
         // scripts matches the host count exactly. (The global is
-        // process-wide; this is the only test in this binary that
-        // drives a geometry flush, so the delta is deterministic
-        // here. A future flush-driving test must take its own
-        // baseline the same way.)
+        // process-wide, so this test holds `FLUSH_TEST_GUARD`:
+        // any other flush-driving test in this binary would
+        // otherwise land inside the window and break the delta.)
         let perf_before = perf::global().lock().unwrap().forced_flushes;
         tab.eval_script(
             "const box = document.getElementById('box'); \
@@ -4152,6 +4364,148 @@ mod tests {
         assert_eq!(host.text_content(key).as_deref(), Some("y4"));
     }
 
+    // ------------------------------------------- Record 102 (APIs)
+    //
+    // The same bindings through the PRODUCTION host
+    // (`BrowserDomHost` + the real layout actor): real boxes,
+    // real computed styles, real scroll staging — the values the
+    // test host can only fake.
+
+    #[test]
+    fn record102_metrics_through_the_production_host() {
+        let _guard = flush_test_guard();
+        let (mut tab, host) = thrash_setup();
+        tab.eval_script(
+            // The write dirties the DOM, so this read flushes and
+            // builds the retained tree (the thrash test's pattern
+            // — this harness runs no frame tick).
+            "const box = document.getElementById('box'); \
+             box.textContent = 'start!'; \
+             box.getBoundingClientRect();",
+            "record102.js",
+        )
+        .expect("setup script runs");
+        // Consume the dirty bits: the assertions below read from
+        // the retained tree (fast clean reads) instead of forcing
+        // a full rebuild per read, which flakes under parallel
+        // load on a small box (5 s geometry timeout).
+        host.lock().unwrap().clear_dirty();
+        tab.eval_script(
+            "globalThis.__cw = box.clientWidth; \
+             globalThis.__sw = box.scrollWidth; \
+             globalThis.__ot = box.offsetTop; \
+             globalThis.__op = box.offsetParent === document.body ? 1 : 0;",
+            "record102.js",
+        )
+        .expect("metrics script runs");
+        // Viewport 1024, UA body margin 8: the block div fills
+        // 1024 - 2*8 = 1008 and has no overflow; it sits exactly
+        // at <body>'s padding origin, so offsetTop is 0, and its
+        // offset parent is <body>.
+        assert_eq!(read_num(&mut tab, "__cw"), 1008.0);
+        assert_eq!(read_num(&mut tab, "__sw"), 1008.0);
+        assert_eq!(read_num(&mut tab, "__ot"), 0.0);
+        assert_eq!(read_num(&mut tab, "__op"), 1.0, "offsetParent is body");
+    }
+
+    #[test]
+    fn record102_scroll_setter_stages_a_pending_scroll() {
+        let _guard = flush_test_guard();
+        let (mut tab, host) = wiring_setup(
+            "<!doctype html><html><head><style>*{margin:0} #outer{height:100px;overflow:auto} #inner{height:300px}</style></head><body><div id=\"outer\"><div id=\"inner\">x</div></div></body></html>",
+            "http://127.0.0.1/",
+        );
+        tab.eval_script(
+            // The write dirties the DOM, so the setter's metrics
+            // read flushes and builds the retained tree.
+            "const o = document.getElementById('outer'); \
+             document.getElementById('inner').textContent = 'y'; \
+             o.scrollTop = 50; \
+             globalThis.__a = o.scrollTop;",
+            "record102.js",
+        )
+        .expect("scroll script runs");
+        // Read-your-writes through the overlay, clamped to the
+        // 200px scrollable range (300 content - 100 client).
+        assert_eq!(read_num(&mut tab, "__a"), 50.0);
+        // Consume the dirty bits so the next reads are fast clean
+        // reads from the retained tree (see the metrics test).
+        host.lock().unwrap().clear_dirty();
+        tab.eval_script(
+            "o.scrollTo(0, 9999); \
+             globalThis.__b = o.scrollTop;",
+            "record102.js",
+        )
+        .expect("scrollTo script runs");
+        assert_eq!(read_num(&mut tab, "__b"), 200.0);
+        // Last write wins; the tab thread drains this list.
+        let mut host = host.lock().unwrap();
+        let pending = host.take_pending_scrolls();
+        let outer = host.get_element_by_id("outer").expect("outer still there");
+        assert_eq!(pending, vec![(outer, 0.0, 200.0)]);
+    }
+
+    #[test]
+    fn record102_scroll_into_view_scrolls_the_container() {
+        let _guard = flush_test_guard();
+        let (mut tab, host) = wiring_setup(
+            "<!doctype html><html><head><style>*{margin:0} #outer{height:100px;overflow:auto} #spacer{height:400px} #target{height:20px}</style></head><body><div id=\"outer\"><div id=\"spacer\"></div><div id=\"target\">hi</div></div></body></html>",
+            "http://127.0.0.1/",
+        );
+        tab.eval_script(
+            // The write dirties the DOM, so this read flushes and
+            // builds the retained tree.
+            "document.getElementById('target').textContent = 'hi!'; \
+             document.getElementById('target').getBoundingClientRect();",
+            "record102.js",
+        )
+        .expect("setup script runs");
+        // Consume the dirty bits so the walk reads from the
+        // retained tree (see the metrics test).
+        host.lock().unwrap().clear_dirty();
+        tab.eval_script(
+            "document.getElementById('target').scrollIntoView();",
+            "record102.js",
+        )
+        .expect("scrollIntoView script runs");
+        // The target sits 400px into the container (content 420,
+        // client 100): block 'start' wants 400, clamped to the
+        // 320px maximum. The viewport needs nothing (the page is
+        // shorter than the 768px viewport).
+        let mut host = host.lock().unwrap();
+        let pending = host.take_pending_scrolls();
+        let outer = host.get_element_by_id("outer").expect("outer still there");
+        assert_eq!(pending, vec![(outer, 0.0, 320.0)]);
+    }
+
+    #[test]
+    fn record102_inner_text_through_the_production_host() {
+        let (mut tab, _host) = wiring_setup(
+            "<!doctype html><html><head></head><body><div id=\"app\"><p>One</p><p style=\"display:none\">Hidden</p><p>Two</p></div></body></html>",
+            "http://127.0.0.1/",
+        );
+        tab.eval_script(
+            "globalThis.__t = document.getElementById('app').innerText;",
+            "record102.js",
+        )
+        .expect("innerText script runs");
+        assert_eq!(read_str(&mut tab, "__t"), "One\nTwo");
+    }
+
+    #[test]
+    fn record102_post_message_through_the_production_host() {
+        let (mut tab, _host) = thrash_setup();
+        tab.eval_script(
+            "globalThis.__got = null; \
+             window.addEventListener('message', (ev) => { globalThis.__got = ev.data; }); \
+             window.postMessage('ping', '*');",
+            "record102.js",
+        )
+        .expect("postMessage script runs");
+        tab.run_until_idle().expect("loop drains the dispatch");
+        assert_eq!(read_str(&mut tab, "__got"), "ping");
+    }
+
     // ------------------------------------------- Stage 12 Rec 7 wiring
     //
     // The binding batch (location, dataset, cloneNode, Image(),
@@ -4165,7 +4519,7 @@ mod tests {
     fn wiring_setup(html: &str, base_url: &str) -> (TabJs, Rc<std::sync::Mutex<BrowserDomHost>>) {
         let (layout_tx, layout_rx) = mpsc::channel::<LayoutJob>();
         std::thread::spawn(move || layout_thread(layout_rx));
-        let host = BrowserDomHost::new(
+        let mut host = BrowserDomHost::new(
             Arc::new(Mutex::new(pluto_html::parse(html))),
             layout_tx,
             (1024.0, 768.0),
@@ -4174,6 +4528,11 @@ mod tests {
             Rc::new(std::sync::Mutex::new(Vec::new())),
             Rc::new(Cell::new(false)),
         );
+        // Record 102: take the finished document's stylesheet, so
+        // author `<style>` rules apply (a host built from a bare
+        // `parse` carries an empty sheet — heights and overflows
+        // from `<style>` would silently not exist).
+        host.set_document(&crate::page::parse_document_with_base(html, base_url));
         let host_rc = Rc::new(std::sync::Mutex::new(host));
         let mut tab = TabJs::new(&RealmConfig::default()).expect("realm");
         tab.set_dom_host(Box::new(SharedHost(Rc::clone(&host_rc))));

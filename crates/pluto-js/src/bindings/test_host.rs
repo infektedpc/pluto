@@ -23,7 +23,7 @@ use pluto_html::observers::{MutationObserverOptions, ObserverMutationRecord};
 use pluto_html::{Dom, NodeId, NodeKind, SeedKey, parse, parse_fragment};
 
 use crate::host::{
-    AnimateSpec, AnimationInfo, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
+    AnimateSpec, AnimationInfo, BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
     CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry, QueryCache,
     WaapiOp,
 };
@@ -127,6 +127,19 @@ pub struct TestHost {
     /// tab thread when an image loads).
     pub canvas_image_pixels:
         std::collections::HashMap<DomKey, (u32, u32, Vec<u8>, bool)>,
+    /// Scroll offsets recorded by `set_scroll_offset` (record 102):
+    /// the binding's read-your-writes — a getter after a setter in
+    /// the same script reads the new value back.
+    pub scroll_offsets: std::collections::HashMap<DomKey, (f64, f64)>,
+    /// Viewport scroll recorded by `request_viewport_scroll`
+    /// (record 102), as `(x, y)`.
+    pub viewport_scroll: (f64, f64),
+    /// Scroll-content size override (record 102, test-only): when
+    /// set, `box_metrics` reports these as `scroll_width` /
+    /// `scroll_height` for every key, so the setter clamp has a
+    /// real range to work against (the default geometry has no
+    /// overflow — scroll size equals client size).
+    pub metrics_scroll_size: Cell<Option<(f64, f64)>>,
 }
 
 impl TestHost {
@@ -161,6 +174,9 @@ impl TestHost {
             canvas_gradients: std::collections::HashMap::new(),
             next_canvas_gradient_id: 1,
             canvas_image_pixels: std::collections::HashMap::new(),
+            scroll_offsets: std::collections::HashMap::new(),
+            viewport_scroll: (0.0, 0.0),
+            metrics_scroll_size: Cell::new(None),
         }
     }
 
@@ -1034,6 +1050,10 @@ impl DomHost for TestHost {
         Some(self.dom.create_text(data))
     }
 
+    fn create_comment(&mut self, data: &str) -> Option<DomKey> {
+        Some(self.dom.create_comment(data))
+    }
+
     fn append_child(&mut self, parent: DomKey, child: DomKey) -> Result<(), DomHostError> {
         if self.dom.get(parent).is_none() || self.dom.get(child).is_none() {
             return Err(DomHostError::StaleKey);
@@ -1244,6 +1264,42 @@ impl DomHost for TestHost {
             width: 100.0 + growth * (self.flushes as f64 - 1.0),
             height: 50.0,
         })
+    }
+
+    /// Record 102: the default (geometry-derived) metrics, with the
+    /// recorded scroll offsets overlaid — a setter followed by a
+    /// getter in the same script reads the new value back. The
+    /// document element reads the recorded viewport scroll.
+    fn box_metrics(&mut self, key: DomKey) -> Option<BoxMetrics> {
+        let mut m = crate::host::box_metrics_from_geometry(self, key)?;
+        if let Some((w, h)) = self.metrics_scroll_size.get() {
+            m.scroll_width = w;
+            m.scroll_height = h;
+        }
+        if self.document_element() == Some(key) {
+            m.scroll_left = self.viewport_scroll.0;
+            m.scroll_top = self.viewport_scroll.1;
+        } else if let Some((x, y)) = self.scroll_offsets.get(&key) {
+            m.scroll_left = *x;
+            m.scroll_top = *y;
+        }
+        Some(m)
+    }
+
+    /// Record 102: record the offset (validated, unclamped — the
+    /// binding clamps against the metrics before calling) and
+    /// report success so the binding updates the JS-visible value.
+    fn set_scroll_offset(&mut self, key: DomKey, x: f64, y: f64) -> bool {
+        if self.dom.get(key).is_none() {
+            return false;
+        }
+        self.scroll_offsets.insert(key, (x, y));
+        true
+    }
+
+    /// Record 102: record the viewport scroll for the test to read.
+    fn request_viewport_scroll(&mut self, x: f64, y: f64) {
+        self.viewport_scroll = (x, y);
     }
 
     fn content_size(&mut self, key: DomKey) -> Option<(f64, f64)> {

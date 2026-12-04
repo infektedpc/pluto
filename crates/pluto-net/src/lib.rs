@@ -65,6 +65,7 @@ pub use https_only::HttpsOnly;
 pub use jar::CookieJar;
 pub use referrer::{ReferrerContext, ReferrerPolicy};
 pub use service::SharedLoader;
+pub use service::user_agent_for_url;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {

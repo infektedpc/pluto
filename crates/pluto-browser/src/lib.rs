@@ -1011,6 +1011,17 @@ pub enum Message {
     /// short delayed task from `WindowResized`, landing after
     /// libcosmic's `is_maximized` round-trip has overwritten
     /// the flag, and sets it back.
+    /// A `<meta http-equiv="refresh">` redirect fired (record
+    /// 100): the worker reported the refresh in `DidCommit` and
+    /// the shell scheduled this message after the delay. `epoch`
+    /// is the navigation epoch the refresh belongs to — the
+    /// handler drops it when the tab has navigated on, so a stale
+    /// refresh can never hijack a newer page.
+    MetaRefresh {
+        tab_id: u64,
+        url: String,
+        epoch: u64,
+    },
     SharpCornersReassert,
     /// The DevTools panel's bottom-edge drag started (Stage 21):
     /// a height resize is in progress until `DevToolsResizeEnd`
@@ -5740,7 +5751,13 @@ impl Application for PlutoBrowser {
                         .push_console_lines(vec![violation.console_line()]);
                 }
                 match event {
-                    RendererToBrowser::DidCommit { url, status, replace, epoch } => {
+                    RendererToBrowser::DidCommit {
+                        url,
+                        status,
+                        replace,
+                        epoch,
+                        meta_refresh,
+                    } => {
                         eprintln!("[pluto] page loaded: {url}");
                         // Stage 18 (M9 stage 3): a commit is a
                         // new document — the inspector's tree,
@@ -5840,6 +5857,30 @@ impl Application for PlutoBrowser {
                         }
                         if is_active {
                             self.sync_window_title();
+                        }
+                        // Record 100: the committed document asked
+                        // for a meta refresh. Schedule it as a
+                        // delayed task — the fire-time epoch guard
+                        // in `Message::MetaRefresh` drops it when
+                        // the tab has navigated on. The crash page
+                        // never reaches here (early return above),
+                        // so a crashed renderer cannot refresh.
+                        if let Some((delay_ms, target)) = meta_refresh {
+                            let tab_id = self.tabs[tab_index].id;
+                            return Task::perform(
+                                async move {
+                                    tokio::time::sleep(
+                                        std::time::Duration::from_millis(delay_ms),
+                                    )
+                                    .await;
+                                    Message::MetaRefresh {
+                                        tab_id,
+                                        url: target,
+                                        epoch,
+                                    }
+                                },
+                                cosmic::Action::App,
+                            );
                         }
                     }
                     RendererToBrowser::CursorChanged { kind } => {
@@ -7368,6 +7409,27 @@ impl Application for PlutoBrowser {
                 // always — a floating window must not be re-rounded
                 // by libcosmic's maximized-flag overwrite.
                 self.core.window.sharp_corners = true;
+            }
+            Message::MetaRefresh {
+                tab_id,
+                url,
+                epoch,
+            } => {
+                // Record 100: a meta-refresh delay elapsed. The
+                // epoch guard is the whole point — the refresh
+                // belongs to the commit that reported it, and a
+                // tab that navigated on (or was closed) must not
+                // be yanked back. A reload bumps the epoch too,
+                // so a refreshing page that the user reloaded does
+                // not double-refresh.
+                let Some(tab_index) = self.tab_index(tab_id) else {
+                    return Task::none();
+                };
+                if self.tabs[tab_index].nav_epoch != epoch {
+                    return Task::none();
+                }
+                eprintln!("[pluto] meta refresh: {url}");
+                self.commit_tab(tab_index, url);
             }
             Message::DevToolsResizeStart => {
                 if let Some(panel) = self.devtools_panel.as_mut() {
@@ -9162,9 +9224,57 @@ mod tests {
                 status: "200 OK".to_string(),
                 replace: false,
                 epoch: 1,
+                meta_refresh: None,
             },
         ));
         assert_eq!(app.active().cursor_kind, pluto_ipc::CursorKind::Default);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn record100_meta_refresh_fires_only_for_the_current_epoch() {
+        // Record 100: a `DidCommit` carrying a meta refresh sets
+        // the tab's navigation epoch; the delayed `MetaRefresh`
+        // fires only while the tab is still on that epoch — a
+        // refresh from the page before the last navigation is
+        // dropped, and one for a closed tab is ignored.
+        let (dir, home, mut app) = test_shell("meta-refresh-epoch");
+        let tab_id = app.active().id;
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DidCommit {
+                url: "http://example.com/".to_string(),
+                status: "200 OK".to_string(),
+                replace: false,
+                epoch: 1,
+                meta_refresh: Some((0, "http://example.com/next".to_string())),
+            },
+        ));
+        assert_eq!(app.active().nav_epoch, 1);
+        assert_eq!(app.active().active_url, "http://example.com/");
+        // Stale epoch: the tab stays put.
+        let _ = app.update(Message::MetaRefresh {
+            tab_id,
+            url: "http://example.com/stale".to_string(),
+            epoch: 0,
+        });
+        assert_eq!(app.active().active_url, "http://example.com/");
+        // Closed tab: ignored, not a panic.
+        let _ = app.update(Message::MetaRefresh {
+            tab_id: tab_id + 1000,
+            url: "http://example.com/ghost".to_string(),
+            epoch: 1,
+        });
+        assert_eq!(app.active().active_url, "http://example.com/");
+        // Current epoch: navigates.
+        let _ = app.update(Message::MetaRefresh {
+            tab_id,
+            url: "http://example.com/next".to_string(),
+            epoch: 1,
+        });
+        assert_eq!(app.active().active_url, "http://example.com/next");
+        assert!(app.active().status.starts_with("Loading "));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -9715,6 +9825,7 @@ mod tests {
                 status: "OK".to_string(),
                 replace: false,
                 epoch: 1,
+                meta_refresh: None,
             },
         ));
         assert!(app.active().inspector_children.is_empty());
@@ -9774,6 +9885,7 @@ mod tests {
                     status: format!("Loaded {url}"),
                     replace: false,
                     epoch,
+                    meta_refresh: None,
                 },
             )
         };
@@ -11657,9 +11769,9 @@ mod tests {
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
         assert!(version.output.contains("0.1.0"));
-        // The IPC protocol version (Site-compat Round 3 bumped it
-        // 18 -> 19: LoadFailed gains the navigation epoch).
-        assert!(version.output.contains("19"));
+        // The IPC protocol version (Record 100 bumped it 19 -> 20:
+        // DidCommit gains the meta refresh).
+        assert!(version.output.contains("20"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

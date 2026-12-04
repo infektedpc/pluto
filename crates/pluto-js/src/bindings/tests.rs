@@ -1797,6 +1797,288 @@ fn geometry_reads_force_a_flush_and_return_the_box() {
     assert_eq!(read_num(&mut tab, "__oh"), 50.0);
 }
 
+// ---------------------------------------------------------------- Record 102: layout metrics / scroll / innerText / onLine / Blob / structuredClone / postMessage
+
+#[test]
+fn record102_layout_metrics_read_from_the_host() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const el = document.getElementById('para'); \
+         globalThis.__cw = el.clientWidth; \
+         globalThis.__ch = el.clientHeight; \
+         globalThis.__sw = el.scrollWidth; \
+         globalThis.__sh = el.scrollHeight; \
+         globalThis.__ot = el.offsetTop; \
+         globalThis.__ol = el.offsetLeft; \
+         globalThis.__op = el.offsetParent; \
+         globalThis.__st = el.scrollTop; \
+         globalThis.__sl = el.scrollLeft;",
+    );
+    // TestHost geometry: 0,0,100x50 for every node, no overflow,
+    // no offset parent in the test host's simplified model.
+    assert_eq!(read_num(&mut tab, "__cw"), 100.0);
+    assert_eq!(read_num(&mut tab, "__ch"), 50.0);
+    assert_eq!(read_num(&mut tab, "__sw"), 100.0);
+    assert_eq!(read_num(&mut tab, "__sh"), 50.0);
+    assert_eq!(read_num(&mut tab, "__ot"), 0.0);
+    assert_eq!(read_num(&mut tab, "__ol"), 0.0);
+    assert!(read_bool(&mut tab, "__op === null"));
+    assert_eq!(read_num(&mut tab, "__st"), 0.0);
+    assert_eq!(read_num(&mut tab, "__sl"), 0.0);
+}
+
+#[test]
+fn record102_scroll_setters_clamp_and_read_back() {
+    let host = TestHost::from_html(DOC);
+    host.metrics_scroll_size.set(Some((300.0, 200.0)));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(host));
+    run(
+        &mut tab,
+        "const el = document.getElementById('para'); \
+         el.scrollTop = 30; \
+         globalThis.__a = el.scrollTop; \
+         el.scrollTop = 9999; \
+         globalThis.__b = el.scrollTop; \
+         el.scrollLeft = 250; \
+         globalThis.__c = el.scrollLeft; \
+         el.scrollTop = -5; \
+         globalThis.__d = el.scrollTop; \
+         el.scrollTop = NaN; \
+         globalThis.__e = el.scrollTop;",
+    );
+    // Client 100x50, content 300x200: max scroll is (200, 150).
+    assert_eq!(read_num(&mut tab, "__a"), 30.0);
+    assert_eq!(read_num(&mut tab, "__b"), 150.0);
+    assert_eq!(read_num(&mut tab, "__c"), 200.0);
+    assert_eq!(read_num(&mut tab, "__d"), 0.0);
+    assert_eq!(read_num(&mut tab, "__e"), 0.0);
+}
+
+#[test]
+fn record102_scroll_to_and_by() {
+    let host = TestHost::from_html(DOC);
+    host.metrics_scroll_size.set(Some((300.0, 200.0)));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(host));
+    run(
+        &mut tab,
+        "const el = document.getElementById('para'); \
+         el.scrollTo(10, 20); \
+         globalThis.__a = el.scrollTop + ',' + el.scrollLeft; \
+         el.scrollBy({ top: 5, left: -3 }); \
+         globalThis.__b = el.scrollTop + ',' + el.scrollLeft; \
+         el.scrollTo({ top: 9999 }); \
+         globalThis.__c = el.scrollTop + ',' + el.scrollLeft;",
+    );
+    assert_eq!(read_str(&mut tab, "__a"), "20,10");
+    assert_eq!(read_str(&mut tab, "__b"), "25,7");
+    assert_eq!(read_str(&mut tab, "__c"), "150,7");
+}
+
+#[test]
+fn record102_window_scroll_to_scrolls_the_viewport() {
+    let host = TestHost::from_html(DOC);
+    host.metrics_scroll_size.set(Some((300.0, 200.0)));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(host));
+    run(
+        &mut tab,
+        "window.scrollTo(40, 60); \
+         globalThis.__a = document.documentElement.scrollTop + ',' + document.documentElement.scrollLeft;",
+    );
+    // The document element reads the recorded viewport scroll.
+    assert_eq!(read_str(&mut tab, "__a"), "60,40");
+}
+
+#[test]
+fn record102_scroll_into_view_is_a_noop_when_visible() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const el = document.getElementById('para'); \
+         el.scrollIntoView(); \
+         el.scrollIntoView({ block: 'center' }); \
+         el.scrollIntoView({ block: 'end', inline: 'end' }); \
+         globalThis.__ok = el.scrollTop === 0;",
+    );
+    assert!(read_bool(&mut tab, "__ok"));
+}
+
+#[test]
+fn record102_inner_text_is_the_rendered_text() {
+    let host = TestHost::from_html(
+        r#"<!doctype html><html><head><title>t</title></head><body><div id="app"><p id="para">Hello   world</p><script>var x = 1;</script><br><span>tail</span></div></body></html>"#,
+    );
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(host));
+    run(
+        &mut tab,
+        "globalThis.__t = document.getElementById('app').innerText; \
+         globalThis.__c = document.getElementById('app').textContent;",
+    );
+    assert_eq!(read_str(&mut tab, "__t"), "Hello world\ntail");
+    // textContent keeps the script and the raw whitespace.
+    assert!(read_str(&mut tab, "__c").contains("var x = 1;"));
+}
+
+#[test]
+fn record102_inner_text_skips_display_none() {
+    let mut host = TestHost::from_html(DOC);
+    // Find #para's key by walking the test host's Dom.
+    let mut stack = vec![host.dom.root().unwrap()];
+    let mut para_key = None;
+    while let Some(id) = stack.pop() {
+        let node = host.dom.get(id).unwrap();
+        if node.attrs.iter().any(|(k, v)| k == "id" && v == "para") {
+            para_key = Some(id);
+            break;
+        }
+        stack.extend(node.children.iter().copied());
+    }
+    let key = para_key.expect("para in DOC");
+    host.computed_styles
+        .insert(key, vec![("display".to_string(), "none".to_string())]);
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(host));
+    run(
+        &mut tab,
+        "globalThis.__t = document.getElementById('app').innerText;",
+    );
+    assert_eq!(read_str(&mut tab, "__t"), "Click");
+}
+
+#[test]
+fn record102_navigator_on_line_is_true() {
+    let mut tab = test_tab();
+    run(&mut tab, "globalThis.__on = navigator.onLine;");
+    assert!(read_bool(&mut tab, "__on"));
+}
+
+#[test]
+fn record102_blob_parts_size_type_and_slice() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const b = new Blob(['hello', ' ', 'world'], { type: 'TEXT/PLAIN; charset=utf-8' }); \
+         globalThis.__size = b.size; \
+         globalThis.__type = b.type; \
+         const s = b.slice(6, 11); \
+         globalThis.__ssize = s.size; \
+         globalThis.__stype = s.type; \
+         const e = b.slice(-5); \
+         globalThis.__esize = e.size; \
+         const bad = new Blob(['x'], { type: 'not a mime' }); \
+         globalThis.__badtype = bad.type; \
+         const nl = new Blob(['a\\nb'], { endings: 'native' }); \
+         globalThis.__nlsize = nl.size;",
+    );
+    assert_eq!(read_num(&mut tab, "__size"), 11.0);
+    assert_eq!(read_str(&mut tab, "__type"), "text/plain");
+    assert_eq!(read_num(&mut tab, "__ssize"), 5.0);
+    assert_eq!(read_str(&mut tab, "__stype"), "text/plain");
+    assert_eq!(read_num(&mut tab, "__esize"), 5.0);
+    assert_eq!(read_str(&mut tab, "__badtype"), "");
+    assert_eq!(read_num(&mut tab, "__nlsize"), 4.0);
+}
+
+#[test]
+fn record102_blob_text_and_array_buffer() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const b = new Blob(['hello']); \
+         b.text().then((t) => { globalThis.__t = t; }); \
+         b.arrayBuffer().then((ab) => { globalThis.__n = ab.byteLength; globalThis.__b0 = new Uint8Array(ab)[0]; }); \
+         b.bytes().then((u8) => { globalThis.__u = u8.length + ',' + u8[0]; });",
+    );
+    assert_eq!(read_str(&mut tab, "__t"), "hello");
+    assert_eq!(read_num(&mut tab, "__n"), 5.0);
+    assert_eq!(read_num(&mut tab, "__b0"), 104.0);
+    assert_eq!(read_str(&mut tab, "__u"), "5,104");
+}
+
+#[test]
+fn record102_create_object_url_round_trips() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const b = new Blob(['x'], { type: 'text/plain' }); \
+         const u = URL.createObjectURL(b); \
+         globalThis.__u = u; \
+         globalThis.__starts = u.startsWith('blob:https://example.com/'); \
+         URL.revokeObjectURL(u); \
+         globalThis.__ok = true;",
+    );
+    assert!(read_bool(&mut tab, "__starts"));
+    assert!(read_bool(&mut tab, "__ok"));
+}
+
+#[test]
+fn record102_structured_clone_deep_copies() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const src = { a: [1, { b: 2 }], d: new Date(0), m: new Map([['k', 'v']]), s: new Set([7]) }; \
+         src.self = src; \
+         const c = structuredClone(src); \
+         globalThis.__deep = c.a[1].b === 2 && c.a !== src.a && c.d.getTime() === 0 && c.d !== src.d && c.m.get('k') === 'v' && c.s.has(7) && c.self === c; \
+         let threw = false; \
+         try { structuredClone(() => 1); } catch (e) { threw = e.name === 'DataCloneError'; } \
+         globalThis.__fn = threw; \
+         let threwNode = false; \
+         try { structuredClone(document.body); } catch (e) { threwNode = e.name === 'DataCloneError'; } \
+         globalThis.__node = threwNode;",
+    );
+    assert!(read_bool(&mut tab, "__deep"));
+    assert!(read_bool(&mut tab, "__fn"));
+    assert!(read_bool(&mut tab, "__node"));
+}
+
+#[test]
+fn record102_post_message_arrives_async_with_origin() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__got = null; \
+         globalThis.__origin = null; \
+         window.addEventListener('message', (ev) => { globalThis.__got = ev.data; globalThis.__origin = ev.origin; }); \
+         window.postMessage({ hello: 'world' }, '*'); \
+         globalThis.__sync = globalThis.__got;",
+    );
+    // Not delivered synchronously...
+    assert!(read_bool(&mut tab, "__sync === null"));
+    // ...but after the loop runs to idle it arrives, cloned.
+    assert_eq!(read_str(&mut tab, "__got.hello"), "world");
+    assert_eq!(read_str(&mut tab, "__origin"), "https://example.com");
+}
+
+#[test]
+fn record102_post_message_wrong_origin_is_dropped() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__n = 0; \
+         window.addEventListener('message', () => { globalThis.__n++; }); \
+         window.postMessage('hi', 'https://other.example/'); \
+         window.postMessage('hi', 'https://example.com');",
+    );
+    assert_eq!(read_num(&mut tab, "__n"), 1.0);
+}
+
+#[test]
+fn record102_post_message_fires_onmessage() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__got = null; \
+         window.onmessage = (ev) => { globalThis.__got = ev.data; }; \
+         window.postMessage('ping', '*');",
+    );
+    assert_eq!(read_str(&mut tab, "__got"), "ping");
+}
+
 // ---------------------------------------------------------------- MutationObserver (Stage 8 Rec 7)
 
 #[test]
@@ -3828,4 +4110,488 @@ fn host_boundary_benchmark_reports_timing() {
             "fragment/attributes probes must not throw: {:?}",
             tab.script_errors()
         );
+    }
+
+// ------------------------------------------------------------------ record 101
+//
+// JS round: the mutation + tree-position DOM family, per-origin
+// `navigator.userAgent`, and `XMLHttpRequest` on the fetch stream
+// backend. Audit: `Element.remove()` (11 uses), `contains()` /
+// `compareDocumentPosition()` (12), `createComment` (needed by
+// jQuery's support shape alongside `createDocumentFragment`), and
+// XHR (14 — the single most-called missing API in the audit
+// sample, used by jQuery's `$.ajax` on every legacy page).
+
+/// Record 101: `Element.remove()` detaches the node; removing a
+/// detached node is a no-op, not a throw.
+#[test]
+fn record101_remove_detaches_node() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "var p = document.getElementById('para'); \
+         p.remove(); \
+         globalThis.__connected = p.isConnected; \
+         globalThis.__appKids = document.getElementById('app').childNodes.length; \
+         var d = document.createElement('span'); d.remove(); \
+         globalThis.__ok = true;",
+    );
+    assert!(!read_bool(&mut tab, "__connected"));
+    assert_eq!(read_num(&mut tab, "__appKids"), 1.0);
+    assert!(read_bool(&mut tab, "__ok"));
+}
+
+/// Record 101: `append` / `before` / `after` / `replaceWith`
+/// accept nodes and strings, and splice in document order.
+#[test]
+fn record101_append_before_after_replace_with() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "var list = document.getElementById('list'); \
+         var zero = document.createElement('li'); zero.textContent = 'zero'; \
+         list.append(zero); \
+         var mid = document.createElement('li'); mid.textContent = 'mid'; \
+         list.childNodes[1].before(mid); \
+         var after = document.createElement('li'); after.textContent = 'after'; \
+         list.childNodes[1].after(after); \
+         var rep = document.createElement('li'); rep.textContent = 'REP'; \
+         list.childNodes[3].replaceWith(rep); \
+         list.childNodes[0].before('X'); \
+         globalThis.__t = list.textContent; \
+         globalThis.__n = list.childNodes.length;",
+    );
+    assert_eq!(read_str(&mut tab, "__t"), "XonemidafterREPthreezero");
+    assert_eq!(read_num(&mut tab, "__n"), 7.0);
+}
+
+/// Record 101: `insertAdjacentElement` / `insertAdjacentText` at
+/// all four positions; an empty text is a no-op; a bad position is
+/// a `SyntaxError`.
+#[test]
+fn record101_insert_adjacent_element_and_text() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "var app = document.getElementById('app'); \
+         var s = document.createElement('span'); s.textContent = 'S'; \
+         app.insertAdjacentElement('beforeend', s); \
+         app.insertAdjacentText('afterbegin', 'T'); \
+         app.insertAdjacentText('beforeend', ''); \
+         var bad = null; \
+         try { app.insertAdjacentElement('sideways', s); } catch (e) { bad = e.name; } \
+         globalThis.__t = app.textContent; \
+         globalThis.__bad = bad; \
+         globalThis.__n = app.childNodes.length;",
+    );
+    assert_eq!(read_str(&mut tab, "__t"), "THelloClickS");
+    assert_eq!(read_str(&mut tab, "__bad"), "SyntaxError");
+    // afterbegin text + p + button + beforeend span: 4 child nodes.
+    assert_eq!(read_num(&mut tab, "__n"), 4.0);
+
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "var p = document.getElementById('para'); \
+         var x = document.createElement('b'); x.textContent = 'X'; \
+         p.insertAdjacentElement('beforebegin', x); \
+         var y = document.createElement('b'); y.textContent = 'Y'; \
+         p.insertAdjacentElement('afterend', y); \
+         globalThis.__t = document.getElementById('app').textContent;",
+    );
+    assert_eq!(read_str(&mut tab, "__t"), "XHelloYClick");
+}
+
+/// Record 101: `contains()` and `compareDocumentPosition()` with
+/// the Chrome bit values (disconnected = 35).
+#[test]
+fn record101_contains_and_compare_document_position() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "var app = document.getElementById('app'); \
+         var para = document.getElementById('para'); \
+         var btn = document.getElementById('btn'); \
+         var list = document.getElementById('list'); \
+         globalThis.__r = [ \
+           app.contains(para), app.contains(app), para.contains(app), app.contains(null), \
+           app.compareDocumentPosition(para), para.compareDocumentPosition(app), \
+           para.compareDocumentPosition(btn), btn.compareDocumentPosition(para), \
+           para.compareDocumentPosition(para), \
+           para.compareDocumentPosition(list), \
+           app.compareDocumentPosition(document.createElement('div')), \
+         ].join('|');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "true|true|false|false|20|10|4|2|0|4|35"
+    );
+}
+
+/// Record 101: `isConnected` and `getRootNode()` (document for
+/// in-tree nodes, the node itself when detached), plus
+/// `hasChildNodes()`.
+#[test]
+fn record101_is_connected_and_get_root_node() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "var para = document.getElementById('para'); \
+         var d = document.createElement('div'); \
+         globalThis.__r = [ \
+           para.isConnected, d.isConnected, \
+           para.getRootNode().nodeType, d.getRootNode() === d, \
+           para.hasChildNodes(), d.hasChildNodes(), \
+         ].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "true|false|9|true|true|false");
+}
+
+/// Record 101: `normalize()` merges adjacent text nodes and
+/// drops empty ones, recursively.
+#[test]
+fn record101_normalize_merges_text() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "var d = document.createElement('div'); \
+         d.appendChild(document.createTextNode('he')); \
+         d.appendChild(document.createTextNode('llo')); \
+         d.appendChild(document.createTextNode('')); \
+         d.appendChild(document.createTextNode(' world')); \
+         d.normalize(); \
+         globalThis.__n = d.childNodes.length; \
+         globalThis.__t = d.textContent;",
+    );
+    assert_eq!(read_num(&mut tab, "__n"), 1.0);
+    assert_eq!(read_str(&mut tab, "__t"), "hello world");
+}
+
+/// Record 101: `document.createComment()` (nodeType 8),
+/// `getAttributeNames()` in document order, and
+/// `toggleAttribute()` (plain and forced).
+#[test]
+fn record101_create_comment_and_attribute_names() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "var c = document.createComment('note'); \
+         var app = document.getElementById('app'); \
+         globalThis.__r = [c.nodeType, c.nodeName, c.data, c.isConnected].join('|'); \
+         globalThis.__names = app.getAttributeNames().join(','); \
+         globalThis.__t1 = app.toggleAttribute('hidden'); \
+         globalThis.__t2 = app.toggleAttribute('hidden'); \
+         globalThis.__t3 = app.toggleAttribute('hidden', true); \
+         globalThis.__has = app.hasAttribute('hidden');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "8|#comment|note|false");
+    assert_eq!(read_str(&mut tab, "__names"), "id,class");
+    assert!(read_bool(&mut tab, "__t1"));
+    assert!(!read_bool(&mut tab, "__t2"));
+    assert!(read_bool(&mut tab, "__t3"));
+    assert!(read_bool(&mut tab, "__has"));
+}
+
+/// Record 101: `navigator.userAgent` is a live getter that follows
+/// the document URL — Chrome 131 on google.com (the record-95
+/// wire-UA scope), `Pluto/0.1.0` everywhere else. Before the fix
+/// it was a frozen constant, so Google's JS saw the Pluto string
+/// even while the wire carried Chrome's.
+#[test]
+fn record101_navigator_user_agent_per_origin() {
+    let mut tab = test_tab();
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.1.0");
+    let host = tab.dom_host().expect("test tab has a host");
+    host.borrow_mut()
+        .set_document_url("https://www.google.com/search?q=rust");
+    assert_eq!(
+        read_str(&mut tab, "navigator.userAgent"),
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    );
+    host.borrow_mut().set_document_url("https://example.com/");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.1.0");
+}
+
+/// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
+/// `load` + `loadend` (no `error`), status, headers, response
+/// text, JSON `response`, and the resolved `responseURL`. The
+/// `timeout = 1000` also pins the timer cancellation: if the
+/// timer were not cancelled on completion, `run_until_idle`
+/// would sleep the full second instead of returning at once.
+#[test]
+fn record101_xhr_get_round_trip() {
+    let (backend, requests) = FakeBackend::ok(r#"{"ok":true}"#);
+    let mut tab = test_tab();
+    tab.set_fetch_backend(backend);
+    run(
+        &mut tab,
+        "window.__states = []; window.__events = []; \
+         var xhr = new XMLHttpRequest(); window.__xhr = xhr; \
+         xhr.onreadystatechange = function () { window.__states.push(xhr.readyState); }; \
+         xhr.onload = function () { window.__events.push('load'); }; \
+         xhr.onerror = function () { window.__events.push('error'); }; \
+         xhr.onloadend = function () { window.__events.push('loadend'); }; \
+         xhr.timeout = 1000; \
+         xhr.open('GET', '/api/data'); \
+         xhr.setRequestHeader('X-Custom', 'yes'); \
+         xhr.responseType = 'json'; \
+         xhr.send();",
+    );
+    assert_eq!(read_str(&mut tab, "__states.join(',')"), "1,2,3,4");
+    assert_eq!(read_str(&mut tab, "__events.join(',')"), "load,loadend");
+    assert_eq!(read_num(&mut tab, "__xhr.status"), 200.0);
+    assert_eq!(read_str(&mut tab, "__xhr.statusText"), "OK");
+    assert_eq!(read_str(&mut tab, "__xhr.responseText"), r#"{"ok":true}"#);
+    assert!(read_bool(&mut tab, "__xhr.response.ok"));
+    assert_eq!(
+        read_str(&mut tab, "__xhr.responseURL"),
+        "https://example.com/api/data"
+    );
+    assert_eq!(
+        read_str(&mut tab, "__xhr.getResponseHeader('x-test')"),
+        "yes"
+    );
+    assert_eq!(
+        read_str(&mut tab, "__xhr.getAllResponseHeaders()"),
+        "content-type: application/json\r\nx-test: yes\r\n"
+    );
+    assert_eq!(read_num(&mut tab, "XMLHttpRequest.DONE"), 4.0);
+    assert!(read_bool(
+        &mut tab,
+        "window.__xhr instanceof XMLHttpRequest"
+    ));
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].url, "https://example.com/api/data");
+    assert_eq!(reqs[0].method, "GET");
+    assert!(reqs[0]
+        .headers
+        .iter()
+        .any(|(n, v)| n.eq_ignore_ascii_case("x-custom") && v == "yes"));
+}
+
+/// Record 101: XHR POST with a `FormData` body — the body is
+/// URL-encoded and the content type is set for the caller, the
+/// way jQuery's `$.ajax` relies on.
+#[test]
+fn record101_xhr_post_form_data() {
+    let (backend, requests) = FakeBackend::ok("ok");
+    let mut tab = test_tab();
+    tab.set_fetch_backend(backend);
+    run(
+        &mut tab,
+        "var fd = new FormData(); \
+         fd.append('a', '1'); fd.append('b', 'two words'); \
+         var xhr = new XMLHttpRequest(); window.__xhr = xhr; \
+         xhr.open('POST', '/submit'); \
+         xhr.send(fd);",
+    );
+    assert_eq!(read_num(&mut tab, "__xhr.status"), 200.0);
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(
+        reqs[0].body.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()),
+        Some("a=1&b=two+words".to_string())
+    );
+    assert!(reqs[0].headers.iter().any(|(n, v)| n.eq_ignore_ascii_case("content-type")
+        && v == "application/x-www-form-urlencoded;charset=UTF-8"));
+}
+
+/// Record 101: a network failure fires `error` + `loadend` (no
+/// `load`), leaves status 0 and readyState 4.
+#[test]
+fn record101_xhr_network_error_fires_error() {
+    let mut tab = test_tab();
+    tab.set_fetch_backend(FakeBackend::failing(FetchError::Network(
+        "connection refused".to_string(),
+    )));
+    run(
+        &mut tab,
+        "window.__states = []; window.__events = []; \
+         var xhr = new XMLHttpRequest(); window.__xhr = xhr; \
+         xhr.onreadystatechange = function () { window.__states.push(xhr.readyState); }; \
+         xhr.onload = function () { window.__events.push('load'); }; \
+         xhr.onerror = function () { window.__events.push('error'); }; \
+         xhr.onloadend = function () { window.__events.push('loadend'); }; \
+         xhr.open('GET', '/down'); \
+         xhr.send();",
+    );
+    assert_eq!(read_str(&mut tab, "__states.join(',')"), "1,4");
+    assert_eq!(read_str(&mut tab, "__events.join(',')"), "error,loadend");
+    assert_eq!(read_num(&mut tab, "__xhr.status"), 0.0);
+    assert_eq!(read_num(&mut tab, "__xhr.readyState"), 4.0);
+}
+
+/// Record 101: `abort()` after `send()` resets readyState to 0,
+/// fires `abort` + `loadend`, and the late stream events are
+/// dropped — no `load`, no state 4.
+#[test]
+fn record101_xhr_abort_resets_and_fires() {
+    let (backend, _) = FakeBackend::ok("hello");
+    let mut tab = test_tab();
+    tab.set_fetch_backend(backend);
+    run(
+        &mut tab,
+        "window.__states = []; window.__events = []; \
+         var xhr = new XMLHttpRequest(); window.__xhr = xhr; \
+         xhr.onreadystatechange = function () { window.__states.push(xhr.readyState); }; \
+         xhr.onabort = function () { window.__events.push('abort'); }; \
+         xhr.onload = function () { window.__events.push('load'); }; \
+         xhr.onloadend = function () { window.__events.push('loadend'); }; \
+         xhr.open('GET', '/slow'); \
+         xhr.send(); \
+         xhr.abort();",
+    );
+    assert_eq!(read_str(&mut tab, "__states.join(',')"), "1,0");
+    assert_eq!(read_str(&mut tab, "__events.join(',')"), "abort,loadend");
+    assert_eq!(read_num(&mut tab, "__xhr.readyState"), 0.0);
+}
+
+/// A backend that records the request and never answers — the
+/// XHR timeout is the only way the request ever finishes.
+struct HangingBackend;
+
+impl FetchBackend for HangingBackend {
+    fn document_origin(&self) -> Option<Origin> {
+        None
+    }
+
+    fn start_fetch(&self, _request: FetchRequest, _done: mpsc::Sender<FetchCompletion>) {
+        // Never sends: the request hangs until the XHR timeout fires.
+    }
+}
+
+/// Record 101: a 1 ms timeout on a hanging request fires
+/// `timeout` + `loadend` and finishes the request (readyState 4,
+/// status 0). Before the fix there was no timeout at all — the
+/// request would hang until the tab died.
+#[test]
+fn record101_xhr_timeout_fires_and_finishes() {
+    let mut tab = test_tab();
+    tab.set_fetch_backend(std::sync::Arc::new(HangingBackend));
+    run(
+        &mut tab,
+        "window.__events = []; \
+         var xhr = new XMLHttpRequest(); window.__xhr = xhr; \
+         xhr.timeout = 1; \
+         xhr.ontimeout = function () { window.__events.push('timeout'); }; \
+         xhr.onloadend = function () { window.__events.push('loadend'); }; \
+         xhr.open('GET', '/hang'); \
+         xhr.send();",
+    );
+    assert_eq!(read_num(&mut tab, "__xhr.readyState"), 4.0);
+    assert_eq!(read_str(&mut tab, "__events.join(',')"), "timeout,loadend");
+    assert_eq!(read_num(&mut tab, "__xhr.status"), 0.0);
+}
+
+/// Record 101: the invalid-state throws — send / setRequestHeader
+/// before `open()`, sync `open()`, an unimplemented responseType,
+/// a bad method, a forbidden method. Failed opens leave the
+/// request in its previous state (OPENED here).
+#[test]
+fn record101_xhr_invalid_states_throw() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "var xhr = new XMLHttpRequest(); \
+         function attempt(fn) { try { fn(); return 'no-throw'; } catch (e) { return e.name; } } \
+         window.__r = [ \
+           attempt(function () { xhr.send(); }), \
+           attempt(function () { xhr.setRequestHeader('X-A', 'b'); }), \
+           attempt(function () { xhr.open('GET', '/x', false); }), \
+         ]; \
+         xhr.open('GET', '/x'); \
+         window.__r.push(attempt(function () { xhr.responseType = 'document'; })); \
+         window.__r.push(attempt(function () { xhr.open('BAD METHOD!', '/x'); })); \
+         window.__r.push(attempt(function () { xhr.open('TRACE', '/x'); })); \
+         window.__r.push(String(xhr.readyState));",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r.join('|')"),
+        "InvalidStateError|InvalidStateError|InvalidAccessError|TypeError|SyntaxError|SecurityError|1"
+    );
+}
+
+/// Record 101, probe (ignored — the real jQuery bytes live
+/// outside the repo, under `PLUTO_RECORD101_DIR`, defaulting to
+/// the record-91 archive): the real jQuery 1.9.1 `$.ajax` drives
+/// Pluto's XHR end to end — `onreadystatechange` + `status` +
+/// `getAllResponseHeaders` + `responseText` + `JSON.parse` — the
+/// exact call pattern every legacy page uses. Before this round
+/// there was no `XMLHttpRequest` at all, so `$.ajax` could not
+/// run.
+#[test]
+#[ignore]
+fn record101_jquery_ajax_probe() {
+    let dir = std::env::var("PLUTO_RECORD101_DIR").unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_default();
+        format!("{home}/workspace/pluto-archives/record91")
+    });
+    let Ok(jquery) = std::fs::read_to_string(format!("{dir}/jquery.js")) else {
+        return;
+    };
+    let (backend, requests) = FakeBackend::ok(r#"{"items":[1,2,3]}"#);
+    let mut tab = test_tab();
+    tab.set_fetch_backend(backend);
+    tab.eval_script(&jquery, "jquery-1.9.1.js").unwrap();
+    tab.run_until_idle().unwrap();
+    assert!(
+        tab.script_errors().is_empty(),
+        "jquery init must not throw: {:?}",
+        tab.script_errors()
+    );
+    assert_eq!(read_str(&mut tab, "typeof $"), "function");
+    run(
+        &mut tab,
+        "window.__ajax = null; \
+         $.ajax({ \
+           url: '/api/items', \
+           dataType: 'json', \
+           success: function (data) { window.__ajax = data.items.length; }, \
+           error: function () { window.__ajax = -1; }, \
+         });",
+    );
+    assert_eq!(read_str(&mut tab, "String(window.__ajax)"), "3");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(tab.script_errors().is_empty());
+}
+
+    /// Record 102 audit probe (ignored): print the typeof / presence of
+    /// every API candidate in the hosted realm, so the round can verify
+    /// each gap is real before fixing it. Run with `-- --ignored`.
+    #[test]
+    #[ignore]
+    fn record102_audit_probe() {
+        let mut tab = test_tab();
+        let probe = r#"
+            const d = document.createElement('div');
+            const names = [
+                ['div.clientWidth', typeof d.clientWidth],
+                ['div.clientHeight', typeof d.clientHeight],
+                ['div.scrollWidth', typeof d.scrollWidth],
+                ['div.scrollHeight', typeof d.scrollHeight],
+                ['div.scrollTop', typeof d.scrollTop],
+                ['div.scrollLeft', typeof d.scrollLeft],
+                ['div.offsetTop', typeof d.offsetTop],
+                ['div.offsetLeft', typeof d.offsetLeft],
+                ['div.offsetParent', typeof d.offsetParent],
+                ['div.offsetWidth', typeof d.offsetWidth],
+                ['div.innerText', typeof d.innerText],
+                ['div.scrollTo', typeof d.scrollTo],
+                ['div.scrollIntoView', typeof d.scrollIntoView],
+                ['window.scrollTo', typeof window.scrollTo],
+                ['window.postMessage', typeof window.postMessage],
+                ['window.open', typeof window.open],
+                ['navigator.onLine', typeof navigator.onLine],
+                ['Blob', typeof Blob],
+                ['structuredClone', typeof structuredClone],
+                ['document.getSelection', typeof document.getSelection],
+                ['document.createRange', typeof document.createRange],
+                ['URL.createObjectURL', typeof URL.createObjectURL],
+            ];
+            names.map(([n, t]) => n + '=' + t).join('\n')
+        "#;
+        let out = read_str(&mut tab, probe);
+        eprintln!("RECORD102 AUDIT:\n{out}");
     }

@@ -1343,6 +1343,12 @@ impl TabJs {
         self.state.borrow().has_work()
             || self.realm.is_job_pending()
             || !self.bindings.borrow().pending_fetches.is_empty()
+            || self
+                .bindings
+                .borrow()
+                .xhr_states
+                .values()
+                .any(|s| s.send_flag)
             || !self.pending_modules.is_empty()
     }
 

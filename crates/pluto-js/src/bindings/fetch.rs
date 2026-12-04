@@ -369,7 +369,7 @@ pub fn install_fetch<'js>(
 /// resolve against the document base browser-side. A fetch with no
 /// backend attached is rejected by the caller, not here.
 /// TODO(M10): CSP — check `connect-src` here.
-fn check_fetch_allowed(_url: &str, _document_origin: Option<&Origin>) -> Result<(), String> {
+pub(crate) fn check_fetch_allowed(_url: &str, _document_origin: Option<&Origin>) -> Result<(), String> {
     // Stage 9 Rec 2: the realm-side gate is intentionally a
     // pass-through. The browser-side backend (`PlutoFetchBackend`
     // in pluto-browser) + the CORS engine in `pluto-net` are
@@ -726,6 +726,12 @@ pub fn resolve_stream_event<'js>(
     event: FetchStreamEvent,
 ) -> rquickjs::Result<()> {
     if resolve_event_source_stream_event(ctx, bindings, stream_tx, &event)? {
+        return Ok(());
+    }
+    // Record 101: an XHR fetch feeds the XHR state machine (same
+    // router pattern as EventSource — the fetch fall-through below
+    // must not see it).
+    if crate::bindings::xhr::resolve_xhr_stream_event(ctx, bindings, &event)? {
         return Ok(());
     }
     let id = event.fetch_id();

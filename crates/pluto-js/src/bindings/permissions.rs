@@ -50,6 +50,7 @@ use rquickjs::function::{Opt, This};
 use rquickjs::object::{Accessor, Property};
 use rquickjs::{Array, Ctx, FromJs, Function, Object, Value};
 
+use crate::bindings::dom::host_of;
 use crate::bindings::{
     BindingState, map_get, map_set, registry_map, throw_type_error, to_dom_string,
 };
@@ -450,13 +451,27 @@ pub fn install_permissions<'js>(
     // `window.navigator.userAgent` to build its detection
     // object, and Pluto exposed no `userAgent` at all — every
     // `test(e)` that called `e.ua.indexOf(…)` threw "cannot
-    // read property 'indexOf' of undefined"). `userAgent` is
-    // the same string pluto-net sends on the wire
-    // (`Pluto/0.1.0` — the wire UA itself is NOT changed here,
-    // only exposed to scripts). `vendor` is empty (Pluto has
-    // no vendor string); `platform` is the build platform.
+    // read property 'indexOf' of undefined"). Record 101: the
+    // UA is a LIVE getter, not a frozen string — it asks the
+    // same per-origin question the wire asks
+    // (`pluto_net::user_agent_for_url` on the host's current
+    // document URL), so wire and script agree on google.com
+    // (Chrome UA) and everywhere else (`Pluto/0.1.0`). A realm
+    // with no document URL reads `Pluto/0.1.0`. `vendor` is
+    // empty (Pluto has no vendor string); `platform` is the
+    // build platform.
+    let b = Rc::clone(bindings);
     navigator
-        .set("userAgent", "Pluto/0.1.0")
+        .prop(
+            "userAgent",
+            Accessor::from(move |_ctx: Ctx<'js>| -> rquickjs::Result<String> {
+                let url = host_of(&b)
+                    .ok()
+                    .and_then(|h| h.borrow().document_url())
+                    .unwrap_or_default();
+                Ok(pluto_net::user_agent_for_url(&url).to_string())
+            }),
+        )
         .map_err(|e| format!("navigator.userAgent: {e}"))?;
     navigator
         .set("vendor", "")
@@ -464,6 +479,14 @@ pub fn install_permissions<'js>(
     navigator
         .set("platform", "Linux x86_64")
         .map_err(|e| format!("navigator.platform: {e}"))?;
+
+    // `navigator.onLine` (record 102, 7 uses): Pluto has no
+    // offline mode — the browser is always online while it runs,
+    // so this is a plain `true`. If an offline toggle ever lands,
+    // this becomes a live getter over the same flag.
+    navigator
+        .set("onLine", true)
+        .map_err(|e| format!("navigator.onLine: {e}"))?;
 
     install_permissions_object(ctx, bindings, &navigator)?;
     install_storage_object(ctx, bindings, &navigator)?;

@@ -305,6 +305,8 @@ pub fn animated_value_of_style(
             Dim::Pct(f) => ctx.pct_basis.map(|b| AnimatedValue::Length(f * b)),
             Dim::Vh(f) => Some(AnimatedValue::Length(f * ctx.viewport.1)),
             Dim::Vw(f) => Some(AnimatedValue::Length(f * ctx.viewport.0)),
+            // Record 99: intrinsic sizes are not animatable.
+            Dim::MinContent | Dim::MaxContent | Dim::FitContent => None,
         }
     };
     match property {

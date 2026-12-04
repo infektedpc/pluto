@@ -644,6 +644,24 @@ pub(crate) enum LayoutJob {
         id: NodeId,
         reply: std::sync::mpsc::Sender<Option<pluto_js::Geometry>>,
     },
+    /// Full CSSOM layout metrics of one node from the actor's
+    /// retained tree (record 102), with NO flush — the caller
+    /// already knows the layout is clean. `None` when the actor
+    /// holds no tree / node, or the node has no box.
+    BoxMetrics {
+        id: NodeId,
+        reply: std::sync::mpsc::Sender<Option<pluto_js::BoxMetrics>>,
+    },
+    /// Forced synchronous layout flush for metrics (record 102):
+    /// same rebuild as `FlushGeometry`, returning the node's
+    /// [`pluto_layout::LayoutMetrics`] from the fresh tree.
+    FlushBoxMetrics {
+        document: Box<Document>,
+        viewport: (f32, f32),
+        state: ElementState,
+        id: NodeId,
+        reply: std::sync::mpsc::Sender<Option<pluto_js::BoxMetrics>>,
+    },
     /// Hit-test a click (page coordinates) and return the node hit,
     /// if any (the tab thread resolves links / dispatches the click
     /// event itself).
@@ -815,6 +833,40 @@ fn geometry_of(tree: &LayoutTree, id: NodeId) -> Option<pluto_js::Geometry> {
         y: b.y as f64,
         width: b.width as f64,
         height: b.height as f64,
+    })
+}
+
+/// Full CSSOM layout metrics of one node from a laid-out tree
+/// (record 102): [`LayoutTree::box_metrics`] mapped onto the
+/// JS-visible [`pluto_js::BoxMetrics`]. `dom` is the actor's
+/// retained document (needed for the offset-parent walk);
+/// `None` when the tree or the document is absent, or the node
+/// has no box.
+fn metrics_of(
+    tree: &LayoutTree,
+    dom: Option<&pluto_html::Dom>,
+    id: NodeId,
+) -> Option<pluto_js::BoxMetrics> {
+    let dom = dom?;
+    let m = tree.box_metrics(id, dom)?;
+    Some(pluto_js::BoxMetrics {
+        x: m.x as f64,
+        y: m.y as f64,
+        width: m.width as f64,
+        height: m.height as f64,
+        border_top: m.border_top as f64,
+        border_left: m.border_left as f64,
+        border_right: m.border_right as f64,
+        border_bottom: m.border_bottom as f64,
+        client_width: m.client_width as f64,
+        client_height: m.client_height as f64,
+        scroll_width: m.scroll_width as f64,
+        scroll_height: m.scroll_height as f64,
+        scroll_top: m.scroll_top as f64,
+        scroll_left: m.scroll_left as f64,
+        offset_top: m.offset_top as f64,
+        offset_left: m.offset_left as f64,
+        offset_parent: m.offset_parent,
     })
 }
 
@@ -1343,6 +1395,12 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 let geometry = tree.as_ref().and_then(|tree| geometry_of(tree, id));
                 let _ = reply.send(geometry);
             }
+            LayoutJob::BoxMetrics { id, reply } => {
+                let metrics = tree.as_ref().and_then(|tree| {
+                    metrics_of(tree, document.as_ref().map(|d| d.dom()), id)
+                });
+                let _ = reply.send(metrics);
+            }
             LayoutJob::NodeRect { id, reply } => {
                 let geometry = tree.as_ref().and_then(|tree| geometry_of(tree, id));
                 let _ = reply.send(geometry);
@@ -1383,6 +1441,36 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 let geometry = geometry_of(&new_tree, id);
                 tree = Some(new_tree);
                 let _ = reply.send(geometry);
+            }
+            LayoutJob::FlushBoxMetrics {
+                document: new_document,
+                viewport,
+                state,
+                id,
+                reply,
+            } => {
+                // Same rebuild as `FlushGeometry`, answering
+                // metrics instead of the bare rect (record 102).
+                document = Some(*new_document);
+                svg_cache.clear();
+                let doc = document.as_ref().unwrap();
+                let old_tree = tree.take();
+                let images = old_tree
+                    .as_ref()
+                    .map(|t| t.images.clone())
+                    .unwrap_or_default();
+                let theme = old_tree
+                    .as_ref()
+                    .map(|t| t.theme)
+                    .unwrap_or(Theme::Light);
+                let old_highlight = old_tree.as_ref().and_then(|t| t.highlight);
+                let old_selection = old_tree.as_ref().and_then(|t| t.text_selection);
+                let mut new_tree = build_full_tree(doc, viewport, &state, old_tree, &images, theme);
+                new_tree.highlight = old_highlight;
+                new_tree.text_selection = old_selection;
+                let metrics = metrics_of(&new_tree, Some(doc.dom()), id);
+                tree = Some(new_tree);
+                let _ = reply.send(metrics);
             }
             LayoutJob::HitTest { x, y, reply } => {
                 let target = tree.as_ref().and_then(|tree| tree.hit_test(x, y));
@@ -2078,6 +2166,17 @@ struct TabState {
     staged_history_push: Vec<(String, Option<String>)>,
     staged_history_replace: Vec<(String, Option<String>)>,
     staged_history_traversal: Vec<i32>,
+    /// Container scrolls staged by the sync host drain (record
+    /// 102): `(node, x, y)` from `scrollTop` / `scrollLeft`
+    /// setters and `Element.scrollTo`. The async drain applies
+    /// them through `apply_scrolls` (clamped to each container's
+    /// maximum) and submits the re-collected display list.
+    staged_scrolls: Vec<(NodeId, f32, f32)>,
+    /// Viewport scroll staged by the sync host drain (record 102):
+    /// `(x, y)` from `window.scrollTo` / `scrollBy` and
+    /// `scrollIntoView` reaching the viewport. The async drain
+    /// clamps it to the page maximum and applies it.
+    staged_viewport_scroll: Option<(f32, f32)>,
     /// A same-document fragment navigation staged by the sync host
     /// drain (Stage 16 Phase 3, Rec 9): `(old_url, new_url)`. The
     /// async drain updates the URL in place, scrolls to the anchor,
@@ -2311,6 +2410,8 @@ impl TabState {
             staged_history_push: Vec::new(),
             staged_history_replace: Vec::new(),
             staged_history_traversal: Vec::new(),
+            staged_scrolls: Vec::new(),
+            staged_viewport_scroll: None,
             pending_same_document: None,
             events,
             load_handle: None,
@@ -3473,7 +3574,7 @@ fn drain_animate_requests(state: &mut TabState) {
 
 fn drain_host_requests(state: &mut TabState) {
     drain_animate_requests(state);
-    let (navigation, images, media, tracks, history) = {
+    let (navigation, images, media, tracks, history, scrolls, viewport_scroll) = {
         let mut host = state.host.lock().unwrap();
         (
             host.take_pending_navigation(),
@@ -3481,6 +3582,8 @@ fn drain_host_requests(state: &mut TabState) {
             host.take_pending_media(),
             host.take_pending_tracks(),
             host.take_pending_history(),
+            host.take_pending_scrolls(),
+            host.take_pending_viewport_scroll(),
         )
     };
     // Stage 16 Phase 3, Rec 8 (finisher): the sync drain has no
@@ -3490,6 +3593,13 @@ fn drain_host_requests(state: &mut TabState) {
     state.staged_history_push.extend(pushes);
     state.staged_history_replace.extend(replaces);
     state.staged_history_traversal.extend(traversals);
+    // Record 102: scroll requests stage the same way — the async
+    // drain applies them (container scrolls via `apply_scrolls`,
+    // the viewport scroll clamped to the page maximum).
+    state.staged_scrolls.extend(scrolls);
+    if let Some(vp) = viewport_scroll {
+        state.staged_viewport_scroll = Some(vp);
+    }
     if let Some((url, replace)) = navigation {
         // Stage 16 Phase 3, Rec 9 (finisher): a navigation whose
         // URL differs only in the fragment is same-document — no
@@ -3609,6 +3719,29 @@ async fn drain_host_requests_async(
     // entry.
     if let Some((old_url, new_url)) = state.pending_same_document.take() {
         navigate_same_document(state, events, old_url, new_url).await;
+    }
+    // Record 102: staged scrolls from JS — container scrolls
+    // apply through `apply_scrolls` (each clamped to its
+    // container's maximum by the actor), the viewport scroll is
+    // clamped to the page maximum here, mirroring the anchor
+    // scroll below. A failed apply is not fatal to the drain.
+    let scrolls = std::mem::take(&mut state.staged_scrolls);
+    if !scrolls.is_empty() {
+        let _ = apply_scrolls(state, events, scrolls).await;
+    }
+    if let Some((x, y)) = state.staged_viewport_scroll.take() {
+        let (max_x, max_y) = page_max_scroll(state).await;
+        let clamped = (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+        if clamped != state.viewport_scroll {
+            let (dx, dy) = (
+                clamped.0 - state.viewport_scroll.0,
+                clamped.1 - state.viewport_scroll.1,
+            );
+            state.viewport_scroll = clamped;
+            if emit_tab(events, RendererToBrowser::ScrollViewport { dx, dy }).await {
+                let _ = apply_viewport_scroll(state, events).await;
+            }
+        }
     }
     // Storage events fan out here too (Stage 13 Rec 10d): other
     // tabs' mutations arrive as `storage` events on this tab's
@@ -4933,6 +5066,13 @@ async fn handle_nav_outcome(
                 // `location.replace()` commit instead of pushing.
                 replace: state.nav_replace,
                 epoch,
+                // Record 100: the committed document's
+                // `<meta http-equiv="refresh">`, if any — the
+                // shell schedules the redirect.
+                meta_refresh: crate::page::find_meta_refresh(
+                    document.as_ref(),
+                    document.base_url(),
+                ),
             })
             .await
             {
@@ -14389,4 +14529,69 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+    /// Record 100: `<meta http-equiv="refresh">` — a page
+    /// carrying `content="0; url=/target"` reports the refresh in
+    /// its `DidCommit` (delay 0, URL resolved against the page),
+    /// and a page without one reports `None`. Before this round
+    /// the worker never looked for the meta at all, so the
+    /// redirect never happened — pages like Google's JS-disabled
+    /// retry page sat on a dead "click here" link forever.
+    #[tokio::test]
+    async fn record100_worker_reports_meta_refresh_in_did_commit() {
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0; url=/target\"><title>go</title></head><body><p>redirecting</p></body></html>"
+                    .to_string(),
+            ),
+            (
+                "/target".to_string(),
+                "text/html".to_string(),
+                "<!doctype html><html><head><title>target</title></head><body><p>target page</p></body></html>"
+                    .to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let nav = |url: &str| {
+            cmd_tx
+                .send(BrowserToRenderer::CommitNavigation {
+                    url: url.to_string(),
+                    state_json: None,
+                    traversal: false,
+                    scroll: (0.0, 0.0),
+                })
+                .expect("worker takes the command");
+        };
+        // Next DidCommit's refresh, consuming any display list or
+        // other event in between.
+        let next_meta = async |rx: &mut mpsc::Receiver<crate::Message>| {
+            loop {
+                match next_event(rx).await {
+                    RendererToBrowser::DidCommit { meta_refresh, .. } => break meta_refresh,
+                    _ => continue,
+                }
+            }
+        };
+        nav(&format!("{base}/"));
+        assert_eq!(
+            next_meta(&mut event_rx).await,
+            Some((0, format!("{base}/target"))),
+            "the refresh meta must ride on the commit"
+        );
+        nav(&format!("{base}/target"));
+        assert_eq!(
+            next_meta(&mut event_rx).await,
+            None,
+            "a page with no refresh meta reports none"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
 }

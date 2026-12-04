@@ -141,7 +141,7 @@ pub mod transport;
 /// `SetFocused` and `ScrollViewport`. v2 bytes are rejected by
 /// [`decode_message`] — Pluto ships one binary, so a bump is a
 /// clean break, not a migration.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -352,6 +352,11 @@ pub enum RendererToBrowser {
     /// replaces the current history entry instead of pushing a new
     /// one (the flag used to be threaded through
     /// `request_navigation` and discarded in the worker).
+    ///
+    /// Record 100 (protocol 20): `meta_refresh` is the committed
+    /// document's `<meta http-equiv="refresh">`, if any —
+    /// `(delay_ms, url)` — so the shell can schedule the redirect.
+    /// `None` when the document has no refresh meta.
     DidCommit {
         url: String,
         status: String,
@@ -361,6 +366,7 @@ pub enum RendererToBrowser {
         /// `DidCommit` clobber the tab title when no title for
         /// this epoch has arrived yet.
         epoch: u64,
+        meta_refresh: Option<(u64, String)>,
     },
     /// A load failed; the worker already rendered the error page and
     /// sent it as a `SubmitDisplayList` — this carries the reason
@@ -1473,11 +1479,14 @@ mod tests {
         // `RendererToBrowser::CursorChanged` with the new
         // `CursorKind` enum, appended at the end of the enum, so
         // the shell can show a pointer over links and an I-beam
-        // over text), and 18 -> 19 (Site-compat Round 3:
+        // over text), 18 -> 19 (Site-compat Round 3:
         // `LoadFailed` gains the worker's navigation `epoch`, so
         // a stale failure can no longer overwrite the tab's
-        // status during a superseded navigation).
-        assert_eq!(PROTOCOL_VERSION, 19);
+        // status during a superseded navigation), and 19 -> 20
+        // (Record 100: `DidCommit` gains the committed
+        // document's `<meta http-equiv="refresh">`, so the shell
+        // can schedule the redirect).
+        assert_eq!(PROTOCOL_VERSION, 20);
     }
 
     #[test]
@@ -1830,6 +1839,10 @@ mod tests {
                 status: "Loaded https://example.com/".to_string(),
                 replace: false,
                 epoch: 1,
+                // Record 100 (protocol 20): the refresh rides the
+                // round-trip too — a delay + target survive the
+                // versioned envelope.
+                meta_refresh: Some((5000, "https://example.com/next".to_string())),
             },
             RendererToBrowser::LoadFailed {
                 url: "https://example.com".to_string(),

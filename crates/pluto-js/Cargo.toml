@@ -12,10 +12,15 @@ tracing.workspace = true
 pluto-html.workspace = true
 pluto-ipc.workspace = true
 pluto-media.workspace = true
+# Record 101: `navigator.userAgent` reports the same per-origin
+# string the wire sends — the decision lives in pluto-net
+# (`user_agent_for_url`), one source of truth, not a copy.
+pluto-net.workspace = true
 slotmap.workspace = true
 sha2.workspace = true
 url.workspace = true
 regex = "1"
+base64 = "0.22"
 
 [dev-dependencies]
 # Stage 15 (M7 Phase 3, Rec 8/9): the test host implements the

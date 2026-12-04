@@ -31,7 +31,9 @@ use url::Url;
 use crate::bindings::events::{
     dispatch_to_target, install_event_handler_property, install_window_listeners,
 };
+use crate::bindings::blob;
 use crate::bindings::media;
+use crate::event_loop::{TaskKind, TaskSource};
 use crate::bindings::{
     BindingState, CANVAS_GRADIENT_SYMBOL, DOMKEY_SYMBOL, URL_SYMBOL, WINDOW_TARGET_ID,
     dom_key_of_this, dom_key_of_this_opt, format_console_arg, js, js_null, map_get,
@@ -39,7 +41,7 @@ use crate::bindings::{
     throw_type_error, to_dom_string, wrapper_delete, wrapper_get, wrapper_id_of, wrapper_set,
 };
 use crate::host::{
-    AnimateSpec, AnimationInfo, CanvasCall, CanvasGradientKindSpec, CanvasGradientSpec,
+    AnimateSpec, AnimationInfo, BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasGradientSpec,
     CanvasOutcome, CanvasPaintSpec, DomHost, DomKey, WaapiOp, WaapiStep,
 };
 
@@ -152,6 +154,349 @@ pub(crate) fn host_of(
         .host
         .clone()
         .ok_or_else(|| "no document attached to this tab".to_string())
+}
+
+/// Read one element's layout metrics, or `None` for a stale key,
+/// a missing host, or an element with no box (`display: none`).
+/// (Record 102: shared by the layout-metrics getters.)
+fn metrics_for<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    this: &Object<'js>,
+) -> rquickjs::Result<Option<BoxMetrics>> {
+    let Some(key) = dom_key_of_this_opt(ctx, bindings, this)? else {
+        return Ok(None);
+    };
+    let Ok(host) = host_of(bindings) else {
+        return Ok(None);
+    };
+    Ok(host.borrow_mut().box_metrics(key))
+}
+
+/// Set one scroll axis on `this` (record 102): clamp to the
+/// scrollable range, ignore non-finite values, route `<html>` /
+/// `<body>` to the viewport. A stale key or an element with no
+/// box is a silent no-op.
+fn set_scroll_axis<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    this: &Object<'js>,
+    value: f64,
+    is_top: bool,
+) -> rquickjs::Result<()> {
+    if !value.is_finite() {
+        return Ok(());
+    }
+    let key = dom_key_of_this(ctx, bindings, this)?;
+    let host = host_of(bindings).map_err(|e| throw_type_error(ctx, &e))?;
+    let mut host = host.borrow_mut();
+    let Some(m) = host.box_metrics(key) else {
+        return Ok(());
+    };
+    let (scroll_size, client_size) = if is_top {
+        (m.scroll_height, m.client_height)
+    } else {
+        (m.scroll_width, m.client_width)
+    };
+    let v = value.clamp(0.0, (scroll_size - client_size).max(0.0));
+    let is_root = host.document_element() == Some(key) || host.body() == Some(key);
+    if is_root {
+        // The other axis reads from the document element (the
+        // viewport scroll), not from `<body>`'s own box.
+        let other = host
+            .document_element()
+            .and_then(|d| host.box_metrics(d))
+            .map(|dm| if is_top { dm.scroll_left } else { dm.scroll_top })
+            .unwrap_or(if is_top { m.scroll_left } else { m.scroll_top });
+        let (x, y) = if is_top { (other, v) } else { (v, other) };
+        host.request_viewport_scroll(x, y);
+    } else {
+        let (x, y) = if is_top {
+            (m.scroll_left, v)
+        } else {
+            (v, m.scroll_top)
+        };
+        host.set_scroll_offset(key, x, y);
+    }
+    Ok(())
+}
+
+/// One `scrollTo` / `scrollBy` argument list, as `(left, top)`:
+/// either two numbers, or an options object with `left` / `top`
+/// (`behavior` is accepted and treated as instant — no smooth
+/// scrolling yet). Missing / non-finite components are `None`
+/// (keep the current offset).
+fn parse_scroll_args<'js>(
+    ctx: &Ctx<'js>,
+    arg0: &Value<'js>,
+    arg1: Option<&Value<'js>>,
+) -> (Option<f64>, Option<f64>) {
+    let num = |v: &Value<'js>| -> Option<f64> {
+        if v.is_null() || v.is_undefined() {
+            return None;
+        }
+        f64::from_js(ctx, v.clone()).ok().filter(|n| n.is_finite())
+    };
+    if let Some(obj) = arg0.as_object() {
+        let left = obj
+            .get::<_, Value<'js>>("left")
+            .ok()
+            .and_then(|v| num(&v));
+        let top = obj
+            .get::<_, Value<'js>>("top")
+            .ok()
+            .and_then(|v| num(&v));
+        (left, top)
+    } else {
+        (num(arg0), arg1.and_then(num))
+    }
+}
+
+/// One axis mode for `scrollIntoView`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollIntoViewMode {
+    Start,
+    End,
+    Center,
+    Nearest,
+}
+
+impl ScrollIntoViewMode {
+    fn parse(s: &str) -> Self {
+        match s {
+            "end" => Self::End,
+            "center" => Self::Center,
+            "nearest" => Self::Nearest,
+            _ => Self::Start,
+        }
+    }
+}
+
+/// Parse `scrollIntoView`'s options argument: `(block, inline)`,
+/// defaulting to `("start", "nearest")`.
+fn parse_scroll_into_view_options<'js>(
+    ctx: &Ctx<'js>,
+    options: Option<&Value<'js>>,
+) -> (ScrollIntoViewMode, ScrollIntoViewMode) {
+    let Some(obj) = options.and_then(|v| v.as_object()) else {
+        return (ScrollIntoViewMode::Start, ScrollIntoViewMode::Nearest);
+    };
+    let read = |name: &str, default: ScrollIntoViewMode| {
+        obj.get::<_, Value<'js>>(name)
+            .ok()
+            .and_then(|v| {
+                if v.is_null() || v.is_undefined() {
+                    return None;
+                }
+                String::from_js(ctx, v).ok()
+            })
+            .map(|s| ScrollIntoViewMode::parse(&s))
+            .unwrap_or(default)
+    };
+    (
+        read("block", ScrollIntoViewMode::Start),
+        read("inline", ScrollIntoViewMode::Nearest),
+    )
+}
+
+/// One axis of `scrollIntoView`: the new scroll offset for a
+/// container whose visible window is `[cur, cur + client]`, given
+/// the element's layout start `rel` and size `size` in the same
+/// (padding-origin) coordinates, clamped to `[0, max]`.
+fn scroll_into_view_axis(
+    rel: f64,
+    size: f64,
+    cur: f64,
+    client: f64,
+    max: f64,
+    mode: ScrollIntoViewMode,
+) -> f64 {
+    let target = match mode {
+        ScrollIntoViewMode::Start => rel,
+        ScrollIntoViewMode::End => rel + size - client,
+        ScrollIntoViewMode::Center => rel + size / 2.0 - client / 2.0,
+        ScrollIntoViewMode::Nearest => {
+            if rel < cur {
+                rel
+            } else if rel + size > cur + client {
+                rel + size - client
+            } else {
+                cur
+            }
+        }
+    };
+    target.clamp(0.0, max.max(0.0))
+}
+
+/// Whether `key` is a block-level box (record 102, `innerText`):
+/// the computed `display` when the host knows it, else a tag
+/// fallback for hosts without styles.
+fn is_block_display(host: &dyn DomHost, key: DomKey, tag: &str) -> bool {
+    if let Some(display) = host.computed_style(key, "display") {
+        return matches!(
+            display.as_str(),
+            "block"
+                | "list-item"
+                | "table"
+                | "table-row"
+                | "table-cell"
+                | "table-caption"
+                | "flex"
+                | "grid"
+                | "table-header-group"
+                | "table-footer-group"
+                | "table-row-group"
+        );
+    }
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "div"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "td"
+            | "th"
+            | "tr"
+            | "ul"
+    )
+}
+
+/// One node of an `innerText` walk: text data with whitespace
+/// collapsed (except inside `<pre>`), a newline at each block
+/// boundary and `<br>`, skipping `display: none` subtrees and
+/// `script` / `style` / `noscript` / `template` / `head`
+/// contents. Trailing spaces before a newline are trimmed, so
+/// each rendered line is clean; `<pre>` interior spacing
+/// survives (only whole-result blank lines collapse).
+fn inner_text_walk(host: &dyn DomHost, key: DomKey, in_pre: bool, out: &mut String) {
+    let Some(node_type) = host.node_type(key) else {
+        return;
+    };
+    match node_type {
+        3 | 4 => {
+            if let Some(data) = host.character_data(key) {
+                if in_pre {
+                    out.push_str(&data);
+                } else {
+                    let mut prev_space =
+                        out.is_empty() || out.ends_with(' ') || out.ends_with('\n');
+                    for ch in data.chars() {
+                        if ch.is_whitespace() {
+                            if !prev_space {
+                                out.push(' ');
+                                prev_space = true;
+                            }
+                        } else {
+                            out.push(ch);
+                            prev_space = false;
+                        }
+                    }
+                }
+            }
+        }
+        1 => {
+            let tag = host.tag_name(key).unwrap_or_default();
+            let tag = tag.as_str();
+            if matches!(
+                tag,
+                "script" | "style" | "noscript" | "template" | "head" | "title" | "meta" | "link"
+            ) {
+                return;
+            }
+            if host
+                .computed_style(key, "display")
+                .map(|d| d.eq_ignore_ascii_case("none"))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            if tag == "br" {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\n');
+                return;
+            }
+            let is_block = is_block_display(host, key, tag);
+            let pre = in_pre
+                || tag == "pre"
+                || host
+                    .computed_style(key, "white-space")
+                    .map(|w| {
+                        w.eq_ignore_ascii_case("pre")
+                            || w.to_ascii_lowercase().starts_with("pre-")
+                    })
+                    .unwrap_or(false);
+            if is_block && !out.is_empty() && !out.ends_with('\n') {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\n');
+            }
+            for child in host.children(key) {
+                inner_text_walk(host, child, pre, out);
+            }
+            if is_block && !out.is_empty() && !out.ends_with('\n') {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\n');
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `innerText` (record 102): the rendered text of `key` — see
+/// [`inner_text_walk`]. Blank lines collapse to one; the result
+/// has no leading/trailing whitespace. (Known gap: `<select>`
+/// concatenates all options instead of the selected one.)
+fn inner_text_of(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) -> String {
+    let host = host.borrow();
+    let mut out = String::new();
+    inner_text_walk(&**host, key, false, &mut out);
+    let mut result = String::new();
+    let mut prev_nl = true;
+    for ch in out.chars() {
+        if ch == '\n' {
+            if !prev_nl {
+                result.push('\n');
+            }
+            prev_nl = true;
+        } else {
+            result.push(ch);
+            prev_nl = false;
+        }
+    }
+    while result.ends_with('\n') || result.ends_with(' ') {
+        result.pop();
+    }
+    result
 }
 
 /// Wrap `key` in its JS wrapper object, creating and caching it on
@@ -573,6 +918,99 @@ fn sibling_value<'js>(
 
 // ---------------------------------------------------------------- Node
 
+/// `compareDocumentPosition` bitmask values (DOM §4.5).
+const DOC_POS_DISCONNECTED: u32 = 1;
+const DOC_POS_PRECEDING: u32 = 2;
+const DOC_POS_FOLLOWING: u32 = 4;
+const DOC_POS_CONTAINS: u32 = 8;
+const DOC_POS_CONTAINED_BY: u32 = 16;
+const DOC_POS_IMPLEMENTATION_SPECIFIC: u32 = 32;
+
+/// Ancestor chain for `key`, self first, root last (Record 101:
+/// the shared walk behind `contains` / `compareDocumentPosition` /
+/// `isConnected` / `getRootNode`).
+fn ancestor_chain(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) -> Vec<DomKey> {
+    let mut chain = vec![key];
+    let mut cur = key;
+    while let Some(p) = host.borrow().parent(cur) {
+        chain.push(p);
+        cur = p;
+    }
+    chain
+}
+
+/// Convert `ParentNode.append` / `ChildNode.before|after|replaceWith`
+/// arguments into node keys (Record 101): a Node argument is moved
+/// (never duplicated); anything else is stringified into a new text
+/// node. Mirrors the inline conversion in `prepend`.
+fn nodes_from_args<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    host: &Rc<RefCell<Box<dyn DomHost>>>,
+    args: &Rest<Value<'js>>,
+) -> rquickjs::Result<Vec<DomKey>> {
+    let mut nodes = Vec::with_capacity(args.len());
+    for arg in args.iter() {
+        let is_node = arg
+            .as_object()
+            .and_then(|o| wrapper_id_of(ctx, o))
+            .is_some();
+        if is_node {
+            nodes.push(node_arg(ctx, bindings, arg)?);
+        } else {
+            let text = to_dom_string(ctx, arg)?;
+            let key = host
+                .borrow_mut()
+                .create_text_node(&text)
+                .ok_or_else(|| throw_type_error(ctx, "could not create a text node"))?;
+            nodes.push(key);
+        }
+    }
+    Ok(nodes)
+}
+
+/// Merge adjacent text nodes and drop empty ones through `key`'s
+/// whole subtree (Record 101: `Node.normalize`). A fixable spot is
+/// repaired, then the children are re-read — the tree is small and
+/// the loop terminates because every repair removes one node (a
+/// repair that fails leaves `fixed` false, so the loop exits).
+fn normalize_subtree(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) {
+    loop {
+        let kids = host.borrow().children(key);
+        let mut fixed = false;
+        let mut i = 0;
+        while i < kids.len() {
+            let kid = kids[i];
+            if host.borrow().node_type(kid) == Some(3) {
+                let data = host.borrow().character_data(kid).unwrap_or_default();
+                if data.is_empty() {
+                    if host.borrow_mut().remove_child(key, kid).is_ok() {
+                        fixed = true;
+                    }
+                    break;
+                }
+                if i + 1 < kids.len() && host.borrow().node_type(kids[i + 1]) == Some(3) {
+                    let next = host.borrow().character_data(kids[i + 1]).unwrap_or_default();
+                    let merged = format!("{data}{next}");
+                    if host.borrow_mut().set_character_data(kid, &merged)
+                        && host.borrow_mut().remove_child(key, kids[i + 1]).is_ok()
+                    {
+                        fixed = true;
+                    }
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if !fixed {
+            break;
+        }
+    }
+    for kid in host.borrow().children(key) {
+        normalize_subtree(host, kid);
+    }
+}
+
 fn install_node_methods<'js>(
     ctx: &Ctx<'js>,
     bindings: &Rc<RefCell<BindingState>>,
@@ -829,6 +1267,170 @@ fn install_node_methods<'js>(
     )
     .map_err(|e| format!("cloneNode: {e}"))?;
     def_method(ctx, node, "cloneNode", clone)?;
+
+    // ChildNode.remove() (Record 101): detach this node from its
+    // parent. No parent means no-op per spec — a detached node
+    // removes cleanly, and the document itself has no parent.
+    let b = Rc::clone(bindings);
+    let remove = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<()> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            // Bind the parent first: a borrow held in an `if let`
+            // scrutinee lives for the whole block, so `borrow_mut`
+            // below would panic on the still-held borrow.
+            let parent = host.borrow().parent(key);
+            if let Some(parent) = parent {
+                host.borrow_mut()
+                    .remove_child(parent, key)
+                    .map_err(|e| throw_host_error(&ctx, e))?;
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("remove: {e}"))?;
+    def_method(ctx, node, "remove", remove)?;
+
+    // Node.contains(other) (Record 101): `true` when `other` is
+    // this node or one of its descendants. `null` / `undefined`
+    // is `false` (the IDL argument is nullable); anything else
+    // that is not a Node is a `TypeError`.
+    let b = Rc::clone(bindings);
+    let contains = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, other: Value<'js>| -> rquickjs::Result<bool> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            if other.is_null() || other.is_undefined() {
+                return Ok(false);
+            }
+            let other_key = node_arg(&ctx, &b, &other)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            Ok(ancestor_chain(&host, other_key).contains(&key))
+        },
+    )
+    .map_err(|e| format!("contains: {e}"))?;
+    def_method(ctx, node, "contains", contains)?;
+
+    // Node.compareDocumentPosition(other) (Record 101): the
+    // DOCUMENT_POSITION_* bitmask, computed from ancestor chains
+    // (no host support needed — `parent` / `children` suffice).
+    // Same node is 0; different trees are DISCONNECTED (1) |
+    // IMPLEMENTATION_SPECIFIC (32) | PRECEDING (2) = 35, the value
+    // Chrome reports. An ancestor reports CONTAINS (8) |
+    // PRECEDING (2) from the ancestor's side and CONTAINED_BY
+    // (16) | FOLLOWING (4) from the descendant's side; siblings
+    // compare by their order under the common ancestor.
+    let b = Rc::clone(bindings);
+    let cdp = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, other: Value<'js>| -> rquickjs::Result<f64> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let other_key = node_arg(&ctx, &b, &other)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            if key == other_key {
+                return Ok(0.0);
+            }
+            let self_chain = ancestor_chain(&host, key);
+            let other_chain = ancestor_chain(&host, other_key);
+            let self_root = *self_chain.last().unwrap();
+            let other_root = *other_chain.last().unwrap();
+            if self_root != other_root {
+                return Ok((DOC_POS_DISCONNECTED | DOC_POS_IMPLEMENTATION_SPECIFIC | DOC_POS_PRECEDING) as f64);
+            }
+            if other_chain.contains(&key) {
+                return Ok((DOC_POS_CONTAINED_BY | DOC_POS_FOLLOWING) as f64);
+            }
+            if self_chain.contains(&other_key) {
+                return Ok((DOC_POS_CONTAINS | DOC_POS_PRECEDING) as f64);
+            }
+            // First common ancestor, walking up from `this`.
+            let mut common = self_root;
+            for a in &self_chain {
+                if other_chain.contains(a) {
+                    common = *a;
+                    break;
+                }
+            }
+            // The child of `common` on each node's path: the
+            // element just below `common` in its chain.
+            let child_on_path = |chain: &[DomKey]| -> DomKey {
+                let pos = chain.iter().position(|k| *k == common).unwrap_or(chain.len() - 1);
+                chain[pos.saturating_sub(1)]
+            };
+            let self_child = child_on_path(&self_chain);
+            let other_child = child_on_path(&other_chain);
+            let kids = host.borrow().children(common);
+            let s = kids.iter().position(|k| *k == self_child);
+            let o = kids.iter().position(|k| *k == other_child);
+            Ok(match (s, o) {
+                (Some(s), Some(o)) if s < o => DOC_POS_FOLLOWING as f64,
+                _ => DOC_POS_PRECEDING as f64,
+            })
+        },
+    )
+    .map_err(|e| format!("compareDocumentPosition: {e}"))?;
+    def_method(ctx, node, "compareDocumentPosition", cdp)?;
+
+    // Node.isConnected (Record 101): the root of this node's tree
+    // is a document (nodeType 9).
+    let b = Rc::clone(bindings);
+    def_getter(ctx, node, "isConnected", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(false);
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(false),
+        };
+        let root = ancestor_chain(&host, key).into_iter().last().unwrap();
+        Ok(host.borrow().node_type(root) == Some(9))
+    })?;
+
+    // Node.getRootNode() (Record 101): the root of this node's
+    // tree. The `composed` option is accepted and ignored — Pluto
+    // has no shadow DOM, so the root is the same either way.
+    let b = Rc::clone(bindings);
+    let root_node = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, _options: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let root = ancestor_chain(&host, key).into_iter().last().unwrap();
+            wrap_or_null(&ctx, &b, Some(root))
+        },
+    )
+    .map_err(|e| format!("getRootNode: {e}"))?;
+    def_method(ctx, node, "getRootNode", root_node)?;
+
+    // Node.hasChildNodes() (Record 101).
+    let b = Rc::clone(bindings);
+    let has_kids = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            Ok(!host.borrow().children(key).is_empty())
+        },
+    )
+    .map_err(|e| format!("hasChildNodes: {e}"))?;
+    def_method(ctx, node, "hasChildNodes", has_kids)?;
+
+    // Node.normalize() (Record 101): merge adjacent text nodes
+    // and drop empty ones through the whole subtree.
+    let b = Rc::clone(bindings);
+    let normalize = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<()> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            normalize_subtree(&host, key);
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("normalize: {e}"))?;
+    def_method(ctx, node, "normalize", normalize)?;
+
     Ok(())
 }
 
@@ -1478,6 +2080,52 @@ fn install_element_methods<'js>(
     .map_err(|e| format!("hasAttribute: {e}"))?;
     def_method(ctx, element, "hasAttribute", has_attr)?;
 
+    // getAttributeNames() (Record 101): live attribute names in
+    // source order, via the host (same list `Element.attributes`
+    // reads).
+    let b = Rc::clone(bindings);
+    let attr_names = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let names = host.borrow().attribute_names(key);
+            let arr = Array::new(ctx.clone())?;
+            for (i, n) in names.into_iter().enumerate() {
+                arr.set(i, n)?;
+            }
+            Ok(Value::from(arr))
+        },
+    )
+    .map_err(|e| format!("getAttributeNames: {e}"))?;
+    def_method(ctx, element, "getAttributeNames", attr_names)?;
+
+    // toggleAttribute(name, force?) (Record 101): flip presence
+    // (or force it), returning the presence afterwards. Name
+    // validation and lowercasing match `setAttribute`.
+    let b = Rc::clone(bindings);
+    let toggle_attr = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>, force: Opt<bool>| -> rquickjs::Result<bool> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            validate_attr_name(&ctx, &name)?;
+            let name = name.0.to_ascii_lowercase();
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let present = host.borrow().has_attribute(key, &name);
+            let want = force.0.unwrap_or(!present);
+            if want && !present {
+                if !host.borrow_mut().set_attribute(key, &name, "") {
+                    return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                }
+            } else if !want && present && !host.borrow_mut().remove_attribute(key, &name) {
+                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+            }
+            Ok(want)
+        },
+    )
+    .map_err(|e| format!("toggleAttribute: {e}"))?;
+    def_method(ctx, element, "toggleAttribute", toggle_attr)?;
+
     // querySelector / querySelectorAll (host does the matching with
     // the Stage-6 selector machinery; the binding never matches).
     let b = Rc::clone(bindings);
@@ -1731,6 +2379,242 @@ fn install_element_methods<'js>(
     .map_err(|e| format!("prepend: {e}"))?;
     def_method(ctx, element, "prepend", prepend)?;
 
+    // ParentNode.append(...nodes) (Record 101): insert each
+    // argument after the last child, in order. A Node argument is
+    // moved; a string becomes a text node.
+    let b = Rc::clone(bindings);
+    let append = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+            let parent = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let nodes = nodes_from_args(&ctx, &b, &host, &args)?;
+            for node in nodes {
+                host.borrow_mut()
+                    .append_child(parent, node)
+                    .map_err(|e| throw_host_error(&ctx, e))?;
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("append: {e}"))?;
+    def_method(ctx, element, "append", append)?;
+
+    // ChildNode.before(...nodes) (Record 101): insert each
+    // argument before this node, in order. No parent means no-op;
+    // an argument that IS this node is skipped (spec: "if node
+    // is context object, continue").
+    let b = Rc::clone(bindings);
+    let before = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let Some(parent) = host.borrow().parent(key) else {
+                return Ok(());
+            };
+            let nodes = nodes_from_args(&ctx, &b, &host, &args)?;
+            for node in nodes {
+                if node == key {
+                    continue;
+                }
+                host.borrow_mut()
+                    .insert_before(parent, node, Some(key))
+                    .map_err(|e| throw_host_error(&ctx, e))?;
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("before: {e}"))?;
+    def_method(ctx, element, "before", before)?;
+
+    // ChildNode.after(...nodes) (Record 101): insert each
+    // argument after this node, in order. The anchor is the
+    // sibling captured BEFORE any insert, so the order is kept.
+    let b = Rc::clone(bindings);
+    let after = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let Some(parent) = host.borrow().parent(key) else {
+                return Ok(());
+            };
+            let kids = host.borrow().children(parent);
+            let anchor = kids
+                .iter()
+                .position(|k| *k == key)
+                .and_then(|i| kids.get(i + 1).copied());
+            let nodes = nodes_from_args(&ctx, &b, &host, &args)?;
+            for node in nodes {
+                if node == key {
+                    continue;
+                }
+                host.borrow_mut()
+                    .insert_before(parent, node, anchor)
+                    .map_err(|e| throw_host_error(&ctx, e))?;
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("after: {e}"))?;
+    def_method(ctx, element, "after", after)?;
+
+    // ChildNode.replaceWith(...nodes) (Record 101): insert each
+    // argument before this node, then remove this node. No parent
+    // means no-op.
+    let b = Rc::clone(bindings);
+    let replace_with = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let Some(parent) = host.borrow().parent(key) else {
+                return Ok(());
+            };
+            let nodes = nodes_from_args(&ctx, &b, &host, &args)?;
+            for node in nodes {
+                if node == key {
+                    continue;
+                }
+                host.borrow_mut()
+                    .insert_before(parent, node, Some(key))
+                    .map_err(|e| throw_host_error(&ctx, e))?;
+            }
+            host.borrow_mut()
+                .remove_child(parent, key)
+                .map_err(|e| throw_host_error(&ctx, e))?;
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("replaceWith: {e}"))?;
+    def_method(ctx, element, "replaceWith", replace_with)?;
+
+    // insertAdjacentElement(position, element) (Record 101):
+    // beforebegin / afterbegin / beforeend / afterend. Returns
+    // the element, or null when beforebegin / afterend has no
+    // parent; an invalid position is a SyntaxError. Inserting the
+    // element next to itself is a no-op (the host's insert would
+    // detach-then-reinsert it; the spec's self-insert is a no-op).
+    let b = Rc::clone(bindings);
+    let iae = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, position: Coerced<String>, element: Value<'js>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let el_key = node_arg(&ctx, &b, &element)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            if el_key == key {
+                return wrap_or_null(&ctx, &b, Some(el_key));
+            }
+            let pos = position.0.as_str();
+            match pos {
+                "beforebegin" | "afterend" => {
+                    let Some(parent) = host.borrow().parent(key) else {
+                        return Ok(js_null(&ctx));
+                    };
+                    let anchor = if pos == "beforebegin" {
+                        Some(key)
+                    } else {
+                        let kids = host.borrow().children(parent);
+                        kids.iter()
+                            .position(|k| *k == key)
+                            .and_then(|i| kids.get(i + 1).copied())
+                    };
+                    host.borrow_mut()
+                        .insert_before(parent, el_key, anchor)
+                        .map_err(|e| throw_host_error(&ctx, e))?;
+                }
+                "afterbegin" => {
+                    let first = host.borrow().children(key).into_iter().next();
+                    host.borrow_mut()
+                        .insert_before(key, el_key, first)
+                        .map_err(|e| throw_host_error(&ctx, e))?;
+                }
+                "beforeend" => {
+                    host.borrow_mut()
+                        .append_child(key, el_key)
+                        .map_err(|e| throw_host_error(&ctx, e))?;
+                }
+                _ => {
+                    return Err(throw_dom(
+                        &ctx,
+                        "SyntaxError",
+                        &format!("insertAdjacentElement: invalid position {pos:?}"),
+                    ));
+                }
+            }
+            wrap_or_null(&ctx, &b, Some(el_key))
+        },
+    )
+    .map_err(|e| format!("insertAdjacentElement: {e}"))?;
+    def_method(ctx, element, "insertAdjacentElement", iae)?;
+
+    // insertAdjacentText(position, text) (Record 101): the same
+    // four positions, creating one text node. An empty string
+    // inserts nothing (spec: return, no node). Returns undefined.
+    let b = Rc::clone(bindings);
+    let iat = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, position: Coerced<String>, text: Coerced<String>| -> rquickjs::Result<()> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let pos = position.0.as_str();
+            if !matches!(pos, "beforebegin" | "afterbegin" | "beforeend" | "afterend") {
+                return Err(throw_dom(
+                    &ctx,
+                    "SyntaxError",
+                    &format!("insertAdjacentText: invalid position {pos:?}"),
+                ));
+            }
+            if text.0.is_empty() {
+                return Ok(());
+            }
+            let text_key = host
+                .borrow_mut()
+                .create_text_node(&text.0)
+                .ok_or_else(|| throw_type_error(&ctx, "could not create a text node"))?;
+            match pos {
+                "beforebegin" | "afterend" => {
+                    let Some(parent) = host.borrow().parent(key) else {
+                        return Ok(());
+                    };
+                    let anchor = if pos == "beforebegin" {
+                        Some(key)
+                    } else {
+                        let kids = host.borrow().children(parent);
+                        kids.iter()
+                            .position(|k| *k == key)
+                            .and_then(|i| kids.get(i + 1).copied())
+                    };
+                    host.borrow_mut()
+                        .insert_before(parent, text_key, anchor)
+                        .map_err(|e| throw_host_error(&ctx, e))?;
+                }
+                "afterbegin" => {
+                    let first = host.borrow().children(key).into_iter().next();
+                    host.borrow_mut()
+                        .insert_before(key, text_key, first)
+                        .map_err(|e| throw_host_error(&ctx, e))?;
+                }
+                "beforeend" => {
+                    host.borrow_mut()
+                        .append_child(key, text_key)
+                        .map_err(|e| throw_host_error(&ctx, e))?;
+                }
+                _ => {
+                    return Err(throw_dom(
+                        &ctx,
+                        "SyntaxError",
+                        &format!("insertAdjacentText: invalid position {pos:?}"),
+                    ));
+                }
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("insertAdjacentText: {e}"))?;
+    def_method(ctx, element, "insertAdjacentText", iat)?;
+
     // click(): dispatch a bubbling, cancelable click on this element.
     let b = Rc::clone(bindings);
     let click = Function::new(
@@ -1812,6 +2696,245 @@ fn install_element_methods<'js>(
             },
         )?;
     }
+
+    // Layout metrics (record 102): clientWidth / clientHeight /
+    // scrollWidth / scrollHeight / offsetTop / offsetLeft /
+    // offsetParent / scrollTop / scrollLeft, from the host's
+    // `box_metrics` (one forced layout flush, like
+    // `getBoundingClientRect`). Integer-valued reads round per
+    // spec; scroll offsets are fractional. A stale key or an
+    // element with no box (`display: none`) reads 0 / null.
+    // One layout-metrics field reader (record 102): a plain fn
+    // pointer so the table below stays a uniform array.
+    type MetricReader = fn(&BoxMetrics) -> f64;
+    let metric_getters: [(&str, MetricReader); 6] = [
+        ("clientWidth", |m: &BoxMetrics| m.client_width),
+        ("clientHeight", |m: &BoxMetrics| m.client_height),
+        ("scrollWidth", |m: &BoxMetrics| m.scroll_width),
+        ("scrollHeight", |m: &BoxMetrics| m.scroll_height),
+        ("offsetTop", |m: &BoxMetrics| m.offset_top),
+        ("offsetLeft", |m: &BoxMetrics| m.offset_left),
+    ];
+    for (prop, read) in metric_getters {
+        let b = Rc::clone(bindings);
+        def_getter(
+            ctx,
+            element,
+            prop,
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
+                let Some(m) = metrics_for(&ctx, &b, &this)? else {
+                    return Ok(0.0);
+                };
+                Ok(read(&m).round())
+            },
+        )?;
+    }
+
+    // offsetParent: the nearest positioned ancestor's wrapper,
+    // `<body>` when none, `null` for `<body>` / `<html>` /
+    // `position: fixed` / no box.
+    let b = Rc::clone(bindings);
+    def_getter(
+        ctx,
+        element,
+        "offsetParent",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(m) = metrics_for(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            match m.offset_parent {
+                Some(parent) => Ok(wrap_node(&ctx, &b, parent)?.into_value()),
+                None => Ok(js_null(&ctx)),
+            }
+        },
+    )?;
+
+    // scrollTop / scrollLeft: read-write accessors, via
+    // `set_scroll_axis` (clamp, non-finite ignored, root routes
+    // to the viewport).
+    for (prop, is_top) in [("scrollTop", true), ("scrollLeft", false)] {
+        let b = Rc::clone(bindings);
+        let get = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
+            let Some(m) = metrics_for(&ctx, &b, &this)? else {
+                return Ok(0.0);
+            };
+            Ok(if is_top { m.scroll_top } else { m.scroll_left })
+        };
+        let b = Rc::clone(bindings);
+        let set = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+            let v = f64::from_js(&ctx, value).unwrap_or(f64::NAN);
+            set_scroll_axis(&ctx, &b, &this, v, is_top)
+        };
+        def_accessor(ctx, element, prop, get, set)?;
+    }
+
+    // scrollTo(options | x, y) / scrollBy(options | x, y)
+    // (record 102): absolute / relative scroll, clamped to the
+    // scrollable range; `<html>` / `<body>` scroll the viewport.
+    for (name, is_by) in [("scrollTo", false), ("scrollBy", true)] {
+        let b = Rc::clone(bindings);
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  This(this): This<Object<'js>>,
+                  arg0: Value<'js>,
+                  arg1: Opt<Value<'js>>|
+                  -> rquickjs::Result<()> {
+                let (left, top) = parse_scroll_args(&ctx, &arg0, arg1.0.as_ref());
+                let key = dom_key_of_this(&ctx, &b, &this)?;
+                let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                let mut host = host.borrow_mut();
+                let Some(m) = host.box_metrics(key) else {
+                    return Ok(());
+                };
+                let new_x = left
+                    .map(|v| if is_by { m.scroll_left + v } else { v })
+                    .unwrap_or(m.scroll_left);
+                let new_y = top
+                    .map(|v| if is_by { m.scroll_top + v } else { v })
+                    .unwrap_or(m.scroll_top);
+                let x = new_x.clamp(0.0, (m.scroll_width - m.client_width).max(0.0));
+                let y = new_y.clamp(0.0, (m.scroll_height - m.client_height).max(0.0));
+                let is_root =
+                    host.document_element() == Some(key) || host.body() == Some(key);
+                if is_root {
+                    host.request_viewport_scroll(x, y);
+                } else {
+                    host.set_scroll_offset(key, x, y);
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
+        def_method(ctx, element, name, f)?;
+    }
+
+    // scrollIntoView(options?) (record 102): scroll every
+    // scrollable ancestor (and finally the viewport) just enough
+    // to bring the element into view, per the `block` / `inline`
+    // modes. Layout positions are scroll-independent, so the
+    // whole walk reads the original metrics and applies the new
+    // offsets at the end; `behavior` is accepted and treated as
+    // instant.
+    let b = Rc::clone(bindings);
+    let siv = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, options: Opt<Value<'js>>| -> rquickjs::Result<()> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let (block, inline) =
+                parse_scroll_into_view_options(&ctx, options.0.as_ref());
+            let mut host = host.borrow_mut();
+            let Some(m0) = host.box_metrics(key) else {
+                return Ok(());
+            };
+            let doc_el = host.document_element();
+            // Walk the ancestors, nearest first, accumulating the
+            // scroll offsets of the containers between the element
+            // and each ancestor (layout rel = stored difference +
+            // those offsets, per axis). `<html>` is the viewport
+            // step, not a container step.
+            let mut pending: Vec<(DomKey, f64, f64)> = Vec::new();
+            let mut sum_top = 0.0f64;
+            let mut sum_left = 0.0f64;
+            let mut cur = host.parent(key);
+            while let Some(anc) = cur {
+                if Some(anc) == doc_el {
+                    break;
+                }
+                let Some(ma) = host.box_metrics(anc) else {
+                    break;
+                };
+                let rel_top =
+                    (m0.y - ma.y - ma.border_top) + ma.scroll_top + sum_top;
+                let rel_left =
+                    (m0.x - ma.x - ma.border_left) + ma.scroll_left + sum_left;
+                let max_top = (ma.scroll_height - ma.client_height).max(0.0);
+                let max_left = (ma.scroll_width - ma.client_width).max(0.0);
+                let new_top = scroll_into_view_axis(
+                    rel_top,
+                    m0.height,
+                    ma.scroll_top,
+                    ma.client_height,
+                    max_top,
+                    block,
+                );
+                let new_left = scroll_into_view_axis(
+                    rel_left,
+                    m0.width,
+                    ma.scroll_left,
+                    ma.client_width,
+                    max_left,
+                    inline,
+                );
+                if (new_top - ma.scroll_top).abs() > f64::EPSILON
+                    || (new_left - ma.scroll_left).abs() > f64::EPSILON
+                {
+                    pending.push((anc, new_left, new_top));
+                }
+                sum_top += ma.scroll_top;
+                sum_left += ma.scroll_left;
+                cur = host.parent(anc);
+            }
+            // The viewport: the element's document position is its
+            // stored position plus every ancestor's scroll offset
+            // (including `<html>`'s, which is the viewport scroll).
+            let (vw, vh) = b.borrow().viewport.get();
+            if let Some(mh) = doc_el.and_then(|d| host.box_metrics(d)) {
+                let doc_y = m0.y + sum_top + mh.scroll_top;
+                let doc_x = m0.x + sum_left + mh.scroll_left;
+                let max_y = (mh.scroll_height - mh.client_height).max(0.0);
+                let max_x = (mh.scroll_width - mh.client_width).max(0.0);
+                let new_y = scroll_into_view_axis(
+                    doc_y,
+                    m0.height,
+                    mh.scroll_top,
+                    vh as f64,
+                    max_y,
+                    block,
+                );
+                let new_x = scroll_into_view_axis(
+                    doc_x,
+                    m0.width,
+                    mh.scroll_left,
+                    vw as f64,
+                    max_x,
+                    inline,
+                );
+                if (new_y - mh.scroll_top).abs() > f64::EPSILON
+                    || (new_x - mh.scroll_left).abs() > f64::EPSILON
+                {
+                    host.request_viewport_scroll(new_x, new_y);
+                }
+            }
+            for (anc, x, y) in pending {
+                host.set_scroll_offset(anc, x, y);
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("scrollIntoView: {e}"))?;
+    def_method(ctx, element, "scrollIntoView", siv)?;
+
+    // innerText (record 102): the rendered text — whitespace
+    // collapsed, block boundaries as newlines, `display: none`
+    // subtrees and script/style contents skipped. Unlike
+    // `textContent`, this is what the user sees.
+    let b = Rc::clone(bindings);
+    def_getter(
+        ctx,
+        element,
+        "innerText",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            let Ok(host) = host_of(&b) else {
+                return Ok(js(&ctx, ""));
+            };
+            Ok(js(&ctx, inner_text_of(&host, key)))
+        },
+    )?;
 
     // dataset: a cached per-element Proxy object (see
     // `install_dataset_helpers`); reads/writes go through the
@@ -4230,6 +5353,24 @@ fn install_document_methods<'js>(
     .map_err(|e| format!("createTextNode: {e}"))?;
     def_method(ctx, document, "createTextNode", create_text)?;
 
+    // createComment(data) (Record 101): a detached comment node
+    // (nodeType 8, nodeName "#comment"), via the host — same shape
+    // as createTextNode.
+    let b = Rc::clone(bindings);
+    let create_comment = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, data: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let Some(key) = host.borrow_mut().create_comment(&data) else {
+                return Err(throw_type_error(&ctx, "could not create comment node"));
+            };
+            wrap_node(&ctx, &b, key).map(Value::from)
+        },
+    )
+    .map_err(|e| format!("createComment: {e}"))?;
+    def_method(ctx, document, "createComment", create_comment)?;
+
     // write / writeln / open / close (the parser-side insertion-point
     // stack is the parser agent's job; the binding calls the host).
     let b = Rc::clone(bindings);
@@ -4313,6 +5454,77 @@ fn install_document_methods<'js>(
 
 /// Install `window` / `self` (both are `globalThis`), the `document`
 /// accessor, `window.onerror`, and the `window` EventTarget methods.
+/// Install `structuredClone` + the posted-message dispatch helper
+/// (record 102) as JS source. `structuredClone` deep-clones plain
+/// data — objects, arrays, `Date`, `RegExp`, `Map`, `Set`,
+/// `ArrayBuffer`, typed arrays, `Error`; cycles via a `Map` —
+/// and throws `DataCloneError` for functions, symbols, DOM nodes
+/// and host objects (`Blob` / `URL` need a Rust-side clone path
+/// — not yet built), and rejects `transfer` outright (no
+/// transferable support yet). QuickJS has no `DOMException`
+/// global, so the errors are plain `Error`s with the right
+/// `name`, like `throw_dom` builds. The dispatch helper reads
+/// the cloned payload out of the registry's `postedMessages`
+/// Map and fires it as a `message` event on the window.
+pub fn install_clone_helpers<'js>(
+    ctx: &Ctx<'js>,
+    _bindings: &Rc<RefCell<BindingState>>,
+) -> Result<(), String> {
+    ctx.eval::<(), _>(
+        r#"globalThis.__pluto_dom_error = function (name, message) {
+  const e = new Error(message);
+  e.name = name;
+  return e;
+};
+globalThis.structuredClone = function structuredClone(value, options) {
+  if (options && options.transfer && options.transfer.length) {
+    throw globalThis.__pluto_dom_error('DataCloneError', 'Transfer is not supported');
+  }
+  const seen = new Map();
+  function clone(v) {
+    if (v === null || typeof v !== 'object') {
+      if (typeof v === 'function' || typeof v === 'symbol') {
+        throw globalThis.__pluto_dom_error('DataCloneError', 'Value cannot be cloned');
+      }
+      return v;
+    }
+    if (seen.has(v)) return seen.get(v);
+    if (v instanceof Date) { const c = new Date(v.getTime()); seen.set(v, c); return c; }
+    if (v instanceof RegExp) { const c = new RegExp(v.source, v.flags); seen.set(v, c); return c; }
+    if (Array.isArray(v)) { const c = []; seen.set(v, c); for (let i = 0; i < v.length; i++) c[i] = clone(v[i]); return c; }
+    if (v instanceof Map) { const c = new Map(); seen.set(v, c); for (const [k, val] of v) c.set(clone(k), clone(val)); return c; }
+    if (v instanceof Set) { const c = new Set(); seen.set(v, c); for (const val of v) c.add(clone(val)); return c; }
+    if (v instanceof ArrayBuffer) { const c = v.slice(0); seen.set(v, c); return c; }
+    if (ArrayBuffer.isView(v)) { const c = new v.constructor(v); seen.set(v, c); return c; }
+    if (v instanceof Error) { const c = new Error(v.message); c.name = v.name; if (v.stack) c.stack = v.stack; seen.set(v, c); return c; }
+    if (v[Symbol.for('pluto.domkey')] !== undefined) {
+      throw globalThis.__pluto_dom_error('DataCloneError', 'DOM nodes cannot be cloned');
+    }
+    if (v[Symbol.for('pluto.blob')] !== undefined || v[Symbol.for('pluto.url')] !== undefined) {
+      throw globalThis.__pluto_dom_error('DataCloneError', 'Host objects cannot be cloned yet');
+    }
+    const c = {};
+    seen.set(v, c);
+    for (const k of Object.keys(v)) c[k] = clone(v[k]);
+    return c;
+  }
+  return clone(value);
+};
+globalThis.__pluto_dispatch_posted = function (id, origin) {
+  const reg = globalThis[Symbol.for('pluto.registry')];
+  const data = reg.postedMessages.get(id);
+  reg.postedMessages.delete(id);
+  const ev = new Event('message');
+  ev.data = data;
+  ev.origin = origin;
+  ev.source = globalThis;
+  globalThis.dispatchEvent(ev);
+};"#,
+    )
+    .map_err(|e| format!("install structuredClone: {e}"))?;
+    Ok(())
+}
+
 pub fn install_window<'js>(
     ctx: &Ctx<'js>,
     bindings: &Rc<RefCell<BindingState>>,
@@ -4347,15 +5559,117 @@ pub fn install_window<'js>(
         .prop("onerror", Property::from(rquickjs::Null).writable().enumerable())
         .map_err(|e| format!("install onerror: {e}"))?;
 
-    // `window.onpopstate` / `window.onhashchange` (Stage 16 Phase
-    // 3, Recs 8/9): registry-wired handler properties, so assigning
-    // them registers a listener under the same
-    // `"<target-id>:<type>"` key `addEventListener` uses and the
-    // handler fires when the renderer dispatches the event.
-    for name in ["popstate", "hashchange"] {
+    // `window.onpopstate` / `window.onhashchange` / `window.onmessage`
+    // (Stage 16 Phase 3, Recs 8/9; `onmessage` record 102):
+    // registry-wired handler properties, so assigning them
+    // registers a listener under the same `"<target-id>:<type>"`
+    // key `addEventListener` uses and the handler fires when the
+    // renderer dispatches the event.
+    for name in ["popstate", "hashchange", "message"] {
         install_event_handler_property(ctx, bindings, &globals, WINDOW_TARGET_ID, name)
             .map_err(|e| format!("install window.on{name}: {e}"))?;
     }
+
+    // `window.scrollTo(options | x, y)` / `scrollBy` / `scroll`
+    // (record 102): scroll the viewport, clamped to the
+    // document's scrollable range.
+    for (name, is_by) in [("scrollTo", false), ("scrollBy", true), ("scroll", false)] {
+        let b = Rc::clone(bindings);
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, arg0: Value<'js>, arg1: Opt<Value<'js>>| -> rquickjs::Result<()> {
+                let (left, top) = parse_scroll_args(&ctx, &arg0, arg1.0.as_ref());
+                let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                let Some(doc) = host.borrow().document_element() else {
+                    return Ok(());
+                };
+                let Some(m) = host.borrow_mut().box_metrics(doc) else {
+                    return Ok(());
+                };
+                let new_x = left
+                    .map(|v| if is_by { m.scroll_left + v } else { v })
+                    .unwrap_or(m.scroll_left);
+                let new_y = top
+                    .map(|v| if is_by { m.scroll_top + v } else { v })
+                    .unwrap_or(m.scroll_top);
+                let x = new_x.clamp(0.0, (m.scroll_width - m.client_width).max(0.0));
+                let y = new_y.clamp(0.0, (m.scroll_height - m.client_height).max(0.0));
+                host.borrow_mut().request_viewport_scroll(x, y);
+                Ok(())
+            },
+        )
+        .map_err(|e| format!("window.{name}: {e}"))?;
+        globals
+            .set(name, f)
+            .map_err(|e| format!("install window.{name}: {e}"))?;
+    }
+
+    // `window.postMessage(data, targetOrigin, transfer?)`
+    // (record 102): clone the payload with `structuredClone`,
+    // check the target origin against the document origin (a
+    // mismatch drops the message silently, per spec), and queue
+    // an async dispatch — the `message` event fires on the
+    // window after the current task, never synchronously.
+    let b = Rc::clone(bindings);
+    let post_message = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              data: Value<'js>,
+              target_origin: Coerced<String>,
+              transfer: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
+            if let Some(t) = transfer.0 {
+                // A non-empty transfer list is rejected — no
+                // transferable support yet.
+                let is_empty = t.is_null()
+                    || t.is_undefined()
+                    || t.as_array().map(|a| a.is_empty()).unwrap_or(true);
+                if !is_empty {
+                    return Err(throw_dom(
+                        &ctx,
+                        "DataCloneError",
+                        "Transfer is not supported",
+                    ));
+                }
+            }
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let doc_url = host.borrow().document_url().unwrap_or_default();
+            let doc_origin =
+                blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string());
+            if target_origin.0 != "*" && target_origin.0 != doc_origin {
+                return Ok(()); // silently dropped
+            }
+            // Clone via structuredClone (throws DataCloneError
+            // for uncloneable values, same as the spec).
+            let globals = ctx.globals();
+            let clone_fn: Function = globals.get("structuredClone")?;
+            let cloned: Value = clone_fn.call((data,))?;
+            let id = {
+                let mut s = b.borrow_mut();
+                let id = s.next_posted_message_id;
+                s.next_posted_message_id += 1;
+                id
+            };
+            let map = registry_map(&ctx, "postedMessages")?;
+            map_set(&ctx, &map, id, cloned)?;
+            if let Some(loop_state) = b.borrow().loop_state.clone() {
+                let origin = doc_origin;
+                loop_state.borrow_mut().push_task(
+                    TaskSource::Networking,
+                    TaskKind::Host(Box::new(move |tab| {
+                        let _ = tab.eval_value(&format!(
+                            "__pluto_dispatch_posted({id}, {origin:?})"
+                        ));
+                    })),
+                );
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("window.postMessage: {e}"))?;
+    globals
+        .set("postMessage", post_message)
+        .map_err(|e| format!("install window.postMessage: {e}"))?;
 
     // `window.innerWidth` / `innerHeight` + `window.matchMedia`
     // (compat round 1: Apple's breakpoint code calls
@@ -5468,6 +6782,53 @@ pub fn install_url<'js>(
     url_ctor
         .set("prototype", protos.get::<_, Object>("url").map_err(|e| e.to_string())?)
         .map_err(|e| format!("URL.prototype: {e}"))?;
+
+    // `URL.createObjectURL` / `URL.revokeObjectURL` (record 102):
+    // a `blob:` URL is `blob:<origin>/<serial>`; the mapping lives
+    // in `BindingState.blob_urls`. No fetch support yet — the URL
+    // is the bookkeeping; `fetch(blob:…)` is a follow-up.
+    let b = Rc::clone(bindings);
+    let create_object_url = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, blob: Value<'js>| -> rquickjs::Result<String> {
+            let Some(id) = blob::blob_id_of(&ctx, &blob) else {
+                return Err(throw_type_error(&ctx, "createObjectURL requires a Blob"));
+            };
+            if !b.borrow().blobs.contains_key(&id) {
+                return Err(throw_type_error(&ctx, "createObjectURL requires a Blob"));
+            }
+            let origin = host_of(&b)
+                .ok()
+                .and_then(|h| h.borrow().document_url())
+                .and_then(|u| blob::origin_of(&u))
+                .unwrap_or_else(|| "null".to_string());
+            let serial = {
+                let mut s = b.borrow_mut();
+                let serial = s.next_blob_url_id;
+                s.next_blob_url_id += 1;
+                serial
+            };
+            let url = format!("blob:{origin}/{serial}");
+            b.borrow_mut().blob_urls.insert(url.clone(), id);
+            Ok(url)
+        },
+    )
+    .map_err(|e| format!("URL.createObjectURL: {e}"))?;
+    url_ctor
+        .set("createObjectURL", create_object_url)
+        .map_err(|e| format!("URL.createObjectURL: {e}"))?;
+    let b = Rc::clone(bindings);
+    let revoke_object_url = Function::new(
+        ctx.clone(),
+        move |_ctx: Ctx<'js>, url: Coerced<String>| -> rquickjs::Result<()> {
+            b.borrow_mut().blob_urls.remove(&url.0);
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("URL.revokeObjectURL: {e}"))?;
+    url_ctor
+        .set("revokeObjectURL", revoke_object_url)
+        .map_err(|e| format!("URL.revokeObjectURL: {e}"))?;
 
     // --- URLSearchParams constructor ---
     let b = Rc::clone(bindings);

@@ -25,7 +25,7 @@ use pluto_css::{Affine, GradientKind, MAX_BOX_SHADOW_BLUR, ResolvedCorners, Reso
 use pluto_html::Dom;
 use pluto_layout::{
     BackgroundPosition, BackgroundRepeat, BackgroundSize, Dim, LayoutBox, LayoutTree,
-    SvgCanvasKind,
+    ObjectFit, SvgCanvasKind, Visibility,
 };
 
 use crate::canvas::canvas_blob_id;
@@ -1209,13 +1209,24 @@ impl DisplayList {
                     matrix: page_t,
                 });
             }
+            // Record 99: `visibility: hidden` / `collapse` paints
+            // nothing for the box or its subtree — but the clip /
+            // opacity / transform stacks above were already
+            // reconciled for this box, so descendants with
+            // `visibility: visible` still paint inside them. A
+            // text leaf's style is its parent element's clone, so
+            // the leaf inherits the parent's visibility.
+            let hidden = matches!(
+                bx.style.visibility,
+                Visibility::Hidden | Visibility::Collapse
+            );
             // A box with no `dom` is a text leaf: its style is its
             // parent element's clone, so its background and
             // box-shadows are the parent's — the parent's own box
             // already paints them, and the leaf painting them
             // again would draw a second shadow around the text
             // run's rect. A leaf paints only its glyphs.
-            if bx.dom.is_some() {
+            if !hidden && bx.dom.is_some() {
                 // Box-shadows, resolved once per box: outer layers before
                 // the background (they paint behind the box), inset
                 // layers after it (above the background, below the
@@ -1324,7 +1335,7 @@ impl DisplayList {
             // clip rect is page space — the box's padding box mapped
             // through the box's page transform — while the tiles
             // stay in layout space and the renderer transforms them.
-            if let Some(resource) = bx.background_image {
+            if !hidden && let Some(resource) = bx.background_image {
                 let tiles = background_tiles(bx, layout.viewport);
                 if !tiles.is_empty() {
                     let clip_rect =
@@ -1368,7 +1379,8 @@ impl DisplayList {
             // box already paints its gradient. Rounded boxes clip
             // the gradient to the padding box, like the
             // background-image tiles above.
-            if bx.dom.is_some()
+            if !hidden
+                && bx.dom.is_some()
                 && let Some(gradient) = &bx.style.background_gradient {
                     let needs_clip = !bx.radii.is_zero();
                     if needs_clip {
@@ -1422,14 +1434,40 @@ impl DisplayList {
             // below replaces it. When the video is not live the
             // poster paints exactly like an `<img>`.
             let video_live = bx.svg_canvas == Some(SvgCanvasKind::Video) && bx.video_live;
-            if let Some(resource) = bx.image.filter(|_| !video_live) {
+            if !hidden && let Some(resource) = bx.image.filter(|_| !video_live) {
+                // Record 99: `object-fit` sizes the content inside
+                // the box; `cover` overflows it and is clipped to
+                // the box (with its radii — rounded avatars). The
+                // clip is balanced inside this box's iteration,
+                // like the background-image tiles above.
+                let dest = object_fit_dest(bx, layout.viewport)
+                    .unwrap_or([0.0, 0.0, bx.width, bx.height]);
+                let needs_clip = bx.style.object_fit == ObjectFit::Cover;
+                if needs_clip {
+                    let clip_rect =
+                        transform_rect([bx.x, bx.y, bx.width, bx.height], &page_t);
+                    list.0.push(DisplayItem::PushClip {
+                        x: clip_rect[0],
+                        y: clip_rect[1],
+                        width: clip_rect[2],
+                        height: clip_rect[3],
+                        radii: if bx.radii.is_zero() {
+                            None
+                        } else {
+                            Some(scale_radii(bx.radii, &page_t))
+                        },
+                    });
+                }
                 list.0.push(DisplayItem::Image {
                     resource: ResourceId(resource),
-                    x: bx.x,
-                    y: bx.y,
-                    width: bx.width,
-                    height: bx.height,
+                    x: bx.x + dest[0],
+                    y: bx.y + dest[1],
+                    width: dest[2],
+                    height: dest[3],
                 });
+                if needs_clip {
+                    list.0.push(DisplayItem::PopClip);
+                }
             }
             // Stage 15 Rec 3/5: inline `<svg>` content. The box
             // is the svg's viewport; its children paint as
@@ -1438,7 +1476,8 @@ impl DisplayList {
             // gradients), clipped to the box. Needs the DOM +
             // raster cache, so plain `build()` paints nothing
             // for an svg box (its background still paints).
-            if bx.svg_canvas == Some(SvgCanvasKind::Svg)
+            if !hidden
+                && bx.svg_canvas == Some(SvgCanvasKind::Svg)
                 && let (Some(svg_id), Some((dom, cache))) = (bx.dom, svg.as_mut()) {
                     Self::emit_svg(
                         &mut list,
@@ -1458,7 +1497,8 @@ impl DisplayList {
             // shell already holds the pixels); a fresh bitmap
             // rides `new_blobs` only when it is in `canvas_new`
             // (dirty canvases only — see `build_with_svg_and_canvas`).
-            if bx.svg_canvas == Some(SvgCanvasKind::Canvas)
+            if !hidden
+                && bx.svg_canvas == Some(SvgCanvasKind::Canvas)
                 && let Some(canvas_id) = bx.dom
                     && canvas_live.contains(&canvas_id)
                 {
@@ -1484,17 +1524,42 @@ impl DisplayList {
             // poster it paints black, like a browser's empty
             // video box; with a poster and no frame yet, the
             // poster above is the picture.
-            if bx.svg_canvas == Some(SvgCanvasKind::Video)
+            if !hidden
+                && bx.svg_canvas == Some(SvgCanvasKind::Video)
                 && let Some(video_id) = bx.dom
             {
                 if bx.video_live {
+                    // Record 99: a video frame is `object-fit`
+                    // content too — same sizing and `cover` clip
+                    // as an `<img>` above.
+                    let dest = object_fit_dest(bx, layout.viewport)
+                        .unwrap_or([0.0, 0.0, bx.width, bx.height]);
+                    let needs_clip = bx.style.object_fit == ObjectFit::Cover;
+                    if needs_clip {
+                        let clip_rect =
+                            transform_rect([bx.x, bx.y, bx.width, bx.height], &page_t);
+                        list.0.push(DisplayItem::PushClip {
+                            x: clip_rect[0],
+                            y: clip_rect[1],
+                            width: clip_rect[2],
+                            height: clip_rect[3],
+                            radii: if bx.radii.is_zero() {
+                                None
+                            } else {
+                                Some(scale_radii(bx.radii, &page_t))
+                            },
+                        });
+                    }
                     list.0.push(DisplayItem::Blob {
                         resource: video_blob_id(video_id),
-                        x: bx.x,
-                        y: bx.y,
-                        width: bx.width,
-                        height: bx.height,
+                        x: bx.x + dest[0],
+                        y: bx.y + dest[1],
+                        width: dest[2],
+                        height: dest[3],
                     });
+                    if needs_clip {
+                        list.0.push(DisplayItem::PopClip);
+                    }
                 } else if bx.image.is_none() {
                     list.0.push(DisplayItem::FillRect {
                         x: bx.x,
@@ -1505,7 +1570,7 @@ impl DisplayList {
                     });
                 }
             }
-            if !bx.glyphs.is_empty() {
+            if !hidden && !bx.glyphs.is_empty() {
                 // Text selection (highlight round): this leaf's
                 // selected runs paint first, so the purple sits
                 // under the glyphs — the glyph colour is
@@ -2069,7 +2134,57 @@ fn resolve_dim(dim: Dim, base: f32, viewport: (f32, f32)) -> f32 {
         Dim::Pct(f) => f * base,
         Dim::Vh(v) => v / 100.0 * viewport.1,
         Dim::Vw(v) => v / 100.0 * viewport.0,
+        // Record 99: an intrinsic length in a length context is
+        // invalid CSS — resolve to 0.
+        Dim::MinContent | Dim::MaxContent | Dim::FitContent => 0.0,
     }
+}
+
+/// `object-fit` destination rect for one replaced-element box
+/// (Record 99), relative to the box origin: `[x, y, w, h]` of the
+/// drawn content. `fill` stretches to the box; `contain`
+/// letterboxes (whole image, placed per `object-position`);
+/// `cover` scales to fill and overflows (the caller clips to the
+/// box); `none` draws at intrinsic size; `scale-down` is the
+/// smaller of `none` and `contain`. `None` when there is no
+/// intrinsic size or the box is empty — the caller then falls
+/// back to the box rect (the old behaviour).
+fn object_fit_dest(bx: &LayoutBox, viewport: (f32, f32)) -> Option<[f32; 4]> {
+    let (iw, ih) = bx.image_size?;
+    let (iw, ih) = (iw as f32, ih as f32);
+    let (bw, bh) = (bx.width, bx.height);
+    if iw <= 0.0 || ih <= 0.0 || bw <= 0.0 || bh <= 0.0 {
+        return None;
+    }
+    // Percentage positions resolve against the free space
+    // (box - image), per CSS; keywords pick an edge or the centre.
+    let pos = |p: BackgroundPosition, free: f32| -> f32 {
+        match p {
+            BackgroundPosition::Start => 0.0,
+            BackgroundPosition::Center => free / 2.0,
+            BackgroundPosition::End => free,
+            BackgroundPosition::Length(d) => resolve_dim(d, free, viewport),
+        }
+    };
+    let (dw, dh) = match bx.style.object_fit {
+        ObjectFit::Fill => (bw, bh),
+        ObjectFit::Contain => {
+            let s = (bw / iw).min(bh / ih);
+            (iw * s, ih * s)
+        }
+        ObjectFit::Cover => {
+            let s = (bw / iw).max(bh / ih);
+            (iw * s, ih * s)
+        }
+        ObjectFit::None => (iw, ih),
+        ObjectFit::ScaleDown => {
+            let s = (bw / iw).min(bh / ih).min(1.0);
+            (iw * s, ih * s)
+        }
+    };
+    let ox = pos(bx.style.object_position.0, bw - dw);
+    let oy = pos(bx.style.object_position.1, bh - dh);
+    Some([ox, oy, dw, dh])
 }
 
 /// Background-image tile rects for one box, in page coordinates
@@ -3752,6 +3867,36 @@ mod tests {
             .collect()
     }
 
+    /// Build a display list for one `<img>` with a known intrinsic
+    /// size (record 99 object-fit probes): the image is resource
+    /// 5, the box is `.pic`.
+    fn img_list(css: &str, iw: u32, ih: u32) -> (pluto_html::Dom, LayoutTree, DisplayList) {
+        use pluto_layout::{ElementState, ImageInfo, ImageMap, Theme};
+        let dom = parse_html("<html><body><img class=\"pic\" src=\"a.png\"></body></html>");
+        let mut images = ImageMap::default();
+        images.by_node.insert(
+            find_tag(&dom, "img"),
+            ImageInfo {
+                resource: 5,
+                width: iw,
+                height: ih,
+            },
+        );
+        let sheet = Stylesheet::parse(css);
+        let tree = LayoutTree::build_with_state_and_images(
+            &dom,
+            &sheet,
+            800.0,
+            600.0,
+            &ElementState::default(),
+            &images,
+            Theme::Light,
+        )
+        .expect("layout builds");
+        let list = DisplayList::build(&tree);
+        (dom, tree, list)
+    }
+
     #[test]
     fn display_list_emits_img_image_item() {
         use pluto_layout::{ElementState, ImageInfo, ImageMap, Theme};
@@ -4018,5 +4163,208 @@ mod tests {
             items.iter().all(|i| (i.2 - items[0].2).abs() < 0.01),
             "all tiles share one row: {items:?}"
         );
+    }
+
+    // Record 99 audit probes: paint-level layout candidates.
+    #[test]
+    fn record99_audit_visibility_hidden_paints_nothing() {
+        // `visibility: hidden` paints nothing for the box (or its
+        // subtree) while layout keeps its space (see the layout
+        // probe `record99_audit_visibility_hidden_keeps_space`).
+        let (_dom, _tree, list) = build_list(
+            r#"<div class="hid"></div><div class="vis"></div>"#,
+            ".hid { width: 100px; height: 50px; background: #ff0000; visibility: hidden; } \
+             .vis { width: 100px; height: 50px; background: #0000ff; }",
+        );
+        let reds: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| {
+                matches!(i, DisplayItem::FillRect { color, .. } if color[0] > 0.9 && color[1] < 0.1 && color[2] < 0.1)
+            })
+            .collect();
+        assert!(reds.is_empty(), "hidden box paints no red rect: {reds:?}");
+        let blues: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| {
+                matches!(i, DisplayItem::FillRect { color, .. } if color[2] > 0.9 && color[0] < 0.1 && color[1] < 0.1)
+            })
+            .collect();
+        assert_eq!(blues.len(), 1, "visible sibling still paints: {blues:?}");
+    }
+
+    #[test]
+    fn record99_visibility_visible_child_paints() {
+        // A `visibility: visible` child of a hidden parent paints
+        // again — only the parent's own background is skipped.
+        let (_dom, _tree, list) = build_list(
+            r#"<div class="hid"><div class="kid"></div></div>"#,
+            ".hid { width: 100px; height: 50px; background: #ff0000; visibility: hidden; } \
+             .kid { width: 50px; height: 25px; background: #00ff00; visibility: visible; }",
+        );
+        let reds: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| {
+                matches!(i, DisplayItem::FillRect { color, .. } if color[0] > 0.9 && color[1] < 0.1 && color[2] < 0.1)
+            })
+            .collect();
+        assert!(reds.is_empty(), "hidden parent paints no red: {reds:?}");
+        let greens: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| {
+                matches!(i, DisplayItem::FillRect { color, .. } if color[1] > 0.9 && color[0] < 0.1 && color[2] < 0.1)
+            })
+            .collect();
+        assert_eq!(greens.len(), 1, "visible child paints: {greens:?}");
+    }
+
+    #[test]
+    fn record99_audit_object_fit_contain_letterboxes() {
+        // `object-fit: contain` on a 400x100 image in a 100x100
+        // box: the picture letterboxes to 100x25, centred.
+        use pluto_layout::{ElementState, ImageInfo, ImageMap, Theme};
+        let dom = parse_html("<html><body><img class=\"pic\" src=\"a.png\"></body></html>");
+        let mut images = ImageMap::default();
+        images.by_node.insert(
+            find_tag(&dom, "img"),
+            ImageInfo {
+                resource: 5,
+                width: 400,
+                height: 100,
+            },
+        );
+        let sheet = Stylesheet::parse(".pic { width: 100px; height: 100px; object-fit: contain; }");
+        let tree = LayoutTree::build_with_state_and_images(
+            &dom,
+            &sheet,
+            800.0,
+            600.0,
+            &ElementState::default(),
+            &images,
+            Theme::Light,
+        )
+        .expect("layout builds");
+        let list = DisplayList::build(&tree);
+        let items = image_items(&list);
+        assert_eq!(items.len(), 1, "one image item: {items:?}");
+        assert!((items[0].3 - 100.0).abs() < 0.5, "contain width {:?}", items[0]);
+        assert!((items[0].4 - 25.0).abs() < 0.5, "contain height {:?}", items[0]);
+    }
+
+    #[test]
+    fn record99_object_fit_cover_overflows_and_clips() {
+        // `object-fit: cover` on a 400x100 image in a 100x100 box:
+        // the picture draws 400x100 (scale 1, fills width) centred
+        // vertically, clipped to the box.
+        let (_dom, _tree, list) =
+            img_list(".pic { width: 100px; height: 100px; object-fit: cover; }", 400, 100);
+        let items = image_items(&list);
+        assert_eq!(items.len(), 1, "one image item: {items:?}");
+        assert!((items[0].1 - -142.0).abs() < 0.5, "cover x {:?}", items[0]);
+        assert!((items[0].2 - 8.0).abs() < 0.5, "cover y {:?}", items[0]);
+        assert!((items[0].3 - 400.0).abs() < 0.5, "cover width {:?}", items[0]);
+        assert!((items[0].4 - 100.0).abs() < 0.5, "cover height {:?}", items[0]);
+        let clips: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::PushClip { .. }))
+            .collect();
+        assert_eq!(clips.len(), 1, "one clip around the cover: {clips:?}");
+        match clips[0] {
+            DisplayItem::PushClip { x, y, width, height, radii } => {
+                assert!((*x, *y, *width, *height) == (8.0, 8.0, 100.0, 100.0));
+                assert_eq!(*radii, None);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn record99_object_fit_none_draws_intrinsic() {
+        // `object-fit: none` draws at intrinsic size, centred,
+        // with NO clip (visible overflow is correct).
+        let (_dom, _tree, list) =
+            img_list(".pic { width: 100px; height: 100px; object-fit: none; }", 400, 100);
+        let items = image_items(&list);
+        assert_eq!(items.len(), 1, "one image item: {items:?}");
+        assert!((items[0].1 - -142.0).abs() < 0.5, "none x {:?}", items[0]);
+        assert!((items[0].2 - 8.0).abs() < 0.5, "none y {:?}", items[0]);
+        assert!((items[0].3 - 400.0).abs() < 0.5, "none width {:?}", items[0]);
+        assert!((items[0].4 - 100.0).abs() < 0.5, "none height {:?}", items[0]);
+        assert!(
+            !list.0.iter().any(|i| matches!(i, DisplayItem::PushClip { .. })),
+            "no clip for none"
+        );
+    }
+
+    #[test]
+    fn record99_object_fit_scale_down() {
+        // `scale-down` is the smaller of `none` and `contain`: a
+        // big image letterboxes, a small one draws intrinsic.
+        let (_dom, _tree, list) = img_list(
+            ".pic { width: 100px; height: 100px; object-fit: scale-down; }",
+            400,
+            100,
+        );
+        let items = image_items(&list);
+        assert_eq!(items.len(), 1, "one image item: {items:?}");
+        assert!((items[0].3 - 100.0).abs() < 0.5, "big scales down width {:?}", items[0]);
+        assert!((items[0].4 - 25.0).abs() < 0.5, "big scales down height {:?}", items[0]);
+        let (_dom, _tree, list) = img_list(
+            ".pic { width: 100px; height: 100px; object-fit: scale-down; }",
+            50,
+            25,
+        );
+        let items = image_items(&list);
+        assert_eq!(items.len(), 1, "one image item: {items:?}");
+        assert!((items[0].3 - 50.0).abs() < 0.5, "small stays intrinsic width {:?}", items[0]);
+        assert!((items[0].4 - 25.0).abs() < 0.5, "small stays intrinsic height {:?}", items[0]);
+    }
+
+    #[test]
+    fn record99_object_fit_contain_position_left_top() {
+        // `object-position: left top` puts the letterboxed picture
+        // at the box origin instead of the centre.
+        let (_dom, _tree, list) = img_list(
+            ".pic { width: 100px; height: 100px; object-fit: contain; object-position: left top; }",
+            400,
+            100,
+        );
+        let items = image_items(&list);
+        assert_eq!(items.len(), 1, "one image item: {items:?}");
+        assert!((items[0].1 - 8.0).abs() < 0.5, "left x {:?}", items[0]);
+        assert!((items[0].2 - 8.0).abs() < 0.5, "top y {:?}", items[0]);
+        assert!((items[0].3 - 100.0).abs() < 0.5, "width {:?}", items[0]);
+        assert!((items[0].4 - 25.0).abs() < 0.5, "height {:?}", items[0]);
+    }
+
+    #[test]
+    fn record99_object_fit_cover_rounded_clips_radii() {
+        // `cover` + `border-radius: 50%`: the clip carries the
+        // rounded radii (rounded avatars).
+        let (_dom, _tree, list) = img_list(
+            ".pic { width: 100px; height: 100px; object-fit: cover; border-radius: 50%; }",
+            400,
+            100,
+        );
+        let clips: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::PushClip { .. }))
+            .collect();
+        assert_eq!(clips.len(), 1, "one clip: {clips:?}");
+        match clips[0] {
+            DisplayItem::PushClip { radii, .. } => {
+                assert_eq!(
+                    radii.map(|r| r.top_left),
+                    Some((50.0, 50.0)),
+                    "rounded clip radii"
+                );
+            }
+            _ => unreachable!(),
+        }
     }
 }

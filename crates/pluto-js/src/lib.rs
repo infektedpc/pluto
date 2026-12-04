@@ -63,8 +63,8 @@ pub use observers::{
     ResizeObserverRegistry, ResizeStepOutcome,
 };
 pub use host::{
-    CanvasCall, CanvasGradientKindSpec, CanvasGradientSpec, CanvasImageData, CanvasOutcome,
-    CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry,
+    BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasGradientSpec, CanvasImageData,
+    CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry,
 };
 pub use realm::{DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SCRIPT_BUDGET, RealmConfig, TabRealm};
 pub use tab::{TabJs, TurnOutcome};

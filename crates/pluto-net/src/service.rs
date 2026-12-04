@@ -1826,18 +1826,27 @@ async fn serve_cached(
 /// own search pages only; every other host keeps `Pluto/0.1.0`.
 /// Host-scoped, never global. The Chrome string is the exact one
 /// the probe used, so the modern payload it returns is the one
-/// proven, not assumed. (`navigator.userAgent` in JS still
-/// reports `Pluto/0.1.0` everywhere — a deliberate split for
-/// now; if Google's JS gates on it, that is the next step.)
-fn user_agent_for(url: &Uri) -> &'static str {
-    let is_google = url
-        .host()
+/// proven, not assumed. (Record 101 closed the JS side too:
+/// `navigator.userAgent` now reports the same per-origin string
+/// through `user_agent_for_url`, so wire and script agree.)
+/// Record 101: the UA decision as a string function, so the JS
+/// side (`navigator.userAgent` in pluto-js) can ask the same
+/// question the wire asks — one decision, two readers, no drift.
+/// An unparseable URL is not Google: it gets `Pluto/0.1.0`.
+pub fn user_agent_for_url(url: &str) -> &'static str {
+    let is_google = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
         .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"));
     if is_google {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     } else {
         "Pluto/0.1.0"
     }
+}
+
+fn user_agent_for(url: &Uri) -> &'static str {
+    user_agent_for_url(&url.to_string())
 }
 
 fn build_request(
@@ -2074,6 +2083,27 @@ mod tests {
         ] {
             let uri = other.parse::<Uri>().unwrap();
             assert_eq!(user_agent_for(&uri), "Pluto/0.1.0", "{other}");
+        }
+    }
+
+    /// Record 101: the string form answers the same question, so
+    /// `navigator.userAgent` and the wire agree. Unparseable input
+    /// is not Google.
+    #[test]
+    fn record101_user_agent_for_url_matches_wire() {
+        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        assert_eq!(user_agent_for_url("https://www.google.com/"), chrome);
+        assert_eq!(user_agent_for_url("https://google.com/search?q=x"), chrome);
+        assert_eq!(user_agent_for_url("https://maps.google.com/"), chrome);
+        for other in [
+            "https://example.com/",
+            "https://www.wikipedia.org/",
+            "https://google.com.evil.com/",
+            "https://notgoogle.com/",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(user_agent_for_url(other), "Pluto/0.1.0", "{other}");
         }
     }
 
