@@ -251,46 +251,12 @@ impl Primitive for WebPrimitive {
         // Load, don't clear: the target is the whole window texture and the
         // shell chrome (nav bar, divider) lives in it too. The page
         // background gets painted as a quad covering `self.bounds`.
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("pluto_web_viewport_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                // wgpu 28 added these fields; neither applies here
-                // (2D view, no multiview).
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        // The shader maps page coords into the *widget* (the uniform
-        // carries the widget's size), but a render pass covers the whole
-        // window texture by default. Without this, page (0,0) lands at
-        // the window's top-left — under the header, nav bar and status —
-        // and the top of every page is clipped away by the scissor
-        // below. Point the viewport at the widget's region so NDC maps
-        // to the widget, not the window.
-        pass.set_viewport(
-            clip_bounds.x as f32,
-            clip_bounds.y as f32,
-            clip_bounds.width as f32,
-            clip_bounds.height as f32,
-            0.0,
-            1.0,
-        );
-        pass.set_scissor_rect(
-            clip_bounds.x,
-            clip_bounds.y,
-            clip_bounds.width,
-            clip_bounds.height,
-        );
+        // Record 115: the renderer owns the passes now (it takes the
+        // encoder + target) — the backdrop path ends the page pass
+        // mid-frame for its capture + blur + composite, which an
+        // already-begun pass cannot do. Without `backdrop-filter`
+        // the frame is still one pass into this target, Load, with
+        // the viewport + scissor below as its outer bound.
         // The widget rect (physical px) and the physical-per-layout-px
         // scale: per-run scissors are page-space rects, converted
         // inside `render` — `bounds.width` is the widget's layout
@@ -301,7 +267,8 @@ impl Primitive for WebPrimitive {
             1.0
         };
         pipeline.renderer.render(
-            &mut pass,
+            encoder,
+            target,
             (
                 clip_bounds.x,
                 clip_bounds.y,

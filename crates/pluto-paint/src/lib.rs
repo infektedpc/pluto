@@ -22,8 +22,8 @@
 //! (emoji) yet.
 
 use pluto_css::{
-    Affine, BorderStyle, GradientKind, MAX_BOX_SHADOW_BLUR, ResolvedClipShape, ResolvedCorners,
-    ResolvedShadow,
+    Affine, BorderStyle, CssLength, FilterFunction, GradientKind, MAX_BOX_SHADOW_BLUR,
+    ResolvedClipShape, ResolvedCorners, ResolvedShadow,
 };
 use pluto_html::Dom;
 use pluto_layout::{
@@ -274,6 +274,26 @@ pub enum DisplayItem {
         height: f32,
         color: [f32; 4],
     },
+    /// A `backdrop-filter` (Record 115): the element's border box
+    /// plus the filter functions to apply to everything painted
+    /// behind it (in paint order). The builder emits this BEFORE
+    /// the element's own outer box-shadows and background, so the
+    /// capture the renderer takes at this item holds exactly the
+    /// backdrop — the element's own shadow and background paint
+    /// over the filtered result, never into it. `radii` is the
+    /// box's `border-radius` (None = square corners); the blur
+    /// lengths are already resolved to px at build time. `filters`
+    /// is never empty — `none` emits no item. Appended last, so
+    /// the earlier postcard discriminants never move — the wire
+    /// bump is `PROTOCOL_VERSION` 22→23.
+    BackdropFilter {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radii: Option<ResolvedCorners>,
+        filters: Vec<FilterFunction>,
+    },
 }
 
 /// The DevTools inspector's highlight colour (Stage 18, M9
@@ -362,6 +382,13 @@ impl DisplayItem {
                 ..
             }
             | DisplayItem::Border {
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | DisplayItem::BackdropFilter {
                 x,
                 y,
                 width,
@@ -931,6 +958,45 @@ impl DisplayList {
                 }
                 DisplayItem::PopOpacity => {}
                 DisplayItem::PushFixed | DisplayItem::PopFixed => {}
+                DisplayItem::BackdropFilter {
+                    x,
+                    y,
+                    width,
+                    height,
+                    filters,
+                    ..
+                } => {
+                    // Record 115: the rect validates like any
+                    // other box rect; the filter values must be
+                    // finite, and a blur radius non-negative
+                    // (the parse rejects negatives, so this is a
+                    // malformed-list guard, not a normal path).
+                    // A non-px blur length is a caller bug — the
+                    // builder resolves lengths before emitting.
+                    check_coord(*x)?;
+                    check_coord(*y)?;
+                    check_size(*width)?;
+                    check_size(*height)?;
+                    for f in filters {
+                        let (v, is_blur) = match f {
+                            FilterFunction::Blur(l) => match l {
+                                CssLength::Px(v) => (*v, true),
+                                _ => return Err(ValidationError::BadSize(f32::NAN)),
+                            },
+                            FilterFunction::Brightness(v)
+                            | FilterFunction::Contrast(v)
+                            | FilterFunction::Grayscale(v)
+                            | FilterFunction::HueRotate(v)
+                            | FilterFunction::Invert(v)
+                            | FilterFunction::Opacity(v)
+                            | FilterFunction::Saturate(v)
+                            | FilterFunction::Sepia(v) => (*v, false),
+                        };
+                        if !v.is_finite() || (is_blur && v < 0.0) {
+                            return Err(ValidationError::BadSize(v));
+                        }
+                    }
+                }
                 DisplayItem::VectorPath { vertices, bounds } => {
                     check_coord(bounds[0])?;
                     check_coord(bounds[1])?;
@@ -1332,6 +1398,44 @@ impl DisplayList {
             // again would draw a second shadow around the text
             // run's rect. A leaf paints only its glyphs.
             if !hidden && bx.dom.is_some() {
+                // Record 115: `backdrop-filter` — emitted BEFORE
+                // the outer box-shadows and the background, so the
+                // renderer's capture at this item holds exactly the
+                // backdrop (everything in paint order behind the
+                // element); the element's own shadow and background
+                // paint over the filtered result, never into it.
+                // Blur lengths resolve to px here — the renderer
+                // has no font/viewport context to resolve them.
+                if !bx.style.backdrop_filter.is_empty() {
+                    let filters: Vec<FilterFunction> = bx
+                        .style
+                        .backdrop_filter
+                        .iter()
+                        .map(|f| match f {
+                            FilterFunction::Blur(l) => FilterFunction::Blur(
+                                CssLength::Px(l.resolve_px(
+                                    bx.style.font_size,
+                                    layout.root_font_size,
+                                    layout.viewport,
+                                    0.0,
+                                )),
+                            ),
+                            other => other.clone(),
+                        })
+                        .collect();
+                    list.0.push(DisplayItem::BackdropFilter {
+                        x: bx.x,
+                        y: bx.y,
+                        width: bx.width,
+                        height: bx.height,
+                        radii: if bx.radii.is_zero() {
+                            None
+                        } else {
+                            Some(bx.radii)
+                        },
+                        filters,
+                    });
+                }
                 // Box-shadows, resolved once per box: outer layers before
                 // the background (they paint behind the box), inset
                 // layers after it (above the background, below the
@@ -2801,6 +2905,75 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn record115_backdrop_filter_emits_before_background() {
+        // Record 115: a `backdrop-filter` box emits one
+        // `BackdropFilter` item for its border box, BEFORE its
+        // own background — the renderer's capture at that item
+        // is exactly the backdrop. The blur length is resolved
+        // to px at build time; `none` emits no item.
+        let dom = parse_html(
+            r#"<div class="card">hello</div><div class="plain">hi</div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .card { width: 100px; height: 50px; background-color: #ffffff; backdrop-filter: blur(5px) brightness(1.2); border-radius: 8px; } \
+             .plain { width: 100px; height: 50px; background-color: #ffffff; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let list = DisplayList::build(&tree);
+        let bd_pos = list
+            .0
+            .iter()
+            .position(|i| matches!(i, DisplayItem::BackdropFilter { .. }))
+            .expect("one BackdropFilter item");
+        match &list.0[bd_pos] {
+            DisplayItem::BackdropFilter {
+                x,
+                y,
+                width,
+                height,
+                radii,
+                filters,
+            } => {
+                assert_eq!((*x, *y, *width, *height), (0.0, 0.0, 100.0, 50.0));
+                assert!(radii.is_some(), "the 8px radius rides the item");
+                assert_eq!(
+                    *filters,
+                    vec![
+                        FilterFunction::Blur(CssLength::Px(5.0)),
+                        FilterFunction::Brightness(1.2),
+                    ],
+                    "blur resolved to px, order kept"
+                );
+            }
+            other => panic!("expected BackdropFilter, got {other:?}"),
+        }
+        // The card's own background (a `RoundedRect` — it has an
+        // 8px radius) comes after the backdrop item — the capture
+        // never holds the element itself. (The plain div's
+        // background paints before the card's items in list
+        // order: the card is a stacking context, so its subtree
+        // paints in the auto/0 step, after plain blocks — that
+        // is the record-115 predicate working, not a bug.)
+        let bg_pos = list
+            .0
+            .iter()
+            .position(|i| {
+                matches!(i, DisplayItem::RoundedRect { width: 100.0, height: 50.0, .. })
+            })
+            .expect("card background");
+        assert!(bd_pos < bg_pos, "backdrop item precedes the background");
+        assert_eq!(
+            list.0
+                .iter()
+                .filter(|i| matches!(i, DisplayItem::BackdropFilter { .. }))
+                .count(),
+            1,
+            "the plain div emits no backdrop item"
+        );
     }
 
     #[test]

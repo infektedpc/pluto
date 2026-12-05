@@ -12330,10 +12330,11 @@ mod tests {
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
         assert!(version.output.contains("0.1.0"));
-        // The IPC protocol version (Record 113 bumped it 21 ->
-        // 22: `PushClip` gained a `shape` for the clip-path
-        // basic shapes).
-        assert!(version.output.contains("22"));
+        // The IPC protocol version (Record 115 bumped it 22 ->
+        // 23: `DisplayItem` gained the `BackdropFilter`
+        // variant, appended last so existing postcard
+        // discriminants never move).
+        assert!(version.output.contains("23"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

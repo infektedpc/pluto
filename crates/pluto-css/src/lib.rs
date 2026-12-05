@@ -280,7 +280,9 @@ pub enum HueMethod {
 /// is deliberately NOT modelled — it needs shadow geometry the
 /// filter pipeline has no use for yet, so a value containing it
 /// fails the parse and falls back to `Raw`.
-#[derive(Debug, Clone, PartialEq)]
+/// Record 115: serialisable — the variant rides
+/// [`DisplayItem::BackdropFilter`] across the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FilterFunction {
     /// `blur(<length>)` — the radius; negative is invalid.
     Blur(CssLength),

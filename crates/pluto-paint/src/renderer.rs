@@ -66,7 +66,7 @@ use crate::{
 };
 use pluto_css::Affine;
 use cosmic_text::{FontSystem, SwashCache, SwashContent};
-use pluto_css::{ResolvedClipShape, ResolvedCorners};
+use pluto_css::{FilterFunction, ResolvedClipShape, ResolvedCorners};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
@@ -102,7 +102,7 @@ struct ClipSlot {
     point_count: u32,
     even_odd: u32,
     _pad: u32,
-    points: array<vec2<f32>, 32>,
+    points: array<vec4<f32>, 32>,
 }
 
 struct ClipUniform {
@@ -136,7 +136,7 @@ fn rounded_box_sdf(p: vec2<f32>, half: vec2<f32>, rtl: vec2<f32>, rtr: vec2<f32>
 // magnitude is the distance to the nearest edge, so the 1px AA
 // band lands on the boundary. A polygon under 3 points encloses
 // no area, so every point is outside.
-fn polygon_sdf(p: vec2<f32>, points: array<vec2<f32>, 32>, count: u32, even_odd: u32) -> f32 {
+fn polygon_sdf(p: vec2<f32>, points: array<vec4<f32>, 32>, count: u32, even_odd: u32) -> f32 {
     if (count < 3u) {
         return 1e9;
     }
@@ -145,8 +145,8 @@ fn polygon_sdf(p: vec2<f32>, points: array<vec2<f32>, 32>, count: u32, even_odd:
     var min_d = 1e9;
     for (var i = 0u; i < 32u; i++) {
         if (i >= count) { break; }
-        let a = points[i];
-        let b = points[(i + 1u) % count];
+        let a = points[i].xy;
+        let b = points[(i + 1u) % count].xy;
         let ab = b - a;
         let denom = dot(ab, ab);
         let t = clamp(dot(p - a, ab) / max(denom, 1e-12), 0.0, 1.0);
@@ -714,6 +714,197 @@ fn shadow_fs(in: ShadowOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Backdrop blur (Record 115): one pass of a separable 1-D
+/// Gaussian over a texture, driven by a fullscreen triangle
+/// (no vertex buffer). `direction` picks the axis; `sigma` is
+/// the blur radius in texels (per MDN the `blur()` radius IS
+/// the Gaussian's standard deviation); the kernel covers ±3σ,
+/// clamped to 32 taps each side by the CPU (`taps`), with the
+/// weights renormalised over the truncated window in-shader.
+/// The sampler clamps at the edges, so the blur at the
+/// element's border blends with the backdrop just outside it —
+/// exactly the spec behaviour (the blur sees the whole
+/// backdrop, the composite clips to the border box). Two passes
+/// (horizontal then vertical) make the 2-D blur.
+const BLUR_WGSL_BODY: &str = r#"
+@group(0) @binding(0)
+var src_tex: texture_2d<f32>;
+@group(0) @binding(1)
+var src_sampler: sampler;
+
+struct BlurParams {
+    direction: vec2<f32>,
+    texel: vec2<f32>,
+    sigma: f32,
+    taps: u32,
+}
+
+@group(0) @binding(2)
+var<uniform> blur: BlurParams;
+
+struct BlurOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn blur_vs(@builtin(vertex_index) idx: u32) -> BlurOut {
+    var out: BlurOut;
+    let xy = vec2<f32>(f32(idx & 1u) * 4.0 - 1.0, f32(idx >> 1u) * 4.0 - 1.0);
+    out.pos = vec4<f32>(xy, 0.0, 1.0);
+    out.uv = vec2<f32>(xy.x * 0.5 + 0.5, 0.5 - xy.y * 0.5);
+    return out;
+}
+
+@fragment
+fn blur_fs(in: BlurOut) -> @location(0) vec4<f32> {
+    let two_sigma2 = 2.0 * blur.sigma * blur.sigma;
+    var sum = textureSample(src_tex, src_sampler, in.uv);
+    var wsum = 1.0;
+    for (var i = 1u; i <= 32u; i++) {
+        if (i > blur.taps) { break; }
+        let fi = f32(i);
+        let w = exp(-fi * fi / two_sigma2);
+        let off = blur.direction * blur.texel * fi;
+        sum += textureSample(src_tex, src_sampler, in.uv + off) * w;
+        sum += textureSample(src_tex, src_sampler, in.uv - off) * w;
+        wsum += 2.0 * w;
+    }
+    return sum / wsum;
+}
+"#;
+
+/// Backdrop composite (Record 115): draws the (blurred)
+/// backdrop back into the page texture, clipped to the
+/// element's border box with its `border-radius`, then applies
+/// the colour filter ops in author order. A fullscreen
+/// triangle; `pos` is in page-texture pixels, converted to
+/// page coordinates with the shared viewport/scroll uniform
+/// (group 0, the same layout as the rect pipeline). The colour
+/// math is the CSS filter-effects set, on the stored channel
+/// values: brightness scales, contrast pivots on 0.5,
+/// grayscale/saturate mix toward/away from luma, hue-rotate
+/// and sepia are the spec matrices, invert mixes toward
+/// `1 - rgb`, opacity scales alpha. `op_count` caps at 8 — a
+/// longer list is truncated at the tail by the CPU.
+const COMPOSITE_WGSL_BODY: &str = r#"
+@group(0) @binding(1)
+var<uniform> clip: ClipUniform;
+
+struct Uniforms {
+    viewport: vec2<f32>,
+    scroll: vec2<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> uniforms: Uniforms;
+
+@group(1) @binding(0)
+var src_tex: texture_2d<f32>;
+@group(1) @binding(1)
+var src_sampler: sampler;
+
+struct CompositeParams {
+    rect: vec4<f32>,
+    radii_a: vec4<f32>,
+    radii_b: vec4<f32>,
+    tex_size: vec2<f32>,
+    op_count: u32,
+    _pad: u32,
+    // `vec4` (kind in `.x`, value in `.y`) — a `vec2` array
+    // has stride 8, which Naga rejects in a uniform (same
+    // rule as the clip `points` array above).
+    ops: array<vec4<f32>, 8>,
+}
+
+@group(1) @binding(2)
+var<uniform> composite: CompositeParams;
+
+struct CompositeOut {
+    @builtin(position) pos: vec4<f32>,
+}
+
+@vertex
+fn composite_vs(@builtin(vertex_index) idx: u32) -> CompositeOut {
+    var out: CompositeOut;
+    let xy = vec2<f32>(f32(idx & 1u) * 4.0 - 1.0, f32(idx >> 1u) * 4.0 - 1.0);
+    out.pos = vec4<f32>(xy, 0.0, 1.0);
+    return out;
+}
+
+// One colour op: kind 0 brightness, 1 contrast, 2 grayscale,
+// 3 hue-rotate (degrees), 4 invert, 5 opacity, 6 saturate,
+// 7 sepia. The matrices are the filter-effects spec's.
+fn filter_op(c: vec4<f32>, kind: u32, value: f32) -> vec4<f32> {
+    let luma = dot(c.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    if (kind == 0u) {
+        return vec4<f32>(c.rgb * value, c.a);
+    }
+    if (kind == 1u) {
+        return vec4<f32>((c.rgb - vec3<f32>(0.5)) * value + vec3<f32>(0.5), c.a);
+    }
+    if (kind == 2u) {
+        return vec4<f32>(mix(c.rgb, vec3<f32>(luma), value), c.a);
+    }
+    if (kind == 3u) {
+        let rad = value * 0.0174532925;
+        let co = cos(rad);
+        let si = sin(rad);
+        let m = mat3x3<f32>(
+            vec3<f32>(0.213 + 0.787 * co - 0.213 * si, 0.213 - 0.213 * co + 0.143 * si, 0.213 - 0.213 * co - 0.787 * si),
+            vec3<f32>(0.715 - 0.715 * co - 0.715 * si, 0.715 + 0.285 * co + 0.140 * si, 0.715 - 0.715 * co + 0.715 * si),
+            vec3<f32>(0.072 - 0.072 * co + 0.928 * si, 0.072 - 0.072 * co - 0.283 * si, 0.072 + 0.928 * co + 0.072 * si),
+        );
+        return vec4<f32>(m * c.rgb, c.a);
+    }
+    if (kind == 4u) {
+        return vec4<f32>(mix(c.rgb, vec3<f32>(1.0) - c.rgb, value), c.a);
+    }
+    if (kind == 5u) {
+        return vec4<f32>(c.rgb, c.a * value);
+    }
+    if (kind == 6u) {
+        return vec4<f32>(mix(vec3<f32>(luma), c.rgb, value), c.a);
+    }
+    // Sepia (kind 7, and the fallback for an unknown kind,
+    // which the CPU never emits).
+    let m = mat3x3<f32>(
+        vec3<f32>(0.393, 0.349, 0.272),
+        vec3<f32>(0.769, 0.686, 0.534),
+        vec3<f32>(0.189, 0.168, 0.131),
+    );
+    return vec4<f32>(mix(c.rgb, m * c.rgb, value), c.a);
+}
+
+@fragment
+fn composite_fs(in: CompositeOut) -> @location(0) vec4<f32> {
+    // Page-texture pixels -> page coordinates: the texture is
+    // exactly the widget, so the scale is its width over the
+    // layout viewport width.
+    let scale = composite.tex_size.x / uniforms.viewport.x;
+    let page = in.pos.xy / scale + uniforms.scroll;
+    if (page.x < composite.rect.x || page.y < composite.rect.y ||
+        page.x >= composite.rect.x + composite.rect.z ||
+        page.y >= composite.rect.y + composite.rect.w) {
+        discard;
+    }
+    let half = composite.rect.zw * 0.5;
+    let center = composite.rect.xy + half;
+    let d = rounded_box_sdf(page - center, half, composite.radii_a.xy, composite.radii_a.zw, composite.radii_b.xy, composite.radii_b.zw);
+    var cov = 1.0 - smoothstep(-0.5, 0.5, d);
+    cov = cov * clip_coverage(page);
+    if (cov <= 0.0) { discard; }
+    let uv = in.pos.xy / composite.tex_size;
+    var color = textureSample(src_tex, src_sampler, uv);
+    for (var i = 0u; i < 8u; i++) {
+        if (i >= composite.op_count) { break; }
+        let op = composite.ops[i];
+        color = filter_op(color, u32(op.x), op.y);
+    }
+    return vec4<f32>(color.rgb, color.a * cov);
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct RectVertex {
@@ -794,6 +985,205 @@ struct ShadowVertex {
     params: [f32; 2],
 }
 
+/// The largest blur the shader loop covers in one pass (Record
+/// 115): 32 taps each side. [`backdrop_blur_params`] clamps the
+/// tap count here; a wider blur still blurs, just with its
+/// Gaussian truncated (the weights renormalise in-shader, so the
+/// result stays a smooth blur — only narrower than spec).
+const BACKDROP_BLUR_MAX_TAPS: u32 = 32;
+
+/// The most colour ops one composite uniform carries (Record
+/// 115): a longer list is truncated at the tail — pathological
+/// in practice (Facebook's sampled lists are a single function).
+const BACKDROP_MAX_OPS: usize = 8;
+
+/// The blur radius (px) → (σ, taps): per MDN the `blur()`
+/// radius IS the Gaussian's standard deviation; the kernel
+/// covers ±3σ, clamped to [`BACKDROP_BLUR_MAX_TAPS`] taps each
+/// side. Pure — unit-tested below.
+fn backdrop_blur_params(radius_px: f32) -> (f32, u32) {
+    let sigma = radius_px.max(0.0);
+    let taps = (sigma * 3.0).ceil() as u32;
+    (sigma, taps.min(BACKDROP_BLUR_MAX_TAPS))
+}
+
+/// Split a filter list into its blur and its colour ops
+/// (Record 115): the blur radius composes as one Gaussian
+/// (σ = √(Σσ²) — Gaussians convolve), and the colour ops keep
+/// author order as `(kind, value)` pairs for the composite
+/// uniform. The split is exact because every colour op is an
+/// affine map on the channel values, so it commutes with the
+/// blur (and the page texture the blur reads is opaque — the
+/// canvas fill covers the viewport — so alpha plays no part).
+/// Kinds: 0 brightness, 1 contrast, 2 grayscale, 3 hue-rotate
+/// (degrees), 4 invert, 5 opacity, 6 saturate, 7 sepia. Pure —
+/// unit-tested below.
+fn backdrop_split_filters(filters: &[FilterFunction]) -> (f32, Vec<[f32; 2]>) {
+    let mut sigma_sq = 0.0f32;
+    let mut ops: Vec<[f32; 2]> = Vec::new();
+    for f in filters {
+        let (kind, value) = match f {
+            FilterFunction::Blur(l) => {
+                // The builder resolved the length to px already;
+                // a non-px length here means a caller bug — treat
+                // it as 0 rather than guessing a unit.
+                let r = match l {
+                    pluto_css::CssLength::Px(v) => *v,
+                    _ => 0.0,
+                };
+                sigma_sq += r.max(0.0) * r.max(0.0);
+                continue;
+            }
+            FilterFunction::Brightness(v) => (0.0, *v),
+            FilterFunction::Contrast(v) => (1.0, *v),
+            FilterFunction::Grayscale(v) => (2.0, *v),
+            FilterFunction::HueRotate(v) => (3.0, *v),
+            FilterFunction::Invert(v) => (4.0, *v),
+            FilterFunction::Opacity(v) => (5.0, *v),
+            FilterFunction::Saturate(v) => (6.0, *v),
+            FilterFunction::Sepia(v) => (7.0, *v),
+        };
+        if ops.len() < BACKDROP_MAX_OPS {
+            ops.push([kind, value]);
+        }
+    }
+    (sigma_sq.sqrt(), ops)
+}
+
+/// The blur uniform, field for field with `BlurParams` in
+/// [`BLUR_WGSL_BODY`]: 24 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct BlurParams {
+    direction: [f32; 2],
+    texel: [f32; 2],
+    sigma: f32,
+    taps: u32,
+}
+
+/// The composite uniform, field for field with
+/// `CompositeParams` in [`COMPOSITE_WGSL_BODY`]: 192 bytes.
+/// `ops` is `(kind, value)` pairs — see
+/// [`backdrop_split_filters`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct CompositeParams {
+    rect: [f32; 4],
+    radii_a: [f32; 4],
+    radii_b: [f32; 4],
+    tex_size: [f32; 2],
+    op_count: u32,
+    _pad: u32,
+    ops: [[f32; 4]; BACKDROP_MAX_OPS],
+}
+
+/// One `DisplayItem::BackdropFilter` after `prepare` (Record
+/// 115): the run index it splits at — every run before it is
+/// the element's backdrop — the element's border box in page
+/// coordinates (already through the box's page transform), its
+/// radii, the filter list, and the clip + scissor active at
+/// the item.
+struct BackdropRun {
+    run_index: usize,
+    rect: [f32; 4],
+    radii: Option<ResolvedCorners>,
+    filters: Vec<FilterFunction>,
+    clip: usize,
+    scissor: Option<[f32; 4]>,
+}
+
+/// The cached backdrop targets (Record 115): widget-sized
+/// textures, recreated when the widget size changes. The page
+/// texture holds the segmented frame; the two temps ping-pong
+/// the separable blur. `Rgba8Unorm` (not sRGB): the values the
+/// rect shader writes land here unchanged, and the blit copies
+/// them to the swapchain target — the same numbers the direct
+/// path would have written there. The `Texture` fields are the
+/// ownership — only the views are read — so the dead-code lint
+/// is silenced on the struct, deliberately.
+#[allow(dead_code)]
+struct BackdropState {
+    width: u32,
+    height: u32,
+    page_texture: wgpu::Texture,
+    page_view: wgpu::TextureView,
+    page_bind_group: wgpu::BindGroup,
+    temp_a: wgpu::Texture,
+    temp_a_view: wgpu::TextureView,
+    temp_b: wgpu::Texture,
+    temp_b_view: wgpu::TextureView,
+}
+
+impl BackdropState {
+    fn new(
+        device: &wgpu::Device,
+        sampler: &wgpu::Sampler,
+        atlas_layout: &wgpu::BindGroupLayout,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let mk = |label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                // COPY_SRC/COPY_DST: the no-blur composite
+                // samples a copy of the page texture (see
+                // `apply_backdrop` — sampling the page texture
+                // while writing it is a same-pass conflict).
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let page_texture = mk("pluto backdrop page texture");
+        let page_view = page_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // The blit bind group: the page texture through the
+        // atlas (texture + sampler) layout the image pipeline
+        // already uses — NOT the backdrop layout, which carries
+        // a third (uniform) binding the image pipeline does not
+        // declare.
+        let page_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pluto backdrop page bind group"),
+            layout: atlas_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&page_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        let temp_a = mk("pluto backdrop blur temp A");
+        let temp_a_view = temp_a.create_view(&wgpu::TextureViewDescriptor::default());
+        let temp_b = mk("pluto backdrop blur temp B");
+        let temp_b_view = temp_b.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            width,
+            height,
+            page_texture,
+            page_view,
+            page_bind_group,
+            temp_a,
+            temp_a_view,
+            temp_b,
+            temp_b_view,
+        }
+    }
+}
+
 /// One clip slot in the clip uniform: the clip rect plus the four
 /// corner radii as two `vec4`s (`(tl.rx, tl.ry, tr.rx, tr.ry)` and
 /// `(br.rx, br.ry, bl.rx, bl.ry)`), then the record-113 shape
@@ -813,7 +1203,15 @@ struct ClipSlotData {
     point_count: u32,
     even_odd: u32,
     _pad: u32,
-    points: [[f32; 2]; MAX_CLIP_POLYGON_POINTS],
+    // Record 115 fix (pre-existing record-113 breakage): the
+    // points ride as `vec4` (`.xy` used, `.zw` zero) — Naga
+    // rejects `array<vec2<f32>, 32>` in a uniform buffer
+    // ("array stride 8 is not a multiple of the required
+    // alignment 16"), which made EVERY `CLIP_WGSL` shader
+    // module fail validation, so `PaintRenderer::new` built no
+    // pipelines at all. `ClipTest` keeps `vec2` points (pure
+    // geometry); the widening happens in `clip_uniform_data`.
+    points: [[f32; 4]; MAX_CLIP_POLYGON_POINTS],
 }
 
 #[repr(C)]
@@ -838,7 +1236,7 @@ impl ClipUniformData {
                 point_count: 0,
                 even_odd: 0,
                 _pad: 0,
-                points: [[0.0; 2]; MAX_CLIP_POLYGON_POINTS],
+                points: [[0.0; 4]; MAX_CLIP_POLYGON_POINTS],
             }; 2],
         }
     }
@@ -854,9 +1252,11 @@ const CLIP_KIND_ELLIPSE: u32 = 2;
 /// The most polygon vertices one clip slot carries (record
 /// 113): a bigger polygon falls back to its bounding-rect clip
 /// (the rect is still exact for culling; the per-pixel test just
-/// does not run). 32 points × 2 slots fits the uniform at 656
-/// bytes. This must match the `array<vec2<f32>, 32>` in
-/// `CLIP_WGSL` and the `points` array below, field for field.
+/// does not run). 32 points × 2 slots fits the uniform at 1168
+/// bytes (record 115: the points widened `vec2` → `vec4` for
+/// the uniform stride rule — see `ClipSlotData`). This must
+/// match the `array<vec4<f32>, 32>` in `CLIP_WGSL` and the
+/// `points` array below, field for field.
 pub const MAX_CLIP_POLYGON_POINTS: usize = 32;
 
 /// One clip-stack entry while walking the display list: a pushed
@@ -1518,21 +1918,29 @@ fn clip_uniform_data(tests: &[ClipTest]) -> ClipUniformData {
                 point_count: 0,
                 even_odd: 0,
                 _pad: 0,
-                points: [[0.0; 2]; MAX_CLIP_POLYGON_POINTS],
+                points: [[0.0; 4]; MAX_CLIP_POLYGON_POINTS],
             },
             ClipTest::Polygon {
                 points,
                 count,
                 even_odd,
-            } => ClipSlotData {
-                rect: [0.0; 4],
-                radii_a: [0.0; 4],
-                radii_b: [0.0; 4],
-                kind: CLIP_KIND_POLYGON,
-                point_count: *count as u32,
-                even_odd: *even_odd as u32,
-                _pad: 0,
-                points: **points,
+            } => {
+                // Widen `vec2` points to `vec4` (`.zw` zero) —
+                // the uniform stride rule (see `ClipSlotData`).
+                let mut widened = [[0.0f32; 4]; MAX_CLIP_POLYGON_POINTS];
+                for (i, p) in points.iter().enumerate() {
+                    widened[i] = [p[0], p[1], 0.0, 0.0];
+                }
+                ClipSlotData {
+                    rect: [0.0; 4],
+                    radii_a: [0.0; 4],
+                    radii_b: [0.0; 4],
+                    kind: CLIP_KIND_POLYGON,
+                    point_count: *count as u32,
+                    even_odd: *even_odd as u32,
+                    _pad: 0,
+                    points: widened,
+                }
             },
             ClipTest::Ellipse { cx, cy, rx, ry } => ClipSlotData {
                 rect: [*cx, *cy, *rx, *ry],
@@ -1542,7 +1950,7 @@ fn clip_uniform_data(tests: &[ClipTest]) -> ClipUniformData {
                 point_count: 0,
                 even_odd: 0,
                 _pad: 0,
-                points: [[0.0; 2]; MAX_CLIP_POLYGON_POINTS],
+                points: [[0.0; 4]; MAX_CLIP_POLYGON_POINTS],
             },
         };
     }
@@ -1612,6 +2020,19 @@ fn bounds_visible(bounds: [f32; 4], clip: Option<[f32; 4]>, visible: [f32; 4]) -
 /// kind, clip, and scissor, contiguous in the same buffer), or
 /// start a new run. Image runs never merge: each carries its own
 /// texture bind group.
+/// Append `count` vertices of `kind` to the run list, merging
+/// into the last run when it is the same kind/clip/scissor and the
+/// vertices are contiguous — UNLESS `merge_barrier` is set, in
+/// which case a fresh run is always pushed and the barrier is
+/// consumed. Record 115 sets the barrier at every backdrop item:
+/// without it the first draw after the item would merge into
+/// the run before the split, and the backdrop capture would
+/// swallow content that paints after the element (the
+/// negative-`z-index` child probe caught this — the child
+/// blurred into the backdrop instead of painting over it).
+#[allow(clippy::too_many_arguments)] // one arg per run field; the
+// barrier (record 115) is the 8th — a struct would churn 8 call
+// sites for no readability gain.
 fn extend_run(
     runs: &mut Vec<DrawRun>,
     kind: RunKind,
@@ -1620,11 +2041,14 @@ fn extend_run(
     first_vertex: u32,
     count: u32,
     image_bind_group: Option<wgpu::BindGroup>,
+    merge_barrier: &mut bool,
 ) {
     if count == 0 {
         return;
     }
-    if let Some(last) = runs.last_mut()
+    let barrier = std::mem::replace(merge_barrier, false);
+    if !barrier
+        && let Some(last) = runs.last_mut()
         && last.kind == kind
         && last.clip == clip
         && last.scissor == scissor
@@ -2669,6 +3093,26 @@ pub struct PaintRenderer {
     /// Border pipeline (Google hunt 2026-11-28): the fragment
     /// draws outer rounded-rect coverage minus inner coverage.
     border_pipeline: wgpu::RenderPipeline,
+    /// The device this renderer was built on (Record 115):
+    /// `render` is `&self`, so the backdrop targets it creates
+    /// lazily are built from this clone.
+    device: wgpu::Device,
+    /// The blur pipeline (Record 115): one bind group (source
+    /// texture + sampler + blur params), fullscreen-triangle
+    /// vertex shader, separable 1-D Gaussian fragment.
+    blur_pipeline: wgpu::RenderPipeline,
+    /// The composite pipeline (Record 115): group 0 is the
+    /// shared uniform + clip layout, group 1 the backdrop
+    /// texture + sampler + composite params; the fragment
+    /// samples the (blurred) backdrop, applies the colour-op
+    /// chain, and discards outside the element's (rounded)
+    /// border box.
+    composite_pipeline: wgpu::RenderPipeline,
+    /// The texture/sampler/uniform layout shared by the blur
+    /// pipeline (group 0) and the composite pipeline (group 1).
+    /// Two groups at most everywhere, like the rest: the
+    /// Haswell 2-group cap still holds.
+    backdrop_tex_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
     /// The shared group-0 layout (binding 0: viewport/scroll
     /// uniform, vertex; binding 1: clip uniform, fragment): one
@@ -2709,6 +3153,26 @@ pub struct PaintRenderer {
     /// The ordered draw runs of the last `prepare`, in list
     /// (paint) order. `render` walks these and nothing else.
     runs: Vec<DrawRun>,
+    /// The backdrop items of the last `prepare`, in list order
+    /// (Record 115): each splits the run list at `run_index` —
+    /// every run before it is the element's backdrop. Empty on
+    /// lists without `backdrop-filter` (the common case: `render`
+    /// then takes the single-pass path, identical to before
+    /// Record 115).
+    backdrops: Vec<BackdropRun>,
+    /// The blit quad for the backdrop path (Record 115): six
+    /// `ImageVertex`es covering the visible page region, built
+    /// in `prepare` (it knows scroll + viewport) and drawn by
+    /// the image pipeline in `render` to copy the page texture
+    /// to the swapchain target. `None` on lists without
+    /// backdrops.
+    blit_buffer: Option<wgpu::Buffer>,
+    /// The lazily-created backdrop targets (Record 115): the
+    /// page texture the segmented frame renders into, two blur
+    /// temps, and their bind groups. `Mutex` because `render`
+    /// is `&self`; the textures are recreated when the widget
+    /// size changes.
+    backdrop_state: std::sync::Mutex<Option<BackdropState>>,
     /// Clip bind groups built by the last `prepare`, indexed by
     /// `DrawRun::clip`. Rebuilt every frame (a handful at most);
     /// the buffers are small (656 bytes each).
@@ -2780,13 +3244,19 @@ impl PaintRenderer {
         // at two groups or fewer. Group 0 is built per clip in
         // `prepare` (uniform buffer + clip buffer); there is no
         // single uniform bind group anymore.
+        // Record 115: binding 0 is visible to the fragment stage
+        // too — the backdrop composite shader reads the viewport
+        // + scroll there to turn its framebuffer position back
+        // into page coordinates. The other shaders only read it
+        // in the vertex stage; a wider visibility mask changes
+        // nothing for them.
         let uniform_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("pluto uniform + clip layout"),
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -3216,6 +3686,137 @@ impl PaintRenderer {
             cache: None,
         });
 
+        // Record 115: the backdrop texture/sampler/uniform
+        // layout — group 0 of the blur pipeline, group 1 of the
+        // composite pipeline. One layout for both: the blur
+        // passes and the composite sample a texture the same way.
+        let backdrop_tex_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("pluto backdrop texture layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        // The blur pipeline: a fullscreen triangle, no vertex
+        // buffer; the fragment is one 1-D Gaussian pass. The
+        // target is always the `Rgba8Unorm` blur temp — never
+        // the swapchain format — and the pass writes every
+        // pixel in its scissor, so no blending.
+        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pluto backdrop blur shader"),
+            source: wgpu::ShaderSource::Wgsl(BLUR_WGSL_BODY.into()),
+        });
+        let blur_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pluto backdrop blur pipeline layout"),
+                bind_group_layouts: &[&backdrop_tex_layout],
+                immediate_size: 0,
+            });
+        let blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pluto backdrop blur pipeline"),
+            layout: Some(&blur_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &blur_shader,
+                entry_point: Some("blur_vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &blur_shader,
+                entry_point: Some("blur_fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        // The composite pipeline: group 0 is the shared uniform
+        // + clip layout (viewport/scroll for the page-space
+        // test, clip for ancestor clips), group 1 the backdrop
+        // texture + sampler + composite params. The fragment
+        // blends over the page texture (edge AA + `opacity()`),
+        // so it keeps alpha blending.
+        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pluto backdrop composite shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{CLIP_WGSL}{COMPOSITE_WGSL_BODY}").into(),
+            ),
+        });
+        let composite_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pluto backdrop composite pipeline layout"),
+                bind_group_layouts: &[&uniform_bind_group_layout, &backdrop_tex_layout],
+                immediate_size: 0,
+            });
+        let composite_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("pluto backdrop composite pipeline"),
+                layout: Some(&composite_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &composite_shader,
+                    entry_point: Some("composite_vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &composite_shader,
+                    entry_point: Some("composite_fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+
         // Rounded-rect fills (Stage 8 Rec 4): the rect + radii
         // ride per vertex; the fragment evaluates the SDF for
         // coverage (1 px AA) and applies the clip on top.
@@ -3457,6 +4058,10 @@ impl PaintRenderer {
             rounded_pipeline,
             shadow_pipeline,
             border_pipeline,
+            device: device.clone(),
+            blur_pipeline,
+            composite_pipeline,
+            backdrop_tex_layout,
             uniform_buffer,
             uniform_clip_bind_group_layout: uniform_bind_group_layout,
             atlas_texture,
@@ -3478,6 +4083,9 @@ impl PaintRenderer {
             shadow_buffer: None,
             border_buffer: None,
             runs: Vec::new(),
+            backdrops: Vec::new(),
+            blit_buffer: None,
+            backdrop_state: std::sync::Mutex::new(None),
             clip_groups: Vec::new(),
             image_textures: HashMap::new(),
             image_meta: ImageTextureCache::new(),
@@ -3559,6 +4167,8 @@ impl PaintRenderer {
         {
             self.last_prepared = Some(identity);
             self.runs.clear();
+            self.backdrops.clear();
+            self.blit_buffer = None;
             self.rect_buffer = None;
             self.vector_buffer = None;
             self.glyph_buffer = None;
@@ -3598,6 +4208,12 @@ impl PaintRenderer {
         let mut shadow_vertices: Vec<ShadowVertex> = Vec::new();
         let mut border_vertices: Vec<BorderVertex> = Vec::new();
         let mut runs: Vec<DrawRun> = Vec::new();
+        // Record 115: set at every backdrop item — the first
+        // draw after it must start a fresh run (see
+        // `extend_run`), or it would merge into the run before
+        // the split and land in the backdrop capture.
+        let mut merge_barrier = false;
+        let mut backdrops: Vec<BackdropRun> = Vec::new();
         let mut clip_groups: Vec<wgpu::BindGroup> = Vec::new();
         let mut clip_data: Vec<ClipUniformData> = Vec::new();
         let mut clip_stack: Vec<ClipEntry> = Vec::new();
@@ -3894,6 +4510,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
+                    &mut merge_barrier,
                     );
                 }
                 continue;
@@ -3930,6 +4547,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
+                    &mut merge_barrier,
                     );
                 }
                 DisplayItem::RoundedRect { .. } => {
@@ -3947,6 +4565,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
+                    &mut merge_barrier,
                     );
                 }
                 DisplayItem::BoxShadow { .. } => {
@@ -3964,6 +4583,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
+                    &mut merge_barrier,
                     );
                 }
                 DisplayItem::Border { .. } => {
@@ -3981,6 +4601,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
+                    &mut merge_barrier,
                     );
                 }
                 DisplayItem::VectorPath { vertices, .. } => {
@@ -3998,6 +4619,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
+                    &mut merge_barrier,
                     );
                 }
                 DisplayItem::Glyphs { color, glyphs } => {
@@ -4192,6 +4814,7 @@ impl PaintRenderer {
                             first,
                             6,
                             None,
+                        &mut merge_barrier,
                         );
                     }
                 }
@@ -4350,7 +4973,38 @@ impl PaintRenderer {
                         first,
                         count,
                         Some(bind_group),
+                    &mut merge_barrier,
                     );
+                }
+                // Record 115: the backdrop split point — every
+                // run so far is this element's backdrop. The
+                // generic bounds cull above already dropped
+                // off-screen items, so a recorded backdrop is
+                // visible. The rect rides through the box's page
+                // transform like every other item's bounds (the
+                // AABB of the transformed rect; the radii scale
+                // by the transform's per-axis stretch — the same
+                // approximation `rounded_vertices_for` uses).
+                DisplayItem::BackdropFilter {
+                    x,
+                    y,
+                    width,
+                    height,
+                    radii,
+                    filters,
+                } => {
+                    let bounds = item
+                        .transformed_bounds(&effective_transform)
+                        .unwrap_or([*x, *y, *width, *height]);
+                    merge_barrier = true;
+                    backdrops.push(BackdropRun {
+                        run_index: runs.len(),
+                        rect: bounds,
+                        radii: radii.map(|r| scale_radii(r, &effective_transform)),
+                        filters: filters.clone(),
+                        clip: clip_index,
+                        scissor,
+                    });
                 }
                 DisplayItem::PushClip { .. }
                 | DisplayItem::PopClip
@@ -4433,6 +5087,54 @@ impl PaintRenderer {
         }
 
         self.runs = runs;
+        self.backdrops = backdrops;
+        // Record 115: the blit quad for the backdrop path — the
+        // visible page region in page coordinates, UV 0..1 over
+        // the page texture. The image pipeline's vertex shader
+        // maps page coords through the viewport uniform, so this
+        // quad lands exactly on the widget. No backdrops, no
+        // buffer (the blit never runs).
+        self.blit_buffer = if self.backdrops.is_empty() {
+            None
+        } else {
+            let verts = [
+                ImageVertex {
+                    pos: [scroll.0, scroll.1],
+                    uv: [0.0, 0.0],
+                    color: [1.0; 4],
+                },
+                ImageVertex {
+                    pos: [scroll.0 + viewport.0, scroll.1],
+                    uv: [1.0, 0.0],
+                    color: [1.0; 4],
+                },
+                ImageVertex {
+                    pos: [scroll.0, scroll.1 + viewport.1],
+                    uv: [0.0, 1.0],
+                    color: [1.0; 4],
+                },
+                ImageVertex {
+                    pos: [scroll.0 + viewport.0, scroll.1],
+                    uv: [1.0, 0.0],
+                    color: [1.0; 4],
+                },
+                ImageVertex {
+                    pos: [scroll.0 + viewport.0, scroll.1 + viewport.1],
+                    uv: [1.0, 1.0],
+                    color: [1.0; 4],
+                },
+                ImageVertex {
+                    pos: [scroll.0, scroll.1 + viewport.1],
+                    uv: [0.0, 1.0],
+                    color: [1.0; 4],
+                },
+            ];
+            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("pluto backdrop blit vertices"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            }))
+        };
         self.clip_groups = clip_groups;
         self.items_culled = culled;
         self.rect_buffer = make_buffer(device, "pluto rect vertices", &rect_vertices);
@@ -4473,31 +5175,86 @@ impl PaintRenderer {
         );
     }
 
-    /// Draw the prepared frame into an already-begun render pass,
-    /// walking the runs in paint order (Stage 8 Rec 3/4): each run
-    /// sets its scissor (page-space rect → target pixels, or the
-    /// whole widget when the run has none), its pipeline, and its
-    /// bind groups — the clip group at group 1 (rect/rounded/
-    /// shadow) or group 2 (glyph/image). `widget` is the target
-    /// rect `(x, y, w, h)` in physical pixels and `scale` the
-    /// physical-per-layout-px factor (the caller derives it from
-    /// its clip bounds); the viewport/scissor the caller set
-    /// before the call is the outer bound, and every run scissor
-    /// is inside it.
+    /// Draw the prepared frame (Record 115: this now owns the
+    /// render passes — it takes the encoder + target instead of
+    /// an already-begun pass, because the backdrop path ends the
+    /// page pass mid-frame for its capture + blur + composite).
+    /// `widget` is the target rect `(x, y, w, h)` in physical
+    /// pixels and `scale` the physical-per-layout-px factor (the
+    /// caller derives it from its clip bounds).
+    ///
+    /// Without `backdrop-filter` the frame is one pass straight
+    /// into the caller's target — identical to before Record
+    /// 115. With backdrops the frame renders into the cached
+    /// page texture, split at each backdrop item (see
+    /// [`Self::render_with_backdrops`]), and is blitted to the
+    /// target at the end.
     pub fn render(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
         widget: (u32, u32, u32, u32),
         scale: f32,
     ) {
         let started = Instant::now();
+        if self.backdrops.is_empty() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pluto web viewport pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_viewport(
+                widget.0 as f32,
+                widget.1 as f32,
+                widget.2 as f32,
+                widget.3 as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(widget.0, widget.1, widget.2, widget.3);
+            self.draw_runs(&mut pass, 0..self.runs.len(), widget, scale);
+        } else {
+            self.render_with_backdrops(encoder, target, widget, scale);
+        }
+        perf::record_span(SpanKind::ShellEncode, started.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    /// Draw a slice of the prepared runs into an already-begun
+    /// pass, in paint order (Stage 8 Rec 3/4): each run sets its
+    /// scissor (page-space rect → target pixels, or the whole
+    /// widget when the run has none), its pipeline, and its bind
+    /// groups — the clip group at group 1 (rect/rounded/
+    /// shadow) or group 2 (glyph/image). `widget` is the pass
+    /// target's rect in physical pixels — the swapchain widget,
+    /// or `(0, 0, w, h)` for the page texture; the viewport /
+    /// scissor the caller set before the call is the outer
+    /// bound, and every run scissor is inside it.
+    fn draw_runs(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        range: std::ops::Range<usize>,
+        widget: (u32, u32, u32, u32),
+        scale: f32,
+    ) {
         // Opt-in per-run trace (`PLUTO_PAINT_DEBUG=1`): which
         // draws execute, in order, with their vertex ranges and
         // scissors — the evidence for the post-shadow cutoff
         // (google.com 2026-11-28), where the draws after the first
         // BoxShadow never appeared on-box.
         let debug = std::env::var_os("PLUTO_PAINT_DEBUG").is_some_and(|v| v == "1");
-        for (run_i, run) in self.runs.iter().enumerate() {
+        for (i, run) in self.runs[range.clone()].iter().enumerate() {
+            let run_i = range.start + i;
             if debug {
                 eprintln!(
                     "[pluto-paint] run {run_i} {:?} verts {}..{} clip {} scissor {:?}",
@@ -4602,7 +5359,424 @@ impl PaintRenderer {
                 }
             }
         }
-        perf::record_span(SpanKind::ShellEncode, started.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    /// The backdrop path (Record 115): render the frame into
+    /// the cached page texture, split at each backdrop item, and
+    /// blit to the target. At each split the page texture holds
+    /// exactly the element's backdrop (every run before it in
+    /// paint order), so the capture is a read of that texture —
+    /// no copy of the swapchain, which the shell may not offer
+    /// as `COPY_SRC`. The first segment clears the page texture
+    /// (white — the canvas fill covers the viewport anyway);
+    /// later segments load it. The blit is one textured quad
+    /// through the image pipeline.
+    fn render_with_backdrops(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        widget: (u32, u32, u32, u32),
+        scale: f32,
+    ) {
+        let (w, h) = (widget.2, widget.3);
+        if w == 0 || h == 0 {
+            return;
+        }
+        // Ensure the cached targets match the widget size.
+        let (page_texture, temp_a, page_view, page_bind_group, temp_a_view, temp_b_view) = {
+            let mut guard = self.backdrop_state.lock().unwrap();
+            if guard
+                .as_ref()
+                .is_none_or(|s| s.width != w || s.height != h)
+            {
+                *guard = Some(BackdropState::new(
+                    &self.device,
+                    &self.atlas_sampler,
+                    &self.atlas_bind_group_layout,
+                    w,
+                    h,
+                ));
+            }
+            let state = guard.as_ref().unwrap();
+            (
+                state.page_texture.clone(),
+                state.temp_a.clone(),
+                state.page_view.clone(),
+                state.page_bind_group.clone(),
+                state.temp_a_view.clone(),
+                state.temp_b_view.clone(),
+            )
+        };
+        let page_widget = (0, 0, w, h);
+        let mut next_run = 0usize;
+        let mut first_segment = true;
+        for bd in &self.backdrops {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pluto backdrop page pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &page_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: if first_segment {
+                                wgpu::LoadOp::Clear(wgpu::Color::WHITE)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, w, h);
+                self.draw_runs(&mut pass, next_run..bd.run_index, page_widget, scale);
+            }
+            first_segment = false;
+            next_run = bd.run_index;
+            self.apply_backdrop(
+                encoder,
+                &page_texture,
+                &temp_a,
+                &page_view,
+                &temp_a_view,
+                &temp_b_view,
+                bd,
+                widget,
+                scale,
+            );
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pluto backdrop page pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &page_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, w, h);
+            self.draw_runs(&mut pass, next_run..self.runs.len(), page_widget, scale);
+        }
+        // Blit the page texture to the swapchain target: one
+        // textured quad through the image pipeline (clip group
+        // 0 is the empty clip — no clip test on the blit).
+        let Some(clip0) = self.clip_groups.first() else {
+            return;
+        };
+        let Some(blit) = &self.blit_buffer else {
+            return;
+        };
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pluto backdrop blit pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_viewport(
+                widget.0 as f32,
+                widget.1 as f32,
+                widget.2 as f32,
+                widget.3 as f32,
+                0.0,
+                1.0,
+            );
+            pass.set_scissor_rect(widget.0, widget.1, widget.2, widget.3);
+            pass.set_pipeline(&self.image_pipeline);
+            pass.set_bind_group(0, clip0, &[]);
+            pass.set_bind_group(1, &page_bind_group, &[]);
+            pass.set_vertex_buffer(0, blit.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+    }
+
+    /// Apply one backdrop item (Record 115): blur the page
+    /// texture into the temps when a `blur()` is present, then
+    /// composite the filtered backdrop back into the page
+    /// texture, clipped to the element's border box. Both the
+    /// blur and the composite are scissored to the element's
+    /// rect (the blur expanded by 3σ, so its kernel still sees
+    /// the backdrop just outside the box) — a fullscreen blur
+    /// per backdrop would cost the whole frame on every frame.
+    #[allow(clippy::too_many_arguments)] // the encoder, the
+    // page/temp texture handles, the run record and the
+    // widget/scale are all genuinely needed here; bundling
+    // them would hide which handle is which.
+    fn apply_backdrop(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        page_texture: &wgpu::Texture,
+        temp_a: &wgpu::Texture,
+        page_view: &wgpu::TextureView,
+        temp_a_view: &wgpu::TextureView,
+        temp_b_view: &wgpu::TextureView,
+        bd: &BackdropRun,
+        widget: (u32, u32, u32, u32),
+        scale: f32,
+    ) {
+        let (sigma, ops) = backdrop_split_filters(&bd.filters);
+        let (w, h) = (widget.2 as f32, widget.3 as f32);
+        // The element rect in page-texture pixels.
+        let Some(phys) = scissor_physical(bd.rect, self.scroll, (0, 0, widget.2, widget.3), scale)
+        else {
+            return;
+        };
+        let src_view = if sigma > 0.0 {
+            let (sigma, taps) = backdrop_blur_params(sigma);
+            // The blur kernel reaches 3σ past the rect in each
+            // direction; scissor the passes to that expanded
+            // rect so the work stays proportional to the
+            // element, not the page.
+            let margin = (3.0 * sigma * scale).ceil() as u32;
+            let mx0 = phys.0.saturating_sub(margin);
+            let my0 = phys.1.saturating_sub(margin);
+            let mx1 = (phys.0 + phys.2 + margin).min(widget.2);
+            let my1 = (phys.1 + phys.3 + margin).min(widget.3);
+            let blur_scissor = (mx0, my0, mx1 - mx0, my1 - my0);
+            self.blur_pass(
+                encoder,
+                page_view,
+                temp_a_view,
+                [1.0, 0.0],
+                sigma,
+                taps,
+                (w, h),
+                blur_scissor,
+            );
+            self.blur_pass(
+                encoder,
+                temp_a_view,
+                temp_b_view,
+                [0.0, 1.0],
+                sigma,
+                taps,
+                (w, h),
+                blur_scissor,
+            );
+            temp_b_view
+        } else {
+            // No blur: the composite would sample the page
+            // texture while writing it — a same-pass usage
+            // conflict (a texture cannot be both sampled and a
+            // colour target in one pass). Copy the element's
+            // rect to temp A first and sample that instead.
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: page_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: phys.0,
+                        y: phys.1,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: temp_a,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: phys.0,
+                        y: phys.1,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: phys.2,
+                    height: phys.3,
+                    depth_or_array_layers: 1,
+                },
+            );
+            temp_a_view
+        };
+        // The composite scissor is the element rect under the
+        // clip active at the item (the shader discards outside
+        // the rect itself; the scissor bounds the work).
+        let clip_phys = bd
+            .scissor
+            .and_then(|r| scissor_physical(r, self.scroll, (0, 0, widget.2, widget.3), scale));
+        let scissor = match clip_phys {
+            Some(c) => {
+                let x0 = phys.0.max(c.0);
+                let y0 = phys.1.max(c.1);
+                let x1 = (phys.0 + phys.2).min(c.0 + c.2);
+                let y1 = (phys.1 + phys.3).min(c.1 + c.3);
+                if x1 <= x0 || y1 <= y0 {
+                    return;
+                }
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+            None => phys,
+        };
+        let (radii_a, radii_b) = match bd.radii {
+            Some(r) => (
+                [r.top_left.0, r.top_left.1, r.top_right.0, r.top_right.1],
+                [
+                    r.bottom_right.0,
+                    r.bottom_right.1,
+                    r.bottom_left.0,
+                    r.bottom_left.1,
+                ],
+            ),
+            None => ([0.0; 4], [0.0; 4]),
+        };
+        let mut ops_arr = [[0.0f32; 4]; BACKDROP_MAX_OPS];
+        for (i, op) in ops.iter().enumerate() {
+            ops_arr[i] = [op[0], op[1], 0.0, 0.0];
+        }
+        let params = CompositeParams {
+            rect: bd.rect,
+            radii_a,
+            radii_b,
+            tex_size: [w, h],
+            op_count: ops.len() as u32,
+            _pad: 0,
+            ops: ops_arr,
+        };
+        let uniform = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("pluto backdrop composite params"),
+                contents: bytemuck::cast_slice(&[params]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pluto backdrop composite bind group"),
+            layout: &self.backdrop_tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pluto backdrop composite pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: page_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, w, h, 0.0, 1.0);
+        pass.set_scissor_rect(scissor.0, scissor.1, scissor.2, scissor.3);
+        pass.set_pipeline(&self.composite_pipeline);
+        pass.set_bind_group(0, &self.clip_groups[bd.clip], &[]);
+        pass.set_bind_group(1, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// One 1-D Gaussian pass (Record 115): `src` → `dst`,
+    /// fullscreen triangle, scissored to `scissor` (the
+    /// element's rect expanded by the kernel radius — every
+    /// texel the composite can sample is inside it).
+    #[allow(clippy::too_many_arguments)] // one arg per blur
+    // pass input (source/dest views, direction, sigma, taps,
+    // texture size, scissor); a params struct would just
+    // rename the same fields.
+    fn blur_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        dst_view: &wgpu::TextureView,
+        direction: [f32; 2],
+        sigma: f32,
+        taps: u32,
+        size: (f32, f32),
+        scissor: (u32, u32, u32, u32),
+    ) {
+        let params = BlurParams {
+            direction,
+            texel: [1.0 / size.0, 1.0 / size.1],
+            sigma,
+            taps,
+        };
+        let uniform = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("pluto backdrop blur params"),
+                contents: bytemuck::cast_slice(&[params]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pluto backdrop blur bind group"),
+            layout: &self.backdrop_tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pluto backdrop blur pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, size.0, size.1, 0.0, 1.0);
+        pass.set_scissor_rect(scissor.0, scissor.1, scissor.2, scissor.3);
+        pass.set_pipeline(&self.blur_pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 
@@ -5754,7 +6928,7 @@ mod tests {
         assert_eq!(data.slots[0].kind, CLIP_KIND_POLYGON);
         assert_eq!(data.slots[0].point_count, 3);
         assert_eq!(data.slots[0].even_odd, 1);
-        assert_eq!(data.slots[0].points[1], [10.0, 0.0]);
+        assert_eq!(data.slots[0].points[1], [10.0, 0.0, 0.0, 0.0]);
         // Over the cap: no slot (the rect still clips).
         let big = ResolvedClipShape::Polygon {
             points: vec![[0.0, 0.0]; MAX_CLIP_POLYGON_POINTS + 1],
@@ -5768,7 +6942,7 @@ mod tests {
             }),
             None
         );
-        assert_eq!(std::mem::size_of::<ClipUniformData>(), 656);
+        assert_eq!(std::mem::size_of::<ClipUniformData>(), 1168);
     }
 
     /// Copy an offscreen target back to CPU bytes (record 113):
@@ -5859,27 +7033,64 @@ mod tests {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pluto record113 render encoder"),
             });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("pluto record113 render pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            renderer.render(&mut pass, (0, 0, 256, 256), 1.0);
-        }
+        // Record 115: `render` owns the passes now (encoder +
+        // target, not an already-begun pass) — the same call
+        // exercises the backdrop path too, including its page
+        // texture + blit, when the list carries a backdrop item.
+        renderer.render(&mut encoder, &target.view, (0, 0, 256, 256), 1.0);
         queue.submit([encoder.finish()]);
         Some(readback_target(&device, &queue, &target))
+    }
+
+    #[test]
+    fn record115_backdrop_blur_params() {
+        // σ is the radius; the kernel covers ±3σ, capped at 32
+        // taps each side.
+        assert_eq!(backdrop_blur_params(0.0), (0.0, 0));
+        assert_eq!(backdrop_blur_params(5.0), (5.0, 15));
+        assert_eq!(backdrop_blur_params(8.0), (8.0, 24));
+        assert_eq!(backdrop_blur_params(20.0), (20.0, 32));
+        assert_eq!(backdrop_blur_params(-3.0), (0.0, 0));
+    }
+
+    #[test]
+    fn record115_backdrop_split_filters() {
+        use pluto_css::CssLength;
+        // Two blurs convolve (σ = √(Σσ²)); the colour ops keep
+        // author order as (kind, value) pairs.
+        let (sigma, ops) = backdrop_split_filters(&[
+            FilterFunction::Blur(CssLength::Px(3.0)),
+            FilterFunction::Brightness(1.5),
+            FilterFunction::Blur(CssLength::Px(4.0)),
+            FilterFunction::HueRotate(90.0),
+        ]);
+        assert!((sigma - 5.0).abs() < 1e-6, "3-4-5 triangle: σ {sigma}");
+        assert_eq!(ops, vec![[0.0, 1.5], [3.0, 90.0]]);
+        // Every colour function maps to its kind code.
+        let (_, ops) = backdrop_split_filters(&[
+            FilterFunction::Contrast(2.0),
+            FilterFunction::Grayscale(0.5),
+            FilterFunction::Invert(0.25),
+            FilterFunction::Opacity(0.75),
+            FilterFunction::Saturate(3.0),
+            FilterFunction::Sepia(1.0),
+        ]);
+        assert_eq!(
+            ops,
+            vec![
+                [1.0, 2.0],
+                [2.0, 0.5],
+                [4.0, 0.25],
+                [5.0, 0.75],
+                [6.0, 3.0],
+                [7.0, 1.0],
+            ]
+        );
+        // A list longer than the uniform's 8 ops truncates at
+        // the tail.
+        let many = vec![FilterFunction::Brightness(1.0); 10];
+        let (_, ops) = backdrop_split_filters(&many);
+        assert_eq!(ops.len(), BACKDROP_MAX_OPS);
     }
 
     #[test]
@@ -5937,5 +7148,115 @@ mod tests {
         let px = |x, y| pixel(&bytes, 256, x, y);
         assert_eq!(px(20, 20), [255, 0, 0, 255], "inside the path triangle is red");
         assert_eq!(px(100, 100), [255, 255, 255, 255], "outside the path triangle is white");
+    }
+
+    /// A page with a sharp red/blue vertical boundary and a
+    /// transparent panel over it: the panel's backdrop is the
+    /// two divs, the panel itself paints nothing.
+    fn record115_boundary_page(filter: &str) -> (String, String) {
+        (
+            "<html><head></head><body><div class=\"blue\"></div><div class=\"panel\"></div></body></html>"
+                .to_string(),
+            format!(
+                "body {{ margin: 0; background-color: #ff0000; }} \
+                 .blue {{ position: absolute; left: 128px; top: 0; width: 128px; height: 256px; background-color: #0000ff; }} \
+                 .panel {{ position: absolute; left: 88px; top: 88px; width: 80px; height: 80px; backdrop-filter: {filter}; }}"
+            ),
+        )
+    }
+
+    #[test]
+    fn record115_backdrop_blur_renders_pixels() {
+        // Record 115: the real paint path, pixel-checked — a
+        // `blur(8px)` panel over a sharp red/blue boundary
+        // mixes the two colours at the boundary (neither pure
+        // red nor pure blue), leaves uniform red alone 3.5σ
+        // away, and leaves the boundary sharp outside the panel.
+        let (html, css) = record115_boundary_page("blur(8px)");
+        let Some(bytes) = render_page_pixels(&html, &css) else {
+            return;
+        };
+        let px = |x, y| pixel(&bytes, 256, x, y);
+        let at = px(128, 128);
+        assert!(
+            (90..=170).contains(&at[0]) && (90..=170).contains(&at[2]),
+            "at the boundary inside the panel the blur mixes red and blue: {at:?}"
+        );
+        assert_eq!(at[1], 0, "no green in the mix: {at:?}");
+        let far = px(100, 128);
+        assert!(
+            far[0] > 240 && far[2] < 15,
+            "3.5σ from the boundary the blur of uniform red is still red: {far:?}"
+        );
+        assert_eq!(px(127, 200), [255, 0, 0, 255], "outside the panel the boundary stays sharp red");
+        assert_eq!(px(129, 200), [0, 0, 255, 255], "outside the panel the boundary stays sharp blue");
+    }
+
+    #[test]
+    fn record115_backdrop_no_filter_stays_sharp() {
+        // The control for the blur probe: the same panel with
+        // no `backdrop-filter` paints nothing, so the boundary
+        // pixel under it is the sharp blue of the right half.
+        let (html, css) = record115_boundary_page("none");
+        let Some(bytes) = render_page_pixels(&html, &css) else {
+            return;
+        };
+        let px = |x, y| pixel(&bytes, 256, x, y);
+        assert_eq!(px(128, 128), [0, 0, 255, 255], "no filter, no blur: sharp blue");
+        assert_eq!(px(100, 128), [255, 0, 0, 255], "no filter: sharp red");
+    }
+
+    #[test]
+    fn record115_backdrop_brightness_renders_pixels() {
+        // Record 115: the colour-op chain — `brightness(0.5)`
+        // halves the backdrop red under the panel, and leaves
+        // the rest of the page alone.
+        let (html, css) = record115_boundary_page("brightness(0.5)");
+        let Some(bytes) = render_page_pixels(&html, &css) else {
+            return;
+        };
+        let px = |x, y| pixel(&bytes, 256, x, y);
+        let at = px(100, 128);
+        assert!(
+            (120..=135).contains(&at[0]) && at[1] == 0 && at[2] == 0,
+            "brightness(0.5) halves the red backdrop: {at:?}"
+        );
+        assert_eq!(px(100, 200), [255, 0, 0, 255], "outside the panel the red is untouched");
+    }
+
+    #[test]
+    fn record115_backdrop_grayscale_renders_pixels() {
+        // Record 115: `grayscale(1)` turns the red backdrop
+        // into its luma grey (0.2126 * 255 ≈ 54).
+        let (html, css) = record115_boundary_page("grayscale(1)");
+        let Some(bytes) = render_page_pixels(&html, &css) else {
+            return;
+        };
+        let px = |x, y| pixel(&bytes, 256, x, y);
+        let at = px(100, 128);
+        assert!(
+            (50..=58).contains(&at[0]) && at[0] == at[1] && at[1] == at[2],
+            "grayscale(1) turns red into luma grey: {at:?}"
+        );
+    }
+
+    #[test]
+    fn record115_backdrop_negative_child_paints_crisp() {
+        // Record 115: the stacking-context pixel proof — a
+        // negative-`z-index` red child of a blurred panel paints
+        // AFTER the backdrop capture (contained in the panel's
+        // stacking context), so its pixels are crisp red, not a
+        // blurred mix of red and the blue page behind it.
+        let Some(bytes) = render_page_pixels(
+            "<html><head></head><body><div class=\"card\"><div class=\"neg\"></div></div></body></html>",
+            "body { margin: 0; background-color: #0000ff; } \
+             .card { position: relative; left: 88px; top: 88px; width: 80px; height: 80px; backdrop-filter: blur(8px); } \
+             .neg { position: absolute; left: 12px; top: 12px; width: 40px; height: 40px; z-index: -1; background-color: #ff0000; }",
+        ) else {
+            return;
+        };
+        let px = |x, y| pixel(&bytes, 256, x, y);
+        assert_eq!(px(120, 120), [255, 0, 0, 255], "the negative child paints crisp red over the blurred backdrop");
+        assert_eq!(px(95, 95), [0, 0, 255, 255], "inside the card but outside the child the backdrop is the blue page");
     }
 }

@@ -1758,7 +1758,12 @@ impl TransformOrigin {
 ///
 /// Explicit: `position != static` with a non-`auto` `z-index`,
 /// or a flex/grid item with a non-`auto` `z-index`.
-/// Implicit: `opacity < 1.0`, or a non-`none` transform.
+/// Implicit: `opacity < 1.0`, or a non-`none` transform, or a
+/// non-`none` `backdrop-filter` (Record 115 — per spec the
+/// backdrop element is a stacking context, which contains its
+/// negative-`z-index` descendants: without it a negative child
+/// would paint in the parent context, behind the element's own
+/// backdrop capture).
 ///
 /// Deliberately NOT in the predicate: `will-change` (a hint
 /// only — it must not create a context), and `isolation` /
@@ -1774,6 +1779,9 @@ pub fn is_stacking_context(style: &ComputedStyle, is_flex_or_grid_item: bool) ->
         return true;
     }
     if !style.transform.is_empty() {
+        return true;
+    }
+    if !style.backdrop_filter.is_empty() {
         return true;
     }
     false
@@ -21127,6 +21135,11 @@ mod tests {
         style.transform = Vec::new();
         style.will_change_transform = true;
         assert!(!is_stacking_context(&style, false));
+        // Record 115: a non-`none` `backdrop-filter` is a context.
+        style.backdrop_filter = vec![FilterFunction::Blur(CssLength::Px(5.0))];
+        assert!(is_stacking_context(&style, false));
+        style.backdrop_filter = Vec::new();
+        assert!(!is_stacking_context(&style, false));
     }
 
     // ---- Stage 15 (M7 Phase 1, Rec 2): <svg> / <canvas> replaced elements ----
@@ -24929,6 +24942,50 @@ mod tests {
             card.style.backdrop_filter,
             vec![FilterFunction::Blur(CssLength::Px(20.0))],
             "var(--dialog-backdrop-filter) resolves to blur(20px)"
+        );
+    }
+
+    #[test]
+    fn record115_backdrop_filter_is_stacking_context() {
+        // Per spec a `backdrop-filter` element is a stacking
+        // context, so its negative-`z-index` child is contained:
+        // the child paints after the parent's background (inside
+        // the parent's context). Without the filter the same child
+        // escapes to the root context's negative step and paints
+        // BEFORE the parent — behind the parent's backdrop
+        // capture, where it would be blurred into the backdrop
+        // instead of painting crisply on top of it.
+        let dom = parse_html(
+            r#"<div class="card"><div class="neg">N</div>hello</div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .card { backdrop-filter: blur(5px); width: 200px; height: 200px; background-color: #ffffff; } \
+             .neg { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: -1; background-color: #ff0000; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let card = record98_at(&tree, &dom, dom.root().unwrap(), "card");
+        assert!(card.is_stacking_context, "backdrop-filter is a stacking context");
+        assert!(
+            paint_pos(&tree, &dom, "neg") > paint_pos(&tree, &dom, "card"),
+            "negative child contained inside the backdrop-filter context"
+        );
+        let plain = LayoutTree::build(
+            &dom,
+            &Stylesheet::parse(
+                "body { margin: 0; } .card { width: 200px; height: 200px; background-color: #ffffff; } \
+                 .neg { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: -1; background-color: #ff0000; }",
+            ),
+            800.0,
+            600.0,
+            Theme::Light,
+        )
+        .expect("layout builds");
+        let plain_card = record98_at(&plain, &dom, dom.root().unwrap(), "card");
+        assert!(!plain_card.is_stacking_context, "no filter, no context");
+        assert!(
+            paint_pos(&plain, &dom, "neg") < paint_pos(&plain, &dom, "card"),
+            "without the filter the negative child escapes and paints first"
         );
     }
 
