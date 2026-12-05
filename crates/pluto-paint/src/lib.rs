@@ -22,7 +22,8 @@
 //! (emoji) yet.
 
 use pluto_css::{
-    Affine, BorderStyle, GradientKind, MAX_BOX_SHADOW_BLUR, ResolvedCorners, ResolvedShadow,
+    Affine, BorderStyle, GradientKind, MAX_BOX_SHADOW_BLUR, ResolvedClipShape, ResolvedCorners,
+    ResolvedShadow,
 };
 use pluto_html::Dom;
 use pluto_layout::{
@@ -32,7 +33,9 @@ use pluto_layout::{
 
 use crate::canvas::canvas_blob_id;
 use crate::canvas::video_blob_id;
-use crate::path::{VectorVertex, clip_colored_triangles, linear_gradient_quad};
+use crate::path::{
+    VectorVertex, clip_colored_triangles, flatten_path, linear_gradient_quad, parse_path_data,
+};
 use crate::raster::rasterize_gradient_rect;
 use crate::svg::{
     MAX_RASTER_PIXELS, SvgContent, SvgRasterCache, bg_gradient_blob_id, collect_svg_content,
@@ -166,12 +169,18 @@ pub enum DisplayItem {
     /// culled on the CPU, never a zero-size scissor) and rounded
     /// clips (`radii: Some`) via an SDF discard in the fragment
     /// shader. The clip rect is the container's padding box.
+    /// Record 113: `shape` carries a `clip-path` polygon / ellipse
+    /// for the same per-pixel test (a `path()` is flattened to a
+    /// polygon before it reaches the list, so it never rides here
+    /// as a `Path`); `None` is a plain rect / rounded clip. The
+    /// wire bump is `PROTOCOL_VERSION` 21→22.
     PushClip {
         x: f32,
         y: f32,
         width: f32,
         height: f32,
         radii: Option<ResolvedCorners>,
+        shape: Option<ResolvedClipShape>,
     },
     /// Pop the most recent `PushClip`.
     PopClip,
@@ -552,6 +561,8 @@ pub enum ValidationError {
     BadCoordinate(f32),
     #[error("negative or out-of-range size {0}")]
     BadSize(f32),
+    #[error("clip-path shape is an unflattened path() (paint must flatten it first)")]
+    UnflattenedClipPath,
     #[error("color component {0} outside 0..=1")]
     BadColor(f32),
     #[error("image/blob references missing resource {0:?}")]
@@ -837,6 +848,7 @@ impl DisplayList {
                     width,
                     height,
                     radii,
+                    shape,
                 } => {
                     check_coord(*x)?;
                     check_coord(*y)?;
@@ -844,6 +856,9 @@ impl DisplayList {
                     check_size(*height)?;
                     if let Some(radii) = radii {
                         check_radii(*radii)?;
+                    }
+                    if let Some(shape) = shape {
+                        check_clip_shape(shape)?;
                     }
                 }
                 DisplayItem::PopClip => {}
@@ -1054,18 +1069,94 @@ impl DisplayList {
                 by_dom.entry(dom).or_insert(i);
             }
         }
+        // Record 113: the paint-ready `clip-path` shape per box,
+        // in layout space. `Polygon` / `Ellipse` ride through as
+        // resolved; a `Path` is flattened here (layout cannot
+        // parse paths) to a polygon in the box's local coordinates,
+        // offset to layout space. A path that parses but encloses
+        // no area (< 3 points) is an empty clip, recorded in
+        // `empty_clip`; a path that does not parse drops the
+        // declaration (no clip).
+        let mut paint_shapes: Vec<Option<ResolvedClipShape>> =
+            Vec::with_capacity(boxes.len());
+        let mut empty_clip: Vec<bool> = Vec::with_capacity(boxes.len());
+        for bx in boxes.iter() {
+            match &bx.clip_shape {
+                Some(ResolvedClipShape::Path { d, even_odd }) => {
+                    match parse_path_data(d).map(|p| flatten_path(&p)) {
+                        Ok(mut points) => {
+                            for p in points.iter_mut() {
+                                p[0] += bx.x;
+                                p[1] += bx.y;
+                            }
+                            if points.len() >= 3 {
+                                paint_shapes.push(Some(ResolvedClipShape::Polygon {
+                                    points,
+                                    even_odd: *even_odd,
+                                }));
+                                empty_clip.push(false);
+                            } else {
+                                paint_shapes.push(None);
+                                empty_clip.push(true);
+                            }
+                        }
+                        Err(_) => {
+                            paint_shapes.push(None);
+                            empty_clip.push(false);
+                        }
+                    }
+                }
+                other => {
+                    paint_shapes.push(other.clone());
+                    empty_clip.push(false);
+                }
+            }
+        }
         // The effective clip chain of a box, root-first: the
         // box's own clip plus each clipping ancestor's, with
         // consecutive duplicates merged (a nested clip equal to
         // its parent's is the same region). Layout space; the
         // caller maps each entry through the box's page transform.
-        let clip_chain = |bi: usize| -> Vec<([f32; 4], Option<ResolvedCorners>)> {
-            let mut chain: Vec<([f32; 4], Option<ResolvedCorners>)> = Vec::new();
+        // A shape rides its own entry (its rect is the shape's
+        // bounding box, already intersected with the accumulated
+        // clip by layout — except a `path()`, whose flattened bbox
+        // is intersected here).
+        let clip_chain = |bi: usize| -> Vec<(
+            [f32; 4],
+            Option<ResolvedCorners>,
+            Option<ResolvedClipShape>,
+        )> {
+            let mut chain: Vec<(
+                [f32; 4],
+                Option<ResolvedCorners>,
+                Option<ResolvedClipShape>,
+            )> = Vec::new();
             let mut cur = Some(bi);
             while let Some(i) = cur {
                 let bx = &boxes[i];
-                if let Some(c) = bx.clip {
-                    let entry = (c, bx.clip_radii);
+                if empty_clip[i] {
+                    // A degenerate `path()` clips to nothing: the
+                    // entry is an empty rect, which the renderer
+                    // turns into an empty scissor (the run is
+                    // skipped, never drawn).
+                    let entry = ([0.0, 0.0, 0.0, 0.0], None, None);
+                    if chain.last() != Some(&entry) {
+                        chain.push(entry);
+                    }
+                } else if let Some(shape) = &paint_shapes[i] {
+                    let rect = match (bx.clip, shape.bounds()) {
+                        (Some(c), Some(b)) => Some(intersect_rects(c, b)),
+                        (Some(c), None) => Some(c),
+                        (None, b) => b,
+                    };
+                    if let Some(rect) = rect {
+                        let entry = (rect, bx.clip_radii, Some(shape.clone()));
+                        if chain.last() != Some(&entry) {
+                            chain.push(entry);
+                        }
+                    }
+                } else if let Some(c) = bx.clip {
+                    let entry = (c, bx.clip_radii, None);
                     if chain.last() != Some(&entry) {
                         chain.push(entry);
                     }
@@ -1114,7 +1205,11 @@ impl DisplayList {
         // The two stacks the walk maintains, reconciled per box
         // against the box's own chains (pop to the common prefix,
         // then push the rest).
-        let mut clip_stack: Vec<([f32; 4], Option<ResolvedCorners>)> = Vec::new();
+        let mut clip_stack: Vec<(
+            [f32; 4],
+            Option<ResolvedCorners>,
+            Option<ResolvedClipShape>,
+        )> = Vec::new();
         let mut opacity_stack: Vec<(u64, f32)> = Vec::new();
         // The fixed stack (M6 Phase 3, Rec 1): at most one level —
         // a box is either inside a viewport-fixed subtree or it
@@ -1169,12 +1264,19 @@ impl DisplayList {
             // Rec 5: reconcile the clip stack against this box's
             // chain, each entry mapped to page space by the box's
             // own page transform.
-            let page_chain: Vec<([f32; 4], Option<ResolvedCorners>)> = clip_chain(bi)
+            let page_chain: Vec<(
+                [f32; 4],
+                Option<ResolvedCorners>,
+                Option<ResolvedClipShape>,
+            )> = clip_chain(bi)
                 .iter()
-                .map(|(r, radii)| {
+                .map(|(r, radii, shape)| {
                     (
                         transform_rect(*r, &page_t),
                         radii.map(|r| scale_radii(r, &page_t)),
+                        shape
+                            .as_ref()
+                            .and_then(|s| transform_clip_shape(s, &page_t)),
                     )
                 })
                 .collect();
@@ -1182,12 +1284,13 @@ impl DisplayList {
                 &mut list,
                 &mut clip_stack,
                 &page_chain,
-                |&(r, radii)| DisplayItem::PushClip {
+                |&(r, radii, ref shape)| DisplayItem::PushClip {
                     x: r[0],
                     y: r[1],
                     width: r[2],
                     height: r[3],
                     radii,
+                    shape: shape.clone(),
                 },
                 || DisplayItem::PopClip,
             );
@@ -1368,6 +1471,7 @@ impl DisplayList {
                         } else {
                             Some(scale_radii(bx.radii, &page_t))
                         },
+                        shape: None,
                     });
                     for [x, y, w, h] in tiles {
                         list.0.push(DisplayItem::Image {
@@ -1410,6 +1514,7 @@ impl DisplayList {
                             width: clip_rect[2],
                             height: clip_rect[3],
                             radii: Some(scale_radii(bx.radii, &page_t)),
+                            shape: None,
                         });
                     }
                     match &gradient.kind {
@@ -1474,6 +1579,7 @@ impl DisplayList {
                         } else {
                             Some(scale_radii(bx.radii, &page_t))
                         },
+                        shape: None,
                     });
                 }
                 list.0.push(DisplayItem::Image {
@@ -1566,6 +1672,7 @@ impl DisplayList {
                             } else {
                                 Some(scale_radii(bx.radii, &page_t))
                             },
+                            shape: None,
                         });
                     }
                     list.0.push(DisplayItem::Blob {
@@ -2070,6 +2177,56 @@ pub(crate) fn transform_rect(rect: [f32; 4], matrix: &Affine) -> [f32; 4] {
     [min_x, min_y, max_x - min_x, max_y - min_y]
 }
 
+/// Intersect two `[x, y, w, h]` rects, clamping an empty
+/// intersection to a zero-size rect (layout's
+/// `intersect_clip`): an empty clip must stay an entry (the
+/// renderer skips its runs), never vanish and unclip.
+pub(crate) fn intersect_rects(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x = a[0].max(b[0]);
+    let y = a[1].max(b[1]);
+    let x2 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y2 = (a[1] + a[3]).min(b[1] + b[3]);
+    [x, y, (x2 - x).max(0.0), (y2 - y).max(0.0)]
+}
+
+/// Map a resolved `clip-path` shape through a page transform
+/// (record 113): polygon points map exactly; an ellipse centre
+/// maps exactly and its radii scale by the transform's per-axis
+/// stretch (the same approximation `scale_radii` makes for
+/// corner radii — exact for translate/scale). A `Path` never
+/// reaches here (paint flattens it first) and drops to `None`.
+pub(crate) fn transform_clip_shape(
+    shape: &ResolvedClipShape,
+    matrix: &Affine,
+) -> Option<ResolvedClipShape> {
+    match shape {
+        ResolvedClipShape::Polygon { points, even_odd } => {
+            Some(ResolvedClipShape::Polygon {
+                points: points
+                    .iter()
+                    .map(|&[x, y]| {
+                        let (x, y) = matrix.apply(x, y);
+                        [x, y]
+                    })
+                    .collect(),
+                even_odd: *even_odd,
+            })
+        }
+        ResolvedClipShape::Ellipse { cx, cy, rx, ry } => {
+            let (cx, cy) = matrix.apply(*cx, *cy);
+            let sx = (matrix.a * matrix.a + matrix.b * matrix.b).sqrt();
+            let sy = (matrix.c * matrix.c + matrix.d * matrix.d).sqrt();
+            Some(ResolvedClipShape::Ellipse {
+                cx,
+                cy,
+                rx: rx * sx,
+                ry: ry * sy,
+            })
+        }
+        ResolvedClipShape::Path { .. } => None,
+    }
+}
+
 /// Scale corner radii by a transform's per-axis stretch (M6
 /// Phase 2, Rec 5): the x-radius scales with the x-axis stretch
 /// `|(a, b)|`, the y-radius with `|(c, d)|`. Exact for
@@ -2112,6 +2269,31 @@ fn check_radii(radii: ResolvedCorners) -> Result<(), ValidationError> {
         check_size(ry)?;
     }
     Ok(())
+}
+
+/// Validate a `clip-path` shape on a `PushClip` (record 113):
+/// polygon points finite and in range, ellipse radii finite and
+/// non-negative. A `Path` never rides a `PushClip` (paint flattens
+/// it first) — one that does is a validation error, not a silent
+/// unclip.
+fn check_clip_shape(shape: &ResolvedClipShape) -> Result<(), ValidationError> {
+    match shape {
+        ResolvedClipShape::Polygon { points, .. } => {
+            for &[x, y] in points {
+                check_coord(x)?;
+                check_coord(y)?;
+            }
+            Ok(())
+        }
+        ResolvedClipShape::Ellipse { cx, cy, rx, ry } => {
+            check_coord(*cx)?;
+            check_coord(*cy)?;
+            check_size(*rx)?;
+            check_size(*ry)?;
+            Ok(())
+        }
+        ResolvedClipShape::Path { .. } => Err(ValidationError::UnflattenedClipPath),
+    }
 }
 
 /// One resolved shadow layer as a display item, for `box`'s border
@@ -3898,6 +4080,186 @@ mod tests {
     }
 
     #[test]
+    fn record113_clip_path_polygon_reaches_display_list() {
+        // Record 113: a `clip-path: polygon()` rides the
+        // display list as a `PushClip` shape (page coordinates),
+        // with the polygon's bounding box as its rect — the
+        // real paint path, not a parse-only check.
+        let dom = parse_html(
+            "<html><head></head><body><div class=\"clip\"><div class=\"tall\">hello</div></div></body></html>",
+        );
+        let sheet = Stylesheet::parse(
+            ".clip { width: 200px; height: 100px; background-color: #ff0000; \
+             clip-path: polygon(0 0, 100% 0, 0 100%); } \
+             .tall { height: 200px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let list = DisplayList::build(&tree);
+        let shape_clip = list.0.iter().find_map(|item| match item {
+            DisplayItem::PushClip {
+                x,
+                y,
+                width,
+                height,
+                shape: Some(shape),
+                ..
+            } => Some((*x, *y, *width, *height, shape.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            shape_clip,
+            Some((
+                8.0,
+                8.0,
+                200.0,
+                100.0,
+                ResolvedClipShape::Polygon {
+                    points: vec![[8.0, 8.0], [208.0, 8.0], [8.0, 108.0]],
+                    even_odd: false,
+                }
+            ))
+        );
+        list.validate(&ResourceTable::new())
+            .expect("list is valid");
+    }
+
+    #[test]
+    fn record113_clip_path_circle_and_ellipse_reach_display_list() {
+        // Record 113: `circle()` / `ellipse()` ride the list as
+        // `Ellipse` shapes with the bbox as the clip rect.
+        let dom = parse_html(
+            "<html><head></head><body><div class=\"circ\">x</div><div class=\"ell\">x</div></body></html>",
+        );
+        let sheet = Stylesheet::parse(
+            ".circ { width: 200px; height: 100px; clip-path: circle(50px at left top); } \
+             .ell { width: 200px; height: 100px; clip-path: ellipse(50% 30% at 20% 80%); }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let list = DisplayList::build(&tree);
+        let shapes: Vec<ResolvedClipShape> = list
+            .0
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::PushClip {
+                    shape: Some(shape),
+                    ..
+                } => Some(shape.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shapes.len(), 2, "shapes: {shapes:?}");
+        assert_eq!(
+            shapes[0],
+            ResolvedClipShape::Ellipse {
+                cx: 8.0,
+                cy: 8.0,
+                rx: 50.0,
+                ry: 50.0,
+            }
+        );
+        // Second div, box at y=108: centre (48, 188); 30% of 100
+        // is 30 within float dust.
+        assert!(
+            matches!(shapes[1], ResolvedClipShape::Ellipse { cx, cy, rx, ry }
+                if (cx - 48.0).abs() < 0.01 && (cy - 188.0).abs() < 0.01
+                    && (rx - 100.0).abs() < 0.01 && (ry - 30.0).abs() < 0.01),
+            "ellipse shape: {:?}",
+            shapes[1]
+        );
+        list.validate(&ResourceTable::new())
+            .expect("list is valid");
+    }
+
+    #[test]
+    fn record113_clip_path_path_flattens_to_polygon() {
+        // Record 113: `path()` is flattened to a polygon in
+        // layout space before it reaches the list — including a
+        // two-subpath path (outer square + hole), whose bridge
+        // out-and-back keeps the even-odd test correct.
+        let dom = parse_html(
+            "<html><head></head><body><div class=\"tri\">x</div><div class=\"hole\">x</div></body></html>",
+        );
+        let sheet = Stylesheet::parse(
+            ".tri { width: 200px; height: 100px; clip-path: path(\"M 0 0 L 100 0 L 0 100 Z\"); } \
+             .hole { width: 200px; height: 100px; clip-path: path(evenodd, 'M 10 10 H 90 V 90 H 10 Z M 30 30 H 70 V 70 H 30 Z'); }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let list = DisplayList::build(&tree);
+        let shapes: Vec<ResolvedClipShape> = list
+            .0
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::PushClip {
+                    shape: Some(shape),
+                    ..
+                } => Some(shape.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            vec![
+                ResolvedClipShape::Polygon {
+                    points: vec![[8.0, 8.0], [108.0, 8.0], [8.0, 108.0], [8.0, 8.0]],
+                    even_odd: false,
+                },
+                ResolvedClipShape::Polygon {
+                    points: vec![
+                        [18.0, 118.0],
+                        [98.0, 118.0],
+                        [98.0, 198.0],
+                        [18.0, 198.0],
+                        [18.0, 118.0],
+                        [38.0, 138.0],
+                        [78.0, 138.0],
+                        [78.0, 178.0],
+                        [38.0, 178.0],
+                        [38.0, 138.0],
+                        [18.0, 118.0],
+                    ],
+                    even_odd: true,
+                },
+            ],
+            "shapes: {shapes:?}"
+        );
+        list.validate(&ResourceTable::new())
+            .expect("list is valid");
+    }
+
+    #[test]
+    fn record113_clip_path_degenerate_path_clips_to_nothing() {
+        // Record 113: a `path()` that parses but encloses no area
+        // (`M 0 0`) clips to an empty rect — nothing paints — and
+        // an unparseable path drops the declaration (no clip).
+        let dom = parse_html(
+            "<html><head></head><body><div class=\"dot\">x</div><div class=\"bad\">x</div></body></html>",
+        );
+        let sheet = Stylesheet::parse(
+            ".dot { width: 200px; height: 100px; clip-path: path(\"M 0 0\"); } \
+             .bad { width: 200px; height: 100px; clip-path: path(\"garbage\"); }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let list = DisplayList::build(&tree);
+        let clips: Vec<[f32; 4]> = list
+            .0
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::PushClip {
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                } => Some([*x, *y, *width, *height]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clips, vec![[0.0, 0.0, 0.0, 0.0]], "clips: {clips:?}");
+        list.validate(&ResourceTable::new())
+            .expect("list is valid");
+    }
+
+    #[test]
     fn damage_rect_unions_and_push_clip_carries_radii() {
         let a = DamageRect {
             x: 0.0,
@@ -3941,6 +4303,7 @@ mod tests {
             width: 100.0,
             height: 50.0,
             radii: Some(radii),
+            shape: None,
         });
         list.push(DisplayItem::PopClip);
         let back = DisplayList::from_bytes(&list.to_bytes()).expect("list decodes");
@@ -4418,9 +4781,17 @@ mod tests {
             .collect();
         assert_eq!(clips.len(), 1, "one clip around the cover: {clips:?}");
         match clips[0] {
-            DisplayItem::PushClip { x, y, width, height, radii } => {
+            DisplayItem::PushClip {
+                x,
+                y,
+                width,
+                height,
+                radii,
+                shape,
+            } => {
                 assert!((*x, *y, *width, *height) == (8.0, 8.0, 100.0, 100.0));
                 assert_eq!(*radii, None);
+                assert_eq!(*shape, None);
             }
             _ => unreachable!(),
         }

@@ -67,12 +67,12 @@ pub enum Value {
     },
     /// `border-radius: 1-4 lengths` (elliptical `/` radii are dropped).
     BorderRadius(BorderRadius),
-    /// `clip-path: inset(<top> <right> <bottom> <left> [round <radii>])`
-    /// (record 99 — the dominant real-world form: Facebook's
-    /// `clip-path` uses are overwhelmingly `inset()`). `none`
-    /// clears it. `circle()` / `ellipse()` / `polygon()` /
-    /// `path()` / `url()` / `var()` / `calc()`-bearing values are
-    /// not modelled and stay `Raw` (the declaration is dropped).
+    /// `clip-path: inset(...)` (record 99 — the dominant
+    /// real-world form: Facebook's `clip-path` uses are
+    /// overwhelmingly `inset()`) plus `polygon()` / `circle()` /
+    /// `ellipse()` / `path()` (record 113). `none` clears it.
+    /// `url()` / `var()` / `calc()`-bearing values are not
+    /// modelled and stay `Raw` (the declaration is dropped).
     ClipPath(ClipPath),
     /// One `border-top-left-radius` / `border-start-start-radius`
     /// (etc.) corner: a single length. The corner it lands on is
@@ -1283,6 +1283,67 @@ impl ResolvedCorners {
     }
 }
 
+/// A `clip-path` shape resolved against its element's border box
+/// (record 113): points / centres / radii in layout coordinates
+/// (page space minus the box's page transform — paint maps them
+/// through the transform). `Polygon` and `Ellipse` are final;
+/// `Path` still carries the raw `d` — layout cannot parse paths
+/// (no pluto-paint dependency) — and paint flattens it to a
+/// `Polygon` before it reaches the display list. Kept as plain
+/// numbers / a string so the display list can carry them over
+/// IPC (postcard).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ResolvedClipShape {
+    Polygon {
+        points: Vec<[f32; 2]>,
+        even_odd: bool,
+    },
+    Ellipse {
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+    },
+    Path {
+        d: String,
+        even_odd: bool,
+    },
+}
+
+impl ResolvedClipShape {
+    /// The shape's axis-aligned bounding box `[x, y, w, h]`, or
+    /// `None` for a `Path` (its bounds need the parsed path —
+    /// paint computes them when it flattens).
+    pub fn bounds(&self) -> Option<[f32; 4]> {
+        match self {
+            Self::Polygon { points, .. } => {
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for &[x, y] in points {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+                if min_x.is_finite() {
+                    Some([min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0)])
+                } else {
+                    None
+                }
+            }
+            Self::Ellipse { cx, cy, rx, ry } => Some([
+                cx - rx,
+                cy - ry,
+                (2.0 * rx).max(0.0),
+                (2.0 * ry).max(0.0),
+            ]),
+            Self::Path { .. } => None,
+        }
+    }
+}
+
 impl BorderRadius {
     /// Resolve this `border-radius` against a box of `width` ×
     /// `height`: each corner's single length becomes `(rx, ry)` —
@@ -1421,11 +1482,15 @@ pub struct BorderRadius {
     pub bottom_left: CssLength,
 }
 
-/// `clip-path` (record 99): only `inset()` is modelled. The four
-/// offsets resolve against the element's own border box at layout
-/// time (percentages of its width for left/right, height for
-/// top/bottom); `round` reuses `BorderRadius` (horizontal radii
+/// `clip-path` (records 99, 113): `inset()` plus the remaining
+/// basic shapes — `polygon()`, `circle()`, `ellipse()`, `path()`.
+/// The offsets / points / radii resolve against the element's own
+/// border box at layout time (percentages of its width for
+/// left/right / x, height for top/bottom / y; a circle radius
+/// percentage resolves against `sqrt(w² + h²) / sqrt(2)`, per
+/// css-shapes). `round` reuses `BorderRadius` (horizontal radii
 /// only — the `/` vertical set is dropped, like `border-radius`).
+/// `url()` references are out of scope and fall back to `Raw`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClipPath {
     None,
@@ -1436,6 +1501,66 @@ pub enum ClipPath {
         left: CssLength,
         round: Option<BorderRadius>,
     },
+    Polygon {
+        points: Vec<(CssLength, CssLength)>,
+        even_odd: bool,
+    },
+    Circle {
+        radius: ShapeRadius,
+        position: (ClipEdgeOffset, ClipEdgeOffset),
+    },
+    Ellipse {
+        rx: ShapeRadius,
+        ry: ShapeRadius,
+        position: (ClipEdgeOffset, ClipEdgeOffset),
+    },
+    Path {
+        /// SVG path data, exactly as written (case-sensitive:
+        /// `M` and `m` differ). Flattened to a polygon at paint
+        /// time — layout cannot parse paths (no pluto-paint
+        /// dependency), and the data needs no box to resolve.
+        d: String,
+        even_odd: bool,
+    },
+}
+
+/// One axis of a `clip-path` `at <position>`: an offset from the
+/// start edge (`left` / `top`, or a bare length / percentage) or
+/// from the end edge (`right 10px` / `bottom 5%`). `center` is
+/// `Start(Percentage(50))`. Resolved at layout time, where the
+/// end form needs the box size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClipEdgeOffset {
+    Start(CssLength),
+    End(CssLength),
+}
+
+impl ClipEdgeOffset {
+    /// The centre of an axis: 50% from the start edge.
+    pub const CENTER: Self = Self::Start(CssLength::Percentage(50.0));
+
+    pub fn resolve_px(
+        self,
+        font_size: f32,
+        root_font_size: f32,
+        viewport: (f32, f32),
+        base: f32,
+    ) -> f32 {
+        match self {
+            Self::Start(l) => l.resolve_px(font_size, root_font_size, viewport, base),
+            Self::End(l) => base - l.resolve_px(font_size, root_font_size, viewport, base),
+        }
+    }
+}
+
+/// A `circle()` / `ellipse()` radius: an explicit length, or the
+/// distance from the centre to the nearest (`closest-side`) or
+/// farthest (`farthest-side`) side of the reference box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShapeRadius {
+    Length(CssLength),
+    ClosestSide,
+    FarthestSide,
 }
 
 /// One `box-shadow` layer.
@@ -5305,15 +5430,347 @@ fn expand_font_shorthand(raw: &str, important: bool) -> Option<Vec<Declaration>>
 
 /// Parse `border-radius: 1-4 lengths`. The elliptical part after `/`
 /// is dropped (not modelled yet). `None` keeps the `Raw` fallback.
-/// Parse `clip-path: inset(...)` / `none`. `None` keeps the `Raw`
-/// fallback (the declaration is dropped). Only `inset()` is
-/// modelled; `circle()` / `polygon()` / `path()` / `url()` /
-/// `var()` and `calc()`-bearing values drop.
+/// Format a [`ShapeRadius`] back to CSS (`50px`, `closest-side`).
+fn fmt_shape_radius(radius: ShapeRadius) -> String {
+    match radius {
+        ShapeRadius::Length(l) => format!("{l}"),
+        ShapeRadius::ClosestSide => "closest-side".to_string(),
+        ShapeRadius::FarthestSide => "farthest-side".to_string(),
+    }
+}
+
+/// Format an `at <position>` back to CSS. One token per axis
+/// when both are start-anchored (`left top`, `20% center`);
+/// otherwise the explicit 4-value edge-offset form (`right 10px
+/// top 50%`), which the parser reads back exactly.
+fn fmt_clip_position(position: (ClipEdgeOffset, ClipEdgeOffset)) -> String {
+    let single = |o: ClipEdgeOffset, horizontal: bool| -> Option<String> {
+        let (start_kw, end_kw) = if horizontal {
+            ("left", "right")
+        } else {
+            ("top", "bottom")
+        };
+        Some(match o {
+            ClipEdgeOffset::Start(CssLength::Percentage(0.0)) => start_kw.to_string(),
+            ClipEdgeOffset::Start(CssLength::Percentage(50.0)) => "center".to_string(),
+            ClipEdgeOffset::Start(CssLength::Percentage(100.0)) => end_kw.to_string(),
+            ClipEdgeOffset::Start(l) => format!("{l}"),
+            ClipEdgeOffset::End(CssLength::Percentage(0.0)) => end_kw.to_string(),
+            ClipEdgeOffset::End(_) => return None,
+        })
+    };
+    if let (Some(x), Some(y)) = (single(position.0, true), single(position.1, false)) {
+        return format!("{x} {y}");
+    }
+    let pair = |o: ClipEdgeOffset, horizontal: bool| -> String {
+        match o {
+            ClipEdgeOffset::Start(l) => {
+                format!("{} {l}", if horizontal { "left" } else { "top" })
+            }
+            ClipEdgeOffset::End(l) => {
+                format!("{} {l}", if horizontal { "right" } else { "bottom" })
+            }
+        }
+    };
+    format!("{} {}", pair(position.0, true), pair(position.1, false))
+}
+
+/// Parse `clip-path: inset(...)` / `polygon(...)` /
+/// `circle(...)` / `ellipse(...)` / `path(...)` / `none`. `None`
+/// keeps the `Raw` fallback (the declaration is dropped). `url()`
+/// references are out of scope, and `calc()`- / `var()`-bearing
+/// values drop (record 99 behaviour, kept for every shape).
 fn parse_clip_path(raw: &str) -> Option<Value> {
     let raw = raw.trim();
     if raw.eq_ignore_ascii_case("none") {
         return Some(Value::ClipPath(ClipPath::None));
     }
+    if raw.contains("calc(") || raw.contains("var(") {
+        return None;
+    }
+    // `inset()` keeps its record-99 parser verbatim.
+    if raw
+        .strip_prefix("inset(")
+        .and_then(|s| s.strip_suffix(')'))
+        .is_some()
+    {
+        return parse_clip_path_inset(raw);
+    }
+    let lower = raw.to_ascii_lowercase();
+    // `path()` data is case-sensitive (`M` vs `m`), so it is
+    // read from the original text, not the lowered copy.
+    if lower.starts_with("path(") {
+        return parse_clip_path_fn(raw).map(Value::ClipPath);
+    }
+    let (name, inner) = lower.split_once('(')?;
+    let inner = inner.strip_suffix(')')?;
+    match name {
+        "polygon" => parse_clip_polygon(inner).map(Value::ClipPath),
+        "circle" => parse_clip_circle(inner).map(Value::ClipPath),
+        "ellipse" => parse_clip_ellipse(inner).map(Value::ClipPath),
+        _ => None,
+    }
+}
+
+/// One length token as a [`CssLength`], or `None` when the token
+/// is not a length in any unit this type models.
+fn clip_length(tok: &str) -> Option<CssLength> {
+    CssLength::from_value(&parse_value(tok.trim()))
+}
+
+/// A `circle()` / `ellipse()` radius token: a length (negative
+/// radii are invalid CSS and drop the declaration), or an
+/// extent keyword.
+fn clip_shape_radius(tok: &str) -> Option<ShapeRadius> {
+    match tok.trim() {
+        "closest-side" => Some(ShapeRadius::ClosestSide),
+        "farthest-side" => Some(ShapeRadius::FarthestSide),
+        t => {
+            let len = clip_length(t)?;
+            let negative = matches!(
+                len,
+                CssLength::Px(v)
+                    | CssLength::Percentage(v)
+                    | CssLength::Em(v)
+                    | CssLength::Rem(v)
+                    | CssLength::Vh(v)
+                    | CssLength::Vw(v)
+                    if v < 0.0
+            );
+            if negative {
+                return None;
+            }
+            Some(ShapeRadius::Length(len))
+        }
+    }
+}
+
+/// Split a shape prelude (`circle(50px at left top)`) at its
+/// ` at <position>` tail: the head tokens and the position text.
+/// A leading `at` (`circle(at center)`) is a tail with an empty
+/// head.
+fn split_at_tail(inner: &str) -> (&str, Option<&str>) {
+    let inner = inner.trim();
+    if let Some(pos) = inner.strip_prefix("at ") {
+        return ("", Some(pos));
+    }
+    match inner.split_once(" at ") {
+        Some((h, a)) => (h, Some(a)),
+        None => (inner, None),
+    }
+}
+
+/// Parse an `at <position>`: 1–2 values (keywords, lengths,
+/// percentages) or the 3–4 value edge-offset form (`right 10px
+/// top 20px`). A bare `center` in the 3–4 value form is not
+/// modelled (it takes no offset) and drops the declaration.
+fn parse_clip_position(s: &str) -> Option<(ClipEdgeOffset, ClipEdgeOffset)> {
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    if toks.is_empty() || toks.len() > 4 {
+        return None;
+    }
+    if toks.len() <= 2 {
+        // One token per axis; a length's axis is its position
+        // (first = x, second = y), a keyword keeps its own.
+        #[derive(Clone, Copy)]
+        enum Axis {
+            X(ClipEdgeOffset),
+            Y(ClipEdgeOffset),
+            Either,
+        }
+        let classify = |tok: &str, first: bool| -> Option<Axis> {
+            match tok {
+                "left" => Some(Axis::X(ClipEdgeOffset::Start(CssLength::Percentage(0.0)))),
+                "right" => Some(Axis::X(ClipEdgeOffset::End(CssLength::Percentage(0.0)))),
+                "top" => Some(Axis::Y(ClipEdgeOffset::Start(CssLength::Percentage(0.0)))),
+                "bottom" => Some(Axis::Y(ClipEdgeOffset::End(CssLength::Percentage(0.0)))),
+                "center" => Some(Axis::Either),
+                _ => {
+                    let len = clip_length(tok)?;
+                    Some(if first {
+                        Axis::X(ClipEdgeOffset::Start(len))
+                    } else {
+                        Axis::Y(ClipEdgeOffset::Start(len))
+                    })
+                }
+            }
+        };
+        let center = ClipEdgeOffset::CENTER;
+        if toks.len() == 1 {
+            return Some(match classify(toks[0], true)? {
+                Axis::X(x) => (x, center),
+                Axis::Y(y) => (center, y),
+                Axis::Either => (center, center),
+            });
+        }
+        let (a, b) = (classify(toks[0], true)?, classify(toks[1], false)?);
+        return Some(match (a, b) {
+            (Axis::X(x), Axis::Y(y)) | (Axis::Y(y), Axis::X(x)) => (x, y),
+            (Axis::X(x), Axis::Either) => (x, center),
+            (Axis::Either, Axis::Y(y)) | (Axis::Y(y), Axis::Either) => (center, y),
+            (Axis::Either, Axis::Either) => (center, center),
+            _ => return None,
+        });
+    }
+    // 3–4 tokens: (keyword [offset]) pairs, one horizontal and
+    // one vertical, in either order.
+    let mut pairs: Vec<(bool, ClipEdgeOffset)> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let (horizontal, base) = match toks[i] {
+            "left" => (true, ClipEdgeOffset::Start(CssLength::Percentage(0.0))),
+            "right" => (true, ClipEdgeOffset::End(CssLength::Percentage(0.0))),
+            "top" => (false, ClipEdgeOffset::Start(CssLength::Percentage(0.0))),
+            "bottom" => (false, ClipEdgeOffset::End(CssLength::Percentage(0.0))),
+            _ => return None,
+        };
+        i += 1;
+        let edge = if i < toks.len()
+            && let Some(len) = clip_length(toks[i])
+        {
+            i += 1;
+            match base {
+                ClipEdgeOffset::Start(_) => ClipEdgeOffset::Start(len),
+                ClipEdgeOffset::End(_) => ClipEdgeOffset::End(len),
+            }
+        } else {
+            base
+        };
+        pairs.push((horizontal, edge));
+    }
+    if pairs.len() != 2 || pairs[0].0 == pairs[1].0 {
+        return None;
+    }
+    let x = pairs.iter().find(|p| p.0).map(|p| p.1)?;
+    let y = pairs.iter().find(|p| !p.0).map(|p| p.1)?;
+    Some((x, y))
+}
+
+/// `polygon([evenodd|nonzero,] <x> <y>, ...)`: comma-separated
+/// point pairs. A segment that is not exactly two lengths (an
+/// odd point count, a stray keyword) drops the declaration —
+/// it must not panic, and a lone value cannot form a point.
+fn parse_clip_polygon(inner: &str) -> Option<ClipPath> {
+    let segments: Vec<&str> = inner.split(',').collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let mut even_odd = false;
+    let mut first = 0;
+    match segments[0].trim() {
+        "evenodd" => {
+            even_odd = true;
+            first = 1;
+        }
+        "nonzero" => first = 1,
+        _ => {}
+    }
+    if segments.len() - first < 1 {
+        return None;
+    }
+    let mut points = Vec::with_capacity(segments.len() - first);
+    for seg in &segments[first..] {
+        let toks: Vec<&str> = seg.split_whitespace().collect();
+        if toks.len() != 2 {
+            return None;
+        }
+        points.push((clip_length(toks[0])?, clip_length(toks[1])?));
+    }
+    Some(ClipPath::Polygon { points, even_odd })
+}
+
+/// `circle([<length> | closest-side | farthest-side]? [at
+/// <position>]?)`: the radius defaults to `closest-side`, the
+/// position to the centre.
+fn parse_clip_circle(inner: &str) -> Option<ClipPath> {
+    // Normalise runs of whitespace first: the `" at "` split
+    // below would miss `50px  at  left top`.
+    let inner = inner
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (head, at) = split_at_tail(&inner);
+    let head = head.trim();
+    if !head.is_empty() && head.split_whitespace().count() > 1 {
+        return None;
+    }
+    let radius = if head.is_empty() {
+        ShapeRadius::ClosestSide
+    } else {
+        clip_shape_radius(head)?
+    };
+    let position = match at {
+        Some(p) => parse_clip_position(p)?,
+        None => (ClipEdgeOffset::CENTER, ClipEdgeOffset::CENTER),
+    };
+    Some(ClipPath::Circle { radius, position })
+}
+
+/// `ellipse([<length> <length> | <keyword>{1,2}]? [at
+/// <position>]?)`: two lengths, or one keyword (both axes) or
+/// two. A single length is invalid — an ellipse needs both radii.
+fn parse_clip_ellipse(inner: &str) -> Option<ClipPath> {
+    let inner = inner
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (head, at) = split_at_tail(&inner);
+    let toks: Vec<&str> = head.split_whitespace().collect();
+    let (rx, ry) = match toks.len() {
+        0 => (ShapeRadius::ClosestSide, ShapeRadius::ClosestSide),
+        1 => match clip_shape_radius(toks[0])? {
+            ShapeRadius::Length(_) => return None,
+            kw => (kw, kw),
+        },
+        2 => (clip_shape_radius(toks[0])?, clip_shape_radius(toks[1])?),
+        _ => return None,
+    };
+    if matches!(
+        (rx, ry),
+        (ShapeRadius::Length(_), ShapeRadius::ClosestSide)
+            | (ShapeRadius::Length(_), ShapeRadius::FarthestSide)
+            | (ShapeRadius::ClosestSide, ShapeRadius::Length(_))
+            | (ShapeRadius::FarthestSide, ShapeRadius::Length(_))
+    ) {
+        return None;
+    }
+    let position = match at {
+        Some(p) => parse_clip_position(p)?,
+        None => (ClipEdgeOffset::CENTER, ClipEdgeOffset::CENTER),
+    };
+    Some(ClipPath::Ellipse { rx, ry, position })
+}
+
+/// `path([evenodd|nonzero,]? "<string>")`: the data is kept
+/// verbatim (case-sensitive) and flattened at paint time. An
+/// empty string clips nothing real, so it drops the declaration.
+fn parse_clip_path_fn(raw: &str) -> Option<ClipPath> {
+    let inner = raw.trim();
+    let inner = inner.get("path(".len()..)?.strip_suffix(')')?;
+    let inner = inner.trim();
+    let (even_odd, data) = match inner.split_once(',') {
+        Some((rule, rest)) if rule.trim().eq_ignore_ascii_case("evenodd") => {
+            (true, rest.trim())
+        }
+        Some((rule, rest)) if rule.trim().eq_ignore_ascii_case("nonzero") => {
+            (false, rest.trim())
+        }
+        _ => (false, inner),
+    };
+    let data = data.strip_prefix('"').and_then(|s| s.strip_suffix('"')).or_else(|| {
+        data.strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+    })?;
+    if data.trim().is_empty() {
+        return None;
+    }
+    Some(ClipPath::Path {
+        d: data.to_string(),
+        even_odd,
+    })
+}
+
+fn parse_clip_path_inset(raw: &str) -> Option<Value> {
     let inner = raw
         .strip_prefix("inset(")
         .and_then(|s| s.strip_suffix(')'))?;
@@ -7267,6 +7724,66 @@ fn named_color(name: &str) -> Option<(u8, u8, u8)> {
     })
 }
 
+impl fmt::Display for ClipPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClipPath::None => write!(f, "none"),
+            ClipPath::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                round,
+            } => {
+                let mut s = format!("inset({top} {right} {bottom} {left}");
+                if let Some(round) = round {
+                    s.push_str(&format!(
+                        " round {} {} {} {}",
+                        round.top_left, round.top_right, round.bottom_right, round.bottom_left
+                    ));
+                }
+                s.push(')');
+                write!(f, "{s}")
+            }
+            ClipPath::Polygon { points, even_odd } => {
+                let pts: Vec<String> = points
+                    .iter()
+                    .map(|(x, y)| format!("{x} {y}"))
+                    .collect();
+                if *even_odd {
+                    write!(f, "polygon(evenodd, {})", pts.join(", "))
+                } else {
+                    write!(f, "polygon({})", pts.join(", "))
+                }
+            }
+            ClipPath::Circle { radius, position } => {
+                write!(
+                    f,
+                    "circle({} at {})",
+                    fmt_shape_radius(*radius),
+                    fmt_clip_position(*position)
+                )
+            }
+            ClipPath::Ellipse { rx, ry, position } => {
+                write!(
+                    f,
+                    "ellipse({} {} at {})",
+                    fmt_shape_radius(*rx),
+                    fmt_shape_radius(*ry),
+                    fmt_clip_position(*position)
+                )
+            }
+            ClipPath::Path { d, even_odd } => {
+                if *even_odd {
+                    write!(f, "path(evenodd, \"{d}\")")
+                } else {
+                    write!(f, "path(\"{d}\")")
+                }
+            }
+        }
+    }
+}
+
 impl fmt::Display for BorderStyle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
@@ -7577,26 +8094,7 @@ impl fmt::Display for Value {
                     ),
                 }
             }
-            Value::ClipPath(cp) => match cp {
-                ClipPath::None => write!(f, "none"),
-                ClipPath::Inset {
-                    top,
-                    right,
-                    bottom,
-                    left,
-                    round,
-                } => {
-                    let mut s = format!("inset({top} {right} {bottom} {left}");
-                    if let Some(round) = round {
-                        s.push_str(&format!(
-                            " round {} {} {} {}",
-                            round.top_left, round.top_right, round.bottom_right, round.bottom_left
-                        ));
-                    }
-                    s.push(')');
-                    write!(f, "{s}")
-                }
-            },
+            Value::ClipPath(cp) => write!(f, "{cp}"),
             Value::ColorMix {
                 space,
                 hue,
@@ -9005,9 +9503,10 @@ mod tests {
     #[test]
     fn record99_clip_path_inset_parses() {
         // Record 99: `clip-path: inset()` parses to a typed
-        // `ClipPath`; `none` clears it; `polygon()` / `circle()` /
-        // `calc()`-bearing values stay `Raw` (the declaration is
-        // dropped at apply time).
+        // `ClipPath`; `none` clears it; `calc()`-bearing values
+        // stay `Raw` (the declaration is dropped at apply time).
+        // Record 113: `polygon()` now parses too (it was `Raw`
+        // in record 99).
         let sheet = Stylesheet::parse(
             "a { clip-path: inset(10px 20px 30px 40px); } \
              b { clip-path: inset(0 round 19px); } \
@@ -9056,9 +9555,157 @@ mod tests {
             decl(&sheet.rules[3], "clip-path"),
             Some(&Value::ClipPath(ClipPath::None))
         );
-        assert!(matches!(decl(&sheet.rules[4], "clip-path"), Some(Value::Raw(_))));
+        assert_eq!(
+            decl(&sheet.rules[4], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Polygon {
+                points: vec![
+                    (CssLength::Px(0.0), CssLength::Px(0.0)),
+                    (CssLength::Percentage(100.0), CssLength::Px(0.0)),
+                    (CssLength::Px(0.0), CssLength::Percentage(100.0)),
+                ],
+                even_odd: false,
+            }))
+        );
         assert!(matches!(decl(&sheet.rules[5], "clip-path"), Some(Value::Raw(_))));
         assert!(KNOWN_PROPERTIES.contains(&"clip-path"));
+    }
+
+    #[test]
+    fn record113_clip_path_shapes_parse() {
+        // Record 113: `polygon()` / `circle()` / `ellipse()` /
+        // `path()` parse to typed `ClipPath`s; degenerate input
+        // stays `Raw` and never panics.
+        let sheet = Stylesheet::parse(
+            "a { clip-path: polygon(evenodd, 0 0, 100% 0, 50% 100%); } \
+             b { clip-path: circle(50px at left top); } \
+             c { clip-path: circle(closest-side at 20% 80%); } \
+             d { clip-path: circle(farthest-side); } \
+             e { clip-path: circle(at center); } \
+             f { clip-path: ellipse(50% 30% at right 10px top 20px); } \
+             g { clip-path: ellipse(closest-side farthest-side); } \
+             h { clip-path: path(\"M 0 0 L 100 0 L 0 100 Z\"); } \
+             i { clip-path: path(evenodd, 'M 10 10 H 90 V 90 H 10 Z M 30 30 H 70 V 70 H 30 Z'); } \
+             j { clip-path: url(#clip); } \
+             k { clip-path: polygon(0 0, 100% 0, 50%); } \
+             l { clip-path: polygon(0 0); } \
+             m { clip-path: polygon(); } \
+             n { clip-path: circle(-5px); } \
+             o { clip-path: ellipse(50%); } \
+             p { clip-path: path(\"\"); } \
+             q { clip-path: circle(10px 20px); }",
+        );
+        assert!(sheet.errors.is_empty(), "errors: {:?}", sheet.errors);
+        assert_eq!(
+            decl(&sheet.rules[0], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Polygon {
+                points: vec![
+                    (CssLength::Px(0.0), CssLength::Px(0.0)),
+                    (CssLength::Percentage(100.0), CssLength::Px(0.0)),
+                    (CssLength::Percentage(50.0), CssLength::Percentage(100.0)),
+                ],
+                even_odd: true,
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[1], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Circle {
+                radius: ShapeRadius::Length(CssLength::Px(50.0)),
+                position: (
+                    ClipEdgeOffset::Start(CssLength::Percentage(0.0)),
+                    ClipEdgeOffset::Start(CssLength::Percentage(0.0)),
+                ),
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[2], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Circle {
+                radius: ShapeRadius::ClosestSide,
+                position: (
+                    ClipEdgeOffset::Start(CssLength::Percentage(20.0)),
+                    ClipEdgeOffset::Start(CssLength::Percentage(80.0)),
+                ),
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[3], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Circle {
+                radius: ShapeRadius::FarthestSide,
+                position: (ClipEdgeOffset::CENTER, ClipEdgeOffset::CENTER),
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[4], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Circle {
+                radius: ShapeRadius::ClosestSide,
+                position: (ClipEdgeOffset::CENTER, ClipEdgeOffset::CENTER),
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[5], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Ellipse {
+                rx: ShapeRadius::Length(CssLength::Percentage(50.0)),
+                ry: ShapeRadius::Length(CssLength::Percentage(30.0)),
+                position: (
+                    ClipEdgeOffset::End(CssLength::Px(10.0)),
+                    ClipEdgeOffset::Start(CssLength::Px(20.0)),
+                ),
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[6], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Ellipse {
+                rx: ShapeRadius::ClosestSide,
+                ry: ShapeRadius::FarthestSide,
+                position: (ClipEdgeOffset::CENTER, ClipEdgeOffset::CENTER),
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[7], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Path {
+                d: "M 0 0 L 100 0 L 0 100 Z".to_string(),
+                even_odd: false,
+            }))
+        );
+        assert_eq!(
+            decl(&sheet.rules[8], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Path {
+                d: "M 10 10 H 90 V 90 H 10 Z M 30 30 H 70 V 70 H 30 Z".to_string(),
+                even_odd: true,
+            }))
+        );
+        // `url()` is out of scope (record 113).
+        assert!(matches!(decl(&sheet.rules[9], "clip-path"), Some(Value::Raw(_))));
+        // Odd point count: the last segment is one length, not a point.
+        assert!(matches!(decl(&sheet.rules[10], "clip-path"), Some(Value::Raw(_))));
+        // A one-point polygon parses (it encloses no area, so it
+        // clips to nothing — layout's empty bbox does that).
+        assert_eq!(
+            decl(&sheet.rules[11], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Polygon {
+                points: vec![(CssLength::Px(0.0), CssLength::Px(0.0))],
+                even_odd: false,
+            }))
+        );
+        // Empty polygon, negative circle radius, one ellipse
+        // radius, empty path data, two circle radii: all invalid.
+        for (i, rule) in sheet.rules.iter().enumerate().skip(12) {
+            assert!(
+                matches!(decl(rule, "clip-path"), Some(Value::Raw(_))),
+                "rule {i} should stay Raw, got {:?}",
+                decl(rule, "clip-path")
+            );
+        }
+        // Display round-trips back through the parser.
+        let round_trip = |v: &Value| {
+            let text = format!("{v}");
+            let reparsed = Stylesheet::parse(&format!("x {{ clip-path: {text}; }}"));
+            assert_eq!(decl(&reparsed.rules[0], "clip-path"), Some(v), "round-trip: {text}");
+        };
+        round_trip(decl(&sheet.rules[0], "clip-path").unwrap());
+        round_trip(decl(&sheet.rules[1], "clip-path").unwrap());
+        round_trip(decl(&sheet.rules[5], "clip-path").unwrap());
+        round_trip(decl(&sheet.rules[7], "clip-path").unwrap());
+        round_trip(decl(&sheet.rules[8], "clip-path").unwrap());
     }
 
     #[test]

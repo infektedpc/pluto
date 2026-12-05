@@ -140,8 +140,10 @@ pub mod transport;
 /// timestamp, pointer id, delta mode and gesture phase), adds
 /// `SetFocused` and `ScrollViewport`. v2 bytes are rejected by
 /// [`decode_message`] — Pluto ships one binary, so a bump is a
-/// clean break, not a migration.
-pub const PROTOCOL_VERSION: u32 = 21;
+/// clean break, not a migration. 21 -> 22 (Record 113:
+/// `DisplayItem::PushClip` gains the `clip-path` shape, so a
+/// display list's postcard bytes change shape).
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1586,8 +1588,10 @@ mod tests {
         // `window.open` gains `WindowOpen` / `WindowClose` /
         // `WindowName` / `CrossTabMessage` worker-to-shell and
         // `SetOpener` / `WindowOpened` / `TabClosed` /
-        // `CrossTabMessage` shell-to-worker).
-        assert_eq!(PROTOCOL_VERSION, 21);
+        // `CrossTabMessage` shell-to-worker), and 21 -> 22 (Record
+        // 113: `DisplayItem::PushClip` gains the `clip-path`
+        // shape, so a display list's postcard bytes change shape).
+        assert_eq!(PROTOCOL_VERSION, 22);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! plus glyph-atlas text.
 //!
 //! Five pipelines share one uniform (the viewport size, for
-//! pixel-to-clip conversion) plus a clip uniform (the rounded-clip
-//! slots, see [`ClipUniformData`]). Rects are quads blended with
+//! pixel-to-clip conversion) plus a clip uniform (the clip slots,
+//! see [`ClipUniformData`]). Rects are quads blended with
 //! `ALPHA_BLENDING` (opaque at alpha 1, so the old `blend: None`
 //! behaviour is preserved, and a translucent `PushOpacity` group
 //! composites instead of overwriting); rounded rects evaluate the
@@ -66,7 +66,7 @@ use crate::{
 };
 use pluto_css::Affine;
 use cosmic_text::{FontSystem, SwashCache, SwashContent};
-use pluto_css::ResolvedCorners;
+use pluto_css::{ResolvedClipShape, ResolvedCorners};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
@@ -98,6 +98,11 @@ struct ClipSlot {
     rect: vec4<f32>,
     radii_a: vec4<f32>,
     radii_b: vec4<f32>,
+    kind: u32,
+    point_count: u32,
+    even_odd: u32,
+    _pad: u32,
+    points: array<vec2<f32>, 32>,
 }
 
 struct ClipUniform {
@@ -125,15 +130,72 @@ fn rounded_box_sdf(p: vec2<f32>, half: vec2<f32>, rtl: vec2<f32>, rtr: vec2<f32>
     return (length(q / r) - 1.0) * s;
 }
 
+// The signed distance to a clip polygon (record 113): negative
+// inside, positive outside. The sign comes from the ray-crossing
+// test (even-odd counts crossings, nonzero counts winding); the
+// magnitude is the distance to the nearest edge, so the 1px AA
+// band lands on the boundary. A polygon under 3 points encloses
+// no area, so every point is outside.
+fn polygon_sdf(p: vec2<f32>, points: array<vec2<f32>, 32>, count: u32, even_odd: u32) -> f32 {
+    if (count < 3u) {
+        return 1e9;
+    }
+    var winding = 0;
+    var crossings = 0;
+    var min_d = 1e9;
+    for (var i = 0u; i < 32u; i++) {
+        if (i >= count) { break; }
+        let a = points[i];
+        let b = points[(i + 1u) % count];
+        let ab = b - a;
+        let denom = dot(ab, ab);
+        let t = clamp(dot(p - a, ab) / max(denom, 1e-12), 0.0, 1.0);
+        min_d = min(min_d, distance(p, a + ab * t));
+        if ((a.y > p.y) != (b.y > p.y)) {
+            let xinters = (p.y - a.y) * (b.x - a.x) / (b.y - a.y) + a.x;
+            if (p.x < xinters) {
+                crossings += 1;
+                if (b.y > a.y) { winding += 1; } else { winding -= 1; }
+            }
+        }
+    }
+    var inside = false;
+    if (even_odd == 1u) {
+        inside = (crossings % 2) == 1;
+    } else {
+        inside = winding != 0;
+    }
+    if (inside) {
+        return -min_d;
+    }
+    return min_d;
+}
+
+// The signed distance to an ellipse (record 113): the ellipse
+// test is the circle test with per-axis radii, scaled by the
+// smaller radius like the rounded-box SDF.
+fn ellipse_sdf(p: vec2<f32>, c: vec2<f32>, r: vec2<f32>) -> f32 {
+    let rr = max(r, vec2<f32>(1e-6, 1e-6));
+    return (length((p - c) / rr) - 1.0) * min(rr.x, rr.y);
+}
+
 fn clip_coverage(page: vec2<f32>) -> f32 {
     var cov = 1.0;
     for (var i = 0u; i < 2u; i++) {
         if (i >= clip.count) { break; }
         let slot = clip.slots[i];
-        let half = slot.rect.zw * 0.5;
-        let center = slot.rect.xy + half;
-        let d = rounded_box_sdf(page - center, half, slot.radii_a.xy, slot.radii_a.zw, slot.radii_b.xy, slot.radii_b.zw);
-        cov = min(cov, 1.0 - smoothstep(-0.5, 0.5, d));
+        if (slot.kind == 0u) {
+            let half = slot.rect.zw * 0.5;
+            let center = slot.rect.xy + half;
+            let d = rounded_box_sdf(page - center, half, slot.radii_a.xy, slot.radii_a.zw, slot.radii_b.xy, slot.radii_b.zw);
+            cov = min(cov, 1.0 - smoothstep(-0.5, 0.5, d));
+        } else if (slot.kind == 1u) {
+            let d = polygon_sdf(page, slot.points, slot.point_count, slot.even_odd);
+            cov = min(cov, 1.0 - smoothstep(-0.5, 0.5, d));
+        } else if (slot.kind == 2u) {
+            let d = ellipse_sdf(page, slot.rect.xy, slot.rect.zw);
+            cov = min(cov, 1.0 - smoothstep(-0.5, 0.5, d));
+        }
     }
     return cov;
 }
@@ -732,18 +794,26 @@ struct ShadowVertex {
     params: [f32; 2],
 }
 
-/// One rounded clip slot in the clip uniform: the clip rect plus the
-/// four corner radii as two `vec4`s (`(tl.rx, tl.ry, tr.rx, tr.ry)`
-/// and `(br.rx, br.ry, bl.rx, bl.ry)`). The WGSL `ClipUniform` is
-/// `count: u32` (4 bytes, then 12 bytes of padding to the array's
-/// 16-byte alignment) followed by two slots — this struct mirrors
-/// that layout exactly.
+/// One clip slot in the clip uniform: the clip rect plus the four
+/// corner radii as two `vec4`s (`(tl.rx, tl.ry, tr.rx, tr.ry)` and
+/// `(br.rx, br.ry, bl.rx, bl.ry)`), then the record-113 shape
+/// fields — `kind` (0 rounded, 1 polygon, 2 ellipse),
+/// `point_count` / `even_odd` for polygons, and the polygon
+/// vertices. The WGSL `ClipUniform` is `count: u32` (4 bytes, then
+/// 12 bytes of padding to the array's 16-byte alignment) followed
+/// by two slots — this struct mirrors that layout exactly (320
+/// bytes a slot, 656 bytes for the uniform).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct ClipSlotData {
     rect: [f32; 4],
     radii_a: [f32; 4],
     radii_b: [f32; 4],
+    kind: u32,
+    point_count: u32,
+    even_odd: u32,
+    _pad: u32,
+    points: [[f32; 2]; MAX_CLIP_POLYGON_POINTS],
 }
 
 #[repr(C)]
@@ -764,25 +834,102 @@ impl ClipUniformData {
                 rect: [0.0; 4],
                 radii_a: [0.0; 4],
                 radii_b: [0.0; 4],
+                kind: CLIP_KIND_ROUNDED,
+                point_count: 0,
+                even_odd: 0,
+                _pad: 0,
+                points: [[0.0; 2]; MAX_CLIP_POLYGON_POINTS],
             }; 2],
         }
     }
 }
 
+/// Clip slot kinds (record 113): 0 = rounded rect (`rect` +
+/// radii), 1 = polygon (`points`, `point_count`, `even_odd`),
+/// 2 = ellipse (`rect` = `[cx, cy, rx, ry]`).
+const CLIP_KIND_ROUNDED: u32 = 0;
+const CLIP_KIND_POLYGON: u32 = 1;
+const CLIP_KIND_ELLIPSE: u32 = 2;
+
+/// The most polygon vertices one clip slot carries (record
+/// 113): a bigger polygon falls back to its bounding-rect clip
+/// (the rect is still exact for culling; the per-pixel test just
+/// does not run). 32 points × 2 slots fits the uniform at 656
+/// bytes. This must match the `array<vec2<f32>, 32>` in
+/// `CLIP_WGSL` and the `points` array below, field for field.
+pub const MAX_CLIP_POLYGON_POINTS: usize = 32;
+
 /// One clip-stack entry while walking the display list: a pushed
-/// clip's rect plus its rounded radii, if any.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// clip's rect plus its rounded radii and/or `clip-path` shape.
+/// `shape` is a `Polygon` or `Ellipse` test only — `Rounded`
+/// never appears here (the radii field carries it).
+#[derive(Debug, Clone, PartialEq)]
 struct ClipEntry {
     rect: [f32; 4],
     radii: Option<ResolvedCorners>,
+    shape: Option<ClipTest>,
+}
+
+/// One shader-testable clip: a rounded rect, a polygon, or an
+/// ellipse. At most two ride the uniform (outermost + innermost,
+/// per `clip_stack_effective`). The polygon's vertices are boxed:
+/// 32 points is 256 bytes, and an inline array would make this
+/// enum (and every `ClipEntry` holding one) dwarf its siblings.
+#[derive(Debug, Clone, PartialEq)]
+enum ClipTest {
+    Rounded {
+        rect: [f32; 4],
+        radii: ResolvedCorners,
+    },
+    Polygon {
+        points: Box<[[f32; 2]; MAX_CLIP_POLYGON_POINTS]>,
+        count: u8,
+        even_odd: bool,
+    },
+    Ellipse {
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+    },
+}
+
+/// Lower a resolved `clip-path` shape to a shader test, or `None`
+/// when it cannot ride a slot: a `Path` (paint flattens it first,
+/// so one here is a bug — the rect still clips), or a polygon
+/// past [`MAX_CLIP_POLYGON_POINTS`] (truncating it would change
+/// the shape; the bounding rect clips instead).
+fn clip_test_from_shape(shape: &ResolvedClipShape) -> Option<ClipTest> {
+    match shape {
+        ResolvedClipShape::Polygon { points, even_odd } => {
+            if points.is_empty() || points.len() > MAX_CLIP_POLYGON_POINTS {
+                return None;
+            }
+            let mut arr = [[0.0; 2]; MAX_CLIP_POLYGON_POINTS];
+            arr[..points.len()].copy_from_slice(points);
+            Some(ClipTest::Polygon {
+                points: Box::new(arr),
+                count: points.len() as u8,
+                even_odd: *even_odd,
+            })
+        }
+        ResolvedClipShape::Ellipse { cx, cy, rx, ry } => Some(ClipTest::Ellipse {
+            cx: *cx,
+            cy: *cy,
+            rx: *rx,
+            ry: *ry,
+        }),
+        ResolvedClipShape::Path { .. } => None,
+    }
 }
 
 /// The effective clip of a clip stack, lowered for the renderer
-/// (Stage 8 Rec 3): the intersection of every pushed rect (the
-/// scissor), plus the rounded clips the SDF can test — the outermost
-/// and the innermost rounded clip. Deeper nesting keeps those two;
-/// the rect intersection stays exact either way.
-fn clip_stack_effective(stack: &[ClipEntry]) -> (Option<[f32; 4]>, Vec<ClipEntry>) {
+/// (Stage 8 Rec 3, record 113): the intersection of every pushed
+/// rect (the scissor), plus the shader-testable clips — the
+/// outermost and the innermost test. Deeper nesting keeps those
+/// two; the rect intersection stays exact either way. One entry
+/// can contribute two tests (its rounded radii and its shape).
+fn clip_stack_effective(stack: &[ClipEntry]) -> (Option<[f32; 4]>, Vec<ClipTest>) {
     let mut rect: Option<[f32; 4]> = None;
     for entry in stack {
         rect = Some(match rect {
@@ -790,18 +937,25 @@ fn clip_stack_effective(stack: &[ClipEntry]) -> (Option<[f32; 4]>, Vec<ClipEntry
             None => entry.rect,
         });
     }
-    let mut rounded: Vec<ClipEntry> = stack
-        .iter()
-        .copied()
-        .filter(|entry| entry.radii.is_some())
-        .collect();
-    // Outermost + innermost only: the SDF tests at most two slots.
-    if rounded.len() > 2 {
-        let last = rounded.pop().expect("non-empty");
-        rounded.truncate(1);
-        rounded.push(last);
+    let mut tests: Vec<ClipTest> = Vec::new();
+    for entry in stack {
+        if let Some(radii) = entry.radii {
+            tests.push(ClipTest::Rounded {
+                rect: entry.rect,
+                radii,
+            });
+        }
+        if let Some(shape) = &entry.shape {
+            tests.push(shape.clone());
+        }
     }
-    (rect, rounded)
+    // Outermost + innermost only: the shader tests at most two slots.
+    if tests.len() > 2 {
+        let last = tests.pop().expect("non-empty");
+        tests.truncate(1);
+        tests.push(last);
+    }
+    (rect, tests)
 }
 
 /// Intersect two `[x, y, w, h]` rects, or `None` when they do not
@@ -871,6 +1025,66 @@ pub fn rounded_box_sdf(p: [f32; 2], half: [f32; 2], radii: ResolvedCorners) -> f
         return (ap[0] - half[0]).max(ap[1] - half[1]);
     }
     (((q[0] / r.0).powi(2) + (q[1] / r.1).powi(2)).sqrt() - 1.0) * s
+}
+
+/// The signed distance from `p` to a clip polygon (record 113),
+/// mirroring `polygon_sdf` in the shaders: negative inside,
+/// positive outside, zero on the edge. The sign comes from the
+/// ray-crossing test (`even_odd` counts crossings, otherwise
+/// winding); the magnitude is the distance to the nearest edge
+/// (the shader's 1px AA band only needs the sign and the boundary
+/// right). A polygon with fewer than 3 points encloses no area:
+/// every point is outside.
+pub fn polygon_clip_sdf(p: [f32; 2], points: &[[f32; 2]], even_odd: bool) -> f32 {
+    if points.len() < 3 {
+        return 1e9;
+    }
+    let mut winding: i32 = 0;
+    let mut crossings: i32 = 0;
+    let mut min_d = 1e9f32;
+    for (i, a) in points.iter().enumerate() {
+        let b = points[(i + 1) % points.len()];
+        let ab = [b[0] - a[0], b[1] - a[1]];
+        let denom = ab[0] * ab[0] + ab[1] * ab[1];
+        let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / denom.max(1e-12))
+            .clamp(0.0, 1.0);
+        let q = [a[0] + ab[0] * t, a[1] + ab[1] * t];
+        min_d = min_d.min(((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt());
+        if (a[1] > p[1]) != (b[1] > p[1]) {
+            let xinters = (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) + a[0];
+            if p[0] < xinters {
+                crossings += 1;
+                if b[1] > a[1] {
+                    winding += 1;
+                } else {
+                    winding -= 1;
+                }
+            }
+        }
+    }
+    let inside = if even_odd {
+        crossings % 2 == 1
+    } else {
+        winding != 0
+    };
+    if inside {
+        -min_d
+    } else {
+        min_d
+    }
+}
+
+/// The signed distance from `p` to an ellipse (record 113),
+/// mirroring `ellipse_sdf` in the shaders: negative inside,
+/// positive outside. A zero radius clips to nothing (the layout
+/// rect is already empty there; this is the defensive branch).
+pub fn ellipse_clip_sdf(p: [f32; 2], center: [f32; 2], radii: [f32; 2]) -> f32 {
+    let rr = [radii[0].max(1e-6), radii[1].max(1e-6)];
+    let q = [
+        (p[0] - center[0]) / rr[0],
+        (p[1] - center[1]) / rr[1],
+    ];
+    ((q[0] * q[0] + q[1] * q[1]).sqrt() - 1.0) * rr[0].min(rr[1])
 }
 
 /// The shadow coverage at a page point, mirroring `shadow_fs`: the
@@ -1274,32 +1488,62 @@ struct DrawRun {
     image_bind_group: Option<wgpu::BindGroup>,
 }
 
-/// Build the clip uniform for the rounded entries of an effective
-/// clip (outermost + innermost, per `clip_stack_effective`).
-/// The slot packing mirrors the WGSL `ClipSlot` and the
+/// Build the clip uniform for the effective tests of a clip stack
+/// (outermost + innermost, per `clip_stack_effective`). The slot
+/// packing mirrors the WGSL `ClipSlot` and the
 /// `rounded_vertices_for` packing: `radii_a` is (tl, tr),
-/// `radii_b` is (br, bl).
-fn clip_uniform_data(rounded: &[ClipEntry]) -> ClipUniformData {
+/// `radii_b` is (br, bl). A polygon's `rect` is unused (the
+/// shader reads `points`); an ellipse's `rect` is `[cx, cy, rx,
+/// ry]`.
+fn clip_uniform_data(tests: &[ClipTest]) -> ClipUniformData {
     let mut data = ClipUniformData::empty();
-    data.count = rounded.len() as u32;
-    for (i, entry) in rounded.iter().enumerate() {
-        let Some(radii) = entry.radii else {
-            continue;
-        };
-        data.slots[i] = ClipSlotData {
-            rect: entry.rect,
-            radii_a: [
-                radii.top_left.0,
-                radii.top_left.1,
-                radii.top_right.0,
-                radii.top_right.1,
-            ],
-            radii_b: [
-                radii.bottom_right.0,
-                radii.bottom_right.1,
-                radii.bottom_left.0,
-                radii.bottom_left.1,
-            ],
+    data.count = tests.len() as u32;
+    for (i, test) in tests.iter().enumerate() {
+        data.slots[i] = match test {
+            ClipTest::Rounded { rect, radii } => ClipSlotData {
+                rect: *rect,
+                radii_a: [
+                    radii.top_left.0,
+                    radii.top_left.1,
+                    radii.top_right.0,
+                    radii.top_right.1,
+                ],
+                radii_b: [
+                    radii.bottom_right.0,
+                    radii.bottom_right.1,
+                    radii.bottom_left.0,
+                    radii.bottom_left.1,
+                ],
+                kind: CLIP_KIND_ROUNDED,
+                point_count: 0,
+                even_odd: 0,
+                _pad: 0,
+                points: [[0.0; 2]; MAX_CLIP_POLYGON_POINTS],
+            },
+            ClipTest::Polygon {
+                points,
+                count,
+                even_odd,
+            } => ClipSlotData {
+                rect: [0.0; 4],
+                radii_a: [0.0; 4],
+                radii_b: [0.0; 4],
+                kind: CLIP_KIND_POLYGON,
+                point_count: *count as u32,
+                even_odd: *even_odd as u32,
+                _pad: 0,
+                points: **points,
+            },
+            ClipTest::Ellipse { cx, cy, rx, ry } => ClipSlotData {
+                rect: [*cx, *cy, *rx, *ry],
+                radii_a: [0.0; 4],
+                radii_b: [0.0; 4],
+                kind: CLIP_KIND_ELLIPSE,
+                point_count: 0,
+                even_odd: 0,
+                _pad: 0,
+                points: [[0.0; 2]; MAX_CLIP_POLYGON_POINTS],
+            },
         };
     }
     data
@@ -2467,7 +2711,7 @@ pub struct PaintRenderer {
     runs: Vec<DrawRun>,
     /// Clip bind groups built by the last `prepare`, indexed by
     /// `DrawRun::clip`. Rebuilt every frame (a handful at most);
-    /// the buffers are small (112 bytes each).
+    /// the buffers are small (656 bytes each).
     clip_groups: Vec<wgpu::BindGroup>,
     /// Uploaded image/blob textures, by resource id (Stage 8 Rec
     /// 12): the texture plus one bind group per mip level. The
@@ -3433,10 +3677,12 @@ impl PaintRenderer {
                     width,
                     height,
                     radii,
+                    shape,
                 } => {
                     clip_stack.push(ClipEntry {
                         rect: [*x, *y, *width, *height],
                         radii: *radii,
+                        shape: shape.as_ref().and_then(clip_test_from_shape),
                     });
                     // Recompute the effective clip for the items
                     // that follow. `clip_empty` also covers a rect
@@ -3445,14 +3691,15 @@ impl PaintRenderer {
                     // scissor (the shader tests the rounded slots
                     // alone), so a scissor of `None` there would
                     // draw items the clip excludes.
-                    let (rect, rounded) = clip_stack_effective(&clip_stack);
+                    let (rect, tests) = clip_stack_effective(&clip_stack);
                     // M6 Phase 3 (Rec 1): a clip inside a fixed
                     // scope is viewport-space — translate it to
                     // page space so the intersect + scissor math
                     // below (which subtracts the scroll) lands
-                    // right. Rounded slots stay page-space data
-                    // (a fixed rounded clip is an approximation
-                    // gap — see the `PushFixed` docs).
+                    // right. Rounded and shape slots stay
+                    // page-space data (a fixed clip of either kind
+                    // is an approximation gap — see the `PushFixed`
+                    // docs).
                     let rect = rect.map(|r| {
                         if fixed_depth > 0 {
                             [r[0] + scroll.0, r[1] + scroll.1, r[2], r[3]]
@@ -3462,7 +3709,7 @@ impl PaintRenderer {
                     });
                     clip_empty = matches!(rect, Some(r) if r[2] <= 0.0 || r[3] <= 0.0)
                         || matches!(rect, Some(r) if intersect_rect(r, visible).is_none());
-                    let data = clip_uniform_data(&rounded);
+                    let data = clip_uniform_data(&tests);
                     clip_index = match clip_data.iter().position(|d| *d == data) {
                         Some(idx) => idx,
                         None => {
@@ -3506,14 +3753,15 @@ impl PaintRenderer {
                 }
                 DisplayItem::PopClip => {
                     clip_stack.pop();
-                    let (rect, rounded) = clip_stack_effective(&clip_stack);
+                    let (rect, tests) = clip_stack_effective(&clip_stack);
                     // M6 Phase 3 (Rec 1): a clip inside a fixed
                     // scope is viewport-space — translate it to
                     // page space so the intersect + scissor math
                     // below (which subtracts the scroll) lands
-                    // right. Rounded slots stay page-space data
-                    // (a fixed rounded clip is an approximation
-                    // gap — see the `PushFixed` docs).
+                    // right. Rounded and shape slots stay
+                    // page-space data (a fixed clip of either kind
+                    // is an approximation gap — see the `PushFixed`
+                    // docs).
                     let rect = rect.map(|r| {
                         if fixed_depth > 0 {
                             [r[0] + scroll.0, r[1] + scroll.1, r[2], r[3]]
@@ -3523,7 +3771,7 @@ impl PaintRenderer {
                     });
                     clip_empty = matches!(rect, Some(r) if r[2] <= 0.0 || r[3] <= 0.0)
                         || matches!(rect, Some(r) if intersect_rect(r, visible).is_none());
-                    let data = clip_uniform_data(&rounded);
+                    let data = clip_uniform_data(&tests);
                     clip_index = match clip_data.iter().position(|d| *d == data) {
                         Some(idx) => idx,
                         None => {
@@ -4362,6 +4610,7 @@ impl PaintRenderer {
 mod tests {
     use super::*;
     use crate::DisplayItem;
+    use pluto_layout::{LayoutTree, Theme};
     use cosmic_text::{Attrs, Buffer, Metrics, Shaping};
 
     /// Real cache keys, shaped from a real font (DejaVu ships in the
@@ -5394,5 +5643,299 @@ mod tests {
             run.first_vertex,
             run.first_vertex + run.vertex_count
         );
+    }
+
+    #[test]
+    fn record113_polygon_clip_sdf_matches_point_tests() {
+        // Record 113: the CPU mirror of `polygon_sdf` — a triangle,
+        // and a bridged two-subpath polygon (outer square + hole)
+        // where even-odd and nonzero disagree in the hole.
+        let tri = [[0.0, 0.0], [100.0, 0.0], [0.0, 100.0]];
+        assert!(polygon_clip_sdf([10.0, 10.0], &tri, false) < 0.0, "inside");
+        assert!(polygon_clip_sdf([90.0, 90.0], &tri, false) > 0.0, "outside");
+        assert!(
+            polygon_clip_sdf([50.0, 0.0], &tri, false).abs() < 0.01,
+            "on the edge"
+        );
+        assert!(polygon_clip_sdf([10.0, 10.0], &tri, true) < 0.0, "even-odd inside");
+        let holed = [
+            [0.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 100.0],
+            [0.0, 100.0],
+            [0.0, 0.0],
+            [40.0, 40.0],
+            [60.0, 40.0],
+            [60.0, 60.0],
+            [40.0, 60.0],
+            [40.0, 40.0],
+            [0.0, 0.0],
+        ];
+        assert!(polygon_clip_sdf([10.0, 50.0], &holed, true) < 0.0, "outer ring inside");
+        assert!(polygon_clip_sdf([50.0, 50.0], &holed, true) > 0.0, "hole is outside (even-odd)");
+        assert!(polygon_clip_sdf([50.0, 50.0], &holed, false) < 0.0, "hole is inside (nonzero)");
+        assert!(polygon_clip_sdf([150.0, 150.0], &holed, true) > 0.0, "outside");
+        // Under 3 points encloses no area.
+        assert!(polygon_clip_sdf([0.0, 0.0], &[[0.0, 0.0]], false) > 0.0);
+    }
+
+    #[test]
+    fn record113_ellipse_clip_sdf_matches_point_tests() {
+        // Record 113: the CPU mirror of `ellipse_sdf`.
+        let (c, r) = ([50.0, 50.0], [40.0, 20.0]);
+        assert!(ellipse_clip_sdf([50.0, 50.0], c, r) < 0.0, "centre");
+        assert!(ellipse_clip_sdf([85.0, 50.0], c, r) < 0.0, "inside on x");
+        assert!(ellipse_clip_sdf([95.0, 50.0], c, r) > 0.0, "outside on x");
+        assert!(ellipse_clip_sdf([50.0, 70.0], c, r).abs() < 0.01, "on the y edge");
+        assert!(ellipse_clip_sdf([50.0, 75.0], c, r) > 0.0, "outside on y");
+        // A zero radius clips to nothing: any point off the
+        // centre is outside (the centre itself is the degenerate
+        // ellipse, and layout already gives it an empty rect, so
+        // the shader never sees it).
+        assert!(ellipse_clip_sdf([60.0, 50.0], c, [0.0, 0.0]) > 0.0, "zero radii clip nothing");
+    }
+
+    #[test]
+    fn record113_clip_uniform_slots_carry_shapes() {
+        // Record 113: the uniform packing — polygon vertices and
+        // ellipse centre/radii ride their slots; three tests keep
+        // outermost + innermost; an over-cap polygon falls back
+        // to its rect (no slot, no truncation).
+        let radii = ResolvedCorners {
+            top_left: (4.0, 4.0),
+            top_right: (4.0, 4.0),
+            bottom_right: (4.0, 4.0),
+            bottom_left: (4.0, 4.0),
+        };
+        let mut poly_points = [[0.0; 2]; MAX_CLIP_POLYGON_POINTS];
+        poly_points[0] = [0.0, 0.0];
+        poly_points[1] = [10.0, 0.0];
+        poly_points[2] = [0.0, 10.0];
+        let poly = ClipTest::Polygon {
+            points: Box::new(poly_points),
+            count: 3,
+            even_odd: true,
+        };
+        let stack = [
+            ClipEntry {
+                rect: [0.0, 0.0, 100.0, 100.0],
+                radii: Some(radii),
+                shape: None,
+            },
+            ClipEntry {
+                rect: [0.0, 0.0, 100.0, 100.0],
+                radii: None,
+                shape: Some(poly.clone()),
+            },
+            ClipEntry {
+                rect: [10.0, 10.0, 80.0, 80.0],
+                radii: None,
+                shape: Some(ClipTest::Ellipse {
+                    cx: 50.0,
+                    cy: 50.0,
+                    rx: 40.0,
+                    ry: 40.0,
+                }),
+            },
+        ];
+        let (rect, tests) = clip_stack_effective(&stack);
+        assert_eq!(rect, Some([10.0, 10.0, 80.0, 80.0]));
+        assert_eq!(tests.len(), 2, "outermost + innermost only");
+        assert!(matches!(tests[0], ClipTest::Rounded { .. }));
+        assert!(matches!(tests[1], ClipTest::Ellipse { .. }));
+        let data = clip_uniform_data(&tests);
+        assert_eq!(data.count, 2);
+        assert_eq!(data.slots[0].kind, CLIP_KIND_ROUNDED);
+        assert_eq!(data.slots[1].kind, CLIP_KIND_ELLIPSE);
+        assert_eq!(data.slots[1].rect, [50.0, 50.0, 40.0, 40.0]);
+        // A polygon alone packs its vertices.
+        let data = clip_uniform_data(&[poly]);
+        assert_eq!(data.count, 1);
+        assert_eq!(data.slots[0].kind, CLIP_KIND_POLYGON);
+        assert_eq!(data.slots[0].point_count, 3);
+        assert_eq!(data.slots[0].even_odd, 1);
+        assert_eq!(data.slots[0].points[1], [10.0, 0.0]);
+        // Over the cap: no slot (the rect still clips).
+        let big = ResolvedClipShape::Polygon {
+            points: vec![[0.0, 0.0]; MAX_CLIP_POLYGON_POINTS + 1],
+            even_odd: false,
+        };
+        assert_eq!(clip_test_from_shape(&big), None);
+        assert_eq!(
+            clip_test_from_shape(&ResolvedClipShape::Path {
+                d: "M 0 0".to_string(),
+                even_odd: false,
+            }),
+            None
+        );
+        assert_eq!(std::mem::size_of::<ClipUniformData>(), 656);
+    }
+
+    /// Copy an offscreen target back to CPU bytes (record 113):
+    /// the 256-wide target is 1024 bytes/row, already 256-aligned
+    /// for `copy_texture_to_buffer`.
+    fn readback_target(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &crate::raster_spike::OffscreenTarget,
+    ) -> Vec<u8> {
+        let size = (target.width * target.height * 4) as u64;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pluto record113 readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pluto record113 readback encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(target.width * 4),
+                    rows_per_image: Some(target.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: target.width,
+                height: target.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("record113: device poll");
+        rx.recv()
+            .expect("record113: map callback fired")
+            .expect("record113: buffer mapped");
+        let bytes = staging.slice(..).get_mapped_range().to_vec();
+        staging.unmap();
+        bytes
+    }
+
+    fn pixel(bytes: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * width + x) * 4) as usize;
+        [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+    }
+
+    /// Render one real page (layout -> display list -> prepare ->
+    /// offscreen render) and return its pixels. Needs a wgpu
+    /// adapter; skips on GPU-less machines.
+    fn render_page_pixels(
+        html: &str,
+        css: &str,
+    ) -> Option<Vec<u8>> {
+        let (device, queue) = test_device("pluto record113 pixels")?;
+        let dom = pluto_html::parse(html);
+        let sheet = pluto_css::Stylesheet::parse(css);
+        let tree =
+            LayoutTree::build(&dom, &sheet, 256.0, 256.0, Theme::Light).expect("layout builds");
+        let list = DisplayList::build(&tree);
+        let target = crate::raster_spike::create_offscreen_target(&device, 256, 256);
+        let mut renderer = PaintRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        renderer.prepare(
+            &list,
+            &ResourceTable::new(),
+            &device,
+            &queue,
+            (256.0, 256.0),
+            (0.0, 0.0),
+        );
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pluto record113 render encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pluto record113 render pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.render(&mut pass, (0, 0, 256, 256), 1.0);
+        }
+        queue.submit([encoder.finish()]);
+        Some(readback_target(&device, &queue, &target))
+    }
+
+    #[test]
+    fn record113_clip_path_polygon_renders_pixels() {
+        // Record 113: the real paint path, pixel-checked — a red
+        // box clipped to a triangle paints red inside the
+        // triangle and white outside it (the box's bbox corner
+        // is white, so the rect alone is not doing the clip).
+        let Some(bytes) = render_page_pixels(
+            "<html><head></head><body><div class=\"clip\"></div></body></html>",
+            ".clip { width: 100px; height: 100px; background-color: #ff0000; \
+             clip-path: polygon(0 0, 100% 0, 0 100%); }",
+        ) else {
+            return;
+        };
+        let px = |x, y| pixel(&bytes, 256, x, y);
+        assert_eq!(px(20, 20), [255, 0, 0, 255], "inside the triangle is red");
+        assert_eq!(px(50, 50), [255, 0, 0, 255], "inside the triangle is red");
+        assert_eq!(px(100, 100), [255, 255, 255, 255], "outside the triangle is white");
+        assert_eq!(px(60, 60), [255, 255, 255, 255], "past the hypotenuse is white");
+        assert_eq!(px(100, 20), [255, 255, 255, 255], "the box's top-right corner is white");
+        assert_eq!(px(200, 200), [255, 255, 255, 255], "outside the box is white");
+    }
+
+    #[test]
+    fn record113_clip_path_circle_renders_pixels() {
+        // Record 113: the same probe for `circle()` — red inside
+        // the disc, white in the box's corners.
+        let Some(bytes) = render_page_pixels(
+            "<html><head></head><body><div class=\"clip\"></div></body></html>",
+            ".clip { width: 100px; height: 100px; background-color: #ff0000; \
+             clip-path: circle(50px at center); }",
+        ) else {
+            return;
+        };
+        let px = |x, y| pixel(&bytes, 256, x, y);
+        assert_eq!(px(58, 58), [255, 0, 0, 255], "the centre is red");
+        assert_eq!(px(58, 20), [255, 0, 0, 255], "inside the disc is red");
+        assert_eq!(px(10, 10), [255, 255, 255, 255], "the corner is white");
+        assert_eq!(px(100, 100), [255, 255, 255, 255], "the corner is white");
+        assert_eq!(px(58, 100), [255, 0, 0, 255], "inside the disc is red");
+    }
+
+    #[test]
+    fn record113_clip_path_path_renders_pixels() {
+        // Record 113: the same probe for `path()` — the flattened
+        // triangle clips exactly like the `polygon()` one.
+        let Some(bytes) = render_page_pixels(
+            "<html><head></head><body><div class=\"clip\"></div></body></html>",
+            ".clip { width: 100px; height: 100px; background-color: #ff0000; \
+             clip-path: path(\"M 0 0 L 100 0 L 0 100 Z\"); }",
+        ) else {
+            return;
+        };
+        let px = |x, y| pixel(&bytes, 256, x, y);
+        assert_eq!(px(20, 20), [255, 0, 0, 255], "inside the path triangle is red");
+        assert_eq!(px(100, 100), [255, 255, 255, 255], "outside the path triangle is white");
     }
 }

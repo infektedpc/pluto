@@ -108,8 +108,9 @@ use pluto_css::{
     AnPlusB, Animation, AnimationDirection, AttrOp, Border, BorderRadius, BorderStyle,
     BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, ClipPath, Combinator, CssLength,
     Easing, FillMode, FilterFunction, Gradient, IterationCount, Keyframes, Origin, PlayState,
-    PseudoClass, PseudoElement, ResolvedCorners, Rule, Selector, SimpleSelector, Stylesheet,
-    SupportsCondition, TransformList, TransformListExt, Transition, Value, parse_value,
+    PseudoClass, PseudoElement, ResolvedClipShape, ResolvedCorners, Rule, Selector,
+    ShapeRadius, SimpleSelector, Stylesheet, SupportsCondition, TransformList, TransformListExt,
+    Transition, Value, parse_value,
 };
 use pluto_html::{Dom, NodeId as DomId};
 use rayon::prelude::*;
@@ -1348,23 +1349,8 @@ impl ComputedStyle {
                 ),
             );
         }
-        if let Some(ClipPath::Inset {
-            top,
-            right,
-            bottom,
-            left,
-            round,
-        }) = &self.clip_path
-        {
-            let mut v = format!("inset({top} {right} {bottom} {left}");
-            if let Some(round) = round {
-                v.push_str(&format!(
-                    " round {} {} {} {}",
-                    round.top_left, round.top_right, round.bottom_right, round.bottom_left
-                ));
-            }
-            v.push(')');
-            add("clip-path", v);
+        if let Some(cp) = &self.clip_path {
+            add("clip-path", cp.to_string());
         }
         add(
             "object-fit",
@@ -2362,6 +2348,15 @@ pub struct LayoutBox {
     /// borders modelled, the padding box and the border box are the
     /// same rect, so the radii need no border-width adjustment.
     pub clip_radii: Option<ResolvedCorners>,
+    /// This box's own resolved `clip-path` shape (`None` when the
+    /// element has no `clip-path`, or an `inset()` one — the rect
+    /// and radii above already describe that). The shape is the
+    /// box's own only: ancestor shapes compose in paint's clip
+    /// chain, like `clip_radii`. The renderer tests it per pixel;
+    /// `clip` above is only the shape's bounding box, for the
+    /// scissor. `Path` still carries the raw `d` (paint flattens
+    /// it). Record 113.
+    pub clip_shape: Option<ResolvedClipShape>,
     /// This box's own resolved `border-radius` (zero when unset):
     /// the background fill and the box-shadow shape are drawn with
     /// these radii.
@@ -9505,6 +9500,170 @@ fn shape_leaf(
 }
 
 /// Intersect two `[x, y, w, h]` rects (empty when they do not overlap).
+/// Resolve a `circle()` / `ellipse()` radius to used pixels.
+/// `percent_base` is the percentage basis (the diagonal
+/// normaliser for circles, the width / height for ellipse axes);
+/// `near` / `far` are the distances from the centre to the
+/// nearest / farthest side on this axis. A negative length
+/// clamps to zero (the parser already rejects negative literals;
+/// a `closest-side` radius at an edge-centre position is zero by
+/// geometry).
+fn resolve_shape_radius(
+    radius: ShapeRadius,
+    percent_base: f32,
+    near: f32,
+    far: f32,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> f32 {
+    match radius {
+        ShapeRadius::Length(l) => l
+            .resolve_px(font_size, root_font_size, viewport, percent_base)
+            .max(0.0),
+        ShapeRadius::ClosestSide => near.max(0.0),
+        ShapeRadius::FarthestSide => far.max(0.0),
+    }
+}
+
+/// Resolve one element's `clip-path` against its border box
+/// (`x, y, width, height` in layout coordinates): the rect the
+/// shape contributes to the accumulated clip (its bounding box —
+/// `None` for `path()`, whose bounds need the parsed path), the
+/// `round` radii for `inset()`, and the resolved shape itself
+/// (the renderer tests it per pixel; the rect alone would clip
+/// a triangle to its bounding box). Records 99 (inset) and 113
+/// (the shapes) share this function so the two paths cannot
+/// drift; [`recompute_clips_for`](crate::incremental) mirrors
+/// it for the translate fast path.
+fn resolve_clip_path(
+    clip_path: &ClipPath,
+    rect: [f32; 4],
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> (
+    Option<[f32; 4]>,
+    Option<ResolvedCorners>,
+    Option<ResolvedClipShape>,
+) {
+    let [x, y, width, height] = rect;
+    match clip_path {
+        ClipPath::None => (None, None, None),
+        ClipPath::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            round,
+        } => {
+            let t = top.resolve_px(font_size, root_font_size, viewport, height);
+            let r = right.resolve_px(font_size, root_font_size, viewport, width);
+            let b = bottom.resolve_px(font_size, root_font_size, viewport, height);
+            let l = left.resolve_px(font_size, root_font_size, viewport, width);
+            let rect = [
+                x + l,
+                y + t,
+                (width - l - r).max(0.0),
+                (height - t - b).max(0.0),
+            ];
+            let radii = round.map(|round| {
+                round.resolve(width, height, font_size, root_font_size, viewport)
+            });
+            (Some(rect), radii, None)
+        }
+        ClipPath::Polygon { points, even_odd } => {
+            let resolved: Vec<[f32; 2]> = points
+                .iter()
+                .map(|(px, py)| {
+                    [
+                        x + px.resolve_px(font_size, root_font_size, viewport, width),
+                        y + py.resolve_px(font_size, root_font_size, viewport, height),
+                    ]
+                })
+                .collect();
+            let shape = ResolvedClipShape::Polygon {
+                points: resolved,
+                even_odd: *even_odd,
+            };
+            let rect = shape.bounds();
+            (rect, None, Some(shape))
+        }
+        ClipPath::Circle { radius, position } => {
+            let cx = x
+                + position
+                    .0
+                    .resolve_px(font_size, root_font_size, viewport, width);
+            let cy = y
+                + position
+                    .1
+                    .resolve_px(font_size, root_font_size, viewport, height);
+            // css-shapes: a circle radius percentage resolves
+            // against `sqrt(w² + h²) / sqrt(2)`.
+            let diag = (width * width + height * height).sqrt() / std::f32::consts::SQRT_2;
+            let near = (cx - x).min((x + width) - cx).min(cy - y).min((y + height) - cy);
+            let far = (cx - x)
+                .max((x + width) - cx)
+                .max(cy - y)
+                .max((y + height) - cy);
+            let r = resolve_shape_radius(
+                *radius,
+                diag,
+                near,
+                far,
+                font_size,
+                root_font_size,
+                viewport,
+            );
+            let shape = ResolvedClipShape::Ellipse {
+                cx,
+                cy,
+                rx: r,
+                ry: r,
+            };
+            (shape.bounds(), None, Some(shape))
+        }
+        ClipPath::Ellipse { rx, ry, position } => {
+            let cx = x
+                + position
+                    .0
+                    .resolve_px(font_size, root_font_size, viewport, width);
+            let cy = y
+                + position
+                    .1
+                    .resolve_px(font_size, root_font_size, viewport, height);
+            let rx = resolve_shape_radius(
+                *rx,
+                width,
+                (cx - x).min((x + width) - cx),
+                (cx - x).max((x + width) - cx),
+                font_size,
+                root_font_size,
+                viewport,
+            );
+            let ry = resolve_shape_radius(
+                *ry,
+                height,
+                (cy - y).min((y + height) - cy),
+                (cy - y).max((y + height) - cy),
+                font_size,
+                root_font_size,
+                viewport,
+            );
+            let shape = ResolvedClipShape::Ellipse { cx, cy, rx, ry };
+            (shape.bounds(), None, Some(shape))
+        }
+        ClipPath::Path { d, even_odd } => (
+            None,
+            None,
+            Some(ResolvedClipShape::Path {
+                d: d.clone(),
+                even_odd: *even_odd,
+            }),
+        ),
+    }
+}
+
 fn intersect_clip(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     let x = a[0].max(b[0]);
     let y = a[1].max(b[1]);
@@ -9681,44 +9840,43 @@ fn collect_boxes(
         clip_radii = if radii.is_zero() { None } else { Some(radii) };
         clip_source = Some(node);
     }
-    // Record 99: `clip-path: inset()` clips the element's own box
-    // (and, through the clip handed down, its descendants) to the
-    // inset rect — percentages of the box's own width (left/right)
-    // and height (top/bottom). `round` radii ride the clip as
-    // `clip_radii` (the overflow border radii when no round is
-    // given). Negative insets expand the rect.
-    if let Some(ClipPath::Inset {
-        top,
-        right,
-        bottom,
-        left,
-        round,
-    }) = &m.style.clip_path
+    // Records 99/113: `clip-path` clips the element's own box
+    // (and, through the clip handed down, its descendants) — the
+    // rect is the shape's bounding box intersected with the
+    // parent clip, and the shape itself rides `clip_shape` for
+    // the per-pixel test in the renderer (the rect alone would
+    // clip a triangle to its bbox). `path()` contributes no rect
+    // (its bounds need the parsed path); the shape alone clips,
+    // via paint's flattening. Negative insets expand the rect.
+    // A box with no `dom` is a text leaf whose style is its
+    // parent element's clone (M6 Phase 2): it has no `clip-path`
+    // of its own — resolving the parent's shape against the
+    // leaf's tiny box would clip the text to a wrong little
+    // circle. The leaf inherits the accumulated clip instead.
+    let mut clip_shape = None;
+    if m.dom.is_some()
+        && let Some(cp) = &m.style.clip_path
     {
-        let t = top.resolve_px(m.style.font_size, root_font_size, viewport, height);
-        let r = right.resolve_px(m.style.font_size, root_font_size, viewport, width);
-        let b = bottom.resolve_px(m.style.font_size, root_font_size, viewport, height);
-        let l = left.resolve_px(m.style.font_size, root_font_size, viewport, width);
-        let inset_rect = [
-            x + l,
-            y + t,
-            (width - l - r).max(0.0),
-            (height - t - b).max(0.0),
-        ];
-        clip = Some(match clip {
-            Some(pc) => intersect_clip(pc, inset_rect),
-            None => inset_rect,
-        });
-        if let Some(round) = round {
-            clip_radii = Some(round.resolve(
-                width,
-                height,
-                m.style.font_size,
-                root_font_size,
-                viewport,
-            ));
+        let (rect, radii, shape) = resolve_clip_path(
+            cp,
+            [x, y, width, height],
+            m.style.font_size,
+            root_font_size,
+            viewport,
+        );
+        if let Some(rect) = rect {
+            clip = Some(match clip {
+                Some(pc) => intersect_clip(pc, rect),
+                None => rect,
+            });
         }
-        clip_source = Some(node);
+        if let Some(radii) = radii {
+            clip_radii = Some(radii);
+        }
+        if rect.is_some() || radii.is_some() || shape.is_some() {
+            clip_source = Some(node);
+        }
+        clip_shape = shape;
     }
     // Only a real scroll container becomes a scroll ancestor:
     // `overflow: clip` clips but never scrolls. A viewport-fixed
@@ -9816,6 +9974,7 @@ fn collect_boxes(
         clip,
         clip_source,
         clip_radii,
+        clip_shape,
         radii,
         scroll_ancestor,
         image,
@@ -13457,7 +13616,7 @@ fn apply_decl(
             if let Value::ClipPath(cp) = value {
                 style.clip_path = match cp {
                     ClipPath::None => None,
-                    ClipPath::Inset { .. } => Some(cp.clone()),
+                    _ => Some(cp.clone()),
                 };
             }
         }
@@ -23061,6 +23220,195 @@ mod tests {
         let clip = find_by_class(&dom, root, "clip").unwrap();
         let clip_box = tree.boxes.iter().find(|b| b.dom == Some(clip)).unwrap();
         assert_eq!(clip_box.clip, Some([108.0, 58.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn record113_audit_clip_path_polygon() {
+        // `clip-path: polygon()` clips the element's own box (and
+        // its descendants) to the polygon: the clip rect is the
+        // polygon's bounding box, the shape itself rides
+        // `clip_shape` for the renderer's per-pixel test.
+        let dom = parse_html(r#"<div class="clip"><div class="tall">hello</div></div>"#);
+        let sheet = Stylesheet::parse(
+            ".clip { width: 200px; height: 100px; clip-path: polygon(0 0, 100% 0, 0 100%); } \
+             .tall { height: 200px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let clip = find_by_class(&dom, root, "clip").unwrap();
+        let clip_box = tree.boxes.iter().find(|b| b.dom == Some(clip)).unwrap();
+        let tall = find_by_class(&dom, root, "tall").unwrap();
+        let tall_box = tree.boxes.iter().find(|b| b.dom == Some(tall)).unwrap();
+        // Box at (8, 8) (body margin); triangle bbox is the box.
+        // The shape rides the clipped element's own box; the child
+        // inherits the rect (the shape composes in paint's chain).
+        assert_eq!(tall_box.clip, Some([8.0, 8.0, 200.0, 100.0]));
+        assert_eq!(tall_box.clip_shape, None);
+        assert_eq!(
+            clip_box.clip_shape,
+            Some(ResolvedClipShape::Polygon {
+                points: vec![[8.0, 8.0], [208.0, 8.0], [8.0, 108.0]],
+                even_odd: false,
+            })
+        );
+    }
+
+    #[test]
+    fn record113_audit_clip_path_circle_at_corner() {
+        // `circle(50px at left top)`: the centre is the box's
+        // top-left corner, so the clip bbox hangs off the box —
+        // the scissor is the bbox, the shape does the real clip.
+        let dom = parse_html(r#"<div class="clip"><div class="tall">hello</div></div>"#);
+        let sheet = Stylesheet::parse(
+            ".clip { width: 200px; height: 100px; clip-path: circle(50px at left top); } \
+             .tall { height: 200px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let clip = find_by_class(&dom, root, "clip").unwrap();
+        let clip_box = tree.boxes.iter().find(|b| b.dom == Some(clip)).unwrap();
+        let tall = find_by_class(&dom, root, "tall").unwrap();
+        let tall_box = tree.boxes.iter().find(|b| b.dom == Some(tall)).unwrap();
+        assert_eq!(tall_box.clip, Some([-42.0, -42.0, 100.0, 100.0]));
+        assert_eq!(tall_box.clip_shape, None);
+        assert_eq!(
+            clip_box.clip_shape,
+            Some(ResolvedClipShape::Ellipse {
+                cx: 8.0,
+                cy: 8.0,
+                rx: 50.0,
+                ry: 50.0,
+            })
+        );
+    }
+
+    #[test]
+    fn record113_audit_clip_path_circle_ellipse_extents() {
+        // `closest-side` / `farthest-side` and the circle radius
+        // percentage (diagonal normaliser, css-shapes).
+        let dom = parse_html(
+            r#"<div class="near"><div class="t">x</div></div>
+               <div class="far"><div class="t">x</div></div>
+               <div class="pct"><div class="t">x</div></div>
+               <div class="ell"><div class="t">x</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".near { width: 200px; height: 100px; clip-path: circle(closest-side); } \
+             .far { width: 200px; height: 100px; clip-path: circle(farthest-side); } \
+             .pct { width: 200px; height: 100px; clip-path: circle(25%); } \
+             .ell { width: 200px; height: 100px; clip-path: ellipse(50% 30% at 20% 80%); }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let shape_of = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clip_shape
+                .clone()
+        };
+        // Centre (108, 58): closest side 50, farthest 100.
+        assert_eq!(
+            shape_of("near"),
+            Some(ResolvedClipShape::Ellipse {
+                cx: 108.0,
+                cy: 58.0,
+                rx: 50.0,
+                ry: 50.0,
+            })
+        );
+        // Second div, box at y=108: centre (108, 158).
+        assert_eq!(
+            shape_of("far"),
+            Some(ResolvedClipShape::Ellipse {
+                cx: 108.0,
+                cy: 158.0,
+                rx: 100.0,
+                ry: 100.0,
+            })
+        );
+        // 25% of sqrt(200² + 100²) / sqrt(2) ≈ 39.53.
+        assert!(
+            matches!(shape_of("pct"), Some(ResolvedClipShape::Ellipse { rx, .. })
+                if (rx - 39.53).abs() < 0.01),
+            "pct circle radius: {:?}",
+            shape_of("pct")
+        );
+        // Fourth div, box at y=308: cx = 8 + 40, cy = 308 + 80;
+        // rx 100, ry 30 (within float dust).
+        assert!(
+            matches!(shape_of("ell"), Some(ResolvedClipShape::Ellipse { cx, cy, rx, ry })
+                if (cx - 48.0).abs() < 0.01 && (cy - 388.0).abs() < 0.01
+                    && (rx - 100.0).abs() < 0.01 && (ry - 30.0).abs() < 0.01),
+            "ell shape: {:?}",
+            shape_of("ell")
+        );
+    }
+
+    #[test]
+    fn record113_audit_clip_path_path() {
+        // `path()` contributes no rect (its bounds need the parsed
+        // path — paint computes them when it flattens), but the
+        // shape rides the box for paint to flatten.
+        let dom = parse_html(r#"<div class="clip"><div class="tall">hello</div></div>"#);
+        let sheet = Stylesheet::parse(
+            ".clip { width: 200px; height: 100px; clip-path: path(\"M 0 0 L 100 0 L 0 100 Z\"); } \
+             .tall { height: 200px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let clip = find_by_class(&dom, root, "clip").unwrap();
+        let clip_box = tree.boxes.iter().find(|b| b.dom == Some(clip)).unwrap();
+        let tall = find_by_class(&dom, root, "tall").unwrap();
+        let tall_box = tree.boxes.iter().find(|b| b.dom == Some(tall)).unwrap();
+        assert_eq!(tall_box.clip, None);
+        assert_eq!(tall_box.clip_shape, None);
+        assert_eq!(
+            clip_box.clip_shape,
+            Some(ResolvedClipShape::Path {
+                d: "M 0 0 L 100 0 L 0 100 Z".to_string(),
+                even_odd: false,
+            })
+        );
+    }
+
+    #[test]
+    fn record113_clip_path_degenerate_polygon_no_panic() {
+        // An odd point count drops the declaration (Raw) — no
+        // clip, no panic. A one-point polygon parses but encloses
+        // no area, so its clip is the empty rect.
+        let dom = parse_html(
+            r#"<div class="odd"><div class="t">x</div></div>
+               <div class="one"><div class="t">x</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".odd { width: 200px; height: 100px; clip-path: polygon(0 0, 100% 0, 50%); } \
+             .one { width: 200px; height: 100px; clip-path: polygon(0 0); }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let odd = find_by_class(&dom, root, "odd").unwrap();
+        let odd_box = tree.boxes.iter().find(|b| b.dom == Some(odd)).unwrap();
+        assert_eq!(odd_box.clip, None);
+        assert_eq!(odd_box.clip_shape, None);
+        let one = find_by_class(&dom, root, "one").unwrap();
+        let one_box = tree.boxes.iter().find(|b| b.dom == Some(one)).unwrap();
+        // Second div, box at y=108: the one point is (8, 108).
+        assert_eq!(one_box.clip, Some([8.0, 108.0, 0.0, 0.0]));
+        assert_eq!(
+            one_box.clip_shape,
+            Some(ResolvedClipShape::Polygon {
+                points: vec![[8.0, 108.0]],
+                even_odd: false,
+            })
+        );
     }
 
     #[test]

@@ -113,6 +113,135 @@ impl SvgPath {
     }
 }
 
+/// Push a point unless it duplicates the previous one (a
+/// zero-length edge in the shader's polygon test).
+fn push_flat_point(out: &mut Vec<[f32; 2]>, p: [f32; 2]) {
+    if out.last() != Some(&p) {
+        out.push(p);
+    }
+}
+
+/// Close the open subpath in a flatten: append its first point
+/// (the closing edge), then the point the subpath bridged from
+/// (the bridge back — the bridge out is the edge from that point
+/// to this subpath's first point, so the pair is crossed 0 or 2
+/// times by any ray, with cancelling winding).
+fn end_flat_subpath(
+    out: &mut Vec<[f32; 2]>,
+    start: &mut Option<[f32; 2]>,
+    bridge_from: &mut Option<[f32; 2]>,
+) {
+    if let Some(s) = *start {
+        push_flat_point(out, s);
+        if let Some(b) = *bridge_from {
+            push_flat_point(out, b);
+        }
+    }
+    *start = None;
+    *bridge_from = None;
+}
+
+/// Distance from `p` to the segment `a–b` (0 when `a == b`).
+fn dist_point_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let denom = ab[0] * ab[0] + ab[1] * ab[1];
+    if denom <= 0.0 {
+        return ((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt();
+    }
+    let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / denom).clamp(0.0, 1.0);
+    let q = [a[0] + ab[0] * t, a[1] + ab[1] * t];
+    ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+}
+
+fn mid(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
+}
+
+/// Flatten a quadratic (de Casteljau, 0.25px flatness, depth ≤
+/// 10): the end point lands in `out`, the start was already
+/// pushed by the caller.
+fn flatten_quad(out: &mut Vec<[f32; 2]>, p0: [f32; 2], c: [f32; 2], p1: [f32; 2], depth: u32) {
+    if depth == 0 || dist_point_to_segment(c, p0, p1) < 0.25 {
+        push_flat_point(out, p1);
+        return;
+    }
+    let m01 = mid(p0, c);
+    let m12 = mid(c, p1);
+    let m = mid(m01, m12);
+    flatten_quad(out, p0, m01, m, depth - 1);
+    flatten_quad(out, m, m12, p1, depth - 1);
+}
+
+/// Flatten a cubic (de Casteljau, 0.25px flatness, depth ≤ 10).
+fn flatten_cubic(
+    out: &mut Vec<[f32; 2]>,
+    p0: [f32; 2],
+    c1: [f32; 2],
+    c2: [f32; 2],
+    p1: [f32; 2],
+    depth: u32,
+) {
+    let flat = dist_point_to_segment(c1, p0, p1).max(dist_point_to_segment(c2, p0, p1));
+    if depth == 0 || flat < 0.25 {
+        push_flat_point(out, p1);
+        return;
+    }
+    let m01 = mid(p0, c1);
+    let m12 = mid(c1, c2);
+    let m23 = mid(c2, p1);
+    let m012 = mid(m01, m12);
+    let m123 = mid(m12, m23);
+    let m = mid(m012, m123);
+    flatten_cubic(out, p0, m01, m012, m, depth - 1);
+    flatten_cubic(out, m, m123, m23, p1, depth - 1);
+}
+
+/// Flatten a path to a single polygon vertex list (record 113):
+/// the outline `clip-path: path()` tests against. Lines pass
+/// through; quadratics and cubics are subdivided adaptively
+/// (0.25px flatness — a 500px quarter-circle flattens to ~2px
+/// chords at worst, inside the shader's 1px AA band once the
+/// curve is sampled). Multi-subpath paths concatenate with a
+/// bridge out-and-back per extra subpath (see
+/// [`end_flat_subpath`]), so one list carries holes and the
+/// `evenodd` / `nonzero` tests stay correct.
+pub fn flatten_path(path: &SvgPath) -> Vec<[f32; 2]> {
+    let mut out: Vec<[f32; 2]> = Vec::new();
+    let mut start: Option<[f32; 2]> = None;
+    let mut bridge_from: Option<[f32; 2]> = None;
+    let mut current = [0.0, 0.0];
+    for seg in &path.segments {
+        match *seg {
+            PathSeg::MoveTo(p) => {
+                end_flat_subpath(&mut out, &mut start, &mut bridge_from);
+                start = Some(p);
+                bridge_from = out.last().copied();
+                current = p;
+                push_flat_point(&mut out, p);
+            }
+            PathSeg::LineTo(p) => {
+                current = p;
+                push_flat_point(&mut out, p);
+            }
+            PathSeg::QuadTo(c, p) => {
+                flatten_quad(&mut out, current, c, p, 10);
+                current = p;
+            }
+            PathSeg::CubicTo(c1, c2, p) => {
+                flatten_cubic(&mut out, current, c1, c2, p, 10);
+                current = p;
+            }
+            PathSeg::Close => {
+                // The current point returns to the subpath start.
+                current = start.unwrap_or(current);
+                end_flat_subpath(&mut out, &mut start, &mut bridge_from);
+            }
+        }
+    }
+    end_flat_subpath(&mut out, &mut start, &mut bridge_from);
+    out
+}
+
 /// What went wrong parsing path data or tessellating it.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum PathError {
@@ -1174,6 +1303,51 @@ mod tests {
 
     fn solid(color: [f32; 4]) -> impl Fn([f32; 2]) -> [f32; 4] {
         move |_| color
+    }
+
+    #[test]
+    fn flatten_path_lines_curves_and_subpaths() {
+        // Record 113: the clip flattener — lines pass through,
+        // curves subdivide to their endpoints, and a second
+        // subpath bridges out-and-back (close + return point).
+        let tri = parse_path_data("M 0 0 L 100 0 L 0 100 Z").expect("parses");
+        assert_eq!(
+            flatten_path(&tri),
+            vec![[0.0, 0.0], [100.0, 0.0], [0.0, 100.0], [0.0, 0.0]]
+        );
+        let curve = parse_path_data("M 0 0 Q 50 100 100 0").expect("parses");
+        let flat = flatten_path(&curve);
+        assert_eq!(flat.first(), Some(&[0.0, 0.0]));
+        // The curve ends at its endpoint, then the open path is
+        // implicitly closed (fill semantics) back to its start.
+        assert_eq!(flat[flat.len() - 2], [100.0, 0.0]);
+        assert_eq!(flat.last(), Some(&[0.0, 0.0]));
+        assert!(flat.len() > 3, "a curve subdivides: {flat:?}");
+        // Every intermediate point lies on the quadratic.
+        for p in &flat[1..flat.len() - 1] {
+            let t = p[0] / 100.0;
+            let y = 2.0 * (1.0 - t) * t * 100.0;
+            assert!((p[1] - y).abs() < 0.6, "point {p:?} off the curve");
+        }
+        let two = parse_path_data("M 0 0 L 10 0 L 0 10 Z M 20 20 L 30 20 L 20 30 Z")
+            .expect("parses");
+        assert_eq!(
+            flatten_path(&two),
+            vec![
+                [0.0, 0.0],
+                [10.0, 0.0],
+                [0.0, 10.0],
+                [0.0, 0.0],
+                [20.0, 20.0],
+                [30.0, 20.0],
+                [20.0, 30.0],
+                [20.0, 20.0],
+                [0.0, 0.0],
+            ]
+        );
+        // A moveto-only path flattens to its single point.
+        let dot = parse_path_data("M 5 5").expect("parses");
+        assert_eq!(flatten_path(&dot), vec![[5.0, 5.0]]);
     }
 
     #[test]

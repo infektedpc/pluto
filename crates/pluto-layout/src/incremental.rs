@@ -2060,7 +2060,13 @@ impl LayoutTree {
     /// clip is the intersection of its clipping ancestors' rects, so
     /// a clip bounded by an outer container stays bounded when the
     /// inner box moves. `clip_radii` comes from the nearest clipping
-    /// ancestor, as at build time.
+    /// ancestor, as at build time — and, like `collect_boxes`, an
+    /// `inset() round` on the same node wins over that node's own
+    /// overflow radii. `clip-path` contributes its shape's bounding
+    /// box (or the inset rect) to the intersection, and the box's
+    /// own shape is re-resolved against its translated rect
+    /// (records 99/113 — without this a translate wiped the
+    /// `clip-path` clip entirely).
     fn recompute_clips_for(&mut self, subtree: &HashSet<TaffyId>) {
         let rects: HashMap<TaffyId, [f32; 4]> = self
             .boxes
@@ -2076,11 +2082,54 @@ impl LayoutTree {
             let mut clip: Option<[f32; 4]> = None;
             let mut clip_radii: Option<ResolvedCorners> = None;
             let mut clip_source: Option<TaffyId> = None;
+            let mut clip_shape: Option<ResolvedClipShape> = None;
+            // The nearest ancestor (self included) that decides the
+            // radii: its overflow radii, or its `inset() round`
+            // (which wins over its own overflow radii, as in
+            // `collect_boxes`).
+            let mut radii_set = false;
             let mut cur = Some(bx.taffy);
             while let Some(id) = cur {
                 let Some(m) = self.meta.get(&id) else {
                     break;
                 };
+                // This node's `clip-path`: its rect joins the
+                // intersection, its `round` is a radii candidate,
+                // and its shape is this box's own shape (ancestors'
+                // shapes compose in paint's chain, like radii).
+                // A dom-less text leaf has no `clip-path` of its
+                // own (its style is its parent's clone — see
+                // `collect_boxes`).
+                if m.dom.is_some()
+                    && let Some(cp) = &m.style.clip_path
+                    && let Some(&rect) = rects.get(&id)
+                {
+                    let (c_rect, c_radii, c_shape) = resolve_clip_path(
+                        cp,
+                        rect,
+                        m.style.font_size,
+                        self.root_font_size,
+                        self.viewport,
+                    );
+                    if let Some(r) = c_rect {
+                        clip = Some(match clip {
+                            Some(c) => intersect_clip(c, r),
+                            None => r,
+                        });
+                    }
+                    if clip_source.is_none()
+                        && (c_rect.is_some() || c_radii.is_some() || c_shape.is_some())
+                    {
+                        clip_source = Some(id);
+                    }
+                    if !radii_set && let Some(r) = c_radii {
+                        radii_set = true;
+                        clip_radii = Some(r);
+                    }
+                    if id == bx.taffy {
+                        clip_shape = c_shape;
+                    }
+                }
                 if m.style.overflow_x != OverflowKind::Visible
                     || m.style.overflow_y != OverflowKind::Visible
                 {
@@ -2093,6 +2142,9 @@ impl LayoutTree {
                     });
                     if clip_source.is_none() {
                         clip_source = Some(id);
+                    }
+                    if !radii_set {
+                        radii_set = true;
                         let r = radii_of.get(&id).copied().unwrap_or(ResolvedCorners::ZERO);
                         clip_radii = if r.is_zero() { None } else { Some(r) };
                     }
@@ -2102,6 +2154,7 @@ impl LayoutTree {
             bx.clip = clip;
             bx.clip_radii = clip_radii;
             bx.clip_source = clip_source;
+            bx.clip_shape = clip_shape;
         }
     }
 
@@ -3214,6 +3267,72 @@ mod tests {
             outer.x + outer.width
         );
         assert!((clip[0] - 198.0).abs() < 0.001, "clip: {clip:?}");
+    }
+
+    #[test]
+    fn translate_subtree_clip_path_shape_moves() {
+        // Record 113: a `clip-path` shape moves with its subtree
+        // on a translate — the shape is re-resolved against the
+        // translated rect, and the clip rect / source match a cold
+        // build of the moved document. (`assert_same_geometry`
+        // does not compare clips, so this test compares them
+        // explicitly.)
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="wrap"><div class="abs"><div class="tall">hello</div></div></div>"#,
+            ".wrap { position: relative; width: 400px; height: 300px; } \
+             .abs { position: absolute; left: 50px; top: 60px; width: 200px; height: 100px; \
+                    clip-path: polygon(0 0, 100% 0, 0 100%); } \
+             .tall { height: 200px; }",
+        );
+        let abs = dom
+            .children(el(&dom, "div"))
+            .iter()
+            .copied()
+            .find(|&c| dom.tag(c) == Some("div"))
+            .unwrap();
+        assert!(tree.translate_subtree(abs, 30.0, 20.0));
+        dom.set_attribute(
+            abs,
+            "style",
+            "position: absolute; left: 80px; top: 80px; width: 200px; height: 100px; \
+             clip-path: polygon(0 0, 100% 0, 0 100%);",
+        );
+        let cold_tree = cold(&dom, &sheet);
+        assert_same_geometry(&tree, &cold_tree);
+        assert_eq!(tree.boxes.len(), cold_tree.boxes.len());
+        for (i, (a, b)) in tree.boxes.iter().zip(cold_tree.boxes.iter()).enumerate() {
+            assert_eq!(a.clip, b.clip, "box {i} clip differs: {:?} vs {:?}", a.clip, b.clip);
+            assert_eq!(
+                a.clip_shape, b.clip_shape,
+                "box {i} clip_shape differs: {:?} vs {:?}",
+                a.clip_shape, b.clip_shape
+            );
+            assert_eq!(
+                a.clip_source, b.clip_source,
+                "box {i} clip_source differs: {:?} vs {:?}",
+                a.clip_source, b.clip_source
+            );
+            assert_eq!(
+                a.clip_radii, b.clip_radii,
+                "box {i} clip_radii differs: {:?} vs {:?}",
+                a.clip_radii, b.clip_radii
+            );
+        }
+        // The moved polygon itself, on the `.abs` box: box at
+        // (88, 88) after the move (wrap at 8,8 + left 80 + top 80).
+        let abs_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.style.clip_path.is_some())
+            .expect("abs box with clip-path");
+        assert_eq!(abs_box.clip, Some([88.0, 88.0, 200.0, 100.0]));
+        assert_eq!(
+            abs_box.clip_shape,
+            Some(ResolvedClipShape::Polygon {
+                points: vec![[88.0, 88.0], [288.0, 88.0], [88.0, 188.0]],
+                even_odd: false,
+            })
+        );
     }
 
     // ---- (c) incremental == cold on representative mutations ----
