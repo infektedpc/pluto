@@ -173,6 +173,15 @@ pub enum Value {
         c2: Box<Value>,
         p2: Option<f32>,
     },
+    /// A CSS system color (`Canvas`, `CanvasText`, `LinkText`,
+    /// … — CSS Color 4, record 114). Stored typed, resolved at
+    /// cascade time against the document theme by
+    /// [`system_color_rgb`]: Pluto is dark-first, so the dark
+    /// mapping is its shell palette (base `#2E2E2E`, white text,
+    /// accent `#3E88FF`); the light mapping is the classic web
+    /// palette. A system color inside a `color-mix()` or a
+    /// gradient stop resolves through the same cascade path.
+    SystemColor(SystemColor),
     /// A CSS gradient (`linear-gradient()` / `radial-gradient()`),
     /// parsed to stops + geometry (Stage 15, M7 Phase 2, Rec 7).
     /// Stop offsets are resolved 0..=1 at parse time (missing
@@ -189,11 +198,16 @@ pub enum Value {
 
 /// One gradient color stop: `offset` is a fraction along the
 /// gradient line / radius (0..=1, resolved at parse time), `color`
-/// is RGBA (alpha 255 when the stop had no alpha).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// is the stop color as a parsed [`Value`] (record 114) —
+/// usually a concrete `Color` / `ColorA`, but a `color-mix()`,
+/// `var()`, `currentcolor`, or system color survives here until
+/// cascade time, where `resolve_vars` resolves it to a concrete
+/// color (or drops the declaration). Paint reads stops through
+/// [`Gradient::color_at`], which resolves the stored value.
+#[derive(Debug, Clone, PartialEq)]
 pub struct GradientStop {
     pub offset: f32,
-    pub color: [u8; 4],
+    pub color: Value,
 }
 
 /// The shape of a radial gradient.
@@ -318,14 +332,14 @@ impl Gradient {
             return [0.0, 0.0, 0.0, 0.0];
         }
         if self.stops.len() == 1 || t <= self.stops[0].offset {
-            return stop_rgba(self.stops[0]);
+            return stop_rgba(&self.stops[0]);
         }
         let last = self.stops.len() - 1;
         if t >= self.stops[last].offset {
-            return stop_rgba(self.stops[last]);
+            return stop_rgba(&self.stops[last]);
         }
         for w in self.stops.windows(2) {
-            let (a, b) = (w[0], w[1]);
+            let (a, b) = (&w[0], &w[1]);
             if t >= a.offset && t <= b.offset {
                 let span = (b.offset - a.offset).max(f32::EPSILON);
                 let f = (t - a.offset) / span;
@@ -339,7 +353,7 @@ impl Gradient {
                 ];
             }
         }
-        stop_rgba(self.stops[last])
+        stop_rgba(&self.stops[last])
     }
 
     /// The parameter `t` of a point `p` on a linear gradient over
@@ -396,13 +410,17 @@ impl Gradient {
     }
 }
 
-fn stop_rgba(stop: GradientStop) -> [f32; 4] {
-    [
-        stop.color[0] as f32 / 255.0,
-        stop.color[1] as f32 / 255.0,
-        stop.color[2] as f32 / 255.0,
-        stop.color[3] as f32 / 255.0,
-    ]
+/// A gradient stop's color as linear-light RGBA (record 114):
+/// the stored [`Value`] resolved through [`value_to_rgba`].
+/// Stops that survive to paint unresolved (a `var()` / mix that
+/// cascade time failed to resolve — a caller bug, since an
+/// unresolvable stop drops the declaration) paint transparent
+/// rather than crashing the renderer.
+fn stop_rgba(stop: &GradientStop) -> [f32; 4] {
+    match value_to_rgba(&stop.color) {
+        Some((r, g, b, a)) => [r, g, b, a],
+        None => [0.0, 0.0, 0.0, 0.0],
+    }
 }
 
 /// The (rx, ry) radii of a radial gradient over a `w`×`h` box
@@ -1448,19 +1466,34 @@ impl BoxShadow {
         current_color: [u8; 3],
     ) -> ResolvedShadow {
         let len = |l: CssLength| l.resolve_px(font_size, root_font_size, viewport, 0.0);
-        let color = match self.color {
-            Some((r, g, b, a)) => [
+        // Record 114: the stored color is a parsed `Value` —
+        // usually a concrete color by now (cascade time resolved
+        // it), but a `currentcolor` / `color-mix(currentcolor,
+        // …)` deferred from the cascade resolves here against
+        // the element's color. Anything else unresolvable falls
+        // back to the current color rather than failing paint.
+        let current = [
+            current_color[0] as f32 / 255.0,
+            current_color[1] as f32 / 255.0,
+            current_color[2] as f32 / 255.0,
+            1.0,
+        ];
+        let to_f32 = |(r, g, b, a): (u8, u8, u8, f32)| {
+            [
                 r as f32 / 255.0,
                 g as f32 / 255.0,
                 b as f32 / 255.0,
                 a,
-            ],
-            None => [
-                current_color[0] as f32 / 255.0,
-                current_color[1] as f32 / 255.0,
-                current_color[2] as f32 / 255.0,
-                1.0,
-            ],
+            ]
+        };
+        let color = match &self.color {
+            Some(v) => resolve_color_with_current(
+                v,
+                (current_color[0], current_color[1], current_color[2]),
+            )
+            .map(to_f32)
+            .unwrap_or(current),
+            None => current,
         };
         ResolvedShadow {
             inset: self.inset,
@@ -1564,15 +1597,20 @@ pub enum ShapeRadius {
 }
 
 /// One `box-shadow` layer.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoxShadow {
     pub inset: bool,
     pub offset_x: CssLength,
     pub offset_y: CssLength,
     pub blur: CssLength,
     pub spread: CssLength,
-    /// `(r, g, b, alpha)`; `None` means "current color".
-    pub color: Option<(u8, u8, u8, f32)>,
+    /// The shadow color as a parsed [`Value`]; `None` means
+    /// "current color" (record 114: a `color-mix()` / `var()` /
+    /// system color survives here until cascade time, where
+    /// `resolve_vars` resolves it — or, for `currentcolor`,
+    /// [`BoxShadow::resolve`] substitutes the element's color
+    /// at paint time).
+    pub color: Option<Value>,
 }
 
 /// A `border-style` keyword. Only `Solid` paints as its own
@@ -4969,7 +5007,8 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                         | Value::Calc(_)
                         | Value::Clamp { .. }
                         | Value::ColorVar { .. }
-                        | Value::ColorMix { .. } => {
+                        | Value::ColorMix { .. }
+                        | Value::SystemColor(_) => {
                             rule.declarations.push(decl(prop, parse_value(raw), important))
                         }
                         // Record 104: a CSS-wide keyword on a
@@ -5094,7 +5133,8 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                         | Value::Calc(_)
                         | Value::Clamp { .. }
                         | Value::ColorVar { .. }
-                        | Value::ColorMix { .. } => {
+                        | Value::ColorMix { .. }
+                        | Value::SystemColor(_) => {
                             rule.declarations.push(decl(prop, parse_value(raw), important))
                         }
                         // Record 104: a CSS-wide keyword on a
@@ -5884,12 +5924,14 @@ fn parse_one_box_shadow(s: &str) -> Option<BoxShadow> {
     })
 }
 
-fn parse_color_token(tok: &str) -> Option<(u8, u8, u8, f32)> {
-    match parse_value(tok) {
-        Value::Color(r, g, b) => Some((r, g, b, 1.0)),
-        Value::ColorA(r, g, b, a) => Some((r, g, b, a)),
-        _ => None,
-    }
+/// Parse one box-shadow color token to its parsed [`Value`]
+/// (record 114): any color form — a concrete color, a
+/// `color-mix()` / `var()` / system color for cascade-time
+/// resolution, or `currentcolor` for paint-time resolution.
+/// `None` when the token is not a color at all.
+fn parse_color_token(tok: &str) -> Option<Value> {
+    let v = parse_value(tok);
+    is_color_value(&v).then_some(v)
 }
 
 /// Parse one `border-style` keyword.
@@ -5926,6 +5968,9 @@ fn parse_border_width_token(tok: &str) -> Option<CssLength> {
 
 /// Parse a border color token: a color, `transparent`, or
 /// `currentcolor` (current color — `None`, not an error).
+/// Border colors stay concrete tuples (record 114 leaves
+/// `color-mix()` in border colors out of scope — a mix there
+/// falls back to `Raw`, as before).
 fn parse_border_color_token(tok: &str) -> Option<Option<(u8, u8, u8, f32)>> {
     if tok.eq_ignore_ascii_case("transparent") {
         return Some(Some((0, 0, 0, 0.0)));
@@ -5933,7 +5978,11 @@ fn parse_border_color_token(tok: &str) -> Option<Option<(u8, u8, u8, f32)>> {
     if tok.eq_ignore_ascii_case("currentcolor") {
         return Some(None);
     }
-    parse_color_token(tok).map(Some)
+    match parse_value(tok) {
+        Value::Color(r, g, b) => Some(Some((r, g, b, 1.0))),
+        Value::ColorA(r, g, b, a) => Some(Some((r, g, b, a))),
+        _ => None,
+    }
 }
 
 /// Parse `border: <width> <style> <color>` (any order, any subset).
@@ -6275,6 +6324,13 @@ pub fn parse_value(raw: &str) -> Value {
     if let Some(c) = named_color(&lower) {
         return Value::Color(c.0, c.1, c.2);
     }
+    // Record 114: CSS system colors (`Canvas`, `CanvasText`,
+    // `LinkText`, …) parse to a typed value, resolved at cascade
+    // time against the document theme — never baked in here, so
+    // one stylesheet serves both themes.
+    if let Some(c) = system_color(&lower) {
+        return Value::SystemColor(c);
+    }
     if lower.starts_with("url(") && lower.ends_with(')') {
         // Stage 11 Rec 3: `background-image: url(...)` parses to
         // a typed value instead of `Raw`, so the cascade can read
@@ -6419,7 +6475,7 @@ fn parse_gradient(inner: &str, linear: bool) -> Option<Gradient> {
             }
         }
     }
-    let mut stops: Vec<(Option<f32>, [u8; 4])> =
+    let mut stops: Vec<(Option<f32>, Value)> =
         Vec::with_capacity(rest.len());
     for part in rest {
         let (offset, color) = parse_gradient_stop(part.trim())?;
@@ -6444,7 +6500,7 @@ fn parse_gradient(inner: &str, linear: bool) -> Option<Gradient> {
         if stops[i].0.is_some() {
             resolved.push(GradientStop {
                 offset: stops[i].0.unwrap(),
-                color: stops[i].1,
+                color: stops[i].1.clone(),
             });
             i += 1;
             continue;
@@ -6463,7 +6519,7 @@ fn parse_gradient(inner: &str, linear: bool) -> Option<Gradient> {
             let f = (k + 1) as f32 / (run + 1) as f32;
             resolved.push(GradientStop {
                 offset: start + (end - start) * f,
-                color: stops[i + k].1,
+                color: stops[i + k].1.clone(),
             });
         }
         i = j;
@@ -6483,18 +6539,24 @@ fn parse_gradient(inner: &str, linear: bool) -> Option<Gradient> {
     })
 }
 
-/// Parse one gradient stop (`red`, `red 50%`, `#fff 0.2`): the
-/// colour plus an optional offset (fraction). `None` when the
-/// first token is not a colour.
-fn parse_gradient_stop(part: &str) -> Option<(Option<f32>, [u8; 4])> {
-    let mut toks = part.split_whitespace();
-    let color_tok = toks.next()?;
-    let color = match parse_value(color_tok) {
-        Value::Color(r, g, b) => [r, g, b, 255],
-        Value::ColorA(r, g, b, a) => [r, g, b, (a.clamp(0.0, 1.0) * 255.0) as u8],
-        _ => return None,
-    };
-    let offset = match toks.next() {
+/// Parse one gradient stop (`red`, `red 50%`, `#fff 0.2`,
+/// `color-mix(in srgb, red 30%, blue) 50%`): the colour plus
+/// an optional offset (fraction). `None` when the first token
+/// is not a colour. The split is paren-aware
+/// ([`split_top_level_ws`]), so a function colour
+/// (`color-mix(...)`, `rgb(255, 0, 0)`, `var(--x)`) is one
+/// token even with spaces inside. The colour is kept as its
+/// parsed [`Value`] — a `color-mix()` / `var()` /
+/// `currentcolor` / system color resolves at cascade time
+/// (record 114); only a concrete color is resolved here.
+fn parse_gradient_stop(part: &str) -> Option<(Option<f32>, Value)> {
+    let toks = split_top_level_ws(part);
+    let color_tok = toks.first()?;
+    let color = parse_value(color_tok);
+    if !is_color_value(&color) {
+        return None;
+    }
+    let offset = match toks.get(1) {
         None => None,
         Some(tok) => {
             let tok = tok.trim();
@@ -6511,7 +6573,7 @@ fn parse_gradient_stop(part: &str) -> Option<(Option<f32>, [u8; 4])> {
             }
         }
     };
-    if toks.next().is_some() {
+    if toks.len() > 2 {
         return None;
     }
     Some((offset, color))
@@ -7417,19 +7479,9 @@ fn parse_color_mix_part(part: &str) -> Option<(Value, Option<f32>)> {
     };
     let color = parse_value(&color_toks.join(" "));
     // Only real colors survive: a bare word that is not a color
-    // keyword is not a color (`parse_value` would call it a
-    // `Keyword`, so reject it here rather than at cascade time).
-    // Nested `color-mix()` is legal and resolves recursively.
-    let is_color = match &color {
-        Value::Var { .. }
-        | Value::Color(..)
-        | Value::ColorA(..)
-        | Value::ColorVar { .. }
-        | Value::ColorMix { .. } => true,
-        Value::Keyword(k) => matches!(k.as_str(), "transparent" | "currentcolor"),
-        _ => false,
-    };
-    if !is_color {
+    // keyword is not a color. Shared with gradient stops and
+    // box-shadow colors ([`is_color_value`]).
+    if !is_color_value(&color) {
         return None;
     }
     Some((color, pct))
@@ -7697,6 +7749,217 @@ pub fn value_to_rgba(value: &Value) -> Option<(f32, f32, f32, f32)> {
     }
 }
 
+/// A CSS system color (CSS Color 4, record 114): the 19
+/// non-deprecated names. Deprecated names (`ActiveBorder`,
+/// `Background`, `Menu`, `Window`, …) are not recognised —
+/// they parse to `Keyword` / `Raw` as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemColor {
+    Canvas,
+    CanvasText,
+    LinkText,
+    VisitedText,
+    ActiveText,
+    ButtonFace,
+    ButtonText,
+    ButtonBorder,
+    Field,
+    FieldText,
+    Highlight,
+    HighlightText,
+    SelectedItem,
+    SelectedItemText,
+    Mark,
+    MarkText,
+    GrayText,
+    AccentColor,
+    AccentColorText,
+}
+
+impl SystemColor {
+    /// The CSS keyword for this system color (`CanvasText`,
+    /// `ButtonFace`, …).
+    pub fn css_name(self) -> &'static str {
+        match self {
+            SystemColor::Canvas => "Canvas",
+            SystemColor::CanvasText => "CanvasText",
+            SystemColor::LinkText => "LinkText",
+            SystemColor::VisitedText => "VisitedText",
+            SystemColor::ActiveText => "ActiveText",
+            SystemColor::ButtonFace => "ButtonFace",
+            SystemColor::ButtonText => "ButtonText",
+            SystemColor::ButtonBorder => "ButtonBorder",
+            SystemColor::Field => "Field",
+            SystemColor::FieldText => "FieldText",
+            SystemColor::Highlight => "Highlight",
+            SystemColor::HighlightText => "HighlightText",
+            SystemColor::SelectedItem => "SelectedItem",
+            SystemColor::SelectedItemText => "SelectedItemText",
+            SystemColor::Mark => "Mark",
+            SystemColor::MarkText => "MarkText",
+            SystemColor::GrayText => "GrayText",
+            SystemColor::AccentColor => "AccentColor",
+            SystemColor::AccentColorText => "AccentColorText",
+        }
+    }
+}
+
+/// Parse a system-color keyword (case-insensitive) to its
+/// [`SystemColor`], or `None` when the name is not one.
+pub fn system_color(name: &str) -> Option<SystemColor> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "canvas" => SystemColor::Canvas,
+        "canvastext" => SystemColor::CanvasText,
+        "linktext" => SystemColor::LinkText,
+        "visitedtext" => SystemColor::VisitedText,
+        "activetext" => SystemColor::ActiveText,
+        "buttonface" => SystemColor::ButtonFace,
+        "buttontext" => SystemColor::ButtonText,
+        "buttonborder" => SystemColor::ButtonBorder,
+        "field" => SystemColor::Field,
+        "fieldtext" => SystemColor::FieldText,
+        "highlight" => SystemColor::Highlight,
+        "highlighttext" => SystemColor::HighlightText,
+        "selecteditem" => SystemColor::SelectedItem,
+        "selecteditemtext" => SystemColor::SelectedItemText,
+        "mark" => SystemColor::Mark,
+        "marktext" => SystemColor::MarkText,
+        "graytext" => SystemColor::GrayText,
+        "accentcolor" => SystemColor::AccentColor,
+        "accentcolortext" => SystemColor::AccentColorText,
+        _ => return None,
+    })
+}
+
+/// Map a system color to an RGB triple for `theme` (record 114).
+/// Pluto is dark-first: the dark mapping is its shell palette —
+/// base `#2E2E2E` for `Canvas`, white `#FFFFFF` text, accent
+/// `#3E88FF` for links / highlight / accent, `#CF7DFF` for
+/// visited links, `#434343` button face, `#C0C0C0` button border,
+/// `#1E1E1E` fields. The light mapping is the classic web
+/// palette (white canvas, black text, `#0000EE` links,
+/// `#551A8B` visited, `#0078D7` highlight). `Mark` is the
+/// classic yellow marker in both themes; `ActiveText` is the
+/// classic active-link red in both.
+pub fn system_color_rgb(color: SystemColor, theme: Theme) -> (u8, u8, u8) {
+    use SystemColor::*;
+    match (color, theme) {
+        (Canvas, Theme::Dark) => (0x2E, 0x2E, 0x2E),
+        (Canvas, Theme::Light) => (255, 255, 255),
+        (CanvasText, Theme::Dark) => (255, 255, 255),
+        (CanvasText, Theme::Light) => (0, 0, 0),
+        (LinkText, Theme::Dark) => (0x3E, 0x88, 0xFF),
+        (LinkText, Theme::Light) => (0, 0, 238),
+        (VisitedText, Theme::Dark) => (0xCF, 0x7D, 0xFF),
+        (VisitedText, Theme::Light) => (0x55, 0x1A, 0x8B),
+        (ActiveText, _) => (0xEE, 0, 0),
+        (ButtonFace, Theme::Dark) => (0x43, 0x43, 0x43),
+        (ButtonFace, Theme::Light) => (0xEF, 0xEF, 0xEF),
+        (ButtonText, Theme::Dark) => (255, 255, 255),
+        (ButtonText, Theme::Light) => (0, 0, 0),
+        (ButtonBorder, Theme::Dark) => (0xC0, 0xC0, 0xC0),
+        (ButtonBorder, Theme::Light) => (0x76, 0x76, 0x76),
+        (Field, Theme::Dark) => (0x1E, 0x1E, 0x1E),
+        (Field, Theme::Light) => (255, 255, 255),
+        (FieldText, Theme::Dark) => (255, 255, 255),
+        (FieldText, Theme::Light) => (0, 0, 0),
+        (Highlight, Theme::Dark) => (0x3E, 0x88, 0xFF),
+        (Highlight, Theme::Light) => (0x00, 0x78, 0xD7),
+        (HighlightText, _) => (255, 255, 255),
+        (SelectedItem, Theme::Dark) => (0x3E, 0x88, 0xFF),
+        (SelectedItem, Theme::Light) => (0x00, 0x78, 0xD7),
+        (SelectedItemText, _) => (255, 255, 255),
+        (Mark, _) => (255, 255, 0),
+        (MarkText, _) => (0, 0, 0),
+        (GrayText, Theme::Dark) => (0x80, 0x80, 0x80),
+        (GrayText, Theme::Light) => (0x6C, 0x6C, 0x6C),
+        (AccentColor, _) => (0x3E, 0x88, 0xFF),
+        (AccentColorText, _) => (255, 255, 255),
+    }
+}
+
+/// True when a parsed [`Value`] can serve as a color (record
+/// 114): a concrete color, a `var()` / `rgb(var(--triplet))` /
+/// nested `color-mix()`, `currentcolor`, a system color, or
+/// `transparent`. One shared predicate for every site that
+/// accepts a color inside a composite value — `color-mix()`
+/// parts, gradient stops, box-shadow colors — so a new color
+/// form is accepted (or rejected) everywhere at once.
+pub fn is_color_value(value: &Value) -> bool {
+    match value {
+        Value::Var { .. }
+        | Value::Color(..)
+        | Value::ColorA(..)
+        | Value::ColorVar { .. }
+        | Value::ColorMix { .. }
+        | Value::SystemColor(_) => true,
+        Value::Keyword(k) => matches!(k.as_str(), "transparent" | "currentcolor"),
+        _ => false,
+    }
+}
+
+/// True when a color [`Value`] mentions `currentcolor`
+/// anywhere: bare, or inside a `color-mix()` side, or inside a
+/// `var()` fallback (record 114). Used by the cascade to tell a
+/// "defer until the element's `color` is known" color from an
+/// unresolvable one (an undefined `var()`).
+pub fn mentions_currentcolor(value: &Value) -> bool {
+    match value {
+        Value::Keyword(k) => k.eq_ignore_ascii_case("currentcolor"),
+        Value::ColorMix { c1, c2, .. } => {
+            mentions_currentcolor(c1) || mentions_currentcolor(c2)
+        }
+        Value::Var { fallback, .. } => fallback
+            .as_deref()
+            .map(mentions_currentcolor)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Resolve a color [`Value`] to RGBA with `current` standing in
+/// for `currentcolor`, recursing into `color-mix()` sides
+/// (record 114). `Var` / `ColorVar` / system colors are NOT
+/// resolved here — they must already be gone (cascade time
+/// resolves them; a survivor means the declaration was dropped
+/// upstream, so `None` here is a caller bug, never a value to
+/// paint). `None` for those and for non-colors.
+pub fn resolve_color_with_current(
+    value: &Value,
+    current: (u8, u8, u8),
+) -> Option<(u8, u8, u8, f32)> {
+    match value {
+        Value::Color(r, g, b) => Some((*r, *g, *b, 1.0)),
+        Value::ColorA(r, g, b, a) => Some((*r, *g, *b, *a)),
+        Value::Keyword(k) if k == "transparent" => Some((0, 0, 0, 0.0)),
+        Value::Keyword(k) if k.eq_ignore_ascii_case("currentcolor") => {
+            Some((current.0, current.1, current.2, 1.0))
+        }
+        Value::ColorMix {
+            space,
+            hue,
+            c1,
+            p1,
+            c2,
+            p2,
+        } => {
+            let to_f32 = |(r, g, b, a): (u8, u8, u8, f32)| {
+                (
+                    r as f32 / 255.0,
+                    g as f32 / 255.0,
+                    b as f32 / 255.0,
+                    a,
+                )
+            };
+            let a = to_f32(resolve_color_with_current(c1, current)?);
+            let b = to_f32(resolve_color_with_current(c2, current)?);
+            let (pa, pb) = normalize_mix_percentages(*p1, *p2);
+            Some(mix_colors(*space, *hue, a, b, pa, pb))
+        }
+        _ => None,
+    }
+}
+
 fn named_color(name: &str) -> Option<(u8, u8, u8)> {
     Some(match name {
         "black" => (0, 0, 0),
@@ -7876,12 +8139,8 @@ impl fmt::Display for Value {
                     if sh.spread != CssLength::Px(0.0) {
                         write!(f, " {}", sh.spread)?;
                     }
-                    if let Some((r, g, b, a)) = sh.color {
-                        if a >= 1.0 {
-                            write!(f, " rgb({r}, {g}, {b})")?;
-                        } else {
-                            write!(f, " rgba({r}, {g}, {b}, {a})")?;
-                        }
+                    if let Some(c) = &sh.color {
+                        write!(f, " {c}")?;
                     }
                 }
                 Ok(())
@@ -8064,16 +8323,7 @@ impl fmt::Display for Value {
                 let stops: Vec<String> = g
                     .stops
                     .iter()
-                    .map(|s| {
-                        format!(
-                            "rgba({}, {}, {}, {}) {}%",
-                            s.color[0],
-                            s.color[1],
-                            s.color[2],
-                            s.color[3] as f32 / 255.0,
-                            s.offset * 100.0
-                        )
-                    })
+                    .map(|s| format!("{} {}%", s.color, s.offset * 100.0))
                     .collect();
                 match &g.kind {
                     GradientKind::Linear { angle_deg } => {
@@ -8127,6 +8377,7 @@ impl fmt::Display for Value {
                     pct(p2)
                 )
             }
+            Value::SystemColor(c) => write!(f, "{}", c.css_name()),
             Value::BackdropFilter(fs) => {
                 if fs.is_empty() {
                     write!(f, "none")
@@ -8234,7 +8485,7 @@ mod tests {
                 offset_y: CssLength::Px(3.0),
                 blur: CssLength::Px(7.0),
                 spread: CssLength::Px(2.0),
-                color: Some((0, 0, 0, 0.02)),
+                color: Some(Value::ColorA(0, 0, 0, 0.02)),
             }]))
         );
 
@@ -9361,7 +9612,9 @@ mod tests {
         let Value::BoxShadow(shadows) = decl(&sheet.rules[0], "box-shadow").unwrap() else {
             panic!("box-shadow parses");
         };
-        let first = shadows[0].resolve(16.0, 16.0, (1024.0, 768.0), [0, 0, 0]);
+        let first = shadows[0]
+            .clone()
+            .resolve(16.0, 16.0, (1024.0, 768.0), [0, 0, 0]);
         assert_eq!(
             (first.offset_x, first.offset_y, first.blur, first.spread),
             (-2.0, 3.0, 7.0, 2.0)
@@ -9371,7 +9624,9 @@ mod tests {
         // The blur is resolved, not clamped: the cap is enforced by
         // display-list validation, so a 100px blur still resolves
         // here and is rejected there.
-        let second = shadows[1].resolve(16.0, 16.0, (1024.0, 768.0), [255, 0, 0]);
+        let second = shadows[1]
+            .clone()
+            .resolve(16.0, 16.0, (1024.0, 768.0), [255, 0, 0]);
         assert!(second.inset);
         assert_eq!(second.blur, 100.0);
         assert!(second.blur > MAX_BOX_SHADOW_BLUR);
@@ -9402,7 +9657,7 @@ mod tests {
                 offset_y: CssLength::Px(3.0),
                 blur: CssLength::Px(7.0),
                 spread: CssLength::Px(2.0),
-                color: Some((0, 0, 0, 0.02)),
+                color: Some(Value::ColorA(0, 0, 0, 0.02)),
             }]))
         );
         let inset = Stylesheet::parse("div { box-shadow: inset 0 1px 2px #000; }");
@@ -9411,7 +9666,7 @@ mod tests {
             Some(Value::BoxShadow(shadows)) => {
                 assert_eq!(shadows.len(), 1);
                 assert!(shadows[0].inset);
-                assert_eq!(shadows[0].color, Some((0, 0, 0, 1.0)));
+                assert_eq!(shadows[0].color, Some(Value::Color(0, 0, 0)));
             }
             other => panic!("unexpected box-shadow: {other:?}"),
         }
@@ -10508,6 +10763,189 @@ mod tests {
         ));
     }
 
+    // Record 114: color-mix() inside gradients and box-shadow,
+    // system colors.
+
+    #[test]
+    fn record114_color_mix_in_linear_gradient_stops() {
+        let v = parse_value(
+            "linear-gradient(to right, color-mix(in srgb, red, blue), green)",
+        );
+        match &v {
+            Value::Gradient(g) => {
+                assert_eq!(g.stops.len(), 2);
+                assert!(matches!(g.stops[0].color, Value::ColorMix { .. }));
+                assert_eq!(g.stops[1].color, Value::Color(0, 128, 0));
+                assert!((g.stops[0].offset - 0.0).abs() < 1e-6);
+                assert!((g.stops[1].offset - 1.0).abs() < 1e-6);
+            }
+            other => panic!("expected Gradient, got {other:?}"),
+        }
+        // A var-based mix in a stop parses, and a stop with an
+        // explicit position keeps it.
+        let v = parse_value(
+            "linear-gradient(90deg, color-mix(in srgb, var(--brand) 30%, white) 0%, blue 100%)",
+        );
+        match &v {
+            Value::Gradient(g) => {
+                assert_eq!(g.stops.len(), 2);
+                assert!(matches!(g.stops[0].color, Value::ColorMix { .. }));
+                assert!((g.stops[1].offset - 1.0).abs() < 1e-6);
+            }
+            other => panic!("expected Gradient, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn record114_color_mix_in_radial_gradient_and_currentcolor_stop() {
+        let v = parse_value(
+            "radial-gradient(circle, color-mix(in srgb, red 25%, blue), currentcolor)",
+        );
+        match &v {
+            Value::Gradient(g) => {
+                assert!(matches!(g.kind, GradientKind::Radial { .. }));
+                assert_eq!(g.stops.len(), 2);
+                assert!(matches!(g.stops[0].color, Value::ColorMix { .. }));
+                assert!(matches!(
+                    g.stops[1].color,
+                    Value::Keyword(ref k) if k.eq_ignore_ascii_case("currentcolor")
+                ));
+            }
+            other => panic!("expected Gradient, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn record114_rgb_with_spaces_and_invalid_mix_in_gradient() {
+        // Bonus from the paren-aware stop split: rgb() with
+        // spaces no longer breaks the whole gradient.
+        let v = parse_value("linear-gradient(to right, rgb(255, 0, 0), blue)");
+        match &v {
+            Value::Gradient(g) => {
+                assert_eq!(g.stops.len(), 2);
+                assert_eq!(g.stops[0].color, Value::Color(255, 0, 0));
+            }
+            other => panic!("expected Gradient, got {other:?}"),
+        }
+        // An invalid mix in a stop fails the whole gradient.
+        assert!(matches!(
+            parse_value("linear-gradient(to right, color-mix(in lab, red, blue), green)"),
+            Value::Raw(_)
+        ));
+        // conic-gradient() has no plumbing yet — Raw, documented.
+        assert!(matches!(
+            parse_value("conic-gradient(red, blue)"),
+            Value::Raw(_)
+        ));
+    }
+
+    #[test]
+    fn record114_color_mix_in_box_shadow() {
+        let sheet = Stylesheet::parse(
+            "div { box-shadow: 2px 2px 4px color-mix(in srgb, red, blue); }",
+        );
+        match decl(&sheet.rules[0], "box-shadow") {
+            Some(Value::BoxShadow(shadows)) => {
+                assert_eq!(shadows.len(), 1);
+                assert!(matches!(shadows[0].color, Some(Value::ColorMix { .. })));
+            }
+            other => panic!("expected BoxShadow, got {other:?}"),
+        }
+        // Var-based mix in a shadow color parses.
+        let sheet = Stylesheet::parse(
+            "div { box-shadow: 0 0 8px color-mix(in srgb, var(--brand) 40%, transparent); }",
+        );
+        assert!(matches!(
+            decl(&sheet.rules[0], "box-shadow"),
+            Some(Value::BoxShadow(shadows))
+                if matches!(shadows[0].color, Some(Value::ColorMix { .. }))
+        ));
+        // An invalid mix fails the whole shadow (Raw fallback).
+        let bad = Stylesheet::parse(
+            "div { box-shadow: 2px 2px color-mix(in lab, red, blue); }",
+        );
+        assert!(matches!(
+            decl(&bad.rules[0], "box-shadow"),
+            Some(Value::Raw(_))
+        ));
+        // A plain color still parses to a concrete color.
+        let plain = Stylesheet::parse("div { box-shadow: 2px 2px 4px red; }");
+        assert!(matches!(
+            decl(&plain.rules[0], "box-shadow"),
+            Some(Value::BoxShadow(shadows))
+                if shadows[0].color == Some(Value::Color(255, 0, 0))
+        ));
+    }
+
+    #[test]
+    fn record114_system_colors_parse_and_map() {
+        assert_eq!(
+            parse_value("Canvas"),
+            Value::SystemColor(SystemColor::Canvas)
+        );
+        assert_eq!(
+            parse_value("canvastext"),
+            Value::SystemColor(SystemColor::CanvasText)
+        );
+        assert_eq!(
+            parse_value("ButtonFace"),
+            Value::SystemColor(SystemColor::ButtonFace)
+        );
+        // Dark theme: Pluto's shell palette.
+        assert_eq!(
+            system_color_rgb(SystemColor::Canvas, Theme::Dark),
+            (0x2E, 0x2E, 0x2E)
+        );
+        assert_eq!(
+            system_color_rgb(SystemColor::CanvasText, Theme::Dark),
+            (0xFF, 0xFF, 0xFF)
+        );
+        assert_eq!(
+            system_color_rgb(SystemColor::LinkText, Theme::Dark),
+            (0x3E, 0x88, 0xFF)
+        );
+        assert_eq!(
+            system_color_rgb(SystemColor::VisitedText, Theme::Dark),
+            (0xCF, 0x7D, 0xFF)
+        );
+        // Light theme: the classic web palette.
+        assert_eq!(
+            system_color_rgb(SystemColor::Canvas, Theme::Light),
+            (0xFF, 0xFF, 0xFF)
+        );
+        assert_eq!(
+            system_color_rgb(SystemColor::CanvasText, Theme::Light),
+            (0x00, 0x00, 0x00)
+        );
+        assert_eq!(
+            system_color_rgb(SystemColor::LinkText, Theme::Light),
+            (0x00, 0x00, 0xEE)
+        );
+        // Deprecated system colors are NOT recognised (spec).
+        assert!(matches!(parse_value("Menu"), Value::Keyword(_)));
+        assert!(matches!(parse_value("Window"), Value::Keyword(_)));
+    }
+
+    #[test]
+    fn record114_currentcolor_inside_color_mix_parses() {
+        assert!(matches!(
+            parse_value("color-mix(in srgb, currentcolor, blue)"),
+            Value::ColorMix { .. }
+        ));
+        assert!(mentions_currentcolor(&parse_value(
+            "color-mix(in srgb, currentcolor, blue)"
+        )));
+        assert!(!mentions_currentcolor(&parse_value(
+            "color-mix(in srgb, red, blue)"
+        )));
+        // resolve_color_with_current mixes against the given color.
+        let v = parse_value("color-mix(in srgb, currentcolor, blue)");
+        assert_eq!(
+            resolve_color_with_current(&v, (255, 0, 0)),
+            Some((128, 0, 128, 1.0))
+        );
+    }
+
     // Stage 11 Rec 3: background-image parsing + URL collection.
 
     #[test]
@@ -10576,8 +11014,8 @@ mod tests {
         let g = gradient_value("linear-gradient(45deg, red, blue)");
         assert_eq!(g.kind, GradientKind::Linear { angle_deg: 45.0 });
         assert_eq!(g.stops.len(), 2);
-        assert_eq!(g.stops[0], GradientStop { offset: 0.0, color: [255, 0, 0, 255] });
-        assert_eq!(g.stops[1], GradientStop { offset: 1.0, color: [0, 0, 255, 255] });
+        assert_eq!(g.stops[0], GradientStop { offset: 0.0, color: Value::Color(255, 0, 0) });
+        assert_eq!(g.stops[1], GradientStop { offset: 1.0, color: Value::Color(0, 0, 255) });
         // Default direction is `to bottom` (180deg).
         let d = gradient_value("linear-gradient(red, blue)");
         assert_eq!(d.kind, GradientKind::Linear { angle_deg: 180.0 });
@@ -10595,7 +11033,7 @@ mod tests {
         assert_eq!(m.stops[0].offset, 0.0);
         assert_eq!(m.stops[1].offset, 0.5);
         assert_eq!(m.stops[2].offset, 1.0);
-        assert_eq!(m.stops[1].color, [0, 128, 0, 255]);
+        assert_eq!(m.stops[1].color, Value::Color(0, 128, 0));
     }
 
     #[test]

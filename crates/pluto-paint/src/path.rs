@@ -1226,7 +1226,7 @@ pub fn linear_gradient_quad(x: f32, y: f32, w: f32, h: f32, gradient: &Gradient)
     };
     let mut out = Vec::new();
     for pair in gradient.stops.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
+        let (a, b) = (&pair[0], &pair[1]);
         // The rect polygon clipped to the strip `a.offset..=b.offset`.
         let mut poly = vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
         poly = clip_to_value(poly, &t_of, a.offset, true);
@@ -1539,12 +1539,12 @@ mod tests {
 
     #[test]
     fn linear_gradient_quad_is_exact_for_two_stops() {
-        use pluto_css::{Gradient as CssGradient, GradientKind, GradientStop};
+        use pluto_css::{Gradient as CssGradient, GradientKind, GradientStop, Value};
         let g = CssGradient {
             kind: GradientKind::Linear { angle_deg: 90.0 },
             stops: vec![
-                GradientStop { offset: 0.0, color: [255, 0, 0, 255] },
-                GradientStop { offset: 1.0, color: [0, 0, 255, 255] },
+                GradientStop { offset: 0.0, color: Value::Color(255, 0, 0) },
+                GradientStop { offset: 1.0, color: Value::Color(0, 0, 255) },
             ],
         };
         let tris = linear_gradient_quad(0.0, 0.0, 100.0, 50.0, &g);
@@ -1561,12 +1561,12 @@ mod tests {
 
     #[test]
     fn linear_gradient_quad_survives_offset_rects_diagonals_and_three_stops() {
-        use pluto_css::{Gradient as CssGradient, GradientKind, GradientStop};
+        use pluto_css::{Gradient as CssGradient, GradientKind, GradientStop, Value};
         let two = |angle: f32| CssGradient {
             kind: GradientKind::Linear { angle_deg: angle },
             stops: vec![
-                GradientStop { offset: 0.0, color: [255, 0, 0, 255] },
-                GradientStop { offset: 1.0, color: [0, 0, 255, 255] },
+                GradientStop { offset: 0.0, color: Value::Color(255, 0, 0) },
+                GradientStop { offset: 1.0, color: Value::Color(0, 0, 255) },
             ],
         };
         // Regression: the old iso-line version produced ZERO
@@ -1593,9 +1593,9 @@ mod tests {
         let three = CssGradient {
             kind: GradientKind::Linear { angle_deg: 90.0 },
             stops: vec![
-                GradientStop { offset: 0.0, color: [255, 0, 0, 255] },
-                GradientStop { offset: 0.5, color: [0, 255, 0, 255] },
-                GradientStop { offset: 1.0, color: [0, 0, 255, 255] },
+                GradientStop { offset: 0.0, color: Value::Color(255, 0, 0) },
+                GradientStop { offset: 0.5, color: Value::Color(0, 255, 0) },
+                GradientStop { offset: 1.0, color: Value::Color(0, 0, 255) },
             ],
         };
         let tris = linear_gradient_quad(0.0, 0.0, 100.0, 100.0, &three);
@@ -1617,7 +1617,7 @@ mod tests {
                 shape: pluto_css::RadialShape::Circle,
                 extent: pluto_css::RadialExtent::ClosestSide,
             },
-            stops: vec![GradientStop { offset: 0.0, color: [255, 0, 0, 255] }],
+            stops: vec![GradientStop { offset: 0.0, color: Value::Color(255, 0, 0) }],
         };
         assert!(linear_gradient_quad(0.0, 0.0, 100.0, 100.0, &radial).is_empty());
     }

@@ -39,7 +39,7 @@ use crate::path::{
 };
 use crate::raster::{rasterize_coverage, rasterize_triangles_into};
 use crate::{DecodedImage, Resource, ResourceId};
-use pluto_css::{Affine, Gradient, GradientKind, GradientStop, RadialExtent, RadialShape};
+use pluto_css::{Affine, Gradient, GradientKind, GradientStop, RadialExtent, RadialShape, Value};
 use pluto_html::{Dom, NodeId as DomId};
 use pluto_layout::{DisplayKind, NodeStyle, Paint};
 use slotmap::Key as _;
@@ -421,29 +421,28 @@ pub fn parse_svg_transform(value: &str) -> Affine {
 /// The colour at parameter `t` over a stop list (same algorithm
 /// as [`pluto_css::Gradient::color_at`], over a bare slice).
 /// Stops are clamped to the ends outside 0..=1; between stops the
-/// colour interpolates linearly. Pure.
+/// colour interpolates linearly. Pure. Stop colors resolve
+/// through [`pluto_css::value_to_rgba`] (record 114: stops hold
+/// parsed `Value`s); an unresolvable stop reads transparent.
 pub fn gradient_stops_color_at(stops: &[GradientStop], t: f32) -> [f32; 4] {
     let t = t.clamp(0.0, 1.0);
     if stops.is_empty() {
         return [0.0, 0.0, 0.0, 0.0];
     }
-    let at = |s: GradientStop| {
-        [
-            s.color[0] as f32 / 255.0,
-            s.color[1] as f32 / 255.0,
-            s.color[2] as f32 / 255.0,
-            s.color[3] as f32 / 255.0,
-        ]
+    let at = |s: &GradientStop| {
+        let (r, g, b, a) = pluto_css::value_to_rgba(&s.color)
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        [r, g, b, a]
     };
     if stops.len() == 1 || t <= stops[0].offset {
-        return at(stops[0]);
+        return at(&stops[0]);
     }
     let last = stops.len() - 1;
     if t >= stops[last].offset {
-        return at(stops[last]);
+        return at(&stops[last]);
     }
     for w in stops.windows(2) {
-        let (a, b) = (w[0], w[1]);
+        let (a, b) = (&w[0], &w[1]);
         if t >= a.offset && t <= b.offset {
             let span = (b.offset - a.offset).max(f32::EPSILON);
             let f = (t - a.offset) / span;
@@ -457,7 +456,7 @@ pub fn gradient_stops_color_at(stops: &[GradientStop], t: f32) -> [f32; 4] {
             ];
         }
     }
-    at(stops[last])
+    at(&stops[last])
 }
 
 /// Resolve a gradient length against a bounding box (for
@@ -671,12 +670,16 @@ fn parse_gradient_def(
             .clamp(0.0, 1.0);
         stops.push(GradientStop {
             offset,
-            color: [
+            // Record 114: stop colors are parsed `Value`s now;
+            // SVG stops are concrete by construction (the alpha
+            // folds `stop-opacity` in here, over the color's own
+            // alpha).
+            color: Value::ColorA(
                 color[0],
                 color[1],
                 color[2],
-                (color[3] as f32 * opacity) as u8,
-            ],
+                (color[3] as f32 / 255.0) * opacity,
+            ),
         });
     }
     if stops.is_empty() {
@@ -1542,8 +1545,21 @@ pub fn gradient_fingerprint(gradient: &Gradient) -> u64 {
     }
     for stop in &gradient.stops {
         mix(stop.offset.to_bits() as u64);
-        for &b in &stop.color {
-            mix(b as u64);
+        // Record 114: stops hold parsed `Value`s — hash the
+        // resolved RGBA for a concrete stop, or the text form
+        // for a deferred/unresolved one.
+        match pluto_css::value_to_rgba(&stop.color) {
+            Some((r, g, b, a)) => {
+                mix(r.to_bits() as u64);
+                mix(g.to_bits() as u64);
+                mix(b.to_bits() as u64);
+                mix(a.to_bits() as u64);
+            }
+            None => {
+                for b in format!("{}", stop.color).bytes() {
+                    mix(b as u64);
+                }
+            }
         }
     }
     hash

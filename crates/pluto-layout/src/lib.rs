@@ -107,7 +107,7 @@ use pluto_css::{
     mix_colors, normalize_mix_percentages, value_to_rgba, parse_backdrop_filter_list, Affine,
     AnPlusB, Animation, AnimationDirection, AttrOp, Border, BorderRadius, BorderStyle,
     BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, ClipPath, Combinator, CssLength,
-    Easing, FillMode, FilterFunction, Gradient, IterationCount, Keyframes, Origin, PlayState,
+    Easing, FillMode, FilterFunction, Gradient, GradientStop, IterationCount, Keyframes, Origin, PlayState,
     PseudoClass, PseudoElement, ResolvedClipShape, ResolvedCorners, Rule, Selector,
     ShapeRadius, SimpleSelector, Stylesheet, SupportsCondition, TransformList, TransformListExt,
     Transition, Value, parse_value,
@@ -1413,8 +1413,8 @@ impl ComputedStyle {
                     parts.push(format!("{}", s.offset_y));
                     parts.push(format!("{}", s.blur));
                     parts.push(format!("{}", s.spread));
-                    if let Some((r, g, b, _)) = s.color {
-                        parts.push(fmt_rgb([r, g, b]));
+                    if let Some(c) = &s.color {
+                        parts.push(format!("{c}"));
                     }
                     parts.join(" ")
                 })
@@ -10204,6 +10204,11 @@ struct StyleCtx<'a> {
     index: &'a RuleIndex<'a>,
     state: &'a ElementState,
     viewport: (f32, f32),
+    /// The document theme (record 114): system colors resolve
+    /// against it at cascade time. Threaded from the layout
+    /// entry points (which used to drop it after media
+    /// evaluation).
+    theme: Theme,
     /// The root element's computed font size (`rem` resolves against
     /// it; 16.0 until the root level is resolved).
     root_font_size: f32,
@@ -10256,10 +10261,8 @@ fn resolve_styles(
     let mut node_styles: SparseSecondaryMap<DomId, NodeStyle> = SparseSecondaryMap::new();
     let mut root_font_size = root_font_size_seed;
     // `theme` is consumed upstream by `RuleIndex::build`
-    // (`rule_applies`); it is threaded through this signature so
-    // the whole resolution chain carries it for later phases
-    // (e.g. per-element media re-evaluation).
-    let _ = theme;
+    // (`rule_applies`) and downstream by `resolve_vars` (record
+    // 114: system colors resolve against it at cascade time).
     for (level_no, level) in levels.iter().enumerate() {
         // Parent computed styles first (serial, cheap): the parallel
         // closure then only reads `&Dom` / `&Stylesheet` plus its own
@@ -10292,6 +10295,7 @@ fn resolve_styles(
             index,
             state,
             viewport,
+            theme,
             root_font_size,
             overrides: &state.devtools_overrides,
             cache: Some(cache_read),
@@ -10423,6 +10427,7 @@ fn resolve_document_styles(
         index: &index,
         state,
         viewport,
+        theme,
         root_font_size,
         overrides: &[],
         cache: None,
@@ -10534,6 +10539,7 @@ pub(crate) fn resolve_subtree_styles(
         index: &index,
         state,
         viewport,
+        theme,
         root_font_size: root_font_size_seed,
         overrides: &[],
         cache: None,
@@ -11708,7 +11714,7 @@ fn resolve_style(
         };
     }
     for (_, property, value) in decls.iter().filter(|(_, p, _)| p.as_str() == "direction") {
-        let Some(resolved) = resolve_vars(value, &custom) else {
+        let Some(resolved) = resolve_vars(value, &custom, ctx.theme) else {
             continue;
         };
         apply_decl(
@@ -11739,7 +11745,7 @@ fn resolve_style(
         // An unresolvable `var()` with no fallback makes the
         // declaration invalid at computed-value time: skip it,
         // keeping the inherited / initial value.
-        let Some(resolved) = resolve_vars(value, &custom) else {
+        let Some(resolved) = resolve_vars(value, &custom, ctx.theme) else {
             continue;
         };
         apply_decl(
@@ -11763,7 +11769,7 @@ fn resolve_style(
         if property.starts_with("--") {
             continue;
         }
-        let Some(resolved) = resolve_vars(value, &custom) else {
+        let Some(resolved) = resolve_vars(value, &custom, ctx.theme) else {
             continue;
         };
         apply_decl(
@@ -11792,6 +11798,9 @@ fn resolve_style(
     if style.stroke == Paint::CurrentColor {
         style.stroke = Paint::Color(style.color);
     }
+    // Record 114: gradient stops / box-shadow colors deferred
+    // for `currentcolor` resolve against the final `color`.
+    resolve_currentcolor_deferred(&mut style);
     (style, flags, matched, store)
 }
 
@@ -11851,7 +11860,7 @@ fn resolve_pseudo_style(
     // pseudo rule setting both resolves the logical against the
     // pseudo's own direction, not the inherited one.
     for (_, property, value) in decls.iter().filter(|(_, p, _)| p.as_str() == "direction") {
-        let Some(resolved) = resolve_vars(value, &custom) else {
+        let Some(resolved) = resolve_vars(value, &custom, ctx.theme) else {
             continue;
         };
         apply_decl(
@@ -11875,7 +11884,7 @@ fn resolve_pseudo_style(
             if is_font != pass_font || property.starts_with("--") {
                 continue;
             }
-            let Some(resolved) = resolve_vars(value, &custom) else {
+            let Some(resolved) = resolve_vars(value, &custom, ctx.theme) else {
                 continue;
             };
             apply_decl(
@@ -11899,6 +11908,9 @@ fn resolve_pseudo_style(
     if style.stroke == Paint::CurrentColor {
         style.stroke = Paint::Color(style.color);
     }
+    // Record 114: as in `resolve_style` — deferred
+    // `currentcolor` in gradient stops / box-shadow colors.
+    resolve_currentcolor_deferred(&mut style);
     // No `content` means no generated box.
     style.content.as_ref()?;
     Some(Arc::new(style))
@@ -11929,6 +11941,99 @@ fn resolve_pseudo_styles(
     out
 }
 
+/// Outcome of resolving one color inside a composite value (a
+/// gradient stop, a box-shadow color) at cascade time
+/// (record 114).
+enum CompositeColor {
+    /// Resolved to a concrete color value.
+    Resolved(Value),
+    /// The color mentions `currentcolor` and nothing else
+    /// unresolvable: keep the value as-is; the `currentColor`
+    /// post-pass finishes it once the element's `color` is
+    /// final.
+    Deferred(Value),
+    /// Unresolvable for another reason (undefined `var()`):
+    /// the whole declaration drops.
+    Failed,
+}
+
+/// Resolve one color inside a composite value (record 114):
+/// `var()` / `color-mix()` / system colors resolve through
+/// `resolve_vars_depth` to a concrete color. A color that only
+/// fails because it mentions `currentcolor` is deferred, not
+/// dropped — the `currentColor` post-pass substitutes it once
+/// the element's `color` is final.
+fn resolve_composite_color(
+    value: &Value,
+    custom: &HashMap<String, Value>,
+    depth: usize,
+    theme: Theme,
+) -> CompositeColor {
+    let resolved = resolve_vars_depth(value, custom, depth + 1, theme);
+    match resolved.as_ref().and_then(value_to_rgba) {
+        Some((r, g, b, a)) => {
+            let to_u8 = |f: f32| (f * 255.0).round().clamp(0.0, 255.0) as u8;
+            let (r8, g8, b8) = (to_u8(r), to_u8(g), to_u8(b));
+            if a >= 1.0 {
+                CompositeColor::Resolved(Value::Color(r8, g8, b8))
+            } else {
+                CompositeColor::Resolved(Value::ColorA(r8, g8, b8, a))
+            }
+        }
+        None => match resolved {
+            Some(v) if pluto_css::mentions_currentcolor(&v) => {
+                CompositeColor::Deferred(v)
+            }
+            None if pluto_css::mentions_currentcolor(value) => {
+                CompositeColor::Deferred(value.clone())
+            }
+            _ => CompositeColor::Failed,
+        },
+    }
+}
+
+/// Record 114 — `currentColor` post-pass for composite values:
+/// gradient stops and box-shadow colors that were deferred at
+/// cascade time (they mention `currentcolor`, directly or inside
+/// a `color-mix()`) resolve now, against the final computed
+/// `color`. A deferred value that still will not resolve (a
+/// surviving `var()` inside the mix) falls back to the element's
+/// `color` — the value mentions `currentcolor` by definition, so
+/// this is the closest paint, and it never leaves a stop or a
+/// shadow unpaintable.
+fn resolve_currentcolor_deferred(style: &mut ComputedStyle) {
+    let current = style.color;
+    let finish = |v: &Value| -> Value {
+        match pluto_css::resolve_color_with_current(
+            v,
+            (current[0], current[1], current[2]),
+        ) {
+            Some((r, g, b, a)) => {
+                if a >= 1.0 {
+                    Value::Color(r, g, b)
+                } else {
+                    Value::ColorA(r, g, b, a)
+                }
+            }
+            None => Value::Color(current[0], current[1], current[2]),
+        }
+    };
+    if let Some(g) = &mut style.background_gradient {
+        for stop in &mut g.stops {
+            if pluto_css::mentions_currentcolor(&stop.color) {
+                stop.color = finish(&stop.color);
+            }
+        }
+    }
+    for sh in &mut style.box_shadow {
+        if let Some(c) = &sh.color
+            && pluto_css::mentions_currentcolor(c)
+        {
+            sh.color = Some(finish(c));
+        }
+    }
+}
+
 /// Resolve `var()` references in one declaration value against
 /// `custom` (the element's merged custom-property map — its own
 /// `--*` declarations over the inherited chain). Returns `None`
@@ -11936,18 +12041,28 @@ fn resolve_pseudo_styles(
 /// computed-value time — the caller skips the declaration).
 /// Non-`var()` values pass through unchanged.
 ///
+/// Record 114: `theme` threads the document theme through so
+/// system colors resolve at cascade time, and the
+/// `Gradient` / `BoxShadow` arms resolve their embedded
+/// colors (deferring `currentcolor` to the post-pass).
+///
 /// `Raw` strings containing `var(` are left unresolved
 /// (documented limitation): the raw text is not re-parsed here,
 /// so e.g. `background: var(--x)` keeps its text and the
 /// property arm finds no colour / URL in it.
-fn resolve_vars(value: &Value, custom: &HashMap<String, Value>) -> Option<Value> {
-    resolve_vars_depth(value, custom, 0)
+fn resolve_vars(
+    value: &Value,
+    custom: &HashMap<String, Value>,
+    theme: Theme,
+) -> Option<Value> {
+    resolve_vars_depth(value, custom, 0, theme)
 }
 
 fn resolve_vars_depth(
     value: &Value,
     custom: &HashMap<String, Value>,
     depth: usize,
+    theme: Theme,
 ) -> Option<Value> {
     if depth > 8 {
         return None;
@@ -11956,9 +12071,9 @@ fn resolve_vars_depth(
         Value::Var { name, fallback } => {
             if let Some(stored) = custom.get(name) {
                 let stored = stored.clone();
-                resolve_vars_depth(&stored, custom, depth + 1)
+                resolve_vars_depth(&stored, custom, depth + 1, theme)
             } else if let Some(fb) = fallback {
-                resolve_vars_depth(fb, custom, depth + 1)
+                resolve_vars_depth(fb, custom, depth + 1, theme)
             } else {
                 None
             }
@@ -11985,7 +12100,7 @@ fn resolve_vars_depth(
         } => {
             let triplet = custom
                 .get(name)
-                .and_then(|v| triplet_from_value(v, custom, depth))
+                .and_then(|v| triplet_from_value(v, custom, depth, theme))
                 .or_else(|| fallback.as_deref().and_then(parse_rgb_triplet));
             triplet.map(|(r, g, b)| {
                 if *alpha >= 1.0 {
@@ -11998,10 +12113,13 @@ fn resolve_vars_depth(
         // Record 104: `color-mix(in <space>, <color> [<pct>],
         // <color> [<pct>])` — resolve both colors (each may be a
         // `var()` or a nested mix), then mix them. An unresolvable
-        // color drops the declaration, like a bare `var()`.
-        // `currentcolor` inside a mix is unresolvable here (the
-        // element's `color` is not known at this point) and also
-        // drops it.
+        // color drops the declaration, like a bare `var()` —
+        // EXCEPT `currentcolor` (record 114): the element's
+        // `color` is not known at this point, so a mix whose only
+        // blocker is `currentcolor` is kept typed (returned
+        // unchanged) for the `currentColor` post-pass to finish.
+        // A plain color property still drops it — its apply arm
+        // ignores a `ColorMix` — exactly as before.
         Value::ColorMix {
             space,
             hue,
@@ -12010,17 +12128,88 @@ fn resolve_vars_depth(
             c2,
             p2,
         } => {
-            let a = resolve_vars_depth(c1, custom, depth + 1)
-                .and_then(|v| value_to_rgba(&v))?;
-            let b = resolve_vars_depth(c2, custom, depth + 1)
-                .and_then(|v| value_to_rgba(&v))?;
-            let (pa, pb) = normalize_mix_percentages(*p1, *p2);
-            let (r, g, b, alpha) = mix_colors(*space, *hue, a, b, pa, pb);
-            Some(if alpha >= 1.0 {
-                Value::Color(r, g, b)
-            } else {
-                Value::ColorA(r, g, b, alpha)
-            })
+            let ra = resolve_vars_depth(c1, custom, depth + 1, theme);
+            let rb = resolve_vars_depth(c2, custom, depth + 1, theme);
+            let a = ra.as_ref().and_then(value_to_rgba);
+            let b = rb.as_ref().and_then(value_to_rgba);
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    let (pa, pb) = normalize_mix_percentages(*p1, *p2);
+                    let (r, g, b, alpha) = mix_colors(*space, *hue, a, b, pa, pb);
+                    Some(if alpha >= 1.0 {
+                        Value::Color(r, g, b)
+                    } else {
+                        Value::ColorA(r, g, b, alpha)
+                    })
+                }
+                _ => {
+                    let deferred = [ra.as_ref(), rb.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .any(pluto_css::mentions_currentcolor)
+                        || pluto_css::mentions_currentcolor(c1)
+                        || pluto_css::mentions_currentcolor(c2);
+                    if deferred {
+                        Some(value.clone())
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+        // Record 114: system colors resolve against the document
+        // theme (Pluto's dark shell palette, or the classic web
+        // palette for light) — they never reach the paint path
+        // as an unresolved `Raw`.
+        Value::SystemColor(c) => {
+            let (r, g, b) = pluto_css::system_color_rgb(*c, theme);
+            Some(Value::Color(r, g, b))
+        }
+        // Record 114: gradients — resolve each stop's color the
+        // way a plain color resolves (var() / color-mix() /
+        // system colors). A stop that only fails because it
+        // mentions `currentcolor` is deferred, not dropped: the
+        // `currentColor` post-pass finishes it once the element's
+        // `color` is final. Any other unresolvable stop drops the
+        // whole declaration, like a bare `var()`.
+        Value::Gradient(g) => {
+            let mut stops = Vec::with_capacity(g.stops.len());
+            for stop in &g.stops {
+                match resolve_composite_color(&stop.color, custom, depth, theme) {
+                    CompositeColor::Resolved(c) | CompositeColor::Deferred(c) => {
+                        stops.push(GradientStop {
+                            offset: stop.offset,
+                            color: c,
+                        })
+                    }
+                    CompositeColor::Failed => return None,
+                }
+            }
+            Some(Value::Gradient(Gradient {
+                kind: g.kind.clone(),
+                stops,
+            }))
+        }
+        // Record 114: box-shadows — resolve each layer's color
+        // the same way (a `currentcolor` mention defers: the
+        // paint-time `BoxShadow::resolve` already takes the
+        // element's color; any other failure drops the
+        // declaration).
+        Value::BoxShadow(shadows) => {
+            let mut out = Vec::with_capacity(shadows.len());
+            for sh in shadows {
+                let mut sh = sh.clone();
+                if let Some(c) = &sh.color {
+                    match resolve_composite_color(c, custom, depth, theme) {
+                        CompositeColor::Resolved(v) | CompositeColor::Deferred(v) => {
+                            sh.color = Some(v);
+                        }
+                        CompositeColor::Failed => return None,
+                    }
+                }
+                out.push(sh);
+            }
+            Some(Value::BoxShadow(out))
         }
         _ => Some(value.clone()),
     }
@@ -12056,12 +12245,13 @@ fn triplet_from_value(
     value: &Value,
     custom: &HashMap<String, Value>,
     depth: usize,
+    theme: Theme,
 ) -> Option<(u8, u8, u8)> {
     match value {
         Value::Raw(r) => parse_rgb_triplet(r),
         Value::Var { .. } => {
-            let resolved = resolve_vars_depth(value, custom, depth + 1)?;
-            triplet_from_value(&resolved, custom, depth + 1)
+            let resolved = resolve_vars_depth(value, custom, depth + 1, theme)?;
+            triplet_from_value(&resolved, custom, depth + 1, theme)
         }
         _ => None,
     }
@@ -16141,6 +16331,20 @@ mod tests {
         resolve_document_styles(&dom, &ua, &sheet, false, viewport, &ElementState::default(), Theme::Light, &mut MatchedCache::default()).0
     }
 
+    /// Like [`styles_for`], but with an explicit theme
+    /// (record 114: system colors resolve against it).
+    fn styles_for_theme(
+        html: &str,
+        css: &str,
+        viewport: (f32, f32),
+        theme: Theme,
+    ) -> HashMap<DomId, Arc<ComputedStyle>> {
+        let dom = parse_html(html);
+        let sheet = Stylesheet::parse(css);
+        let ua = Stylesheet::ua();
+        resolve_document_styles(&dom, &ua, &sheet, false, viewport, &ElementState::default(), theme, &mut MatchedCache::default()).0
+    }
+
     #[test]
     fn computed_style_to_pairs_renders_css_strings() {
         // Stage 18 (M9 stage 3): the inspector's computed-style
@@ -17222,6 +17426,135 @@ mod tests {
         assert!(
             styles.values().all(|s| s.background.is_none()),
             "unresolvable color-mix drops the declaration"
+        );
+    }
+
+    #[test]
+    fn record114_gradient_color_mix_stops_resolve_end_to_end() {
+        // A literal mix and a var-based mix in gradient stops
+        // resolve through the real cascade to concrete colors.
+        let styles = styles_for(
+            r#"<div class="a"></div><div class="b"></div>"#,
+            ":root { --brand: #ff0000; } \
+             .a { background-image: linear-gradient(to right, color-mix(in srgb, red, blue), green); } \
+             .b { background: linear-gradient(color-mix(in srgb, var(--brand), blue), white); }",
+            (1024.0, 768.0),
+        );
+        let gradients: Vec<_> = styles
+            .values()
+            .filter_map(|s| s.background_gradient.as_ref())
+            .collect();
+        assert_eq!(gradients.len(), 2, "both gradients resolve");
+        // 50/50 red+blue is purple (128, 0, 128).
+        let a = gradients
+            .iter()
+            .find(|g| g.stops.iter().any(|s| s.color == Value::Color(0, 128, 0)))
+            .expect("gradient .a");
+        assert_eq!(a.stops[0].color, Value::Color(128, 0, 128));
+        let b = gradients
+            .iter()
+            .find(|g| g.stops.iter().any(|s| s.color == Value::Color(255, 255, 255)))
+            .expect("gradient .b");
+        assert_eq!(b.stops[0].color, Value::Color(128, 0, 128));
+    }
+
+    #[test]
+    fn record114_gradient_currentcolor_stops_resolve_via_post_pass() {
+        // Bare `currentcolor` and a `currentcolor` mix in stops
+        // defer at cascade time and resolve against the final
+        // `color` (#112233) in the post-pass.
+        let styles = styles_for(
+            r#"<div></div>"#,
+            "div { color: #112233; background-image: linear-gradient(currentcolor, color-mix(in srgb, currentcolor, white)); }",
+            (1024.0, 768.0),
+        );
+        let g = styles
+            .values()
+            .find_map(|s| s.background_gradient.as_ref())
+            .expect("gradient resolves");
+        assert_eq!(g.stops.len(), 2);
+        assert_eq!(g.stops[0].color, Value::Color(0x11, 0x22, 0x33));
+        // 50/50 #112233 + white: (136, 145, 153).
+        assert_eq!(g.stops[1].color, Value::Color(136, 145, 153));
+    }
+
+    #[test]
+    fn record114_gradient_undefined_var_in_mix_drops_declaration() {
+        let styles = styles_for(
+            r#"<div></div>"#,
+            "div { background-image: linear-gradient(color-mix(in srgb, var(--nope), blue), white); }",
+            (1024.0, 768.0),
+        );
+        assert!(
+            styles.values().all(|s| s.background_gradient.is_none()),
+            "undefined var in a mix stop drops the gradient"
+        );
+    }
+
+    #[test]
+    fn record114_box_shadow_color_mix_resolves_end_to_end() {
+        let styles = styles_for(
+            r#"<div class="a"></div><div class="b"></div>"#,
+            ":root { --brand: #ff0000; } \
+             .a { box-shadow: 2px 2px 4px color-mix(in srgb, red, blue); } \
+             .b { box-shadow: 0 0 8px color-mix(in srgb, var(--brand), blue); }",
+            (1024.0, 768.0),
+        );
+        let colors: Vec<_> = styles
+            .values()
+            .flat_map(|s| s.box_shadow.iter().filter_map(|sh| sh.color.clone()))
+            .collect();
+        assert_eq!(colors.len(), 2, "both shadow colors resolve");
+        assert!(
+            colors.iter().all(|c| *c == Value::Color(128, 0, 128)),
+            "both mixes are 50/50 red+blue purple, got {colors:?}"
+        );
+        // An undefined var in the mix drops the shadow.
+        let styles = styles_for(
+            r#"<div></div>"#,
+            "div { box-shadow: 2px 2px color-mix(in srgb, var(--nope), blue); }",
+            (1024.0, 768.0),
+        );
+        assert!(
+            styles.values().all(|s| s.box_shadow.is_empty()),
+            "undefined var in a mix shadow drops it"
+        );
+    }
+
+    #[test]
+    fn record114_box_shadow_currentcolor_in_mix_resolves() {
+        // A `currentcolor` mix at 100% is exactly the element's
+        // color after the post-pass.
+        let styles = styles_for(
+            r#"<div></div>"#,
+            "div { color: #112233; box-shadow: 2px 2px color-mix(in srgb, currentcolor 100%, white); }",
+            (1024.0, 768.0),
+        );
+        let color = styles
+            .values()
+            .flat_map(|s| s.box_shadow.iter().filter_map(|sh| sh.color.clone()))
+            .next()
+            .expect("shadow color resolves");
+        assert_eq!(color, Value::Color(0x11, 0x22, 0x33));
+    }
+
+    #[test]
+    fn record114_system_colors_resolve_by_theme() {
+        let html = r#"<div></div>"#;
+        let css = "div { color: CanvasText; background-color: Canvas; }";
+        // Dark: white text on Pluto's #2E2E2E shell base.
+        let dark = styles_for_theme(html, css, (1024.0, 768.0), Theme::Dark);
+        assert!(
+            dark.values().any(|s| s.color == [0xFF, 0xFF, 0xFF]
+                && s.background == Some([0x2E, 0x2E, 0x2E])),
+            "dark theme: white on #2E2E2E"
+        );
+        // Light: black text on white.
+        let light = styles_for_theme(html, css, (1024.0, 768.0), Theme::Light);
+        assert!(
+            light.values().any(|s| s.color == [0x00, 0x00, 0x00]
+                && s.background == Some([0xFF, 0xFF, 0xFF])),
+            "light theme: black on white"
         );
     }
 

@@ -288,12 +288,12 @@ mod tests {
 
     #[test]
     fn gradient_rect_evaluates_linear_and_radial() {
-        use pluto_css::{Gradient as CssGradient, GradientKind, GradientStop, RadialExtent, RadialShape};
+        use pluto_css::{Gradient as CssGradient, GradientKind, GradientStop, RadialExtent, RadialShape, Value};
         let linear = CssGradient {
             kind: GradientKind::Linear { angle_deg: 90.0 },
             stops: vec![
-                GradientStop { offset: 0.0, color: [255, 0, 0, 255] },
-                GradientStop { offset: 1.0, color: [0, 0, 255, 255] },
+                GradientStop { offset: 0.0, color: Value::Color(255, 0, 0) },
+                GradientStop { offset: 1.0, color: Value::Color(0, 0, 255) },
             ],
         };
         let img = rasterize_gradient_rect(&linear, 10, 1);
@@ -310,8 +310,8 @@ mod tests {
                 extent: RadialExtent::ClosestSide,
             },
             stops: vec![
-                GradientStop { offset: 0.0, color: [255, 255, 255, 255] },
-                GradientStop { offset: 1.0, color: [0, 0, 0, 255] },
+                GradientStop { offset: 0.0, color: Value::Color(255, 255, 255) },
+                GradientStop { offset: 1.0, color: Value::Color(0, 0, 0) },
             ],
         };
         let img = rasterize_gradient_rect(&radial, 9, 9);

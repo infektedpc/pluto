@@ -1342,7 +1342,7 @@ impl DisplayList {
                     .box_shadow
                     .iter()
                     .map(|s| {
-                        s.resolve(
+                        s.clone().resolve(
                             bx.style.font_size,
                             layout.root_font_size,
                             layout.viewport,
@@ -4051,6 +4051,71 @@ mod tests {
         assert!(damage.width >= 800.0 && damage.height >= 600.0);
         list.validate(&ResourceTable::new())
             .expect("rounded + shadow list is valid");
+    }
+
+    #[test]
+    fn record114_gradient_and_shadow_color_mix_reach_display_list() {
+        // A linear gradient whose first stop is a color-mix and
+        // a box-shadow whose color is a color-mix both paint
+        // through the real layout -> display-list path: the
+        // gradient's vertex colors at the ends are the mixed
+        // purple and green, and the shadow item carries the
+        // mixed purple.
+        let dom = parse_html(
+            "<html><head></head><body><div class=\"g\">x</div></body></html>",
+        );
+        let sheet = Stylesheet::parse(
+            ".g { width: 100px; height: 50px; \
+             background-image: linear-gradient(to right, color-mix(in srgb, red, blue), green); \
+             box-shadow: 2px 3px 0 color-mix(in srgb, red, blue); }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+            .expect("layout builds");
+        let list = DisplayList::build(&tree);
+        // Gradient: a VectorPath whose left-edge vertices are
+        // purple (128/255, 0, 128/255) and right-edge green.
+        let verts: Vec<&VectorVertex> = list
+            .0
+            .iter()
+            .flat_map(|item| match item {
+                DisplayItem::VectorPath { vertices, .. } => vertices.iter().collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert!(!verts.is_empty(), "gradient emits vertices");
+        let purple = 128.0 / 255.0;
+        assert!(
+            verts.iter().any(|v| (v.color[0] - purple).abs() < 0.01
+                && v.color[1].abs() < 0.01
+                && (v.color[2] - purple).abs() < 0.01),
+            "left edge is mixed purple"
+        );
+        assert!(
+            verts.iter().any(|v| v.color[1] > 0.4 && v.color[0].abs() < 0.01),
+            "right edge is green"
+        );
+        // Shadow: the outer BoxShadow item's color is the mixed
+        // purple.
+        let shadow = list
+            .0
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::BoxShadow {
+                    color,
+                    inset: false,
+                    ..
+                } => Some(*color),
+                _ => None,
+            })
+            .expect("outer shadow present");
+        assert!(
+            (shadow[0] - purple).abs() < 0.01
+                && shadow[1].abs() < 0.01
+                && (shadow[2] - purple).abs() < 0.01,
+            "shadow color is mixed purple, got {shadow:?}"
+        );
+        list.validate(&ResourceTable::new())
+            .expect("list is valid");
     }
 
     #[test]
