@@ -143,7 +143,7 @@ pub mod transport;
 /// clean break, not a migration. 22 -> 23 (Record 115:
 /// `DisplayItem` gains the `BackdropFilter` variant, appended
 /// last so existing postcard discriminants never move).
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -201,11 +201,17 @@ pub enum BrowserToRenderer {
     /// `(0.0, 0.0)` — the worker's layout mirror and the shell's
     /// compositor must agree, or fixed / sticky elements lay out
     /// at the wrong offset until the next scroll event.
+    /// `no_referrer` (record 116): the navigation came from a
+    /// `window.open` with `noreferrer` — the worker must send
+    /// no `Referer` on this navigation's document fetch, even
+    /// though the loader's referrer context still holds the
+    /// opener's URL. False for every other navigation.
     CommitNavigation {
         url: String,
         state_json: Option<String>,
         traversal: bool,
         scroll: (f32, f32),
+        no_referrer: bool,
     },
     /// The layout viewport changed (window resize, first frame).
     /// Re-lay out the retained document; no refetch.
@@ -886,6 +892,14 @@ pub struct ResourceRequest {
     /// subresource discoveries; navigations and `fetch()` asks
     /// leave it `None`.
     pub integrity: Option<String>,
+    /// Suppress the `Referer` header for this request (record
+    /// 116): set on a navigation committed from a `window.open`
+    /// with `noreferrer` — the opener must not leak as the
+    /// referrer for the new tab's first fetch, even when the
+    /// loader's referrer context still holds the opener's URL.
+    /// The net layer sends no `Referer` at all when this is
+    /// set, whatever the context or policy says.
+    pub no_referrer: bool,
     /// Request body bytes (Stage 13 Rec 6: form POSTs). `None`
     /// for GET/HEAD and every bodyless ask; `Some` carries the
     /// encoded form body, with `Content-Type` in `headers`.
@@ -916,6 +930,7 @@ impl ResourceRequest {
             top_level_site: origin,
             upgrade_insecure_requests: false,
             integrity: None,
+            no_referrer: false,
             body: None,
         }
     }
@@ -1593,8 +1608,12 @@ mod tests {
         // shape, so a display list's postcard bytes change shape),
         // and 22 -> 23 (Record 115: `DisplayItem` gains the
         // `BackdropFilter` variant, appended last so existing
-        // postcard discriminants never move).
-        assert_eq!(PROTOCOL_VERSION, 23);
+        // postcard discriminants never move), and 23 -> 24
+        // (Record 116: `CommitNavigation` gains `no_referrer`
+        // and `ResourceRequest` gains `no_referrer`, both
+        // appended last so existing postcard discriminants
+        // never move).
+        assert_eq!(PROTOCOL_VERSION, 24);
     }
 
     #[test]
@@ -1827,6 +1846,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             },
             BrowserToRenderer::Resize {
                 width: 800.0,
@@ -1981,6 +2001,7 @@ mod tests {
                 top_level_site: "https://example.com".to_string(),
                 upgrade_insecure_requests: false,
                 integrity: None,
+                no_referrer: false,
             }),
             RendererToBrowser::CancelResource { request_id: 7 },
             // Stage 8 Rec 9 (v3): the worker asks the shell to
@@ -2164,6 +2185,7 @@ mod tests {
             state_json: None,
             traversal: false,
             scroll: (0.0, 0.0),
+            no_referrer: false,
         })
         .expect("send succeeds while the receiver lives");
         tx.send(BrowserToRenderer::Resize {
@@ -2177,11 +2199,13 @@ mod tests {
                 state_json,
                 traversal,
                 scroll,
+                no_referrer,
             } => {
                 assert_eq!(url, "https://example.com");
                 assert_eq!(state_json, None);
                 assert!(!traversal);
                 assert_eq!(scroll, (0.0, 0.0));
+                assert!(!no_referrer);
             }
             other => panic!("expected CommitNavigation, got {other:?}"),
         }

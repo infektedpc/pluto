@@ -543,6 +543,9 @@ fn subresource_request(
         // attribute, verified over the decoded bytes in
         // `pluto-net` before `Done`.
         integrity,
+        // Record 116: subresources always carry the document's
+        // referrer — only navigations suppress it (`noreferrer`).
+        no_referrer: false,
         // Stage 13 Rec 6: subresources never carry a body.
         body: None,
     }
@@ -734,6 +737,11 @@ pub async fn load_page_cancellable_with_hooks(
     viewport: (f32, f32),
     post_body: Option<PostBody>,
     referrer_url: &str,
+    // Record 116: the navigation came from a `window.open`
+    // with `noreferrer` — the document fetch sends no
+    // `Referer`. False for every other navigation (typed URL,
+    // link click, reload, traversal).
+    no_referrer: bool,
 ) -> Result<(Document, String), String> {
     // Stage 13 Rec 12c: the internal crash page renders locally
     // — no fetch, no gates — from the fixed crash document. It is
@@ -755,6 +763,9 @@ pub async fn load_page_cancellable_with_hooks(
         return Err(reason);
     }
     let mut request = ResourceRequest::navigate(crate::broker::next_request_id(), tab_id, epoch, &url);
+    // Record 116: `noreferrer` — the opener must not leak as
+    // the referrer for this navigation's document fetch.
+    request.no_referrer = no_referrer;
     // Stage 13 Rec 6: a form POST rides the same loader (same
     // Stage 9 gates — mixed content, blocker, HSTS, cookie jar,
     // epoch cancellation) as a GET navigation; only the method,
@@ -2854,7 +2865,7 @@ mod tests {
         let loader = ResourceLoader::new();
         let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
         let (doc, final_url) =
-            load_page_cancellable_with_hooks(&fetch, url.clone(), CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "")
+            load_page_cancellable_with_hooks(&fetch, url.clone(), CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
                 .await
                 .expect("page loads");
         assert_eq!(final_url, url);
@@ -2906,7 +2917,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{}/", addr.port());
         let loader = ResourceLoader::new();
         let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
-        let err = load_page_cancellable_with_hooks(&fetch, url, CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "")
+        let err = load_page_cancellable_with_hooks(&fetch, url, CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
             .await
             .expect_err("an attachment must not load as a page");
         assert!(
@@ -2965,6 +2976,7 @@ mod tests {
             DEFAULT_VIEWPORT,
             None,
             "",
+            false,
         )
         .await
         .expect("page loads");
@@ -3003,6 +3015,7 @@ mod tests {
             DEFAULT_VIEWPORT,
             None,
             "",
+            false,
         )
         .await
         .expect("about:crashed loads without a fetch");
@@ -3041,6 +3054,7 @@ mod tests {
                     DEFAULT_VIEWPORT,
                     None,
                     "",
+                    false,
                 )
                 .await
                 .is_err(),
@@ -3128,7 +3142,7 @@ mod tests {
         let loader = ResourceLoader::new();
         let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
         let (doc, _final_url) =
-            load_page_cancellable_with_hooks(&fetch, url.clone(), CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "")
+            load_page_cancellable_with_hooks(&fetch, url.clone(), CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
                 .await
                 .expect("page loads");
         assert_eq!(doc.base_url, url);
@@ -3236,7 +3250,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{}/", addr.port());
         let loader = ResourceLoader::new();
         let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
-        let (doc, _) = load_page_cancellable_with_hooks(&fetch, url, CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "")
+        let (doc, _) = load_page_cancellable_with_hooks(&fetch, url, CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
             .await
             .expect("page loads");
         // Both paragraphs rendered (the parser resumed past the
@@ -3302,7 +3316,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{}/", addr.port());
         let loader = ResourceLoader::new();
         let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
-        let (doc, _) = load_page_cancellable_with_hooks(&fetch, url, CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "")
+        let (doc, _) = load_page_cancellable_with_hooks(&fetch, url, CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
             .await
             .expect("page loads despite the missing sheet");
         let display = layout_for(&doc, (800.0, 600.0));
@@ -3380,6 +3394,7 @@ mod tests {
             DEFAULT_VIEWPORT,
             None,
             "",
+            false,
         )
         .await
         .expect("page loads despite the slow sheet");

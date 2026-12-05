@@ -349,6 +349,14 @@ struct Tab {
     /// opener survives restarts worker-side, so it is never
     /// re-sent).
     pending_opener: Option<(Option<u64>, bool)>,
+    /// Suppress the `Referer` on this tab's next navigation
+    /// (record 116): set when the tab was opened / navigated
+    /// by a `window.open` with `noreferrer`, consumed by the
+    /// next `CommitNavigation` send (`commit_tab` or the
+    /// `RendererReady` flush) and cleared there, so it fires
+    /// exactly once — the new tab's first fetch, never a later
+    /// reload or traversal.
+    pending_no_referrer: bool,
 }
 
 impl Tab {
@@ -400,6 +408,7 @@ impl Tab {
             name: None,
             script_opened: false,
             pending_opener: None,
+            pending_no_referrer: false,
         }
     }
 
@@ -2034,6 +2043,14 @@ impl PlutoBrowser {
             // must move here, at the send.
             self.tabs[tab_index].inspector_epoch += 1;
             let tab_id = self.tabs[tab_index].id;
+            // Record 116: a `noreferrer` open consumes the flag
+            // here — this navigation's fetch sends no `Referer`,
+            // and the flag clears so a later reload navigates
+            // normally. (When there is no renderer yet the flag
+            // stays set and the `RendererReady` flush consumes
+            // it instead.)
+            let no_referrer = self.tabs[tab_index].pending_no_referrer;
+            self.tabs[tab_index].pending_no_referrer = false;
             self.send_command_to(
                 tab_id,
                 BrowserToRenderer::CommitNavigation {
@@ -2043,6 +2060,7 @@ impl PlutoBrowser {
                     // A traversal / reload restores the entry's
                     // scroll; a fresh navigation starts at the top.
                     scroll: restore_scroll.unwrap_or((0.0, 0.0)),
+                    no_referrer,
                 },
             );
         } else {
@@ -5884,9 +5902,18 @@ impl Application for PlutoBrowser {
                     // Stage 18 (M9 stage 3): the first
                     // navigation is a `CommitNavigation` send too
                     // — the inspector's epoch moves with it.
-                    if let Some(idx) = self.tab_index(tab_id) {
+                    // Record 116: a `noreferrer` open consumes
+                    // its flag here — the new tab's first fetch
+                    // sends no `Referer`; the flag clears so a
+                    // later navigation is normal.
+                    let no_referrer = if let Some(idx) = self.tab_index(tab_id) {
                         self.tabs[idx].inspector_epoch += 1;
-                    }
+                        let flag = self.tabs[idx].pending_no_referrer;
+                        self.tabs[idx].pending_no_referrer = false;
+                        flag
+                    } else {
+                        false
+                    };
                     self.send_command_to(
                         tab_id,
                         BrowserToRenderer::CommitNavigation {
@@ -5894,6 +5921,7 @@ impl Application for PlutoBrowser {
                             state_json: None,
                             traversal: false,
                             scroll: (0.0, 0.0),
+                            no_referrer,
                         },
                     );
                 }
@@ -6509,6 +6537,9 @@ impl Application for PlutoBrowser {
                                 state_json: None,
                                 traversal: false,
                                 scroll: (0.0, 0.0),
+                                // A crash reload is never a
+                                // `noreferrer` open.
+                                no_referrer: false,
                             },
                         );
                         let viewport = self.viewport;
@@ -6750,6 +6781,10 @@ impl Application for PlutoBrowser {
                                 // Same browsing context (Pluto has
                                 // no frames, so parent / top ==
                                 // self): navigate this tab.
+                                // Record 116: a `noreferrer` open
+                                // suppresses the `Referer` on this
+                                // navigation's fetch.
+                                self.tabs[tab_index].pending_no_referrer = noreferrer;
                                 self.commit_tab(tab_index, url);
                                 answer(self, open_id, tab_id);
                             }
@@ -6759,6 +6794,14 @@ impl Application for PlutoBrowser {
                                     None,
                                     (Some(tab_id), noopener),
                                 );
+                                // Record 116: the new tab's first
+                                // fetch carries no `Referer` when
+                                // the open said `noreferrer` — the
+                                // flag is consumed by the
+                                // `RendererReady` flush.
+                                if let Some(idx) = self.tab_index(new_id) {
+                                    self.tabs[idx].pending_no_referrer = noreferrer;
+                                }
                                 answer(self, open_id, new_id);
                             }
                             _ => {
@@ -6776,6 +6819,10 @@ impl Application for PlutoBrowser {
                                     .position(|t| t.name.as_deref() == Some(target.as_str()))
                                 {
                                     let target_id = self.tabs[idx].id;
+                                    // Record 116: a `noreferrer`
+                                    // open suppresses the `Referer`
+                                    // on this navigation's fetch.
+                                    self.tabs[idx].pending_no_referrer = noreferrer;
                                     self.commit_tab(idx, url);
                                     answer(self, open_id, target_id);
                                 } else {
@@ -6784,6 +6831,13 @@ impl Application for PlutoBrowser {
                                         Some(target),
                                         (Some(tab_id), noopener),
                                     );
+                                    // Record 116: the new tab's
+                                    // first fetch carries no
+                                    // `Referer` when the open said
+                                    // `noreferrer`.
+                                    if let Some(idx) = self.tab_index(new_id) {
+                                        self.tabs[idx].pending_no_referrer = noreferrer;
+                                    }
                                     answer(self, open_id, new_id);
                                 }
                             }
@@ -9497,6 +9551,141 @@ mod tests {
             app.active().pending_opener.is_none(),
             "opener is one-shot"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Record 116: a `window.open` with `noreferrer` carries
+    /// the suppression through to the new tab's first
+    /// `CommitNavigation` — and `noopener` alone does not
+    /// suppress the referrer (the two features are
+    /// independent). The flag is one-shot: a later navigation
+    /// on the same tab commits normally.
+    #[test]
+    fn record116_noreferrer_open_suppresses_first_commit_referer() {
+        let (dir, home, mut app) = test_shell("record116-noreferrer");
+        let opener_id = app.active().id;
+        // `noreferrer` (with `noopener` too, as pages usually
+        // write it): the new tab's first commit carries
+        // `no_referrer`.
+        let _ = app.update(Message::RendererEvent(
+            opener_id,
+            RendererToBrowser::WindowOpen {
+                open_id: 1,
+                url: "https://a.example/x".to_string(),
+                target: "_blank".to_string(),
+                noopener: true,
+                noreferrer: true,
+            },
+        ));
+        let new_id = app.active().id;
+        assert!(
+            app.active().pending_no_referrer,
+            "noreferrer open sets the flag"
+        );
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        let _ = app.update(Message::RendererReady(new_id, tx));
+        let mut saw_commit = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BrowserToRenderer::CommitNavigation { no_referrer, .. } = cmd {
+                assert!(
+                    no_referrer,
+                    "first commit of a noreferrer tab sends no Referer"
+                );
+                saw_commit = true;
+            }
+        }
+        assert!(saw_commit, "first navigation follows the ready flush");
+        assert!(
+            !app.active().pending_no_referrer,
+            "flag is one-shot"
+        );
+        // A second navigation on the same tab commits normally
+        // again — the flag cleared at the first commit.
+        let new_idx = app
+            .tabs
+            .iter()
+            .position(|t| t.id == new_id)
+            .expect("noreferrer tab exists");
+        let (tx2, mut rx2) = pluto_ipc::command_channel();
+        app.tabs[new_idx].renderer_tx = Some(tx2);
+        app.commit_tab(new_idx, "https://a.example/y".to_string());
+        let mut saw_second = false;
+        while let Ok(cmd) = rx2.try_recv() {
+            if let BrowserToRenderer::CommitNavigation { no_referrer, .. } = cmd {
+                assert!(
+                    !no_referrer,
+                    "a later navigation sends the Referer again"
+                );
+                saw_second = true;
+            }
+        }
+        assert!(saw_second, "second navigation commits");
+        // `noopener` WITHOUT `noreferrer`: the opener is
+        // severed but the referrer is NOT suppressed.
+        let _ = app.update(Message::RendererEvent(
+            opener_id,
+            RendererToBrowser::WindowOpen {
+                open_id: 2,
+                url: "https://a.example/z".to_string(),
+                target: "_blank".to_string(),
+                noopener: true,
+                noreferrer: false,
+            },
+        ));
+        let third_id = app.active().id;
+        assert!(
+            !app.active().pending_no_referrer,
+            "noopener alone sets no flag"
+        );
+        let (tx3, mut rx3) = pluto_ipc::command_channel();
+        let _ = app.update(Message::RendererReady(third_id, tx3));
+        let mut saw_third_commit = false;
+        while let Ok(cmd) = rx3.try_recv() {
+            if let BrowserToRenderer::CommitNavigation { no_referrer, .. } = cmd {
+                assert!(
+                    !no_referrer,
+                    "noopener alone must not suppress the Referer"
+                );
+                saw_third_commit = true;
+            }
+        }
+        assert!(saw_third_commit, "noopener tab still navigates");
+        // `_self` with `noreferrer`: the flag is set on the
+        // opener tab itself and consumed by its next commit.
+        let opener_idx = app
+            .tabs
+            .iter()
+            .position(|t| t.id == opener_id)
+            .expect("opener tab exists");
+        let _ = app.update(Message::RendererEvent(
+            opener_id,
+            RendererToBrowser::WindowOpen {
+                open_id: 3,
+                url: "https://a.example/self".to_string(),
+                target: "_self".to_string(),
+                noopener: false,
+                noreferrer: true,
+            },
+        ));
+        assert!(
+            app.tabs[opener_idx].pending_no_referrer,
+            "_self noreferrer open sets the flag"
+        );
+        let (tx4, mut rx4) = pluto_ipc::command_channel();
+        app.tabs[opener_idx].renderer_tx = Some(tx4);
+        app.commit_tab(opener_idx, "https://a.example/self".to_string());
+        let mut saw_self_commit = false;
+        while let Ok(cmd) = rx4.try_recv() {
+            if let BrowserToRenderer::CommitNavigation { no_referrer, .. } = cmd {
+                assert!(
+                    no_referrer,
+                    "_self noreferrer navigation sends no Referer"
+                );
+                saw_self_commit = true;
+            }
+        }
+        assert!(saw_self_commit, "_self navigation commits");
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -12330,11 +12519,10 @@ mod tests {
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
         assert!(version.output.contains("0.1.0"));
-        // The IPC protocol version (Record 115 bumped it 22 ->
-        // 23: `DisplayItem` gained the `BackdropFilter`
-        // variant, appended last so existing postcard
-        // discriminants never move).
-        assert!(version.output.contains("23"));
+        // The IPC protocol version (Record 116 bumped it 23 ->
+        // 24: `CommitNavigation` gained `no_referrer`, appended
+        // last so existing postcard discriminants never move).
+        assert!(version.output.contains("24"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

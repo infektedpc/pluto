@@ -2046,6 +2046,14 @@ fn referer_for_request(
     url: &Uri,
     scheduler: &Scheduler,
 ) -> Option<String> {
+    // Record 116: a navigation committed from a `window.open`
+    // with `noreferrer` sends no `Referer` at all — the opener
+    // must not leak, whatever the loader's referrer context or
+    // the policy says. This is checked first, before the
+    // context is even read.
+    if request.no_referrer {
+        return None;
+    }
     let request_url = Url::parse(&url.to_string()).ok()?;
     let ctx = scheduler.referrer_context().lock().unwrap().clone();
     let context_doc = ctx
@@ -2537,6 +2545,7 @@ mod tests {
             top_level_site: site.to_string(),
             upgrade_insecure_requests: false,
             integrity: None,
+            no_referrer: false,
             body: None,
         }
     }
@@ -2568,6 +2577,7 @@ mod tests {
             top_level_site: origin,
             upgrade_insecure_requests: false,
             integrity: None,
+            no_referrer: false,
             body: None,
         }
     }
@@ -2601,6 +2611,7 @@ mod tests {
             top_level_site: origin.to_string(),
             upgrade_insecure_requests: false,
             integrity: None,
+            no_referrer: false,
             body: None,
         }
     }
@@ -3564,6 +3575,117 @@ mod tests {
         sched.note_document_response(&"https://other.com/".parse().unwrap(), &empty);
         let ctx = sched.referrer_context().lock().unwrap().clone();
         assert_eq!(ctx.policy, ReferrerPolicy::NoReferrerWhenDowngrade);
+    }
+
+    /// A local server that records the full request head of
+    /// every request it sees (record 116): the test asserts
+    /// on the exact bytes the fetch sent, not on a helper's
+    /// return value.
+    async fn header_recording_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_task = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = Arc::clone(&seen_task);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    seen.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}/", addr.port()), seen)
+    }
+
+    #[tokio::test]
+    async fn record116_noreferrer_navigation_sends_no_referer_header() {
+        // Record 116: a navigation committed from a
+        // `window.open` with `noreferrer` must send no
+        // `Referer` header on its document fetch — even
+        // though the loader's referrer context still holds
+        // the opener's URL (which WOULD send one without
+        // the flag: the control below proves it). The
+        // assertion is on the bytes the server received,
+        // through the real `submit` path.
+        //
+        // The opener is `http`, not `https`: an https
+        // opener to this http test server would suppress
+        // the Referer by the downgrade policy alone and
+        // the test would pass vacuously.
+        let (base, seen) = header_recording_server().await;
+        let sched = scheduler();
+        sched
+            .referrer_context()
+            .lock()
+            .unwrap()
+            .document_url = Some("http://opener.example/page".to_string());
+        let mut req = request(
+            1,
+            &format!("{base}page"),
+            Destination::Document,
+            Priority::VeryHigh,
+        );
+        req.no_referrer = true;
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (status, _headers, body, _terminal) = collect(rx).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one document fetch, got: {seen:?}");
+        assert!(
+            !seen[0].to_ascii_lowercase().contains("referer:"),
+            "noreferrer fetch must send no Referer header, got:\n{}",
+            seen[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn record116_same_navigation_without_noreferrer_sends_referer() {
+        // Control for the test above: the identical fetch
+        // with the flag off DOES send a `Referer` (the
+        // opener's origin — cross-origin, so the full URL
+        // is trimmed to the origin). Without this the
+        // `noreferrer` test could pass vacuously.
+        let (base, seen) = header_recording_server().await;
+        let sched = scheduler();
+        sched
+            .referrer_context()
+            .lock()
+            .unwrap()
+            .document_url = Some("http://opener.example/page".to_string());
+        let req = request(
+            1,
+            &format!("{base}page"),
+            Destination::Document,
+            Priority::VeryHigh,
+        );
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (status, _headers, body, _terminal) = collect(rx).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one document fetch, got: {seen:?}");
+        assert!(
+            seen[0]
+                .to_ascii_lowercase()
+                .contains("referer: http://opener.example"),
+            "plain navigation must send the opener as Referer, got:\n{}",
+            seen[0]
+        );
     }
 
     // Stage 9 Rec 14 (SRI): the `integrity` attribute rides the

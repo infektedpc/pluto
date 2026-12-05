@@ -389,6 +389,7 @@ mod tests {
             top_level_site: "https://example.com".to_string(),
             upgrade_insecure_requests: false,
             integrity: None,
+            no_referrer: false,
         }
     }
 
@@ -403,6 +404,7 @@ mod tests {
                 state_json: Some("{\"page\":2}".to_string()),
                 traversal: true,
                 scroll: (120.0, 0.0),
+                no_referrer: false,
             },
             BrowserToRenderer::Resize {
                 width: 800.0,

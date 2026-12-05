@@ -2240,6 +2240,10 @@ impl DomHost for BrowserDomHost {
         self.closed_tabs.contains(&tab_id)
     }
 
+    fn is_window_closed(&self) -> bool {
+        self.closed_tabs.contains(&self.tab_id)
+    }
+
     fn mark_tab_closed(&mut self, tab_id: u64) {
         self.closed_tabs.insert(tab_id);
     }
@@ -3468,6 +3472,9 @@ impl DomHost for SharedHost {
     fn is_tab_closed(&self, tab_id: u64) -> bool {
         self.0.lock().unwrap().is_tab_closed(tab_id)
     }
+    fn is_window_closed(&self) -> bool {
+        self.0.lock().unwrap().is_window_closed()
+    }
     fn mark_tab_closed(&mut self, tab_id: u64) {
         self.0.lock().unwrap().mark_tab_closed(tab_id)
     }
@@ -4100,6 +4107,7 @@ impl PlutoFetchBackend {
             top_level_site: doc_origin.serialize(),
             upgrade_insecure_requests: false,
             integrity: None,
+            no_referrer: false,
             body: None,
         })
     }

@@ -173,6 +173,7 @@ pub fn image_resource_request(
         top_level_site: origin,
         upgrade_insecure_requests: false,
         integrity,
+        no_referrer: false,
         body: None,
     }
 }

@@ -1619,6 +1619,12 @@ impl DomHost for TestHost {
         self.closed_tabs.contains(&tab_id)
     }
 
+    fn is_window_closed(&self) -> bool {
+        self.tab_id
+            .map(|id| self.closed_tabs.contains(&id))
+            .unwrap_or(false)
+    }
+
     fn mark_tab_closed(&mut self, tab_id: u64) {
         self.closed_tabs.insert(tab_id);
     }

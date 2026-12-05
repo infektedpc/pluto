@@ -3067,12 +3067,13 @@ async fn handle_single_command(
             state_json,
             traversal,
             scroll,
+            no_referrer,
         } => {
             // Stage 16 Phase 3, Rec 8 (finisher): a traversal
             // restores the entry's `history.state` and scroll and
             // fires `popstate` after the commit; a plain navigation
             // carries `None` / `false` / `(0.0, 0.0)`.
-            start_navigation_with_body(state, url, None, false, state_json, traversal, scroll);
+            start_navigation_with_body(state, url, None, false, state_json, traversal, scroll, no_referrer);
         }
         BrowserToRenderer::Resize { width, height } => {
             resize(state, events, width, height).await;
@@ -3822,7 +3823,7 @@ fn drain_host_requests(state: &mut TabState) {
             // `nav_replace` to `DidCommit` (Stage 16 Phase 3,
             // Rec 8): a `location.replace()` commit replaces the
             // current entry in place instead of pushing.
-            start_navigation_with_body(state, url, None, replace, None, false, (0.0, 0.0));
+            start_navigation_with_body(state, url, None, replace, None, false, (0.0, 0.0), false);
         }
     } else {
         for req in images {
@@ -4790,6 +4791,7 @@ async fn submit_form(
             None,
             false,
             (0.0, 0.0),
+            false,
         );
     }
 }
@@ -5016,7 +5018,7 @@ async fn with_caret(state: &mut TabState, base: Arc<DisplayList>) -> Arc<Display
 /// stays visible until the new list lands; a stale outcome is
 /// discarded by epoch in `handle_nav_outcome`.
 fn start_navigation(state: &mut TabState, url: String) {
-    start_navigation_with_body(state, url, None, false, None, false, (0.0, 0.0));
+    start_navigation_with_body(state, url, None, false, None, false, (0.0, 0.0), false);
 }
 
 /// Start a navigation with the history semantics attached (Stage
@@ -5031,6 +5033,10 @@ fn start_navigation(state: &mut TabState, url: String) {
 /// traversal / reload, `(0.0, 0.0)` for a fresh navigation; the
 /// worker's layout mirror must match the shell's compositor, or
 /// fixed / sticky elements lay out at the wrong offset).
+// Record 116: the eighth parameter (`no_referrer`) pushes
+// this past clippy's 7-argument limit — the same allow the
+// other navigation entry points carry (`page.rs`).
+#[allow(clippy::too_many_arguments)]
 fn start_navigation_with_body(
     state: &mut TabState,
     url: String,
@@ -5039,6 +5045,11 @@ fn start_navigation_with_body(
     state_json: Option<String>,
     traversal: bool,
     scroll: (f32, f32),
+    // Record 116: the navigation came from a `window.open`
+    // with `noreferrer` (via `CommitNavigation`) — the
+    // document fetch sends no `Referer`. Every other caller
+    // passes false.
+    no_referrer: bool,
 ) {
     // Stage 9 Rec 11: visiting an origin extends its
     // permission grants (they expire after ~90 days of
@@ -5217,6 +5228,7 @@ fn start_navigation_with_body(
             viewport,
             post_body,
             &referrer,
+            no_referrer,
         )
         .await;
         let outcome = match outcome {
@@ -5816,6 +5828,7 @@ fn media_resource_request(
         top_level_site: origin,
         upgrade_insecure_requests: false,
         integrity: None,
+        no_referrer: false,
         body: None,
     }
 }
@@ -8722,6 +8735,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .await
             .expect("navigation sends");
@@ -8846,6 +8860,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("bridge takes the navigation");
         let event = tokio::time::timeout(Duration::from_secs(20), next_event(&mut output_rx))
@@ -8891,6 +8906,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("bridge takes the navigation");
         let event = tokio::time::timeout(Duration::from_secs(20), next_event(&mut output_rx))
@@ -9215,6 +9231,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // The fetch commits first, then the display list lands.
@@ -9275,6 +9292,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -9363,6 +9381,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -9425,6 +9444,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -9494,6 +9514,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // The error page arrives as a display list first, then the
@@ -9534,6 +9555,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // Before the slow fetch lands (500 ms), commit the fast one.
@@ -9544,6 +9566,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // The only DidCommit is the fast URL: the slow navigation
@@ -9586,6 +9609,7 @@ mod tests {
             state_json: None,
             traversal: false,
             scroll: (0.0, 0.0),
+            no_referrer: false,
         };
         cmd_tx.send(nav(first)).expect("worker takes the command");
         // Wait for the first page's title.
@@ -9708,6 +9732,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -9816,6 +9841,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -10061,6 +10087,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -10285,6 +10312,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // The push runs during the parse, so its `HistoryPush`
@@ -10334,6 +10362,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -10355,6 +10384,7 @@ mod tests {
                 state_json: Some(r#"{"view":"home"}"#.to_string()),
                 traversal: true,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -10392,6 +10422,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // The `hashchange` (and its title) may arrive before or
@@ -10458,6 +10489,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -10502,6 +10534,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // `new WebSocket` runs during the parse, so its
@@ -10589,6 +10622,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -10733,6 +10767,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -10782,6 +10817,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -10968,6 +11004,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -11537,6 +11574,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -12053,6 +12091,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         let mut console_seen: Vec<String> = vec![];
@@ -12365,6 +12404,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // Wait for a submit carrying at least one Image item —
@@ -12458,6 +12498,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // The drain and the commit arrive in either order — the
@@ -12583,6 +12624,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         let found = tokio::time::timeout(Duration::from_secs(20), async {
@@ -12708,6 +12750,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // Commit, then the first display list (the epoch is 1
@@ -12925,6 +12968,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         assert!(matches!(
@@ -13162,6 +13206,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // DidCommit and the first SubmitDisplayList for page2 may
@@ -14345,6 +14390,7 @@ mod tests {
             state_json: None,
             traversal: false,
             scroll: (0.0, 0.0),
+            no_referrer: false,
         };
         // Answer document asks from the route table (the
         // broker's job on-box); anything else fails the fetch.
@@ -14703,6 +14749,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // Record 92 item 1 re-probe: 30 s — the worker is slow
@@ -14839,6 +14886,7 @@ mod tests {
             state_json: None,
             traversal: false,
             scroll: (0.0, 0.0),
+            no_referrer: false,
         };
         cmd_tx
             .send(nav(format!("http://127.0.0.1:{}/", addr.port())))
@@ -14971,6 +15019,7 @@ mod tests {
             state_json: None,
             traversal: false,
             scroll: (0.0, 0.0),
+            no_referrer: false,
         };
         cmd_tx
             .send(nav(format!("http://127.0.0.1:{}/", addr.port())))
@@ -15074,6 +15123,7 @@ mod tests {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
             .expect("worker takes the command");
         // Phase 1: load — collect console lines (JS throws) for
@@ -15282,6 +15332,7 @@ mod tests {
             state_json: None,
             traversal: false,
             scroll,
+            no_referrer: false,
         };
         // Drain events until a deadline so the worker's tick
         // loop keeps running and its event channel never blocks.
@@ -15355,6 +15406,7 @@ mod tests {
                     state_json: None,
                     traversal: false,
                     scroll: (0.0, 0.0),
+                    no_referrer: false,
                 })
                 .expect("worker takes the command");
         };

@@ -453,6 +453,23 @@ fn inner_text_walk(host: &dyn DomHost, key: DomKey, in_pre: bool, out: &mut Stri
                             || w.to_ascii_lowercase().starts_with("pre-")
                     })
                     .unwrap_or(false);
+            // Record 116: a `<select>` shows only its selected
+            // option — `innerText` is the text of the selected
+            // option, not every option concatenated. Walk only
+            // that option (through the same walk, so its text
+            // collapses exactly like any other text); no
+            // selection (`None` / out of range) yields nothing.
+            // The host already knows the selection: the default
+            // is the last `selected` option, else the first.
+            if tag == "select" {
+                if let Some(index) = host.form_selected_index(key)
+                    && index >= 0
+                    && let Some(option) = host.form_options(key).get(index as usize)
+                {
+                    inner_text_walk(host, *option, pre, out);
+                }
+                return;
+            }
             if is_block && !out.is_empty() && !out.ends_with('\n') {
                 while out.ends_with(' ') {
                     out.pop();
@@ -475,8 +492,9 @@ fn inner_text_walk(host: &dyn DomHost, key: DomKey, in_pre: bool, out: &mut Stri
 
 /// `innerText` (record 102): the rendered text of `key` — see
 /// [`inner_text_walk`]. Blank lines collapse to one; the result
-/// has no leading/trailing whitespace. (Known gap: `<select>`
-/// concatenates all options instead of the selected one.)
+/// has no leading/trailing whitespace. A `<select>` reads the
+/// text of its selected option only (record 116), not every
+/// option concatenated.
 fn inner_text_of(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) -> String {
     let host = host.borrow();
     let mut out = String::new();
@@ -6041,6 +6059,29 @@ pub fn install_window<'js>(
             Accessor::from(get_opener).enumerable().configurable(),
         )
         .map_err(|e| format!("install window.opener: {e}"))?;
+
+    // `window.closed` (record 116): live — true once this
+    // window is known-closed, i.e. the shell broadcast
+    // `TabClosed` for this tab (which is what a
+    // `window.close()` on a script-opened tab leads to:
+    // the close is queued, the shell closes the tab and
+    // broadcasts). Read from the host on every access, like
+    // `opener` above — never cached at install time, or a
+    // close after install would never show. Enumerable +
+    // configurable, mirroring the `window.name` lesson
+    // (record 107): a non-configurable accessor breaks
+    // top-level `let closed` in page scripts.
+    let b = Rc::clone(bindings);
+    let get_closed = move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
+        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        Ok(host.borrow().is_window_closed())
+    };
+    globals
+        .prop(
+            "closed",
+            Accessor::from(get_closed).enumerable().configurable(),
+        )
+        .map_err(|e| format!("install window.closed: {e}"))?;
 
     // `window.name`: this browsing context's name. Setting it
     // records the name with the host, so a later

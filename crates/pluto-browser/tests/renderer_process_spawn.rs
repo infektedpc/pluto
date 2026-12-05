@@ -56,6 +56,7 @@ async fn spawned_renderer_child_exchanges_messages_headless() {
             state_json: None,
             traversal: false,
             scroll: (0.0, 0.0),
+            no_referrer: false,
         })
         .await
         .expect("navigation sends");
@@ -213,6 +214,7 @@ async fn sandboxed_renderer_exchange_under_trap_diagnostics() {
             state_json: None,
             traversal: false,
             scroll: (0.0, 0.0),
+            no_referrer: false,
         })
         .await
         .expect("navigation sends");
@@ -380,6 +382,7 @@ async fn no_socket_renderer_loads_real_page_via_broker() {
                 state_json: None,
                 traversal: false,
                 scroll: (0.0, 0.0),
+                no_referrer: false,
             })
         .await
         .expect("navigation sends");

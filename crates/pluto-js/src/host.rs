@@ -1036,6 +1036,16 @@ pub trait DomHost {
         false
     }
 
+    /// Whether THIS window is known-closed (record 116): the
+    /// shell broadcast `TabClosed` for this tab, or this tab
+    /// closed itself via `window.close()` (a script-opened
+    /// tab — the shell only closes those). Read by the live
+    /// `window.closed` accessor on the global window. Default:
+    /// false.
+    fn is_window_closed(&self) -> bool {
+        false
+    }
+
     /// Record `tab_id` as closed (worker-side, from
     /// `BrowserToRenderer::TabClosed`, or a proxy `close()`).
     fn mark_tab_closed(&mut self, _tab_id: u64) {}

@@ -1949,6 +1949,37 @@ fn record102_inner_text_skips_display_none() {
     assert_eq!(read_str(&mut tab, "__t"), "Click");
 }
 
+/// Record 116: a `<select>`'s `innerText` is the text of its
+/// selected option only — not every option concatenated (the
+/// record-102 gap). The default selection is the first
+/// option; a `selected` attribute picks another; changing
+/// `selectedIndex` moves it live; an empty `<select>` reads
+/// empty.
+#[test]
+fn record116_select_inner_text_is_the_selected_option() {
+    let host = TestHost::from_html(
+        r#"<!doctype html><html><head><title>t</title></head><body><select id="s"><option>Apple</option><option selected>Banana</option><option>Cherry</option></select><select id="t"><option>One</option><option>Two</option></select><select id="e"></select></body></html>"#,
+    );
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(host));
+    run(
+        &mut tab,
+        "globalThis.__s = document.getElementById('s').innerText; \
+         globalThis.__t = document.getElementById('t').innerText; \
+         globalThis.__e = document.getElementById('e').innerText;",
+    );
+    assert_eq!(read_str(&mut tab, "__s"), "Banana");
+    assert_eq!(read_str(&mut tab, "__t"), "One");
+    assert_eq!(read_str(&mut tab, "__e"), "");
+    // Moving the selection moves the text with it.
+    run(
+        &mut tab,
+        "document.getElementById('s').selectedIndex = 2; \
+         globalThis.__s2 = document.getElementById('s').innerText;",
+    );
+    assert_eq!(read_str(&mut tab, "__s2"), "Cherry");
+}
+
 #[test]
 fn record102_navigator_on_line_is_true() {
     let mut tab = test_tab();
@@ -2971,6 +3002,57 @@ fn record107_window_opener_null_then_proxy() {
     host.borrow_mut().set_opener(None, true);
     run(&mut tab, "globalThis.__o2 = window.opener;");
     assert_eq!(read_str(&mut tab, "String(__o2)"), "null");
+}
+
+/// Record 116: `window.closed` is a live accessor on the
+/// global window — false while the window is open, true once
+/// the host knows it closed. The host learns that from the
+/// shell's `TabClosed` broadcast (simulated here with
+/// `mark_tab_closed`, the same call the worker makes on the
+/// real broadcast); `window.close()` itself only asks the
+/// shell — the close is queued, never applied locally, so a
+/// user-opened tab the shell refuses to close still reads
+/// false. The opener proxy for a closed tab flips the same
+/// way (it already had `closed` since record 107).
+#[test]
+fn record116_window_closed_is_live_on_the_global_window() {
+    let mut host = TestHost::from_html(DOC);
+    host.tab_id = Some(7);
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(host));
+    run(&mut tab, "globalThis.__c0 = window.closed;");
+    assert!(!read_bool(&mut tab, "__c0"));
+    // `window.close()` queues the close; the accessor still
+    // reads false until the shell answers with TabClosed.
+    run(&mut tab, "window.close(); globalThis.__c1 = window.closed;");
+    assert!(!read_bool(&mut tab, "__c1"));
+    let host = tab.dom_host().unwrap();
+    host.borrow_mut().mark_tab_closed(7);
+    run(&mut tab, "globalThis.__c2 = window.closed;");
+    assert!(read_bool(&mut tab, "__c2"));
+    // The opener proxy for a closed tab flips the same way.
+    host.borrow_mut().set_opener(Some(42), false);
+    run(&mut tab, "globalThis.__o0 = window.opener.closed;");
+    assert!(!read_bool(&mut tab, "__o0"));
+    host.borrow_mut().mark_tab_closed(42);
+    run(&mut tab, "globalThis.__o1 = window.opener.closed;");
+    assert!(read_bool(&mut tab, "__o1"));
+}
+
+/// Record 116 (regression): `window.closed` is installed as
+/// a configurable global accessor, so a page's top-level
+/// `let closed` still declares — the same hazard record 107
+/// fixed for `window.name` (a non-configurable accessor made
+/// QuickJS reject the whole script at instantiation).
+#[test]
+fn record116_top_level_let_closed_still_declares() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "let closed = 'local'; \
+         globalThis.__r = [closed, window.closed].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "local|false");
 }
 
 /// Record 107: `window.name` reads and writes live — setting

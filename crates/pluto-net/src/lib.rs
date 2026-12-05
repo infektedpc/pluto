@@ -646,6 +646,7 @@ mod tests {
             top_level_site: base.clone(),
             upgrade_insecure_requests: false,
             integrity: None,
+            no_referrer: false,
             body: None,
         };
         let mut events = loader.fetch_stream(request, CancellationToken::new()).await;
@@ -689,6 +690,7 @@ mod tests {
             top_level_site: base.clone(),
             upgrade_insecure_requests: false,
             integrity: None,
+            no_referrer: false,
             body: None,
         };
         let mut rx1 = loader
@@ -791,6 +793,7 @@ mod tests {
             top_level_site: base.clone(),
             upgrade_insecure_requests: false,
             integrity: None,
+            no_referrer: false,
             body: None,
         };
         let response = loader
