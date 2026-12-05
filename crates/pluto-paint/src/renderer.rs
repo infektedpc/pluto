@@ -6584,8 +6584,21 @@ mod tests {
         }
     }
 
+    /// Record 117: `PLUTO_REQUIRE_GPU=1` makes a missing adapter a
+    /// hard failure instead of a silent skip. The gate
+    /// (`scripts/run-gate.sh`) and CI set it, so a pixel test can
+    /// never again report `ok` in 0.00s without rendering anything
+    /// — the record-113 clip uniform shipped exactly that way.
+    /// Without the variable, GPU-less machines still skip (loudly,
+    /// on stderr — visible with `--nocapture`).
+    fn gpu_required() -> bool {
+        std::env::var_os("PLUTO_REQUIRE_GPU").is_some_and(|v| v != "0")
+    }
+
     /// A wgpu device for headless `prepare` tests, or `None`
-    /// (skip) on GPU-less machines.
+    /// (skip) on GPU-less machines — unless `PLUTO_REQUIRE_GPU`
+    /// is set (record 117), in which case a missing adapter
+    /// panics: the gate and CI must fail loudly, never skip.
     fn test_device(label: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
@@ -6600,6 +6613,13 @@ mod tests {
         )) {
             Ok(adapter) => adapter,
             Err(err) => {
+                if gpu_required() {
+                    panic!(
+                        "{label}: PLUTO_REQUIRE_GPU is set but no wgpu adapter was found ({err:?}); \
+                         in this sandbox set VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json, \
+                         on CI install mesa-vulkan-drivers (lavapipe)"
+                    );
+                }
                 eprintln!("{label}: SKIP — no wgpu adapter ({err:?})");
                 return None;
             }
@@ -7008,7 +7028,8 @@ mod tests {
 
     /// Render one real page (layout -> display list -> prepare ->
     /// offscreen render) and return its pixels. Needs a wgpu
-    /// adapter; skips on GPU-less machines.
+    /// adapter; skips on GPU-less machines (record 117: with
+    /// `PLUTO_REQUIRE_GPU=1` a missing adapter fails instead).
     fn render_page_pixels(
         html: &str,
         css: &str,
@@ -7040,6 +7061,31 @@ mod tests {
         renderer.render(&mut encoder, &target.view, (0, 0, 256, 256), 1.0);
         queue.submit([encoder.finish()]);
         Some(readback_target(&device, &queue, &target))
+    }
+
+    #[test]
+    fn record117_pipeline_creation_reports_no_validation_errors() {
+        // Record 117: the record-113 clip uniform (`array<vec2<f32>, 32>`
+        // in a uniform) failed Naga validation at `create_shader_module`,
+        // which made every pipeline invalid and painted nothing on-box —
+        // and the pixel tests still reported `ok`, because they skipped
+        // (no adapter) in the sandbox and CI. This test creates the real
+        // pipelines through `PaintRenderer::new` inside a validation
+        // error scope and asserts the scope caught nothing: a shader
+        // that fails Naga validation fails here, even if the pixels
+        // downstream would have hidden it. Requires an adapter (see
+        // `test_device`); with `PLUTO_REQUIRE_GPU=1` a missing adapter
+        // is a failure, not a skip.
+        let Some((device, _queue)) = test_device("pluto record117 pipelines") else {
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _renderer = PaintRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let error = futures_executor::block_on(scope.pop());
+        assert!(
+            error.is_none(),
+            "PaintRenderer::new raised a validation error: {error:?}"
+        );
     }
 
     #[test]

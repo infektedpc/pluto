@@ -330,6 +330,17 @@ mod tests {
         )) {
             Ok(adapter) => adapter,
             Err(err) => {
+                // Record 117: same rule as `test_device` in
+                // renderer.rs — the gate and CI set
+                // `PLUTO_REQUIRE_GPU=1`, so a missing adapter fails
+                // loudly instead of silently skipping the spike.
+                if std::env::var_os("PLUTO_REQUIRE_GPU").is_some_and(|v| v != "0") {
+                    panic!(
+                        "raster_spike: PLUTO_REQUIRE_GPU is set but no wgpu adapter was found ({err:?}); \
+                         in this sandbox set VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json, \
+                         on CI install mesa-vulkan-drivers (lavapipe)"
+                    );
+                }
                 eprintln!(
                     "raster_spike: SKIP — no wgpu adapter in this environment \
                      ({err:?}; tried all backends; in this sandbox set \
