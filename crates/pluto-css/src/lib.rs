@@ -81,6 +81,13 @@ pub enum Value {
     BorderCorner(CssLength),
     /// `box-shadow: <shadow>, ...` (`none` is the empty list).
     BoxShadow(Vec<BoxShadow>),
+    /// `backdrop-filter: <filter-function-list>` (`none` is the
+    /// empty list) — Record 112: parsed and stored so
+    /// `getComputedStyle` reports it; painting it needs a
+    /// backdrop capture pass in the renderer (render the page
+    /// behind the element, blur it, composite) that does not
+    /// exist yet, so nothing paints this round.
+    BackdropFilter(Vec<FilterFunction>),
     /// `border: <width> <style> <color>` — the full shorthand
     /// (missing width is `medium`, missing style is `none`,
     /// missing color is current color).
@@ -251,6 +258,53 @@ pub enum HueMethod {
     Increasing,
     Decreasing,
     Specified,
+}
+
+/// One `backdrop-filter` / `filter` function (Record 112).
+/// Factors are plain multipliers (`brightness(150%)` → 1.5;
+/// `grayscale(50%)` → 0.5); angles are degrees. `drop-shadow()`
+/// is deliberately NOT modelled — it needs shadow geometry the
+/// filter pipeline has no use for yet, so a value containing it
+/// fails the parse and falls back to `Raw`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FilterFunction {
+    /// `blur(<length>)` — the radius; negative is invalid.
+    Blur(CssLength),
+    /// `brightness(<number> | <percentage>)`.
+    Brightness(f32),
+    /// `contrast(<number> | <percentage>)`.
+    Contrast(f32),
+    /// `grayscale(<number> | <percentage>)`.
+    Grayscale(f32),
+    /// `hue-rotate(<angle>)`.
+    HueRotate(f32),
+    /// `invert(<number> | <percentage>)`.
+    Invert(f32),
+    /// `opacity(<number> | <percentage>)`.
+    Opacity(f32),
+    /// `saturate(<number> | <percentage>)`.
+    Saturate(f32),
+    /// `sepia(<number> | <percentage>)`.
+    Sepia(f32),
+}
+
+impl FilterFunction {
+    /// Serialize back to CSS (`blur(5px)`, `brightness(1.5)`).
+    /// Factors print as numbers (a `150%` input normalizes to
+    /// `1.5` at parse time); lengths print in their own unit.
+    pub fn to_css(&self) -> String {
+        match self {
+            FilterFunction::Blur(l) => format!("blur({l})"),
+            FilterFunction::Brightness(v) => format!("brightness({v})"),
+            FilterFunction::Contrast(v) => format!("contrast({v})"),
+            FilterFunction::Grayscale(v) => format!("grayscale({v})"),
+            FilterFunction::HueRotate(v) => format!("hue-rotate({v}deg)"),
+            FilterFunction::Invert(v) => format!("invert({v})"),
+            FilterFunction::Opacity(v) => format!("opacity({v})"),
+            FilterFunction::Saturate(v) => format!("saturate({v})"),
+            FilterFunction::Sepia(v) => format!("sepia({v})"),
+        }
+    }
 }
 
 impl Gradient {
@@ -2182,6 +2236,7 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "line-clamp",
     "-webkit-line-clamp",
     "clip-path",
+    "backdrop-filter",
     "object-fit",
     "object-position",
     "opacity",
@@ -4710,6 +4765,16 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                     .declarations
                     .push(decl(prop, Value::Raw(raw.to_string()), important)),
             },
+            // Record 112: `backdrop-filter` is a list of filter
+            // functions (Facebook's uses are all `blur(Npx)`);
+            // parsed + stored this round, painting is a
+            // follow-up (backdrop capture pass).
+            "backdrop-filter" => match parse_backdrop_filter(raw) {
+                Some(v) => rule.declarations.push(decl(prop, v, important)),
+                None => rule
+                    .declarations
+                    .push(decl(prop, Value::Raw(raw.to_string()), important)),
+            },
             "border-top" | "border-right" | "border-bottom" | "border-left" => {
                 let side = match prop.as_str() {
                     "border-top" => 0,
@@ -6085,6 +6150,138 @@ fn parse_radial_prelude(s: &str) -> Option<GradientKind> {
 /// arguments), `none` → the empty list. Returns `None` when the
 /// text is not a transform list at all (so `parse_value` falls
 /// through to `Raw`).
+/// Parse a `backdrop-filter` value into a filter-function list
+/// (Record 112): `none` → the empty list; otherwise a
+/// whitespace-separated list of `name(args)` functions. Any
+/// function outside the modelled set (`drop-shadow()`, `url()`,
+/// a `var()` inside the list, garbage) fails the whole parse
+/// and the declaration falls back to `Raw`. A bare `var(--x)`
+/// delegates to the generic value parser (`Value::Var`), which
+/// the cascade resolves before apply (a custom property holding
+/// `blur(20px)` re-parses through
+/// [`parse_backdrop_filter_list`] at apply time).
+fn parse_backdrop_filter(s: &str) -> Option<Value> {
+    // A bare `var(--x)` is not a filter function — hand it to
+    // the generic value parser, which turns it into `Value::Var`
+    // for the cascade to resolve (a `var()` inside a function,
+    // e.g. `blur(var(--r))`, is not supported and falls back
+    // to `Raw` below).
+    let lower = s.trim().to_ascii_lowercase();
+    if lower.starts_with("var(") && lower.ends_with(')') {
+        return Some(parse_value(s));
+    }
+    parse_backdrop_filter_list(s).map(Value::BackdropFilter)
+}
+
+/// The list form of [`parse_backdrop_filter`], shared with the
+/// layout pass for `Raw` values.
+pub fn parse_backdrop_filter_list(s: &str) -> Option<Vec<FilterFunction>> {
+    let lower = s.trim().to_ascii_lowercase();
+    if lower == "none" {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let len = |tok: &str| -> Option<CssLength> { CssLength::from_value(&parse_value(tok)) };
+    // A `<number>` or `<percentage>` as a plain factor (`150%`
+    // → 1.5); negative or non-finite factors are invalid.
+    let factor = |tok: &str| -> Option<f32> {
+        let t = tok.trim();
+        let v = if let Some(p) = t.strip_suffix('%') {
+            p.trim().parse::<f32>().ok().map(|v| v / 100.0)?
+        } else {
+            t.parse::<f32>().ok()?
+        };
+        if v < 0.0 || !v.is_finite() {
+            None
+        } else {
+            Some(v)
+        }
+    };
+    loop {
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // Function name, up to '(' — letters, digits and
+        // hyphens (`hue-rotate` has one; the transform parser's
+        // letters-only scan would stop at it).
+        let name_start = i;
+        while i < bytes.len()
+            && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'-')
+        {
+            i += 1;
+        }
+        if i == name_start || i >= bytes.len() || bytes[i] != b'(' {
+            return None;
+        }
+        let name = s[name_start..i].to_ascii_lowercase();
+        // Balanced args up to the matching ')'.
+        let mut depth = 0i32;
+        let mut end = None;
+        let mut j = i;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let end = end?;
+        let args: Vec<&str> = s[i + 1..end]
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if args.len() != 1 {
+            return None;
+        }
+        let arg = args[0];
+        let f = match name.as_str() {
+            "blur" => {
+                // `blur()` takes a length, not a percentage, and
+                // a negative radius is invalid.
+                let l = len(arg)?;
+                match l {
+                    CssLength::Percentage(_) => return None,
+                    CssLength::Px(v)
+                    | CssLength::Em(v)
+                    | CssLength::Rem(v)
+                    | CssLength::Vh(v)
+                    | CssLength::Vw(v)
+                        if v < 0.0 =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
+                FilterFunction::Blur(l)
+            }
+            "brightness" => FilterFunction::Brightness(factor(arg)?),
+            "contrast" => FilterFunction::Contrast(factor(arg)?),
+            "grayscale" => FilterFunction::Grayscale(factor(arg)?),
+            "hue-rotate" => FilterFunction::HueRotate(parse_angle_value(arg)?),
+            "invert" => FilterFunction::Invert(factor(arg)?),
+            "opacity" => FilterFunction::Opacity(factor(arg)?),
+            "saturate" => FilterFunction::Saturate(factor(arg)?),
+            "sepia" => FilterFunction::Sepia(factor(arg)?),
+            _ => return None,
+        };
+        out.push(f);
+        i = end + 1;
+    }
+    Some(out)
+}
+
 fn parse_transform_list(s: &str) -> Option<TransformList> {
     let lower = s.trim().to_ascii_lowercase();
     if lower == "none" {
@@ -7431,6 +7628,14 @@ impl fmt::Display for Value {
                     pct(p1),
                     pct(p2)
                 )
+            }
+            Value::BackdropFilter(fs) => {
+                if fs.is_empty() {
+                    write!(f, "none")
+                } else {
+                    let parts: Vec<String> = fs.iter().map(|x| x.to_css()).collect();
+                    write!(f, "{}", parts.join(" "))
+                }
             }
             Value::Raw(r) => write!(f, "{r}"),
         }
@@ -9845,5 +10050,69 @@ mod tests {
         let sheet = Stylesheet::parse("a:link, a:visited { color: red; }");
         assert_eq!(sheet.rules[0].selectors.len(), 2);
         assert_eq!(sheet.rules[0].selectors[1].to_css(), "a:visited");
+    }
+
+    #[test]
+    fn record112_backdrop_filter_parses() {
+        // `blur(Npx)` — Facebook's only real-world form — plus
+        // the other modelled functions, `none`, and multi-function
+        // lists.
+        let sheet = Stylesheet::parse("div { backdrop-filter: blur(5px); }");
+        assert_eq!(
+            decl(&sheet.rules[0], "backdrop-filter"),
+            Some(&Value::BackdropFilter(vec![FilterFunction::Blur(
+                CssLength::Px(5.0)
+            )]))
+        );
+        let sheet = Stylesheet::parse(
+            "div { backdrop-filter: blur(8px) brightness(150%) hue-rotate(90deg) grayscale(50%); }",
+        );
+        assert_eq!(
+            decl(&sheet.rules[0], "backdrop-filter"),
+            Some(&Value::BackdropFilter(vec![
+                FilterFunction::Blur(CssLength::Px(8.0)),
+                FilterFunction::Brightness(1.5),
+                FilterFunction::HueRotate(90.0),
+                FilterFunction::Grayscale(0.5),
+            ]))
+        );
+        let sheet = Stylesheet::parse("div { backdrop-filter: none; }");
+        assert_eq!(
+            decl(&sheet.rules[0], "backdrop-filter"),
+            Some(&Value::BackdropFilter(vec![]))
+        );
+        // The value round-trips through Display.
+        assert_eq!(
+            format!(
+                "{}",
+                Value::BackdropFilter(vec![
+                    FilterFunction::Blur(CssLength::Px(5.0)),
+                    FilterFunction::Brightness(1.2),
+                ])
+            ),
+            "blur(5px) brightness(1.2)"
+        );
+    }
+
+    #[test]
+    fn record112_backdrop_filter_invalid_falls_back_to_raw() {
+        // `drop-shadow()` is not modelled, a negative blur is
+        // invalid, and a unitless blur is not a length — each
+        // fails the whole parse and the declaration stays Raw
+        // (the property is dropped at apply time).
+        for source in [
+            "div { backdrop-filter: drop-shadow(2px 2px 2px black); }",
+            "div { backdrop-filter: blur(-5px); }",
+            "div { backdrop-filter: blur(5); }",
+            "div { backdrop-filter: blur(5%) }",
+            "div { backdrop-filter: nonsense; }",
+            "div { backdrop-filter: blur(5px) drop-shadow(1px 1px black); }",
+        ] {
+            let sheet = Stylesheet::parse(source);
+            assert!(
+                matches!(decl(&sheet.rules[0], "backdrop-filter"), Some(Value::Raw(_))),
+                "falls back to Raw: {source}"
+            );
+        }
     }
 }

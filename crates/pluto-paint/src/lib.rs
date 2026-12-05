@@ -21,11 +21,13 @@
 //! vocabulary + renderer support for M3; no borders or color glyphs
 //! (emoji) yet.
 
-use pluto_css::{Affine, GradientKind, MAX_BOX_SHADOW_BLUR, ResolvedCorners, ResolvedShadow};
+use pluto_css::{
+    Affine, BorderStyle, GradientKind, MAX_BOX_SHADOW_BLUR, ResolvedCorners, ResolvedShadow,
+};
 use pluto_html::Dom;
 use pluto_layout::{
-    BackgroundPosition, BackgroundRepeat, BackgroundSize, Dim, LayoutBox, LayoutTree,
-    ObjectFit, SvgCanvasKind, Visibility,
+    BackgroundPosition, BackgroundRepeat, BackgroundSize, ColumnRuleGeometry, Dim, LayoutBox,
+    LayoutTree, ObjectFit, SvgCanvasKind, Visibility,
 };
 
 use crate::canvas::canvas_blob_id;
@@ -1325,6 +1327,22 @@ impl DisplayList {
                 for shadow in shadows.iter().rev().filter(|s| s.inset) {
                     list.0.push(shadow_item(bx, *shadow));
                 }
+                // Record 112: column rules. A multicol container's
+                // rules paint in its own background/border phase —
+                // above its background and border, below its content
+                // (the descendants paint later, in paint order, so
+                // emitting here keeps the rules under the text).
+                // The geometry comes from the layout tree; the
+                // style (width / style / color) from this box.
+                if let Some(geom) = layout.column_rule_geometry(bx.taffy) {
+                    emit_column_rules(
+                        &mut list,
+                        bx,
+                        &geom,
+                        layout.root_font_size,
+                        layout.viewport,
+                    );
+                }
             }
             // Stage 11 Rec 1/3: images. The background image paints
             // above the background fill and below the content, clipped
@@ -2100,6 +2118,132 @@ fn check_radii(radii: ResolvedCorners) -> Result<(), ValidationError> {
 /// box. The renderer expands the rect by `spread` and translates it
 /// by the offsets; the item itself keeps the box's own rect and
 /// radii.
+/// Emit the `column-rule` items for one multicol container
+/// (Record 112). One rule per gap, centred in the gap, spanning
+/// the column height. The rule paints as flat fills — the
+/// vocabulary has no dash patterning (the Border shader paints
+/// every style solid), so dashed/dotted/double are built from
+/// segments here instead of borrowing the Border item:
+///
+/// * `solid` — one fill, the rule width wide.
+/// * `dashed` — dashes `3w` long with `w` gaps (no CSS-mandated
+///   pattern exists; browsers pick their own — this one matches
+///   the 3:1 rhythm of the common engines at small widths).
+/// * `dotted` — round dots of diameter `w` on a `2w` pitch
+///   (a `RoundedRect` with radii `w/2` is a circle).
+/// * `double` — two bars of `w/3` each, `w/3` apart (CSS
+///   splits the width in thirds).
+///
+/// `groove` / `ridge` / `inset` / `outset` are 3D shading the
+/// flat fills cannot express, so they paint nothing rather than
+/// a fake solid bar. `none` / `hidden` paint nothing. A zero
+/// width paints nothing. The color is the rule color, or the
+/// element's `color` (currentColor) when unset.
+fn emit_column_rules(
+    list: &mut DisplayList,
+    bx: &LayoutBox,
+    geom: &ColumnRuleGeometry,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) {
+    let style = bx.style.column_rule_style;
+    if matches!(
+        style,
+        BorderStyle::None
+            | BorderStyle::Hidden
+            | BorderStyle::Groove
+            | BorderStyle::Ridge
+            | BorderStyle::Inset
+            | BorderStyle::Outset
+    ) {
+        return;
+    }
+    let w = bx.style.column_rule_width.resolve_px(
+        bx.style.font_size,
+        root_font_size,
+        viewport,
+        0.0,
+    );
+    if w <= 0.0 || !w.is_finite() {
+        return;
+    }
+    let color = match bx.style.column_rule_color {
+        Some((r, g, b, a)) => [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a],
+        None => rgba(bx.style.color),
+    };
+    let y0 = geom.content_top;
+    let y1 = y0 + geom.column_height;
+    for i in 0..geom.count.saturating_sub(1) {
+        let center = geom.content_x
+            + (i as f32 + 1.0) * geom.col_width
+            + i as f32 * geom.gap
+            + geom.gap / 2.0;
+        let x0 = center - w / 2.0;
+        match style {
+            BorderStyle::Solid => list.0.push(DisplayItem::FillRect {
+                x: x0,
+                y: y0,
+                width: w,
+                height: geom.column_height,
+                color,
+            }),
+            BorderStyle::Double => {
+                let third = w / 3.0;
+                list.0.push(DisplayItem::FillRect {
+                    x: x0,
+                    y: y0,
+                    width: third,
+                    height: geom.column_height,
+                    color,
+                });
+                list.0.push(DisplayItem::FillRect {
+                    x: x0 + 2.0 * third,
+                    y: y0,
+                    width: third,
+                    height: geom.column_height,
+                    color,
+                });
+            }
+            BorderStyle::Dashed => {
+                let dash = 3.0 * w;
+                let mut y = y0;
+                while y < y1 {
+                    list.0.push(DisplayItem::FillRect {
+                        x: x0,
+                        y,
+                        width: w,
+                        height: (y1 - y).min(dash),
+                        color,
+                    });
+                    y += dash + w;
+                }
+            }
+            BorderStyle::Dotted => {
+                let r = w / 2.0;
+                let radii = ResolvedCorners {
+                    top_left: (r, r),
+                    top_right: (r, r),
+                    bottom_right: (r, r),
+                    bottom_left: (r, r),
+                };
+                let mut y = y0;
+                while y + w <= y1 {
+                    list.0.push(DisplayItem::RoundedRect {
+                        x: x0,
+                        y,
+                        width: w,
+                        height: w,
+                        radii,
+                        color,
+                    });
+                    y += 2.0 * w;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn shadow_item(bx: &pluto_layout::LayoutBox, shadow: ResolvedShadow) -> DisplayItem {
     DisplayItem::BoxShadow {
         x: bx.x,
@@ -4365,6 +4509,236 @@ mod tests {
                 );
             }
             _ => unreachable!(),
+        }
+    }
+
+    /// Build a display list for a small multicol page (Record
+    /// 112): 800x600 viewport, no body margin.
+    fn multicol_list(html: &str, css: &str) -> DisplayList {
+        let dom = parse_html(html);
+        let sheet = Stylesheet::parse(css);
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        DisplayList::build(&tree)
+    }
+
+    /// The rule's solid fills of one width (the canvas fill is
+    /// 800 wide, so a rule width never collides with it).
+    fn rule_fills(list: &DisplayList, width: f32) -> Vec<&DisplayItem> {
+        list.0
+            .iter()
+            .filter(|i| {
+                matches!(i, DisplayItem::FillRect { width: w, .. } if (*w - width).abs() < 0.001)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn record112_column_rule_solid_paints_between_columns() {
+        // 2 columns over 800px, default gap 1em (16px): columns
+        // are 392 wide, the gap is 392..408, so a 2px solid red
+        // rule is centred at x=400 → x=399, spanning the
+        // authored column height (200) from the content top (0).
+        // It paints below the text: before the first glyphs.
+        let list = multicol_list(
+            r#"<div class="cols">one two three four five six seven eight nine ten</div>"#,
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 2px solid red; height: 200px; }",
+        );
+        let rules = rule_fills(&list, 2.0);
+        assert_eq!(rules.len(), 1, "one rule: {rules:?}");
+        match rules[0] {
+            DisplayItem::FillRect {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => {
+                assert_eq!((*x, *y, *width, *height), (399.0, 0.0, 2.0, 200.0));
+                assert_eq!(*color, [1.0, 0.0, 0.0, 1.0]);
+            }
+            other => panic!("rule should be a fill: {other:?}"),
+        }
+        let rule_pos = list
+            .0
+            .iter()
+            .position(|i| matches!(i, DisplayItem::FillRect { width, .. } if *width == 2.0))
+            .unwrap();
+        let glyph_pos = list
+            .0
+            .iter()
+            .position(|i| matches!(i, DisplayItem::Glyphs { .. }))
+            .unwrap();
+        assert!(
+            rule_pos < glyph_pos,
+            "rule paints below the column text (rule {rule_pos}, glyphs {glyph_pos})"
+        );
+    }
+
+    #[test]
+    fn record112_column_rule_dashed_segments() {
+        // 3px dashed: dashes 9px long (3w) with 3px gaps, so
+        // over 200px the dashes start at 0, 12, …, 192 — 17 of
+        // them, the last clipped to 8px.
+        let list = multicol_list(
+            r#"<div class="cols">one two three four five six seven eight nine ten</div>"#,
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 3px dashed blue; height: 200px; }",
+        );
+        let rules = rule_fills(&list, 3.0);
+        assert_eq!(rules.len(), 17, "17 dashes: {rules:?}");
+        for (k, item) in rules.iter().enumerate() {
+            match item {
+                DisplayItem::FillRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color,
+                } => {
+                    assert_eq!((*x, *width), (398.5, 3.0));
+                    assert_eq!(*y, k as f32 * 12.0);
+                    assert_eq!(*color, [0.0, 0.0, 1.0, 1.0]);
+                    let expect_h = if k == 16 { 8.0 } else { 9.0 };
+                    assert_eq!(*height, expect_h, "dash {k} height");
+                }
+                other => panic!("dash should be a fill: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn record112_column_rule_dotted_circles() {
+        // 4px dotted: round dots of diameter 4 on an 8px pitch
+        // (2w), so over 200px the dots sit at y = 0, 8, …, 192
+        // — 25 of them, each a RoundedRect with radii 2.
+        let list = multicol_list(
+            r#"<div class="cols">one two three four five six seven eight nine ten</div>"#,
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 4px dotted green; height: 200px; }",
+        );
+        let dots: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| {
+                matches!(i, DisplayItem::RoundedRect { width, height, .. }
+                    if *width == 4.0 && *height == 4.0)
+            })
+            .collect();
+        assert_eq!(dots.len(), 25, "25 dots: {dots:?}");
+        for (k, item) in dots.iter().enumerate() {
+            match item {
+                DisplayItem::RoundedRect {
+                    x,
+                    y,
+                    radii,
+                    color,
+                    ..
+                } => {
+                    assert_eq!((*x, *y), (398.0, k as f32 * 8.0));
+                    assert_eq!(radii.top_left, (2.0, 2.0));
+                    assert!((color[1] - 128.0 / 255.0).abs() < 0.001);
+                }
+                other => panic!("dot should be a rounded rect: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn record112_column_rule_double_two_bars() {
+        // 6px double: two 2px bars (w/3 each) at the rule's outer
+        // edges, 2px apart — x=397 and x=401, full height.
+        let list = multicol_list(
+            r#"<div class="cols">one two three four five six seven eight nine ten</div>"#,
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 6px double #800080; height: 200px; }",
+        );
+        let rules = rule_fills(&list, 2.0);
+        assert_eq!(rules.len(), 2, "two bars: {rules:?}");
+        let xs: Vec<f32> = rules
+            .iter()
+            .map(|i| match i {
+                DisplayItem::FillRect { x, .. } => *x,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(xs, vec![397.0, 401.0]);
+        for item in &rules {
+            match item {
+                DisplayItem::FillRect { y, height, color, .. } => {
+                    assert_eq!((*y, *height), (0.0, 200.0));
+                    assert!((color[0] - 128.0 / 255.0).abs() < 0.001);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn record112_column_rule_none_and_groove_paint_nothing() {
+        // `none` paints nothing, and `groove` (3D shading the
+        // flat fills cannot express) paints nothing rather than
+        // a fake solid bar.
+        let none = multicol_list(
+            r#"<div class="cols">one two three four five six seven eight nine ten</div>"#,
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 2px none red; height: 200px; }",
+        );
+        assert!(rule_fills(&none, 2.0).is_empty(), "none paints nothing");
+        let groove = multicol_list(
+            r#"<div class="cols">one two three four five six seven eight nine ten</div>"#,
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 4px groove red; height: 200px; }",
+        );
+        assert!(rule_fills(&groove, 4.0).is_empty(), "groove paints nothing");
+    }
+
+    #[test]
+    fn record112_column_rule_three_columns_two_rules() {
+        // 3 columns over 800px: columns 256 wide, gaps 16, so
+        // the rules centre at x=264 and x=536 → x=263 and x=535.
+        let list = multicol_list(
+            r#"<div class="cols">one two three four five six seven eight nine ten</div>"#,
+            "body { margin: 0; } .cols { column-count: 3; column-rule: 2px solid red; height: 100px; }",
+        );
+        let rules = rule_fills(&list, 2.0);
+        assert_eq!(rules.len(), 2, "two rules: {rules:?}");
+        let mut xs: Vec<f32> = rules
+            .iter()
+            .map(|i| match i {
+                DisplayItem::FillRect { x, .. } => *x,
+                _ => unreachable!(),
+            })
+            .collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(xs, vec![263.0, 535.0]);
+        for item in &rules {
+            match item {
+                DisplayItem::FillRect { y, height, .. } => {
+                    assert_eq!((*y, *height), (0.0, 100.0));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn record112_column_rule_currentcolor_and_thick() {
+        // No rule color → currentColor (the element's blue);
+        // `thick` width → 5px, centred at x=400 → x=397.5.
+        let list = multicol_list(
+            r#"<div class="cols">one two three four five six seven eight nine ten</div>"#,
+            "body { margin: 0; } .cols { column-count: 2; color: blue; column-rule-width: thick; column-rule-style: solid; height: 200px; }",
+        );
+        let rules = rule_fills(&list, 5.0);
+        assert_eq!(rules.len(), 1, "one rule: {rules:?}");
+        match rules[0] {
+            DisplayItem::FillRect {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => {
+                assert_eq!((*x, *y, *width, *height), (397.5, 0.0, 5.0, 200.0));
+                assert_eq!(*color, [0.0, 0.0, 1.0, 1.0]);
+            }
+            other => panic!("rule should be a fill: {other:?}"),
         }
     }
 }

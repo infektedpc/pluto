@@ -104,12 +104,12 @@
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Weight};
 use pluto_css::{
-    mix_colors, normalize_mix_percentages, value_to_rgba, Affine, AnPlusB, Animation,
-    AnimationDirection, AttrOp, Border, BorderRadius, BorderStyle, BoxShadow, CalcCtx, CalcExpr,
-    CalcNumber, CascadeKey, ClipPath, Combinator, CssLength, Easing, FillMode, Gradient,
-    IterationCount, Keyframes, Origin, PlayState, PseudoClass, PseudoElement, ResolvedCorners,
-    Rule, Selector, SimpleSelector, Stylesheet, SupportsCondition, TransformList,
-    TransformListExt, Transition, Value, parse_value,
+    mix_colors, normalize_mix_percentages, value_to_rgba, parse_backdrop_filter_list, Affine,
+    AnPlusB, Animation, AnimationDirection, AttrOp, Border, BorderRadius, BorderStyle,
+    BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, ClipPath, Combinator, CssLength,
+    Easing, FillMode, FilterFunction, Gradient, IterationCount, Keyframes, Origin, PlayState,
+    PseudoClass, PseudoElement, ResolvedCorners, Rule, Selector, SimpleSelector, Stylesheet,
+    SupportsCondition, TransformList, TransformListExt, Transition, Value, parse_value,
 };
 use pluto_html::{Dom, NodeId as DomId};
 use rayon::prelude::*;
@@ -780,12 +780,21 @@ pub struct ComputedStyle {
     /// `column-rule` (initial `medium none currentcolor`, not
     /// inherited): the rule between columns. Stored on the
     /// computed style (Record 109 resume) so `getComputedStyle`
-    /// reports it; painting the rule is a paint-round job — no
-    /// rule is drawn this round. `column_rule_color: None` is
-    /// current color; the width is `medium` (3px) unless set.
+    /// reports it; painted by the display-list builder from
+    /// [`LayoutTree::column_rule_geometry`] (Record 112).
+    /// `column_rule_color: None` is current color; the width is
+    /// `medium` (3px) unless set.
     pub column_rule_width: CssLength,
     pub column_rule_style: BorderStyle,
     pub column_rule_color: Option<(u8, u8, u8, f32)>,
+    /// `backdrop-filter` (initial `none` = empty, not
+    /// inherited): the filter functions applied to the backdrop
+    /// behind this element. Parsed + stored (Record 112) so
+    /// `getComputedStyle` reports it; painting it needs a
+    /// backdrop capture pass in the renderer (render the page
+    /// behind the element, filter it, composite) that does not
+    /// exist yet, so nothing paints this round.
+    pub backdrop_filter: Vec<FilterFunction>,
     /// `break-inside` (initial `auto`, not inherited): `avoid`
     /// keeps this box whole inside one column.
     pub break_inside: BreakInside,
@@ -985,6 +994,7 @@ impl ComputedStyle {
             column_rule_width: CssLength::Px(3.0),
             column_rule_style: BorderStyle::None,
             column_rule_color: None,
+            backdrop_filter: Vec::new(),
             break_inside: BreakInside::Auto,
             list_style_type: ListStyleType::Disc,
             content: None,
@@ -1452,6 +1462,13 @@ impl ComputedStyle {
                 parts.push(fmt_rgb([r, g, b]));
             }
             add("column-rule", parts.join(" "));
+        }
+        // Record 112: `backdrop-filter` serializes as the
+        // function list (`blur(5px) brightness(1.2)`); the
+        // initial `none` (empty list) prints nothing.
+        if !self.backdrop_filter.is_empty() {
+            let parts: Vec<String> = self.backdrop_filter.iter().map(|f| f.to_css()).collect();
+            add("backdrop-filter", parts.join(" "));
         }
         if self.display == DisplayKind::Flex {
             add(
@@ -4550,6 +4567,41 @@ impl LayoutTree {
     /// Boxes in document order.
     pub fn boxes(&self) -> &[LayoutBox] {
         &self.boxes
+    }
+
+    /// Geometry of a multicol container's column rules (Record
+    /// 112): the column count / width / gap plus the placed
+    /// content rect the rules span. `None` when the node is not a
+    /// multicol container, or its columns have no height yet
+    /// (`balanced_height <= 0` — the same guard
+    /// `fragment_multicol` uses). The content origin is the
+    /// scrolled origin — the container's own scroll offset is
+    /// subtracted on both axes, matching `multicol_content_top`
+    /// (which only does y) and the fragment placement, so the
+    /// rules move with the columns when the container scrolls.
+    /// The rule between columns `k` and `k + 1` is centred in
+    /// the gap: `content_x + (k + 1) * col_width + k * gap +
+    /// gap / 2`. `column_height` is the balanced (or authored)
+    /// column content height — the rules span exactly that.
+    pub fn column_rule_geometry(&self, taffy: TaffyId) -> Option<ColumnRuleGeometry> {
+        let spec = self.multicol_specs.get(&taffy)?;
+        if spec.count < 2 || spec.balanced_height <= 0.0 {
+            return None;
+        }
+        let bx = self.boxes.iter().find(|b| b.taffy == taffy)?;
+        let (cx, cy, _, _) = leaf_content_rect(bx, self.viewport);
+        let (sx, sy) = bx
+            .dom
+            .and_then(|d| self.scroll_offsets.get(&d).copied())
+            .unwrap_or((0.0, 0.0));
+        Some(ColumnRuleGeometry {
+            count: spec.count,
+            col_width: spec.col_width,
+            gap: spec.gap,
+            content_x: cx - sx,
+            content_top: cy - sy,
+            column_height: spec.balanced_height,
+        })
     }
 
     /// Total content height (bottom of the lowest box).
@@ -8099,8 +8151,28 @@ fn measure_text(
 
 // ---- multi-column layout (multicol round) ----
 
-/// A multi-column container's fragmentation geometry: the
-/// column count / width / gap derived from its style and used
+/// Placed geometry of a multicol container's column rules
+/// (Record 112) — what [`LayoutTree::column_rule_geometry`]
+/// returns so paint can draw the rules without knowing how the
+/// columns were balanced. All coordinates are layout space, in
+/// the container's own (scrolled) frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnRuleGeometry {
+    /// Used column count (>= 2).
+    pub count: u16,
+    /// Used column content width (px).
+    pub col_width: f32,
+    /// Gap between columns (px).
+    pub gap: f32,
+    /// Left edge of the first column's content (px).
+    pub content_x: f32,
+    /// Top edge of the columns' content (px).
+    pub content_top: f32,
+    /// Height of one column (balanced or authored, px).
+    pub column_height: f32,
+}
+
+/// Per-container multicol state: the used column count / column
 /// content width, the balanced column height, and the original
 /// taffy dimensions the width/height overrides replace (restored
 /// when the columns go away or the container is rebuilt).
@@ -11080,6 +11152,7 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     style.column_rule_width = CssLength::Px(3.0);
     style.column_rule_style = BorderStyle::None;
     style.column_rule_color = None;
+    style.backdrop_filter = Vec::new();
     style.line_clamp = None;
     style.break_inside = BreakInside::Auto;
     style.content = None;
@@ -12466,6 +12539,7 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "column-rule-width" => style.column_rule_width = source.column_rule_width,
         "column-rule-style" => style.column_rule_style = source.column_rule_style,
         "column-rule-color" => style.column_rule_color = source.column_rule_color,
+        "backdrop-filter" => style.backdrop_filter = source.backdrop_filter.clone(),
         "columns" => {
             style.column_count = source.column_count;
             style.column_width = source.column_width;
@@ -13924,8 +13998,8 @@ fn apply_decl(
         // Multi-column (multicol round): `column-count` /
         // `column-width` / `columns` / `break-inside`, and
         // `column-rule` + longhands (Record 109 resume: stored
-        // on the computed style; painting the rule is a
-        // paint-round job).
+        // on the computed style; painted by the display-list
+        // builder since Record 112).
         "column-rule" => {
             if let Value::Border(b) = value {
                 style.column_rule_width = b.widths[0];
@@ -13948,6 +14022,19 @@ fn apply_decl(
                 style.column_rule_color = *c;
             }
         }
+        // Record 112: `backdrop-filter` — parsed + stored; a
+        // `Raw` value re-parses here (a `var()` resolved at
+        // cascade time to `blur(20px)` arrives as Raw). Painting
+        // is a follow-up (backdrop capture pass).
+        "backdrop-filter" => match value {
+            Value::BackdropFilter(fs) => style.backdrop_filter = fs.clone(),
+            Value::Raw(raw) => {
+                if let Some(fs) = parse_backdrop_filter_list(raw) {
+                    style.backdrop_filter = fs;
+                }
+            }
+            _ => {}
+        },
         "column-count" => {
             if let Value::Keyword(k) = value {
                 if k == "auto" {
@@ -24069,6 +24156,128 @@ mod tests {
             !plain_cols.style.to_pairs().iter().any(|(k, _)| k == "column-rule"),
             "no rule serializes at the initial"
         );
+    }
+
+    #[test]
+    fn record112_column_rule_geometry() {
+        // The rule geometry for a 2-column container over 800px:
+        // default gap 1em (16px) → columns 392 wide, content
+        // origin at the container's content top-left, column
+        // height the authored 200px.
+        let dom = parse_html(r#"<div class="cols">one two three</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 2px solid red; height: 200px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = record98_at(&tree, &dom, root, "cols");
+        let geom = tree
+            .column_rule_geometry(cols.taffy)
+            .expect("multicol container has rule geometry");
+        assert_eq!(geom.count, 2);
+        assert_eq!(geom.col_width, 392.0);
+        assert_eq!(geom.gap, 16.0);
+        assert_eq!((geom.content_x, geom.content_top), (0.0, 0.0));
+        assert_eq!(geom.column_height, 200.0);
+        // No rule geometry for a non-multicol element, or one
+        // whose columns have no height.
+        let plain =
+            LayoutTree::build(&dom, &Stylesheet::parse("body { margin: 0; }"), 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+        let plain_cols = record98_at(&plain, &dom, root, "cols");
+        assert_eq!(plain.column_rule_geometry(plain_cols.taffy), None);
+    }
+
+    #[test]
+    fn record112_backdrop_filter_stored_and_serializes() {
+        // `backdrop-filter` lands on the computed style and
+        // serializes back as the function list; the initial
+        // `none` prints nothing.
+        let dom = parse_html(r#"<div class="card">hello</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .card { backdrop-filter: blur(5px) brightness(1.2); }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let card = record98_at(&tree, &dom, root, "card");
+        assert_eq!(
+            card.style.backdrop_filter,
+            vec![
+                FilterFunction::Blur(CssLength::Px(5.0)),
+                FilterFunction::Brightness(1.2),
+            ]
+        );
+        let pairs = card.style.to_pairs();
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| k == "backdrop-filter" && v == "blur(5px) brightness(1.2)"),
+            "backdrop-filter serializes: {pairs:?}"
+        );
+        let plain =
+            LayoutTree::build(&dom, &Stylesheet::parse("body { margin: 0; }"), 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+        let plain_card = record98_at(&plain, &dom, root, "card");
+        assert!(plain_card.style.backdrop_filter.is_empty());
+        assert!(
+            !plain_card
+                .style
+                .to_pairs()
+                .iter()
+                .any(|(k, _)| k == "backdrop-filter"),
+            "no backdrop-filter serializes at the initial"
+        );
+    }
+
+    #[test]
+    fn record112_backdrop_filter_var_resolves() {
+        // A `var()` holding a filter list resolves through the
+        // custom property (Facebook's `var(--dialog-backdrop-filter)`
+        // shape): the resolved text re-parses at apply time.
+        let dom = parse_html(
+            r#"<div class="card" style="backdrop-filter:var(--dialog-backdrop-filter)">hello</div>"#,
+        );
+        let sheet = Stylesheet::parse(":root { --dialog-backdrop-filter: blur(20px); }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let card = record98_at(&tree, &dom, root, "card");
+        assert_eq!(
+            card.style.backdrop_filter,
+            vec![FilterFunction::Blur(CssLength::Px(20.0))],
+            "var(--dialog-backdrop-filter) resolves to blur(20px)"
+        );
+    }
+
+    #[test]
+    fn record112_column_rule_geometry_scrolls_with_content() {
+        // The rules move with the columns when the container
+        // scrolls: the content origin shifts by the scroll
+        // offset. Vertical scrolling cannot happen in a multicol
+        // container (content flows right into the next column,
+        // never below the column height), so this pins the
+        // horizontal axis: four paragraphs overflow into a third
+        // column, and a 208px scroll moves the origin to -208.
+        let dom = parse_html(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 2px solid red; height: 60px; overflow: auto; width: 400px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = find_by_class(&dom, root, "cols").unwrap();
+        tree.set_scroll_offset(cols, 208.0, 0.0);
+        let cols_box = record98_at(&tree, &dom, root, "cols");
+        let geom = tree
+            .column_rule_geometry(cols_box.taffy)
+            .expect("multicol container has rule geometry");
+        assert_eq!((geom.content_x, geom.content_top), (-208.0, 0.0));
+        assert_eq!(geom.column_height, 60.0);
+        assert_eq!(geom.col_width, 192.0);
     }
 
     #[test]
