@@ -155,12 +155,19 @@ pub use pluto_css::Theme;
 /// round: an inline `<a>` has no layout box of its own, so its
 /// text's glyphs are the only record that the link exists at that
 /// point) — `None` for text that is a direct child of the block.
+/// `text_node` is the DOM text node the span's characters came
+/// from (Record 109 resume: the drag-select → Selection wiring
+/// needs it — a span's glyphs resolve to a `(text node, offset)`
+/// boundary through it). `None` for generated content (`::before`
+/// / `::after`, markers, `<br>`, alt text, form-control values),
+/// which has no DOM text node behind it.
 #[derive(Debug, Clone)]
 pub struct TextSpan {
     pub text: String,
     pub color: [u8; 3],
     pub bold: bool,
     pub dom: Option<DomId>,
+    pub text_node: Option<DomId>,
     /// The span's own `vertical-align` (Record 109 fix): copied
     /// from the owning inline element's computed style at span-build
     /// time, so `shape_leaf` can shift the span's glyphs (sub/super/
@@ -770,6 +777,15 @@ pub struct ComputedStyle {
     /// `column-gap` (initial `normal` = `None` → 1em, not
     /// inherited): the gutter between columns.
     pub column_gap: Option<Dim>,
+    /// `column-rule` (initial `medium none currentcolor`, not
+    /// inherited): the rule between columns. Stored on the
+    /// computed style (Record 109 resume) so `getComputedStyle`
+    /// reports it; painting the rule is a paint-round job — no
+    /// rule is drawn this round. `column_rule_color: None` is
+    /// current color; the width is `medium` (3px) unless set.
+    pub column_rule_width: CssLength,
+    pub column_rule_style: BorderStyle,
+    pub column_rule_color: Option<(u8, u8, u8, f32)>,
     /// `break-inside` (initial `auto`, not inherited): `avoid`
     /// keeps this box whole inside one column.
     pub break_inside: BreakInside,
@@ -966,6 +982,9 @@ impl ComputedStyle {
             line_clamp: None,
             column_width: None,
             column_gap: None,
+            column_rule_width: CssLength::Px(3.0),
+            column_rule_style: BorderStyle::None,
+            column_rule_color: None,
             break_inside: BreakInside::Auto,
             list_style_type: ListStyleType::Disc,
             content: None,
@@ -1420,6 +1439,19 @@ impl ComputedStyle {
                 parts.push(fmt_rgb([r, g, bl]));
             }
             add("border", parts.join(" "));
+        }
+        // Record 109 resume: `column-rule` serializes like a
+        // border (it IS one in the parser) whenever a rule
+        // style is set; `none` is the initial and prints nothing.
+        if self.column_rule_style != BorderStyle::None {
+            let mut parts: Vec<String> = vec![
+                format!("{}", self.column_rule_width),
+                format!("{}", self.column_rule_style),
+            ];
+            if let Some((r, g, b, _)) = self.column_rule_color {
+                parts.push(fmt_rgb([r, g, b]));
+            }
+            add("column-rule", parts.join(" "));
         }
         if self.display == DisplayKind::Flex {
             add(
@@ -2248,6 +2280,15 @@ pub struct ShapedGlyph {
     /// ~16px on a 10-char proportional string and ignored
     /// alignment entirely.
     pub advance: f32,
+    /// Byte offset of the first byte this glyph renders, in the
+    /// leaf's concatenated span text (Record 109 resume: the
+    /// drag-select → Selection wiring maps a point to a glyph
+    /// boundary, then through this offset to a `(text node,
+    /// UTF-16 offset)` boundary). From cosmic-text's
+    /// `LayoutGlyph.start` (a char boundary); a ligature glyph
+    /// covers several characters, so a boundary after it jumps
+    /// past all of them — there is no boundary inside one.
+    pub byte_offset: usize,
 }
 
 /// What kind of replaced-element content a [`LayoutBox`] carries
@@ -3799,23 +3840,52 @@ impl LayoutTree {
                     // Clip: intersect with the band rect, then
                     // shift with the fragment (a disjoint clip
                     // drops the fragment — nothing visible).
+                    // Record 109 resume: the band rect is in the
+                    // PLACED frame — every placed band starts at
+                    // the container's content top (`ctop`) and
+                    // sits `k * dx` right, because a fragment's
+                    // flow-y range `[band_start, band_end)` is
+                    // re-based to `[ctop, ctop + h)` when it is
+                    // placed. The old rect mixed frames (x in
+                    // placed coords, y in flow coords) and then
+                    // shifted the result by `(+k*dx, -band_start)`
+                    // again — for k >= 1 the clip landed nowhere
+                    // near the fragment, so `overflow: hidden` +
+                    // multicol painted column 2+ as nothing (and
+                    // with the pre-fix narrow container clip the
+                    // fragments were dropped outright). The
+                    // intersection is already in page coords, so
+                    // no shift is applied.
+                    //
+                    // The disjoint-clip drop has one exception:
+                    // a fragment past the container's right edge
+                    // in a HORIZONTALLY SCROLLABLE container (an
+                    // author-height container's extra columns)
+                    // is overflow content, not invisible content
+                    // — dropping it also zeroed `scrollable_size`,
+                    // so it could never be scrolled into view.
+                    // It is kept with the container's own clip
+                    // (the non-multicol model: the box exists,
+                    // the clip hides it until scrolled); the next
+                    // recollect after a scroll re-intersects it
+                    // against its new placed band.
                     if let Some(clip) = bx.clip {
                         let band_rect = [
                             cx + k as f32 * dx - 1.0,
-                            ctop + band_start,
+                            ctop,
                             spec.col_width + 2.0,
                             h,
                         ];
                         let shifted = intersect_clip(clip, band_rect);
                         if shifted[2] <= 0.0 || shifted[3] <= 0.0 {
-                            continue;
+                            if cbx.style.overflow_x.is_scroll_container() {
+                                frag.clip = Some(clip);
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            frag.clip = Some(shifted);
                         }
-                        frag.clip = Some([
-                            shifted[0] + k as f32 * dx,
-                            shifted[1] - band_start,
-                            shifted[2],
-                            shifted[3],
-                        ]);
                     }
                     // Glyphs: keep the lines in this band, shift
                     // them with the fragment (line tops quantized
@@ -4059,6 +4129,8 @@ impl LayoutTree {
                     color: bx.style.color,
                     bold: false,
                     dom: bx.dom,
+                    // Marker text is generated, not a DOM text node.
+                    text_node: None,
                     vertical_align: VerticalAlign::Baseline,
                 }],
                 font_size: bx.style.font_size,
@@ -4210,6 +4282,16 @@ impl LayoutTree {
             return Vec::new();
         };
         let mut boxes = Vec::new();
+        // Record 109 resume: multicol containers report their
+        // full border-box width in the collect (their taffy width
+        // is pinned to the column width — see `collect_boxes`).
+        // The map is empty outside the multicol phases (the
+        // width phase drains the specs before measuring).
+        let multicol_widths: HashMap<TaffyId, f32> = self
+            .multicol_specs
+            .iter()
+            .map(|(&node, spec)| (node, spec.border_width))
+            .collect();
         collect_boxes(
             &self.taffy,
             &self.meta,
@@ -4230,6 +4312,7 @@ impl LayoutTree {
             Affine::identity(),
             false,
             false,
+            &multicol_widths,
             &mut boxes,
         );
         boxes
@@ -5228,6 +5311,109 @@ impl LayoutTree {
         out
     }
 
+    /// Map a page point to a DOM text boundary (Record 109
+    /// resume): the text node under the point and the UTF-16
+    /// code-unit offset into it — the piece the drag-select
+    /// highlight (record 85) was missing to become a real
+    /// `Selection` (record 108). The point resolves through
+    /// [`glyph_boundary_at`] (same clamp-to-nearest-line rule as
+    /// the highlight rects, so a drag past the text edge clamps
+    /// to the line end instead of dropping), then through the
+    /// glyph's [`ShapedGlyph::byte_offset`] into the leaf's spans
+    /// and their [`TextSpan::text_node`]. `None` when the tree
+    /// holds no text, or when the boundary lands on generated
+    /// content with no DOM text node behind it (`::before` /
+    /// `::after`, markers, `<br>`, alt text) and no neighbouring
+    /// real text node to fall back to.
+    ///
+    /// Honest limits: the offset is into the span's PROCESSED
+    /// text (whitespace-collapsed, `text-transform` applied) —
+    /// when the DOM text differs from it (a collapsed whitespace
+    /// run, an upper-cased span) the offset can drift from the
+    /// DOM offset by the collapsed/transformed difference. A
+    /// boundary inside a ligature resolves to the ligature's
+    /// start (there is no boundary inside one glyph).
+    pub fn point_to_boundary(&self, x: f32, y: f32) -> Option<(DomId, u32)> {
+        let (leaf_idx, boundary) = self.glyph_boundary_at(x, y)?;
+        let leaf = &self.boxes[leaf_idx];
+        let glyphs = Self::reading_order_glyphs(leaf);
+        let text = leaf.text.as_ref()?;
+        if glyphs.is_empty() {
+            return None;
+        }
+        // Byte offset of the boundary in the leaf's concatenated
+        // span text: the glyph at the boundary starts there; past
+        // the last glyph is the end of the text.
+        let total: usize = text.spans.iter().map(|s| s.text.len()).sum();
+        let byte_off = if boundary < glyphs.len() {
+            glyphs[boundary].byte_offset
+        } else {
+            total
+        };
+        // The span holding the offset — or, when the offset lands
+        // on generated content with no text node, the nearest real
+        // text node: forward first (the start of the next node is
+        // where a caret after `::before` / a `<br>` belongs), else
+        // backward (the end of the previous node).
+        let mut off = 0usize;
+        let spans: Vec<(usize, &TextSpan)> = text
+            .spans
+            .iter()
+            .map(|s| {
+                let start = off;
+                off += s.text.len();
+                (start, s)
+            })
+            .collect();
+        let idx = spans
+            .iter()
+            .position(|(start, s)| byte_off <= start + s.text.len())?;
+        let (start, span) = spans[idx];
+        if span.text_node.is_none() {
+            let fwd = spans[idx..]
+                .iter()
+                .position(|(_, s)| s.text_node.is_some())
+                .map(|d| (idx + d, 0usize));
+            let back = spans[..idx]
+                .iter()
+                .rposition(|(_, s)| s.text_node.is_some())
+                .map(|i| (i, spans[i].1.text.len()));
+            let (ni, in_span) = fwd.or(back)?;
+            let (_, nspan) = spans[ni];
+            let node = nspan.text_node?;
+            let utf16 = nspan.text[..in_span]
+                .chars()
+                .map(|c| c.len_utf16())
+                .sum::<usize>() as u32;
+            return Some((node, utf16));
+        }
+        let node = span.text_node?;
+        let mut in_span = byte_off.saturating_sub(start).min(span.text.len());
+        while in_span > 0 && !span.text.is_char_boundary(in_span) {
+            in_span -= 1;
+        }
+        let utf16 = span.text[..in_span]
+            .chars()
+            .map(|c| c.len_utf16())
+            .sum::<usize>() as u32;
+        Some((node, utf16))
+    }
+
+    /// The two ends of a drag selection as DOM boundaries
+    /// (Record 109 resume): `(anchor, focus)` in point order,
+    /// un-normalised — the caller (the Selection sync) orders
+    /// them into a range. `None` when either end resolves to no
+    /// boundary.
+    pub fn selection_boundaries(
+        &self,
+        anchor: (f32, f32),
+        focus: (f32, f32),
+    ) -> Option<((DomId, u32), (DomId, u32))> {
+        let a = self.point_to_boundary(anchor.0, anchor.1)?;
+        let b = self.point_to_boundary(focus.0, focus.1)?;
+        Some((a, b))
+    }
+
     /// Whether `dom` is a strict descendant of `ancestor` in the
     /// box tree (walks the `parent` chain of the box for `dom`).
     fn is_descendant(&self, dom: DomId, ancestor: DomId) -> bool {
@@ -5886,6 +6072,8 @@ impl<'a, 't> Builder<'a, 't> {
             color: style.color,
             bold: style.bold,
             dom: Some(id),
+            // Generated content has no DOM text node.
+            text_node: None,
             vertical_align: style.vertical_align,
         });
     }
@@ -6032,6 +6220,7 @@ impl<'a, 't> Builder<'a, 't> {
                         color: style_parent.color,
                         bold: style_parent.bold,
                         dom: None,
+                        text_node: Some(child),
                         vertical_align: VerticalAlign::Baseline,
                     });
                 } else if !text.is_empty()
@@ -6065,6 +6254,7 @@ impl<'a, 't> Builder<'a, 't> {
                         color: style_parent.color,
                         bold: style_parent.bold,
                         dom: None,
+                        text_node: Some(child),
                         vertical_align: VerticalAlign::Baseline,
                     });
                 }
@@ -6080,6 +6270,7 @@ impl<'a, 't> Builder<'a, 't> {
                     color: style_parent.color,
                     bold: false,
                     dom: None,
+                    text_node: None,
                     vertical_align: VerticalAlign::Baseline,
                 });
                 continue;
@@ -6321,6 +6512,7 @@ impl<'a, 't> Builder<'a, 't> {
                         color: style.color,
                         bold: style.bold,
                         dom: Some(id),
+                        text_node: Some(child),
                         vertical_align: style.vertical_align,
                     });
                 } else if !text.is_empty()
@@ -6341,6 +6533,7 @@ impl<'a, 't> Builder<'a, 't> {
                         color: style.color,
                         bold: style.bold,
                         dom: Some(id),
+                        text_node: Some(child),
                         vertical_align: style.vertical_align,
                     });
                 }
@@ -6355,6 +6548,7 @@ impl<'a, 't> Builder<'a, 't> {
                     color: style.color,
                     bold: false,
                     dom: Some(id),
+                    text_node: None,
                     vertical_align: style.vertical_align,
                 });
                 continue;
@@ -6723,6 +6917,8 @@ impl<'a, 't> Builder<'a, 't> {
                 color: style.color,
                 bold: style.bold,
                 dom: Some(id),
+                // Alt text is generated, not a DOM text node.
+                text_node: None,
                 vertical_align: style.vertical_align,
             });
             return;
@@ -6863,6 +7059,8 @@ impl<'a, 't> Builder<'a, 't> {
                             // The alt text stands in for the image
                             // itself, so it belongs to the `<img>`.
                             dom: Some(id),
+                            // Alt text is generated, not a DOM text node.
+                            text_node: None,
                             vertical_align: style.vertical_align,
                         }],
                         font_size: style.font_size,
@@ -7245,6 +7443,8 @@ impl<'a, 't> Builder<'a, 't> {
                         // The control's own live value belongs to the
                         // control (its box already carries the same id).
                         dom: Some(id),
+                        // A control value is not a DOM text node.
+                        text_node: None,
                         vertical_align: style.vertical_align,
                     }]
                 },
@@ -7967,6 +8167,7 @@ fn slice_spans(spans: &[TextSpan], start: usize, end: usize) -> Vec<TextSpan> {
             color: span.color,
             bold: span.bold,
             dom: span.dom,
+            text_node: span.text_node,
             vertical_align: span.vertical_align,
         });
     }
@@ -8771,6 +8972,7 @@ fn truncate_leaf_text(leaf: &mut LeafText, cut: usize) {
             color: first.color,
             bold: first.bold,
             dom: first.dom,
+            text_node: first.text_node,
             vertical_align: first.vertical_align,
         });
     }
@@ -9148,6 +9350,9 @@ fn shape_leaf(
                 // the next glyph's x, and the line's end for the
                 // last glyph).
                 advance: 0.0,
+                // Record 109 resume: `abs` is the glyph's byte
+                // offset in the leaf's concatenated span text.
+                byte_offset: abs,
             });
         }
         let line_end_x = content_x + align_dx + run.line_w;
@@ -9292,6 +9497,16 @@ fn collect_boxes(
     // for `fixed` descendants, so they stop being
     // viewport-relative and fall back to the absolute path.
     ancestor_transformed: bool,
+    // Record 109 resume: multicol containers whose taffy width
+    // is pinned to the column width (taffy id -> full border-box
+    // width). A multicol container's collected box — and its
+    // clip — are the FULL width, not the column width: the pin
+    // is a layout device, and reporting 192px for a 400px
+    // container made its own clip 192px wide, which then
+    // intersected every second-column fragment to nothing
+    // (`overflow: hidden` + multicol dropped all content past
+    // column 1). Empty outside the multicol phases.
+    multicol_widths: &HashMap<TaffyId, f32>,
     out: &mut Vec<LayoutBox>,
 ) {
     let Some(layout) = taffy.layout(node).ok() else {
@@ -9304,7 +9519,13 @@ fn collect_boxes(
     let (sox, soy) = sticky.get(&node).copied().unwrap_or((0.0, 0.0));
     let mut x = offset.0 + layout.location.x + ox + sox;
     let mut y = offset.1 + layout.location.y + oy + soy;
-    let width = layout.size.width;
+    // Record 109 resume: a multicol container's collected width
+    // is its full border-box width (see `multicol_widths` above)
+    // — the taffy layout width is the pinned column width.
+    let width = multicol_widths
+        .get(&node)
+        .copied()
+        .unwrap_or(layout.size.width);
     let height = layout.size.height;
     // The unscrolled position (same accumulation, no scroll
     // subtraction, no sticky shift — sticky is scroll-derived).
@@ -9579,6 +9800,7 @@ fn collect_boxes(
             // descendants below it.
             ancestor_transformed
                 || (m.dom.is_some() && !m.style.transform.is_empty()),
+            multicol_widths,
             out,
         );
     }
@@ -10855,6 +11077,9 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     style.column_count = None;
     style.column_width = None;
     style.column_gap = None;
+    style.column_rule_width = CssLength::Px(3.0);
+    style.column_rule_style = BorderStyle::None;
+    style.column_rule_color = None;
     style.line_clamp = None;
     style.break_inside = BreakInside::Auto;
     style.content = None;
@@ -12233,6 +12458,14 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "break-inside" => style.break_inside = source.break_inside,
         "column-count" => style.column_count = source.column_count,
         "column-width" => style.column_width = source.column_width,
+        "column-rule" => {
+            style.column_rule_width = source.column_rule_width;
+            style.column_rule_style = source.column_rule_style;
+            style.column_rule_color = source.column_rule_color;
+        }
+        "column-rule-width" => style.column_rule_width = source.column_rule_width,
+        "column-rule-style" => style.column_rule_style = source.column_rule_style,
+        "column-rule-color" => style.column_rule_color = source.column_rule_color,
         "columns" => {
             style.column_count = source.column_count;
             style.column_width = source.column_width;
@@ -13689,9 +13922,32 @@ fn apply_decl(
             }
         }
         // Multi-column (multicol round): `column-count` /
-        // `column-width` / `columns` / `break-inside`. `column-rule`
-        // is parsed but not stored — rules between columns are
-        // paint work the round deliberately leaves out.
+        // `column-width` / `columns` / `break-inside`, and
+        // `column-rule` + longhands (Record 109 resume: stored
+        // on the computed style; painting the rule is a
+        // paint-round job).
+        "column-rule" => {
+            if let Value::Border(b) = value {
+                style.column_rule_width = b.widths[0];
+                style.column_rule_style = b.style;
+                style.column_rule_color = b.color;
+            }
+        }
+        "column-rule-width" => {
+            if let Value::BorderWidths(w) = value {
+                style.column_rule_width = w[0];
+            }
+        }
+        "column-rule-style" => {
+            if let Value::BorderStyle(s) = value {
+                style.column_rule_style = *s;
+            }
+        }
+        "column-rule-color" => {
+            if let Value::BorderColor(c) = value {
+                style.column_rule_color = *c;
+            }
+        }
         "column-count" => {
             if let Value::Keyword(k) = value {
                 if k == "auto" {
@@ -19673,6 +19929,7 @@ mod tests {
                 color: [0, 0, 0],
                 bold: false,
                 dom: None,
+                text_node: None,
                 vertical_align: VerticalAlign::Baseline,
             }],
             font_size: 16.0,
@@ -23346,6 +23603,624 @@ mod tests {
             pos("neg") < pos("flow") && pos("flow") < pos("root"),
             "paint order neg < flow < root: {:?}",
             order
+        );
+    }
+
+    // Record 109 resume probes (layout round 2): sticky/fixed
+    // remainder, z-index, overflow, multicol. Each drives one
+    // candidate through LayoutTree::build and asserts the
+    // geometry a browser would produce.
+
+    #[test]
+    fn record109_sticky_bottom_sticks() {
+        // `bottom: 10px` pulls a sticky box UP so its bottom
+        // sits 10px above the scrollport bottom while its flow
+        // position is still below the fold; once scrolled into
+        // view it sits in flow.
+        let dom = parse_html(
+            r#"<div class="wrap"><div class="spacer"></div><div class="stick">S</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .wrap { height: 2000px; } .spacer { height: 1860px; } \
+             .stick { position: sticky; bottom: 10px; height: 40px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let stick_id = find_by_class(&dom, root, "stick").unwrap();
+        let stick_y = |t: &LayoutTree| {
+            t.boxes
+                .iter()
+                .find(|b| b.dom == Some(stick_id))
+                .map(|b| b.y)
+                .unwrap()
+        };
+        assert_eq!(stick_y(&tree), 550.0, "stuck 10px above viewport bottom at rest");
+        tree.set_viewport_scroll(0.0, 1500.0);
+        assert_eq!(stick_y(&tree), 1860.0, "in flow once scrolled into view");
+    }
+
+    #[test]
+    fn record109_sticky_right_sticks() {
+        // Same, horizontal: `right: 10px` pulls a sticky box
+        // LEFT so its right edge sits 10px left of the
+        // scrollport's right edge.
+        let dom = parse_html(r#"<div class="stick">S</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .stick { position: sticky; right: 10px; width: 40px; height: 40px; margin-left: 1860px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let stick_id = find_by_class(&dom, root, "stick").unwrap();
+        let stick_x = |t: &LayoutTree| {
+            t.boxes
+                .iter()
+                .find(|b| b.dom == Some(stick_id))
+                .map(|b| b.x)
+                .unwrap()
+        };
+        assert_eq!(stick_x(&tree), 750.0, "stuck 10px left of viewport right edge at rest");
+        tree.set_viewport_scroll(1500.0, 0.0);
+        assert_eq!(stick_x(&tree), 1860.0, "in flow once scrolled into view");
+    }
+
+    #[test]
+    fn record109_sticky_bottom_in_scroll_container() {
+        // `bottom: 0` inside a scroll container sticks the box
+        // to the CONTAINER's bottom, not the viewport's.
+        let dom = parse_html(
+            r#"<div class="outer"><div class="spacer"></div><div class="stick">S</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .outer { height: 200px; overflow: auto; } \
+             .spacer { height: 300px; } .stick { position: sticky; bottom: 0px; height: 30px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let stick_id = find_by_class(&dom, root, "stick").unwrap();
+        let stick_y = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(stick_id))
+            .map(|b| b.y)
+            .unwrap();
+        assert_eq!(stick_y, 170.0, "stuck at container bottom minus height, got {stick_y}");
+    }
+
+    #[test]
+    fn record109_fixed_under_transform_scrolls_with_page() {
+        // A `fixed` box under a transformed ancestor is
+        // absolute against that ancestor: it scrolls WITH the
+        // page (a viewport-fixed box would not). Probed through
+        // hit-testing in page coordinates after a scroll.
+        let dom = parse_html(r#"<div class="outer"><div class="fixed">F</div></div>"#);
+        let sheet = Stylesheet::parse(
+            ".outer { transform: translateX(10px); } \
+             .fixed { position: fixed; top: 10px; left: 20px; width: 100px; height: 50px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let fixed_id = {
+            let root = dom.root().unwrap();
+            find_by_class(&dom, root, "fixed").unwrap()
+        };
+        // Layout x is 28 (body margin 8 + left 20); the
+        // ancestor's 10px transform rides on the paint matrix,
+        // so the visual box spans 38..138 and the hit point in
+        // page coords is 43, not 33.
+        assert_eq!(tree.hit_test(43.0, 23.0), Some(fixed_id), "hit at rest");
+        tree.set_viewport_scroll(0.0, 500.0);
+        // Page coords are scroll-independent for a box that
+        // scrolls with the page, so the same page point still
+        // hits — unlike a viewport-fixed box, whose hit region
+        // would have moved with the viewport.
+        assert_eq!(
+            tree.hit_test(43.0, 23.0),
+            Some(fixed_id),
+            "same page point still hits after scrolling — the box moved with the page"
+        );
+        assert_ne!(
+            tree.hit_test(43.0, 523.0),
+            Some(fixed_id),
+            "500px down in page coords is past the box: it scrolled away with the page"
+        );
+    }
+
+    #[test]
+    fn record109_z_index_positive_orders_siblings() {
+        let dom = parse_html(
+            r#"<div class="root"><div class="one">A</div><div class="two">B</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .root { position: relative; width: 200px; height: 200px; } \
+             .one { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: 2; } \
+             .two { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: 1; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let idx = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().position(|b| b.dom == Some(id)).unwrap()
+        };
+        let order = tree.paint_order();
+        let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
+        assert!(pos("two") < pos("one"), "z-index 1 paints before z-index 2: {order:?}");
+    }
+
+    #[test]
+    fn record109_z_index_auto_vs_zero_tree_order() {
+        // `z-index: auto` and `z-index: 0` positioned siblings
+        // paint in the same Appendix E step, so document order
+        // decides — `auto` first here because it comes first.
+        let dom = parse_html(
+            r#"<div class="root"><div class="a">A</div><div class="b">B</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .root { position: relative; width: 200px; height: 200px; } \
+             .a { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: auto; } \
+             .b { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: 0; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let idx = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().position(|b| b.dom == Some(id)).unwrap()
+        };
+        let order = tree.paint_order();
+        let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
+        assert!(pos("a") < pos("b"), "auto before 0 in document order: {order:?}");
+    }
+
+    #[test]
+    fn record109_z_index_opacity_context_contains_child() {
+        // A child's huge `z-index` cannot escape its parent's
+        // stacking context: the whole `opacity: 0.5` context
+        // (z auto, step 8 group) paints before the outside
+        // sibling with `z-index: 1` (positive group).
+        let dom = parse_html(
+            r#"<div class="root"><div class="op"><div class="kid">K</div></div><div class="sib">S</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .root { position: relative; width: 200px; height: 200px; } \
+             .op { opacity: 0.5; width: 100px; height: 100px; } \
+             .kid { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: 100; } \
+             .sib { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: 1; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let idx = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().position(|b| b.dom == Some(id)).unwrap()
+        };
+        let order = tree.paint_order();
+        let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
+        assert!(
+            pos("kid") < pos("sib"),
+            "z-index 100 inside opacity context still paints before outside z-index 1: {order:?}"
+        );
+    }
+
+    #[test]
+    fn record109_z_index_transform_context_contains_child() {
+        // Same containment for a `transform` stacking context.
+        let dom = parse_html(
+            r#"<div class="root"><div class="tf"><div class="kid">K</div></div><div class="sib">S</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .root { position: relative; width: 200px; height: 200px; } \
+             .tf { transform: translateX(0px); width: 100px; height: 100px; } \
+             .kid { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: 100; } \
+             .sib { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: 1; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let idx = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().position(|b| b.dom == Some(id)).unwrap()
+        };
+        let order = tree.paint_order();
+        let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
+        assert!(
+            pos("kid") < pos("sib"),
+            "z-index 100 inside transform context still paints before outside z-index 1: {order:?}"
+        );
+    }
+
+    #[test]
+    fn record109_z_index_negative_child_after_context_root() {
+        // A `z-index: 0` parent IS a stacking context, so it
+        // paints first (step 1 of its own context) and its
+        // negative child paints after it (step 2) — the reverse
+        // of the `z-index: auto` parent in the audit test, where
+        // the parent's box paints in step 8.
+        let dom = parse_html(
+            r#"<div class="root"><div class="neg">N</div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .root { position: relative; width: 200px; height: 200px; z-index: 0; } \
+             .neg { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: -1; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let idx = |class: &str| {
+            let id = find_by_class(&dom, root, class).unwrap();
+            tree.boxes.iter().position(|b| b.dom == Some(id)).unwrap()
+        };
+        let order = tree.paint_order();
+        let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
+        assert!(pos("root") < pos("neg"), "context root paints before its negative child: {order:?}");
+    }
+
+    #[test]
+    fn record109_overflow_scroll_offset_moves_content() {
+        // A scroll offset moves the container's CONTENT in the
+        // collected boxes: the tall child sits 60px up.
+        let dom = parse_html(r#"<div class="outer"><div class="tall">hello</div></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .outer { height: 100px; overflow: auto; } .tall { height: 250px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let outer = find_by_class(&dom, root, "outer").unwrap();
+        tree.set_scroll_offset(outer, 0.0, 60.0);
+        let tall = record98_at(&tree, &dom, root, "tall");
+        assert_eq!(tall.y, -60.0, "tall child shifted up by the scroll offset, got {}", tall.y);
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| !b.glyphs.is_empty())
+            .expect("text leaf");
+        let g0 = leaf.glyphs.iter().map(|g| g.y).fold(f32::INFINITY, f32::min);
+        assert!(g0 < 0.0, "glyphs move with the content: top glyph y {g0}");
+    }
+
+    #[test]
+    fn record109_overflow_hidden_clips_content() {
+        // `overflow: hidden` clips descendants to the container's
+        // padding box: the tall child carries that clip rect.
+        let dom = parse_html(r#"<div class="outer"><div class="tall">hello</div></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .outer { width: 200px; height: 100px; overflow: hidden; } \
+             .tall { height: 250px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let tall = record98_at(&tree, &dom, root, "tall");
+        assert_eq!(
+            tall.clip,
+            Some([0.0, 0.0, 200.0, 100.0]),
+            "tall child clipped to the container padding box, got {:?}",
+            tall.clip
+        );
+    }
+
+    #[test]
+    fn record109_overflow_nested_scroll_offsets_stack() {
+        // Nested scroll containers compose: a grandchild moves by
+        // the SUM of its ancestors' offsets.
+        let dom = parse_html(
+            r#"<div class="outer"><div class="inner"><div class="tall">hello</div></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .outer { height: 100px; overflow: auto; } \
+             .inner { height: 150px; overflow: auto; } .tall { height: 300px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let outer = find_by_class(&dom, root, "outer").unwrap();
+        let inner = find_by_class(&dom, root, "inner").unwrap();
+        tree.set_scroll_offset(outer, 0.0, 10.0);
+        tree.set_scroll_offset(inner, 0.0, 20.0);
+        let tall = record98_at(&tree, &dom, root, "tall");
+        assert_eq!(tall.y, -30.0, "grandchild shifted by 10 + 20, got {}", tall.y);
+    }
+
+    #[test]
+    fn record109_multicol_overflow_hidden_clips_columns() {
+        // A multicol container with `overflow: hidden` clips its
+        // fragmented columns to its own box: a second-column
+        // paragraph carries the container's clip.
+        let dom = parse_html(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .cols { column-count: 2; width: 400px; overflow: hidden; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = find_by_class(&dom, root, "cols").unwrap();
+        let cols_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(cols))
+            .expect("cols box");
+        let ps = find_all_by_tag(&dom, cols, "p");
+        let second_col = ps.iter().find(|p| {
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(**p))
+                .is_some_and(|b| b.x > cols_box.x + 100.0)
+        });
+        let p = second_col.expect("a paragraph lands in the second column");
+        let pb = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(*p))
+            .expect("p box");
+        // The fragment's clip is the container's clip cut to its
+        // placed band: it must COVER the fragment box (a clip
+        // that misses the box paints nothing — the old band math
+        // shifted column 2+'s clip clean off its fragment).
+        let clip = pb.clip.expect("second-column paragraph is clipped");
+        assert!(
+            clip[0] <= pb.x
+                && clip[0] + clip[2] >= pb.x + pb.width
+                && clip[1] <= pb.y
+                && clip[1] + clip[3] >= pb.y + pb.height,
+            "clip {clip:?} covers fragment box [{}, {}, {}, {}]",
+            pb.x,
+            pb.y,
+            pb.width,
+            pb.height
+        );
+        assert!(
+            clip[2] < cols_box.width,
+            "clip is cut to the column band, not the whole container: {clip:?}"
+        );
+    }
+
+    #[test]
+    fn record109_multicol_extra_columns_scroll_into_view() {
+        // The kept extra-column fragments from the test above
+        // really do scroll into view: scrolling the container
+        // right by one column puts the third column's paragraph
+        // inside the container's clip.
+        let dom = parse_html(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p><p>five</p><p>six</p><p>seven</p><p>eight</p><p>nine</p><p>ten</p><p>eleven</p><p>twelve</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .cols { column-count: 2; height: 60px; overflow: auto; width: 400px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = find_by_class(&dom, root, "cols").unwrap();
+        tree.set_scroll_offset(cols, 208.0, 0.0);
+        let ps = find_all_by_tag(&dom, cols, "p");
+        let four = ps[3];
+        let fb = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(four))
+            .expect("fourth paragraph box");
+        assert_eq!(fb.x, 208.0, "third column scrolled into view, got {}", fb.x);
+        let clip = fb.clip.expect("fourth paragraph is clipped");
+        assert!(
+            clip[0] <= fb.x
+                && clip[0] + clip[2] >= fb.x + fb.width
+                && clip[1] <= fb.y
+                && clip[1] + clip[3] >= fb.y + fb.height,
+            "clip {clip:?} covers the scrolled-in fragment [{}, {}, {}, {}]",
+            fb.x,
+            fb.y,
+            fb.width,
+            fb.height
+        );
+    }
+
+    #[test]
+    fn record109_multicol_rule_shorthand_stored() {
+        // `column-rule: 2px solid red` lands on the computed
+        // style (width / style / color) and serializes back —
+        // the rule is stored this round; painting it is a
+        // paint-round job.
+        let dom = parse_html(r#"<div class="cols"><p>one</p></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 2px solid red; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = record98_at(&tree, &dom, root, "cols");
+        assert_eq!(cols.style.column_rule_width, CssLength::Px(2.0));
+        assert_eq!(cols.style.column_rule_style, BorderStyle::Solid);
+        assert_eq!(cols.style.column_rule_color, Some((255, 0, 0, 1.0)));
+        let pairs = cols.style.to_pairs();
+        assert!(
+            pairs.iter().any(|(k, v)| k == "column-rule" && v == "2px solid #ff0000"),
+            "column-rule serializes: {pairs:?}"
+        );
+    }
+
+    #[test]
+    fn record109_multicol_rule_longhands_and_initial() {
+        // Longhands compose, and the initial is `medium none
+        // currentcolor` (no rule serializes when the style is
+        // `none`).
+        let dom = parse_html(r#"<div class="cols"><p>one</p></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .cols { column-count: 2; column-rule-width: thick; column-rule-style: dashed; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = record98_at(&tree, &dom, root, "cols");
+        assert_eq!(cols.style.column_rule_width, CssLength::Px(5.0));
+        assert_eq!(cols.style.column_rule_style, BorderStyle::Dashed);
+        assert_eq!(cols.style.column_rule_color, None);
+        let plain =
+            LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+        let plain_cols = record98_at(&plain, &dom, root, "cols");
+        assert_eq!(plain_cols.style.column_rule_style, BorderStyle::None);
+        assert_eq!(plain_cols.style.column_rule_width, CssLength::Px(3.0));
+        assert!(
+            !plain_cols.style.to_pairs().iter().any(|(k, _)| k == "column-rule"),
+            "no rule serializes at the initial"
+        );
+    }
+
+    #[test]
+    fn record109_point_to_boundary_mid_word() {
+        // A point on the middle of the `w` in "Hello world"
+        // resolves to the paragraph's text node at UTF-16 offset
+        // 7 (after the `w`); before the first glyph is 0, past
+        // the last glyph is the end of the text.
+        let dom = parse_html(r#"<p>Hello world</p>"#);
+        let sheet = Stylesheet::parse("body { margin: 0; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let p = find_all_by_tag(&dom, root, "p")[0];
+        let node = dom
+            .children(p)
+            .iter()
+            .copied()
+            .find(|&c| dom.text(c).is_some())
+            .expect("paragraph text node");
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| !b.glyphs.is_empty())
+            .expect("text leaf");
+        let mut glyphs = leaf.glyphs.clone();
+        glyphs.sort_by(|a, b| {
+            (a.line_top, a.x)
+                .partial_cmp(&(b.line_top, b.x))
+                .unwrap_or(Ordering::Equal)
+        });
+        let w = glyphs
+            .iter()
+            .find(|g| g.byte_offset == 6)
+            .expect("glyph for 'w'");
+        let mid = (w.x + w.advance * 0.5, w.line_top + 1.0);
+        assert_eq!(
+            tree.point_to_boundary(mid.0, mid.1),
+            Some((node, 7)),
+            "midpoint of 'w' is after it"
+        );
+        let first = glyphs.first().unwrap();
+        assert_eq!(
+            tree.point_to_boundary(first.x - 1.0, first.line_top + 1.0),
+            Some((node, 0)),
+            "before the first glyph is offset 0"
+        );
+        let last = glyphs.last().unwrap();
+        assert_eq!(
+            tree.point_to_boundary(
+                last.x + last.advance + 5.0,
+                last.line_top + 1.0
+            ),
+            Some((node, 11)),
+            "past the last glyph is the end of the text"
+        );
+    }
+
+    #[test]
+    fn record109_point_to_boundary_span_text_node() {
+        // A point on text inside an inline `<span>` resolves to
+        // THAT text node (the child of the span), not the
+        // paragraph's direct text — spans carry their own node.
+        let dom = parse_html(r#"<p>base <span class="s">sub</span> end</p>"#);
+        let sheet = Stylesheet::parse("body { margin: 0; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let span = find_by_class(&dom, root, "s").unwrap();
+        let node = dom
+            .children(span)
+            .iter()
+            .copied()
+            .find(|&c| dom.text(c).is_some())
+            .expect("span text node");
+        let leaf = tree
+            .boxes
+            .iter()
+            .find(|b| !b.glyphs.is_empty())
+            .expect("text leaf");
+        // Spans: "base " (bytes 0..5), "sub" (5..8), " end"
+        // (8..12): byte 6 is the `u` in "sub".
+        let g = leaf
+            .glyphs
+            .iter()
+            .find(|g| g.byte_offset == 6)
+            .expect("glyph for 'u' in sub");
+        assert_eq!(
+            tree.point_to_boundary(g.x + g.advance * 0.5, g.line_top + 1.0),
+            Some((node, 2)),
+            "midpoint of 'u' is offset 2 into the span's text node"
+        );
+    }
+
+    #[test]
+    fn record109_selection_boundaries_across_paragraphs() {
+        // Anchor in the first paragraph, focus in the second:
+        // the two boundaries sit on different text nodes.
+        let dom = parse_html(r#"<p>Hello world</p><p>Second paragraph</p>"#);
+        let sheet = Stylesheet::parse("body { margin: 0; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let ps = find_all_by_tag(&dom, root, "p");
+        let node_of = |p: DomId| {
+            dom.children(p)
+                .iter()
+                .copied()
+                .find(|&c| dom.text(c).is_some())
+                .expect("text node")
+        };
+        let (n1, n2) = (node_of(ps[0]), node_of(ps[1]));
+        let mut leaves: Vec<&LayoutBox> =
+            tree.boxes.iter().filter(|b| !b.glyphs.is_empty()).collect();
+        leaves.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        assert!(leaves.len() >= 2, "two text leaves");
+        let mid_of = |leaf: &LayoutBox, byte: usize| {
+            let g = leaf
+                .glyphs
+                .iter()
+                .find(|g| g.byte_offset == byte)
+                .expect("glyph at byte");
+            (g.x + g.advance * 0.5, g.line_top + 1.0)
+        };
+        let a = mid_of(leaves[0], 2);
+        let b = mid_of(leaves[1], 3);
+        let (anchor, focus) = tree.selection_boundaries(a, b).expect("both ends resolve");
+        assert_eq!(anchor, (n1, 3), "anchor after 'Hel'");
+        assert_eq!(focus, (n2, 4), "focus after 'Seco'");
+    }
+
+    #[test]
+    fn record109_multicol_author_height_overflow_extra_columns() {
+        // A multicol container with an author height and more
+        // content than N columns hold overflows into extra
+        // columns to the RIGHT — so it scrolls horizontally.
+        // Twelve paragraphs: two 60px columns hold ~six, the
+        // rest spill right.
+        let dom = parse_html(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p><p>five</p><p>six</p><p>seven</p><p>eight</p><p>nine</p><p>ten</p><p>eleven</p><p>twelve</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .cols { column-count: 2; height: 60px; overflow: auto; width: 400px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = find_by_class(&dom, root, "cols").unwrap();
+        let size = tree.scrollable_size(cols).expect("cols is a scroll container");
+        assert!(
+            size.0 > 0.0,
+            "extra columns overflow horizontally: scrollable size {size:?}"
         );
     }
 

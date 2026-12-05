@@ -991,6 +991,39 @@ impl TabJs {
         self.activation.borrow_mut().note_gesture();
     }
 
+    /// Sync the JS `Selection` with a finished drag selection
+    /// (Record 109 resume): resolve the drag's anchor/focus page
+    /// points to DOM boundaries through the host's layout actor
+    /// and install them as the document selection, so
+    /// `window.getSelection().toString()` reads what the
+    /// highlight paints. Live drags update the paint only — this
+    /// runs on pointer-up, once per drag. Returns false when the
+    /// points resolve to no selection (or there is no host), in
+    /// which case the JS selection is left untouched.
+    pub fn set_selection_from_points(
+        &mut self,
+        anchor: (f32, f32),
+        focus: (f32, f32),
+    ) -> bool {
+        let Some(host) = self.host.clone() else {
+            return false;
+        };
+        let Some((a, b)) = host.borrow_mut().selection_boundaries(
+            (anchor.0 as f64, anchor.1 as f64),
+            (focus.0 as f64, focus.1 as f64),
+        ) else {
+            return false;
+        };
+        crate::bindings::range::set_selection_from_boundaries(&self.bindings, a, b)
+    }
+
+    /// Clear the JS `Selection` (Record 109 resume): a plain
+    /// click, or a press on empty page, drops the drag selection
+    /// — the paint selection and the JS selection clear together.
+    pub fn clear_selection(&mut self) {
+        crate::bindings::range::clear_selection(&self.bindings);
+    }
+
     /// Record a viewport resize (CSS px): the worker calls this
     /// from its resize path, and `window.matchMedia` /
     /// `innerWidth` / `innerHeight` read the value on the next

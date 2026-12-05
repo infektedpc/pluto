@@ -37,18 +37,19 @@
 //!   union of the border boxes of the nodes in the range (the
 //!   record-102 `geometry()` path), not per-line-box rects —
 //!   Pluto's layout actor has no line-box query yet.
-//! * The drag-select highlight (record 85) is **not** wired
-//!   into this Selection: the paint path stores anchor/focus
-//!   page points on the retained layout tree, and resolving
-//!   those points back to `(text node, char offset)` needs two
-//!   things the layout actor does not store yet — a text-node
-//!   `DomKey` per `TextSpan` (spans carry the inline-owner
-//!   element, `None` for direct text) and a glyph→char-index
-//!   map per shaped leaf (`ShapedGlyph` has no char index).
-//!   So `window.getSelection()` reflects JS-driven selections
-//!   this round; a page reading it after a user drag sees an
-//!   empty selection. The follow-up is a layout-side
-//!   point→boundary query plus a `DomHost` method to call it.
+//! * The drag-select highlight (record 85) IS wired into this
+//!   Selection since record 109 (resume): the layout actor maps
+//!   the drag's anchor/focus points to `(text node, UTF-16
+//!   offset)` boundaries (`LayoutTree::selection_boundaries`,
+//!   reached through `DomHost::selection_boundaries`), the tab
+//!   installs them on pointer-up
+//!   (`TabJs::set_selection_from_points`), and
+//!   `window.getSelection()` reads what the highlight paints.
+//!   Live drags update the paint only — the JS selection syncs
+//!   on release. Offsets are into the span's processed text, so
+//!   a collapsed-whitespace run or a `text-transform` can drift
+//!   the offset from the DOM text (see
+//!   `LayoutTree::point_to_boundary`).
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -1296,6 +1297,52 @@ fn sync_anchor_focus_from_primary(bindings: &Rc<RefCell<BindingState>>) {
     let mut s = bindings.borrow_mut();
     s.selection.anchor = anchor;
     s.selection.focus = focus;
+}
+
+/// Set the document selection from a drag's anchor/focus
+/// boundaries (Record 109 resume): the Rust-side half of the
+/// drag-select → Selection wiring. The points were resolved to
+/// boundaries by the layout actor
+/// (`LayoutTree::selection_boundaries`, reached through
+/// `DomHost::selection_boundaries`); this validates them
+/// against the live DOM — a boundary whose node was removed
+/// since layout is rejected — and installs them exactly like
+/// `Selection.setBaseAndExtent` does (anchor/focus kept as
+/// given, primary range normalised, extras cleared). Returns
+/// false when a boundary is invalid or there is no host, in
+/// which case the selection is left untouched.
+pub fn set_selection_from_boundaries(
+    bindings: &Rc<RefCell<BindingState>>,
+    anchor: Boundary,
+    focus: Boundary,
+) -> bool {
+    let Ok(host) = host_of(bindings) else {
+        return false;
+    };
+    if validate_boundary(&host, anchor.0, anchor.1).is_err()
+        || validate_boundary(&host, focus.0, focus.1).is_err()
+    {
+        return false;
+    }
+    {
+        let mut s = bindings.borrow_mut();
+        s.selection.anchor = Some(anchor);
+        s.selection.focus = Some(focus);
+        s.selection.extra.clear();
+    }
+    sync_primary(&host, bindings, anchor, focus);
+    true
+}
+
+/// Clear the document selection (Record 109 resume): a plain
+/// click, or a press on empty page, drops the drag selection —
+/// the paint selection and the JS selection clear together.
+pub fn clear_selection(bindings: &Rc<RefCell<BindingState>>) {
+    let mut s = bindings.borrow_mut();
+    s.selection.primary = None;
+    s.selection.extra.clear();
+    s.selection.anchor = None;
+    s.selection.focus = None;
 }
 
 /// Install the `Selection.prototype` methods (DOM §4.3).

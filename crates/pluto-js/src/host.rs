@@ -398,6 +398,22 @@ pub trait DomHost {
     /// scroll ignores it.
     fn request_viewport_scroll(&mut self, _x: f64, _y: f64) {}
 
+    /// Resolve a drag selection's anchor/focus page points to DOM
+    /// boundaries (Record 109 resume): the layout actor maps each
+    /// point to a `(text node, UTF-16 offset)` pair
+    /// (`LayoutTree::selection_boundaries`). The production host
+    /// asks the layout actor (same forced-flush contract as
+    /// `geometry` — a dirty DOM flushes first, so the boundaries
+    /// come from the current layout); other hosts report `None`.
+    /// `None` when either end resolves to no boundary.
+    fn selection_boundaries(
+        &mut self,
+        _anchor: (f64, f64),
+        _focus: (f64, f64),
+    ) -> Option<((DomKey, u32), (DomKey, u32))> {
+        None
+    }
+
     // --- Wave-2a extensions (additive; defaults report "not present") ---
 
     /// The `Document` node itself (the root of the arena), if any.

@@ -4681,6 +4681,35 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                     .declarations
                     .push(decl(prop, Value::Raw(raw.to_string()), important)),
             },
+            // Record 109 resume: `column-rule` is a border in
+            // disguise — same `<width> <style> <color>` grammar
+            // as `border`, so it reuses the border parsers (the
+            // layout round stores it on the computed style;
+            // painting the rule is a paint-round job).
+            "column-rule" => match parse_border(raw) {
+                Some(v) => rule.declarations.push(decl(prop, v, important)),
+                None => rule
+                    .declarations
+                    .push(decl(prop, Value::Raw(raw.to_string()), important)),
+            },
+            "column-rule-width" => match parse_border_width(raw) {
+                Some(v) => rule.declarations.push(decl(prop, v, important)),
+                None => rule
+                    .declarations
+                    .push(decl(prop, Value::Raw(raw.to_string()), important)),
+            },
+            "column-rule-style" => match parse_border_style(raw) {
+                Some(v) => rule.declarations.push(decl(prop, v, important)),
+                None => rule
+                    .declarations
+                    .push(decl(prop, Value::Raw(raw.to_string()), important)),
+            },
+            "column-rule-color" => match parse_border_color(raw) {
+                Some(v) => rule.declarations.push(decl(prop, v, important)),
+                None => rule
+                    .declarations
+                    .push(decl(prop, Value::Raw(raw.to_string()), important)),
+            },
             "border-top" | "border-right" | "border-bottom" | "border-left" => {
                 let side = match prop.as_str() {
                     "border-top" => 0,

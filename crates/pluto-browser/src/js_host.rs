@@ -1906,6 +1906,58 @@ impl DomHost for BrowserDomHost {
         rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()
     }
 
+    /// Resolve a drag selection's anchor/focus page points to DOM
+    /// boundaries (Record 109 resume): the same forced-flush
+    /// contract as [`DomHost::geometry`] — a dirty DOM flushes
+    /// first (a `FlushGeometry` on the document node; only the
+    /// flush side effect is used, the geometry reply is dropped),
+    /// then the actor answers from its retained tree. The tab
+    /// installs the result as the JS `Selection` on pointer-up.
+    fn selection_boundaries(
+        &mut self,
+        anchor: (f64, f64),
+        focus: (f64, f64),
+    ) -> Option<((DomKey, u32), (DomKey, u32))> {
+        if self.dom_is_dirty() {
+            self.forced_flushes += 1;
+            if let Ok(mut counters) = perf::global().lock() {
+                counters.forced_flushes += 1;
+            }
+            let doc_id = self.document_node()?;
+            let (flush_tx, flush_rx) = mpsc::channel();
+            if self
+                .layout_tx
+                .send(LayoutJob::FlushGeometry {
+                    document: Box::new(self.current_document()),
+                    viewport: self.viewport,
+                    state: self.element_state.clone(),
+                    id: doc_id,
+                    reply: flush_tx,
+                })
+                .is_err()
+            {
+                return None;
+            }
+            // Wait for the flush to land (the reply itself is
+            // dropped — the boundaries come from the fresh
+            // retained tree below).
+            let _ = flush_rx.recv_timeout(GEOMETRY_TIMEOUT);
+        }
+        let (tx, rx) = mpsc::channel();
+        if self
+            .layout_tx
+            .send(LayoutJob::SelectionBoundaries {
+                anchor: (anchor.0 as f32, anchor.1 as f32),
+                focus: (focus.0 as f32, focus.1 as f32),
+                reply: tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()
+    }
+
     /// Full CSSOM layout metrics (record 102): the same forced-flush
     /// contract as [`DomHost::geometry`], answered by the layout
     /// actor's retained tree (`LayoutTree::box_metrics`). A scroll
@@ -3175,6 +3227,13 @@ impl DomHost for SharedHost {
     }
     fn geometry(&mut self, key: DomKey) -> Option<Geometry> {
         self.0.lock().unwrap().geometry(key)
+    }
+    fn selection_boundaries(
+        &mut self,
+        anchor: (f64, f64),
+        focus: (f64, f64),
+    ) -> Option<((DomKey, u32), (DomKey, u32))> {
+        self.0.lock().unwrap().selection_boundaries(anchor, focus)
     }
     fn box_metrics(&mut self, key: DomKey) -> Option<BoxMetrics> {
         self.0.lock().unwrap().box_metrics(key)

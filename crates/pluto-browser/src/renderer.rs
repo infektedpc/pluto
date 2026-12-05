@@ -451,6 +451,11 @@ type CollectedDisplayList = (Arc<DisplayList>, Vec<(ResourceId, Resource)>);
 /// scroll re-collect changed anything.
 type ScrolledDisplayList = (Arc<DisplayList>, bool, Vec<(ResourceId, Resource)>);
 
+/// A drag selection's resolved boundaries: `(text node, UTF-16
+/// offset)` per end, in point order — `None` when either end
+/// resolves to no boundary (Record 109 resume).
+type SelectionBoundaries = Option<((NodeId, u32), (NodeId, u32))>;
+
 /// Wave 2b adds the geometry jobs (`Geometry` / `FlushGeometry`):
 /// the JS host's forced synchronous layout flush (the only
 /// sanctioned synchronous cross-thread call in the design) and the
@@ -657,6 +662,18 @@ pub(crate) enum LayoutJob {
     Geometry {
         id: NodeId,
         reply: std::sync::mpsc::Sender<Option<pluto_js::Geometry>>,
+    },
+    /// A drag selection's anchor/focus page points resolved to DOM
+    /// boundaries (Record 109 resume): `(text node, UTF-16
+    /// offset)` per end, in point order, from the actor's retained
+    /// tree (`LayoutTree::selection_boundaries`). `None` when the
+    /// actor holds no tree, or either end resolves to no boundary.
+    /// The caller flushes first when the DOM is dirty (a
+    /// `FlushGeometry` on the document node), like `geometry`.
+    SelectionBoundaries {
+        anchor: (f32, f32),
+        focus: (f32, f32),
+        reply: std::sync::mpsc::Sender<SelectionBoundaries>,
     },
     /// Geometry of one node from the actor's retained tree, with NO
     /// flush — same answer as `Geometry`, but a oneshot reply so
@@ -1433,6 +1450,15 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
             LayoutJob::Geometry { id, reply } => {
                 let geometry = tree.as_ref().and_then(|tree| geometry_of(tree, id));
                 let _ = reply.send(geometry);
+            }
+            LayoutJob::SelectionBoundaries {
+                anchor,
+                focus,
+                reply,
+            } => {
+                let boundaries =
+                    tree.as_ref().and_then(|tree| tree.selection_boundaries(anchor, focus));
+                let _ = reply.send(boundaries);
             }
             LayoutJob::BoxMetrics { id, reply } => {
                 let metrics = tree.as_ref().and_then(|tree| {
@@ -7722,6 +7748,9 @@ async fn handle_pointer_down(
         // it alone (a right-click must not drop the selection).
         if button == Some(0) {
             set_text_selection(state, events, None).await;
+            if let Some(js) = state.tab_js.as_mut() {
+                js.clear_selection();
+            }
         }
         return;
     };
@@ -7767,6 +7796,14 @@ async fn handle_pointer_down(
             None
         };
         set_text_selection(state, events, selection).await;
+        // Record 109 resume: a press that starts no drag clears
+        // the JS selection with the paint selection (a press on
+        // non-text, or inside a form control, drops the old one).
+        if selection.is_none()
+            && let Some(js) = state.tab_js.as_mut()
+        {
+            js.clear_selection();
+        }
     }
 }
 
@@ -7797,10 +7834,19 @@ async fn handle_pointer_up(
     // selection and clicks as before.
     if let Some(selection) = state.text_selection {
         if selection.anchor != selection.focus {
+            // Record 109 resume: the drag is done — sync the JS
+            // Selection with what the highlight paints, so
+            // `getSelection().toString()` reads the dragged text.
+            if let Some(js) = state.tab_js.as_mut() {
+                js.set_selection_from_points(selection.anchor, selection.focus);
+            }
             state.pointer_down_target.take();
             return;
         }
         set_text_selection(state, events, None).await;
+        if let Some(js) = state.tab_js.as_mut() {
+            js.clear_selection();
+        }
     }
     let Some(down) = state.pointer_down_target.take() else {
         return;
@@ -13844,6 +13890,86 @@ mod tests {
         assert!(
             state.frame_times().p50(FramePhase::Collect).is_some(),
             "the scroll's collect phase was attributed"
+        );
+    }
+
+    /// Record 109 resume: a drag-select wires into the JS
+    /// `Selection` — dragging across the paragraph's text makes
+    /// `getSelection().toString()` read the dragged text, and a
+    /// plain click after it clears the selection again. The full
+    /// path, through a live layout actor: pointer handlers →
+    /// layout point→boundary query → `TabJs::
+    /// set_selection_from_points`.
+    #[tokio::test]
+    async fn record109_drag_select_wires_into_js_selection() {
+        let _home = worker_home();
+        let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        std::thread::Builder::new()
+            .name("pluto-layout".to_string())
+            .spawn(move || layout_thread(layout_rx))
+            .expect("layout actor thread spawns");
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+        );
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        let doc = page::parse_document(
+            "<!doctype html><html><head><style>body { margin: 0; } p { margin: 0; }</style></head><body><p>Hello world, this is a test.</p></body></html>",
+        );
+        // The test lays out directly instead of navigating, so the
+        // host never learned the document from the parser: point
+        // its live Dom (and sheet) at this document, or the
+        // restyle-triggered rebuilds during the drag re-lay out an
+        // empty Dom and the glyphs vanish mid-drag.
+        state.host.lock().unwrap().set_dom(std::sync::Arc::new(
+            std::sync::Mutex::new(doc.dom().clone()),
+        ));
+        state.host.lock().unwrap().set_document(&doc);
+        let submitted = layout_and_submit(
+            &mut state,
+            &events_tx,
+            Some(doc),
+            false,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert!(submitted, "the document lays out and submits");
+        // The realm + host must exist before the drag, so the
+        // pointer-up sync has a Selection to write into.
+        state.tab_js();
+        // Drag across the whole line: the text starts at (0, 0),
+        // one 16px line, ~230px wide — (2, 10) is on the `H`,
+        // (790, 10) is past the final `.`, so the focus clamps
+        // to the end of the text.
+        handle_pointer_down(&mut state, &events_tx, 2.0, 10.0, Some(0)).await;
+        handle_pointer_move(&mut state, &events_tx, 790.0, 10.0, 1).await;
+        handle_pointer_up(&mut state, &events_tx, 790.0, 10.0, Some(0)).await;
+        assert!(
+            state.text_selection.is_some_and(|s| s.anchor != s.focus),
+            "the paint selection survives the drag"
+        );
+        let selected = state
+            .tab_js()
+            .eval_to_string("getSelection().toString()")
+            .expect("getSelection() evaluates");
+        assert_eq!(
+            selected, "Hello world, this is a test.",
+            "JS selection reads the dragged text, got {selected:?}"
+        );
+        // A plain click collapses and clears both selections.
+        handle_pointer_down(&mut state, &events_tx, 2.0, 10.0, Some(0)).await;
+        handle_pointer_up(&mut state, &events_tx, 2.0, 10.0, Some(0)).await;
+        let cleared = state
+            .tab_js()
+            .eval_to_string("getSelection().toString()")
+            .expect("getSelection() evaluates after the click");
+        assert_eq!(
+            cleared, "",
+            "a plain click clears the JS selection, got {cleared:?}"
         );
     }
 
