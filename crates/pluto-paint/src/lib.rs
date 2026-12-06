@@ -5327,6 +5327,62 @@ mod tests {
     }
 
     #[test]
+    fn record121_column_rule_overflow_columns_paint() {
+        // Ten paragraphs in a 2-column, 60px-high container
+        // fragment into 6 columns (record 121 geometry), so
+        // five 2px solid red rules paint — one in each gap,
+        // including the four overflow gaps past the declared
+        // count. Columns 192 wide, gap 16: gap centres at
+        // x=200, 408, 616, 824, 1032 → fills at x=199, 407,
+        // 615, 823, 1031, spanning the 60px column height.
+        let list = multicol_list(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p><p>five</p><p>six</p><p>seven</p><p>eight</p><p>nine</p><p>ten</p></div>"#,
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 2px solid red; height: 60px; overflow: auto; width: 400px; }",
+        );
+        let rules = rule_fills(&list, 2.0);
+        assert_eq!(rules.len(), 5, "five rules: {rules:?}");
+        let mut xs: Vec<f32> = rules
+            .iter()
+            .map(|i| match i {
+                DisplayItem::FillRect { x, .. } => *x,
+                _ => unreachable!(),
+            })
+            .collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(xs, vec![199.0, 407.0, 615.0, 823.0, 1031.0]);
+        for item in &rules {
+            match item {
+                DisplayItem::FillRect {
+                    y,
+                    width,
+                    height,
+                    color,
+                    ..
+                } => {
+                    assert_eq!((*y, *width, *height), (0.0, 2.0, 60.0));
+                    assert_eq!(*color, [1.0, 0.0, 0.0, 1.0]);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn record121_column_rule_groove_overflow_paints_nothing() {
+        // Groove still paints nothing on overflow columns —
+        // the record-112 decision holds past the declared
+        // count: no fake solid bar in the overflow gaps.
+        let list = multicol_list(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p><p>five</p><p>six</p><p>seven</p><p>eight</p><p>nine</p><p>ten</p></div>"#,
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 4px groove red; height: 60px; overflow: auto; width: 400px; }",
+        );
+        assert!(
+            rule_fills(&list, 4.0).is_empty(),
+            "groove paints nothing, overflow columns included"
+        );
+    }
+
+    #[test]
     fn record112_column_rule_currentcolor_and_thick() {
         // No rule color → currentColor (the element's blue);
         // `thick` width → 5px, centred at x=400 → x=397.5.

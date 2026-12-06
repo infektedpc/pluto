@@ -4586,6 +4586,22 @@ impl LayoutTree {
     /// the gap: `content_x + (k + 1) * col_width + k * gap +
     /// gap / 2`. `column_height` is the balanced (or authored)
     /// column content height — the rules span exactly that.
+    /// (Record 121) The count is the columns the content
+    /// actually fragments into, not just the declared count:
+    /// content that overflows an authored column height spills
+    /// into extra columns to the right, and those get rules too.
+    /// The used count is read off the fragmented boxes — a
+    /// fragment's x is its flow x shifted by `k * (col_width +
+    /// gap)`, so the band index follows from its x-range (the
+    /// max of the left-edge and right-edge bands covers a
+    /// negative margin, which undercounts the left edge, and a
+    /// zero-width box, which undercounts the right edge; the
+    /// 0.01 dust allowance matches `multicol_q`). Boxes the
+    /// fragmentation skips (viewport-fixed, absolutely/fixed
+    /// positioned) are skipped here too. A fitting container
+    /// fragments into at most the declared count, so this is
+    /// byte-identical to the declared count when nothing
+    /// overflows.
     pub fn column_rule_geometry(&self, taffy: TaffyId) -> Option<ColumnRuleGeometry> {
         let spec = self.multicol_specs.get(&taffy)?;
         if spec.count < 2 || spec.balanced_height <= 0.0 {
@@ -4597,11 +4613,40 @@ impl LayoutTree {
             .dom
             .and_then(|d| self.scroll_offsets.get(&d).copied())
             .unwrap_or((0.0, 0.0));
+        let content_x = cx - sx;
+        let dx = spec.col_width + spec.gap;
+        let mut count = spec.count;
+        if dx > 0.0 {
+            let subtree = self.multicol_subtree(taffy);
+            for b in &self.boxes {
+                if b.taffy == taffy || !subtree.contains(&b.taffy) {
+                    continue;
+                }
+                if b.is_viewport_fixed {
+                    continue;
+                }
+                let meta = self.meta.get(&b.taffy);
+                if matches!(
+                    meta.map(|m| m.style.position),
+                    Some(PositionKind::Absolute | PositionKind::Fixed)
+                ) {
+                    continue;
+                }
+                let k_left = ((b.x - content_x + 0.01) / dx).floor() as i32;
+                // No dust allowance on the right edge: with a
+                // zero gap a box filling its column ends exactly
+                // on `k + 1`, and any allowance would push the
+                // ceiling up a whole column.
+                let k_right = ((b.x + b.width - content_x) / dx).ceil() as i32 - 1;
+                let k = k_left.max(k_right).max(0);
+                count = count.max((k + 1) as u16);
+            }
+        }
         Some(ColumnRuleGeometry {
-            count: spec.count,
+            count,
             col_width: spec.col_width,
             gap: spec.gap,
-            content_x: cx - sx,
+            content_x,
             content_top: cy - sy,
             column_height: spec.balanced_height,
         })
@@ -25121,6 +25166,71 @@ mod tests {
         assert_eq!((geom.content_x, geom.content_top), (-208.0, 0.0));
         assert_eq!(geom.column_height, 60.0);
         assert_eq!(geom.col_width, 192.0);
+    }
+
+    #[test]
+    fn record121_column_rule_geometry_counts_overflow_columns() {
+        // Ten paragraphs in a 2-column, 60px-high container
+        // fragment into 6 columns (2 declared + 4 overflow):
+        // the geometry count is the columns the content
+        // actually reaches, so the rules cover the overflow
+        // gaps too. Width 400 → columns 192 wide, gap 16.
+        let dom = parse_html(
+            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p><p>five</p><p>six</p><p>seven</p><p>eight</p><p>nine</p><p>ten</p></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 2px solid red; height: 60px; overflow: auto; width: 400px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols_box = record98_at(&tree, &dom, root, "cols");
+        let geom = tree
+            .column_rule_geometry(cols_box.taffy)
+            .expect("multicol container has rule geometry");
+        assert_eq!(geom.count, 6, "2 declared + 4 overflow columns");
+        assert_eq!(geom.col_width, 192.0);
+        assert_eq!(geom.gap, 16.0);
+        assert_eq!((geom.content_x, geom.content_top), (0.0, 0.0));
+        assert_eq!(geom.column_height, 60.0);
+        // The fragments really occupy all six bands: the
+        // leftmost text leaf in each band sits at k * 208.
+        let mut xs: Vec<f32> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.text.is_some())
+            .map(|b| b.x)
+            .collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        xs.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+        assert_eq!(
+            xs,
+            vec![0.0, 208.0, 416.0, 624.0, 832.0, 1040.0],
+            "one text band per column"
+        );
+    }
+
+    #[test]
+    fn record121_column_rule_geometry_fitting_container_unchanged() {
+        // Content that fits in the declared columns keeps the
+        // declared count: one short line in 2 columns of
+        // 200px is a single-column flow, and the geometry
+        // still reports 2 — the record-121 count is a floor
+        // of the declared count, never below it.
+        let dom = parse_html(r#"<div class="cols">one</div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .cols { column-count: 2; column-rule: 2px solid red; height: 200px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let cols = record98_at(&tree, &dom, root, "cols");
+        let geom = tree
+            .column_rule_geometry(cols.taffy)
+            .expect("multicol container has rule geometry");
+        assert_eq!(geom.count, 2);
+        assert_eq!(geom.col_width, 392.0);
+        assert_eq!(geom.column_height, 200.0);
     }
 
     #[test]
