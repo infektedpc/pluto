@@ -447,6 +447,37 @@ impl Tab {
         tab
     }
 
+    /// A frozen tab restored at startup (record 120,
+    /// session-restore): the tab from a saved `FrozenTabState` —
+    /// frozen, fill fully up, title/URL/scroll/history from disk,
+    /// and no pending navigation (the renderer stays idle until
+    /// the tab is unfrozen, exactly like a tab frozen
+    /// mid-session). `state.tab_id` must already be the tab's
+    /// id — the caller reassigns it when the saved id collides
+    /// with a live tab.
+    fn new_frozen(id: u64, state: frozen::FrozenTabState) -> Self {
+        let mut tab = Self::new(id, state.url.clone());
+        tab.title = state.title.clone();
+        tab.url_input = state.url.clone();
+        tab.active_url = state.url.clone();
+        tab.status = "Tab frozen — press Ctrl+Shift+F to unfreeze".to_string();
+        tab.pending_url = None;
+        tab.history = state
+            .history
+            .iter()
+            .map(|entry| HistoryEntry {
+                url: entry.url.clone(),
+                state_json: None,
+                scroll: entry.scroll,
+            })
+            .collect();
+        tab.history_index = tab.history.len().saturating_sub(1);
+        tab.frozen = true;
+        tab.freeze_progress = 1.0;
+        tab.frozen_state = Some(state);
+        tab
+    }
+
     /// Whether this tab is the Settings page tab.
     fn is_settings(&self) -> bool {
         self.kind == TabKind::Settings
@@ -1577,6 +1608,65 @@ impl PlutoBrowser {
             self.unfreeze_tab(index);
         } else {
             self.freeze_tab(index);
+        }
+    }
+
+    /// Re-open the frozen tabs saved on disk (record 120,
+    /// session-restore): called once at startup, after the
+    /// homepage tab exists. Each saved tab comes back frozen —
+    /// fill fully up, ❄ title, no navigation — until the user
+    /// unfreezes it through the existing path. The saved order
+    /// (by saved tab id) is the strip order. A saved id that
+    /// collides with a live tab (the frozen homepage tab, id 0)
+    /// is reassigned a fresh id and its file moves with it
+    /// (save-then-delete, so a failed save never loses the
+    /// state); ids with no collision keep their file untouched.
+    /// Corrupt files were already skipped by `load_all`.
+    fn restore_frozen_tabs(&mut self) {
+        let Some(dir) = frozen::frozen_dir() else {
+            return;
+        };
+        let saved = frozen::load_all(&dir);
+        if saved.is_empty() {
+            return;
+        }
+        // Every id that already has a file on disk: a fresh id
+        // must avoid them, or a moved file would overwrite a
+        // state that has not been restored yet.
+        let mut taken: std::collections::HashSet<u64> =
+            saved.iter().map(|state| state.tab_id).collect();
+        for tab in &self.tabs {
+            taken.insert(tab.id);
+        }
+        let mut restored = 0;
+        for mut state in saved {
+            let old_id = state.tab_id;
+            let mut new_id = old_id;
+            if self.tabs.iter().any(|tab| tab.id == old_id) {
+                // Collides with a live tab: pick a fresh id
+                // outside every taken one.
+                while taken.contains(&self.next_tab_id) {
+                    self.next_tab_id = self.next_tab_id.saturating_add(1);
+                }
+                new_id = self.next_tab_id;
+                self.next_tab_id = self.next_tab_id.saturating_add(1);
+                state.tab_id = new_id;
+                match frozen::save(&dir, &state) {
+                    Ok(()) => frozen::delete(&dir, old_id),
+                    Err(e) => eprintln!(
+                        "[pluto] restoring frozen tab {old_id}: could not re-save state under id {new_id} ({e}); the old file stays"
+                    ),
+                }
+            }
+            taken.insert(new_id);
+            if new_id >= self.next_tab_id {
+                self.next_tab_id = new_id.saturating_add(1);
+            }
+            self.tabs.push(Tab::new_frozen(new_id, state));
+            restored += 1;
+        }
+        if restored > 0 {
+            eprintln!("[pluto] restored {restored} frozen tab(s) from the last session");
         }
     }
 
@@ -5531,7 +5621,7 @@ impl Application for PlutoBrowser {
         // restored entries have no state and no scroll.
         first_tab.history = history.into_iter().map(HistoryEntry::new).collect();
         first_tab.history_index = history_index;
-        let app = Self {
+        let mut app = Self {
             core,
             tabs: vec![first_tab],
             active_tab: 0,
@@ -5585,6 +5675,12 @@ impl Application for PlutoBrowser {
             last_wheel: None,
             broker,
         };
+        // Record 120 (session-restore): the frozen tabs saved
+        // by the last session come back frozen — after the
+        // homepage tab exists, so a colliding saved id (the
+        // frozen homepage tab, id 0) is reassigned, never
+        // shared with the live tab.
+        app.restore_frozen_tabs();
         // Settings round (2026-11-28): a forced theme applies
         // at startup — the shell chrome switches before the
         // first paint, and the workers get it via `dark_theme`
@@ -9026,6 +9122,150 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
+
+    #[test]
+    fn startup_restores_saved_frozen_tabs_in_order() {
+        // Record 120: two frozen tabs saved by a previous
+        // session come back frozen at startup, in saved-id
+        // order, with their titles — and no navigation happens
+        // (a frozen tab does no network until unfrozen).
+        let five = frozen_json(5, "https://five.example/", "Fifth Page", (0.0, 100.0));
+        let two = frozen_json(2, "https://two.example/", "Second Page", (0.0, 0.0));
+        let (dir, home, app) = test_shell_with_frozen(
+            "restore-two",
+            &[("tab-5.json", &five), ("tab-2.json", &two)],
+        );
+        assert_eq!(app.tabs.len(), 3, "homepage + two restored frozen tabs");
+        assert_eq!(app.active_tab, 0, "the homepage tab stays active");
+        let first = &app.tabs[1];
+        assert!(first.frozen);
+        assert_eq!(first.title, "Second Page");
+        assert_eq!(first.active_url, "https://two.example/");
+        assert_eq!(first.freeze_progress, 1.0);
+        assert!(
+            first.pending_url.is_none(),
+            "a restored frozen tab never navigates"
+        );
+        assert_eq!(first.history.len(), 2);
+        assert_eq!(first.history_index, 1);
+        let second = &app.tabs[2];
+        assert!(second.frozen);
+        assert_eq!(second.title, "Fifth Page");
+        // No collision, so the files stay put under their ids.
+        let frozen_dir = frozen::frozen_dir().expect("temp HOME has a profile dir");
+        assert!(frozen::load(&frozen_dir, 2).is_some());
+        assert!(frozen::load(&frozen_dir, 5).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn startup_skips_corrupt_frozen_state() {
+        // Record 120: a corrupt JSON file (and an unrelated
+        // file) never blocks startup — only the good state
+        // restores.
+        let good = frozen_json(3, "https://three.example/", "Third Page", (0.0, 0.0));
+        let (dir, home, app) = test_shell_with_frozen(
+            "restore-corrupt",
+            &[
+                ("tab-3.json", &good),
+                ("tab-9.json", "{not json"),
+                ("notes.txt", "not a frozen tab"),
+            ],
+        );
+        assert_eq!(app.tabs.len(), 2, "only the valid frozen tab restores");
+        assert!(app.tabs[1].frozen);
+        assert_eq!(app.tabs[1].title, "Third Page");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn restored_frozen_tab_unfreezes_through_the_existing_path() {
+        // Record 120: a tab restored at startup unfreezes
+        // exactly like a tab frozen in this session — the disk
+        // state is read back, the file is deleted, the tab
+        // re-navigates, and the saved scroll is restored. The
+        // unfreeze path never assumes the freeze happened in
+        // this session.
+        let saved = frozen_json(4, "https://four.example/page", "Fourth Page", (0.0, 420.0));
+        let (dir, home, mut app) =
+            test_shell_with_frozen("restore-unfreeze", &[("tab-4.json", &saved)]);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.tabs[1].frozen);
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.tabs[1].renderer_tx = Some(tx);
+        app.unfreeze_tab(1);
+        assert!(!app.tabs[1].frozen);
+        assert!(app.tabs[1].frozen_state.is_none());
+        let frozen_dir = frozen::frozen_dir().expect("temp HOME has a profile dir");
+        assert!(
+            frozen::load(&frozen_dir, 4).is_none(),
+            "unfreeze deletes the disk file"
+        );
+        let mut saw_commit = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BrowserToRenderer::CommitNavigation { url, .. } = cmd {
+                assert_eq!(url, "https://four.example/page");
+                saw_commit = true;
+            }
+        }
+        assert!(saw_commit, "unfreeze re-navigates to the saved URL");
+        assert_eq!(app.tabs[1].pending_scroll_restore, Some((0.0, 420.0)));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn startup_reassigns_colliding_frozen_ids() {
+        // Record 120: the previous session froze the startup
+        // tab (id 0) and the next tab (id 1). At startup the
+        // homepage tab is id 0 again, so the saved states need
+        // fresh ids — in saved order, with neither file lost
+        // to the other's move.
+        let zero = frozen_json(0, "https://zero.example/", "Zero Page", (0.0, 0.0));
+        let one = frozen_json(1, "https://one.example/", "One Page", (0.0, 50.0));
+        let (dir, home, app) = test_shell_with_frozen(
+            "restore-collision",
+            &[("tab-0.json", &zero), ("tab-1.json", &one)],
+        );
+        assert_eq!(app.tabs.len(), 3, "homepage + two restored frozen tabs");
+        let first = &app.tabs[1];
+        let second = &app.tabs[2];
+        assert!(first.frozen && second.frozen);
+        assert_eq!(first.title, "Zero Page");
+        assert_eq!(second.title, "One Page");
+        assert_ne!(
+            first.id, 0,
+            "the restored tab must not share the homepage tab's id"
+        );
+        assert_ne!(
+            second.id, 0,
+            "the second restored tab keeps id 1, which no live tab holds"
+        );
+        assert_ne!(first.id, second.id, "restored tabs get distinct ids");
+        assert!(
+            app.next_tab_id > first.id.max(second.id),
+            "later tabs never reuse a restored id"
+        );
+        // Both states still load back from disk under their new
+        // ids — the move lost neither file.
+        let frozen_dir = frozen::frozen_dir().expect("temp HOME has a profile dir");
+        let back_first =
+            frozen::load(&frozen_dir, first.id).expect("first restored state on disk");
+        assert_eq!(back_first.title, "Zero Page");
+        let back_second =
+            frozen::load(&frozen_dir, second.id).expect("second restored state on disk");
+        assert_eq!(back_second.title, "One Page");
+        // The old tab-0 file is gone; tab-1 survives only when
+        // the second tab kept id 1.
+        assert!(!frozen_dir.join("tab-0.json").exists());
+        if let Some(kept) = frozen::load(&frozen_dir, 1) {
+            assert_eq!(kept.title, "One Page");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
     #[test]
     fn revisit_restores_remembered_favicon() {
         // Record 93: the worker reports an origin's favicon
@@ -9264,6 +9504,50 @@ mod tests {
     /// page so the dialog prefills from the tab title.
     fn test_shell(tag: &str) -> (std::path::PathBuf, DialogTestHome, PlutoBrowser) {
         let (dir, guard) = with_test_home(tag);
+        let (mut app, _) = PlutoBrowser::init(Core::default(), false);
+        app.active_mut().title = "Example Domain".to_string();
+        (dir, guard, app)
+    }
+
+    /// A frozen tab's saved JSON, for seeding the frozen-tabs
+    /// dir before `init` in the record 120 restore tests.
+    fn frozen_json(tab_id: u64, url: &str, title: &str, scroll: (f32, f32)) -> String {
+        serde_json::to_string(&frozen::FrozenTabState {
+            version: frozen::FROZEN_STATE_VERSION,
+            tab_id,
+            url: url.to_string(),
+            title: title.to_string(),
+            scroll,
+            saved_at_unix: 1_700_000_000,
+            history: vec![
+                frozen::FrozenHistoryEntry {
+                    url: "https://example.com/".to_string(),
+                    scroll: (0.0, 0.0),
+                },
+                frozen::FrozenHistoryEntry {
+                    url: url.to_string(),
+                    scroll,
+                },
+            ],
+        })
+        .unwrap()
+    }
+
+    /// A fresh shell under a temp HOME whose frozen-tabs dir
+    /// already holds `files` (name → contents) — the
+    /// session-restore seed for record 120 tests. `init` runs
+    /// the restore, so the app comes back with the saved frozen
+    /// tabs already open.
+    fn test_shell_with_frozen(
+        tag: &str,
+        files: &[(&str, &str)],
+    ) -> (std::path::PathBuf, DialogTestHome, PlutoBrowser) {
+        let (dir, guard) = with_test_home(tag);
+        let frozen_dir = frozen::frozen_dir().expect("temp HOME has a profile dir");
+        std::fs::create_dir_all(&frozen_dir).unwrap();
+        for (name, contents) in files {
+            std::fs::write(frozen_dir.join(name), contents).unwrap();
+        }
         let (mut app, _) = PlutoBrowser::init(Core::default(), false);
         app.active_mut().title = "Example Domain".to_string();
         (dir, guard, app)

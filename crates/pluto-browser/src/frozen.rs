@@ -10,10 +10,10 @@
 //!
 //! The disk file is the durable copy; the tab also keeps an
 //! in-memory copy (`Tab::frozen_state`) so unfreeze never has to
-//! re-read the disk. A frozen tab is NOT session-restore (which
-//! does not exist): its disk state only comes back when the tab
-//! is unfrozen in the same session. Reappearing after a restart
-//! is a follow-up, not this round.
+//! re-read the disk. Record 120 (session-restore): at startup
+//! the saved files come back as frozen tabs (`load_all` +
+//! `Tab::new_frozen`) — the tab stays frozen until the user
+//! unfreezes it through the existing path.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -89,6 +89,40 @@ pub fn load(dir: &Path, tab_id: u64) -> Option<FrozenTabState> {
         return None;
     }
     Some(state)
+}
+
+/// Parse a frozen-state file name (`tab-<id>.json`) into its tab
+/// id (`None` = not a frozen-state file).
+fn file_name_tab_id(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("tab-")?.strip_suffix(".json")?;
+    rest.parse().ok()
+}
+
+/// Load every frozen tab's state in `dir`, in saved-tab-id order
+/// (record 120, session-restore): corrupt JSON, unknown
+/// versions, and unrelated files are skipped with a log line —
+/// one bad file never blocks the rest, and a missing dir is
+/// simply no frozen tabs.
+pub fn load_all(dir: &Path) -> Vec<FrozenTabState> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut states = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(tab_id) = file_name_tab_id(name) else {
+            continue;
+        };
+        match load(dir, tab_id) {
+            Some(state) => states.push(state),
+            None => eprintln!("[pluto] frozen state {name} unreadable; skipping it at startup"),
+        }
+    }
+    states.sort_by_key(|state| state.tab_id);
+    states
 }
 
 /// Delete a frozen tab's disk state (best-effort: a missing file
@@ -199,5 +233,55 @@ mod tests {
         // Out-of-range clamps, never overshoots the wash.
         assert!((frozen_fill_alpha(2.0) - 0.45).abs() < 1e-6);
         assert!((frozen_fill_alpha(-1.0) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn load_all_returns_states_sorted_by_tab_id() {
+        // Record 120: the restore order is the saved tab id,
+        // not the directory order — files are seeded out of
+        // order on purpose.
+        let dir = test_dir();
+        let mut fifth = sample_state();
+        fifth.tab_id = 5;
+        fifth.title = "Fifth".to_string();
+        save(&dir, &fifth).unwrap();
+        let mut second = sample_state();
+        second.tab_id = 2;
+        second.title = "Second".to_string();
+        save(&dir, &second).unwrap();
+        let states = load_all(&dir);
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].tab_id, 2);
+        assert_eq!(states[0].title, "Second");
+        assert_eq!(states[1].tab_id, 5);
+        assert_eq!(states[1].title, "Fifth");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_all_skips_corrupt_and_unrelated_files() {
+        // Record 120: one bad file never blocks the rest —
+        // corrupt JSON, a wrong-version id in the name, and an
+        // unrelated file are all skipped with a log line.
+        let dir = test_dir();
+        let mut good = sample_state();
+        good.tab_id = 3;
+        save(&dir, &good).unwrap();
+        std::fs::write(dir.join("tab-9.json"), "{not json").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a frozen tab").unwrap();
+        std::fs::write(dir.join("tab-abc.json"), "{}").unwrap();
+        let states = load_all(&dir);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].tab_id, 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_all_missing_dir_is_empty() {
+        // Record 120: no frozen-tabs dir yet (a fresh profile)
+        // is simply no frozen tabs — never an error.
+        let dir = test_dir();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(load_all(&dir).is_empty());
     }
 }
