@@ -1147,14 +1147,34 @@ async fn execute_fetch(
         if current.scheme_str() == Some("https") {
             scheduler.record_hsts(&current, response.headers());
         }
+        // Whether this response is a redirect hop, computed here
+        // because the CSP store below needs it: a redirect
+        // response is not a document, so its policy must not
+        // govern the final document.
+        let is_redirect = matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        );
         // CSP policy container (Stage 9 Rec 8): a document
         // response stores its `Content-Security-Policy` (+
         // report-only) headers as the current document's policy
         // container on the scheduler; subresource fetches are
-        // gated against it. Redirect responses store too — the
-        // final response replaces them before any subresource of
-        // the new document is fetched.
-        if request.destination == Destination::Document {
+        // gated against it. Record 118: a REDIRECT response must
+        // NOT store — its policy is not the final document's.
+        // The old code stored redirect responses too, trusting
+        // the final response to replace them; it only replaces
+        // them when it carries CSP headers of its own, so a
+        // CSP-less final document inherited the redirect's policy
+        // — on-box, Google's /search 302 (`script-src 'nonce-…'
+        // 'strict-dynamic' …`) refused the sorry page's
+        // reCAPTCHA script, which carries no nonce. Per CSP3,
+        // only the final response's headers constitute the
+        // document's policy.
+        if request.destination == Destination::Document && !is_redirect {
             let enforce: Vec<&str> = response
                 .headers()
                 .get_all("content-security-policy")
@@ -1194,14 +1214,7 @@ async fn execute_fetch(
         }
         // The document response (not a redirect hop) sets the
         // referrer context for the document being fetched.
-        let is_redirect = matches!(
-            status,
-            StatusCode::MOVED_PERMANENTLY
-                | StatusCode::FOUND
-                | StatusCode::SEE_OTHER
-                | StatusCode::TEMPORARY_REDIRECT
-                | StatusCode::PERMANENT_REDIRECT
-        );
+        // (`is_redirect` was computed above, for the CSP store.)
         if request.destination == Destination::Document && !is_redirect {
             scheduler.note_document_response(&current, response.headers());
         }
@@ -2295,6 +2308,28 @@ mod tests {
                     "/csp-doc-report" => (
                         "200 OK",
                         "Content-Type: text/html\r\nContent-Security-Policy-Report-Only: img-src 'none'"
+                            .into(),
+                        b"doc".to_vec(),
+                    ),
+                    // Record 118: Google's /search 302 carries an
+                    // ENFORCE CSP (`script-src 'nonce-…'
+                    // 'strict-dynamic' …`) while the final document
+                    // it redirects to carries none — the redirect's
+                    // policy must not govern the final document's
+                    // subresources (on-box it refused the sorry
+                    // page's reCAPTCHA script).
+                    "/csp-redirect-doc" => (
+                        "302 Found",
+                        "Location: /ok\r\nContent-Security-Policy: object-src 'none';base-uri 'self';script-src 'nonce-7Aiell3W8OAi_kLnNlwR2g' 'strict-dynamic' 'report-sample' 'unsafe-eval' 'unsafe-inline' https: http:"
+                            .into(),
+                        Vec::new(),
+                    ),
+                    // Record 118 control: the same strict-dynamic
+                    // policy delivered WITH the document itself
+                    // must still refuse the script.
+                    "/csp-doc-strict" => (
+                        "200 OK",
+                        "Content-Type: text/html\r\nContent-Security-Policy: object-src 'none';base-uri 'self';script-src 'nonce-7Aiell3W8OAi_kLnNlwR2g' 'strict-dynamic' 'report-sample' 'unsafe-eval' 'unsafe-inline' https: http:"
                             .into(),
                         b"doc".to_vec(),
                     ),
@@ -3832,6 +3867,93 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body, b"hello");
         assert!(terminal.is_none());
+    }
+
+    /// Record 118: a redirect response's CSP must not govern the
+    /// final document. Google's /search 302 carries an ENFORCE
+    /// `script-src 'nonce-…' 'strict-dynamic' …` policy; the
+    /// sorry page it redirects to carries no CSP at all — yet
+    /// on-box the sorry page's reCAPTCHA script was refused by
+    /// the stale redirect policy (`cors_blocked: CSP pre-request
+    /// check refused the fetch`). The final document's own
+    /// (empty) policy is what governs its subresources.
+    #[tokio::test]
+    async fn record118_redirect_csp_does_not_govern_final_document() {
+        let base = test_server().await;
+        let sched = scheduler();
+        // Navigate through the CSP-carrying 302 to the bare /ok page.
+        let rx = sched
+            .submit(
+                request(
+                    1,
+                    &format!("{base}csp-redirect-doc"),
+                    Destination::Document,
+                    Priority::VeryHigh,
+                ),
+                CancellationToken::new(),
+            )
+            .await;
+        let (status, _, _, terminal) = collect(rx).await;
+        assert_eq!(status, 200);
+        assert!(terminal.is_none());
+        assert!(
+            sched.csp_policies().lock().unwrap().is_empty(),
+            "the redirect response's CSP must not survive into the final document's policy container"
+        );
+        // The reCAPTCHA case: a same-origin script of the final
+        // document fetches.
+        let rx = sched
+            .submit(
+                request(2, &format!("{base}ok"), Destination::Script, Priority::High),
+                CancellationToken::new(),
+            )
+            .await;
+        let (_, _, _, terminal) = collect(rx).await;
+        assert!(
+            terminal.is_none(),
+            "the final document has no CSP — its script must fetch, got {terminal:?}"
+        );
+    }
+
+    /// Record 118 control: the same strict-dynamic policy
+    /// delivered WITH the document itself still refuses the
+    /// script — the fix narrows which response's policy applies,
+    /// it does not weaken the check.
+    #[tokio::test]
+    async fn record118_document_strict_dynamic_still_blocks_script() {
+        let base = test_server().await;
+        let sched = scheduler();
+        let rx = sched
+            .submit(
+                request(
+                    1,
+                    &format!("{base}csp-doc-strict"),
+                    Destination::Document,
+                    Priority::VeryHigh,
+                ),
+                CancellationToken::new(),
+            )
+            .await;
+        let (status, _, _, terminal) = collect(rx).await;
+        assert_eq!(status, 200);
+        assert!(terminal.is_none());
+        assert!(
+            !sched.csp_policies().lock().unwrap().is_empty(),
+            "the document response stored its policy container"
+        );
+        let rx = sched
+            .submit(
+                request(2, &format!("{base}ok"), Destination::Script, Priority::High),
+                CancellationToken::new(),
+            )
+            .await;
+        let (_, _, _, terminal) = collect(rx).await;
+        let terminal = terminal.expect("a document's own strict-dynamic script-src blocks the script");
+        assert!(
+            terminal.starts_with("cors_blocked:")
+                && terminal.contains("CSP pre-request check refused"),
+            "CSP refusal is a cors_blocked network error: {terminal}"
+        );
     }
 
     #[tokio::test]

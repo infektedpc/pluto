@@ -16808,7 +16808,7 @@ mod tests {
         // Record 92 item 3: a positive indent shifts the first
         // line right; the second line starts at the content edge.
         let dom = parse_html(
-            r#"<div style="width:200px;text-indent:20px">aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd</div>"#,
+            r#"<div style="width:800px;text-indent:20px">aaaaaaaaaa bbbbbbbbbb<br>cccccccccc dddddddddd</div>"#,
         );
         let sheet = Stylesheet::parse("");
         let tree =
