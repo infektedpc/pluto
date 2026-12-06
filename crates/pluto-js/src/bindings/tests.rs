@@ -2826,6 +2826,51 @@ fn record106_document_base_uri_and_image_src_use_effective_base() {
     assert_eq!(read_str(&mut tab, "__base"), "https://example.com/");
 }
 
+/// Record 119: `loading` reflects the content attribute, and a
+/// `src` set on a lazy image does NOT ask the host to fetch —
+/// the tab thread's lazy sweep owns it from there. Eager
+/// (absent / `eager` / garbage) still requests immediately.
+#[test]
+fn record119_loading_idl_and_lazy_src_defers_fetch() {
+    let log = Arc::new(Mutex::new(TestHostLog::default()));
+    let mut host = TestHost::from_html_with_log(DOC, Arc::clone(&log));
+    host.document_url = "https://example.com/dir/page.html".to_string();
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(host));
+    run(
+        &mut tab,
+        "const img = new Image(); \
+         globalThis.__dflt = img.loading; \
+         img.loading = 'lazy'; \
+         globalThis.__lazy = img.loading; \
+         img.src = 'pic.png'; \
+         globalThis.__src = img.src; \
+         const img2 = new Image(); \
+         img2.src = 'other.png'; \
+         globalThis.__eager = img2.loading; \
+         const img3 = document.createElement('img'); \
+         img3.setAttribute('loading', ' LAZY '); \
+         globalThis.__attr = img3.loading; \
+         img3.src = 'third.png';",
+    );
+    // Absent attribute reads as the missing-value default.
+    assert_eq!(read_str(&mut tab, "__dflt"), "eager");
+    assert_eq!(read_str(&mut tab, "__lazy"), "lazy");
+    assert_eq!(read_str(&mut tab, "__src"), "https://example.com/dir/pic.png");
+    assert_eq!(read_str(&mut tab, "__eager"), "eager");
+    // The attribute form reflects too (case/whitespace tolerant).
+    assert_eq!(read_str(&mut tab, "__attr"), "lazy");
+    // Only the eager image asked the host for a fetch; neither
+    // lazy URL ever reached request_image.
+    assert_eq!(
+        log.lock().unwrap().image_requests,
+        vec![(
+            "https://example.com/dir/other.png".to_string(),
+            "https://example.com/dir/page.html".to_string()
+        )]
+    );
+}
+
 /// Record 107: `window.open` records a request on the host and
 /// returns a `WindowProxy` at once — `closed` false, with the
 /// opener link live on the proxy.

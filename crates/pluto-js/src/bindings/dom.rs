@@ -3270,6 +3270,48 @@ fn install_image_methods<'js>(
     };
     def_accessor(ctx, image, "src", get_src, set_src)?;
 
+    // loading (Record 119): reflects the content attribute,
+    // limited to the known values — "lazy" when the attribute
+    // says so (ASCII case-insensitive, like the scanner), "eager"
+    // otherwise (absent, invalid, or explicitly eager — the
+    // missing-value default per the HTML spec). The setter writes
+    // the attribute through, so `set_image_src` sees it below.
+    let b = Rc::clone(bindings);
+    let get_loading =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, "eager"));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "eager")),
+            };
+            let value = host
+                .borrow()
+                .get_attribute(key, "loading")
+                .map(|v| {
+                    if v.trim().eq_ignore_ascii_case("lazy") {
+                        "lazy".to_string()
+                    } else {
+                        "eager".to_string()
+                    }
+                })
+                .unwrap_or_else(|| "eager".to_string());
+            Ok(js(&ctx, value))
+        };
+    let b = Rc::clone(bindings);
+    let set_loading =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let text = to_dom_string(&ctx, &value)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            if !host.borrow_mut().set_attribute(key, "loading", &text) {
+                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+            }
+            Ok(())
+        };
+    def_accessor(ctx, image, "loading", get_loading, set_loading)?;
+
     // currentSrc (the resolved URL of the current request, "" if none).
     let b = Rc::clone(bindings);
     def_getter(ctx, image, "currentSrc", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
@@ -3376,7 +3418,13 @@ fn install_attr_int_accessor<'js>(
 /// against the document base, ask the host to fetch/decode it, and
 /// reset the load state to "not loaded". The `load` / `error`
 /// event fires later, from the shell's report
-/// (`fire_image_event`).
+/// (`fire_image_event`). Record 119: when the element is marked
+/// `loading="lazy"` (attribute or the `loading` IDL property),
+/// the fetch is NOT requested here — the tab thread's lazy sweep
+/// owns it from here on and fetches only when the image nears
+/// the viewport. An image whose fetch already started (eager
+/// `src` set before `loading="lazy"`) keeps loading; nothing
+/// here cancels in-flight work.
 fn set_image_src(
     ctx: &Ctx<'_>,
     state: &Rc<RefCell<BindingState>>,
@@ -3392,7 +3440,13 @@ fn set_image_src(
         .borrow()
         .document_url()
         .unwrap_or_default();
-    host.borrow_mut().request_image(&resolved, &base);
+    let is_lazy = host
+        .borrow()
+        .get_attribute(key, "loading")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
+    if !is_lazy {
+        host.borrow_mut().request_image(&resolved, &base);
+    }
     state.borrow_mut().image_states.insert(
         key,
         ImageLoadState {

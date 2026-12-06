@@ -5768,6 +5768,43 @@ impl LayoutTree {
             .collect()
     }
 
+    /// The portion of one node's box actually visible inside its
+    /// scrollable ancestors (Record 119): the node's border box
+    /// in page coordinates, intersected with the border box of
+    /// every scroll-container ancestor (`overflow` auto/scroll/
+    /// hidden — the same `is_scroll_container` set as
+    /// [`LayoutTree::scroll_containers`]). Boxes already carry
+    /// their containers' offsets (`recollect`), so a descendant
+    /// its container has scrolled out of view intersects to
+    /// nothing here. `None` when the node has no box, or when
+    /// the intersection is empty (fully clipped out); `Some` is
+    /// `[x, y, width, height]` in page coordinates. Root/body
+    /// are not clippers — their overflow propagates to the
+    /// viewport, which the caller checks separately.
+    pub fn visible_rect(&self, id: DomId, dom: &Dom) -> Option<[f32; 4]> {
+        let first = *self.boxes_for_dom(id).first()?;
+        let (mut x0, mut y0) = (first.x, first.y);
+        let (mut x1, mut y1) = (first.x + first.width, first.y + first.height);
+        let mut cur = dom.get(id).and_then(|n| n.parent);
+        while let Some(anc) = cur {
+            if !matches!(dom.tag(anc), Some("html" | "body"))
+                && let Some(abx) = self.boxes_for_dom(anc).first()
+                && (abx.style.overflow_x.is_scroll_container()
+                    || abx.style.overflow_y.is_scroll_container())
+            {
+                x0 = x0.max(abx.x);
+                y0 = y0.max(abx.y);
+                x1 = x1.min(abx.x + abx.width);
+                y1 = y1.min(abx.y + abx.height);
+                if x1 <= x0 || y1 <= y0 {
+                    return None;
+                }
+            }
+            cur = dom.get(anc).and_then(|n| n.parent);
+        }
+        Some([x0, y0, x1 - x0, y1 - y0])
+    }
+
     /// Taffy's own dirty hook (R20): mark one node's taffy layout
     /// dirty. M2 always rebuilds the whole tree in `build`, so this
     /// is a hook for Stage 7's incremental path, not a re-layout
@@ -18047,6 +18084,74 @@ mod tests {
         // Within the maximum, the offset stores as given.
         tree.set_scroll_offset(outer, 40.0, 30.0);
         assert_eq!(tree.scroll_offset(outer), Some((40.0, 30.0)));
+    }
+
+    /// `visible_rect` (Record 119): a node's box clipped to
+    /// its scroll-container ancestors. A target below the
+    /// container's visible area is fully clipped (`None`) until
+    /// the container scrolls it into view; a target with no
+    /// scrollable ancestor keeps its full box; nested containers
+    /// clip against both.
+    #[test]
+    fn record119_visible_rect_clips_to_scrollable_ancestors() {
+        let dom = parse_html(
+            r#"<div class="outer"><div class="tall"></div><div class="target"></div></div>
+               <div class="plain"></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".outer { height: 100px; overflow: auto; } \
+             .tall { height: 120px; } .target { height: 10px; } \
+             .plain { height: 10px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let target = id_of_class(&tree, &dom, "target");
+        let plain = id_of_class(&tree, &dom, "plain");
+        // The target sits 120px down inside a 100px container
+        // (content 130, max scroll 30): fully clipped out until
+        // the container scrolls.
+        assert_eq!(tree.visible_rect(target, &dom), None);
+        // No scrollable ancestor: the full box survives.
+        let plain_rect = tree.visible_rect(plain, &dom).expect("plain target visible");
+        assert_eq!(plain_rect[2], 784.0);
+        assert_eq!(plain_rect[3], 10.0);
+        // Scroll 30 (the maximum): the target's top edge lands
+        // at the container's bottom edge minus its own height —
+        // fully visible, still 10px tall.
+        let outer = id_of_class(&tree, &dom, "outer");
+        tree.set_scroll_offset(outer, 0.0, 30.0);
+        let shown = tree.visible_rect(target, &dom).expect("scrolled into view");
+        assert_eq!(shown[3], 10.0);
+        // Scroll 25: only the lower half of the target shows.
+        tree.set_scroll_offset(outer, 0.0, 25.0);
+        let half = tree.visible_rect(target, &dom).expect("half visible");
+        assert_eq!(half[3], 5.0);
+    }
+
+    /// `visible_rect` (Record 119): nested scroll containers
+    /// clip against both — the inner container's own visible
+    /// area, then the outer's.
+    #[test]
+    fn record119_visible_rect_clips_against_nested_containers() {
+        let dom = parse_html(
+            r#"<div class="outer"><div class="inner"><div class="tall"></div><div class="target"></div></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".outer { height: 100px; overflow: auto; } \
+             .inner { height: 60px; overflow: auto; } \
+             .tall { height: 200px; } .target { height: 10px; }",
+        );
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let target = id_of_class(&tree, &dom, "target");
+        let inner = id_of_class(&tree, &dom, "inner");
+        // Hidden inside the inner container: fully clipped.
+        assert_eq!(tree.visible_rect(target, &dom), None);
+        // Scroll the inner container to the target: visible now
+        // (the outer is tall enough to show the whole inner box).
+        tree.set_scroll_offset(inner, 0.0, 200.0);
+        let shown = tree.visible_rect(target, &dom).expect("inner scrolled into view");
+        assert_eq!(shown[3], 10.0);
     }
 
     /// `scrollable_size` (Stage 10 Rec 2): content that fits

@@ -663,6 +663,17 @@ pub(crate) enum LayoutJob {
         id: NodeId,
         reply: std::sync::mpsc::Sender<Option<pluto_js::Geometry>>,
     },
+    /// The visible portion of one node's box (Record 119): the
+    /// `Geometry` answer clipped to every scroll-container
+    /// ancestor ([`LayoutTree::visible_rect`]) — what the lazy
+    /// sweep asks for, so an image scrolled out of its container
+    /// does not fetch just because the container sits inside the
+    /// viewport. `None` when the actor holds no tree / node, or
+    /// the node is fully clipped out.
+    LazyGeometry {
+        id: NodeId,
+        reply: std::sync::mpsc::Sender<Option<pluto_js::Geometry>>,
+    },
     /// A drag selection's anchor/focus page points resolved to DOM
     /// boundaries (Record 109 resume): `(text node, UTF-16
     /// offset)` per end, in point order, from the actor's retained
@@ -1449,6 +1460,24 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
             }
             LayoutJob::Geometry { id, reply } => {
                 let geometry = tree.as_ref().and_then(|tree| geometry_of(tree, id));
+                let _ = reply.send(geometry);
+            }
+            LayoutJob::LazyGeometry { id, reply } => {
+                // Record 119: the lazy sweep's rect — the node's
+                // box clipped to its scroll-container ancestors,
+                // so an image hidden inside a scrolled container
+                // reads as nowhere near the viewport.
+                let geometry = tree.as_ref().and_then(|tree| {
+                    document
+                        .as_ref()
+                        .and_then(|doc| tree.visible_rect(id, doc.dom()))
+                        .map(|r| pluto_js::Geometry {
+                            x: r[0] as f64,
+                            y: r[1] as f64,
+                            width: r[2] as f64,
+                            height: r[3] as f64,
+                        })
+                });
                 let _ = reply.send(geometry);
             }
             LayoutJob::SelectionBoundaries {
@@ -7234,9 +7263,13 @@ fn check_lazy_images(state: &mut TabState) {
             continue;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        // Record 119: ask for the *visible* rect, not the bare
+        // geometry — a lazy image inside a scrolled container
+        // must not fetch while it sits outside that container's
+        // visible area, even when the container itself is in view.
         if state
             .layout_tx
-            .send(LayoutJob::Geometry { id: node, reply: tx })
+            .send(LayoutJob::LazyGeometry { id: node, reply: tx })
             .is_err()
         {
             return;
@@ -7252,7 +7285,12 @@ fn check_lazy_images(state: &mut TabState) {
 /// side) fires the fetch; a node with no box is dropped (the
 /// next check re-asks it — it may gain a box later); a dead
 /// reply channel fails open to a fetch, like the animation
-/// check, rather than freezing the image forever.
+/// check, rather than freezing the image forever. The rect
+/// arriving here is already the *visible* rect (Record 119):
+/// `check_lazy_images` asked for `LazyGeometry`, so an image
+/// scrolled out of its container arrives as `None` and is
+/// dropped here until the container scrolls it back into view —
+/// the next check re-asks it.
 fn poll_lazy_geometry(state: &mut TabState) {
     let (vx, vy) = state.viewport_scroll;
     let (vw, vh) = state.viewport;
@@ -15249,6 +15287,52 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+    /// A local server like `serve_routes`, but recording every
+    /// request path in `hits` (Record 103 probe pattern): the
+    /// lazy tests assert on the fetch log, not the page.
+    async fn serve_with_hits(
+        listener: TcpListener,
+        routes: std::sync::Arc<Vec<(String, String, Vec<u8>)>>,
+        hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let routes = std::sync::Arc::clone(&routes);
+            let hits = std::sync::Arc::clone(&hits);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                hits.lock().unwrap().push(path.clone());
+                let (content_type, body): (String, Vec<u8>) = routes
+                    .iter()
+                    .find(|(p, _, _)| *p == path)
+                    .map(|(_, ct, b)| (ct.clone(), b.clone()))
+                    .unwrap_or_else(|| ("text/plain".to_string(), b"not found".to_vec()));
+                let status = if body == b"not found" { "404 Not Found" } else { "200 OK" };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let mut response = response.into_bytes();
+                response.extend_from_slice(&body);
+                let _ = stream.write_all(&response).await;
+            });
+        }
+    }
+
     /// Record 103 diagnostic probe (ignored in the gate): drive a
     /// page with two `loading="lazy"` images through the real
     /// worker and watch the server's hit log — the above-fold
@@ -15364,6 +15448,169 @@ mod tests {
         assert!(
             hits_now.iter().any(|p| p == "/below.png"),
             "scrolled-into-view lazy image fetches, got {hits_now:?}"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 119: JS-set lazy defers the fetch. Two images
+    /// below the fold get `loading="lazy"` from a script — one
+    /// via `setAttribute`, one via the `loading` IDL property —
+    /// before their `src` is set. Neither fetches until a
+    /// navigation scrolls them into view. Before this round the
+    /// `src` setter asked the host to fetch at once, ignoring
+    /// the lazy mark, so both fetched eagerly.
+    #[tokio::test]
+    async fn record119_js_set_lazy_defers_fetch_until_scrolled_into_view() {
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, ImageEncoder};
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[255u8, 0, 0, 255].repeat(4), 2, 2, ExtendedColorType::Rgba8)
+            .expect("test PNG encodes");
+        let page = "<!doctype html><html><head><title>lazy-js</title></head><body>\
+            <div style=\"height:5000px\"></div>\
+            <img id=\"a\" width=\"10\" height=\"10\">\
+            <img id=\"b\" width=\"10\" height=\"10\">\
+            <script>\
+              var a = document.getElementById('a'); \
+              a.setAttribute('loading', 'lazy'); \
+              a.src = '/a.png'; \
+              var b = document.getElementById('b'); \
+              b.loading = 'lazy'; \
+              b.src = '/b.png'; \
+            </script>\
+            </body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            ("/a.png".to_string(), "image/png".to_string(), png.clone()),
+            ("/b.png".to_string(), "image/png".to_string(), png),
+        ]);
+        let hits: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_with_hits(listener, routes, hits.clone()));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let base = format!("http://127.0.0.1:{}/", addr.port());
+        let nav = |scroll: (f32, f32)| BrowserToRenderer::CommitNavigation {
+            url: base.clone(),
+            state_json: None,
+            traversal: false,
+            scroll,
+            no_referrer: false,
+        };
+        async fn drain(rx: &mut mpsc::Receiver<crate::Message>, secs: u64) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+            while std::time::Instant::now() < deadline {
+                let _ = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+            }
+        }
+        cmd_tx.send(nav((0.0, 0.0))).expect("worker takes the command");
+        drain(&mut event_rx, 10).await;
+        let hits_now = hits.lock().unwrap().clone();
+        eprintln!("[probe] phase 1 hits={hits_now:?}");
+        assert!(
+            !hits_now.iter().any(|p| p == "/a.png"),
+            "JS-setAttribute lazy image must NOT fetch below the fold, got {hits_now:?}"
+        );
+        assert!(
+            !hits_now.iter().any(|p| p == "/b.png"),
+            "JS .loading lazy image must NOT fetch below the fold, got {hits_now:?}"
+        );
+        // A fresh navigation restoring scroll 5000 puts both
+        // images in view: the lazy sweep must fetch them now.
+        cmd_tx.send(nav((0.0, 5000.0))).expect("worker takes the command");
+        drain(&mut event_rx, 10).await;
+        let hits_now = hits.lock().unwrap().clone();
+        eprintln!("[probe] phase 2 hits={hits_now:?}");
+        assert!(
+            hits_now.iter().any(|p| p == "/a.png"),
+            "scrolled-into-view setAttribute lazy image fetches, got {hits_now:?}"
+        );
+        assert!(
+            hits_now.iter().any(|p| p == "/b.png"),
+            "scrolled-into-view .loading lazy image fetches, got {hits_now:?}"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 119: a lazy image inside a nested scroll container
+    /// waits for the container's scroll. The container sits in
+    /// the page viewport, but the image is 1000px down inside
+    /// the container's scrolled content — outside the
+    /// container's visible 200px. It must not fetch until the
+    /// container itself scrolls it into view (via `scrollTop`).
+    /// Before this round the sweep only checked the page
+    /// viewport, so the image fetched at once.
+    #[tokio::test]
+    async fn record119_lazy_image_in_nested_container_waits_for_container_scroll() {
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, ImageEncoder};
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[255u8, 0, 0, 255].repeat(4), 2, 2, ExtendedColorType::Rgba8)
+            .expect("test PNG encodes");
+        let page = "<!doctype html><html><head><title>lazy-nested</title></head><body>\
+            <div id=\"c\" style=\"height:200px;overflow:auto\">\
+            <div style=\"height:1000px\"></div>\
+            <img src=\"/in.png\" loading=\"lazy\" width=\"10\" height=\"10\">\
+            </div></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            ("/in.png".to_string(), "image/png".to_string(), png),
+        ]);
+        let hits: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_with_hits(listener, routes, hits.clone()));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let base = format!("http://127.0.0.1:{}/", addr.port());
+        async fn drain(rx: &mut mpsc::Receiver<crate::Message>, secs: u64) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+            while std::time::Instant::now() < deadline {
+                let _ = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+            }
+        }
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url: base.clone(),
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        drain(&mut event_rx, 10).await;
+        let hits_now = hits.lock().unwrap().clone();
+        eprintln!("[probe] phase 1 hits={hits_now:?}");
+        assert!(
+            !hits_now.iter().any(|p| p == "/in.png"),
+            "lazy image hidden inside its scroll container must NOT fetch, got {hits_now:?}"
+        );
+        // Scroll the container itself so the image enters the
+        // container's visible area (clamped to the max 810).
+        let mut console = Vec::new();
+        let result = record95_eval(
+            &cmd_tx,
+            &mut event_rx,
+            &mut console,
+            "document.getElementById('c').scrollTop = 1000; 'scrolled:' + document.getElementById('c').scrollTop",
+        )
+        .await;
+        eprintln!("[probe] container scroll eval => {result}");
+        drain(&mut event_rx, 10).await;
+        let hits_now = hits.lock().unwrap().clone();
+        eprintln!("[probe] phase 2 hits={hits_now:?}");
+        assert!(
+            hits_now.iter().any(|p| p == "/in.png"),
+            "lazy image scrolled into view inside its container fetches, got {hits_now:?}"
         );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
