@@ -167,7 +167,7 @@ async fn main() {
     );
     run_info.insert(
         "browser_version".to_string(),
-        serde_json::Value::String("0.1.0".to_string()),
+        serde_json::Value::String(env!("CARGO_PKG_VERSION").to_string()),
     );
     run_info.insert(
         "os".to_string(),

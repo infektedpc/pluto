@@ -1016,7 +1016,7 @@ close), `bookmark list|add|remove` (persisted),
 `console clear`, `devtools hide`, `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.1.0 (IPC protocol 16)`). The socket
+`version` (`pluto 0.10.0 (IPC protocol 25)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2004,7 +2004,7 @@ privacy controls, and extensibility.
     memory limits.
   - **Contract (.wit)**: the browser's extension APIs are defined
     in WIT files (`wit/browser.wit`, package
-    `pluto:extension@0.1.0`); `wasmtime::component::bindgen!`
+    `pluto:extension@0.10.0`); `wasmtime::component::bindgen!`
     generates strongly typed Rust host traits, and extension authors
     get generated bindings in Rust, JS, Python, or C. Resource
     types give extensions opaque handles to stateful objects (tabs,
@@ -2013,7 +2013,7 @@ privacy controls, and extensibility.
     `on-load` / `on-ui-event` for the browser to call into the
     extension.
     ```wit
-    package pluto:extension@0.1.0;
+    package pluto:extension@0.10.0;
 
     interface tabs {
         record tab-info {
