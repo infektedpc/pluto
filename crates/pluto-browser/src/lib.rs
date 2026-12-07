@@ -29,8 +29,6 @@ mod frozen;
 pub mod renderer_process;
 mod security;
 mod shell_theme;
-/// Tab transitions (record 110): the splash and the slide.
-mod tab_anim;
 mod viewport;
 
 /// Test-only lock serialising the tests that mutate the
@@ -1051,18 +1049,6 @@ pub struct PlutoBrowser {
     /// The open History list panel, if any: history from the
     /// active tab's session history.
     panel: Option<Panel>,
-    /// The tab transition currently playing, if any (record
-    /// 110): the logo splash for a new blank tab, or the slide
-    /// curtain for selecting an existing tab. `None` most of the
-    /// time — a transition lasts ~0.35 s (slide) to ~1.7 s
-    /// (splash), then clears itself.
-    transition: Option<tab_anim::TabTransition>,
-    /// The splash logo, downscaled once at startup (record 110):
-    /// the 1600x1600 Pluto icon at 256 px, so the splash canvas
-    /// never re-uploads the full asset per frame. `None` only
-    /// when the bundled icon failed to decode (the favicon
-    /// fallback covers that case too).
-    splash_logo: Option<pluto_paint::DecodedImage>,
     /// The address-bar load glow's fade (2026-11-30): `Some(elapsed)`
     /// while the full-outline flash + fade runs after a load
     /// completes — 0.0..0.35 s is the flash, 0.35..1.15 s fades to
@@ -1338,16 +1324,12 @@ pub enum Message {
     CloseTab(usize),
     /// Select the tab at this strip index (Stage 11 Rec 4):
     /// clicking its tab-strip button, plus Ctrl+Tab to cycle.
-    /// An existing tab plays the slide transition (record 110).
     SelectTab(usize),
     /// Freeze / unfreeze the active tab (record 110): Ctrl+Shift+F
     /// and the hamburger menu's Freeze entry. A frozen tab's state
     /// is saved to disk and its renderer is shut down; unfreezing
     /// restores it.
     ToggleFreezeTab,
-    /// One frame of a tab transition (record 110): the 16 ms
-    /// ticker while a splash or a slide is playing.
-    TabTransitionTick,
     /// One frame of a tab's freeze animation (record 110): the
     /// 16 ms ticker while a tab is freezing or unfreezing.
     FreezeTick,
@@ -1513,20 +1495,15 @@ impl PlutoBrowser {
     /// The tab's renderer starts with the subscription (its id
     /// keys it), and the pending navigation flushes on
     /// `RendererReady` — the new tab loads without disturbing
-    /// the tab it came from. A new BLANK tab plays the logo
-    /// splash (record 110): the strip slides up and the Pluto
-    /// logo orbits once before the blank page shows. A new tab
-    /// on a real URL plays no splash — the page just loads.
+    /// the tab it came from. A new tab on a real URL just loads;
+    /// a new blank tab shows the blank page at once (record 131:
+    /// no splash, no slide — tab switches are instant).
     fn new_tab(&mut self, url: String) {
-        let blank = url == "about:blank";
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(Tab::new(id, url));
         self.active_tab = self.tabs.len() - 1;
         self.sync_window_title();
-        if blank {
-            self.transition = Some(tab_anim::TabTransition::splash());
-        }
     }
 
     /// Open a new tab from script (`window.open`, record 107):
@@ -1539,18 +1516,12 @@ impl PlutoBrowser {
         name: Option<String>,
         opener: (Option<u64>, bool),
     ) -> u64 {
-        // Record 110: a script-opened blank tab plays the splash
-        // too — it is a new blank page, same as the "+" button.
-        let blank = url == "about:blank";
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs
             .push(Tab::new_script_opened(id, url, name, opener));
         self.active_tab = self.tabs.len() - 1;
         self.sync_window_title();
-        if blank {
-            self.transition = Some(tab_anim::TabTransition::splash());
-        }
         id
     }
 
@@ -1621,13 +1592,6 @@ impl PlutoBrowser {
         self.sync_window_title();
     }
 
-    /// Whether a tab transition is playing (record 110): the
-    /// splash or the slide. The ticker subscription runs only
-    /// while this is true.
-    fn transition_animating(&self) -> bool {
-        self.transition.is_some()
-    }
-
     /// Whether any tab is mid-freeze or mid-unfreeze (record
     /// 110): a frozen tab whose fill has not finished rising, or
     /// an unfrozen tab whose fill has not finished fading. The
@@ -1640,17 +1604,15 @@ impl PlutoBrowser {
 
     /// Select the tab at `index` (record 110): the shared path
     /// for a strip click, Ctrl+Tab, and the CLI/DevTools switch.
-    /// A different tab starts the slide transition (the curtain
-    /// lifts over the tab's real painted content — no splash: the
-    /// splash is only for opening a blank page). Selecting the
-    /// tab that is already active is a no-op.
+    /// Selecting the tab that is already active is a no-op.
+    /// Record 131: the switch is instant — no slide, no splash.
     fn select_tab(&mut self, index: usize) {
         if index >= self.tabs.len() || index == self.active_tab {
             return;
         }
         // Record 110: clicking a frozen tab unfreezes it — the
         // saved state is restored from disk and the tab resumes
-        // before the switch, so the slide shows the live page.
+        // before the switch, so the switch shows the live page.
         if self.tabs[index].frozen {
             self.unfreeze_tab(index);
         }
@@ -1673,7 +1635,6 @@ impl PlutoBrowser {
         {
             self.request_inspector_root(index);
         }
-        self.transition = Some(tab_anim::TabTransition::slide());
     }
 
     /// Freeze the tab at `index` (record 110): capture its state
@@ -2751,15 +2712,29 @@ impl PlutoBrowser {
     /// The vertical-mode content: the web view as the base layer,
     /// spanning the full width, with the floating tab columns
     /// layered on top of it (and the hover flyout above those).
-    /// The bottom tab bar (record 110, replaces the floating
-    /// vertical rails of record 93): a solid bar at the bottom of
-    /// the window, above the status line, holding one horizontal
-    /// tab per open tab — favicon + site name (28-char ellipsis,
-    /// as the old flyout showed) — plus the "+" new-tab button.
-    /// The bar scrolls horizontally when the tabs overflow; each
-    /// tab keeps its fixed width, so tabs never shrink to
-    /// nothing. A frozen tab shows a ❄ before its name.
-    fn tab_bar(&self) -> Element<'_, Message> {
+    /// The header tab strip (record 131, replaces the bottom tab
+    /// bar of record 110): one horizontal tab per open tab —
+    /// favicon + site name (28-char ellipsis, as the old flyout
+    /// showed) — plus the "+" new-tab button. The strip scrolls
+    /// horizontally when the tabs overflow; each tab keeps its
+    /// fixed width, so tabs never shrink to nothing. A frozen tab
+    /// shows a ❄ before its name.
+    ///
+    /// The strip is `Shrink` width inside the header's center
+    /// region, so it sits centred with empty header on both
+    /// sides until the tabs overflow — that empty header is the
+    /// drag space (Firefox lesson: the bar's empty areas drag
+    /// the window, double-click there toggles maximise). The
+    /// header bar itself owns the drag / double-click / window
+    /// controls (libcosmic's `header_bar` wires `on_drag`,
+    /// `on_double_click`, and the min/max/close buttons); the
+    /// tab buttons and the "+" are interactive children, so they
+    /// never start a drag. When the tabs fill the whole header
+    /// there is no empty drag area left in the strip — the same
+    /// known Firefox limit (its "Drag Space" checkbox exists for
+    /// exactly this); the header's own start/end padding and the
+    /// gap before the window controls still drag.
+    fn header_tab_bar(&self) -> Element<'_, Message> {
         let mut children: Vec<Element<'_, Message>> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             children.push(self.tab_button(i, tab));
@@ -2776,27 +2751,24 @@ impl PlutoBrowser {
             .spacing(TAB_GAP)
             .width(Length::Shrink)
             .align_y(Alignment::Center);
-        let scrolled = cosmic::iced::widget::scrollable(row)
-            .width(Length::Fill)
-            .height(Length::Fill)
+        cosmic::iced::widget::scrollable(row)
+            .width(Length::Shrink)
+            .height(Length::Fixed(TAB_BAR_BUTTON))
             .direction(cosmic::iced::widget::scrollable::Direction::Horizontal(
                 Default::default(),
-            ));
-        widget::container(scrolled)
-            .style(bookmarks_bar_style)
-            .width(Length::Fill)
-            .height(Length::Fixed(TAB_BAR_HEIGHT))
-            .padding(TAB_GAP)
+            ))
             .into()
     }
 
-    /// One horizontal tab in the bottom bar: favicon, site name,
+    /// One horizontal tab in the header strip: favicon, site name,
     /// and a close button, in the chip style (active = accent
-    /// border). Clicking selects the tab (and plays the slide);
-    /// the × closes it. While the tab is freezing, the loading
-    /// glow sweeps its outline (fraction = the freeze progress)
-    /// — the same ring as the address-bar glow, riding under the
-    /// button the way the glow rides under the address bar.
+    /// border). Clicking selects the tab; the × closes it. While
+    /// the tab is freezing, the loading glow sweeps its outline
+    /// (fraction = the freeze progress) — the same ring as the
+    /// address-bar glow, riding under the button the way the glow
+    /// rides under the address bar.
+    /// (Record 131: the tab no longer plays a slide on select —
+    /// the switch is instant.)
     fn tab_button(&self, index: usize, tab: &Tab) -> Element<'_, Message> {
         let active = index == self.active_tab;
         let mut row_children: Vec<Element<'_, Message>> = vec![self.favicon_element(tab)];
@@ -2876,59 +2848,6 @@ impl PlutoBrowser {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
-    }
-
-    /// The tab transition's overlay (record 110): the splash
-    /// canvas (new blank tab) or the slide curtain (existing
-    /// tab), full-window, above everything else while it plays.
-    /// The splash's glow ring around the planet is a second
-    /// canvas — the proven `AddressGlow` program, fraction = the
-    /// orbit fraction — stacked over the logo, centred on it.
-    fn transition_overlay(&self) -> Option<Element<'_, Message>> {
-        let transition = self.transition?;
-        let logo = self.splash_logo.as_ref().map(|icon| {
-            cosmic::iced::widget::image::Handle::from_rgba(
-                icon.width,
-                icon.height,
-                icon.rgba.clone(),
-            )
-        });
-        let canvas: cosmic::iced::Element<'_, Message, cosmic::Theme, cosmic::iced::Renderer> =
-            cosmic::iced::widget::canvas(tab_anim::TabTransitionCanvas {
-                kind: transition.kind,
-                progress: transition.progress,
-                logo,
-            })
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
-        if transition.kind == tab_anim::TransitionKind::Splash
-            && tab_anim::splash_content_visible(transition.progress)
-        {
-            let size = tab_anim::SPLASH_LOGO_SIZE + 2.0 * address_glow::GLOW_OUTSET + 2.0;
-            let glow: cosmic::iced::Element<'_, Message, cosmic::Theme, cosmic::iced::Renderer> =
-                cosmic::iced::widget::canvas(address_glow::AddressGlow {
-                    fraction: tab_anim::splash_orbit(transition.progress),
-                    alpha: 1.0,
-                    complete: false,
-                    radius: size / 2.0 - address_glow::GLOW_OUTSET,
-                })
-                .width(Length::Fixed(size))
-                .height(Length::Fixed(size))
-                .into();
-            let centered = widget::container(glow)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill);
-            return Some(
-                cosmic::iced::widget::stack(vec![canvas, centered.into()])
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into(),
-            );
-        }
-        Some(canvas)
     }
 
     /// Remove a bookmark and its custom favicon file, then
@@ -4274,19 +4193,18 @@ pub fn menu_overlay_top_offset() -> f32 {
     MENU_OVERLAY_TOP
 }
 
-/// The gap between tabs in the bottom bar, and the bar's
-/// padding on every side.
+/// The gap between tabs in the header tab strip, and the
+/// strip's padding on every side.
 pub const TAB_GAP: f32 = 4.0;
 
-/// One horizontal tab's width in the bottom bar (record 110):
-/// fixed, so tabs never shrink to nothing — overflow scrolls
-/// the bar instead.
+/// One horizontal tab's width in the header tab strip (record
+/// 110): fixed, so tabs never shrink to nothing — overflow
+/// scrolls the strip instead.
 pub const TAB_WIDTH: f32 = 176.0;
 
-/// The bottom tab bar's height (record 110).
-pub const TAB_BAR_HEIGHT: f32 = 36.0;
-
-/// A tab button's height inside the bar (bar minus padding).
+/// A tab button's height inside the header tab strip (the
+/// libcosmic header bar is 48 px tall; the 28 px chip centres
+/// in it).
 pub const TAB_BAR_BUTTON: f32 = 28.0;
 
 /// The hover slide-out's frame interval (~60 fps).
@@ -4589,12 +4507,12 @@ fn icon_button_style() -> cosmic::theme::Button {
 }
 
 /// A `Button::Custom` style like `small_button_style(Text,
-/// false)` for the bottom bar's "+" new-tab button (record 110):
-/// the "+" glyph is white idle and the accent `#3E88FF` while
-/// hovered (Joel, 2026-11-30: white plus icon, blue on hover),
-/// resolved through `shell_theme::plus_glyph_color` so the
-/// palette stays in one place. Pressed and disabled delegate
-/// unchanged.
+/// false)` for the header tab strip's "+" new-tab button
+/// (record 110): the "+" glyph is white idle and the accent
+/// `#3E88FF` while hovered (Joel, 2026-11-30: white plus icon,
+/// blue on hover), resolved through
+/// `shell_theme::plus_glyph_color` so the palette stays in one
+/// place. Pressed and disabled delegate unchanged.
 fn plus_button_style() -> cosmic::theme::Button {
     use cosmic::iced::core::border::Radius;
     use cosmic::widget::button::Style as ButtonStyle;
@@ -5676,12 +5594,27 @@ impl Application for PlutoBrowser {
         &mut self.core
     }
 
-    fn init(mut core: Core, use_client_decorations: Self::Flags) -> (Self, Task<Self::Message>) {
-        // libcosmic draws its header bar whenever `show_headerbar` is
-        // set (default true) — even when the window manager is already
-        // drawing a frame, which gives the window two title bars. Show
-        // it only when libcosmic is drawing the frame itself.
-        core.window.show_headerbar = use_client_decorations;
+    /// Record 131: the tab strip lives in the header bar's center
+    /// region — the tabs are part of the window frame, like
+    /// Firefox's tab strip in its (client-side) titlebar. The
+    /// header bar shows the center content instead of the title
+    /// text when it is non-empty (libcosmic's `header_bar`), so
+    /// the active tab's title is the tab itself; `header_title`
+    /// (kept in sync by `sync_window_title`) is not rendered
+    /// while tabs occupy the center. The header bar's empty areas
+    /// drag the window and double-click toggles maximise;
+    /// min/max/close ride at the header's end (libcosmic wires
+    /// all three) and never collide with the strip.
+    fn header_center(&self) -> Vec<Element<'_, Message>> {
+        vec![self.header_tab_bar()]
+    }
+
+    fn init(mut core: Core, client_decorations: Self::Flags) -> (Self, Task<Self::Message>) {
+        // Record 131: client-side decorations, always — the
+        // header bar (with the tabs in it) IS the window frame.
+        // `run()` passes `true` as the flags; the flag is kept
+        // only so the value reaches `show_headerbar` here.
+        core.window.show_headerbar = client_decorations;
         core.window.header_title = "Pluto ~ The far out browser".to_string();
         // Corner fill-in (2026-11-29, reworked 2026-11-30): the
         // window's outer frame had rounded corners on-box —
@@ -5768,17 +5701,6 @@ impl Application for PlutoBrowser {
         if default_favicon.is_none() {
             eprintln!("[pluto] bundled Pluto icon undecodable; tabs show letters");
         }
-        // Record 110: the splash logo is the same icon downscaled
-        // once to 256 px, so the splash canvas never re-uploads
-        // the 1600x1600 asset per frame (the same reason the
-        // favicon is downscaled above).
-        let splash_logo = default_favicon.as_ref().map(|icon| {
-            resize_rgba(
-                icon,
-                tab_anim::SPLASH_LOGO_PIXELS,
-                tab_anim::SPLASH_LOGO_PIXELS,
-            )
-        });
         let mut first_tab = Tab::new(0, url.clone());
         // Persisted history stores URLs only (Stage 10 Rec 8) —
         // restored entries have no state and no scroll.
@@ -5827,9 +5749,6 @@ impl Application for PlutoBrowser {
             devtools_view: prefs.devtools_view,
             menu_open: false,
             panel: None,
-            transition: None,
-            // Record 110: the splash logo, decoded above.
-            splash_logo,
             // Address-bar glow (2026-11-30): no fade running at
             // startup — the glow only appears once a load does.
             address_glow_fade: None,
@@ -5938,14 +5857,6 @@ impl Application for PlutoBrowser {
             (),
             |_| cli::cli_request_stream(),
         ));
-        // The tab transition's ticker (record 110): only while a
-        // splash or a slide is playing, so the shell is not woken
-        // at 60 fps the rest of the time.
-        if self.transition_animating() {
-            subscriptions.push(
-                cosmic::iced::time::every(HOVER_TICK).map(|_| Message::TabTransitionTick),
-            );
-        }
         // The freeze animation's ticker (record 110): only while
         // a tab is freezing or unfreezing — the same 16 ms step.
         if self.freeze_animating() {
@@ -6074,16 +5985,6 @@ impl Application for PlutoBrowser {
             Message::ToggleFreezeTab => {
                 self.menu_open = false;
                 self.toggle_freeze_tab();
-            }
-            Message::TabTransitionTick => {
-                // Record 110: advance the splash or the slide;
-                // at the end the transition clears (and the
-                // ticker with it — see `transition_animating`).
-                if let Some(transition) = self.transition.as_mut()
-                    && transition.advance()
-                {
-                    self.transition = None;
-                }
             }
             Message::FreezeTick => {
                 // Record 110: freezing tabs rise toward 1.0
@@ -8643,9 +8544,9 @@ impl Application for PlutoBrowser {
 
         // The column (UI round, 2026-11-27): the nav bar and the
         // bookmarks bar span the full window width; the web view
-        // takes the middle; the tab bar is a solid bar at the
-        // bottom (record 110 — the vertical rails are gone) and
-        // the status line spans the full width at the very bottom.
+        // takes the middle; the tab strip lives in the header bar
+        // (record 131 — the bottom tab bar is gone) and the status
+        // line spans the full width at the very bottom.
         // Bookmarks round (2026-11-28): a hidden bar takes no
         // space at all — bar and divider both go, and the web
         // view takes the space.
@@ -8665,8 +8566,6 @@ impl Application for PlutoBrowser {
         // area (a no-op when the active tab is not freezing).
         children.push(self.frozen_overlay(content));
         children.push(widget::divider::horizontal::default().into());
-        children.push(self.tab_bar());
-        children.push(widget::divider::horizontal::default().into());
         // Address-bar glow (2026-11-30): the 3px bottom progress
         // bar (Stage 11 Rec 9) is gone — the load progress now
         // traces around the address bar's outline instead (see
@@ -8681,11 +8580,6 @@ impl Application for PlutoBrowser {
         // with the layers present or absent.
         let base = widget::column(children);
         let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
-        // Record 110: the tab transition (splash or slide) rides
-        // above everything while it plays, then clears itself.
-        if let Some(overlay) = self.transition_overlay() {
-            layers.push(overlay);
-        }
         if self.menu_open {
             layers.push(self.menu_overlay());
         }
@@ -8730,75 +8624,18 @@ pub fn run() -> cosmic::iced::Result {
     // NOTE: this libcosmic pin has no `Settings::size()` builder (the field
     // is pub(crate)); the default window is 1024x768. Resize after launch
     // or set it once a size builder exists upstream.
-    let client_decorations = parse_decorations_arg().unwrap_or_else(use_client_decorations);
-    eprintln!(
-        "[pluto] window decorations: {}",
-        if client_decorations {
-            "client-side (libcosmic)"
-        } else {
-            "server-side (window manager)"
-        }
-    );
-    let settings =
-        cosmic::app::Settings::default().client_decorations(client_decorations);
+    // Record 131: client-side decorations, always — Pluto draws
+    // its own frame with libcosmic and the tabs live in the
+    // header bar. The old decoration flags and the session
+    // auto-detect are gone: there is no server-side frame to
+    // prefer, because no window manager hosts tabs in its frame
+    // (Firefox research, 2026-12-07 — Firefox always draws the
+    // strip itself too). `true` is also the flags value, so
+    // `init` shows the header bar.
+    let client_decorations = true;
+    eprintln!("[pluto] window decorations: client-side (libcosmic)");
+    let settings = cosmic::app::Settings::default().client_decorations(client_decorations);
     cosmic::app::run::<PlutoBrowser>(settings, client_decorations)
-}
-
-/// `--csd` / `--client-decorations` forces libcosmic to draw the frame;
-/// `--ssd` / `--server-decorations` forces the window manager's frame.
-/// Returns `None` when no flag is given (auto-detect per session).
-/// Last flag wins.
-fn parse_decorations_arg() -> Option<bool> {
-    let mut choice = None;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "--csd" | "--client-decorations" => choice = Some(true),
-            "--ssd" | "--server-decorations" => choice = Some(false),
-            _ => {}
-        }
-    }
-    choice
-}
-
-/// Whether libcosmic should draw the window frame itself (client-side
-/// decorations). Use the window manager's frame when it provides one;
-/// only fall back to libcosmic drawing it where the WM doesn't — GNOME
-/// (Mutter on Wayland offers no server-side decorations). Without this,
-/// Pluto's window has no title bar or window controls at all on such
-/// desktops, because the app draws no header bar of its own there.
-fn use_client_decorations() -> bool {
-    let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match session.as_str() {
-        // X11 window managers draw the frame (KWin, Mutter, Xfwm...).
-        "x11" => false,
-        "wayland" => {
-            // GNOME is the holdout; KDE, Xfce (its Wayland session runs
-            // on labwc), sway, Hyprland, COSMIC and other wlroots
-            // compositors offer server-side decorations. An unknown
-            // compositor falls back to libcosmic drawing.
-            desktop.contains("gnome")
-                || !(desktop.contains("kde")
-                    || desktop.contains("xfce")
-                    || desktop.contains("sway")
-                    || desktop.contains("hyprland")
-                    || desktop.contains("cosmic")
-                    || desktop.contains("wlroots")
-                    || desktop.contains("labwc")
-                    || desktop.contains("wayfire"))
-        }
-        _ => {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                desktop.contains("gnome") || desktop.is_empty()
-            } else {
-                // X11 (DISPLAY set) or no display vars: the WM usually
-                // draws the frame.
-                false
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -9157,113 +8994,69 @@ mod tests {
         assert_eq!(shown[49].url, "https://example.com/10");
     }
 
-    // UI round (2026-11-27): tabs are vertical only, on the
-    // left edge by default. The constant pin is the contract.
+    // Record 131: the tabs live in the header bar now, not a
+    // bottom bar. The constant pin is the contract: tabs are a
+    // fixed width (never shrink to nothing; overflow scrolls the
+    // strip instead) and 28 px tall, centred in the 48 px header.
     #[test]
-    fn bottom_tab_bar_has_fixed_width_tabs() {
-        // Record 110: the bottom bar's tabs are a fixed width —
-        // they never shrink to nothing; overflow scrolls the bar
-        // instead. The bar itself is 36 px tall, tabs 28 px.
+    fn header_tab_bar_has_fixed_width_tabs() {
         assert_eq!(TAB_WIDTH, 176.0);
-        assert_eq!(TAB_BAR_HEIGHT, 36.0);
         assert_eq!(TAB_BAR_BUTTON, 28.0);
-        const { assert!(TAB_WIDTH > TAB_BAR_HEIGHT) };
-        // The bar builds with several tabs (and a frozen one) —
-        // the view helper is exercised headlessly; the assertions
-        // are on the state that builds it.
+        const { assert!(TAB_WIDTH > TAB_BAR_BUTTON) };
+        // The strip builds with several tabs (and a frozen one) —
+        // the header helper is exercised headlessly; the
+        // assertions are on the state that builds it.
         let (dir, home, mut app) = test_shell("tab-bar-widths");
         app.new_tab("https://example.com".to_string());
         app.new_tab("https://example.org".to_string());
         assert_eq!(app.tabs.len(), 3);
-        let _ = app.tab_bar();
+        let _ = app.header_tab_bar();
+        // The strip is what the header's center region shows.
+        assert_eq!(app.header_center().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
 
     #[test]
-    fn new_blank_tab_plays_the_splash() {
-        // Record 110: opening a blank page plays the logo splash
-        // (slide up, Pluto logo, one orbit), then clears itself.
-        // A new tab on a real URL plays no splash.
-        let (dir, home, mut app) = test_shell("splash-blank");
-        assert!(app.transition.is_none());
-        app.new_tab("https://example.com".to_string());
-        assert!(
-            app.transition.is_none(),
-            "a real URL opens with no splash"
-        );
+    fn tab_switch_is_instant_with_no_animation() {
+        // Record 131: opening a blank tab and selecting an
+        // existing tab both switch at once — no splash, no slide,
+        // no ticker. Selecting the active tab stays a no-op.
+        let (dir, home, mut app) = test_shell("switch-instant");
         let _ = app.update(Message::NewTab);
-        let transition = app.transition.expect("a blank tab plays the splash");
-        assert_eq!(transition.kind, tab_anim::TransitionKind::Splash);
-        assert_eq!(transition.progress, 0.0);
         assert_eq!(app.active().active_url, "about:blank");
-        // The splash runs to completion on the ticker, then clears.
-        let mut ticks = 0;
-        while app.transition.is_some() {
-            let _ = app.update(Message::TabTransitionTick);
-            ticks += 1;
-            assert!(ticks < 300, "the splash never finished");
-        }
-        assert!(ticks > 50, "the splash is not instant");
-        let _ = std::fs::remove_dir_all(&dir);
-        restore_test_home(home);
-    }
-
-    #[test]
-    fn selecting_an_existing_tab_plays_the_slide() {
-        // Record 110: selecting an already-open tab plays the
-        // slide curtain over its real painted content — no logo,
-        // no orbit. The slide is much quicker than the splash.
-        let (dir, home, mut app) = test_shell("slide-existing");
+        assert_eq!(app.active_tab, 1);
         app.new_tab("https://example.com".to_string());
         app.new_tab("https://example.org".to_string());
-        assert!(app.transition.is_none());
+        // Tab 0 is the shell's first tab (the homepage URL).
+        let first_url = app.tabs[0].active_url.clone();
         let _ = app.update(Message::SelectTab(0));
-        let transition = app.transition.expect("selecting a tab plays the slide");
-        assert_eq!(transition.kind, tab_anim::TransitionKind::Slide);
-        let mut ticks = 0;
-        while app.transition.is_some() {
-            let _ = app.update(Message::TabTransitionTick);
-            ticks += 1;
-            assert!(ticks < 100, "the slide never finished");
-        }
-        assert!(ticks < 40, "the slide is quick");
         assert_eq!(app.active_tab, 0);
-        let _ = std::fs::remove_dir_all(&dir);
-        restore_test_home(home);
-    }
-
-    #[test]
-    fn selecting_the_active_tab_plays_nothing() {
-        // Record 110: no selection change, no animation — the
-        // splash and the slide both need a real switch.
-        let (dir, home, mut app) = test_shell("slide-noop");
-        app.new_tab("https://example.com".to_string());
-        assert!(app.transition.is_none());
+        assert_eq!(app.active().active_url, first_url);
         let active = app.active_tab;
         let _ = app.update(Message::SelectTab(active));
-        assert!(app.transition.is_none());
+        assert_eq!(app.active_tab, active);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
 
     #[test]
-    fn splash_logo_is_downscaled_once_at_startup() {
-        // Record 110: the splash logo is the bundled Pluto icon
-        // at 256 px, so the splash canvas never re-uploads the
-        // 1600x1600 asset per frame (the same reason the favicon
-        // is downscaled).
-        let (dir, home, app) = test_shell("splash-logo");
-        let logo = app
-            .splash_logo
-            .as_ref()
-            .expect("bundled Pluto icon decodes at startup");
-        assert_eq!(logo.width, tab_anim::SPLASH_LOGO_PIXELS);
-        assert_eq!(logo.height, tab_anim::SPLASH_LOGO_PIXELS);
-        assert!(logo.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+    fn freeze_still_works_from_the_header_tab_strip() {
+        // Record 131: freeze/unfreeze did not move with the
+        // animations — Ctrl+Shift+F still freezes the active tab
+        // from the header strip, and the frozen tab still shows
+        // its ❄ marker in its tab chip.
+        let (dir, home, mut app) = test_shell("freeze-header");
+        let (tx, _rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let _ = app.update(Message::ToggleFreezeTab);
+        assert!(app.active().frozen);
+        // The strip still builds for a frozen tab (chip + glow).
+        let _ = app.header_tab_bar();
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
+
 
     #[test]
     fn freeze_saves_state_to_disk_and_shuts_the_renderer_down() {
@@ -9367,10 +9160,6 @@ mod tests {
         let _ = app.update(Message::SelectTab(0));
         assert!(!app.tabs[0].frozen);
         assert_eq!(app.active_tab, 0);
-        assert_eq!(
-            app.transition.as_ref().map(|t| t.kind),
-            Some(tab_anim::TransitionKind::Slide)
-        );
         let frozen_dir = frozen::frozen_dir().expect("temp HOME has a profile dir");
         assert!(frozen::load(&frozen_dir, tab_id).is_none());
         let mut saw_commit = false;
@@ -12066,7 +11855,7 @@ mod tests {
     #[test]
     fn settings_prefs_round_trip_without_tab_placement() {
         // Record 110: the Tabs section is gone from Settings
-        // (the bottom bar is the only tab UI) — prefs still
+        // (the header strip is the only tab UI) — prefs still
         // round-trip, and a prefs file that still carries a
         // tab_placement key loads fine (the key is ignored).
         let (dir, home, mut app) = test_shell("settings-prefs");

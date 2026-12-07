@@ -168,8 +168,8 @@ pub const SANDBOX_CHROOT_ENV: &str = "PLUTO_SANDBOX_CHROOT";
 /// shell and echoed by the worker — nothing hardcodes 0
 /// anymore), or `None` for a normal browser launch. `--tab-id`
 /// defaults to 0 when absent, for children spawned before the
-/// flag existed. Any other flag (e.g. `--csd`) is ignored here —
-/// the decorations parser in `main.rs` handles those.
+/// flag existed. Any other flag is ignored here (record 131:
+/// there is no decorations parser anymore — CSD is unconditional).
 pub fn parse_renderer_args() -> Option<(RawFd, u64)> {
     let mut args = std::env::args().skip(1);
     let mut fd: Option<RawFd> = None;
