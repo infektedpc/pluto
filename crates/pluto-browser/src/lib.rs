@@ -132,6 +132,63 @@ enum TabKind {
 /// before any worker is involved.
 pub const SETTINGS_URL: &str = "about:settings";
 
+/// A tab's renderer sandbox state (record 125, M10 Rec 3),
+/// derived from the child's `SandboxReport`, the in-process
+/// fallback flag, and the crash policy — so the shell can say,
+/// per tab, whether the renderer is confined, degraded, or
+/// dead, instead of the state living only in log lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxState {
+    /// No report yet (a fresh out-of-process tab, before the
+    /// child's first report) — nothing to show.
+    Unknown,
+    /// All layers landed and the self-test passed: the renderer
+    /// is confined. Nothing to show.
+    Sandboxed,
+    /// A layer did not land: the renderer runs, but degraded.
+    Degraded,
+    /// The escape hatch is in use (`--no-sandbox` /
+    /// `PLUTO_NO_SANDBOX=1`): the renderer runs unconfined.
+    Disabled,
+    /// The layers landed but the self-test proved a restriction
+    /// does not hold: the sandbox cannot be trusted.
+    SelfTestFailed,
+    /// The renderer runs in-process (spawn fallback): no
+    /// sandbox at all, and no report will ever arrive.
+    InProcess,
+    /// Three crashes in 60 s: the restart policy left the tab
+    /// dead until Reload.
+    Dead,
+}
+
+/// One sandbox / renderer-lifecycle transition, recorded per
+/// tab (record 125, M10 Rec 3) so a degraded-mode change is a
+/// durable record on the tab — not a log line that scrolls
+/// away. The log is capped (see [`Tab::record_sandbox_event`]);
+/// the status bar shows the latest state derived from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SandboxEvent {
+    /// The escape hatch is in use for this tab.
+    SandboxDisabled,
+    /// A load-bearing (or any) layer did not land: the names
+    /// that are OFF.
+    Degraded { off: Vec<String> },
+    /// The self-test failed: the probe names that failed.
+    SelfTestFailed { checks: Vec<String> },
+    /// The renderer fell back to the in-process worker.
+    InProcessFallback,
+    /// The renderer died (clean EOF, IPC failure, spawn
+    /// failure, or a respawn failure): the bridge's reason.
+    RendererCrashed { reason: String },
+    /// The watchdog killed an unresponsive renderer: the
+    /// bridge's reason (always starts "renderer unresponsive
+    /// (watchdog").
+    WatchdogKill { reason: String },
+    /// A fresh renderer reported in after a crash: the tab
+    /// recovered on the next navigation.
+    RendererRespawned,
+}
+
 struct Tab {
     /// Shell-assigned id, echoed by the worker (never hardcoded 0).
     id: u64,
@@ -298,6 +355,24 @@ struct Tab {
     /// `SandboxReport` (Stage 13 Rec 12a): empty until the first
     /// report arrives (in-process tabs never report).
     sandbox_layers: Vec<(String, bool)>,
+    /// The child's sandbox self-test probe results (record 125,
+    /// M10 Rec 3): empty until the first report arrives, and
+    /// empty when the sandbox is disabled (nothing to test).
+    /// A `false` entry means the restriction the probe checks
+    /// does not hold — the sandbox cannot be trusted even when
+    /// every layer reports landed.
+    sandbox_self_test: Vec<(String, bool)>,
+    /// The tab's renderer runs in-process (record 125, M10 Rec
+    /// 3): set when the bridge reports `RendererMode` after
+    /// falling back to the in-process worker. An in-process tab
+    /// is unsandboxed and never sends a `SandboxReport`.
+    renderer_in_process: bool,
+    /// Sandbox / renderer-lifecycle transitions, newest last
+    /// (record 125, M10 Rec 3): degraded reports, self-test
+    /// failures, crashes, watchdog kills, respawns, and the
+    /// in-process fallback — capped at 8, so the record stays
+    /// small and the latest transition is always present.
+    sandbox_events: Vec<SandboxEvent>,
     /// Sad-tab state (Stage 13 Rec 12c): set on
     /// `RendererCrashed`, cleared on the next successful
     /// navigation or Reload.
@@ -397,6 +472,9 @@ impl Tab {
             inspector_gone: false,
             devtools_style_drafts: std::collections::HashMap::new(),
             sandbox_layers: Vec::new(),
+            sandbox_self_test: Vec::new(),
+            renderer_in_process: false,
+            sandbox_events: Vec::new(),
             crashed: false,
             crash_times: Vec::new(),
             crash_reason: String::new(),
@@ -409,6 +487,85 @@ impl Tab {
             script_opened: false,
             pending_opener: None,
             pending_no_referrer: false,
+        }
+    }
+
+    /// The tab's renderer sandbox state (record 125, M10 Rec 3):
+    /// derived from the child's report, the in-process fallback
+    /// flag, and the crash policy. Priority is deliberate — a
+    /// dead tab is dead whatever its last report said, and an
+    /// in-process tab is unsandboxed even though no report ever
+    /// arrives for it.
+    fn sandbox_state(&self) -> SandboxState {
+        if self.dead {
+            return SandboxState::Dead;
+        }
+        if self.renderer_in_process {
+            return SandboxState::InProcess;
+        }
+        if self
+            .sandbox_layers
+            .iter()
+            .any(|(name, ok)| name == "sandbox-disabled" && !*ok)
+        {
+            return SandboxState::Disabled;
+        }
+        if self.sandbox_self_test.iter().any(|(_, ok)| !*ok) {
+            return SandboxState::SelfTestFailed;
+        }
+        if self.sandbox_layers.is_empty() {
+            return SandboxState::Unknown;
+        }
+        if self.sandbox_layers.iter().any(|(_, ok)| !*ok) {
+            return SandboxState::Degraded;
+        }
+        SandboxState::Sandboxed
+    }
+
+    /// The sandbox suffix for the status bar (record 125, M10
+    /// Rec 3): `Some` exactly when the state is something the
+    /// user must see — degraded, disabled, a failed self-test,
+    /// or in-process. `None` for sandboxed (clean), unknown (no
+    /// report yet), and dead (the status line already says the
+    /// tab is dead and Reload is the only way out).
+    fn sandbox_status_suffix(&self) -> Option<String> {
+        match self.sandbox_state() {
+            SandboxState::Degraded => {
+                let off: Vec<&str> = self
+                    .sandbox_layers
+                    .iter()
+                    .filter(|(_, ok)| !*ok)
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                Some(format!("sandbox degraded: {} OFF", off.join(", ")))
+            }
+            SandboxState::Disabled => {
+                Some("sandbox DISABLED — renderer unconfined".to_string())
+            }
+            SandboxState::SelfTestFailed => {
+                let checks: Vec<&str> = self
+                    .sandbox_self_test
+                    .iter()
+                    .filter(|(_, ok)| !*ok)
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                Some(format!("sandbox self-test failed: {}", checks.join(", ")))
+            }
+            SandboxState::InProcess => {
+                Some("renderer running in-process (unsandboxed)".to_string())
+            }
+            SandboxState::Sandboxed | SandboxState::Unknown | SandboxState::Dead => None,
+        }
+    }
+
+    /// Record one sandbox / renderer-lifecycle transition on
+    /// this tab (record 125, M10 Rec 3), keeping the last 8 —
+    /// the record stays small, and the latest transition is
+    /// always present for the status bar and for tests.
+    fn record_sandbox_event(&mut self, event: SandboxEvent) {
+        self.sandbox_events.push(event);
+        if self.sandbox_events.len() > 8 {
+            self.sandbox_events.remove(0);
         }
     }
 
@@ -6543,34 +6700,108 @@ impl Application for PlutoBrowser {
                         // one tab must never touch the other's fetch.
                         self.broker.cancel(tab_id, request_id);
                     }
-                    RendererToBrowser::SandboxReport { layers } => {
-                        // Stage 13 Rec 12a: record the per-layer
-                        // results; warn in the status line when a
-                        // load-bearing layer (user-namespace,
-                        // chroot, seccomp) is OFF — the tab still
-                        // loads, but the user should know the
-                        // sandbox is degraded.
-                        let off: Vec<&str> = layers
-                            .iter()
-                            .filter(|(name, ok)| {
-                                !*ok && matches!(
-                                    name.as_str(),
-                                    "user-namespace" | "chroot" | "seccomp"
-                                )
-                            })
-                            .map(|(name, _)| name.as_str())
-                            .collect();
-                        if !off.is_empty() {
+                    RendererToBrowser::SandboxReport {
+                        layers,
+                        self_test,
+                    } => {
+                        // Stage 13 Rec 12a + record 125 (M10 Rec
+                        // 3): record the per-layer results and
+                        // the self-test probes; derive the tab's
+                        // sandbox state and show it in the status
+                        // line — persistently, via the status-bar
+                        // suffix (see `view()`), not just this
+                        // one status write, which the next
+                        // navigation would overwrite. A report
+                        // arriving while the tab is crashed is a
+                        // respawn: a fresh renderer recovered the
+                        // tab on the next navigation.
+                        let was_crashed = self.tabs[tab_index].crashed;
+                        self.tabs[tab_index].sandbox_layers = layers;
+                        self.tabs[tab_index].sandbox_self_test = self_test;
+                        let tab = &mut self.tabs[tab_index];
+                        match tab.sandbox_state() {
+                            SandboxState::Disabled => {
+                                eprintln!(
+                                    "[pluto] sandbox DISABLED on tab {tab_id} — renderer unconfined"
+                                );
+                                tab.status =
+                                    "Sandbox DISABLED — renderer unconfined".to_string();
+                                tab.record_sandbox_event(SandboxEvent::SandboxDisabled);
+                            }
+                            SandboxState::SelfTestFailed => {
+                                let checks: Vec<String> = tab
+                                    .sandbox_self_test
+                                    .iter()
+                                    .filter(|(_, ok)| !*ok)
+                                    .map(|(name, _)| name.clone())
+                                    .collect();
+                                eprintln!(
+                                    "[pluto] sandbox self-test failed on tab {tab_id}: {}",
+                                    checks.join(", ")
+                                );
+                                tab.status = format!(
+                                    "Sandbox self-test failed: {}",
+                                    checks.join(", ")
+                                );
+                                tab.record_sandbox_event(SandboxEvent::SelfTestFailed {
+                                    checks,
+                                });
+                            }
+                            SandboxState::Degraded => {
+                                let off: Vec<String> = tab
+                                    .sandbox_layers
+                                    .iter()
+                                    .filter(|(_, ok)| !*ok)
+                                    .map(|(name, _)| name.clone())
+                                    .collect();
+                                eprintln!(
+                                    "[pluto] sandbox degraded on tab {tab_id}: {} OFF",
+                                    off.join(", ")
+                                );
+                                tab.status =
+                                    format!("Sandbox degraded: {} OFF", off.join(", "));
+                                tab.record_sandbox_event(SandboxEvent::Degraded { off });
+                            }
+                            SandboxState::Sandboxed => {
+                                if was_crashed {
+                                    eprintln!(
+                                        "[pluto] renderer respawned on tab {tab_id} — sandbox ok"
+                                    );
+                                    tab.record_sandbox_event(
+                                        SandboxEvent::RendererRespawned,
+                                    );
+                                }
+                            }
+                            SandboxState::Unknown | SandboxState::InProcess | SandboxState::Dead => {
+                                // Unreachable for a report (a
+                                // report means layers arrived),
+                                // except Dead: a report from the
+                                // fresh renderer of a dead tab
+                                // stays dead until Reload, and
+                                // the state derivation already
+                                // says so — nothing to record.
+                            }
+                        }
+                    }
+                    RendererToBrowser::RendererMode { in_process } => {
+                        // Record 125 (M10 Rec 3): the bridge fell
+                        // back to the in-process worker — this
+                        // tab's renderer is unsandboxed, and no
+                        // `SandboxReport` will ever arrive for
+                        // it. Say so loudly, in the status line
+                        // and in the tab's event record, instead
+                        // of leaving the tab looking merely
+                        // "unknown".
+                        if in_process {
                             eprintln!(
-                                "[pluto] sandbox degraded on tab {}: {} OFF",
-                                tab_id,
-                                off.join(", ")
+                                "[pluto] renderer running in-process on tab {tab_id} — unsandboxed"
                             );
                             let tab = &mut self.tabs[tab_index];
+                            tab.renderer_in_process = true;
                             tab.status =
-                                format!("Sandbox degraded: {} OFF", off.join(", "));
+                                "Renderer running in-process (unsandboxed)".to_string();
+                            tab.record_sandbox_event(SandboxEvent::InProcessFallback);
                         }
-                        self.tabs[tab_index].sandbox_layers = layers;
                     }
                     RendererToBrowser::Heartbeat => {
                         // Stage 13 Rec 12b: the watchdog lives in
@@ -6597,6 +6828,23 @@ impl Application for PlutoBrowser {
                         tab.crash_reason = reason.clone();
                         tab.crash_times.retain(|t| now.duration_since(*t).as_secs() < 60);
                         tab.crash_times.push(now);
+                        // Record 125 (M10 Rec 3): record the
+                        // crash as a transition on the tab — a
+                        // watchdog kill is its own event (the
+                        // bridge's reason starts "renderer
+                        // unresponsive (watchdog"), every other
+                        // death carries its reason — so the
+                        // kill/reload cycle is a durable record,
+                        // not a log line.
+                        if reason.starts_with("renderer unresponsive (watchdog") {
+                            tab.record_sandbox_event(SandboxEvent::WatchdogKill {
+                                reason: reason.clone(),
+                            });
+                        } else {
+                            tab.record_sandbox_event(SandboxEvent::RendererCrashed {
+                                reason: reason.clone(),
+                            });
+                        }
                         // Restart policy: three crashes in 60 s
                         // makes the tab dead — only Reload may
                         // navigate it until the user reloads.
@@ -8374,6 +8622,16 @@ impl Application for PlutoBrowser {
             }
             Some((received, None)) => format!("Loading… {received} bytes"),
             None => active.status.clone(),
+        };
+        // Record 125 (M10 Rec 3): the sandbox state rides the
+        // status line persistently — a degraded/disabled/
+        // self-test-failed/in-process tab keeps saying so on
+        // every status, not just the one status write that
+        // announced it (the next navigation would otherwise
+        // overwrite it and the state would go invisible again).
+        let status_text = match active.sandbox_status_suffix() {
+            Some(suffix) => format!("{status_text} — {suffix}"),
+            None => status_text,
         };
         let status = widget::row([widget::text(status_text).size(12).into()]).padding(4);
 
@@ -12900,10 +13158,11 @@ mod tests {
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
         assert!(version.output.contains("0.1.0"));
-        // The IPC protocol version (Record 116 bumped it 23 ->
-        // 24: `CommitNavigation` gained `no_referrer`, appended
+        // The IPC protocol version (Record 125 bumped it 24 ->
+        // 25: `SandboxReport` gained the self-test results, and
+        // `RendererToBrowser` gained `RendererMode`, appended
         // last so existing postcard discriminants never move).
-        assert!(version.output.contains("24"));
+        assert!(version.output.contains("25"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -13133,6 +13392,268 @@ mod tests {
         let loaded = load_shell_prefs();
         assert_eq!(loaded.devtools_height_frac, 0.6);
         assert_eq!(loaded.devtools_view, DevToolsView::Terminal);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // Record 125 (M10 Rec 3): the sandbox state derivation, the
+    // event log, and the shell-side handling of `SandboxReport`,
+    // `RendererMode`, and `RendererCrashed`.
+
+    #[test]
+    fn record125_sandbox_state_derivation() {
+        let mut tab = Tab::new(0, "https://example.com/".to_string());
+        assert_eq!(tab.sandbox_state(), SandboxState::Unknown);
+        assert_eq!(tab.sandbox_status_suffix(), None);
+        // All layers + self-test ok: sandboxed, nothing to show.
+        tab.sandbox_layers = vec![
+            ("user-namespace".to_string(), true),
+            ("chroot".to_string(), true),
+            ("seccomp".to_string(), true),
+        ];
+        tab.sandbox_self_test = vec![
+            ("fs-etc-passwd".to_string(), true),
+            ("seccomp-ptrace".to_string(), true),
+        ];
+        assert_eq!(tab.sandbox_state(), SandboxState::Sandboxed);
+        assert_eq!(tab.sandbox_status_suffix(), None);
+        // One load-bearing layer off: degraded, suffix names it.
+        tab.sandbox_layers = vec![
+            ("user-namespace".to_string(), true),
+            ("chroot".to_string(), false),
+            ("seccomp".to_string(), true),
+        ];
+        assert_eq!(tab.sandbox_state(), SandboxState::Degraded);
+        assert_eq!(
+            tab.sandbox_status_suffix().as_deref(),
+            Some("sandbox degraded: chroot OFF")
+        );
+        // The escape hatch: disabled, even with nothing else off
+        // — and the self-test is empty there (nothing to test).
+        tab.sandbox_layers = vec![("sandbox-disabled".to_string(), false)];
+        tab.sandbox_self_test = Vec::new();
+        assert_eq!(tab.sandbox_state(), SandboxState::Disabled);
+        assert_eq!(
+            tab.sandbox_status_suffix().as_deref(),
+            Some("sandbox DISABLED — renderer unconfined")
+        );
+        // Layers ok but a probe failed: the sandbox cannot be
+        // trusted, whatever the layers say.
+        tab.sandbox_layers = vec![
+            ("user-namespace".to_string(), true),
+            ("chroot".to_string(), true),
+            ("seccomp".to_string(), true),
+        ];
+        tab.sandbox_self_test = vec![
+            ("fs-etc-passwd".to_string(), true),
+            ("seccomp-ptrace".to_string(), false),
+        ];
+        assert_eq!(tab.sandbox_state(), SandboxState::SelfTestFailed);
+        assert_eq!(
+            tab.sandbox_status_suffix().as_deref(),
+            Some("sandbox self-test failed: seccomp-ptrace")
+        );
+        // In-process beats everything but death.
+        tab.renderer_in_process = true;
+        assert_eq!(tab.sandbox_state(), SandboxState::InProcess);
+        assert_eq!(
+            tab.sandbox_status_suffix().as_deref(),
+            Some("renderer running in-process (unsandboxed)")
+        );
+        // Dead beats in-process — and has no suffix, because the
+        // status line already says the tab is dead.
+        tab.dead = true;
+        assert_eq!(tab.sandbox_state(), SandboxState::Dead);
+        assert_eq!(tab.sandbox_status_suffix(), None);
+    }
+
+    #[test]
+    fn record125_sandbox_event_log_caps_at_eight() {
+        let mut tab = Tab::new(0, "https://example.com/".to_string());
+        for i in 0..12 {
+            tab.record_sandbox_event(SandboxEvent::RendererCrashed {
+                reason: format!("crash {i}"),
+            });
+        }
+        assert_eq!(tab.sandbox_events.len(), 8);
+        assert_eq!(
+            tab.sandbox_events[0],
+            SandboxEvent::RendererCrashed {
+                reason: "crash 4".to_string()
+            },
+            "oldest events evict first"
+        );
+        assert_eq!(
+            tab.sandbox_events[7],
+            SandboxEvent::RendererCrashed {
+                reason: "crash 11".to_string()
+            },
+            "latest event is kept"
+        );
+    }
+
+    #[test]
+    fn record125_sandbox_report_drives_status_and_events() {
+        let (dir, home, mut app) = test_shell("record125-sandbox-report");
+        let tab_id = app.active().id;
+        // Degraded report: status names the layer, event recorded.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::SandboxReport {
+                layers: vec![
+                    ("user-namespace".to_string(), true),
+                    ("chroot".to_string(), false),
+                    ("seccomp".to_string(), true),
+                ],
+                self_test: vec![("fs-etc-passwd".to_string(), true)],
+            },
+        ));
+        assert!(
+            app.active().status.contains("Sandbox degraded: chroot OFF"),
+            "status: {}",
+            app.active().status
+        );
+        assert!(
+            app.active().sandbox_events.contains(&SandboxEvent::Degraded {
+                off: vec!["chroot".to_string()]
+            }),
+            "events: {:?}",
+            app.active().sandbox_events
+        );
+        assert_eq!(app.active().sandbox_state(), SandboxState::Degraded);
+        // Self-test failure beats a clean layer set.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::SandboxReport {
+                layers: vec![
+                    ("user-namespace".to_string(), true),
+                    ("chroot".to_string(), true),
+                    ("seccomp".to_string(), true),
+                ],
+                self_test: vec![
+                    ("fs-etc-passwd".to_string(), true),
+                    ("seccomp-ptrace".to_string(), false),
+                ],
+            },
+        ));
+        assert!(
+            app.active()
+                .status
+                .contains("Sandbox self-test failed: seccomp-ptrace"),
+            "status: {}",
+            app.active().status
+        );
+        assert_eq!(
+            app.active().sandbox_state(),
+            SandboxState::SelfTestFailed
+        );
+        // Escape hatch: disabled, even though nothing else is off.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::SandboxReport {
+                layers: vec![("sandbox-disabled".to_string(), false)],
+                self_test: vec![],
+            },
+        ));
+        assert_eq!(app.active().sandbox_state(), SandboxState::Disabled);
+        assert!(
+            app.active()
+                .sandbox_events
+                .contains(&SandboxEvent::SandboxDisabled),
+            "events: {:?}",
+            app.active().sandbox_events
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn record125_renderer_mode_marks_tab_in_process() {
+        let (dir, home, mut app) = test_shell("record125-renderer-mode");
+        let tab_id = app.active().id;
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::RendererMode { in_process: true },
+        ));
+        assert!(app.active().renderer_in_process);
+        assert_eq!(app.active().sandbox_state(), SandboxState::InProcess);
+        assert!(
+            app.active().status.contains("in-process"),
+            "status: {}",
+            app.active().status
+        );
+        assert!(
+            app.active()
+                .sandbox_events
+                .contains(&SandboxEvent::InProcessFallback),
+            "events: {:?}",
+            app.active().sandbox_events
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn record125_crash_watchdog_and_respawn_events() {
+        let (dir, home, mut app) = test_shell("record125-crash-events");
+        let tab_id = app.active().id;
+        // Watchdog kill: its own event, distinct from a crash.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::RendererCrashed {
+                reason: "renderer unresponsive (watchdog: no heartbeat or progress for 30s)"
+                    .to_string(),
+            },
+        ));
+        assert!(
+            app.active()
+                .sandbox_events
+                .iter()
+                .any(|e| matches!(e, SandboxEvent::WatchdogKill { .. })),
+            "events: {:?}",
+            app.active().sandbox_events
+        );
+        // Plain crash: its own event, with the reason kept.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::RendererCrashed {
+                reason: "renderer exited".to_string(),
+            },
+        ));
+        assert!(
+            app.active().sandbox_events.iter().any(|e| matches!(
+                e,
+                SandboxEvent::RendererCrashed { reason }
+                    if reason == "renderer exited"
+            )),
+            "events: {:?}",
+            app.active().sandbox_events
+        );
+        // A fresh all-ok report while crashed: respawn recorded,
+        // state back to sandboxed.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::SandboxReport {
+                layers: vec![
+                    ("user-namespace".to_string(), true),
+                    ("chroot".to_string(), true),
+                    ("seccomp".to_string(), true),
+                ],
+                self_test: vec![
+                    ("fs-etc-passwd".to_string(), true),
+                    ("seccomp-ptrace".to_string(), true),
+                ],
+            },
+        ));
+        assert!(
+            app.active()
+                .sandbox_events
+                .iter()
+                .any(|e| matches!(e, SandboxEvent::RendererRespawned)),
+            "events: {:?}",
+            app.active().sandbox_events
+        );
+        assert_eq!(app.active().sandbox_state(), SandboxState::Sandboxed);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

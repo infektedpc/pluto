@@ -214,6 +214,19 @@ fn sandbox_warn(message: &str) {
     eprintln!("[pluto-sandbox] {message}");
 }
 
+/// The sandbox install outcome (record 125, M10 Rec 3): the
+/// per-layer results plus the self-test's probe results, so the
+/// shell knows — instead of trusting install return codes —
+/// which restrictions actually hold.
+pub struct SandboxInstall {
+    /// Per-layer install results, in install order.
+    pub layers: Vec<(String, bool)>,
+    /// Self-test probe results, in probe order (see
+    /// [`SELF_TEST_PROBES`]); empty when the sandbox is
+    /// disabled, since there is nothing to test.
+    pub self_test: Vec<(String, bool)>,
+}
+
 /// SANDBOX HOOK (Stage 9 Rec 10).
 ///
 /// Called in the `--renderer` child right after the handshake and
@@ -235,14 +248,20 @@ fn sandbox_warn(message: &str) {
 /// Install the sandbox layers and return the per-layer results
 /// (Stage 13 Rec 12a): the child reports them to the browser over
 /// IPC before the first navigation, so the shell knows — instead
-/// of guessing — which layers landed.
-pub fn install_sandbox_hook(ipc_fd: RawFd) -> Vec<(String, bool)> {
+/// of guessing — which layers landed. Record 125 runs the
+/// sandbox self-test as part of the install (see
+/// [`install_seccomp_with_self_test`]) and returns its probe
+/// results alongside the layers.
+pub fn install_sandbox_hook(ipc_fd: RawFd) -> SandboxInstall {
     if sandbox_disabled() {
         sandbox_warn(
             "sandbox DISABLED via --no-sandbox / PLUTO_NO_SANDBOX=1 — UNSAFE: \
              the renderer runs unconfined. Never ship this.",
         );
-        return vec![("sandbox-disabled".to_string(), false)];
+        return SandboxInstall {
+            layers: vec![("sandbox-disabled".to_string(), false)],
+            self_test: Vec::new(),
+        };
     }
     let mut results: Vec<(&'static str, bool)> = Vec::new();
     attempt_layer(&mut results, "user-namespace", install_user_namespace);
@@ -264,16 +283,354 @@ pub fn install_sandbox_hook(ipc_fd: RawFd) -> Vec<(String, bool)> {
             Err(io::Error::last_os_error())
         }
     });
-    attempt_layer(&mut results, "seccomp", install_seccomp);
+    // Record 125: seccomp installs last, with the self-test's
+    // grandchild probing the finished sandbox first (see below).
+    let (seccomp_ok, self_test) = install_seccomp_with_self_test();
+    results.push(("seccomp", seccomp_ok));
     let summary: Vec<String> = results
         .iter()
         .map(|(name, ok)| format!("{name}={}", if *ok { "ok" } else { "OFF" }))
         .collect();
     eprintln!("[pluto-sandbox] layers: {}", summary.join(" "));
-    results
-        .into_iter()
-        .map(|(name, ok)| (name.to_string(), ok))
+    let test_summary: Vec<String> = self_test
+        .iter()
+        .map(|(name, ok)| format!("{name}={}", if *ok { "ok" } else { "FAIL" }))
+        .collect();
+    eprintln!("[pluto-sandbox] self-test: {}", test_summary.join(" "));
+    SandboxInstall {
+        layers: results
+            .into_iter()
+            .map(|(name, ok)| (name.to_string(), ok))
+            .collect(),
+        self_test,
+    }
+}
+
+/// Install the seccomp filter as layer 8, with the sandbox
+/// self-test (record 125, M10 Rec 3) running first: the filter
+/// program is built once, then a grandchild is forked (before
+/// this process installs the filter — `fork` itself is not in
+/// the allow-list, so the fork must precede the install), the
+/// grandchild installs the identical filter and probes the
+/// restrictions, and this process installs the filter
+/// afterwards. Returns `(seccomp layer result, self-test
+/// results)`.
+///
+/// The fork happens on the renderer's single-threaded tokio
+/// runtime (`new_current_thread`, before any worker thread or
+/// `spawn_blocking` exists), so the grandchild's post-fork calls
+/// are safe: it installs the pre-built filter with one `prctl`,
+/// runs the probes with raw `libc` calls on stack buffers, and
+/// exits via `_exit` — no allocation, no Rust runtime teardown.
+fn install_seccomp_with_self_test() -> (bool, Vec<(String, bool)>) {
+    let program = match seccomp_program() {
+        Ok(program) => program,
+        Err(e) => {
+            sandbox_warn(&format!("seccomp filter setup failed: {e}"));
+            return (false, vec![("self-test-setup".to_string(), false)]);
+        }
+    };
+    let self_test = run_sandbox_self_test(&program);
+    match install_seccomp_filter(&program.prog) {
+        Ok(()) => (true, self_test),
+        Err(e) => {
+            sandbox_warn(&format!("seccomp install failed: {e}"));
+            (false, self_test)
+        }
+    }
+}
+
+/// The self-test's probes, in run order. `seccomp-ptrace` runs
+/// LAST: it is the only probe expected to kill the grandchild
+/// (the filter blocks `ptrace`), and the parent reads that death
+/// as a pass — so no probe may follow it. `net-loopback-down`
+/// runs only when the net namespace is opted in (see
+/// [`run_sandbox_self_test`]); it is inserted before
+/// `seccomp-ptrace` when it runs.
+const SELF_TEST_PROBES: &[&str] = &[
+    "fs-etc-passwd",
+    "fs-proc-hidden",
+    "caps-dropped",
+    "no-new-privs",
+    "seccomp-ptrace",
+];
+
+/// Fork the self-test grandchild, collect its probe results over
+/// a pipe, and finalise them (record 125, M10 Rec 3). The
+/// grandchild installs the pre-built filter, probes the
+/// restrictions the sandbox is supposed to enforce, and writes
+/// one `name=1` / `name=0` line per probe. A probe the
+/// grandchild never reports is a failure — except
+/// `seccomp-ptrace`, where death by the filter IS the pass (see
+/// [`finalize_self_test`]).
+///
+/// The network probe only runs when the net namespace is opted
+/// in (`PLUTO_SANDBOX_NET_NS=1`) and sockets are allow-listed:
+/// the default config does not deny the child a socket
+/// (`socket`/`connect` stay allow-listed for the in-process
+/// worker), so a loopback probe there would fail on a working
+/// sandbox. With the net namespace on, the loopback is down and
+/// a connection attempt must not route.
+fn run_sandbox_self_test(program: &SeccompProgram) -> Vec<(String, bool)> {
+    let run_net_probe = env_flag_on(SANDBOX_NETNS_ENV) && !env_flag_on(TEST_NO_SOCKET_ENV);
+    let mut expected: Vec<&'static str> = SELF_TEST_PROBES.to_vec();
+    if run_net_probe {
+        let ptrace_at = expected
+            .iter()
+            .position(|name| *name == "seccomp-ptrace")
+            .unwrap_or(expected.len());
+        expected.insert(ptrace_at, "net-loopback-down");
+    }
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return vec![("self-test-pipe".to_string(), false)];
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        return vec![("self-test-fork".to_string(), false)];
+    }
+    if pid == 0 {
+        // Grandchild: only async-signal-safe calls from here to
+        // `_exit` (see `install_seccomp_with_self_test`).
+        unsafe {
+            libc::close(read_fd);
+            let _ = install_seccomp_filter(&program.prog);
+            sandbox_self_test_grandchild(write_fd, run_net_probe);
+            libc::_exit(0);
+        }
+    }
+    // Parent: close our copy of the write end (else the drain
+    // never sees EOF), read the results, reap the grandchild.
+    unsafe {
+        libc::close(write_fd);
+        libc::fcntl(read_fd, libc::F_SETFL, libc::O_NONBLOCK);
+    }
+    let (reported, killed_by_seccomp) = drain_self_test_pipe(read_fd, pid);
+    unsafe {
+        libc::close(read_fd);
+    }
+    finalize_self_test(&reported, &expected, killed_by_seccomp)
+}
+
+/// Read the grandchild's probe lines and reap it, with a 5 s
+/// deadline (a stuck grandchild is SIGKILLed; its unreported
+/// probes finalise as failures). Returns the parsed lines and
+/// whether the grandchild died to the seccomp filter — killed by
+/// `SIGSYS`, or exit code 127 from the TRAP-mode handler (see
+/// [`sigsys_handler`]).
+fn drain_self_test_pipe(read_fd: RawFd, pid: libc::pid_t) -> (Vec<(String, bool)>, bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 256];
+    let mut status: libc::c_int = 0;
+    loop {
+        loop {
+            let n = unsafe {
+                libc::read(
+                    read_fd,
+                    chunk.as_mut_ptr() as *mut libc::c_void,
+                    chunk.len(),
+                )
+            };
+            if n > 0 {
+                buf.extend_from_slice(&chunk[..n as usize]);
+            } else {
+                break;
+            }
+        }
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if waited == pid {
+            // Drain whatever arrived with the exit, then stop.
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        read_fd,
+                        chunk.as_mut_ptr() as *mut libc::c_void,
+                        chunk.len(),
+                    )
+                };
+                if n > 0 {
+                    buf.extend_from_slice(&chunk[..n as usize]);
+                } else {
+                    break;
+                }
+            }
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &mut status, 0);
+            }
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let killed_by_seccomp = (libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS)
+        || (libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 127);
+    (parse_self_test_lines(&buf), killed_by_seccomp)
+}
+
+/// Parse the grandchild's `name=1` / `name=0` lines. Pure —
+/// unit-tested without forking.
+fn parse_self_test_lines(buf: &[u8]) -> Vec<(String, bool)> {
+    let text = String::from_utf8_lossy(buf);
+    text.lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            let ok = match value {
+                "1" => true,
+                "0" => false,
+                _ => return None,
+            };
+            Some((name.to_string(), ok))
+        })
         .collect()
+}
+
+/// Finalise the self-test results (record 125): every expected
+/// probe gets the value the grandchild reported, or `false` when
+/// it reported nothing — except `seccomp-ptrace`, where the
+/// grandchild's death by the filter is itself the pass (a live
+/// filter kills the `ptrace` call before it can return, so the
+/// grandchild could not write the result down). Pure —
+/// unit-tested without forking.
+fn finalize_self_test(
+    reported: &[(String, bool)],
+    expected: &[&'static str],
+    killed_by_seccomp: bool,
+) -> Vec<(String, bool)> {
+    expected
+        .iter()
+        .map(|name| {
+            if let Some((_, ok)) = reported.iter().find(|(n, _)| n == name) {
+                (name.to_string(), *ok)
+            } else if *name == "seccomp-ptrace" && killed_by_seccomp {
+                (name.to_string(), true)
+            } else {
+                (name.to_string(), false)
+            }
+        })
+        .collect()
+}
+
+/// Write one `name=1\n` / `name=0\n` probe line to the pipe.
+/// Async-signal-safe (stack buffer, one `write`).
+fn self_test_write(fd: RawFd, name: &str, ok: bool) {
+    let mut buf = [0u8; 48];
+    let name_bytes = name.as_bytes();
+    let len = name_bytes.len() + 3;
+    if len > buf.len() {
+        return;
+    }
+    buf[..name_bytes.len()].copy_from_slice(name_bytes);
+    buf[name_bytes.len()] = b'=';
+    buf[name_bytes.len() + 1] = if ok { b'1' } else { b'0' };
+    buf[name_bytes.len() + 2] = b'\n';
+    unsafe {
+        libc::write(fd, buf.as_ptr() as *const libc::c_void, len);
+    }
+}
+
+/// A file the sandbox must NOT let the child open (the chroot
+/// hides it): pass when `open` fails, fail when it succeeds.
+fn probe_open_must_fail(path: &[u8]) -> bool {
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr() as *const libc::c_char,
+            libc::O_RDONLY,
+        )
+    };
+    if fd < 0 {
+        return true;
+    }
+    unsafe {
+        libc::close(fd);
+    }
+    false
+}
+
+/// The loopback must NOT route when the net namespace is on:
+/// pass when the connection fails for any reason other than
+/// `ECONNREFUSED` — a refusal means the stack routed the packet
+/// to the loopback and nothing was listening, i.e. the loopback
+/// works. A failed `socket` call is a pass too (no socket at
+/// all). Pure errno classification is unit-tested in
+/// [`loopback_connect_denied`].
+fn probe_loopback_down() -> bool {
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return true;
+    }
+    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    addr.sin_family = libc::AF_INET as libc::sa_family_t;
+    addr.sin_port = 1u16.to_be();
+    addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]).to_be();
+    let ret = unsafe {
+        libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    let errno = std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(0);
+    unsafe {
+        libc::close(fd);
+    }
+    if ret == 0 {
+        return false;
+    }
+    loopback_connect_denied(errno)
+}
+
+/// Whether a failed loopback `connect` proves the loopback is
+/// down: only `ECONNREFUSED` proves the opposite (the packet
+/// routed and nothing answered). Pure — unit-tested without
+/// forking.
+fn loopback_connect_denied(errno: i32) -> bool {
+    errno != libc::ECONNREFUSED
+}
+
+/// Run the probes in the self-test grandchild. Only
+/// async-signal-safe calls; never returns (the caller `_exit`s).
+/// Probes run in [`SELF_TEST_PROBES`] order with the network
+/// probe before `seccomp-ptrace`, which runs last because it is
+/// the only probe expected to kill the grandchild.
+fn sandbox_self_test_grandchild(write_fd: RawFd, run_net_probe: bool) {
+    self_test_write(
+        write_fd,
+        "fs-etc-passwd",
+        probe_open_must_fail(b"/etc/passwd\0"),
+    );
+    self_test_write(
+        write_fd,
+        "fs-proc-hidden",
+        probe_open_must_fail(b"/proc/self/status\0"),
+    );
+    // Capabilities dropped: `CAP_SYS_ADMIN` (21) must no longer
+    // be in the bounding set (`prctl` is allow-listed, so this
+    // runs after the filter too).
+    let caps_ok = unsafe { libc::prctl(libc::PR_CAPBSET_READ, 21, 0, 0, 0) } == 0;
+    self_test_write(write_fd, "caps-dropped", caps_ok);
+    // `PR_SET_NO_NEW_PRIVS` must still be set.
+    let nnp_ok = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1;
+    self_test_write(write_fd, "no-new-privs", nnp_ok);
+    if run_net_probe {
+        self_test_write(write_fd, "net-loopback-down", probe_loopback_down());
+    }
+    // LAST: `ptrace` is never allow-listed. A live filter kills
+    // this call (SIGSYS, or the TRAP handler's exit 127) before
+    // it returns; reaching the write below proves the filter did
+    // not enforce.
+    let _ = unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) };
+    self_test_write(write_fd, "seccomp-ptrace", false);
 }
 
 /// Run one sandbox layer best-effort and record the outcome. A
@@ -781,11 +1138,23 @@ fn lower_rlimit_toward(resource: u32, target: u64) -> io::Result<()> {
 /// arch first (syscall numbers differ across ABIs) and kills on
 /// a mismatch. See [`seccomp_allowed_syscalls`] for the list and
 /// the never-allowed set.
-fn install_seccomp() -> io::Result<()> {
+///
+/// Split in two (record 125, M10 Rec 3) so the sandbox
+/// self-test's grandchild can install the identical filter:
+/// [`seccomp_program`] builds it (and installs the SIGSYS
+/// handler in TRAP mode — inherited across the fork), and
+/// [`install_seccomp_filter`] installs a built program with one
+/// `prctl`, no allocation, so the grandchild can call it after
+/// `fork`.
+struct SeccompProgram {
+    prog: Vec<libc::sock_filter>,
+}
+
+fn seccomp_program() -> io::Result<SeccompProgram> {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         eprintln!("[pluto-sandbox] seccomp skipped: no allow-list for this architecture");
-        return Ok(());
+        return Ok(SeccompProgram { prog: Vec::new() });
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
@@ -797,22 +1166,33 @@ fn install_seccomp() -> io::Result<()> {
             default_action = libc::SECCOMP_RET_LOG;
         }
         let prog = build_seccomp_filter(default_action);
-        let fprog = libc::sock_fprog {
-            len: prog.len() as u16,
-            filter: prog.as_ptr() as *mut libc::sock_filter,
-        };
-        let ret = unsafe {
-            libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER,
-                &fprog as *const libc::sock_fprog,
-            )
-        };
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        Ok(SeccompProgram { prog })
     }
+}
+
+fn install_seccomp_filter(prog: &[libc::sock_filter]) -> io::Result<()> {
+    if prog.is_empty() {
+        // No allow-list for this architecture (see
+        // [`seccomp_program`]): nothing to install, and the
+        // layer still reports success — the pre-existing
+        // degraded-but-ok behaviour for those targets.
+        return Ok(());
+    }
+    let fprog = libc::sock_fprog {
+        len: prog.len() as u16,
+        filter: prog.as_ptr() as *mut libc::sock_filter,
+    };
+    let ret = unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &fprog as *const libc::sock_fprog,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// The seccomp allow-list: syscalls the renderer provably needs
@@ -1485,9 +1865,12 @@ pub fn run_renderer_child(fd: RawFd, tab_id: u64) -> i32 {
         // browser before the first navigation (a failed send
         // means the browser is gone — the worker loop below will
         // exit on its own).
-        let layers = install_sandbox_hook(fd);
+        let install = install_sandbox_hook(fd);
         if transport
-            .send_message(&pluto_ipc::RendererToBrowser::SandboxReport { layers })
+            .send_message(&pluto_ipc::RendererToBrowser::SandboxReport {
+                layers: install.layers,
+                self_test: install.self_test,
+            })
             .await
             .is_err()
         {
@@ -1656,5 +2039,129 @@ mod tests {
         assert!(SANDBOX_RLIMIT_NOFILE >= 1024, "fd cap is generous");
         assert!(SANDBOX_RLIMIT_NPROC >= 1024, "process cap is generous");
         assert!(SANDBOX_RLIMIT_FSIZE >= 1 << 20, "file-size cap is generous");
+    }
+
+    // Record 125 (M10 Rec 3): the self-test's pure helpers —
+    // line parsing, finalisation, and the loopback errno
+    // classification — are unit-tested without forking. The
+    // live probes only run in a real `--renderer` child (see
+    // `tests/renderer_process_spawn.rs`).
+
+    #[test]
+    fn self_test_lines_parse_and_ignore_garbage() {
+        let parsed = parse_self_test_lines(b"fs-etc-passwd=1\ncaps-dropped=0\njunk\nseccomp-ptrace=1\n");
+        assert_eq!(
+            parsed,
+            vec![
+                ("fs-etc-passwd".to_string(), true),
+                ("caps-dropped".to_string(), false),
+                ("seccomp-ptrace".to_string(), true),
+            ]
+        );
+        assert!(parse_self_test_lines(b"").is_empty());
+        assert!(parse_self_test_lines(b"no-equals-here\n").is_empty());
+        assert!(parse_self_test_lines(b"name=2\n").is_empty());
+    }
+
+    #[test]
+    fn self_test_finalize_uses_reported_values() {
+        let reported = vec![
+            ("fs-etc-passwd".to_string(), true),
+            ("fs-proc-hidden".to_string(), true),
+            ("caps-dropped".to_string(), true),
+            ("no-new-privs".to_string(), true),
+            ("seccomp-ptrace".to_string(), true),
+        ];
+        let finalised = finalize_self_test(&reported, SELF_TEST_PROBES, false);
+        assert!(
+            finalised.iter().all(|(_, ok)| *ok),
+            "all-reported-true finalises all true: {finalised:?}"
+        );
+        assert_eq!(finalised.len(), SELF_TEST_PROBES.len());
+    }
+
+    #[test]
+    fn self_test_finalize_ptrace_death_is_a_pass() {
+        // The grandchild wrote every probe except the last,
+        // then died to the filter on `ptrace`: the death IS the
+        // pass for that probe — it could not write the result
+        // down because the filter killed the call.
+        let reported = vec![
+            ("fs-etc-passwd".to_string(), true),
+            ("fs-proc-hidden".to_string(), true),
+            ("caps-dropped".to_string(), true),
+            ("no-new-privs".to_string(), true),
+        ];
+        let finalised = finalize_self_test(&reported, SELF_TEST_PROBES, true);
+        assert!(
+            finalised.iter().all(|(_, ok)| *ok),
+            "ptrace death finalises as a pass: {finalised:?}"
+        );
+    }
+
+    #[test]
+    fn self_test_finalize_ptrace_return_is_a_fail() {
+        // The grandchild exited cleanly (no filter death) without
+        // reporting `seccomp-ptrace`: the `ptrace` call returned,
+        // so the filter did not enforce — a failure, not a pass.
+        let reported = vec![
+            ("fs-etc-passwd".to_string(), true),
+            ("fs-proc-hidden".to_string(), true),
+            ("caps-dropped".to_string(), true),
+            ("no-new-privs".to_string(), true),
+        ];
+        let finalised = finalize_self_test(&reported, SELF_TEST_PROBES, false);
+        assert_eq!(
+            finalised
+                .iter()
+                .find(|(name, _)| name == "seccomp-ptrace")
+                .map(|(_, ok)| *ok),
+            Some(false),
+            "a returned ptrace finalises as a failure: {finalised:?}"
+        );
+    }
+
+    #[test]
+    fn self_test_finalize_unreported_probe_is_a_fail() {
+        // A probe the grandchild never reported — and did not die
+        // on — is unproven, so it fails rather than passing
+        // silently.
+        let reported = vec![
+            ("fs-etc-passwd".to_string(), true),
+            ("caps-dropped".to_string(), true),
+            ("no-new-privs".to_string(), true),
+            ("seccomp-ptrace".to_string(), true),
+        ];
+        let finalised = finalize_self_test(&reported, SELF_TEST_PROBES, false);
+        assert_eq!(
+            finalised
+                .iter()
+                .find(|(name, _)| name == "fs-proc-hidden")
+                .map(|(_, ok)| *ok),
+            Some(false),
+            "an unreported probe finalises as a failure: {finalised:?}"
+        );
+    }
+
+    #[test]
+    fn loopback_connect_denied_only_on_refused() {
+        // `ECONNREFUSED` means the packet routed to the loopback
+        // and nothing answered — the loopback works, so the
+        // restriction does NOT hold.
+        assert!(!loopback_connect_denied(libc::ECONNREFUSED));
+        // Anything else (down interface, no route, denied
+        // socket) means the loopback cannot route.
+        for errno in [
+            libc::ENETUNREACH,
+            libc::EADDRNOTAVAIL,
+            libc::EHOSTUNREACH,
+            libc::EACCES,
+            libc::EPERM,
+        ] {
+            assert!(
+                loopback_connect_denied(errno),
+                "errno {errno} proves the loopback is down"
+            );
+        }
     }
 }

@@ -142,8 +142,14 @@ pub mod transport;
 /// [`decode_message`] — Pluto ships one binary, so a bump is a
 /// clean break, not a migration. 22 -> 23 (Record 115:
 /// `DisplayItem` gains the `BackdropFilter` variant, appended
-/// last so existing postcard discriminants never move).
-pub const PROTOCOL_VERSION: u32 = 24;
+/// last so existing postcard discriminants never move). 23 -> 24
+/// (Record 116: `CommitNavigation` gains `no_referrer` and
+/// `ResourceRequest` gains `no_referrer`, both appended last so
+/// existing postcard discriminants never move). 24 -> 25 (Record
+/// 125: `SandboxReport` gains the self-test results, and
+/// `RendererToBrowser` gains `RendererMode`, appended last so
+/// existing postcard discriminants never move).
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -538,7 +544,17 @@ pub enum RendererToBrowser {
     /// first navigation. Each layer reports whether it landed;
     /// the shell records it per tab and warns when a load-bearing
     /// layer (user-namespace, chroot, seccomp) is OFF.
-    SandboxReport { layers: Vec<(String, bool)> },
+    /// `self_test` (record 125, M10 Rec 3) is the sandbox
+    /// self-test's probe results — the restrictions the child
+    /// proved against itself after installing the layers
+    /// (`fs-etc-passwd`, `fs-proc-hidden`, `caps-dropped`,
+    /// `no-new-privs`, `net-loopback-down` when the net
+    /// namespace is opted in, `seccomp-ptrace`); empty when the
+    /// sandbox is disabled, since there is nothing to test.
+    SandboxReport {
+        layers: Vec<(String, bool)>,
+        self_test: Vec<(String, bool)>,
+    },
     /// Heartbeat (Stage 13 Rec 12b): the child sends one every
     /// few seconds from its tab-thread tick while alive, so the
     /// browser-side watchdog can tell a hung renderer (no
@@ -792,6 +808,17 @@ pub enum RendererToBrowser {
     /// directly and never sends this. Appended at the end so
     /// existing variants keep their postcard discriminants.
     CspViolation { report: CspViolationReport },
+    /// The tab's renderer runs in-process, unsandboxed (record
+    /// 125, M10 Rec 3): the bridge sends this once when it falls
+    /// back to the in-process worker — a spawn failure with
+    /// `PLUTO_ALLOW_INPROCESS_FALLBACK=1`, or no executable to
+    /// spawn at all. The shell records it per tab and shows the
+    /// tab as unsandboxed in the status bar; an in-process worker
+    /// never sends a `SandboxReport`, so without this the shell
+    /// would keep showing the tab as merely "unknown". Appended
+    /// at the end so existing variants keep their postcard
+    /// discriminants.
+    RendererMode { in_process: bool },
 }
 
 /// The mouse cursor shape for the page area (Stage 25): the
@@ -1670,8 +1697,11 @@ mod tests {
         // (Record 116: `CommitNavigation` gains `no_referrer`
         // and `ResourceRequest` gains `no_referrer`, both
         // appended last so existing postcard discriminants
-        // never move).
-        assert_eq!(PROTOCOL_VERSION, 24);
+        // never move), and 24 -> 25 (Record 125: `SandboxReport`
+        // gains the self-test results, and `RendererToBrowser`
+        // gains `RendererMode`, appended last so existing
+        // postcard discriminants never move).
+        assert_eq!(PROTOCOL_VERSION, 25);
     }
 
     #[test]

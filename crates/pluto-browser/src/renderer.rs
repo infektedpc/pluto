@@ -152,6 +152,18 @@ fn worker_stream(tab_id: u64) -> impl cosmic::iced::futures::stream::Stream<Item
                     eprintln!(
                         "[pluto] PLUTO_ALLOW_INPROCESS_FALLBACK=1 — falling back to the in-process renderer"
                     );
+                    // Record 125 (M10 Rec 3): tell the shell the
+                    // tab is running in-process (unsandboxed)
+                    // before handing the worker the channel — the
+                    // shell cannot learn it any other way, and
+                    // without this the tab would look merely
+                    // "unknown" forever.
+                    let _ = output
+                        .send(crate::Message::RendererEvent(
+                            tab_id,
+                            RendererToBrowser::RendererMode { in_process: true },
+                        ))
+                        .await;
                     run_worker(tab_id, cmd_rx, output).await;
                 } else {
                     run_renderer_bridge(
@@ -231,6 +243,16 @@ async fn run_renderer_bridge(
                     eprintln!(
                         "[pluto] PLUTO_ALLOW_INPROCESS_FALLBACK=1 — falling back to the in-process renderer"
                     );
+                    // Record 125 (M10 Rec 3): tell the shell the
+                    // tab is running in-process (unsandboxed)
+                    // before handing the worker the channel (see
+                    // the no-executable site above).
+                    let _ = output
+                        .send(crate::Message::RendererEvent(
+                            tab_id,
+                            RendererToBrowser::RendererMode { in_process: true },
+                        ))
+                        .await;
                     run_worker(tab_id, commands, output).await;
                     return;
                 }
@@ -8875,7 +8897,9 @@ mod tests {
                 RendererToBrowser::RequestResource(request) => {
                     answer_blank_ask(&mut browser, request).await;
                 }
-                RendererToBrowser::Heartbeat | RendererToBrowser::SandboxReport { .. } => {}
+                RendererToBrowser::Heartbeat
+                | RendererToBrowser::SandboxReport { .. }
+                | RendererToBrowser::RendererMode { .. } => {}
                 other => panic!("expected SubmitDisplayList first, got {other:?}"),
             }
         };
@@ -8900,7 +8924,9 @@ mod tests {
                 RendererToBrowser::RequestResource(request) => {
                     answer_blank_ask(&mut browser, request).await;
                 }
-                RendererToBrowser::Heartbeat | RendererToBrowser::SandboxReport { .. } => {}
+                RendererToBrowser::Heartbeat
+                | RendererToBrowser::SandboxReport { .. }
+                | RendererToBrowser::RendererMode { .. } => {}
                 RendererToBrowser::TitleChanged { .. } => continue,
                 _ => break,
             }
@@ -9054,6 +9080,7 @@ mod tests {
                     | RendererToBrowser::ResourceReady { .. }
                     | RendererToBrowser::Heartbeat
                     | RendererToBrowser::SandboxReport { .. }
+                    | RendererToBrowser::RendererMode { .. }
                     // Stage 17 (M9 stages 1–2): the console drain
                     // and the REPL answer are out-of-band too —
                     // they can arrive between any two navigation

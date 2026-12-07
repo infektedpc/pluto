@@ -6,7 +6,8 @@
 //! could never find the child binary under a plain `cargo test`.
 
 use pluto_browser::renderer_process::{
-    Closed, RendererProcess, NO_SANDBOX_ENV, SANDBOX_TRAP_ENV, TEST_GARBAGE_ENV, TEST_HANG_ENV,
+    Closed, RendererProcess, NO_SANDBOX_ENV, SANDBOX_LOG_ENV, SANDBOX_TRAP_ENV, TEST_GARBAGE_ENV,
+    TEST_HANG_ENV,
 };
 use pluto_ipc::{BrowserToRenderer, RendererToBrowser};
 use pluto_paint::DisplayList;
@@ -71,13 +72,63 @@ async fn spawned_renderer_child_exchanges_messages_headless() {
             .expect("recv succeeds")
             .expect("a message arrives");
         match msg {
-            RendererToBrowser::SandboxReport { layers } => {
+            RendererToBrowser::SandboxReport { layers, self_test } => {
                 for name in ["user-namespace", "chroot", "seccomp"] {
                     assert!(
                         layers.iter().any(|(n, _)| n == name),
                         "sandbox report names {name}: {layers:?}"
                     );
                 }
+                // Record 125 (M10 Rec 3): the self-test's probe
+                // results must be consistent with the layers —
+                // a probe passes exactly when the layer it
+                // checks landed. The sandbox VM installs every
+                // layer, so these pass absolutely there; the
+                // consistency form is what the test pins, so a
+                // degraded environment still proves the
+                // self-test tells the truth. (Deliberate
+                // exception, by design: under PLUTO_SANDBOX_LOG
+                // the seccomp layer reports ok while the probe
+                // fails — the filter is installed but only
+                // logging, and the probe is what catches it.)
+                for probe in [
+                    "fs-etc-passwd",
+                    "fs-proc-hidden",
+                    "caps-dropped",
+                    "no-new-privs",
+                    "seccomp-ptrace",
+                ] {
+                    assert!(
+                        self_test.iter().any(|(n, _)| n == probe),
+                        "self-test names {probe}: {self_test:?}"
+                    );
+                }
+                let layer_ok =
+                    |name: &str| layers.iter().any(|(n, ok)| n == name && *ok);
+                let probe_ok =
+                    |name: &str| self_test.iter().any(|(n, ok)| n == name && *ok);
+                for probe in ["fs-etc-passwd", "fs-proc-hidden"] {
+                    assert_eq!(
+                        probe_ok(probe),
+                        layer_ok("chroot"),
+                        "probe {probe} matches the chroot layer: layers={layers:?} self_test={self_test:?}"
+                    );
+                }
+                assert_eq!(
+                    probe_ok("caps-dropped"),
+                    layer_ok("capabilities"),
+                    "caps probe matches the capabilities layer: layers={layers:?} self_test={self_test:?}"
+                );
+                assert_eq!(
+                    probe_ok("no-new-privs"),
+                    layer_ok("no-new-privs"),
+                    "no-new-privs probe matches its layer: layers={layers:?} self_test={self_test:?}"
+                );
+                assert_eq!(
+                    probe_ok("seccomp-ptrace"),
+                    layer_ok("seccomp"),
+                    "seccomp probe matches the seccomp layer: layers={layers:?} self_test={self_test:?}"
+                );
                 saw_report = true;
             }
             RendererToBrowser::SubmitDisplayList { bytes, .. } => break bytes,
@@ -226,10 +277,19 @@ async fn sandboxed_renderer_exchange_under_trap_diagnostics() {
             .expect("recv succeeds")
             .expect("a message arrives");
         match msg {
-            RendererToBrowser::SandboxReport { layers } => {
+            RendererToBrowser::SandboxReport { layers, self_test } => {
                 assert!(
                     layers.iter().any(|(n, ok)| n == "seccomp" && *ok),
                     "seccomp landed under the trap filter: {layers:?}"
+                );
+                // Record 125: under TRAP the grandchild's ptrace
+                // triggers the SIGSYS handler (exit 127), which
+                // the parent reads as a pass for the probe.
+                assert!(
+                    self_test
+                        .iter()
+                        .any(|(n, ok)| n == "seccomp-ptrace" && *ok),
+                    "seccomp-ptrace passes under the trap filter: {self_test:?}"
                 );
             }
             RendererToBrowser::SubmitDisplayList { bytes, .. } => break bytes,
@@ -303,6 +363,89 @@ async fn no_sandbox_env_hatch_spawns_working_renderer() {
         renderer.close().await,
         Closed::Clean,
         "an unsandboxed renderer exits cleanly on Shutdown"
+    );
+}
+
+/// Record 125 (M10 Rec 3): with the sandbox disabled the child
+/// still sends its report — layers naming only the escape hatch,
+/// and an empty self-test (there is nothing to test). The shell
+/// derives `Disabled` from exactly this shape.
+#[tokio::test]
+async fn sandbox_disabled_report_names_the_escape_hatch() {
+    let exe = renderer_exe_for_test();
+    let mut renderer = RendererProcess::spawn_with_env(&exe, &[(NO_SANDBOX_ENV, "1")], 7)
+        .await
+        .expect("unsandboxed renderer child spawns and handshakes");
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(20), renderer.recv())
+            .await
+            .expect("report arrives in time")
+            .expect("recv succeeds")
+            .expect("a message arrives");
+        match msg {
+            RendererToBrowser::SandboxReport { layers, self_test } => {
+                assert_eq!(
+                    layers,
+                    vec![("sandbox-disabled".to_string(), false)],
+                    "disabled report names only the escape hatch"
+                );
+                assert!(
+                    self_test.is_empty(),
+                    "disabled sandbox runs no self-test: {self_test:?}"
+                );
+                break;
+            }
+            RendererToBrowser::Heartbeat => {}
+            other => panic!("expected SandboxReport first, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        renderer.close().await,
+        Closed::Clean,
+        "a disabled-sandbox child exits cleanly on Shutdown"
+    );
+}
+
+/// Record 125 (M10 Rec 3), negative verification: under
+/// `PLUTO_SANDBOX_LOG=1` the filter is installed but only
+/// logging — the seccomp layer still reports ok, but the
+/// self-test's ptrace probe returns instead of dying, so the
+/// probe fails. This is the case the self-test exists to catch:
+/// a layer that reports landed while enforcing nothing.
+#[tokio::test]
+async fn sandbox_log_mode_self_test_catches_unenforced_filter() {
+    let exe = renderer_exe_for_test();
+    let mut renderer = RendererProcess::spawn_with_env(&exe, &[(SANDBOX_LOG_ENV, "1")], 7)
+        .await
+        .expect("renderer child spawns and handshakes");
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(20), renderer.recv())
+            .await
+            .expect("report arrives in time")
+            .expect("recv succeeds")
+            .expect("a message arrives");
+        match msg {
+            RendererToBrowser::SandboxReport { layers, self_test } => {
+                assert!(
+                    layers.iter().any(|(n, ok)| n == "seccomp" && *ok),
+                    "seccomp layer still reports ok under LOG: {layers:?}"
+                );
+                assert!(
+                    self_test
+                        .iter()
+                        .any(|(n, ok)| n == "seccomp-ptrace" && !*ok),
+                    "seccomp-ptrace fails under LOG (filter not enforcing): {self_test:?}"
+                );
+                break;
+            }
+            RendererToBrowser::Heartbeat => {}
+            other => panic!("expected SandboxReport first, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        renderer.close().await,
+        Closed::Clean,
+        "child exits cleanly on Shutdown"
     );
 }
 
