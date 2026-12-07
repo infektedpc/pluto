@@ -2786,6 +2786,34 @@ async fn tab_main(
                 // there when it opens (the shell caps its per-tab
                 // buffer).
                 drain_console_lines(&mut state, &events);
+                // Record 124 (M10 Rec 2): violations the tab
+                // thread recorded itself (a blocked inline
+                // script, a refused `data:` script) — forward
+                // them BEFORE the drain below, so they flow
+                // through the same sink: into this loader
+                // in-process (the drain picks them up in this
+                // same tick), or to the shell as
+                // `RendererToBrowser::CspViolation` in broker mode
+                // (the shell records them into the broker's
+                // scheduler).
+                let host_violations = state
+                    .host
+                    .lock()
+                    .unwrap()
+                    .take_pending_csp_violations();
+                if !host_violations.is_empty() {
+                    if state.broker_handle.is_none() {
+                        for violation in host_violations {
+                            state.loader.record_csp_violation(state.tab_id, violation);
+                        }
+                    } else {
+                        for violation in host_violations {
+                            let _ = events.try_send(RendererToBrowser::CspViolation {
+                                report: violation.to_report(),
+                            });
+                        }
+                    }
+                }
                 // M10 Rec 1: CSP violations — in-process mode
                 // only. The tab thread owns the fetch here (no
                 // broker), so its own loader recorded the
@@ -2799,6 +2827,22 @@ async fn tab_main(
                 if state.broker_handle.is_none() {
                     let violations = state.loader.drain_csp_violations();
                     if !violations.is_empty() {
+                        // Record 124: each violation also fires
+                        // a `SecurityPolicyViolationEvent` on the
+                        // document (in-process; in broker mode
+                        // the shell sends
+                        // `BrowserToRenderer::CspViolation` for
+                        // the same purpose).
+                        if let Some(doc) = state.host.lock().unwrap().document_node()
+                            && let Some(js) = state.tab_js.as_mut()
+                        {
+                            for (_, violation) in &violations {
+                                js.dispatch_security_policy_violation(
+                                    doc,
+                                    violation.clone(),
+                                );
+                            }
+                        }
                         let lines = violations
                             .into_iter()
                             .map(|(_, violation)| violation.console_line())
@@ -3276,6 +3320,21 @@ async fn handle_single_command(
                 let _ = js.eval_value(&format!(
                     "__pluto_dispatch_cross_tab({data_json:?}, {source_origin:?}, {source_tab_id})"
                 ));
+            }
+        }
+        BrowserToRenderer::CspViolation { report } => {
+            // Record 124 (M10 Rec 2): the shell recorded a CSP
+            // violation for this tab — dispatch the
+            // `SecurityPolicyViolationEvent` on the document. No
+            // document yet (or no realm) drops it: there is no
+            // page to receive it.
+            if let Some(doc) = state.host.lock().unwrap().document_node()
+                && let Some(js) = state.tab_js.as_mut()
+            {
+                js.dispatch_security_policy_violation(
+                    doc,
+                    pluto_net::csp::Violation::from_report(&report),
+                );
             }
         }
         BrowserToRenderer::DevToolsDomChildren { node, epoch } => {
@@ -5233,6 +5292,9 @@ fn start_navigation_with_body(
         images: Some(state.image_request_tx.clone()),
         progress: Some(state.progress_tx.clone()),
         module_sources: Some(module_sources),
+        // Record 124 (M10 Rec 2): the load reports a meta CSP
+        // to the shell through this sender (broker mode).
+        events: Some(state.events.clone()),
     };
     let tab_id = state.tab_id;
     let viewport = state.viewport;
@@ -11674,6 +11736,59 @@ mod tests {
         }
     }
 
+    /// Record 124 (M10 Rec 2): like [`serve_routes`], but each
+    /// route also carries extra response headers (one string,
+    /// already `\r\n`-terminated per header line) — the sandbox
+    /// tests serve a `Content-Security-Policy` header this way.
+    /// Routes are `(path, content_type, extra_headers, body)`.
+    async fn serve_routes_with_headers(
+        listener: TcpListener,
+        routes: std::sync::Arc<Vec<(String, String, String, String)>>,
+    ) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let routes = std::sync::Arc::clone(&routes);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let (content_type, extra_headers, body) = routes
+                    .iter()
+                    .find(|(p, _, _, _)| *p == path)
+                    .map(|(_, ct, h, b)| (ct.clone(), h.clone(), b.clone()))
+                    .unwrap_or_else(|| {
+                        (
+                            "text/plain".to_string(),
+                            String::new(),
+                            "not found".to_string(),
+                        )
+                    });
+                let status = if body == "not found" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    }
+
     /// M4: a counter page — click increments, text updates. The
     /// button is a 200x40 block at (0,0); the count span starts at
     /// "9" (1 glyph) and becomes "10" (2 glyphs) after the click.
@@ -12689,6 +12804,569 @@ mod tests {
         assert!(
             found.is_ok(),
             "timed out waiting for the CSP violation console line"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): wait up to `timeout` for a console
+    /// line (any level) containing `needle`. Returns true when
+    /// seen. Fails the test immediately if a line containing
+    /// `forbidden` arrives first — a script that must not have
+    /// run logged.
+    async fn wait_for_console_line(
+        rx: &mut mpsc::Receiver<crate::Message>,
+        needle: &str,
+        forbidden: Option<&str>,
+        timeout: Duration,
+    ) -> bool {
+        let found = tokio::time::timeout(timeout, async {
+            loop {
+                match rx.next().await.expect("worker emits an event") {
+                    crate::Message::RendererEvent(
+                        _,
+                        RendererToBrowser::ConsoleLines { lines },
+                    ) => {
+                        for (_, message) in &lines {
+                            if let Some(bad) = forbidden
+                                && message.contains(bad)
+                            {
+                                panic!("forbidden console line appeared: {message}");
+                            }
+                            if message.contains(needle) {
+                                return;
+                            }
+                        }
+                    }
+                    crate::Message::RendererEvent(_, _) => {}
+                    other => panic!("expected a RendererEvent, got {other:?}"),
+                }
+            }
+        })
+        .await;
+        found.is_ok()
+    }
+
+    /// Record 124 (M10 Rec 2): wait up to `timeout` for a
+    /// `DidCommit` to `url`. Returns true when it arrives —
+    /// used to prove a form submit navigated (or, with
+    /// `assert!(!...)`, that it did not).
+    async fn wait_for_commit_to(
+        rx: &mut mpsc::Receiver<crate::Message>,
+        url: &str,
+        timeout: Duration,
+    ) -> bool {
+        let found = tokio::time::timeout(timeout, async {
+            loop {
+                match rx.next().await.expect("worker emits an event") {
+                    crate::Message::RendererEvent(
+                        _,
+                        RendererToBrowser::DidCommit { url: commit, .. },
+                    ) => {
+                        if commit == url {
+                            return;
+                        }
+                    }
+                    crate::Message::RendererEvent(_, _) => {}
+                    other => panic!("expected a RendererEvent, got {other:?}"),
+                }
+            }
+        })
+        .await;
+        found.is_ok()
+    }
+
+    /// Record 124 (M10 Rec 2): a `<meta http-equiv=
+    /// "Content-Security-Policy">` gates only the content AFTER
+    /// it — the script before the meta runs, the script after
+    /// it is blocked by the same policy a header would carry.
+    #[tokio::test]
+    async fn record124_meta_csp_applies_after_the_meta_only() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script>console.log('before-ran');</script><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><script>console.log('after-ran');</script></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        // The before-script ran (and its log arrived) while the
+        // after-script never did — the forbidden check fails the
+        // test the moment 'after-ran' appears.
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "before-ran",
+                Some("after-ran"),
+                Duration::from_secs(20)
+            )
+            .await,
+            "timed out waiting for the before-meta script's log"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): a meta CSP blocks an external
+    /// script discovered after the meta — the fetch is refused
+    /// by the in-process loader gate, the script never runs,
+    /// and the refusal surfaces as a CSP console error.
+    #[tokio::test]
+    async fn record124_meta_csp_blocks_external_script() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><script src=\"/blocked.js\"></script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/blocked.js".to_string(),
+                "text/javascript".to_string(),
+                "console.log('ext-ran');".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "CSP: Refused to load",
+                Some("ext-ran"),
+                Duration::from_secs(20)
+            )
+            .await,
+            "timed out waiting for the CSP refusal console line"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): a `data:` script is refused
+    /// under a meta `script-src 'self'` policy — the fetch gate
+    /// applies to `data:` scripts too, not just http(s).
+    #[tokio::test]
+    async fn record124_meta_csp_blocks_data_script() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'\"><script src=\"data:text/javascript,console.log('data-ran')\"></script></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "CSP: Refused to load",
+                Some("data-ran"),
+                Duration::from_secs(20)
+            )
+            .await,
+            "timed out waiting for the CSP refusal console line"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): the control for the `data:`
+    /// refusal — the same script runs when the meta policy
+    /// lists `data:` as a source.
+    #[tokio::test]
+    async fn record124_meta_csp_allows_data_script_when_listed() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' data:\"><script src=\"data:text/javascript,console.log('data-ran')\"></script></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "data-ran",
+                None,
+                Duration::from_secs(20)
+            )
+            .await,
+            "timed out waiting for the data: script's log"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): a `Content-Security-Policy:
+    /// sandbox` header (no `allow-scripts`) blocks an inline
+    /// script — and the control with `sandbox allow-scripts`
+    /// lets it run.
+    #[tokio::test]
+    async fn record124_sandbox_header_blocks_inline_script() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script>console.log('sandbox-ran');</script></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            "Content-Security-Policy: sandbox\r\n".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url: url.clone(),
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        // The page committed, and the script never logged: wait
+        // a full window after the commit for the (absent) log.
+        assert!(
+            wait_for_commit_to(&mut event_rx, &url, Duration::from_secs(20)).await,
+            "timed out waiting for the page to commit"
+        );
+        assert!(
+            !wait_for_console_line(
+                &mut event_rx,
+                "sandbox-ran",
+                None,
+                Duration::from_secs(5)
+            )
+            .await,
+            "sandboxed script ran despite the sandbox directive"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): the control — `sandbox
+    /// allow-scripts` lets the same inline script run.
+    #[tokio::test]
+    async fn record124_sandbox_allow_scripts_lets_script_run() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script>console.log('sandbox-ran');</script></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            "Content-Security-Policy: sandbox allow-scripts\r\n".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "sandbox-ran",
+                None,
+                Duration::from_secs(20)
+            )
+            .await,
+            "timed out waiting for the allowed script's log"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): a `sandbox` header without
+    /// `allow-forms` blocks `form.submit()` — no navigation to
+    /// the form's action arrives within the window.
+    #[tokio::test]
+    async fn record124_sandbox_blocks_form_submit() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><form id=\"f\" action=\"/submitted\"></form><script>document.getElementById('f').submit();</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                "Content-Security-Policy: sandbox allow-scripts\r\n".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/submitted".to_string(),
+                "text/html".to_string(),
+                String::new(),
+                "<!doctype html><html><body><span>done</span></body></html>".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let base = format!("http://127.0.0.1:{}/", addr.port());
+        let submitted = format!("http://127.0.0.1:{}/submitted", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url: base.clone(),
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_commit_to(&mut event_rx, &base, Duration::from_secs(20)).await,
+            "timed out waiting for the page to commit"
+        );
+        assert!(
+            !wait_for_commit_to(&mut event_rx, &submitted, Duration::from_secs(10)).await,
+            "sandboxed form submitted despite the missing allow-forms"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): the control — `sandbox
+    /// allow-forms` lets the same `form.submit()` navigate to
+    /// the action URL.
+    #[tokio::test]
+    async fn record124_sandbox_allow_forms_lets_form_submit() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><form id=\"f\" action=\"/submitted\"></form><script>document.getElementById('f').submit();</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                "Content-Security-Policy: sandbox allow-scripts allow-forms\r\n".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/submitted".to_string(),
+                "text/html".to_string(),
+                String::new(),
+                "<!doctype html><html><body><span>done</span></body></html>".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let base = format!("http://127.0.0.1:{}/", addr.port());
+        let submitted = format!("http://127.0.0.1:{}/submitted", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url: base,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_commit_to(&mut event_rx, &submitted, Duration::from_secs(20)).await,
+            "timed out waiting for the allowed form submit to commit"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): a blocked inline script fires a
+    /// `SecurityPolicyViolationEvent` on the document — the
+    /// listener (registered by an allowed external script)
+    /// receives the blocked URI, the effective directive, and
+    /// the disposition.
+    #[tokio::test]
+    async fn record124_security_policy_violation_event_reaches_page() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'\"><script src=\"/listener.js\"></script><script>console.log('blocked-ran');</script></body></html>";
+        let listener_js = "document.addEventListener('securitypolicyviolation', function(e) { console.log('VIOLATION:' + e.blockedURI + '|' + e.effectiveDirective + '|' + e.disposition); });";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/listener.js".to_string(),
+                "text/javascript".to_string(),
+                listener_js.to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "VIOLATION:inline|script-src|enforce",
+                Some("blocked-ran"),
+                Duration::from_secs(20)
+            )
+            .await,
+            "timed out waiting for the securitypolicyviolation listener's log"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): an inline module is blocked
+    /// under a meta `script-src 'none'` policy — modules were
+    /// ungated before this round.
+    #[tokio::test]
+    async fn record124_meta_csp_blocks_inline_module() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><script type=\"module\">console.log('module-ran');</script></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url: url.clone(),
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_commit_to(&mut event_rx, &url, Duration::from_secs(20)).await,
+            "timed out waiting for the page to commit"
+        );
+        assert!(
+            !wait_for_console_line(
+                &mut event_rx,
+                "module-ran",
+                None,
+                Duration::from_secs(5)
+            )
+            .await,
+            "inline module ran despite script-src 'none'"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 124 (M10 Rec 2): the control — the same inline
+    /// module runs with no CSP policy in place.
+    #[tokio::test]
+    async fn record124_inline_module_runs_without_policy() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script type=\"module\">console.log('module-ran');</script></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "module-ran",
+                None,
+                Duration::from_secs(20)
+            )
+            .await,
+            "timed out waiting for the inline module's log"
         );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)

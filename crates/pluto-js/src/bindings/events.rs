@@ -111,7 +111,23 @@ pub fn install_events<'js>(
            this.newURL = (eventInit && 'newURL' in eventInit) ? String(eventInit.newURL) : ''; \
          }; \
          HashChangeEvent.prototype = Object.create(Event.prototype); \
-         HashChangeEvent.prototype.constructor = HashChangeEvent;",
+         HashChangeEvent.prototype.constructor = HashChangeEvent; \
+         globalThis.SecurityPolicyViolationEvent = function SecurityPolicyViolationEvent(type, eventInit) { \
+           Event.call(this, type, eventInit); \
+           this.blockedURI = (eventInit && 'blockedURI' in eventInit) ? String(eventInit.blockedURI) : ''; \
+           this.violatedDirective = (eventInit && 'violatedDirective' in eventInit) ? String(eventInit.violatedDirective) : ''; \
+           this.effectiveDirective = (eventInit && 'effectiveDirective' in eventInit) ? String(eventInit.effectiveDirective) : ''; \
+           this.originalPolicy = (eventInit && 'originalPolicy' in eventInit) ? String(eventInit.originalPolicy) : ''; \
+           this.documentURI = (eventInit && 'documentURI' in eventInit) ? String(eventInit.documentURI) : ''; \
+           this.disposition = (eventInit && 'disposition' in eventInit) ? String(eventInit.disposition) : 'enforce'; \
+           this.sourceFile = (eventInit && 'sourceFile' in eventInit) ? String(eventInit.sourceFile) : ''; \
+           this.lineNumber = (eventInit && 'lineNumber' in eventInit) ? Number(eventInit.lineNumber) : 0; \
+           this.columnNumber = (eventInit && 'columnNumber' in eventInit) ? Number(eventInit.columnNumber) : 0; \
+           this.statusCode = (eventInit && 'statusCode' in eventInit) ? Number(eventInit.statusCode) : 0; \
+           this.referrer = (eventInit && 'referrer' in eventInit) ? String(eventInit.referrer) : ''; \
+         }; \
+         SecurityPolicyViolationEvent.prototype = Object.create(Event.prototype); \
+         SecurityPolicyViolationEvent.prototype.constructor = SecurityPolicyViolationEvent;",
     )
     .map_err(|e| format!("install Event: {e}"))?;
 
@@ -761,6 +777,60 @@ pub fn dispatch_external<'js>(
         "new Event({ty:?}, {{ bubbles: {bubbles}, cancelable: true }})"
     ))?;
     dispatch_to_target(ctx, state, id, &event, ty)?;
+    Ok(())
+}
+
+/// Dispatch a `SecurityPolicyViolationEvent` to a node (record
+/// 124, M10 Rec 2): builds the event with the violation's fields
+/// and runs the dispatch walk. The fields are set as properties
+/// (not interpolated into an eval string) so URLs and policies —
+/// which may contain quotes — cannot break the eval.
+/// `violatedDirective` is the effective directive: Pluto does not
+/// record the as-written directive separately. `statusCode` is 0
+/// and `referrer` empty: neither is tracked on the violation.
+pub fn dispatch_security_policy_violation<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<BindingState>>,
+    target: DomKey,
+    violation: &pluto_net::csp::Violation,
+) -> rquickjs::Result<()> {
+    // The lookup borrow must end before minting: a `borrow()` in
+    // the method chain lives through `unwrap_or_else`, so minting
+    // inside it would panic on the still-held borrow.
+    let existing = state.borrow().wrapper_ids.get(&target).copied();
+    let id = match existing {
+        Some(id) => id,
+        None => {
+            let id = mint_wrapper_id(state);
+            state.borrow_mut().wrapper_keys.insert(id, target);
+            state.borrow_mut().wrapper_ids.insert(target, id);
+            id
+        }
+    };
+    let event: Object = ctx.eval::<Object, _>(
+        "new SecurityPolicyViolationEvent('securitypolicyviolation', {})",
+    )?;
+    event.set("blockedURI", violation.blocked_url.clone())?;
+    event.set(
+        "violatedDirective",
+        violation.effective_directive.clone(),
+    )?;
+    event.set(
+        "effectiveDirective",
+        violation.effective_directive.clone(),
+    )?;
+    event.set("originalPolicy", violation.original_policy.clone())?;
+    event.set("documentURI", violation.document_url.clone())?;
+    event.set("disposition", violation.disposition.as_str())?;
+    event.set(
+        "sourceFile",
+        violation.source_file.clone().unwrap_or_default(),
+    )?;
+    event.set("lineNumber", violation.line_number.unwrap_or(0))?;
+    event.set("columnNumber", 0)?;
+    event.set("statusCode", 0)?;
+    event.set("referrer", "")?;
+    dispatch_to_target(ctx, state, id, &event, "securitypolicyviolation")?;
     Ok(())
 }
 

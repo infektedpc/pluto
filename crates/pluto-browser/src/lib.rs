@@ -6067,6 +6067,16 @@ impl Application for PlutoBrowser {
                     };
                     self.tabs[violation_tab_index]
                         .push_console_lines(vec![violation.console_line()]);
+                    // Record 124 (M10 Rec 2): the violation also
+                    // fires a `SecurityPolicyViolationEvent` on
+                    // the tab's document (enforce and report-only
+                    // alike).
+                    self.send_command_to(
+                        violation_tab_id,
+                        BrowserToRenderer::CspViolation {
+                            report: violation.to_report(),
+                        },
+                    );
                 }
                 match event {
                     RendererToBrowser::DidCommit {
@@ -6977,6 +6987,40 @@ impl Application for PlutoBrowser {
                                 target_origin,
                                 source_origin,
                             },
+                        );
+                    }
+                    RendererToBrowser::MetaCsp {
+                        policy,
+                        report_only,
+                    } => {
+                        // Record 124 (M10 Rec 2): the worker's
+                        // parser saw a `<meta http-equiv=
+                        // "Content-Security-Policy">` — extend the
+                        // broker's policy container with it, so
+                        // the fetch gate applies the meta policy
+                        // to subresources discovered after the
+                        // meta element. (The broker's container is
+                        // shared across tabs, like the header
+                        // policies it already holds.)
+                        self.broker
+                            .loader()
+                            .csp_policies()
+                            .lock()
+                            .unwrap()
+                            .add_meta_policy(&policy, report_only);
+                    }
+                    RendererToBrowser::CspViolation { report } => {
+                        // Record 124 (M10 Rec 2): the worker
+                        // recorded a violation itself (a blocked
+                        // inline script, a refused `data:`
+                        // script) — record it into the broker's
+                        // scheduler, so it flows through the same
+                        // drain as broker-recorded violations
+                        // (console line, violation event, report
+                        // send).
+                        self.broker.loader().record_csp_violation(
+                            tab_id,
+                            pluto_net::csp::Violation::from_report(&report),
                         );
                     }
                     RendererToBrowser::WebSocketOpen {
@@ -9970,6 +10014,59 @@ mod tests {
             }
         }
         assert!(saw_self_commit, "_self navigation commits");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Record 124 (M10 Rec 2): in broker mode the worker's
+    /// `<meta http-equiv="Content-Security-Policy">` reaches
+    /// the shell as `RendererToBrowser::MetaCsp`, and the shell
+    /// extends the broker's policy container with it — so the
+    /// broker's fetch gate applies the meta policy to
+    /// subresources. A worker-recorded violation likewise
+    /// reaches the shell as `RendererToBrowser::CspViolation`
+    /// and lands in the broker's scheduler, where the normal
+    /// drain picks it up.
+    #[test]
+    fn record124_shell_meta_csp_and_violation_reach_broker() {
+        let (dir, home, mut app) = test_shell("record124-meta-csp-shell");
+        let tab_id = app.active().id;
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::MetaCsp {
+                policy: "script-src 'none'".to_string(),
+                report_only: false,
+            },
+        ));
+        // The broker's gate now refuses scripts for any origin.
+        let origin = pluto_ipc::Origin::from_url("https://example.com/");
+        let allowed = app
+            .broker
+            .loader()
+            .csp_policies()
+            .lock()
+            .unwrap()
+            .check("script-src", "https://example.com/x.js", &origin);
+        assert!(!allowed, "meta CSP must reach the broker's gate");
+        // A worker-recorded violation lands in the broker's
+        // scheduler.
+        let report = pluto_ipc::CspViolationReport {
+            document_url: "https://example.com/".to_string(),
+            blocked_url: "inline".to_string(),
+            effective_directive: "script-src".to_string(),
+            original_policy: "script-src 'none'".to_string(),
+            report_only: false,
+            source_file: None,
+            line_number: None,
+        };
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::CspViolation { report },
+        ));
+        let drained = app.broker.drain_csp_violations();
+        assert_eq!(drained.len(), 1, "one violation drains from the broker");
+        assert_eq!(drained[0].0, tab_id, "violation is tagged with its tab");
+        assert_eq!(drained[0].1.effective_directive, "script-src");
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

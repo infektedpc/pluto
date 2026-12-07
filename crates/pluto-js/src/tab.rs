@@ -517,6 +517,41 @@ impl TabJs {
             .map_err(JsError::Internal)
     }
 
+    /// Dispatch a `SecurityPolicyViolationEvent` to a node
+    /// (record 124, M10 Rec 2): enqueued as a
+    /// `UserInteraction`-source task, so the listeners run on the
+    /// loop, not inline in the caller — like
+    /// [`Self::dispatch_event`].
+    pub fn dispatch_security_policy_violation(
+        &mut self,
+        target: DomKey,
+        violation: pluto_net::csp::Violation,
+    ) {
+        self.enqueue_host_task(
+            TaskSource::UserInteraction,
+            Box::new(move |tab| {
+                let _ = tab.dispatch_security_policy_violation_now(target, &violation);
+            }),
+        );
+    }
+
+    /// Run a violation-event dispatch now (inside a loop task).
+    pub(crate) fn dispatch_security_policy_violation_now(
+        &mut self,
+        target: DomKey,
+        violation: &pluto_net::csp::Violation,
+    ) -> Result<(), JsError> {
+        let bindings = Rc::clone(&self.bindings);
+        self.realm
+            .with_ctx(|ctx| {
+                crate::bindings::events::dispatch_security_policy_violation(
+                    &ctx, &bindings, target, violation,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .map_err(JsError::Internal)
+    }
+
     /// Dispatch an external *typed* event (a shell key press, mouse
     /// click, or text input) to a node: enqueued as a
     /// `UserInteraction`-source task, so the listeners run on the

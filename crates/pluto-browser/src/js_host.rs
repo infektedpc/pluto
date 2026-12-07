@@ -186,6 +186,14 @@ pub struct BrowserDomHost {
     /// `requestSubmit()`): the tab thread drains these and
     /// navigates through the loader (Stage 13 Rec 6/7).
     pending_form_submits: Vec<(DomKey, Option<DomKey>)>,
+    /// CSP violations the tab thread recorded itself (record 124,
+    /// M10 Rec 2): a blocked inline script, a refused `data:`
+    /// script. The tab thread drains these once per tick and
+    /// records them into its loader (in-process) or forwards them
+    /// to the shell (broker mode), so they flow through the same
+    /// drain as fetch-gate violations (console line, violation
+    /// event, report send).
+    pending_csp_violations: Vec<pluto_net::csp::Violation>,
     /// Focus change queued by JS (`el.focus()` / `el.blur()`):
     /// `None` = no pending change, `Some(Some(k))` = focus `k`,
     /// `Some(None)` = blur (Stage 13 Rec 3). The tab thread
@@ -370,6 +378,7 @@ impl BrowserDomHost {
             pending_tracks: Vec::new(),
             custom_validity: std::collections::HashMap::new(),
             pending_form_submits: Vec::new(),
+            pending_csp_violations: Vec::new(),
             pending_focus: None,
             focused: None,
             cookie_jar: None,
@@ -1482,6 +1491,12 @@ impl DomHost for BrowserDomHost {
     }
 
     fn eval_allowed(&self) -> bool {
+        // Record 124 (M10 Rec 2): a sandboxed document without
+        // `allow-scripts` cannot `eval()` either — `eval()` is
+        // script execution, and the sandbox blocks all of it.
+        if !self.sandbox_allows("allow-scripts") {
+            return false;
+        }
         let policies = self.csp.lock().unwrap();
         pluto_net::csp::eval_allowed(&policies, &Origin::from_url(&self.base_url))
     }
@@ -2657,6 +2672,14 @@ impl DomHost for BrowserDomHost {
         if self.dom.lock().unwrap().tag(form) != Some("form") {
             return false;
         }
+        // Record 124 (M10 Rec 2): a sandboxed document without
+        // `allow-forms` cannot submit a form — the submission is
+        // refused here (no navigation), exactly as if the submit
+        // never happened. (Sandbox blocks are not CSP violations:
+        // nothing is recorded for them.)
+        if !self.sandbox_allows("allow-forms") {
+            return false;
+        }
         self.pending_form_submits.push((form, submitter));
         true
     }
@@ -3113,6 +3136,30 @@ impl DomHost for BrowserDomHost {
 }
 
 impl BrowserDomHost {
+    /// Queue a CSP violation the tab thread recorded itself
+    /// (record 124, M10 Rec 2): drained once per tick by the tab
+    /// thread into its loader / the shell.
+    pub fn push_csp_violation(&mut self, violation: pluto_net::csp::Violation) {
+        self.pending_csp_violations.push(violation);
+    }
+
+    /// Take the queued self-recorded CSP violations (record 124).
+    pub fn take_pending_csp_violations(&mut self) -> Vec<pluto_net::csp::Violation> {
+        std::mem::take(&mut self.pending_csp_violations)
+    }
+
+    /// Whether the document's `sandbox` directive (if any) allows
+    /// `token` (record 124, M10 Rec 2): no `sandbox` directive →
+    /// allowed; otherwise the token must be in the effective set
+    /// (the intersection across enforced policies). Used for
+    /// `allow-scripts`, `allow-forms`, and `eval()`.
+    pub fn sandbox_allows(&self, token: &str) -> bool {
+        let Some(tokens) = self.csp.lock().unwrap().sandbox_tokens() else {
+            return true;
+        };
+        tokens.contains(token)
+    }
+
     /// Post-parse `document.write`: the implicit-`open()` path.
     /// The first write clears the document; the markup is parsed
     /// as a fragment and appended to `<body>`. M4 departure: there
@@ -4421,6 +4468,32 @@ impl ScriptHooks for LoadHooks {
         self.host.lock().unwrap().set_csp_policies(policies);
     }
 
+    fn extend_document_csp(&mut self, policy: &str, report_only: bool) {
+        // Record 124 (M10 Rec 2): a `<meta http-equiv=
+        // "Content-Security-Policy">` parsed mid-document extends
+        // the host's policy set — the SAME Arc the script gate
+        // (`ScriptExecutor`) and the host's own `eval_allowed` /
+        // `sandbox_allows` read, so inline scripts parsed after
+        // the meta are gated under it at once. The fetch-side
+        // scheduler is extended by the load itself (in-process)
+        // or via the shell (broker mode).
+        self.host
+            .lock()
+            .unwrap()
+            .csp_policies()
+            .lock()
+            .unwrap()
+            .add_meta_policy(policy, report_only);
+    }
+
+    fn record_csp_violation(&mut self, violation: pluto_net::csp::Violation) {
+        // Record 124 (M10 Rec 2): the load refused something
+        // (a `data:` script) — queue the violation on the host;
+        // the tab thread drains it once per tick into its loader
+        // / the shell.
+        self.host.lock().unwrap().push_csp_violation(violation);
+    }
+
     fn parser_restarted(&mut self, parser: &Rc<RefCell<Parser>>) {
         // An encoding restart swaps the parser — and its arena —
         // for a fresh one: the host must follow it.
@@ -4545,25 +4618,49 @@ impl ScriptExecutor {
         Self { host, csp }
     }
 
-    /// Whether an inline script may run under the document's CSP
-    /// (Stage 15, M7 Phase 1, Rec 11): `inline_script_allowed` on
-    /// the tab loader's current document policies, with the
-    /// element's `nonce` and the exact script bytes. External
-    /// scripts are never gated here — the fetch pipeline already
-    /// gated them. `None` policies (tests, no loader) allow
-    /// everything, as before.
-    fn inline_script_allowed(&self, node: NodeId, source: &str) -> bool {
+    /// The violation for a blocked inline script (record 124,
+    /// M10 Rec 2): `None` when the script is allowed (or there
+    /// are no policies). The document URL is the host's effective
+    /// base URL. This subsumes the old boolean
+    /// `inline_script_allowed` (Stage 15, Rec 11) — the caller
+    /// records the violation instead of just skipping.
+    fn inline_script_violation(
+        &self,
+        node: NodeId,
+        source: &str,
+    ) -> Option<pluto_net::csp::Violation> {
         let Some((policies, origin)) = &self.csp else {
-            return true;
+            return None;
         };
-        let nonce = self.host.lock().unwrap().node_attr(node, "nonce");
+        let (nonce, document_url) = {
+            let host = self.host.lock().unwrap();
+            (
+                host.node_attr(node, "nonce"),
+                host.effective_base_url().unwrap_or_default(),
+            )
+        };
         let policies = policies.lock().unwrap();
-        pluto_net::csp::inline_script_allowed(
+        pluto_net::csp::inline_script_violation(
             &policies,
             origin,
             nonce.as_deref(),
             source.as_bytes(),
+            &document_url,
         )
+    }
+
+    /// Whether the document's `sandbox` directive (if any) allows
+    /// scripts (record 124, M10 Rec 2): no policies, or no
+    /// `sandbox` directive, → allowed. A sandboxed document
+    /// without `allow-scripts` runs no script at all.
+    fn sandbox_allows_scripts(&self) -> bool {
+        let Some((policies, _)) = &self.csp else {
+            return true;
+        };
+        let Some(tokens) = policies.lock().unwrap().sandbox_tokens() else {
+            return true;
+        };
+        tokens.contains("allow-scripts")
     }
 
     /// Execute one classic script. Errors are recorded at the
@@ -4578,9 +4675,20 @@ impl ScriptExecutor {
         url: &str,
         inline: bool,
     ) {
+        // Record 124 (M10 Rec 2): a sandboxed document without
+        // `allow-scripts` runs NO script — inline or external.
+        // (Sandbox blocks are not CSP violations: nothing is
+        // recorded for them.)
+        if !self.sandbox_allows_scripts() {
+            eprintln!("[pluto] sandbox blocked script ({url})");
+            return;
+        }
         // Stage 15 (M7 Phase 1, Rec 11): a CSP-blocked inline
         // script never runs — it is skipped, not executed.
-        if inline && !self.inline_script_allowed(node, source) {
+        // Record 124: the block is recorded as a violation now
+        // (console drain / event / report), not just logged.
+        if inline && let Some(violation) = self.inline_script_violation(node, source) {
+            self.host.lock().unwrap().push_csp_violation(violation);
             eprintln!("[pluto] CSP blocked inline script ({url})");
             return;
         }
@@ -4639,6 +4747,23 @@ impl ScriptExecutor {
             None => "inline.js".to_string(),
         };
         if is_module {
+            // Record 124 (M10 Rec 2): modules are gated like
+            // classic scripts. The sandbox gate first (no
+            // `allow-scripts` → no module runs, inline or
+            // external), then the inline CSP gate — inline
+            // modules bypassed `exec_classic`'s gate until now,
+            // so a `script-src 'none'` page still ran them.
+            // External modules were already fetch-gated; only
+            // inline ones need the CSP check here.
+            if !self.sandbox_allows_scripts() {
+                eprintln!("[pluto] sandbox blocked module ({url})");
+                return;
+            }
+            if inline && let Some(violation) = self.inline_script_violation(node, &source) {
+                self.host.lock().unwrap().push_csp_violation(violation);
+                eprintln!("[pluto] CSP blocked inline module ({url})");
+                return;
+            }
             if let Err(e) = tab.start_module_async(&url, &source) {
                 eprintln!("[pluto] module killed the realm ({url}): {e}");
             }

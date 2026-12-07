@@ -23,25 +23,43 @@
 //! There is NO implicit/default policy: an empty [`PolicySet`]
 //! allows everything. Report-Only policies NEVER block.
 //!
-//! v1 limits (follow-ups for the finisher / M10):
-//! * No `report-uri` / `report-to` network sending — violations
-//!   are returned as [`Violation`] records for console reporting
-//!   only.
-//! * No post-request check (response final-URL re-check), no
-//!   `sandbox` directive enforcement, no `SecurityPolicyViolationEvent`.
+//! v1 limits (follow-ups for the finisher / M10) — record 124
+//! (M10 Rec 2) closed the first four; the rest stand:
+//! * `report-uri` / `report-to` network sending — DONE in
+//!   record 124: the scheduler snapshots the document's report
+//!   endpoints when the policy is stored and `record_csp_violation`
+//!   fires a POST per endpoint (see `service.rs`); report-only
+//!   violations report too.
+//! * Post-request check (response final-URL re-check) — DONE in
+//!   record 124 (`csp_post_request_check` in `service.rs`): the
+//!   hop check runs BEFORE the HSTS/HTTPS-only upgrade rewrites
+//!   the hop URL, so the actually-fetched URL is re-checked at
+//!   response delivery.
+//! * `sandbox` directive enforcement — DONE in record 124
+//!   (`PolicySet::sandbox_tokens`; scripts + forms enforced by
+//!   the tab host; `allow-same-origin` opaque-origin and
+//!   `allow-top-navigation` are follow-ups).
+//! * `SecurityPolicyViolationEvent` — DONE in record 124: the
+//!   shell forwards drained violations to the tab, which
+//!   dispatches the event on the document.
+//! * `<meta http-equiv="Content-Security-Policy">` — DONE in
+//!   record 124 (`PolicySet::add_meta_policy`; `frame-ancestors` /
+//!   `report-uri` / `report-to` / `sandbox` are dropped from meta
+//!   policies per CSP3, and meta policies apply only to content
+//!   after the meta element).
+//! * Hash-allowed *external* scripts (integrity metadata listed
+//!   in the policy, CSP3) — DONE in record 124: the fetch gate
+//!   threads the request's `integrity` through the policy
+//!   decision, so a hash-listed script passes.
 //! * `'strict-dynamic'` trust propagation to dynamically inserted
 //!   scripts is a parser-level concern: for the fetch gate, a
 //!   `strict-dynamic` list never matches a URL (host/scheme
 //!   sources are ignored when it is present), so an external
 //!   script URL is blocked unless the element itself carries a
 //!   matching nonce/hash (see [`inline_script_allowed`]).
-//! * Hash-allowed *external* scripts (integrity metadata listed
-//!   in the policy, CSP3) are not matched by the fetch gate yet.
-//! * `<meta http-equiv="Content-Security-Policy">` policies are
-//!   parsed by the same [`parse_policy`] but must be applied by the
-//!   parser only to content after the meta element, and
-//!   `frame-ancestors` / `report-uri` / `sandbox` are ignored in
-//!   meta policies (enforced by the caller, not here).
+//! * `frame-ancestors` ENFORCEMENT stays out (needs iframes,
+//!   which do not exist yet) — only the parser + the pure check
+//!   (`frame_ancestors_allows`) exist.
 
 use pluto_ipc::{Destination, Origin};
 use ring::digest;
@@ -69,6 +87,16 @@ impl HashAlgorithm {
         digest::digest(self.ring_algorithm(), content)
             .as_ref()
             .to_vec()
+    }
+
+    /// The algorithm name as written in a policy / integrity
+    /// attribute (`"sha256"` / `"sha384"` / `"sha512"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HashAlgorithm::Sha256 => "sha256",
+            HashAlgorithm::Sha384 => "sha384",
+            HashAlgorithm::Sha512 => "sha512",
+        }
     }
 
     /// Parse the algorithm name (`sha256` / `sha384` / `sha512`,
@@ -428,6 +456,32 @@ impl Policy {
         self.directive(name).is_some()
     }
 
+    /// The directive's RAW value tokens, exactly as written in
+    /// the header (first occurrence wins, like [`parse_policy`]).
+    /// Needed for directives whose values are NOT source
+    /// expressions and so do not survive `SourceExpr::parse`:
+    /// `sandbox` tokens (`allow-scripts`, …), `report-uri` URLs,
+    /// `report-to` group names. A bare `sandbox` yields an empty
+    /// vec (present with no tokens). `None` when the directive is
+    /// absent.
+    pub fn directive_raw_tokens(&self, name: &str) -> Option<Vec<String>> {
+        let lower = name.to_ascii_lowercase();
+        for segment in self.raw.split(';') {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                continue;
+            }
+            let mut parts = segment.split_whitespace();
+            let Some(name_token) = parts.next() else {
+                continue;
+            };
+            if name_token.to_ascii_lowercase() == lower {
+                return Some(parts.map(str::to_string).collect());
+            }
+        }
+        None
+    }
+
     /// The raw header value this policy was parsed from.
     pub fn original_policy(&self) -> &str {
         &self.raw
@@ -599,6 +653,86 @@ impl Violation {
             ),
         }
     }
+
+    /// The violation as plain wire fields (record 124, M10 Rec
+    /// 2): `pluto-ipc` cannot carry `Violation` itself (net
+    /// depends on ipc), so the shell/worker boundary passes a
+    /// [`pluto_ipc::CspViolationReport`] instead.
+    pub fn to_report(&self) -> pluto_ipc::CspViolationReport {
+        pluto_ipc::CspViolationReport {
+            document_url: self.document_url.clone(),
+            blocked_url: self.blocked_url.clone(),
+            effective_directive: self.effective_directive.clone(),
+            original_policy: self.original_policy.clone(),
+            report_only: matches!(self.disposition, Disposition::Report),
+            source_file: self.source_file.clone(),
+            line_number: self.line_number,
+        }
+    }
+
+    /// Rebuild a [`Violation`] from wire fields (record 124):
+    /// the `sample` is never carried (samples are not collected
+    /// yet) and stays `None`.
+    pub fn from_report(report: &pluto_ipc::CspViolationReport) -> Self {
+        Violation {
+            document_url: report.document_url.clone(),
+            blocked_url: report.blocked_url.clone(),
+            effective_directive: report.effective_directive.clone(),
+            original_policy: report.original_policy.clone(),
+            disposition: if report.report_only {
+                Disposition::Report
+            } else {
+                Disposition::Enforce
+            },
+            source_file: report.source_file.clone(),
+            line_number: report.line_number,
+            sample: None,
+        }
+    }
+
+    /// The JSON body for a `report-uri` POST (CSP3 §5, record
+    /// 124): `{"csp-report": {...}}`. `violated-directive` is the
+    /// effective directive — Pluto does not record the
+    /// as-written directive separately. `status-code` is 0 and
+    /// `referrer` empty: neither is tracked on the violation.
+    pub fn report_json(&self) -> String {
+        let report = serde_json::json!({
+            "csp-report": {
+                "document-uri": self.document_url,
+                "referrer": "",
+                "blocked-uri": self.blocked_url,
+                "violated-directive": self.effective_directive,
+                "effective-directive": self.effective_directive,
+                "original-policy": self.original_policy,
+                "disposition": self.disposition.as_str(),
+                "status-code": 0,
+            }
+        });
+        report.to_string()
+    }
+
+    /// The JSON body for a `report-to` POST (Reporting API,
+    /// record 124): the envelope carries the same `csp-report`
+    /// fields under `body`, with `type: "csp-violation"`.
+    pub fn report_to_json(&self) -> String {
+        let body = serde_json::json!({
+            "document-uri": self.document_url,
+            "referrer": "",
+            "blocked-uri": self.blocked_url,
+            "violated-directive": self.effective_directive,
+            "effective-directive": self.effective_directive,
+            "original-policy": self.original_policy,
+            "disposition": self.disposition.as_str(),
+            "status-code": 0,
+        });
+        let envelope = serde_json::json!({
+            "type": "csp-violation",
+            "age": 0,
+            "url": self.document_url,
+            "body": body,
+        });
+        envelope.to_string()
+    }
 }
 
 /// The document's policy container: enforced policies plus
@@ -646,6 +780,88 @@ impl PolicySet {
             .any(|p| p.upgrade_insecure_requests())
     }
 
+    /// Apply a `<meta http-equiv="Content-Security-Policy">`
+    /// policy (record 124, M10 Rec 2): the policy joins the set
+    /// like a header policy, except CSP3's meta-policy
+    /// restrictions — `frame-ancestors`, `report-uri`,
+    /// `report-to`, and `sandbox` are DROPPED (they are ignored
+    /// in meta policies; the caller must not enforce them from
+    /// here). A meta policy that is empty after stripping is not
+    /// added. `report_only` selects the report-only list (for
+    /// `http-equiv="Content-Security-Policy-Report-Only"`).
+    /// The caller owns the "only content after the meta element"
+    /// timing: this just extends the set, and the parser/load
+    /// calls it when the meta element is created.
+    pub fn add_meta_policy(&mut self, header: &str, report_only: bool) {
+        let mut policy = parse_policy(header);
+        policy.directives.retain(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "frame-ancestors" | "report-uri" | "report-to" | "sandbox"
+            )
+        });
+        if policy.directives.is_empty() {
+            return;
+        }
+        if report_only {
+            self.report_only.push(policy);
+        } else {
+            self.enforce.push(policy);
+        }
+    }
+
+    /// The effective `sandbox` tokens (record 124, M10 Rec 2):
+    /// `None` when no enforced policy carries a `sandbox`
+    /// directive (not sandboxed). Otherwise the INTERSECTION of
+    /// every enforced policy's token set — all policies must
+    /// allow, so the most restrictive wins; a bare `sandbox`
+    /// (no tokens) in any policy empties the set (fully
+    /// sandboxed). Report-only policies never sandbox. Tokens
+    /// are lowercased.
+    pub fn sandbox_tokens(&self) -> Option<std::collections::HashSet<String>> {
+        let mut acc: Option<std::collections::HashSet<String>> = None;
+        for policy in &self.enforce {
+            let Some(tokens) = policy.directive_raw_tokens("sandbox") else {
+                continue;
+            };
+            let set: std::collections::HashSet<String> = tokens
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            acc = Some(match acc {
+                None => set,
+                Some(prev) => prev.intersection(&set).cloned().collect(),
+            });
+        }
+        acc
+    }
+
+    /// Every `report-uri` endpoint URL in the enforced policies
+    /// (record 124): reports are POSTed to each. Report-only
+    /// policies' endpoints are included too (report-only
+    /// violations report as well).
+    pub fn report_uris(&self) -> Vec<String> {
+        self.enforce
+            .iter()
+            .chain(self.report_only.iter())
+            .filter_map(|p| p.directive_raw_tokens("report-uri"))
+            .flatten()
+            .collect()
+    }
+
+    /// Every `report-to` group name in the enforced and
+    /// report-only policies (record 124): the caller resolves
+    /// each group through the document response's
+    /// `Reporting-Endpoints` header.
+    pub fn report_tos(&self) -> Vec<String> {
+        self.enforce
+            .iter()
+            .chain(self.report_only.iter())
+            .filter_map(|p| p.directive_raw_tokens("report-to"))
+            .flatten()
+            .collect()
+    }
+
     /// Fetch pre-request gate (CSP3 §4.1.2): whether fetching
     /// `url` for `directive_for_destination` (e.g. `"script-src"`,
     /// or the result of [`directive_for_destination`]) is allowed
@@ -653,25 +869,34 @@ impl PolicySet {
     /// Report-only policies never block. An empty policy set
     /// allows everything.
     pub fn check(&self, directive_for_destination: &str, url: &str, origin: &Origin) -> bool {
-        self.check_violation(directive_for_destination, url, origin, "")
+        self.check_violation(directive_for_destination, url, origin, "", None)
             .is_none()
     }
 
     /// Like [`PolicySet::check`], but returns the first enforced
     /// violation instead of just a boolean, for console reporting.
     /// `document_url` is recorded on the violation; pass `""` when
-    /// it is not known. Returns `None` when the fetch is allowed.
+    /// it is not known. `integrity` is the fetched resource's
+    /// `integrity` attribute value, if any (record 124): a hash
+    /// source in the effective directive that matches an integrity
+    /// entry allows the fetch — no violation (CSP3 hash-allowed
+    /// external scripts). Returns `None` when the fetch is allowed.
     pub fn check_violation(
         &self,
         directive_for_destination: &str,
         url: &str,
         origin: &Origin,
         document_url: &str,
+        integrity: Option<&str>,
     ) -> Option<Violation> {
         for policy in &self.enforce {
-            if let (false, Some(effective)) =
-                policy_decision(policy, directive_for_destination, url, origin)
-            {
+            if let (false, Some(effective)) = policy_decision(
+                policy,
+                directive_for_destination,
+                url,
+                origin,
+                integrity,
+            ) {
                 return Some(Violation::new(
                     document_url,
                     &blocked_url_for_report(url, origin),
@@ -689,19 +914,26 @@ impl PolicySet {
     /// The report-only violations this fetch *would* have produced
     /// (disposition `"report"`). Report-only policies never block,
     /// so this is for console reporting only. Empty when nothing
-    /// would have been violated.
+    /// would have been violated. `integrity` is threaded like in
+    /// [`PolicySet::check_violation`]: a hash-listed resource
+    /// violates no policy, report-only included.
     pub fn report_only_violations(
         &self,
         directive_for_destination: &str,
         url: &str,
         origin: &Origin,
         document_url: &str,
+        integrity: Option<&str>,
     ) -> Vec<Violation> {
         let mut out = Vec::new();
         for policy in &self.report_only {
-            if let (false, Some(effective)) =
-                policy_decision(policy, directive_for_destination, url, origin)
-            {
+            if let (false, Some(effective)) = policy_decision(
+                policy,
+                directive_for_destination,
+                url,
+                origin,
+                integrity,
+            ) {
                 out.push(Violation::new(
                     document_url,
                     &blocked_url_for_report(url, origin),
@@ -789,16 +1021,49 @@ fn policy_decision(
     directive: &str,
     url: &str,
     origin: &Origin,
+    integrity: Option<&str>,
 ) -> (bool, Option<String>) {
     for name in fallback_chain(directive) {
         if let Some(exprs) = policy.directive(name) {
-            return (
-                url_source_list_allows(exprs, url, origin),
-                Some((*name).to_string()),
-            );
+            // Record 124: a hash source in the effective directive
+            // that matches the resource's `integrity` attribute
+            // allows the fetch even though no URL source matches
+            // (hashes never match a URL — CSP3 hash-allowed
+            // external scripts).
+            let allowed = url_source_list_allows(exprs, url, origin)
+                || hash_source_list_allows(exprs, integrity);
+            return (allowed, Some((*name).to_string()));
         }
     }
     (true, None)
+}
+
+/// Whether a hash source in `exprs` matches the resource's
+/// `integrity` attribute value (record 124): same algorithm and
+/// same digest bytes. `None` integrity (or no hash source) never
+/// allows.
+fn hash_source_list_allows(exprs: &[SourceExpr], integrity: Option<&str>) -> bool {
+    let Some(integrity) = integrity else {
+        return false;
+    };
+    let entries = crate::sri::parse_integrity(integrity);
+    if entries.is_empty() {
+        return false;
+    }
+    exprs.iter().any(|expr| match expr {
+        SourceExpr::Hash { algorithm, value } => {
+            let Some(expected) = base64_decode(value) else {
+                return false;
+            };
+            let Some(algo) = crate::sri::Algorithm::parse(algorithm.as_str()) else {
+                return false;
+            };
+            entries
+                .iter()
+                .any(|entry| entry.algorithm == algo && entry.digest == expected)
+        },
+        _ => false,
+    })
 }
 
 /// Whether a URL passes a source list. An empty list ≡ `'none'`
@@ -1173,6 +1438,68 @@ pub fn inline_script_allowed(
     inline_allowed(policies, InlineKind::Script, origin, nonce, content)
 }
 
+/// The violation for a blocked inline `<script>` (record 124,
+/// M10 Rec 2): like [`inline_script_allowed`], but returns the
+/// first enforced policy that refuses the block, as a
+/// [`Violation`] (blocked `"inline"`, effective directive = the
+/// resolved chain member). `None` when the block is allowed. The
+/// executor records it, so the block reaches the console drain,
+/// the violation event, and the report endpoint — the old
+/// `eprintln!` alone never did.
+pub fn inline_script_violation(
+    policies: &PolicySet,
+    origin: &Origin,
+    nonce: Option<&str>,
+    content: &[u8],
+    document_url: &str,
+) -> Option<Violation> {
+    inline_violation(
+        policies,
+        InlineKind::Script,
+        origin,
+        nonce,
+        content,
+        document_url,
+    )
+}
+
+/// Shared shape of the `inline_*_violation` helpers: the first
+/// enforced policy whose resolved source list refuses the block.
+fn inline_violation(
+    policies: &PolicySet,
+    kind: InlineKind,
+    origin: &Origin,
+    nonce: Option<&str>,
+    content: &[u8],
+    document_url: &str,
+) -> Option<Violation> {
+    let _ = origin; // Inline content has no URL; kept for shape.
+    for policy in &policies.enforce {
+        let mut resolved: Option<(&str, &[SourceExpr])> = None;
+        for name in kind.chain() {
+            if let Some(exprs) = policy.directive(name) {
+                resolved = Some((name, exprs));
+                break;
+            }
+        }
+        let Some((effective, exprs)) = resolved else {
+            continue;
+        };
+        if !inline_source_list_allows(exprs, kind, nonce, content) {
+            return Some(Violation::new(
+                document_url,
+                "inline",
+                effective,
+                policy.original_policy(),
+                Disposition::Enforce,
+                None,
+                None,
+            ));
+        }
+    }
+    None
+}
+
 /// Whether an inline `<style>` block is allowed (called during
 /// "update a style block"). Chain: `style-src-elem` → `style-src`
 /// → `default-src`.
@@ -1502,6 +1829,7 @@ mod tests {
             "https://example.com/x.png",
             &o,
             "https://example.com/",
+            None,
         );
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].disposition, Disposition::Report);
@@ -1511,8 +1839,14 @@ mod tests {
         assert_eq!(v[0].original_policy, "default-src 'none'");
         // And no enforce violation is produced.
         assert!(
-            p.check_violation("img-src", "https://example.com/x.png", &o, "https://example.com/")
-                .is_none()
+            p.check_violation(
+                "img-src",
+                "https://example.com/x.png",
+                &o,
+                "https://example.com/",
+                None
+            )
+            .is_none()
         );
     }
 
@@ -1535,7 +1869,7 @@ mod tests {
         let o = doc_origin();
         let p = set(&["default-src 'self'"], &[]);
         let v = p
-            .check_violation("img-src", "https://evil.com/x.png", &o, "https://example.com/")
+            .check_violation("img-src", "https://evil.com/x.png", &o, "https://example.com/", None)
             .expect("must violate");
         assert_eq!(v.effective_directive, "default-src");
         assert_eq!(v.original_policy, "default-src 'self'");
@@ -1552,6 +1886,7 @@ mod tests {
                 "https://example.com/other/x.png#frag",
                 &o,
                 "https://example.com/",
+                None,
             )
             .expect("off-path URL is not allowed");
         assert_eq!(v.blocked_url, "https://example.com/other/x.png");
@@ -1783,5 +2118,234 @@ mod tests {
         // …but passes when no directive applies.
         let p = set(&["frame-ancestors 'self'"], &[]);
         assert!(p.check("img-src", "::::", &o));
+    }
+
+    // --- record 124 (M10 Rec 2) ------------------------------------
+
+    #[test]
+    fn record124_meta_policy_strips_delivery_only_directives() {
+        // `frame-ancestors` / `report-uri` / `report-to` /
+        // `sandbox` are ignored in meta policies (CSP3); the
+        // fetch directives survive.
+        let mut p = PolicySet::new();
+        p.add_meta_policy(
+            "script-src 'none'; frame-ancestors 'none'; report-uri https://r.example/; report-to grp; sandbox allow-scripts",
+            false,
+        );
+        assert_eq!(p.enforce.len(), 1);
+        let kept = &p.enforce[0];
+        assert!(kept.directive("script-src").is_some());
+        assert!(kept.directive("frame-ancestors").is_none());
+        assert!(kept.directive("report-uri").is_none());
+        assert!(kept.directive("report-to").is_none());
+        assert!(kept.directive("sandbox").is_none());
+        // A meta policy that is empty after stripping is not added.
+        let mut p = PolicySet::new();
+        p.add_meta_policy("sandbox allow-scripts; frame-ancestors 'self'", false);
+        assert!(p.is_empty());
+        // Report-only meta goes to the report-only list.
+        let mut p = PolicySet::new();
+        p.add_meta_policy("script-src 'none'", true);
+        assert!(p.enforce.is_empty());
+        assert_eq!(p.report_only.len(), 1);
+    }
+
+    #[test]
+    fn record124_sandbox_tokens_intersect() {
+        // No sandbox anywhere: not sandboxed.
+        let p = set(&["script-src 'self'"], &[]);
+        assert_eq!(p.sandbox_tokens(), None);
+        // Bare sandbox: fully sandboxed (empty token set).
+        let p = set(&["sandbox"], &[]);
+        assert_eq!(p.sandbox_tokens(), Some(std::collections::HashSet::new()));
+        // One policy's tokens.
+        let p = set(&["sandbox allow-scripts allow-forms"], &[]);
+        let tokens = p.sandbox_tokens().unwrap();
+        assert!(tokens.contains("allow-scripts"));
+        assert!(tokens.contains("allow-forms"));
+        assert_eq!(tokens.len(), 2);
+        // Two policies: the intersection wins (most restrictive).
+        let p = set(
+            &["sandbox allow-scripts allow-forms", "sandbox allow-scripts"],
+            &[],
+        );
+        let tokens = p.sandbox_tokens().unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert!(tokens.contains("allow-scripts"));
+        // A bare sandbox in any policy empties the set.
+        let p = set(&["sandbox allow-scripts", "sandbox"], &[]);
+        assert_eq!(p.sandbox_tokens(), Some(std::collections::HashSet::new()));
+        // Report-only sandbox never sandboxes.
+        let p = set(&[], &["sandbox"]);
+        assert_eq!(p.sandbox_tokens(), None);
+    }
+
+    /// SHA-256 base64 of `content`, computed (not transcribed) so
+    /// a typo cannot make the hash tests pass vacuously.
+    fn sha256_b64(content: &[u8]) -> String {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let digest = digest::digest(&digest::SHA256, content);
+        STANDARD.encode(digest.as_ref())
+    }
+
+    #[test]
+    fn record124_hash_allows_external_script() {
+        let o = doc_origin();
+        let hash = sha256_b64(b"hello");
+        let integrity = format!("sha256-{hash}");
+        let p = set(&[&format!("script-src 'sha256-{hash}'")], &[]);
+        // Matching integrity: allowed, no violation.
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://cdn.example.com/app.js",
+                &o,
+                "https://example.com/",
+                Some(&integrity),
+            )
+            .is_none(),
+            "a hash-listed script must pass the fetch gate"
+        );
+        // Wrong digest: refused.
+        let wrong = format!("sha256-{}", sha256_b64(b"other"));
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://cdn.example.com/app.js",
+                &o,
+                "https://example.com/",
+                Some(&wrong),
+            )
+            .is_some()
+        );
+        // No integrity attribute: refused (the hash cannot match).
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://cdn.example.com/app.js",
+                &o,
+                "https://example.com/",
+                None,
+            )
+            .is_some()
+        );
+        // Wrong algorithm: refused.
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://cdn.example.com/app.js",
+                &o,
+                "https://example.com/",
+                Some(&format!("sha384-{hash}")),
+            )
+            .is_some()
+        );
+        // Hash in `default-src` (fallback chain): allowed too.
+        let p = set(&[&format!("default-src 'sha256-{hash}'")], &[]);
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://cdn.example.com/app.js",
+                &o,
+                "https://example.com/",
+                Some(&integrity),
+            )
+            .is_none()
+        );
+        // A hash-listed resource violates no report-only policy
+        // either (the report-only policy here does NOT list the
+        // hash, so it still records — the hash allows only the
+        // policy that lists it; assert that separately below).
+        let p = set(
+            &[],
+            &[&format!("script-src 'sha256-{}'", sha256_b64(b"other"))],
+        );
+        assert_eq!(
+            p.report_only_violations(
+                "script-src",
+                "https://cdn.example.com/app.js",
+                &o,
+                "https://example.com/",
+                Some(&integrity),
+            )
+            .len(),
+            1,
+            "a report-only policy that does not list the hash still records"
+        );
+        let p = set(
+            &[],
+            &[&format!("script-src 'sha256-{hash}'")],
+        );
+        assert!(
+            p.report_only_violations(
+                "script-src",
+                "https://cdn.example.com/app.js",
+                &o,
+                "https://example.com/",
+                Some(&integrity),
+            )
+            .is_empty(),
+            "a report-only policy that lists the hash records nothing"
+        );
+    }
+
+    #[test]
+    fn record124_report_endpoints_extracted() {
+        let p = set(
+            &["script-src 'self'; report-uri https://r1.example/csp https://r2.example/csp; report-to grp-a"],
+            &["script-src 'self'; report-uri https://r3.example/csp; report-to grp-b"],
+        );
+        assert_eq!(
+            p.report_uris(),
+            vec![
+                "https://r1.example/csp".to_string(),
+                "https://r2.example/csp".to_string(),
+                "https://r3.example/csp".to_string(),
+            ]
+        );
+        assert_eq!(
+            p.report_tos(),
+            vec!["grp-a".to_string(), "grp-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn record124_inline_script_violation_names_directive() {
+        let o = doc_origin();
+        let p = set(&["script-src 'none'"], &[]);
+        let v = inline_script_violation(&p, &o, None, b"alert(1)", "https://example.com/")
+            .expect("blocked inline script has a violation");
+        assert_eq!(v.effective_directive, "script-src");
+        assert_eq!(v.blocked_url, "inline");
+        assert_eq!(v.original_policy, "script-src 'none'");
+        assert!(matches!(v.disposition, Disposition::Enforce));
+        // An allowed block has no violation.
+        let p = set(&["script-src 'unsafe-inline'"], &[]);
+        assert!(
+            inline_script_violation(&p, &o, None, b"alert(1)", "https://example.com/").is_none()
+        );
+    }
+
+    #[test]
+    fn record124_violation_report_round_trips() {
+        let v = Violation::new(
+            "https://example.com/",
+            "https://evil.example/x.js",
+            "script-src",
+            "script-src 'self'",
+            Disposition::Enforce,
+            None,
+            None,
+        );
+        let report = v.to_report();
+        let back = Violation::from_report(&report);
+        assert_eq!(back, v);
+        let json = v.report_json();
+        assert!(json.contains("\"blocked-uri\":\"https://evil.example/x.js\""));
+        assert!(json.contains("\"effective-directive\":\"script-src\""));
+        assert!(json.contains("\"disposition\":\"enforce\""));
+        let envelope = v.report_to_json();
+        assert!(envelope.contains("\"type\":\"csp-violation\""));
+        assert!(envelope.contains("\"blocked-uri\":\"https://evil.example/x.js\""));
     }
 }

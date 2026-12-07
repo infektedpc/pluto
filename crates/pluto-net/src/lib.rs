@@ -392,6 +392,18 @@ impl ResourceLoader {
         std::mem::take(&mut self.scheduler.csp_violations().lock().unwrap())
     }
 
+    /// Record one CSP violation against a tab (record 124, M10
+    /// Rec 2): the tab thread's own path for violations it
+    /// records itself (a blocked inline script, a refused `data:`
+    /// script) — they flow through the same drain (console line,
+    /// violation event, report send) as fetch-gate violations.
+    /// In broker mode the tab sends
+    /// `RendererToBrowser::CspViolation` instead and the shell
+    /// records it here.
+    pub fn record_csp_violation(&self, tab_id: u64, violation: Violation) {
+        self.scheduler.record_csp_violation(tab_id, violation);
+    }
+
     /// The in-memory partitioned HTTP cache for this loader
     /// (Stage 10 Rec 1).
     pub fn http_cache(&self) -> Arc<std::sync::Mutex<HttpCache>> {

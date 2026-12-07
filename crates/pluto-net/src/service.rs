@@ -251,6 +251,19 @@ pub struct Scheduler {
     // on fetch tasks, the drain runs on the shell / tab thread,
     // and neither side awaits while holding it.
     csp_violations: Arc<std::sync::Mutex<Vec<(u64, Violation)>>>,
+    // Record 124 (M10 Rec 2): where violation reports go — the
+    // resolved `report-uri` URLs + `report-to` group URLs from
+    // the current document's policy (plus its
+    // `Reporting-Endpoints` header), captured when the document
+    // policy is stored and cleared at navigation start. The
+    // report POSTs bypass the fetch pipeline entirely (reports
+    // are exempt from CSP).
+    report_endpoints: Arc<std::sync::Mutex<Vec<ReportEndpoint>>>,
+    // Record 124: reports queued while no async runtime was
+    // available (a sync caller recorded a violation) — drained
+    // by the next `execute_fetch`, which always runs on a
+    // runtime.
+    pending_reports: Arc<std::sync::Mutex<Vec<PendingReport>>>,
     // Stage 10 Rec 1: the in-memory partitioned HTTP cache
     // (`cache.rs`), shared across tabs via the `SharedLoader`
     // handle (Stage 11 Rec 5); the key already carries the
@@ -258,6 +271,25 @@ pub struct Scheduler {
     // across renderer *processes* is deferred to the M5 broker —
     // in-process, two loaders from one handle share one cache.
     cache: Arc<std::sync::Mutex<HttpCache>>,
+}
+
+/// One resolved CSP report endpoint (record 124, M10 Rec 2): the
+/// URL to POST to, and which body shape it takes — `report-uri`
+/// endpoints get the `{"csp-report": …}` body, `report-to`
+/// endpoints the Reporting API envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportEndpoint {
+    pub url: String,
+    pub is_report_to: bool,
+}
+
+/// One violation report waiting for a runtime to send it
+/// (record 124): the endpoint URL plus the already-built JSON
+/// body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingReport {
+    pub url: String,
+    pub body: String,
 }
 
 /// The shared half of a loader (Stage 11 Rec 5, report §2.3):
@@ -338,6 +370,8 @@ impl Scheduler {
             csp: Arc::new(std::sync::Mutex::new(PolicySet::new())),
             blocker: Arc::clone(&shared.blocker),
             csp_violations: Arc::new(std::sync::Mutex::new(Vec::new())),
+            report_endpoints: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_reports: Arc::new(std::sync::Mutex::new(Vec::new())),
             cache: Arc::clone(&shared.cache),
         }
     }
@@ -391,8 +425,86 @@ impl Scheduler {
     /// records are produced, and the loader's owner drains them
     /// into the tab's console (see
     /// `ResourceLoader::drain_csp_violations`).
+    ///
+    /// Record 124 (M10 Rec 2): recording ALSO sends the violation
+    /// report to every captured endpoint (enforce and report-only
+    /// alike — both report). The POST bypasses the fetch pipeline
+    /// entirely (reports are exempt from CSP, the blocker, and
+    /// HSTS): a raw client request, fire-and-forget. When no
+    /// async runtime is available (a sync caller), the report is
+    /// queued for the next `execute_fetch` instead — never lost,
+    /// never panicking.
     pub(crate) fn record_csp_violation(&self, tab_id: u64, violation: Violation) {
-        self.csp_violations.lock().unwrap().push((tab_id, violation));
+        self.csp_violations
+            .lock()
+            .unwrap()
+            .push((tab_id, violation.clone()));
+        let endpoints = self.report_endpoints.lock().unwrap().clone();
+        if endpoints.is_empty() {
+            return;
+        }
+        for endpoint in endpoints {
+            let body = if endpoint.is_report_to {
+                violation.report_to_json()
+            } else {
+                violation.report_json()
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    let client = self.client.clone();
+                    let url = endpoint.url.clone();
+                    handle.spawn(async move {
+                        send_csp_report(&client, &url, body).await;
+                    });
+                }
+                Err(_) => {
+                    self.pending_reports.lock().unwrap().push(PendingReport {
+                        url: endpoint.url,
+                        body,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Replace the captured report endpoints (record 124): called
+    /// when a document response stores its policy — the endpoints
+    /// come from that policy's `report-uri` / `report-to` plus the
+    /// response's `Reporting-Endpoints` header (see
+    /// [`resolve_report_endpoints`]).
+    pub(crate) fn set_report_endpoints(&self, endpoints: Vec<ReportEndpoint>) {
+        *self.report_endpoints.lock().unwrap() = endpoints;
+    }
+
+    /// Clear the captured report endpoints (record 124): called
+    /// when a navigation starts, next to the policy-container
+    /// clear — the old document's endpoints must not report the
+    /// new document's violations.
+    pub(crate) fn clear_report_endpoints(&self) {
+        self.report_endpoints.lock().unwrap().clear();
+    }
+
+    /// Drain reports queued while no runtime was available and
+    /// send them (record 124): called at the top of every
+    /// `execute_fetch`, which always runs on a runtime. A report
+    /// whose send cannot start (still no runtime — a caller
+    /// outside one) stays queued.
+    pub(crate) fn drain_pending_reports(&self) {
+        let queued: Vec<PendingReport> =
+            std::mem::take(&mut *self.pending_reports.lock().unwrap());
+        if queued.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            *self.pending_reports.lock().unwrap() = queued;
+            return;
+        };
+        for report in queued {
+            let client = self.client.clone();
+            handle.spawn(async move {
+                send_csp_report(&client, &report.url, report.body).await;
+            });
+        }
     }
 
     /// The in-memory partitioned HTTP cache for this loader
@@ -792,18 +904,132 @@ pub(crate) fn csp_pre_request_check(
     // document URL, so the origin stands in for it.
     let document_url = request.top_level_site.as_str();
     let mut allowed = true;
+    // Record 124: the request's `integrity` attribute rides the
+    // decision — a hash source in the effective directive that
+    // matches it allows the fetch, enforce and report-only alike.
+    let integrity = request.integrity.as_deref();
     if let Some(violation) =
-        policies.check_violation(directive, url, &origin, document_url)
+        policies.check_violation(directive, url, &origin, document_url, integrity)
     {
         scheduler.record_csp_violation(request.tab_id, violation);
         allowed = false;
     }
     for violation in
-        policies.report_only_violations(directive, url, &origin, document_url)
+        policies.report_only_violations(directive, url, &origin, document_url, integrity)
     {
         scheduler.record_csp_violation(request.tab_id, violation);
     }
     allowed
+}
+
+/// The CSP post-request check (record 124, M10 Rec 2): re-check
+/// the response's FINAL URL against the policy, at response
+/// delivery. The pre-request check runs on the URL as written —
+/// but the HSTS / HTTPS-only upgrade rewrites a redirect hop's
+/// URL AFTER its hop check (and only the initial URL is upgraded
+/// before its check), so the URL actually fetched can differ
+/// from every URL checked. A final URL the policy refuses is a
+/// network error, exactly as if the pre-request check had
+/// refused it — this is the safety net for that divergence, not
+/// a second opinion: when the checks agree (the common case) it
+/// is a no-op re-check. Report-only violations are recorded
+/// either way. `false` blocks the response.
+pub(crate) fn csp_post_request_check(
+    scheduler: &Scheduler,
+    request: &ResourceRequest,
+    final_url: &str,
+) -> bool {
+    let Some(directive) = directive_for_destination(request.destination) else {
+        return true;
+    };
+    let policies_arc = scheduler.csp_policies();
+    let policies = policies_arc.lock().unwrap();
+    if policies.is_empty() {
+        return true;
+    }
+    let origin = Origin::from_url(&request.origin);
+    let document_url = request.top_level_site.as_str();
+    let integrity = request.integrity.as_deref();
+    let mut allowed = true;
+    if let Some(violation) =
+        policies.check_violation(directive, final_url, &origin, document_url, integrity)
+    {
+        scheduler.record_csp_violation(request.tab_id, violation);
+        allowed = false;
+    }
+    for violation in
+        policies.report_only_violations(directive, final_url, &origin, document_url, integrity)
+    {
+        scheduler.record_csp_violation(request.tab_id, violation);
+    }
+    allowed
+}
+
+/// Resolve the document's report endpoints from its stored
+/// policy plus its `Reporting-Endpoints` header (record 124,
+/// M10 Rec 2): every `report-uri` URL as-is, and every
+/// `report-to` group name resolved through the header's JSON
+/// (`{"group": {"url": "https://…"}}`). A group with no header
+/// entry, or a malformed header, contributes nothing — reporting
+/// degrades silently, never blocks the fetch.
+pub(crate) fn resolve_report_endpoints(
+    policies: &PolicySet,
+    headers: &header::HeaderMap,
+) -> Vec<ReportEndpoint> {
+    let mut out: Vec<ReportEndpoint> = policies
+        .report_uris()
+        .into_iter()
+        .map(|url| ReportEndpoint {
+            url,
+            is_report_to: false,
+        })
+        .collect();
+    let groups = policies.report_tos();
+    if !groups.is_empty() {
+        let endpoints_json: Option<serde_json::Value> = headers
+            .get("reporting-endpoints")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_str(s).ok());
+        if let Some(json) = endpoints_json {
+            for group in groups {
+                if let Some(url) = json
+                    .get(&group)
+                    .and_then(|g| g.get("url"))
+                    .and_then(|u| u.as_str())
+                {
+                    out.push(ReportEndpoint {
+                        url: url.to_string(),
+                        is_report_to: true,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// POST one violation report (record 124, M10 Rec 2):
+/// fire-and-forget over the raw client — no CSP gate, no blocker,
+/// no HSTS, no redirect following (a report endpoint that
+/// redirects is not followed; the report is simply lost). A
+/// transport failure is logged, never fatal. `url` is trusted
+/// here: it came from the document's own policy / endpoints
+/// header, and the POST carries only the violation JSON.
+async fn send_csp_report(client: &HttpsClient, url: &str, body: String) {
+    let Ok(uri) = url.parse::<Uri>() else {
+        return;
+    };
+    let Ok(request) = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/csp-report")
+        .body(Full::new(Bytes::from(body)))
+    else {
+        return;
+    };
+    if let Err(e) = client.request(request).await {
+        eprintln!("[pluto] CSP report send failed to {url}: {e}");
+    }
 }
 
 /// The CORS pre-request decision (Stage 9 Rec 2): runs before any
@@ -918,6 +1144,9 @@ async fn execute_fetch(
     request: &ResourceRequest,
     cancel: &CancellationToken,
 ) -> Result<(), NetError> {
+    // Record 124: send any violation reports queued while no
+    // runtime was available — this always runs on a runtime.
+    scheduler.drain_pending_reports();
     let mut current: Uri = request
         .url
         .parse()
@@ -931,6 +1160,19 @@ async fn execute_fetch(
     // URL was rewritten by HTTPS-only, so a later failure of a
     // top-level navigation maps to `HttpsOnlyFailed`.
     let mut https_only_rewrote = scheduler.apply_secure_upgrade(&mut current);
+    // Record 124 (M10 Rec 2): the last URL the CSP pre-request
+    // check evaluated, if it evaluated one at all. The
+    // post-request check is the safety net for a final URL the
+    // hop check never saw (an HSTS / HTTPS-only upgrade, or a
+    // mixed-content upgrade, rewrote it after the check) — when
+    // the final URL IS the checked URL, re-running the check
+    // would record the same violation a second time (a
+    // report-only policy allows the fetch, so both checks fire).
+    // Document navigations never get a pre-request check
+    // (`directive_for_destination(Document)` is None), so their
+    // post-request check always runs.
+    let csp_applies = directive_for_destination(request.destination).is_some();
+    let mut csp_checked_url: Option<String> = None;
     eprintln!("[pluto-broker] gate hsts ok id={} url={}", request.request_id, current);
     // Stage 9 Rec 8: a navigation starts a fresh document — the
     // previous document's policy container must not govern this
@@ -940,6 +1182,10 @@ async fn execute_fetch(
     // only fetch that can race the clear is already dying.
     if request.destination == Destination::Document {
         *scheduler.csp_policies().lock().unwrap() = PolicySet::new();
+        // Record 124: the old document's report endpoints go with
+        // its policy — a navigation must not report the new
+        // document's violations to the old document's collector.
+        scheduler.clear_report_endpoints();
     }
     // Stage 9 Rec 8: `upgrade-insecure-requests` from the current
     // document's policy upgrades this fetch's mixed-content gate
@@ -1012,6 +1258,9 @@ async fn execute_fetch(
         return Err(NetError::CorsBlocked(
             "CSP pre-request check refused the fetch".to_string(),
         ));
+    }
+    if csp_applies {
+        csp_checked_url = Some(current.to_string());
     }
     eprintln!("[pluto-broker] gate csp ok id={}", request.request_id);
     eprintln!("[pluto-broker] gate cors start id={}", request.request_id);
@@ -1188,8 +1437,14 @@ async fn execute_fetch(
                 .filter_map(|v| v.to_str().ok())
                 .collect();
             if !enforce.is_empty() || !report_only.is_empty() {
-                *scheduler.csp_policies().lock().unwrap() =
-                    PolicySet::from_headers(&enforce, &report_only);
+                let policies = PolicySet::from_headers(&enforce, &report_only);
+                // Record 124: capture the report endpoints with
+                // the policy — `report-uri` URLs plus `report-to`
+                // groups resolved through this response's
+                // `Reporting-Endpoints` header.
+                let endpoints = resolve_report_endpoints(&policies, response.headers());
+                scheduler.set_report_endpoints(endpoints);
+                *scheduler.csp_policies().lock().unwrap() = policies;
             }
         }
         // Cookie-jar intake (Stage 9 Rec 3, Fetch §3.3.6):
@@ -1325,6 +1580,9 @@ async fn execute_fetch(
                     "CSP pre-request check refused the redirect".to_string(),
                 ));
             }
+            if csp_applies {
+                csp_checked_url = Some(hop_url.to_string());
+            }
             // 301/302 + POST → GET, 303 + non-GET/HEAD → GET: the
             // body is dropped, and the request-body headers go with
             // it (see `build_request`).
@@ -1363,6 +1621,24 @@ async fn execute_fetch(
             method = hop_method;
             redirects += 1;
             continue;
+        }
+
+        // Record 124 (M10 Rec 2): the post-request check — the
+        // response is NOT a redirect, so `current` is the final
+        // URL (after any HSTS / HTTPS-only upgrade the hop check
+        // never saw). A final URL the policy refuses is a network
+        // error, exactly as if the pre-request check had refused
+        // it. Document navigations pass (no fetch directive).
+        // Skipped when the final URL is the one the pre-request
+        // check already evaluated — re-checking it would record
+        // the same violation twice (a report-only fetch proceeds,
+        // so both checks would fire on the same URL).
+        if csp_checked_url.as_deref() != Some(current.to_string().as_str())
+            && !csp_post_request_check(scheduler, request, &current.to_string())
+        {
+            return Err(NetError::CorsBlocked(
+                "CSP post-request check refused the final URL".to_string(),
+            ));
         }
 
         // Mixed-download block (Stage 9 Rec 6, L2 §5.2): a download
@@ -1719,8 +1995,12 @@ async fn serve_cached(
             .filter_map(|v| v.to_str().ok())
             .collect();
         if !enforce.is_empty() || !report_only.is_empty() {
-            *scheduler.csp_policies().lock().unwrap() =
-                PolicySet::from_headers(&enforce, &report_only);
+            let policies = PolicySet::from_headers(&enforce, &report_only);
+            // Record 124: capture the report endpoints with the
+            // policy (same as the network path above).
+            let endpoints = resolve_report_endpoints(&policies, &entry.headers);
+            scheduler.set_report_endpoints(endpoints);
+            *scheduler.csp_policies().lock().unwrap() = policies;
         }
         scheduler.note_document_response(url, &entry.headers);
     }
@@ -3721,6 +4001,376 @@ mod tests {
             "plain navigation must send the opener as Referer, got:\n{}",
             seen[0]
         );
+    }
+
+    // --- record 124 (M10 Rec 2) ------------------------------------
+
+    /// A local server for the record-124 report tests: serves
+    /// `/doc` with the given extra response headers (`{BASE}` is
+    /// replaced by the server's own base URL, so the test can
+    /// point `report-uri` / `Reporting-Endpoints` at it),
+    /// `/x.js` (body `hello`), and records the body of every
+    /// POST to `/report` — the violation-report endpoint.
+    /// Returns the base URL and the recorded report bodies.
+    async fn report_recording_server(
+        doc_headers_template: &str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}/", addr.port());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_task = Arc::clone(&seen);
+        let doc_headers_template = doc_headers_template.to_string();
+        let base_for_task = base.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = Arc::clone(&seen_task);
+                let doc_headers_template = doc_headers_template.clone();
+                let base = base_for_task.clone();
+                tokio::spawn(async move {
+                    // Read the head, then the body by
+                    // Content-Length (a report POST carries one).
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head_end =
+                        buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let content_length: usize = head.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    }).unwrap_or(0);
+                    while buf.len() < head_end + content_length {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    let path = head
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    if path == "/report" {
+                        seen.lock().unwrap().push(body);
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        return;
+                    }
+                    let (status, headers, resp_body): (&str, String, &[u8]) =
+                        if path == "/doc" {
+                            let doc_headers =
+                                doc_headers_template.replace("{BASE}", &base);
+                            (
+                                "200 OK",
+                                format!("Content-Type: text/html\r\n{doc_headers}"),
+                                b"hello",
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                "Content-Type: application/javascript".to_string(),
+                                b"hello",
+                            )
+                        };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(resp_body).await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// Wait (polling) for the first recorded report body, up to
+    /// `timeout` — the report send is a spawned fire-and-forget
+    /// task, so the test cannot read it synchronously.
+    async fn wait_for_report(
+        seen: &Arc<std::sync::Mutex<Vec<String>>>,
+        timeout: Duration,
+    ) -> Option<String> {
+        let start = tokio::time::Instant::now();
+        loop {
+            if let Some(body) = seen.lock().unwrap().first().cloned() {
+                return Some(body);
+            }
+            if start.elapsed() > timeout {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn record124_hash_listed_script_passes_fetch_gate() {
+        use base64::Engine as _;
+        let (base, _seen) = header_recording_server().await;
+        let sched = scheduler();
+        let digest = ring::digest::digest(&ring::digest::SHA256, b"hello");
+        let hash = base64::engine::general_purpose::STANDARD.encode(digest.as_ref());
+        let integrity = format!("sha256-{hash}");
+        *sched.csp_policies().lock().unwrap() =
+            PolicySet::from_headers(&[&format!("script-src 'sha256-{hash}'")], &[]);
+        // Matching integrity: the fetch goes through (200 + bytes;
+        // SRI verifies the same digest on the response).
+        let mut req = request(
+            1,
+            &format!("{base}app.js"),
+            Destination::Script,
+            Priority::High,
+        );
+        req.integrity = Some(integrity.clone());
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (status, _headers, body, terminal) = collect(rx).await;
+        assert_eq!(
+            status, 200,
+            "hash-listed script must load, terminal: {terminal:?}"
+        );
+        assert_eq!(body, b"hello");
+        // No integrity attribute: the same script is refused.
+        let req = request(
+            2,
+            &format!("{base}app.js"),
+            Destination::Script,
+            Priority::High,
+        );
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (_status, _headers, _body, terminal) = collect(rx).await;
+        let terminal = terminal.expect("unlisted script must fail");
+        assert!(
+            terminal.contains("CSP"),
+            "expected a CSP refusal, got: {terminal}"
+        );
+        // Wrong digest: refused too.
+        let mut req = request(
+            3,
+            &format!("{base}app.js"),
+            Destination::Script,
+            Priority::High,
+        );
+        req.integrity = Some(
+            "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+        );
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (_status, _headers, _body, terminal) = collect(rx).await;
+        let terminal = terminal.expect("wrong-digest script must fail");
+        assert!(
+            terminal.contains("CSP"),
+            "expected a CSP refusal, got: {terminal}"
+        );
+    }
+
+    #[test]
+    fn record124_post_request_check_rechecks_final_url() {
+        let sched = scheduler();
+        *sched.csp_policies().lock().unwrap() =
+            PolicySet::from_headers(&["script-src 'self'"], &[]);
+        let req = request(
+            1,
+            "https://example.com/x.js",
+            Destination::Script,
+            Priority::High,
+        );
+        // The final URL the hop check never saw: a disallowed
+        // host fails the post-request check, and the violation is
+        // recorded (this is the check's own proof — the redirect
+        // e2e below exercises the pipeline, where the hop check
+        // fires first).
+        assert!(!csp_post_request_check(&sched, &req, "https://evil.com/x.js"));
+        let violations = sched.csp_violations().lock().unwrap().clone();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].1.effective_directive, "script-src");
+        // An allowed final URL passes with no new violation.
+        assert!(csp_post_request_check(&sched, &req, "https://example.com/x.js"));
+        assert_eq!(sched.csp_violations().lock().unwrap().len(), 1);
+        // Navigations are never fetch-gated.
+        let nav = request(
+            2,
+            "https://evil.com/",
+            Destination::Document,
+            Priority::VeryHigh,
+        );
+        assert!(csp_post_request_check(&sched, &nav, "https://evil.com/"));
+    }
+
+    #[tokio::test]
+    async fn record124_redirect_to_disallowed_url_is_blocked() {
+        let base = test_server().await;
+        let sched = scheduler();
+        *sched.csp_policies().lock().unwrap() =
+            PolicySet::from_headers(&["script-src 'self'"], &[]);
+        // The redirect target is cross-origin: the pipeline
+        // refuses it (hop check first, post-request check as the
+        // safety net — the unit test above proves the latter
+        // fires on its own).
+        let req = request(
+            1,
+            &format!("{base}redir?to=http://evil.example/x.js"),
+            Destination::Script,
+            Priority::High,
+        );
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (_status, _headers, _body, terminal) = collect(rx).await;
+        let terminal = terminal.expect("redirect to a disallowed URL must fail");
+        assert!(
+            terminal.contains("CSP"),
+            "expected a CSP refusal, got: {terminal}"
+        );
+        // Control: a redirect onto an allowed URL loads.
+        let req = request(
+            2,
+            &format!("{base}redir?to={base}ok"),
+            Destination::Script,
+            Priority::High,
+        );
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (status, _headers, body, terminal) = collect(rx).await;
+        assert_eq!(
+            status, 200,
+            "allowed redirect must load, terminal: {terminal:?}"
+        );
+        assert_eq!(body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn record124_report_uri_receives_violation_post() {
+        // The document stores `script-src 'none'` + a report-uri;
+        // the refused script fetch must POST a csp-report to it.
+        let (base, seen) = report_recording_server(
+            "Content-Security-Policy: script-src 'none'; report-uri {BASE}report\r\n",
+        )
+        .await;
+        let sched = scheduler();
+        let doc = request(1, &format!("{base}doc"), Destination::Document, Priority::VeryHigh);
+        let rx = sched.submit(doc, CancellationToken::new()).await;
+        let (status, _headers, _body, terminal) = collect(rx).await;
+        assert_eq!(status, 200, "document must load, terminal: {terminal:?}");
+        let req = request(
+            2,
+            &format!("{base}x.js"),
+            Destination::Script,
+            Priority::High,
+        );
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (_status, _headers, _body, terminal) = collect(rx).await;
+        let terminal = terminal.expect("script-src 'none' must refuse the script");
+        assert!(terminal.contains("CSP"), "expected a CSP refusal, got: {terminal}");
+        let report = wait_for_report(&seen, Duration::from_secs(5))
+            .await
+            .expect("the violation report must arrive at the report-uri endpoint");
+        let json: serde_json::Value =
+            serde_json::from_str(&report).expect("the report body is JSON");
+        let csp = &json["csp-report"];
+        assert_eq!(csp["violated-directive"], "script-src");
+        assert_eq!(csp["effective-directive"], "script-src");
+        assert_eq!(csp["disposition"], "enforce");
+        assert!(
+            csp["blocked-uri"]
+                .as_str()
+                .is_some_and(|u| u.contains("x.js")),
+            "blocked-uri names the script, got: {report}"
+        );
+    }
+
+    #[tokio::test]
+    async fn record124_report_only_violation_reports_without_blocking() {
+        // Report-only: the script fetch SUCCEEDS, and the
+        // violation still reports.
+        let (base, seen) = report_recording_server(
+            "Content-Security-Policy-Report-Only: script-src 'none'; report-uri {BASE}report\r\n",
+        )
+        .await;
+        let sched = scheduler();
+        let doc = request(1, &format!("{base}doc"), Destination::Document, Priority::VeryHigh);
+        let rx = sched.submit(doc, CancellationToken::new()).await;
+        let (status, _headers, _body, terminal) = collect(rx).await;
+        assert_eq!(status, 200, "document must load, terminal: {terminal:?}");
+        let req = request(
+            2,
+            &format!("{base}x.js"),
+            Destination::Script,
+            Priority::High,
+        );
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (status, _headers, body, terminal) = collect(rx).await;
+        assert_eq!(
+            status, 200,
+            "report-only must not block, terminal: {terminal:?}"
+        );
+        assert_eq!(body, b"hello");
+        let report = wait_for_report(&seen, Duration::from_secs(5))
+            .await
+            .expect("the report-only violation must still report");
+        let json: serde_json::Value =
+            serde_json::from_str(&report).expect("the report body is JSON");
+        assert_eq!(json["csp-report"]["disposition"], "report");
+        assert_eq!(json["csp-report"]["violated-directive"], "script-src");
+    }
+
+    #[tokio::test]
+    async fn record124_report_to_resolves_via_reporting_endpoints() {
+        // `report-to` groups resolve through the document's
+        // `Reporting-Endpoints` header; the POST carries the
+        // Reporting API envelope.
+        let (base, seen) = report_recording_server(
+            "Content-Security-Policy: script-src 'none'; report-to grp\r\nReporting-Endpoints: {\"grp\": {\"url\": \"{BASE}report\"}}\r\n",
+        )
+        .await;
+        let sched = scheduler();
+        let doc = request(1, &format!("{base}doc"), Destination::Document, Priority::VeryHigh);
+        let rx = sched.submit(doc, CancellationToken::new()).await;
+        let (status, _headers, _body, terminal) = collect(rx).await;
+        assert_eq!(status, 200, "document must load, terminal: {terminal:?}");
+        let req = request(
+            2,
+            &format!("{base}x.js"),
+            Destination::Script,
+            Priority::High,
+        );
+        let rx = sched.submit(req, CancellationToken::new()).await;
+        let (_status, _headers, _body, terminal) = collect(rx).await;
+        assert!(
+            terminal.expect("script must be refused").contains("CSP"),
+            "expected a CSP refusal"
+        );
+        let report = wait_for_report(&seen, Duration::from_secs(5))
+            .await
+            .expect("the report-to endpoint must receive the violation");
+        let json: serde_json::Value =
+            serde_json::from_str(&report).expect("the report body is JSON");
+        assert_eq!(json["type"], "csp-violation");
+        assert_eq!(json["body"]["violated-directive"], "script-src");
     }
 
     // Stage 9 Rec 14 (SRI): the `integrity` attribute rides the

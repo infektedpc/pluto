@@ -599,6 +599,17 @@ impl Parser {
                         self.encoding_label = Some(label.clone());
                         out.push(DomEvent::EncodingIndicator { label });
                     }
+                    // Record 124 (M10 Rec 2): a meta CSP applies
+                    // to content parsed AFTER it — the load extends
+                    // its policy set when it sees this event, so a
+                    // script or subresource before the meta is
+                    // unaffected and one after it is gated.
+                    if let Some((policy, report_only)) = meta_csp(&attrs) {
+                        out.push(DomEvent::MetaCsp {
+                            policy,
+                            report_only,
+                        });
+                    }
                     // Stage 9 Rec 15: <meta name="referrer">
                     // sets the document's referrer policy (last
                     // recognised one wins). A <meta http-equiv>
@@ -882,6 +893,30 @@ impl Default for Parser {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Extract a CSP policy from a `<meta http-equiv=
+/// "Content-Security-Policy">` (or `...-Report-Only`) element's
+/// attributes (record 124, M10 Rec 2). Returns the `content`
+/// value plus whether it is the report-only form. `None` when
+/// the element is not a CSP meta or its content is empty.
+fn meta_csp(attrs: &[(String, String)]) -> Option<(String, bool)> {
+    let get = |name: &str| {
+        attrs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let http_equiv = get("http-equiv")?;
+    let report_only = http_equiv.eq_ignore_ascii_case("content-security-policy-report-only");
+    if !report_only && !http_equiv.eq_ignore_ascii_case("content-security-policy") {
+        return None;
+    }
+    let content = get("content")?.trim();
+    if content.is_empty() {
+        return None;
+    }
+    Some((content.to_string(), report_only))
 }
 
 /// Extract a referrer policy from a `<meta name="referrer">`

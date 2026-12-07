@@ -179,6 +179,34 @@ where
     postcard::from_bytes(&bytes[4..]).map_err(|e| ProtocolError::Decode(e.to_string()))
 }
 
+/// A CSP violation in plain wire types (record 124, M10 Rec 2):
+/// `pluto-ipc` cannot depend on `pluto-net` (net already depends
+/// on ipc — a cycle), so the violation crosses the shell/worker
+/// boundary as fields, not as `pluto_net::csp::Violation`. The
+/// receiving side rebuilds the `Violation` (`Violation::from_report`)
+/// or hands the fields straight to the `SecurityPolicyViolationEvent`
+/// constructor. `status-code` / `referrer` are not tracked by
+/// `Violation`, so they are not here either — the event reports
+/// `0` / `""` for them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CspViolationReport {
+    /// The URL of the document in which the violation occurred.
+    pub document_url: String,
+    /// The URL that was blocked (`"inline"` / `"eval"` for inline
+    /// blocks, fragment and userinfo stripped otherwise).
+    pub blocked_url: String,
+    /// The directive actually enforced, after fallback resolution.
+    pub effective_directive: String,
+    /// The full policy text that was violated.
+    pub original_policy: String,
+    /// True when the violated policy only reports.
+    pub report_only: bool,
+    /// Source file of an inline violation, when known.
+    pub source_file: Option<String>,
+    /// Source line of an inline violation, when known.
+    pub line_number: Option<u32>,
+}
+
 /// Messages from the browser (shell) to the renderer worker.
 /// The browser owns navigation, input, and the viewport; the
 /// renderer owns the document and never touches a socket, the disk,
@@ -372,6 +400,14 @@ pub enum BrowserToRenderer {
         target_origin: String,
         source_origin: String,
     },
+    /// A CSP violation the shell's broker recorded for this tab
+    /// (record 124, M10 Rec 2): the worker dispatches a
+    /// `SecurityPolicyViolationEvent` on the document with the
+    /// report's fields. The shell sends one per drained violation
+    /// (enforce and report-only alike), next to the console line
+    /// it already pushed. Appended at the end so existing variants
+    /// keep their postcard discriminants.
+    CspViolation { report: CspViolationReport },
 }
 
 /// Messages from the renderer worker to the browser (shell).
@@ -734,6 +770,28 @@ pub enum RendererToBrowser {
         target_origin: String,
         source_origin: String,
     },
+    /// A `<meta http-equiv="Content-Security-Policy">` (or
+    /// `...-Report-Only`) the worker's parser just saw (record
+    /// 124, M10 Rec 2): the shell extends the broker's policy
+    /// container with it, so the fetch gate in broker mode
+    /// applies the meta policy to subresources discovered after
+    /// the meta element — the same container the document
+    /// response's headers populated. The worker already applied
+    /// it to its own host policies and (in-process) its own
+    /// loader; this message is only the broker-mode half.
+    /// Appended at the end so existing variants keep their
+    /// postcard discriminants.
+    MetaCsp { policy: String, report_only: bool },
+    /// A CSP violation the worker recorded itself — a `data:`
+    /// script the load task refused, or an inline script the
+    /// executor blocked (record 124, M10 Rec 2): the shell
+    /// records it into the broker's scheduler, so it flows
+    /// through the same drain as broker-recorded violations
+    /// (console line, `SecurityPolicyViolationEvent`, report
+    /// send). In-process the worker records into its own loader
+    /// directly and never sends this. Appended at the end so
+    /// existing variants keep their postcard discriminants.
+    CspViolation { report: CspViolationReport },
 }
 
 /// The mouse cursor shape for the page area (Stage 25): the

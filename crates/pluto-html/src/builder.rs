@@ -82,6 +82,13 @@ pub enum DomEvent {
     /// The document indicated a different encoding (label
     /// unvalidated).
     EncodingIndicator { label: String },
+    /// A `<meta http-equiv="Content-Security-Policy">` (or
+    /// `...-Report-Only`) element was created (record 124, M10
+    /// Rec 2): the load applies the policy to content parsed
+    /// after this element. `policy` is the `content` attribute
+    /// verbatim; `report_only` is true for the `-Report-Only`
+    /// form.
+    MetaCsp { policy: String, report_only: bool },
 }
 
 /// Parse-error / fidelity statistics for one parse.

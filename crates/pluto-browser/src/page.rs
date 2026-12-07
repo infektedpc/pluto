@@ -85,11 +85,12 @@ use pluto_html::{
 };
 use pluto_html::{Destination as HtmlDestination, Priority as HtmlPriority};
 use pluto_ipc::{
-    CredentialsMode, Destination, Origin, Priority, RequestMode, ResourceRequest, origin_of,
+    CredentialsMode, Destination, Origin, Priority, RendererToBrowser, RequestMode,
+    ResourceRequest, origin_of,
 };
 use pluto_js::ModuleSources;
 use pluto_layout::{ElementState, LayoutTree, Theme};
-use pluto_net::csp::{PolicySet, inline_style_allowed};
+use pluto_net::csp::{PolicySet, Violation, inline_style_allowed};
 use pluto_paint::DisplayList;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -115,6 +116,12 @@ pub struct LoadSinks {
     /// (see `StreamingLoad::fetch_module_graph`); the realm's
     /// loader reads from it. `None` when no JS is attached.
     pub module_sources: Option<ModuleSources>,
+    /// Record 124 (M10 Rec 2): the tab thread's event sender to
+    /// the shell. The load reports a `<meta http-equiv=
+    /// "Content-Security-Policy">` through it (`RendererToBrowser::MetaCsp`)
+    /// so the shell can extend the broker's policy container in
+    /// broker mode. `None` in tests / loads with no shell.
+    pub events: Option<tokio::sync::mpsc::Sender<RendererToBrowser>>,
 }
 
 impl LoadSinks {
@@ -673,6 +680,20 @@ pub trait ScriptHooks {
     /// tab thread's script gate can read them. Default no-op: a
     /// runner with no execution path has nothing to gate.
     fn set_document_csp(&mut self, _policies: PolicySet) {}
+
+    /// A `<meta http-equiv="Content-Security-Policy">` (or
+    /// `...-Report-Only`) was parsed (record 124, M10 Rec 2):
+    /// extend the runner's document policies with it, so inline
+    /// scripts / styles / `eval()` parsed after the meta are
+    /// gated under it. Default no-op: a runner with no execution
+    /// path has nothing to gate.
+    fn extend_document_csp(&mut self, _policy: &str, _report_only: bool) {}
+
+    /// The load (or the executor) refused something under CSP and
+    /// produced a [`Violation`] (record 124, M10 Rec 2): the
+    /// runner records it where the tab's console drain / violation
+    /// event / report send can reach it. Default no-op.
+    fn record_csp_violation(&mut self, _violation: Violation) {}
 
     /// An encoding restart replaced the parser (and its arena) with
     /// a fresh one: the runner must re-point the host at it.
@@ -1391,6 +1412,51 @@ impl<'h> StreamingLoad<'h> {
                             input = prefix;
                             continue 'outer;
                         }
+                        DomEvent::MetaCsp {
+                            policy,
+                            report_only,
+                        } => {
+                            // Record 124 (M10 Rec 2): the meta
+                            // policy joins the load's set (the
+                            // inline-`<style>` gate at
+                            // `finish_document` and the `data:`
+                            // script gate below read it), the
+                            // host's set (inline script / style /
+                            // `eval()` gates + sandbox), and the
+                            // fetch-side scheduler — the in-process
+                            // loader directly, the broker via the
+                            // shell (it owns the broker's
+                            // scheduler). Content parsed BEFORE the
+                            // meta already ran under the old set;
+                            // only content after it is gated.
+                            self.csp.add_meta_policy(&policy, report_only);
+                            if let Some(hooks) = self.hooks.as_mut() {
+                                hooks.extend_document_csp(&policy, report_only);
+                            }
+                            match &self.fetch {
+                                crate::broker::FetchSource::Direct(loader) => {
+                                    loader
+                                        .csp_policies()
+                                        .lock()
+                                        .unwrap()
+                                        .add_meta_policy(&policy, report_only);
+                                }
+                                crate::broker::FetchSource::Broker(_) => {
+                                    if let Some(events) = &self.sinks.events
+                                        && let Err(e) = events.try_send(
+                                            RendererToBrowser::MetaCsp {
+                                                policy,
+                                                report_only,
+                                            },
+                                        )
+                                    {
+                                        eprintln!(
+                                            "[pluto] meta CSP report to shell failed: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1528,11 +1594,29 @@ impl<'h> StreamingLoad<'h> {
         // before this fix every one was skipped as a "failed"
         // fetch (empty bytes under a `src`) and no Facebook JS
         // ran at all. A malformed `data:` URL records the same
-        // empty miss as a failed fetch. Known gap, for M10 Rec 2
-        // (CSP gaps): unlike a network fetch this path runs no
-        // CSP fetch gate — a `data:` script is decoded whether or
-        // not the page's `script-src` would allow it.
+        // empty miss as a failed fetch. Record 124 (M10 Rec 2)
+        // closes the known gap noted here: unlike a network fetch
+        // this path ran no CSP fetch gate — now the load's
+        // `script-src` is consulted first (a `data:` script is
+        // allowed only when the source list says so, e.g.
+        // `script-src data:`), and a refused one records the
+        // empty miss of a failed fetch plus the violation on the
+        // host (console drain / event / report endpoint).
         if src.trim_start().starts_with("data:") {
+            let origin = Origin::from_url(&self.base_url);
+            if let Some(violation) = self.csp.check_violation(
+                "script-src",
+                src,
+                &origin,
+                &self.base_url,
+                integrity.as_deref(),
+            ) {
+                if let Some(hooks) = self.hooks.as_mut() {
+                    hooks.record_csp_violation(violation);
+                }
+                self.script_bytes.insert(src.to_string(), Vec::new());
+                return;
+            }
             match crate::renderer::decode_data_url(src) {
                 Some(bytes) => {
                     self.script_bytes.insert(src.to_string(), bytes);
@@ -2977,6 +3061,7 @@ mod tests {
             images: Some(img_tx),
             progress: Some(prog_tx),
             module_sources: None,
+            events: None,
         };
         let (_, _) = load_page_cancellable_with_hooks(
             &fetch,
