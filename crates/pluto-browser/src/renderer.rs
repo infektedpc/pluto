@@ -5461,14 +5461,14 @@ fn maybe_request_font_faces(state: &mut TabState) {
     let Some(doc) = state.document.as_ref() else {
         return;
     };
-    // Record 106: `@font-face` sources in an inline `<style>`
-    // resolve against the document's effective base (the `<base>`
-    // URL). Known approximation, unchanged by this round: a
-    // face from an *external* sheet should resolve against that
-    // sheet's URL, but the merged sheet drops per-rule sheet
-    // provenance — follow-up. The fetch request's own base stays
-    // the document URL: it is the fetch's *origin*, not a
-    // resolution base.
+    // Record 123: a `@font-face` source arrives here already
+    // absolute — the merge rewrites it against the sheet's own
+    // URL, so a face from an external sheet fetches from the
+    // sheet's directory. Resolving against the document's
+    // effective base below is a no-op for those absolute URLs
+    // (an inline `<style>` face resolves against the base, as
+    // before). The fetch request's own base stays the document
+    // URL: it is the fetch's *origin*, not a resolution base.
     let base_url = doc.effective_base_url().to_string();
     let origin_url = doc.base_url().to_string();
     let mut count = 0;
@@ -5687,14 +5687,16 @@ fn maybe_request_background_images(state: &mut TabState) {
     let Some(doc) = state.document.as_ref() else {
         return;
     };
-    // Record 106: a stylesheet `url()` resolves against the
-    // document's effective base (the `<base>` URL) — correct
-    // for inline `<style>`; a URL from an *external* sheet
-    // should resolve against that sheet's URL, but the merged
-    // sheet drops per-rule provenance (same approximation as
-    // fonts — follow-up). The `ImageRequest`'s own `base_url`
-    // stays the document URL: it is the fetch's *origin*, not
-    // a resolution base.
+    // Record 123: a stylesheet `url()` arrives here already
+    // absolute — the merge rewrites it against the sheet's own
+    // URL, so an external sheet's `url(images/bg.png)` fetches
+    // from the sheet's directory. Resolving against the
+    // document's effective base below is still needed for the
+    // inline `style="..."` URLs mixed in alongside (they never
+    // pass the merge), and is a no-op for the absolute sheet
+    // URLs. The `ImageRequest`'s own `base_url` stays the
+    // document URL: it is the fetch's *origin*, not a
+    // resolution base.
     let base_url = doc.effective_base_url().to_string();
     let origin_url = doc.base_url().to_string();
     for (count, raw) in state
@@ -15611,6 +15613,153 @@ mod tests {
         assert!(
             hits_now.iter().any(|p| p == "/in.png"),
             "lazy image scrolled into view inside its container fetches, got {hits_now:?}"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 123: a `url()` inside an external stylesheet resolves
+    /// against the SHEET's URL through the real fetch path — the
+    /// background image is fetched from the sheet's directory, not
+    /// the document's. The inline `<style>` url on the same page
+    /// still resolves against the document base. A second
+    /// navigation to a page with `<base href>` keeps the external
+    /// sheet sheet-relative while the inline url follows the base.
+    /// Before this round the external url resolved against the
+    /// document base, so the fetch hit `/images/bg.png`.
+    #[tokio::test]
+    async fn record123_external_stylesheet_url_resolves_against_sheet_url() {
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, ImageEncoder};
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[255u8, 0, 0, 255].repeat(4), 2, 2, ExtendedColorType::Rgba8)
+            .expect("test PNG encodes");
+        let page = "<!doctype html><html><head><title>sheet-urls</title>\
+            <link rel=\"stylesheet\" href=\"/css/main.css\">\
+            <style>div.inline { background-image: url(inline-bg.png); }</style>\
+            </head><body>\
+            <div class=\"ext\" style=\"width:10px;height:10px\"></div>\
+            <div class=\"inline\" style=\"width:10px;height:10px\"></div>\
+            </body></html>";
+        let based = "<!doctype html><html><head><title>sheet-urls-based</title>\
+            <base href=\"/other/\">\
+            <link rel=\"stylesheet\" href=\"/css/main.css\">\
+            <style>div.inline { background-image: url(inline-bg.png); }</style>\
+            </head><body>\
+            <div class=\"ext\" style=\"width:10px;height:10px\"></div>\
+            <div class=\"inline\" style=\"width:10px;height:10px\"></div>\
+            </body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
+            (
+                "/based".to_string(),
+                "text/html".to_string(),
+                based.as_bytes().to_vec(),
+            ),
+            (
+                "/css/main.css".to_string(),
+                "text/css".to_string(),
+                b"div.ext { background-image: url(images/bg.png); }".to_vec(),
+            ),
+            (
+                "/css/images/bg.png".to_string(),
+                "image/png".to_string(),
+                png.clone(),
+            ),
+            (
+                "/images/bg.png".to_string(),
+                "image/png".to_string(),
+                png.clone(),
+            ),
+            (
+                "/inline-bg.png".to_string(),
+                "image/png".to_string(),
+                png.clone(),
+            ),
+            (
+                "/css/inline-bg.png".to_string(),
+                "image/png".to_string(),
+                png.clone(),
+            ),
+            (
+                "/other/inline-bg.png".to_string(),
+                "image/png".to_string(),
+                png,
+            ),
+        ]);
+        let hits: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_with_hits(listener, routes, hits.clone()));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let base = format!("http://127.0.0.1:{}/", addr.port());
+        async fn drain(rx: &mut mpsc::Receiver<crate::Message>, secs: u64) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+            while std::time::Instant::now() < deadline {
+                let _ = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+            }
+        }
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url: base.clone(),
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        drain(&mut event_rx, 10).await;
+        let hits_now = hits.lock().unwrap().clone();
+        eprintln!("[probe] phase 1 hits={hits_now:?}");
+        assert!(
+            hits_now.iter().any(|p| p == "/css/main.css"),
+            "external sheet itself fetches, got {hits_now:?}"
+        );
+        assert!(
+            hits_now.iter().any(|p| p == "/css/images/bg.png"),
+            "external sheet url resolves against the sheet's directory, got {hits_now:?}"
+        );
+        assert!(
+            !hits_now.iter().any(|p| p == "/images/bg.png"),
+            "the pre-123 document-relative fetch must not happen, got {hits_now:?}"
+        );
+        assert!(
+            hits_now.iter().any(|p| p == "/inline-bg.png"),
+            "inline style url resolves against the document base, got {hits_now:?}"
+        );
+        assert!(
+            !hits_now.iter().any(|p| p == "/css/inline-bg.png"),
+            "inline url must not follow the sheet's directory, got {hits_now:?}"
+        );
+        // Second navigation: a `<base href>` moves the inline url
+        // but must not move the external sheet's url.
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url: format!("{base}based"),
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        drain(&mut event_rx, 10).await;
+        let hits_now = hits.lock().unwrap().clone();
+        eprintln!("[probe] phase 2 hits={hits_now:?}");
+        assert!(
+            hits_now.iter().any(|p| p == "/other/inline-bg.png"),
+            "inline url follows the <base href>, got {hits_now:?}"
+        );
+        assert!(
+            !hits_now.iter().any(|p| p == "/other/images/bg.png"),
+            "external sheet url must not follow the <base href>, got {hits_now:?}"
         );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)

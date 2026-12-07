@@ -2321,7 +2321,20 @@ fn expand_sheet(
     order: &mut u32,
     depth: usize,
 ) {
-    let sheet = Stylesheet::parse(css);
+    let mut sheet = Stylesheet::parse(css);
+    // Record 123: rewrite the sheet's relative `url()`s against
+    // the sheet's own URL before its rules merge — an external
+    // sheet's `url(images/bg.png)` resolves against the sheet
+    // (`.../css/images/bg.png`), not the document base; an
+    // inline sheet passes the document's effective base here, so
+    // its urls keep resolving against it; an `@import`ed sheet
+    // passes its own resolved URL on the recursive call below.
+    // Fragment-only `#id` references are never rewritten (they
+    // name same-document SVG paint servers / clip targets).
+    if let Some(url) = sheet_url {
+        let resolve = |u: &str| resolve_url(url, u);
+        sheet.resolve_urls(&resolve);
+    }
     if depth <= MAX_IMPORT_DEPTH {
         for import in &sheet.imports {
             if import.url.trim_start().starts_with("data:") {
@@ -3658,6 +3671,62 @@ mod tests {
         assert!(
             sheet.rules.is_empty(),
             "document-URL resolution misses the cache"
+        );
+    }
+
+    /// Record 123: `url()` inside an external stylesheet resolves
+    /// against the SHEET's URL, not the document (or `<base>`) URL;
+    /// an inline `<style>` url keeps resolving against the
+    /// document's effective base. The sheet sits in a subdirectory
+    /// of the base so the two resolutions differ — the pre-123
+    /// merge resolved the sheet's url against the base and fetched
+    /// the wrong path (`.../assets/images/bg.png` instead of
+    /// `.../assets/css/images/bg.png`).
+    #[test]
+    fn record123_external_sheet_urls_resolve_against_sheet_url() {
+        let dom = pluto_html::parse(
+            "<!doctype html><html><head><base href=\"https://cdn.example/assets/\">\
+             <link rel=\"stylesheet\" href=\"css/main.css\">\
+             <style>span { background-image: url(inline.png); }</style></head><body></body></html>",
+        );
+        let sources = collect_style_sources(&dom, None);
+        let mut cache = HashMap::new();
+        cache.insert(
+            "https://cdn.example/assets/css/main.css".to_string(),
+            "div { background-image: url(images/bg.png); } \
+             @font-face { font-family: 'F'; src: url(fonts/f.woff2) format('woff2'); }"
+                .to_string(),
+        );
+        let sheet = merge_sources(
+            &sources,
+            &cache,
+            &pluto_html::effective_base_url(&dom, "https://example.com/dir/page.html"),
+        );
+        let urls = sheet.background_image_urls();
+        assert_eq!(urls.len(), 2, "one external + one inline url: {urls:?}");
+        assert!(
+            urls.contains(&"https://cdn.example/assets/css/images/bg.png".to_string()),
+            "external url resolves against the sheet's directory: {urls:?}"
+        );
+        assert!(
+            urls.contains(&"https://cdn.example/assets/inline.png".to_string()),
+            "inline url resolves against the effective base: {urls:?}"
+        );
+        assert!(
+            !urls.iter().any(|u| u
+                == "https://cdn.example/assets/images/bg.png"),
+            "the pre-123 base-relative resolution must not appear: {urls:?}"
+        );
+        assert!(
+            !urls.iter().any(|u| u
+                == "https://example.com/dir/images/bg.png"),
+            "the document-URL resolution must not appear: {urls:?}"
+        );
+        let face = sheet.font_faces.first().expect("font face merges");
+        assert_eq!(
+            face.src.as_deref(),
+            Some("url(https://cdn.example/assets/css/fonts/f.woff2) format('woff2')"),
+            "font-face src resolves against the sheet too"
         );
     }
 

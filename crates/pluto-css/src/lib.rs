@@ -125,8 +125,14 @@ pub enum Value {
         color: Option<Option<(u8, u8, u8, f32)>>,
     },
     /// `url(...)` — a resource reference, unquoted (Stage 11 Rec 3:
-    /// `background-image`). The URL is stored verbatim; resolution
-    /// against the document base is the caller's job.
+    /// `background-image`). The URL is stored verbatim at parse
+    /// time; the sheet merge (record 123) rewrites relative URLs
+    /// against the sheet's own URL before the rules reach the
+    /// cascade, so by the time a consumer reads one it is
+    /// absolute (fragment-only `#id` references are never
+    /// rewritten). Inline `style="..."` URLs never pass the merge
+    /// and stay relative — their resolution against the document
+    /// base is the caller's job.
     Url(String),
     /// A time duration in seconds (`0.3s` / `300ms`). Negative
     /// durations are invalid and stay `Raw`.
@@ -194,6 +200,45 @@ pub enum Value {
     Gradient(Gradient),
     /// Anything not modelled yet (font stacks, ...), kept verbatim.
     Raw(String),
+}
+
+impl Value {
+    /// Rewrite every relative `url(...)` this value carries through
+    /// `resolve` (record 123) — see [`rewrite_css_urls`]. A typed
+    /// [`Value::Url`] is resolved directly (fragment-only `#id`
+    /// references are left alone, like the raw rewriter); a
+    /// [`Value::Raw`] is rewritten in place; `var()` fallbacks,
+    /// `color-mix()` operands, and gradient stop colors are
+    /// walked recursively. Absolute and `data:` URLs pass through
+    /// unchanged — the resolver decides.
+    pub fn resolve_urls(&mut self, resolve: &dyn Fn(&str) -> String) {
+        match self {
+            Value::Url(url) => {
+                if !url.is_empty() && !url.starts_with('#') {
+                    *url = resolve(url);
+                }
+            }
+            Value::Raw(raw) => {
+                let rewritten = rewrite_css_urls(raw, resolve);
+                *raw = rewritten;
+            }
+            Value::Var {
+                fallback: Some(fb), ..
+            } => {
+                fb.resolve_urls(resolve);
+            }
+            Value::ColorMix { c1, c2, .. } => {
+                c1.resolve_urls(resolve);
+                c2.resolve_urls(resolve);
+            }
+            Value::Gradient(g) => {
+                for stop in &mut g.stops {
+                    stop.color.resolve_urls(resolve);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// One gradient color stop: `offset` is a fraction along the
@@ -1187,6 +1232,93 @@ pub fn extract_css_urls(raw: &str) -> Vec<String> {
         rest = &lower[next..];
         offset = next;
     }
+    out
+}
+
+/// Rewrite every `url(...)` reference in a raw CSS value through
+/// `resolve` (record 123): each relative URL is replaced by
+/// `resolve(url)`; absolute and `data:` URLs pass through
+/// unchanged (the resolver decides — `resolve_url` returns them
+/// as-is). Fragment-only references (`url(#id)` — SVG paint
+/// servers, `clip-path` targets) are left alone: they name
+/// something in the same document, not a fetchable resource, and
+/// rewriting them would break the fragment lookup. `url(` inside
+/// a quoted string is not a reference and is left alone. Quoting
+/// is preserved: `url('x')` rewrites to `url('<resolved>')`,
+/// unquoted stays unquoted, and surrounding whitespace inside
+/// the parens is kept.
+pub fn rewrite_css_urls(raw: &str, resolve: &dyn Fn(&str) -> String) -> String {
+    let bytes = raw.as_bytes();
+    let lower = raw.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    // Byte offset in `raw` already copied into `out`.
+    let mut copied = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'u' | b'U'
+                if i + 4 <= bytes.len()
+                    && lower_bytes[i..i + 4] == *b"url(" =>
+            {
+                // The inner span runs to the first `)` (a url()
+                // cannot nest parens — same rule `extract_css_urls`
+                // uses). Unclosed: leave the rest untouched.
+                let inner_start = i + 4;
+                let Some(rel) = raw[inner_start..].find(')') else {
+                    break;
+                };
+                let inner_end = inner_start + rel;
+                // Trim whitespace, then one layer of matching quotes.
+                let mut cs = inner_start;
+                let mut ce = inner_end;
+                while cs < ce && raw.as_bytes()[cs].is_ascii_whitespace() {
+                    cs += 1;
+                }
+                while ce > cs && raw.as_bytes()[ce - 1].is_ascii_whitespace() {
+                    ce -= 1;
+                }
+                if ce - cs >= 2
+                    && (raw.as_bytes()[cs] == b'\'' || raw.as_bytes()[cs] == b'"')
+                    && raw.as_bytes()[cs] == raw.as_bytes()[ce - 1]
+                {
+                    cs += 1;
+                    ce -= 1;
+                }
+                let url = &raw[cs..ce];
+                if url.is_empty() || url.starts_with('#') {
+                    i = inner_end + 1;
+                    continue;
+                }
+                let resolved = resolve(url);
+                out.push_str(&raw[copied..cs]);
+                out.push_str(&resolved);
+                copied = ce;
+                i = inner_end + 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    out.push_str(&raw[copied..]);
     out
 }
 
@@ -2716,8 +2848,11 @@ impl Stylesheet {
     /// [`extract_css_urls`]). The worker fetches + decodes these
     /// through the image pipeline, so a background image is a
     /// resource like any other — `none` contributes nothing. URLs
-    /// are returned verbatim (unresolved); the caller resolves
-    /// them against the document base.
+    /// from a merged sheet are already absolute (record 123
+    /// rewrites them against the sheet's own URL at merge time),
+    /// so a caller resolving them against the document base is a
+    /// harmless no-op for sheet URLs — it still matters for the
+    /// inline `style="..."` URLs the caller mixes in alongside.
     pub fn background_image_urls(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for rule in &self.rules {
@@ -2737,6 +2872,36 @@ impl Stylesheet {
             }
         }
         out
+    }
+
+    /// Rewrite every relative `url(...)` in this sheet through
+    /// `resolve` (record 123): rule declarations, `@font-face`
+    /// `src` lists, and keyframe-step declarations. The sheet
+    /// merge calls this with the sheet's own URL as the base, so
+    /// an external sheet's `url(images/bg.png)` resolves against
+    /// the sheet (`.../css/images/bg.png`), not the document —
+    /// while an inline sheet passes the document's effective base
+    /// and keeps its old resolution. Fragment-only `#id`
+    /// references are never rewritten (see [`rewrite_css_urls`]).
+    pub fn resolve_urls(&mut self, resolve: &dyn Fn(&str) -> String) {
+        for rule in &mut self.rules {
+            for decl in &mut rule.declarations {
+                decl.value.resolve_urls(resolve);
+            }
+        }
+        for face in &mut self.font_faces {
+            if let Some(src) = &mut face.src {
+                let rewritten = rewrite_css_urls(src, resolve);
+                *src = rewritten;
+            }
+        }
+        for keyframes in &mut self.keyframes {
+            for step in &mut keyframes.steps {
+                for decl in &mut step.declarations {
+                    decl.value.resolve_urls(resolve);
+                }
+            }
+        }
     }
 }
 
@@ -10983,6 +11148,117 @@ mod tests {
         );
         assert!(extract_css_urls("red").is_empty());
         assert!(extract_css_urls("none").is_empty());
+    }
+
+    /// Record 123: the raw-value URL rewriter — relative URLs are
+    /// resolved, absolute / data: / fragment-only references pass
+    /// through, quoting is preserved, and `url(` inside a quoted
+    /// string is not a reference.
+    #[test]
+    fn record123_rewrite_css_urls_resolves_relative_keeps_the_rest() {
+        // A fake resolver in the shape of `resolve_url`: relative
+        // joins the sheet dir, everything else passes through.
+        let resolve = |u: &str| {
+            if u.contains("://") || u.starts_with("data:") || u.starts_with('#') {
+                u.to_string()
+            } else {
+                format!("https://example.com/css/{u}")
+            }
+        };
+        assert_eq!(
+            rewrite_css_urls("url(images/bg.png) no-repeat", &resolve),
+            "url(https://example.com/css/images/bg.png) no-repeat"
+        );
+        assert_eq!(
+            rewrite_css_urls("url('a.png'), url(\"b.png\")", &resolve),
+            "url('https://example.com/css/a.png'), url(\"https://example.com/css/b.png\")"
+        );
+        assert_eq!(
+            rewrite_css_urls("url(  spaced.png  )", &resolve),
+            "url(  https://example.com/css/spaced.png  )"
+        );
+        assert_eq!(
+            rewrite_css_urls("url(https://cdn.example/x.png)", &resolve),
+            "url(https://cdn.example/x.png)"
+        );
+        assert_eq!(
+            rewrite_css_urls("url(data:image/png;base64,AAAA)", &resolve),
+            "url(data:image/png;base64,AAAA)"
+        );
+        assert_eq!(
+            rewrite_css_urls("url(#grad)", &resolve),
+            "url(#grad)",
+            "fragment-only references name same-document targets"
+        );
+        assert_eq!(rewrite_css_urls("url()", &resolve), "url()");
+        assert_eq!(
+            rewrite_css_urls("content: \"url(not-a-ref.png)\"", &resolve),
+            "content: \"url(not-a-ref.png)\"",
+            "url( inside a quoted string is not a reference"
+        );
+        assert_eq!(
+            rewrite_css_urls("URL(BIG.PNG)", &resolve),
+            "URL(https://example.com/css/BIG.PNG)",
+            "url( matches case-insensitively"
+        );
+    }
+
+    /// Record 123: `Stylesheet::resolve_urls` rewrites rule
+    /// declarations, `@font-face` sources, and keyframe steps —
+    /// and leaves fragment-only references alone.
+    #[test]
+    fn record123_stylesheet_resolve_urls_rewrites_rules_faces_keyframes() {
+        let resolve = |u: &str| {
+            if u.contains("://") || u.starts_with("data:") || u.starts_with('#') {
+                u.to_string()
+            } else {
+                format!("https://example.com/css/{u}")
+            }
+        };
+        let mut sheet = Stylesheet::parse(
+            "div { background-image: url(images/bg.png); } \
+             svg { fill: url(#grad); } \
+             @font-face { font-family: 'F'; src: url(fonts/f.woff2) format('woff2'); } \
+             @keyframes slide { from { background-image: url(start.png); } to { background-image: url(end.png); } }",
+        );
+        sheet.resolve_urls(&resolve);
+        let urls = sheet.background_image_urls();
+        assert_eq!(
+            urls,
+            vec!["https://example.com/css/images/bg.png".to_string()],
+            "only the div's background-image is collected, sheet-relative: {urls:?}"
+        );
+        // The SVG fill keeps its fragment reference.
+        let fill = sheet
+            .rules
+            .iter()
+            .find(|r| r.selectors.iter().any(|s| s.to_css() == "svg"))
+            .expect("svg rule survives")
+            .declarations
+            .iter()
+            .find(|d| d.property == "fill")
+            .expect("fill declaration survives");
+        assert_eq!(fill.value, Value::Url("#grad".to_string()));
+        let face = sheet.font_faces.first().expect("font face survives");
+        assert_eq!(
+            face.src.as_deref(),
+            Some("url(https://example.com/css/fonts/f.woff2) format('woff2')")
+        );
+        let kf = sheet.keyframes.first().expect("keyframes survive");
+        let from = kf
+            .steps
+            .iter()
+            .find(|s| s.selectors.iter().any(|k| matches!(k, KeyframeSelector::From)))
+            .expect("from step survives");
+        assert_eq!(
+            from.declarations
+                .iter()
+                .find(|d| d.property == "background-image")
+                .map(|d| &d.value),
+            Some(&Value::Url(
+                "https://example.com/css/start.png".to_string()
+            ))
+        );
     }
 
     #[test]
