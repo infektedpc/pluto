@@ -1194,12 +1194,20 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 // incrementally on the retained tree — dirty
                 // subtree only, full rebuild only when the root
                 // is unsafe (the function decides, and reports
-                // which path ran). A fresh navigation's document
-                // has new node ids, so it never takes this path
-                // (`incremental` false). A failed incremental
-                // attempt discards the retained tree and rebuilds
-                // from scratch — never a stale or half-updated
-                // tree.
+                // which path ran). The caller guarantees the
+                // same-document contract: the tick path passes
+                // `incremental` only once the current
+                // navigation's document has committed (record
+                // 128 — during a navigation the host's live Dom
+                // is the new document while the retained tree is
+                // still the previous page's, and DomIds collide
+                // across documents, so an incremental pass there
+                // rebuilt a Frankenstein tree and tripped the
+                // incremental==cold assertion). A fresh
+                // navigation install passes `incremental` false.
+                // A failed incremental attempt discards the
+                // retained tree and rebuilds from scratch —
+                // never a stale or half-updated tree.
                 //
                 // Stage 12 Rec 3: the kind is reported back so the
                 // tab thread can record it. `ColdBuild` is the
@@ -7428,9 +7436,24 @@ async fn relayout_and_submit(
     }
     let document = state.host.lock().unwrap().current_document();
     state.document = Some(document.clone());
+    // Record 128: the incremental path is only valid against the
+    // retained tree built from the SAME document. During a
+    // navigation the host's live Dom is the new document (shared
+    // with the streaming parser via `parser_created`) while the
+    // layout actor's retained tree is still the previous page's —
+    // and DomIds collide across documents, so an incremental pass
+    // rebuilds a Frankenstein tree mixing the two pages (the
+    // debug incremental==cold tripwire fired on WPT parsing
+    // tests whose scripts run long enough for a tick to
+    // interleave before commit). `document_epoch` is set only
+    // once the current navigation's document commits, so it is
+    // the guard: before the commit, build fresh (progressive
+    // rendering still works — it just pays a cold build per
+    // tick until the commit lands).
+    let incremental = state.document_epoch == Some(state.nav_epoch);
     // Same-lineage snapshot of the live Dom: the actor may lay
     // out incrementally on its retained tree (Stage 8 Rec 6).
-    layout_and_submit(state, events, Some(document), true, started).await;
+    layout_and_submit(state, events, Some(document), incremental, started).await;
 }
 
 /// Hit-test a click (page coordinates: the shell already added the
@@ -14680,6 +14703,109 @@ mod tests {
         assert!(
             state.frame_times().p50(FramePhase::Collect).is_some(),
             "the scroll's collect phase was attributed"
+        );
+    }
+
+    /// Record 128: a frame tick during a navigation — while the
+    /// new document is still parsing and its scripts are running
+    /// — must NOT run an incremental layout against the previous
+    /// page's retained tree. The host's live Dom is the new
+    /// document (shared with the streaming parser via
+    /// `parser_created`) while the layout actor's retained tree
+    /// is still the old page's; DomIds collide across documents,
+    /// so the subtree rebuild mixes the two trees and the debug
+    /// incremental==cold tripwire fires (the record-126 WPT
+    /// panics: parsing tests whose scripts run long enough for a
+    /// tick to interleave before commit). The tick takes the
+    /// full-build path until the new document commits.
+    #[tokio::test]
+    async fn record128_tick_during_navigation_builds_full_not_incremental() {
+        let _home = worker_home();
+        let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        std::thread::Builder::new()
+            .name("pluto-layout".to_string())
+            .spawn(move || layout_thread(layout_rx))
+            .expect("layout actor thread spawns");
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+        );
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        // Page A: committed, three text divs in the body.
+        let doc_a = page::parse_document(
+            "<!doctype html><html><head><title>A</title></head><body><div>one</div><div>two</div><div>three</div></body></html>",
+        );
+        state.host.lock().unwrap().set_dom(std::sync::Arc::new(
+            std::sync::Mutex::new(doc_a.dom().clone()),
+        ));
+        state.host.lock().unwrap().set_document(&doc_a);
+        let submitted = layout_and_submit(
+            &mut state,
+            &events_tx,
+            Some(doc_a.clone()),
+            false,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert!(submitted, "page A lays out and submits");
+        state.document = Some(doc_a.clone());
+        state.document_epoch = Some(0);
+        // Navigation to page B starts: the epoch bumps and the
+        // committed epoch clears, exactly as `start_navigation`
+        // does — the new document is not committed yet.
+        state.nav_epoch = 1;
+        state.document_epoch = None;
+        // Page B: a different document with the same head shape
+        // (so the body DomId collides with A's, as in the real
+        // WPT pages) and a single empty `#log` div — the node
+        // testharness appends during `setup()`. Mark it dirty,
+        // as the script-side append does.
+        let doc_b = page::parse_document(
+            "<!doctype html><html><head><title>B</title></head><body><div id=\"log\"></div></body></html>",
+        );
+        let log_id = {
+            let dom = doc_b.dom();
+            let root = dom.root().expect("B has a root");
+            let mut stack = vec![root];
+            let mut found = None;
+            while let Some(id) = stack.pop() {
+                if dom.attr(id, "id") == Some("log") {
+                    found = Some(id);
+                    break;
+                }
+                stack.extend(dom.children(id).iter().copied());
+            }
+            found.expect("B has a #log div")
+        };
+        state.host.lock().unwrap().set_dom(std::sync::Arc::new(
+            std::sync::Mutex::new(doc_b.dom().clone()),
+        ));
+        state.host.lock().unwrap().set_document(&doc_b);
+        state.host.lock().unwrap().mark_dirty(&[log_id]);
+        // The mid-navigation tick: pre-fix this ran the
+        // incremental path against page A's tree and the layout
+        // thread panicked on the incremental==cold tripwire (the
+        // reply was lost, so no frame was recorded). Post-fix it
+        // builds fresh — the same tree a cold build of B makes.
+        relayout_and_submit(&mut state, &events_tx, std::time::Instant::now()).await;
+        assert_eq!(
+            state.frame_times().total_recorded(),
+            2,
+            "the mid-navigation tick records a frame"
+        );
+        assert_eq!(
+            state.frame_times().layout_kind_count(RelayoutKind::FullLayout),
+            1,
+            "the mid-navigation tick takes the full-build path"
+        );
+        assert_eq!(
+            state.frame_times().layout_kind_count(RelayoutKind::SubtreeLayout),
+            0,
+            "no subtree layout runs against the previous page's tree"
         );
     }
 
