@@ -6845,6 +6845,14 @@ impl Application for PlutoBrowser {
                             async move {
                                 let (events_tx, mut events_rx) =
                                     tokio::sync::mpsc::channel(64);
+                                // Record 133: per-event forwarding is
+                                // debug-only (`PLUTO_DEBUG_FORWARD=1`).
+                                // One line per 16 KB chunk flooded the
+                                // terminal on every page load; the
+                                // per-request `forward end` summary
+                                // below stays on.
+                                let debug_forward = std::env::var_os("PLUTO_DEBUG_FORWARD")
+                                    .is_some_and(|v| v == "1");
                                 let serve = broker.serve(request, events_tx);
                                 tokio::pin!(serve);
                                 loop {
@@ -6868,14 +6876,16 @@ impl Application for PlutoBrowser {
                                             // … kind=done` (confirmed
                                             // on-box 2026-11-27).
                                             while let Ok(event) = events_rx.try_recv() {
-                                                let (kind, bytes) = match &event {
-                                                    pluto_ipc::ResourceEvent::ResponseHeaders { .. } => ("headers", 0),
-                                                    pluto_ipc::ResourceEvent::BodyChunk { bytes, .. } => ("chunk", bytes.len()),
-                                                    pluto_ipc::ResourceEvent::Done { .. } => ("done", 0),
-                                                    pluto_ipc::ResourceEvent::Error { .. } => ("error", 0),
-                                                    pluto_ipc::ResourceEvent::Cancelled { .. } => ("cancelled", 0),
-                                                };
-                                                eprintln!("[pluto-worker] forward event id={} kind={} bytes={}", request_id, kind, bytes);
+                                                if debug_forward {
+                                                    let (kind, bytes) = match &event {
+                                                        pluto_ipc::ResourceEvent::ResponseHeaders { .. } => ("headers", 0),
+                                                        pluto_ipc::ResourceEvent::BodyChunk { bytes, .. } => ("chunk", bytes.len()),
+                                                        pluto_ipc::ResourceEvent::Done { .. } => ("done", 0),
+                                                        pluto_ipc::ResourceEvent::Error { .. } => ("error", 0),
+                                                        pluto_ipc::ResourceEvent::Cancelled { .. } => ("cancelled", 0),
+                                                    };
+                                                    eprintln!("[pluto-worker] forward event id={} kind={} bytes={}", request_id, kind, bytes);
+                                                }
                                                 if tx.send(BrowserToRenderer::ResourceEvent(event))
                                                     .is_err()
                                                 {
@@ -6887,14 +6897,16 @@ impl Application for PlutoBrowser {
                                         }
                                         event = events_rx.recv() => match event {
                                             Some(event) => {
-                                                let (kind, bytes) = match &event {
-                                                    pluto_ipc::ResourceEvent::ResponseHeaders { .. } => ("headers", 0),
-                                                    pluto_ipc::ResourceEvent::BodyChunk { bytes, .. } => ("chunk", bytes.len()),
-                                                    pluto_ipc::ResourceEvent::Done { .. } => ("done", 0),
-                                                    pluto_ipc::ResourceEvent::Error { .. } => ("error", 0),
-                                                    pluto_ipc::ResourceEvent::Cancelled { .. } => ("cancelled", 0),
-                                                };
-                                                eprintln!("[pluto-worker] forward event id={} kind={} bytes={}", request_id, kind, bytes);
+                                                if debug_forward {
+                                                    let (kind, bytes) = match &event {
+                                                        pluto_ipc::ResourceEvent::ResponseHeaders { .. } => ("headers", 0),
+                                                        pluto_ipc::ResourceEvent::BodyChunk { bytes, .. } => ("chunk", bytes.len()),
+                                                        pluto_ipc::ResourceEvent::Done { .. } => ("done", 0),
+                                                        pluto_ipc::ResourceEvent::Error { .. } => ("error", 0),
+                                                        pluto_ipc::ResourceEvent::Cancelled { .. } => ("cancelled", 0),
+                                                    };
+                                                    eprintln!("[pluto-worker] forward event id={} kind={} bytes={}", request_id, kind, bytes);
+                                                }
                                                 if tx.send(BrowserToRenderer::ResourceEvent(event))
                                                     .is_err()
                                                 {
@@ -12557,7 +12569,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.0"));
+        assert!(response.output.contains("pluto 0.10.1"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -12952,7 +12964,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.0"));
+        assert!(version.output.contains("0.10.1"));
         // The IPC protocol version (Record 125 bumped it 24 ->
         // 25: `SandboxReport` gained the self-test results, and
         // `RendererToBrowser` gained `RendererMode`, appended
@@ -12994,7 +13006,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.0"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.1"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

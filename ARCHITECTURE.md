@@ -1016,7 +1016,7 @@ close), `bookmark list|add|remove` (persisted),
 `console clear`, `devtools hide`, `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.0 (IPC protocol 25)`). The socket
+`version` (`pluto 0.10.1 (IPC protocol 25)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes

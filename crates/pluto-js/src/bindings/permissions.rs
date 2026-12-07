@@ -456,8 +456,8 @@ pub fn install_permissions<'js>(
     // same per-origin question the wire asks
     // (`pluto_net::user_agent_for_url` on the host's current
     // document URL), so wire and script agree on google.com
-    // (Chrome UA) and everywhere else (`Pluto/0.10.0`). A realm
-    // with no document URL reads `Pluto/0.10.0`. `vendor` is
+    // (Chrome UA) and everywhere else (`Pluto/0.10.1`). A realm
+    // with no document URL reads `Pluto/0.10.1`. `vendor` is
     // empty (Pluto has no vendor string); `platform` is the
     // build platform.
     let b = Rc::clone(bindings);
