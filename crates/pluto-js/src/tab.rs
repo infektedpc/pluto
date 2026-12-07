@@ -266,6 +266,36 @@ impl TabJs {
         self.bindings.borrow_mut().ws_backend = Some(backend);
     }
 
+    /// Dispatch a `load` event on the window (record 126, M10 Rec
+    /// 13): called by the script host when the parse finishes (see
+    /// `ScriptHooks::finish_page`). Enqueued as a Networking-source
+    /// task, so the listeners run on the loop — like `popstate`.
+    ///
+    /// v1 fires at parse completion (after the defer drain,
+    /// `DOMContentLoaded`, and the brief post-parse drive); it does
+    /// NOT wait for in-flight subresources (images, stylesheets,
+    /// fonts), so a page asserting that `load` waits for a slow
+    /// subresource will fail. That is the documented gap, not a
+    /// silent pass.
+    pub fn dispatch_window_load(&mut self) {
+        self.enqueue_host_task(
+            TaskSource::Networking,
+            Box::new(move |tab| {
+                let bindings = Rc::clone(&tab.bindings);
+                let result = tab.realm.with_ctx(|ctx| {
+                    crate::bindings::events::dispatch_window_load_event(&ctx, &bindings)
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(e) = result {
+                    tab.bindings
+                        .borrow_mut()
+                        .errors
+                        .push(format!("load dispatch failed: {e}"));
+                }
+            }),
+        );
+    }
+
     /// Dispatch a `popstate` event on the window (Stage 16 Phase
     /// 3, Rec 9): called by the renderer after a Back/Forward
     /// commit, with the entry's stored state JSON (`None` when the
@@ -1862,15 +1892,29 @@ fn install_globals_in<'js>(
     .map_err(|e| format!("install queueMicrotask: {e}"))?;
 
     // setTimeout / setInterval share one timer pool and one id space.
+    // The delay is `Opt<Coerced<f64>>`, NOT a bare `f64`: the IDL
+    // types are `optional long`, so `setTimeout(fn, null)` is a
+    // delay of 0, not a throw (record 126: testharness.js calls
+    // `setTimeout(fn, this.timeout_length)` and `clearTimeout`
+    // with a `null` id before any timer exists; the old bare-`f64`
+    // binding threw "converting from js 'null' into type 'f64'",
+    // which killed the `Tests` constructor and with it every WPT
+    // file — no completion callback could ever be registered).
+    // `Coerced` applies JS ToNumber coercion (`null` → 0,
+    // `"100"` → 100, `undefined` → NaN → 0 via `duration_from_ms`).
     let state_timeout = Rc::clone(state);
     let set_timeout = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, cb: Function<'js>, delay: Opt<f64>| -> rquickjs::Result<f64> {
+        move |ctx: Ctx<'js>, cb: Function<'js>, delay: Opt<Coerced<f64>>| -> rquickjs::Result<f64> {
             let id = {
                 let nesting = state_timeout.borrow().current_nesting.saturating_add(1);
                 state_timeout
                     .borrow_mut()
-                    .schedule_timer(duration_from_ms(delay.0.unwrap_or(0.0)), None, nesting)
+                    .schedule_timer(
+                        duration_from_ms(delay.0.map(|c| c.0).unwrap_or(0.0)),
+                        None,
+                        nesting,
+                    )
             };
             store_callback(&ctx, "timers", id, cb).inspect_err(|_| {
                 state_timeout.borrow_mut().cancel_timer(id);
@@ -1886,8 +1930,8 @@ fn install_globals_in<'js>(
     let state_interval = Rc::clone(state);
     let set_interval = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, cb: Function<'js>, delay: Opt<f64>| -> rquickjs::Result<f64> {
-            let delay = duration_from_ms(delay.0.unwrap_or(0.0));
+        move |ctx: Ctx<'js>, cb: Function<'js>, delay: Opt<Coerced<f64>>| -> rquickjs::Result<f64> {
+            let delay = duration_from_ms(delay.0.map(|c| c.0).unwrap_or(0.0));
             let id = {
                 let nesting = state_interval.borrow().current_nesting.saturating_add(1);
                 state_interval
@@ -1908,9 +1952,13 @@ fn install_globals_in<'js>(
     let state_clear = Rc::clone(state);
     let clear_timeout = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'_>, id: f64| -> rquickjs::Result<()> {
-            state_clear.borrow_mut().cancel_timer(id as u64);
-            remove_callback(&ctx, "timers", id as u64);
+        move |ctx: Ctx<'_>, id: Coerced<f64>| -> rquickjs::Result<()> {
+            // Unknown / non-numeric ids are a no-op (spec: clearing
+            // a timer that does not exist does nothing); `null` and
+            // `undefined` coerce to 0 / NaN, both of which map to no
+            // timer via the saturating `as u64` cast.
+            state_clear.borrow_mut().cancel_timer(id.0 as u64);
+            remove_callback(&ctx, "timers", id.0 as u64);
             Ok(())
         },
     )
@@ -1922,9 +1970,11 @@ fn install_globals_in<'js>(
     let state_clear_interval = Rc::clone(state);
     let clear_interval = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'_>, id: f64| -> rquickjs::Result<()> {
-            state_clear_interval.borrow_mut().cancel_timer(id as u64);
-            remove_callback(&ctx, "timers", id as u64);
+        move |ctx: Ctx<'_>, id: Coerced<f64>| -> rquickjs::Result<()> {
+            state_clear_interval
+                .borrow_mut()
+                .cancel_timer(id.0 as u64);
+            remove_callback(&ctx, "timers", id.0 as u64);
             Ok(())
         },
     )
@@ -1953,9 +2003,11 @@ fn install_globals_in<'js>(
     let state_cancel_raf = Rc::clone(state);
     let cancel_raf = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'_>, id: f64| -> rquickjs::Result<()> {
-            state_cancel_raf.borrow_mut().cancel_raf(id as u64);
-            remove_callback(&ctx, "raf", id as u64);
+        move |ctx: Ctx<'_>, id: Coerced<f64>| -> rquickjs::Result<()> {
+            // Same leniency as `clearTimeout` (record 126): a
+            // `null` / unknown handle is a no-op, not a throw.
+            state_cancel_raf.borrow_mut().cancel_raf(id.0 as u64);
+            remove_callback(&ctx, "raf", id.0 as u64);
             Ok(())
         },
     )
@@ -2000,10 +2052,11 @@ fn install_globals_in<'js>(
     let state_cancel_idle = Rc::clone(state);
     let cancel_idle = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'_>, id: f64| -> rquickjs::Result<()> {
-            state_cancel_idle.borrow_mut().cancel_timer(id as u64);
-            state_cancel_idle.borrow_mut().idle.remove(&(id as u64));
-            remove_callback(&ctx, "idle", id as u64);
+        move |ctx: Ctx<'_>, id: Coerced<f64>| -> rquickjs::Result<()> {
+            // Same leniency as `clearTimeout` (record 126).
+            state_cancel_idle.borrow_mut().cancel_timer(id.0 as u64);
+            state_cancel_idle.borrow_mut().idle.remove(&(id.0 as u64));
+            remove_callback(&ctx, "idle", id.0 as u64);
             Ok(())
         },
     )
@@ -2345,6 +2398,55 @@ mod tests {
             read_str(&mut tab, "order.join(',')"),
             "sync,promise,microtask,raf,timeout"
         );
+    }
+
+    #[test]
+    fn record126_timer_clears_accept_null_and_unknown_ids() {
+        // Record 126: testharness.js calls `clearTimeout(null)`
+        // before any timer exists; the IDL types are `optional
+        // long`, so `null` / `undefined` / unknown ids are no-ops,
+        // not throws. Same for the other cancel functions.
+        let mut tab = test_tab();
+        tab.eval_script(
+            "clearTimeout(null); clearTimeout(undefined); \
+             clearTimeout(99999); clearTimeout('nope'); \
+             clearInterval(null); clearInterval(undefined); \
+             cancelAnimationFrame(null); cancelAnimationFrame(undefined); \
+             cancelIdleCallback(null); cancelIdleCallback(undefined); \
+             __clears_ok = true;",
+            "test.js",
+        )
+        .unwrap();
+        assert_eq!(read_str(&mut tab, "String(__clears_ok)"), "true");
+        // A live timer still cancels by its real id.
+        tab.eval_script(
+            "__fired = false; \
+             const id = setTimeout(() => { __fired = true; }, 0); \
+             clearTimeout(id);",
+            "test.js",
+        )
+        .unwrap();
+        tab.run_until_idle().unwrap();
+        assert_eq!(read_str(&mut tab, "String(__fired)"), "false");
+    }
+
+    #[test]
+    fn record126_timer_delays_accept_null_and_strings() {
+        // Record 126: `setTimeout(fn, null)` is a delay of 0, and
+        // numeric strings coerce, per the IDL `optional long`.
+        let mut tab = test_tab();
+        tab.eval_script(
+            "__hits = 0; \
+             setTimeout(() => { __hits += 1; }, null); \
+             setTimeout(() => { __hits += 10; }, '0'); \
+             const iv = setInterval(() => { __hits += 100; clearInterval(iv); }, null);",
+            "test.js",
+        )
+        .unwrap();
+        tab.run_until_idle().unwrap();
+        // 1 (null delay) + 10 (string delay) + 100 (the interval
+        // fires once with a null delay, then clears itself).
+        assert_eq!(read_num(&mut tab, "__hits"), 111.0);
     }
 
     #[test]

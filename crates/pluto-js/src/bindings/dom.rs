@@ -113,6 +113,40 @@ impl AnimationLocal {
     }
 }
 
+/// `CSS.escape(ident)` (record 126): serialize an identifier the
+/// way CSS Syntax §4.1 does, so the result is safe to drop into a
+/// selector. A lone `-` escapes; a leading digit (or a digit after
+/// a leading `-`) escapes as a code point; controls and NUL escape
+/// as code points; anything else that is not a name character gets
+/// a backslash.
+fn css_escape(ident: &str) -> String {
+    if ident.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(ident.len());
+    let chars: Vec<char> = ident.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\0' {
+            out.push('\u{FFFD}');
+        } else if ('\u{1}'..='\u{1f}').contains(&c)
+            || c == '\u{7f}'
+            || (c.is_ascii_digit() && (i == 0 || (i == 1 && chars[0] == '-')))
+        {
+            // Controls and leading digits both escape as a code
+            // point (`\1f `, `\31 `).
+            out.push_str(&format!("\\{:x} ", c as u32));
+        } else if c == '-' && chars.len() == 1 {
+            out.push_str("\\-");
+        } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || (c as u32) >= 0x80 {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// `camelCase` → `kebab-case` (JS keyframe / style property names
 /// arrive camelCased; the CSS side wants kebab-case).
 fn camel_to_kebab(name: &str) -> String {
@@ -1120,6 +1154,35 @@ fn install_node_methods<'js>(
         wrap_or_null(&ctx, &b, host.borrow().parent(key))
     })?;
 
+    // parentElement (record 126): the parent, but only when it is
+    // an Element — `null` for a Document / DocumentFragment parent.
+    // testharness support code reads `target.parentElement` on
+    // elements inside plain divs, so a missing getter (which reads
+    // as `undefined`) broke whole WPT files at setup time: the
+    // setup threw, zero tests registered, and `all_done()` stayed
+    // false forever.
+    let b = Rc::clone(bindings);
+    def_getter(ctx, node, "parentElement", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js_null(&ctx));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js_null(&ctx)),
+        };
+        if !host.borrow().validate(key) {
+            evict_wrapper(&ctx, &b, key);
+            return Ok(js_null(&ctx));
+        }
+        let parent = host.borrow().parent(key);
+        match parent {
+            Some(p) if host.borrow().node_type(p) == Some(1) => {
+                wrap_or_null(&ctx, &b, Some(p))
+            }
+            _ => Ok(js_null(&ctx)),
+        }
+    })?;
+
     // childNodes (a plain JS Array in M4, not a live NodeList).
     let b = Rc::clone(bindings);
     def_getter(ctx, node, "childNodes", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
@@ -1813,6 +1876,16 @@ fn animation_object<'js>(
     obj.prop("playState", Accessor::from(get_state))?;
 
     // currentTime (ms since start, less paused time; null for CSS).
+    // Settable (record 126): `animation.currentTime = t` seeks the
+    // playhead — the getter-only accessor threw "no setter for
+    // property", which broke every WPT interpolation file at setup
+    // time (`animation.currentTime = 50 * 1000` is the harness's
+    // standard way to sample a midpoint). The setter moves the
+    // local bookkeeping clock (the JS-visible clock); the host
+    // engine is not told about the seek — there is no seek op yet
+    // — so sampled values stay at the pre-seek point. That gap is
+    // documented in WPT-RUNNER.md; the setter still matters here
+    // because without it the file's tests never register at all.
     let b = Rc::clone(bindings);
     let get_time = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
         let ms = b
@@ -1825,7 +1898,66 @@ fn animation_object<'js>(
             None => js_null(&ctx),
         })
     };
-    obj.prop("currentTime", Accessor::from(get_time))?;
+    let b = Rc::clone(bindings);
+    let set_time = move |ctx: Ctx<'js>,
+                         This(_this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
+        // `null` clears the start time: the animation becomes idle.
+        // `undefined` coerces to NaN, which is a no-op per spec.
+        if value.is_null() {
+            let mut state = b.borrow_mut();
+            if let Some(l) = state.animation_locals.get_mut(&reg_id) {
+                l.play_state = "idle".to_string();
+                l.paused_at = None;
+                l.paused_total = std::time::Duration::ZERO;
+            }
+            return Ok(());
+        }
+        if value.is_undefined() {
+            return Ok(());
+        }
+        let ms = f64::from_js(&ctx, value)?;
+        if ms.is_nan() {
+            return Ok(());
+        }
+        let mut state = b.borrow_mut();
+        let Some(l) = state.animation_locals.get_mut(&reg_id) else {
+            return Ok(());
+        };
+        if l.is_css {
+            // CSS animations have no seek plumbing locally; accept
+            // the assignment and ignore it rather than throwing.
+            return Ok(());
+        }
+        // Clamp into [0, duration] (the getter clamps the same
+        // way); an unbounded duration caps the seek at a day so the
+        // `Instant` arithmetic below cannot underflow.
+        let cap = if l.duration_ms.is_finite() {
+            l.duration_ms as f64
+        } else {
+            86_400_000.0
+        };
+        let target = ms.clamp(0.0, cap);
+        let end = l.paused_at.unwrap_or_else(Instant::now);
+        let back = std::time::Duration::from_secs_f64(target / 1000.0) + l.paused_total;
+        l.started = end.checked_sub(back).unwrap_or(end);
+        if l.play_state == "idle" {
+            // Seeking an idle animation sets a hold time: it
+            // becomes paused at the sought time.
+            l.play_state = "paused".to_string();
+            l.paused_at = Some(end);
+        }
+        if l.duration_ms.is_finite() && target >= l.duration_ms as f64 {
+            l.play_state = "finished".to_string();
+            l.paused_at = None;
+        }
+        Ok(())
+    };
+    obj.prop(
+        "currentTime",
+        rquickjs::object::Accessor::new(get_time, set_time),
+    )?;
 
     // pause / play / cancel / finish — each forwards to the host
     // (which queues it for the tab thread's engine) and updates
@@ -5418,6 +5550,47 @@ fn install_document_methods<'js>(
     .map_err(|e| format!("createDocumentFragment: {e}"))?;
     def_method(ctx, document, "createDocumentFragment", create_frag)?;
 
+    // createEvent (record 126): the legacy
+    // `document.createEvent(interface)` constructor. The event
+    // constructors are pure JS (see `install_events`), so this
+    // constructs one with an empty type — uninitialized until
+    // `initEvent` / `initCustomEvent` / `initMouseEvent` runs.
+    // Interfaces Pluto has no constructor for fall back to the
+    // plain `Event` (the legacy `createEvent("UIEvents")` family
+    // is all event-shaped); an unknown interface name throws
+    // NotSupportedError, per spec.
+    let b = Rc::clone(bindings);
+    let create_ev = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, interface: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let ctor: &str = match interface.0.as_str() {
+                "Event" | "Events" | "UIEvent" | "UIEvents" | "FocusEvent" | "WheelEvent"
+                | "ProgressEvent" | "StorageEvent" | "PopStateEvent" | "HashChangeEvent"
+                | "ErrorEvent" | "AnimationEvent" | "TransitionEvent" | "MessageEvent"
+                | "CloseEvent" | "BeforeUnloadEvent" | "PageTransitionEvent" | "DragEvent"
+                | "ClipboardEvent" | "CompositionEvent" | "TextEvent" | "TouchEvent" => "Event",
+                "CustomEvent" => "CustomEvent",
+                "MouseEvent" | "MouseEvents" | "PointerEvent" => "MouseEvent",
+                "KeyboardEvent" | "KeyboardEvents" => "KeyboardEvent",
+                "InputEvent" => "InputEvent",
+                _ => {
+                    return Err(throw_dom(
+                        &ctx,
+                        "NotSupportedError",
+                        "createEvent: unknown event interface",
+                    ));
+                }
+            };
+            // The constructor name comes from the fixed match above,
+            // never from raw page input, so this eval is safe.
+            ctx.eval(format!("new {ctor}('')"))
+                .map_err(|e| throw_type_error(&ctx, &format!("createEvent: {e}")))
+        },
+    )
+    .map_err(|e| format!("createEvent: {e}"))?;
+    def_method(ctx, document, "createEvent", create_ev)?;
+
     // createElementNS (Stage 15, M7 Phase 1, Rec 1): like
     // `createElement`, but the element is created in the given
     // namespace. `null` / `undefined` namespace means "no
@@ -5915,6 +6088,55 @@ pub fn install_window<'js>(
         .set("self", Value::from(globals.clone()))
         .map_err(|e| format!("install self: {e}"))?;
 
+    // `window.parent` / `window.top` (record 126): Pluto has no
+    // frames yet, so every window is top-level and both are the
+    // window itself. testharness.js walks `window.parent` to find
+    // same-origin windows when a file completes; with `parent`
+    // undefined the walk threw "cannot read property 'parent' of
+    // undefined" inside `Tests.notify_complete`, so no WPT file
+    // could ever report its results.
+    globals
+        .set("parent", Value::from(globals.clone()))
+        .map_err(|e| format!("install parent: {e}"))?;
+    globals
+        .set("top", Value::from(globals.clone()))
+        .map_err(|e| format!("install top: {e}"))?;
+
+    // `CSS` namespace (record 126): `CSS.supports` and
+    // `CSS.escape`. `supports` reuses the `@supports` evaluator
+    // in pluto-css, so the JS API and the stylesheet conditional
+    // agree; before this the global did not exist at all and any
+    // page calling `CSS.supports(...)` died with a ReferenceError
+    // (the WPT interpolation harness calls it in every test).
+    let css = Object::new(ctx.clone()).map_err(|e| format!("install CSS: {e}"))?;
+    let supports = Function::new(
+        ctx.clone(),
+        move |_ctx: Ctx<'js>,
+              property: Coerced<String>,
+              value: Opt<Coerced<String>>|
+              -> rquickjs::Result<bool> {
+            Ok(match value.0 {
+                Some(v) => pluto_css::supports_declaration(&property.0, &v.0),
+                None => pluto_css::supports_condition(&property.0),
+            })
+        },
+    )
+    .map_err(|e| format!("install CSS.supports: {e}"))?;
+    css.set("supports", supports)
+        .map_err(|e| format!("install CSS.supports: {e}"))?;
+    let escape = Function::new(
+        ctx.clone(),
+        move |_ctx: Ctx<'js>, ident: Coerced<String>| -> rquickjs::Result<String> {
+            Ok(css_escape(&ident.0))
+        },
+    )
+    .map_err(|e| format!("install CSS.escape: {e}"))?;
+    css.set("escape", escape)
+        .map_err(|e| format!("install CSS.escape: {e}"))?;
+    globals
+        .set("CSS", css)
+        .map_err(|e| format!("install CSS: {e}"))?;
+
     // `document`: an accessor that wraps the host's document node on
     // first access (the host is attached after realm creation).
     let b = Rc::clone(bindings);
@@ -5937,12 +6159,15 @@ pub fn install_window<'js>(
         .map_err(|e| format!("install onerror: {e}"))?;
 
     // `window.onpopstate` / `window.onhashchange` / `window.onmessage`
-    // (Stage 16 Phase 3, Recs 8/9; `onmessage` record 102):
-    // registry-wired handler properties, so assigning them
-    // registers a listener under the same `"<target-id>:<type>"`
-    // key `addEventListener` uses and the handler fires when the
-    // renderer dispatches the event.
-    for name in ["popstate", "hashchange", "message"] {
+    // (Stage 16 Phase 3, Recs 8/9; `onmessage` record 102) plus
+    // `window.onload` (record 126: the `load` event needs its
+    // handler property the same way) and `window.onstorage`
+    // (record 126: the `storage` event already dispatches to the
+    // window but had no handler property): registry-wired handler
+    // properties, so assigning them registers a listener under the
+    // same `"<target-id>:<type>"` key `addEventListener` uses and
+    // the handler fires when the renderer dispatches the event.
+    for name in ["popstate", "hashchange", "message", "load", "storage"] {
         install_event_handler_property(ctx, bindings, &globals, WINDOW_TARGET_ID, name)
             .map_err(|e| format!("install window.on{name}: {e}"))?;
     }

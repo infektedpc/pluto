@@ -16,6 +16,7 @@ pluto-media.workspace = true
 # string the wire sends — the decision lives in pluto-net
 # (`user_agent_for_url`), one source of truth, not a copy.
 pluto-net.workspace = true
+pluto-css.workspace = true
 slotmap.workspace = true
 sha2.workspace = true
 url.workspace = true
@@ -27,7 +28,8 @@ base64 = "0.22"
 # canvas calls against the real `pluto-paint` rasteriser, so
 # binding tests exercise the production drawing code (not a
 # second rasteriser). Test-only: the library never imports paint.
-# `pluto-css` is for `Affine`, the type `Canvas2d::set_transform`
-# takes.
 pluto-paint.workspace = true
-pluto-css.workspace = true
+# `pluto-css` used to live here for `Affine`, the type
+# `Canvas2d::set_transform` takes. Record 126 moved it to
+# `[dependencies]`: the production bindings need it for
+# `CSS.supports` (the `@supports` evaluator).

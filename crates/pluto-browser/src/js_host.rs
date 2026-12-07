@@ -4808,6 +4808,13 @@ impl ScriptExecutor {
         if let Err(e) = tab.drive_until_idle_or_timeout(POST_PARSE_DRIVE_BUDGET) {
             eprintln!("[pluto] post-parse drive failed: {e}");
         }
+        // `load`: dispatched on the window as a task, after
+        // `DOMContentLoaded` and the brief drive — record 126 (M10
+        // Rec 13). testharness.js (and real pages) wait for this
+        // event; without it no testharness file ever completes.
+        // v1 fires at parse completion and does not wait for
+        // in-flight subresources — see `dispatch_window_load`.
+        tab.dispatch_window_load();
         // JS mutations made during the parse / defer drain live in
         // the host's `Dom`; the `Document` handed to the layout
         // actor must be re-synced from it.

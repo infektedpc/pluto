@@ -152,6 +152,9 @@ fn window_identity_and_document() {
            window === globalThis,
            window.window === window,
            window.self === window,
+           window.parent === window,
+           window.top === window,
+           window.opener,
            typeof document,
            document.nodeType,
            document.documentElement.tagName,
@@ -160,8 +163,81 @@ fn window_identity_and_document() {
     );
     assert_eq!(
         read_str(&mut tab, "__r"),
-        "true,true,true,object,9,HTML,#document"
+        // `window.opener` is `null` with no opener; `join` renders
+        // it as an empty slot.
+        "true,true,true,true,true,,object,9,HTML,#document"
     );
+}
+
+#[test]
+fn record126_css_namespace_supports_and_escape() {
+    // Record 126: the `CSS` namespace — `CSS.supports` reuses the
+    // `@supports` evaluator, `CSS.escape` serializes an identifier.
+    // Before this the global did not exist and any page calling
+    // `CSS.supports(...)` died with a ReferenceError (the WPT
+    // interpolation harness calls it in every test).
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = [
+           typeof CSS,
+           CSS.supports('display', 'grid'),
+           CSS.supports('border-left-style', 'dotted'),
+           CSS.supports('border-left-style', 'initial'),
+           CSS.supports('color', 'revert-rule'),
+           CSS.supports('foo', 'bar'),
+           CSS.supports('(display: grid)'),
+           CSS.supports('(foo: bar)'),
+           CSS.escape('hello'),
+           CSS.escape('1abc'),
+           CSS.escape('-1'),
+           CSS.escape('-'),
+           CSS.escape('foo bar'),
+           CSS.escape('a.b'),
+           CSS.escape(''),
+         ].join('|');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        // `-1`: the leading `-` is a valid ident start and stays;
+        // only the digit escapes.
+        "object|true|true|true|true|false|true|false|hello|\\31 abc|-\\31 |\\-|foo\\ bar|a\\.b|"
+    );
+}
+
+#[test]
+fn record126_document_create_event_and_init() {
+    // Record 126: the legacy `document.createEvent` constructor
+    // (WPT's `testConstants` helper calls it in `setup()`; without
+    // it the file errors before any test runs) plus the `init*`
+    // methods that initialize the untyped event.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__e = document.createEvent('Event'); \
+         globalThis.__e.initEvent('click', true, true); \
+         globalThis.__c = document.createEvent('CustomEvent'); \
+         globalThis.__c.initCustomEvent('go', false, false, 42); \
+         globalThis.__m = document.createEvent('MouseEvent'); \
+         globalThis.__m.initMouseEvent('click', true, true, null, 0, 0, 0, 7, 8, false, false, false, false, 1, null); \
+         globalThis.__r = [ \
+           __e instanceof Event, __e.type, __e.bubbles, __e.cancelable, \
+           __c instanceof CustomEvent, __c instanceof Event, __c.detail, \
+           __m instanceof MouseEvent, __m.clientX, __m.clientY, __m.button, \
+           document.createEvent('UIEvent') instanceof Event, \
+         ].join('|');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "true|click|true|true|true|true|42|true|7|8|1|true"
+    );
+    run(
+        &mut tab,
+        "globalThis.__r2 = 'no-throw'; \
+         try { document.createEvent('NoSuchEvent'); globalThis.__r2 = 'no-throw'; } \
+         catch (e) { globalThis.__r2 = e.name; }",
+    );
+    assert_eq!(read_str(&mut tab, "__r2"), "NotSupportedError");
 }
 
 #[test]
@@ -1186,9 +1262,18 @@ fn wrapper_identity_holds() {
            document.getElementById('para').parentNode === document.getElementById('app'),
            document.querySelector('.item') === document.querySelectorAll('.item')[0],
            document.body.parentNode === document.documentElement,
+           document.getElementById('para').parentElement === document.getElementById('app'),
+           document.body.parentElement === document.documentElement,
+           document.documentElement.parentElement,
+           document.getElementById('para').firstChild.parentElement === document.getElementById('para'),
          ].join(',');",
     );
-    assert_eq!(read_str(&mut tab, "__r"), "true,true,true,true,true");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        // `documentElement.parentElement` is `null` (its parent is
+        // the Document); `join` renders it as an empty slot.
+        "true,true,true,true,true,true,true,,true"
+    );
 }
 
 #[test]
@@ -3790,6 +3875,42 @@ fn animation_pause_play_finish_cancel() {
         ops,
         vec![WaapiOp::Pause, WaapiOp::Play, WaapiOp::Finish, WaapiOp::Cancel]
     );
+}
+
+#[test]
+fn record126_animation_current_time_setter_seeks() {
+    // Record 126: `animation.currentTime = t` seeks (the WPT
+    // interpolation harness samples midpoints this way); the old
+    // getter-only accessor threw "no setter for property".
+    let (mut tab, _log) = anim_tab();
+    run(
+        &mut tab,
+        "window.__a = document.getElementById('app').animate([{opacity: '0'}, {opacity: '1'}], 100000);",
+    );
+    run(&mut tab, "window.__a.pause();");
+    run(&mut tab, "window.__a.currentTime = 50000;");
+    let t = read_num(&mut tab, "window.__a.currentTime");
+    assert!(
+        (t - 50000.0).abs() < 50.0,
+        "seek to 50000 read back {t}"
+    );
+    assert_eq!(read_str(&mut tab, "window.__a.playState"), "paused");
+    // Seeking past the end finishes the animation.
+    run(&mut tab, "window.__a.currentTime = 200000;");
+    assert_eq!(read_str(&mut tab, "window.__a.playState"), "finished");
+    assert!(
+        (read_num(&mut tab, "window.__a.currentTime") - 100000.0).abs() < 50.0
+    );
+    // `null` clears the start time: the animation becomes idle.
+    run(&mut tab, "window.__a.currentTime = null;");
+    assert_eq!(read_str(&mut tab, "window.__a.playState"), "idle");
+    assert!(read_bool(&mut tab, "window.__a.currentTime === null"));
+    // NaN and `undefined` are no-ops, not throws.
+    run(
+        &mut tab,
+        "window.__a.currentTime = NaN; window.__a.currentTime = undefined;",
+    );
+    assert_eq!(read_str(&mut tab, "window.__a.playState"), "idle");
 }
 
 #[test]

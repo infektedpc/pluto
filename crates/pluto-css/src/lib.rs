@@ -2559,7 +2559,129 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "animation-play-state",
     "inset",
     "content",
+    // Record 126: the properties `set_property_from` (the
+    // cascade's inventory, in pluto-layout) handles but this list
+    // lacked — border longhands/logicals, margin/padding/inset
+    // logicals, grid placement, and the rest. `@supports` and
+    // `CSS.supports` read this list, so a stale entry here made
+    // them answer `false` for properties the engine applies.
+    "align-self",
+    "aspect-ratio",
+    "border-block-end",
+    "border-block-end-color",
+    "border-block-end-style",
+    "border-block-end-width",
+    "border-block-start",
+    "border-block-start-color",
+    "border-block-start-style",
+    "border-block-start-width",
+    "border-bottom",
+    "border-bottom-color",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
+    "border-bottom-style",
+    "border-bottom-width",
+    "border-color",
+    "border-end-end-radius",
+    "border-end-start-radius",
+    "border-inline-end",
+    "border-inline-end-color",
+    "border-inline-end-style",
+    "border-inline-end-width",
+    "border-inline-start",
+    "border-inline-start-color",
+    "border-inline-start-style",
+    "border-inline-start-width",
+    "border-left",
+    "border-left-color",
+    "border-left-style",
+    "border-left-width",
+    "border-right",
+    "border-right-color",
+    "border-right-style",
+    "border-right-width",
+    "border-start-end-radius",
+    "border-start-start-radius",
+    "border-style",
+    "border-top",
+    "border-top-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-top-style",
+    "border-top-width",
+    "border-width",
+    "column-rule-color",
+    "column-rule-style",
+    "column-rule-width",
+    "direction",
+    "grid-auto-columns",
+    "grid-auto-rows",
+    "grid-column-end",
+    "grid-column-start",
+    "grid-row-end",
+    "grid-row-start",
+    "grid-template-areas",
+    "inset-block",
+    "inset-block-end",
+    "inset-block-start",
+    "inset-inline",
+    "inset-inline-end",
+    "inset-inline-start",
+    "justify-items",
+    "justify-self",
+    "letter-spacing",
+    "margin-block",
+    "margin-block-end",
+    "margin-block-start",
+    "margin-inline",
+    "margin-inline-end",
+    "margin-inline-start",
+    "order",
+    "overflow-wrap",
+    "padding-block",
+    "padding-block-end",
+    "padding-block-start",
+    "padding-inline",
+    "padding-inline-end",
+    "padding-inline-start",
+    "pointer-events",
+    "stop-color",
+    "stroke",
+    "stroke-width",
+    "table-caption",
+    "table-column-group",
+    "table-footer-group",
+    "table-header-group",
+    "table-row-group",
+    "text-indent",
+    "text-transform",
+    "word-spacing",
+    "word-wrap",
 ];
+
+/// `CSS.supports(property, value)` — the two-argument form
+/// (record 126). True iff the property is one the engine knows
+/// AND the value parses to a typed value (not `Raw`). This is the
+/// declaration branch of `eval_supports`, which is what `@supports
+/// (prop: value)` uses — the two entry points now agree.
+pub fn supports_declaration(property: &str, value: &str) -> bool {
+    let prop = property.trim().to_ascii_lowercase();
+    let value = value.trim();
+    if prop.is_empty() || value.is_empty() {
+        return false;
+    }
+    if !KNOWN_PROPERTIES.contains(&prop.as_str()) {
+        return false;
+    }
+    !matches!(parse_value(value), Value::Raw(_))
+}
+
+/// `CSS.supports(condition)` — the one-argument form (record 126).
+/// Evaluates the condition the way `@supports` does; a condition
+/// that is unparseable or unknown is unsupported (`false`).
+pub fn supports_condition(condition: &str) -> bool {
+    eval_supports(condition).unwrap_or(false)
+}
 
 fn eval_supports(text: &str) -> Option<bool> {
     let text = text.trim();
@@ -9212,6 +9334,33 @@ mod tests {
             sheet.rules[0].supports,
             Some("(display: grid)".to_string())
         );
+    }
+
+    #[test]
+    fn record126_supports_declaration_and_condition() {
+        // Record 126: the `CSS.supports()` entry points, sharing
+        // the `@supports` evaluator.
+        assert!(supports_declaration("display", "grid"));
+        assert!(supports_declaration("border-left-style", "dotted"));
+        assert!(supports_declaration("border-left-style", "initial"));
+        assert!(supports_declaration("color", "revert-rule"));
+        assert!(supports_declaration("margin-inline-start", "10px"));
+        // `grid-template-areas` takes quoted strings, which
+        // `parse_value` leaves `Raw` — so only the `none` keyword
+        // reads as supported here (a known `supports()` gap for
+        // string-valued properties, not a cascade gap).
+        assert!(supports_declaration("grid-template-areas", "none"));
+        assert!(!supports_declaration("grid-template-areas", "\"a b\""));
+        assert!(!supports_declaration("foo", "bar"));
+        assert!(!supports_declaration("display", ""));
+        assert!(!supports_declaration("", "grid"));
+        assert!(!supports_declaration("display", "not-a-display-value!!!"));
+        assert!(supports_condition("(display: grid)"));
+        assert!(supports_condition("(display: grid) and (color: red)"));
+        assert!(!supports_condition("(foo: bar)"));
+        assert!(!supports_condition("selector(.foo)"));
+        assert!(!supports_condition(""));
+        assert!(!supports_condition("(display:"));
     }
 
     #[test]

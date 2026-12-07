@@ -1,0 +1,21 @@
+[package]
+name = "pluto-wpt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pluto's Web Platform Tests runner (M10 Rec 13)"
+
+[lib]
+name = "pluto_wpt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pluto-wpt"
+path = "src/main.rs"
+
+[dependencies]
+pluto-browser = { path = "../pluto-browser" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true

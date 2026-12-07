@@ -12,6 +12,7 @@ members = [
     "crates/pluto-media",
     "crates/pluto-cli-core",
     "crates/pluto-cli",
+    "crates/pluto-wpt",
 ]
 
 [workspace.package]

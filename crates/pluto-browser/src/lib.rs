@@ -5,6 +5,10 @@ mod bookmarks;
 /// so integration tests can drive a real broker against a
 /// no-socket renderer child.
 pub mod broker;
+/// Headless tab driver (record 126, M10 Rec 13): the public way to
+/// drive one renderer worker without the GUI shell, for the
+/// `pluto-wpt` runner.
+pub mod headless;
 /// The browser command line (Stage 21, M9 stage 6): the Unix
 /// socket listener the external `pluto` binary talks to, and the
 /// one shared execution handler the in-app terminal and the
@@ -40,8 +44,10 @@ mod viewport;
 /// helper holds this lock from its `set_var` until its
 /// `restore_home` restores the old value.
 /// Poisoning is tolerated: a test that panics mid-span must not
-/// take the rest of the suite down with it.
-#[cfg(test)]
+/// take the rest of the suite down with it. The headless tab
+/// (`headless.rs`, record 126) holds the same lock for its whole
+/// lifetime — it is a HOME-mutating consumer too, and it must
+/// serialize against the tests, so the lock is unconditional.
 pub(crate) static TEST_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use bookmarks::{

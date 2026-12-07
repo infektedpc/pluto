@@ -69,12 +69,28 @@ pub fn install_events<'js>(
          Event.prototype.stopImmediatePropagation = function () { \
            this.cancelBubble = true; this.__pluto_stop_immediate = true; \
          }; \
+         Event.prototype.initEvent = function (type, bubbles, cancelable) { \
+           this.type = String(type); \
+           this.bubbles = !!bubbles; \
+           this.cancelable = !!cancelable; \
+           this.target = null; this.currentTarget = null; this.eventPhase = 0; \
+           this.defaultPrevented = false; \
+         }; \
+         Event.prototype.initUIEvent = function (type, bubbles, cancelable, view, detail) { \
+           this.initEvent(type, bubbles, cancelable); \
+           this.view = (view === undefined) ? null : view; \
+           this.detail = (detail === undefined) ? 0 : Number(detail); \
+         }; \
          globalThis.CustomEvent = function CustomEvent(type, eventInit) { \
            Event.call(this, type, eventInit); \
            this.detail = (eventInit && 'detail' in eventInit) ? eventInit.detail : null; \
          }; \
          CustomEvent.prototype = Object.create(Event.prototype); \
          CustomEvent.prototype.constructor = CustomEvent; \
+         CustomEvent.prototype.initCustomEvent = function (type, bubbles, cancelable, detail) { \
+           this.initEvent(type, bubbles, cancelable); \
+           this.detail = (detail === undefined) ? null : detail; \
+         }; \
          globalThis.KeyboardEvent = function KeyboardEvent(type, eventInit) { \
            Event.call(this, type, eventInit); \
            this.key = (eventInit && 'key' in eventInit) ? String(eventInit.key) : ''; \
@@ -92,6 +108,14 @@ pub fn install_events<'js>(
          }; \
          MouseEvent.prototype = Object.create(Event.prototype); \
          MouseEvent.prototype.constructor = MouseEvent; \
+         MouseEvent.prototype.initMouseEvent = function (type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) { \
+           this.initUIEvent(type, bubbles, cancelable, view, detail); \
+           this.screenX = Number(screenX) || 0; this.screenY = Number(screenY) || 0; \
+           this.clientX = Number(clientX) || 0; this.clientY = Number(clientY) || 0; \
+           this.ctrlKey = !!ctrlKey; this.altKey = !!altKey; this.shiftKey = !!shiftKey; this.metaKey = !!metaKey; \
+           this.button = Number(button) || 0; \
+           this.relatedTarget = (relatedTarget === undefined) ? null : relatedTarget; \
+         }; \
          globalThis.InputEvent = function InputEvent(type, eventInit) { \
            Event.call(this, type, eventInit); \
            this.data = (eventInit && 'data' in eventInit) ? eventInit.data : null; \
@@ -1064,6 +1088,19 @@ fn remove_listener_record<'js>(
         }
         map_set_str(ctx, &map, &key, Value::from(out))?;
     }
+    Ok(())
+}
+
+/// Dispatch a `load` event to the window (record 126, M10 Rec 13):
+/// a plain non-bubbling, non-cancelable `Event('load')`, like the
+/// storage/popstate window events. Fired by the script host when
+/// the parse finishes (see `ScriptHooks::finish_page`).
+pub fn dispatch_window_load_event<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<BindingState>>,
+) -> rquickjs::Result<()> {
+    let event: Object = ctx.eval("new Event('load', { bubbles: false, cancelable: false })")?;
+    dispatch_to_target(ctx, state, WINDOW_TARGET_ID, &event, "load")?;
     Ok(())
 }
 
