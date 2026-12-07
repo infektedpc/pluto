@@ -1891,6 +1891,16 @@ fn install_globals_in<'js>(
     )
     .map_err(|e| format!("install queueMicrotask: {e}"))?;
 
+    // `garbageCollect` (record 129): the WPT test-only hook
+    // (testharness.js calls it in the HTMLCollection
+    // detached-root-gc file). QuickJS exposes no GC trigger to
+    // script, so this is a no-op.
+    let gc_fn = Function::new(ctx.clone(), move || {})
+        .map_err(|e| format!("install garbageCollect: {e}"))?;
+    globals
+        .set("garbageCollect", gc_fn)
+        .map_err(|e| format!("install garbageCollect: {e}"))?;
+
     // setTimeout / setInterval share one timer pool and one id space.
     // The delay is `Opt<Coerced<f64>>`, NOT a bare `f64`: the IDL
     // types are `optional long`, so `setTimeout(fn, null)` is a

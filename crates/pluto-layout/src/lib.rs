@@ -436,6 +436,107 @@ pub enum Visibility {
     Collapse,
 }
 
+/// `empty-cells` (initial `show`, INHERITED — deliberately NOT
+/// reset in `reset_non_inherited`): whether the borders and
+/// background of empty table cells are drawn. Record 129 — the
+/// WPT interpolation harness gates on `CSS.supports` for it, and
+/// the cascade carries it so `getComputedStyle` reports it. The
+/// table painter does not draw cell backgrounds yet, so the value
+/// is carried, not rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyCells {
+    Show,
+    Hide,
+}
+
+/// `isolation` (initial `auto`, NOT inherited — reset in
+/// `reset_non_inherited`): `isolate` makes the element create a
+/// new stacking context. Record 129 — same WPT gate as
+/// `empty-cells`. Stacking itself is unchanged (the painter
+/// already isolates replaced elements); the value is carried so
+/// `getComputedStyle` and `CSS.supports` agree with the cascade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Isolation {
+    Auto,
+    Isolate,
+}
+
+/// A Compositing Level 1 `<blend-mode>` keyword (record 129):
+/// `mix-blend-mode` takes one, `background-blend-mode` takes a
+/// comma-separated list. `plus-lighter` is `mix-blend-mode`-only;
+/// the `background-blend-mode` parser rejects it. Painting does
+/// not blend yet — the values are carried so `getComputedStyle`,
+/// `CSS.supports`, and the style object agree with the cascade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    PlusLighter,
+}
+
+impl BlendMode {
+    /// Parse one (lowercase) keyword; `None` for anything else.
+    pub fn parse(k: &str) -> Option<Self> {
+        Some(match k {
+            "normal" => BlendMode::Normal,
+            "multiply" => BlendMode::Multiply,
+            "screen" => BlendMode::Screen,
+            "overlay" => BlendMode::Overlay,
+            "darken" => BlendMode::Darken,
+            "lighten" => BlendMode::Lighten,
+            "color-dodge" => BlendMode::ColorDodge,
+            "color-burn" => BlendMode::ColorBurn,
+            "hard-light" => BlendMode::HardLight,
+            "soft-light" => BlendMode::SoftLight,
+            "difference" => BlendMode::Difference,
+            "exclusion" => BlendMode::Exclusion,
+            "hue" => BlendMode::Hue,
+            "saturation" => BlendMode::Saturation,
+            "color" => BlendMode::Color,
+            "luminosity" => BlendMode::Luminosity,
+            "plus-lighter" => BlendMode::PlusLighter,
+            _ => return None,
+        })
+    }
+
+    /// Serialize back to the CSS keyword.
+    pub fn css_str(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "normal",
+            BlendMode::Multiply => "multiply",
+            BlendMode::Screen => "screen",
+            BlendMode::Overlay => "overlay",
+            BlendMode::Darken => "darken",
+            BlendMode::Lighten => "lighten",
+            BlendMode::ColorDodge => "color-dodge",
+            BlendMode::ColorBurn => "color-burn",
+            BlendMode::HardLight => "hard-light",
+            BlendMode::SoftLight => "soft-light",
+            BlendMode::Difference => "difference",
+            BlendMode::Exclusion => "exclusion",
+            BlendMode::Hue => "hue",
+            BlendMode::Saturation => "saturation",
+            BlendMode::Color => "color",
+            BlendMode::Luminosity => "luminosity",
+            BlendMode::PlusLighter => "plus-lighter",
+        }
+    }
+}
+
 /// `text-overflow` (initial `clip`, not inherited): what a block
 /// container does with inline content that overflows it when the
 /// overflow is not visible — `clip` cuts it, `ellipsis` truncates
@@ -750,6 +851,20 @@ pub struct ComputedStyle {
     /// with `visible` paints again) but keep the layout space.
     /// Record 99.
     pub visibility: Visibility,
+    /// `empty-cells` (initial `show`, INHERITED — deliberately NOT
+    /// reset in `reset_non_inherited`). Record 129.
+    pub empty_cells: EmptyCells,
+    /// `isolation` (initial `auto`, NOT inherited — reset in
+    /// `reset_non_inherited`). Record 129.
+    pub isolation: Isolation,
+    /// `background-blend-mode` (initial `normal`, NOT inherited):
+    /// the blend mode per background layer, as specified — the
+    /// computed value is NOT truncated to the image count.
+    /// Record 129.
+    pub background_blend_mode: Vec<BlendMode>,
+    /// `mix-blend-mode` (initial `normal`, NOT inherited).
+    /// Record 129.
+    pub mix_blend_mode: BlendMode,
     /// `text-overflow` (initial `clip`, not inherited — reset in
     /// `reset_non_inherited`). Record 99.
     pub text_overflow: TextOverflow,
@@ -985,6 +1100,10 @@ impl ComputedStyle {
             word_spacing: 0.0,
             text_transform: TextTransform::None,
             visibility: Visibility::Visible,
+            empty_cells: EmptyCells::Show,
+            isolation: Isolation::Auto,
+            background_blend_mode: vec![BlendMode::Normal],
+            mix_blend_mode: BlendMode::Normal,
             text_overflow: TextOverflow::Clip,
             vertical_align: VerticalAlign::Baseline,
             overflow_wrap: OverflowWrap::Normal,
@@ -1267,6 +1386,39 @@ impl ComputedStyle {
             }
             .to_string(),
         );
+        // Record 129: `empty-cells` / `isolation` in the
+        // computed-style readout, so `getComputedStyle` reports
+        // what the cascade produced.
+        add(
+            "empty-cells",
+            match self.empty_cells {
+                EmptyCells::Show => "show",
+                EmptyCells::Hide => "hide",
+            }
+            .to_string(),
+        );
+        add(
+            "isolation",
+            match self.isolation {
+                Isolation::Auto => "auto",
+                Isolation::Isolate => "isolate",
+            }
+            .to_string(),
+        );
+        // Record 129: both blend modes, always emitted (like
+        // `isolation` above) so `"background-blend-mode" in
+        // getComputedStyle(el)` holds and the initial value reads
+        // back as `normal`. The list serializes as specified —
+        // it is NOT truncated to the image count.
+        add(
+            "background-blend-mode",
+            self.background_blend_mode
+                .iter()
+                .map(|m| m.css_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        add("mix-blend-mode", self.mix_blend_mode.css_str().to_string());
         add(
             "text-overflow",
             match self.text_overflow {
@@ -1628,29 +1780,30 @@ impl ComputedStyle {
         if let Some(area) = &self.grid_area {
             add("grid-area", area.clone());
         }
-        if self.float != Float::None {
-            add(
-                "float",
-                match self.float {
-                    Float::Left => "left",
-                    Float::Right => "right",
-                    Float::None => "none",
-                }
-                .to_string(),
-            );
-        }
-        if self.clear != Clear::None {
-            add(
-                "clear",
-                match self.clear {
-                    Clear::Left => "left",
-                    Clear::Right => "right",
-                    Clear::Both => "both",
-                    Clear::None => "none",
-                }
-                .to_string(),
-            );
-        }
+        // Record 129: `float` / `clear` are emitted unconditionally
+        // (they used to be skipped at the initial `none`) — the
+        // WPT inheritance harness asserts `"float" in
+        // getComputedStyle(target)` and reads the initial value
+        // back, and both fail when the pair is absent.
+        add(
+            "float",
+            match self.float {
+                Float::Left => "left",
+                Float::Right => "right",
+                Float::None => "none",
+            }
+            .to_string(),
+        );
+        add(
+            "clear",
+            match self.clear {
+                Clear::Left => "left",
+                Clear::Right => "right",
+                Clear::Both => "both",
+                Clear::None => "none",
+            }
+            .to_string(),
+        );
         if let Some(a) = self.align_self {
             add("align-self", align_items_keyword_str(a));
         }
@@ -5056,7 +5209,12 @@ impl LayoutTree {
     /// The outcome of a detailed hit-test: which DOM node the
     /// point hits, and whether the hit came from a text glyph
     /// rather than a box.
-    fn hit_test_detail(&self, x: f32, y: f32) -> Option<HitDetail> {
+    /// All hit-test candidates at the point, topmost-first
+    /// (reverse paint order), each resolved to a `DomId` — the
+    /// same walk `hit_test_detail` uses, minus the winner rule.
+    /// `hit_test_all` (record 129) and `hit_test_detail` share
+    /// it so the two can never disagree about what is hittable.
+    fn hit_candidates(&self, x: f32, y: f32) -> Vec<(DomId, bool, DomId)> {
         let transforms = self.page_transforms();
         let order = self.paint_order();
         // M6 Phase 3 (Rec 1): the point arrives in page
@@ -5076,7 +5234,7 @@ impl LayoutTree {
         // owner is inline content inside that block — so a glyph
         // candidate displaces the parent block (or any ancestor
         // of it) even when the block was visited first.
-        let mut best: Option<HitDetail> = None;
+        let mut out = Vec::new();
         for &i in order.iter().rev() {
             let b = &self.boxes[i];
             let (px, py) = if b.is_viewport_fixed { (vx, vy) } else { (x, y) };
@@ -5132,6 +5290,14 @@ impl LayoutTree {
                     (owner.unwrap_or(parent), true, parent)
                 }
             };
+            out.push((cand_dom, from_glyph, anchor));
+        }
+        out
+    }
+
+    fn hit_test_detail(&self, x: f32, y: f32) -> Option<HitDetail> {
+        let mut best: Option<HitDetail> = None;
+        for (cand_dom, from_glyph, anchor) in self.hit_candidates(x, y) {
             match best {
                 None => {
                     best = Some(HitDetail {
@@ -5163,6 +5329,20 @@ impl LayoutTree {
             }
         }
         best
+    }
+
+    /// Every element at the point, topmost-first (record 129):
+    /// the `document.elementsFromPoint` list. Candidates are
+    /// deduplicated preserving order (a text leaf and its parent
+    /// box resolve to the same element).
+    pub fn hit_test_all(&self, x: f32, y: f32) -> Vec<DomId> {
+        let mut out: Vec<DomId> = Vec::new();
+        for (dom, _, _) in self.hit_candidates(x, y) {
+            if !out.contains(&dom) {
+                out.push(dom);
+            }
+        }
+        out
     }
 
     /// Resolve a point inside an anonymous text leaf to the glyph
@@ -11371,6 +11551,13 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     style.clip_path = None;
     style.object_fit = ObjectFit::Fill;
     style.text_overflow = TextOverflow::Clip;
+    // Record 129: `isolation` is NOT inherited per CSS, so it
+    // resets here. `empty-cells` IS inherited — it is deliberately
+    // absent, like `visibility` above.
+    style.isolation = Isolation::Auto;
+    // Record 129: both blend modes are NOT inherited either.
+    style.background_blend_mode = vec![BlendMode::Normal];
+    style.mix_blend_mode = BlendMode::Normal;
     style.object_position = (BackgroundPosition::Center, BackgroundPosition::Center);
     style.box_shadow = Vec::new();
     style.flex_direction = FlexDirection::Row;
@@ -12663,6 +12850,8 @@ fn is_inherited_property(property: &str) -> bool {
             | "text-align" | "white-space" | "direction" | "text-indent" | "letter-spacing"
             | "word-spacing" | "text-transform" | "visibility" | "list-style-type"
             | "pointer-events" | "overflow-wrap" | "word-wrap" | "border-collapse" | "cursor"
+            // Record 129: `empty-cells` is inherited per CSS.
+            | "empty-cells"
     )
 }
 
@@ -12796,6 +12985,15 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "white-space" => style.white_space = source.white_space,
         "vertical-align" => style.vertical_align = source.vertical_align,
         "visibility" => style.visibility = source.visibility,
+        // Record 129: `empty-cells` / `isolation` for the CSS-wide
+        // keywords (`inherit` / `initial` / `unset` via
+        // `apply_css_wide`).
+        "empty-cells" => style.empty_cells = source.empty_cells,
+        "isolation" => style.isolation = source.isolation,
+        "background-blend-mode" => {
+            style.background_blend_mode = source.background_blend_mode.clone()
+        }
+        "mix-blend-mode" => style.mix_blend_mode = source.mix_blend_mode,
         "text-overflow" => style.text_overflow = source.text_overflow,
         "overflow-wrap" | "word-wrap" => style.overflow_wrap = source.overflow_wrap,
         "list-style-type" => style.list_style_type = source.list_style_type,
@@ -13723,6 +13921,57 @@ fn apply_decl(
                     "collapse" => Visibility::Collapse,
                     _ => Visibility::Visible,
                 };
+            }
+        }
+        // Record 129: `empty-cells` (initial `show`, inherited)
+        // and `isolation` (initial `auto`, not inherited). An
+        // unrecognised keyword falls back to the initial value,
+        // the same shape as the `visibility` arm above.
+        "empty-cells" => {
+            if let Value::Keyword(k) = value {
+                style.empty_cells = match k.as_str() {
+                    "hide" => EmptyCells::Hide,
+                    _ => EmptyCells::Show,
+                };
+            }
+        }
+        "isolation" => {
+            if let Value::Keyword(k) = value {
+                style.isolation = match k.as_str() {
+                    "isolate" => Isolation::Isolate,
+                    _ => Isolation::Auto,
+                };
+            }
+        }
+        // Record 129: the blend modes. `mix-blend-mode` takes a
+        // single keyword; `background-blend-mode` takes a
+        // comma-separated list — a single mode arrives as
+        // `Keyword`, the list as `Raw` (the generic parser has
+        // no list form), so both are read as text. An invalid
+        // value leaves the current value alone (the declaration
+        // is dropped, per CSS). `plus-lighter` is mix-only.
+        "background-blend-mode" => {
+            let text = match value {
+                Value::Keyword(k) => k.as_str(),
+                Value::Raw(r) => r.as_str(),
+                _ => "",
+            };
+            let modes: Option<Vec<BlendMode>> = text
+                .split(',')
+                .map(|part| BlendMode::parse(part.trim().to_ascii_lowercase().as_str()))
+                .collect();
+            if let Some(modes) = modes
+                && !modes.is_empty()
+                && !modes.contains(&BlendMode::PlusLighter)
+            {
+                style.background_blend_mode = modes;
+            }
+        }
+        "mix-blend-mode" => {
+            if let Value::Keyword(k) = value
+                && let Some(mode) = BlendMode::parse(k.as_str())
+            {
+                style.mix_blend_mode = mode;
             }
         }
         // Record 99: `text-overflow` — the two-value form
@@ -17272,6 +17521,160 @@ mod tests {
         );
     }
 
+    #[test]
+    fn record129_empty_cells_and_isolation_cascade() {
+        // Record 129: `empty-cells` (inherited, initial `show`)
+        // and `isolation` (not inherited, initial `auto`) flow
+        // through the cascade into `to_pairs`, so `CSS.supports`
+        // and `getComputedStyle` agree with the engine. `initial`
+        // resets, `inherit` takes the parent, and a child does not
+        // inherit `isolation` from its parent.
+        let dom = parse_html(
+            "<html><body><table><tr><td>cell</td></tr></table><div id=\"outer\"><span>inner</span></div></body></html>",
+        );
+        let styles = styles_for(
+            "<html><body><table><tr><td>cell</td></tr></table><div id=\"outer\"><span>inner</span></div></body></html>",
+            "table { empty-cells: hide; } td { empty-cells: initial; } #outer { isolation: isolate; empty-cells: hide; }",
+            (1024.0, 768.0),
+        );
+        let style_of = |tag: &str| {
+            let id = dom
+                .all_node_ids()
+                .into_iter()
+                .find(|&id| dom.tag(id) == Some(tag))
+                .unwrap_or_else(|| panic!("{tag} exists"));
+            styles.get(&id).expect("style exists").clone()
+        };
+        let table_pairs: HashMap<String, String> =
+            style_of("table").to_pairs().into_iter().collect();
+        assert_eq!(
+            table_pairs.get("empty-cells").map(String::as_str),
+            Some("hide"),
+            "table carries empty-cells: hide"
+        );
+        assert_eq!(
+            table_pairs.get("isolation").map(String::as_str),
+            Some("auto"),
+            "isolation initial is auto"
+        );
+        let td_pairs: HashMap<String, String> =
+            style_of("td").to_pairs().into_iter().collect();
+        assert_eq!(
+            td_pairs.get("empty-cells").map(String::as_str),
+            Some("show"),
+            "empty-cells: initial resets to show"
+        );
+        let outer_pairs: HashMap<String, String> =
+            style_of("div").to_pairs().into_iter().collect();
+        assert_eq!(
+            outer_pairs.get("isolation").map(String::as_str),
+            Some("isolate"),
+            "isolation: isolate applies"
+        );
+        assert_eq!(
+            outer_pairs.get("empty-cells").map(String::as_str),
+            Some("hide"),
+            "empty-cells: hide applies"
+        );
+        let span_pairs: HashMap<String, String> =
+            style_of("span").to_pairs().into_iter().collect();
+        assert_eq!(
+            span_pairs.get("empty-cells").map(String::as_str),
+            Some("hide"),
+            "empty-cells inherits from the parent"
+        );
+        assert_eq!(
+            span_pairs.get("isolation").map(String::as_str),
+            Some("auto"),
+            "isolation does not inherit"
+        );
+    }
+
+    #[test]
+    fn record129_blend_modes_cascade() {
+        // Record 129: both blend modes flow through the cascade
+        // into `to_pairs` (always emitted, initial `normal`), the
+        // list form round-trips as specified, an invalid value
+        // leaves the current value alone, `plus-lighter` is
+        // mix-only, and neither property inherits.
+        let styles = styles_for(
+            "<html><body><div id=\"outer\"><span>inner</span></div><div id=\"bad\"></div></body></html>",
+            "#outer { background-blend-mode: normal, luminosity; mix-blend-mode: overlay; } \
+             #bad { background-blend-mode: plus-lighter; mix-blend-mode: normal, luminosity; }",
+            (1024.0, 768.0),
+        );
+        let dom = parse_html(
+            "<html><body><div id=\"outer\"><span>inner</span></div><div id=\"bad\"></div></body></html>",
+        );
+        let pairs_of = |id: &str| {
+            let node = dom
+                .all_node_ids()
+                .into_iter()
+                .find(|&n| {
+                    dom.get(n)
+                        .and_then(|node| node.attr("id"))
+                        .is_some_and(|v| v == id)
+                })
+                .unwrap_or_else(|| panic!("{id} exists"));
+            styles.get(&node).expect("style exists").to_pairs()
+                .into_iter()
+                .collect::<HashMap<String, String>>()
+        };
+        let outer = pairs_of("outer");
+        assert_eq!(
+            outer.get("background-blend-mode").map(String::as_str),
+            Some("normal, luminosity"),
+            "background-blend-mode list round-trips"
+        );
+        assert_eq!(
+            outer.get("mix-blend-mode").map(String::as_str),
+            Some("overlay"),
+            "mix-blend-mode applies"
+        );
+        let bad = pairs_of("bad");
+        assert_eq!(
+            bad.get("background-blend-mode").map(String::as_str),
+            Some("normal"),
+            "plus-lighter is rejected for background-blend-mode"
+        );
+        assert_eq!(
+            bad.get("mix-blend-mode").map(String::as_str),
+            Some("normal"),
+            "a list is rejected for mix-blend-mode"
+        );
+        // The span inherits neither blend mode from #outer.
+        let span = {
+            let node = dom
+                .all_node_ids()
+                .into_iter()
+                .find(|&n| dom.tag(n) == Some("span"))
+                .expect("span exists");
+            styles.get(&node).expect("style exists").to_pairs()
+                .into_iter()
+                .collect::<HashMap<String, String>>()
+        };
+        assert_eq!(
+            span.get("background-blend-mode").map(String::as_str),
+            Some("normal"),
+            "background-blend-mode does not inherit"
+        );
+        assert_eq!(
+            span.get("mix-blend-mode").map(String::as_str),
+            Some("normal"),
+            "mix-blend-mode does not inherit"
+        );
+        assert_eq!(
+            span.get("float").map(String::as_str),
+            Some("none"),
+            "float is always emitted, initial none"
+        );
+        assert_eq!(
+            span.get("clear").map(String::as_str),
+            Some("none"),
+            "clear is always emitted, initial none"
+        );
+    }
+
     /// Real-bytes probe (record 97): parse Facebook's actual
     /// `fb-main.css` (1.4 MB, `$PLUTO_RECORD92_DIR`) and show
     /// the new longhands arrive as typed values — before this
@@ -19940,6 +20343,47 @@ mod tests {
         );
         let tree2 = LayoutTree::build(&dom, &sheet2, 800.0, 600.0, Theme::Light).expect("layout builds");
         assert_eq!(tree2.hit_test(100.0, 50.0), Some(veil));
+    }
+
+    #[test]
+    fn record129_hit_test_all_returns_topmost_first_without_duplicates() {
+        // Record 129 (`document.elementsFromPoint`): the same
+        // point that hit-tests to the button must list the button
+        // first, then its ancestors, topmost-first — and the
+        // `pointer-events: none` veil must not appear at all.
+        let dom = parse_html(
+            r#"<div class="wrap"><button class="btn">Go</button><div class="veil"></div></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .wrap { position: relative; width: 200px; height: 100px; } \
+             .btn { position: absolute; left: 50px; top: 30px; width: 100px; height: 40px; } \
+             .veil { position: absolute; inset: 0; pointer-events: none; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let btn = find_by_class(&dom, root, "btn").unwrap();
+        let wrap = find_by_class(&dom, root, "wrap").unwrap();
+        let veil = find_by_class(&dom, root, "veil").unwrap();
+        let all = tree.hit_test_all(100.0, 50.0);
+        assert_eq!(all.first(), Some(&btn), "button is topmost");
+        assert!(!all.contains(&veil), "pointer-events:none veil is skipped");
+        assert!(all.contains(&wrap), "ancestor wrapper is in the list");
+        assert_eq!(
+            all.iter().position(|&d| d == btn),
+            Some(0),
+            "button comes before its ancestors"
+        );
+        assert!(
+            all.iter().position(|&d| d == wrap).unwrap()
+                > all.iter().position(|&d| d == btn).unwrap(),
+            "ancestor comes after the button"
+        );
+        assert_eq!(tree.hit_test_all(700.0, 500.0), Vec::<DomId>::new());
+        // No duplicates: every id appears once.
+        let mut dedup = all.clone();
+        dedup.sort_unstable();
+        dedup.dedup();
+        assert_eq!(dedup.len(), all.len(), "no duplicate entries");
     }
 
     #[test]

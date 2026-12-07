@@ -2474,6 +2474,11 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "box-sizing",
     "color",
     "background",
+    // Record 129: `background-blend-mode` / `mix-blend-mode` —
+    // Compositing Level 1 blend keywords; the cascade models
+    // both (see `ComputedStyle`), and `supports_declaration`
+    // validates their grammars below.
+    "background-blend-mode",
     "background-color",
     "background-image",
     "background-size",
@@ -2614,6 +2619,11 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "column-rule-style",
     "column-rule-width",
     "direction",
+    // Record 129: `empty-cells` / `isolation` — the WPT
+    // interpolation harness gates on `CSS.supports` for them, and
+    // the layout cascade models both (see `ComputedStyle`).
+    "empty-cells",
+    "isolation",
     "grid-auto-columns",
     "grid-auto-rows",
     "grid-column-end",
@@ -2636,6 +2646,9 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "margin-inline",
     "margin-inline-end",
     "margin-inline-start",
+    // Record 129: `mix-blend-mode` — see the
+    // `background-blend-mode` note above.
+    "mix-blend-mode",
     "order",
     "overflow-wrap",
     "padding-block",
@@ -2664,6 +2677,76 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
 /// AND the value parses to a typed value (not `Raw`). This is the
 /// declaration branch of `eval_supports`, which is what `@supports
 /// (prop: value)` uses — the two entry points now agree.
+/// Compositing Level 1 `<blend-mode>` keywords (record 129).
+/// `plus-lighter` is `mix-blend-mode`-only per the spec — it is
+/// not a valid `background-blend-mode` layer.
+pub const BLEND_MODE_KEYWORDS: &[&str] = &[
+    "normal",
+    "multiply",
+    "screen",
+    "overlay",
+    "darken",
+    "lighten",
+    "color-dodge",
+    "color-burn",
+    "hard-light",
+    "soft-light",
+    "difference",
+    "exclusion",
+    "hue",
+    "saturation",
+    "color",
+    "luminosity",
+];
+
+/// CSS-wide keywords, valid for every property.
+fn is_css_wide_keyword(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+    )
+}
+
+/// Grammar validation for the properties whose values
+/// `parse_value` cannot judge (record 129): `Some(valid)` when
+/// the property is grammar-checked, `None` to fall through to
+/// the generic `parse_value` gate. `parse_value` accepts any
+/// single keyword (so it cannot tell a valid blend mode from
+/// `foo`) and returns `Raw` for the comma-separated
+/// `background-blend-mode` list.
+///
+/// Public so the style Proxy (`pluto-js`) validates IDL
+/// attribute writes with the same grammar as `CSS.supports`.
+pub fn grammar_checked_value(prop: &str, value: &str) -> Option<bool> {
+    if is_css_wide_keyword(value) {
+        return Some(true);
+    }
+    let lower = value.to_ascii_lowercase();
+    match prop {
+        "background-blend-mode" => Some(
+            !lower.trim().is_empty()
+                && lower
+                    .split(',')
+                    .map(str::trim)
+                    .all(|part| BLEND_MODE_KEYWORDS.contains(&part)),
+        ),
+        "mix-blend-mode" => Some(
+            BLEND_MODE_KEYWORDS.contains(&lower.as_str()) || lower == "plus-lighter",
+        ),
+        "isolation" => Some(matches!(lower.as_str(), "auto" | "isolate")),
+        "empty-cells" => Some(matches!(lower.as_str(), "show" | "hide")),
+        "float" => Some(matches!(
+            lower.as_str(),
+            "none" | "left" | "right" | "inline-start" | "inline-end"
+        )),
+        "clear" => Some(matches!(
+            lower.as_str(),
+            "none" | "left" | "right" | "both" | "inline-start" | "inline-end"
+        )),
+        _ => None,
+    }
+}
+
 pub fn supports_declaration(property: &str, value: &str) -> bool {
     let prop = property.trim().to_ascii_lowercase();
     let value = value.trim();
@@ -2672,6 +2755,12 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     }
     if !KNOWN_PROPERTIES.contains(&prop.as_str()) {
         return false;
+    }
+    // Record 129: grammar-checked properties first (see
+    // `grammar_checked_value`) — the generic gate below would
+    // accept any single keyword and reject the blend-mode list.
+    if let Some(valid) = grammar_checked_value(&prop, value) {
+        return valid;
     }
     !matches!(parse_value(value), Value::Raw(_))
 }
@@ -2732,10 +2821,10 @@ fn eval_supports(text: &str) -> Option<bool> {
             if !KNOWN_PROPERTIES.contains(&prop.as_str()) {
                 return Some(false);
             }
-            return match parse_value(value) {
-                Value::Raw(_) => None,
-                _ => Some(true),
-            };
+            // Record 129: route through the same declaration
+            // gate as the two-argument form, so the blend-mode
+            // grammars are judged identically in both forms.
+            return Some(supports_declaration(&prop, value));
         }
         return None;
     }
@@ -9361,6 +9450,69 @@ mod tests {
         assert!(!supports_condition("selector(.foo)"));
         assert!(!supports_condition(""));
         assert!(!supports_condition("(display:"));
+    }
+
+    #[test]
+    fn record129_supports_empty_cells_and_isolation() {
+        // Record 129: the WPT interpolation harness gates on
+        // `CSS.supports` for these two properties (90 subtests in
+        // the record-126 run failed the gate alone). Both are real
+        // keywords the cascade models, so the declaration form and
+        // the condition form agree.
+        assert!(supports_declaration("empty-cells", "show"));
+        assert!(supports_declaration("empty-cells", "hide"));
+        assert!(supports_declaration("empty-cells", "initial"));
+        assert!(supports_declaration("isolation", "auto"));
+        assert!(supports_declaration("isolation", "isolate"));
+        assert!(supports_declaration("isolation", "initial"));
+        assert!(supports_condition("(empty-cells: hide)"));
+        assert!(supports_condition("(isolation: isolate)"));
+        assert!(!supports_condition("(empty-cells: bogus-value!!!)"));
+    }
+
+    #[test]
+    fn record129_supports_blend_modes() {
+        // Record 129: the compositing parsing/computed WPT files
+        // gate on `CSS.supports` for both blend properties. The
+        // grammar is checked, not just "is it a keyword": `auto`
+        // and space-separated lists are invalid, the comma list
+        // is valid only for `background-blend-mode`, and
+        // `plus-lighter` is `mix-blend-mode`-only.
+        assert!(supports_declaration("background-blend-mode", "normal"));
+        assert!(supports_declaration("background-blend-mode", "multiply"));
+        assert!(supports_declaration("background-blend-mode", "color-dodge"));
+        assert!(supports_declaration("background-blend-mode", "luminosity"));
+        assert!(supports_declaration(
+            "background-blend-mode",
+            "normal, luminosity"
+        ));
+        assert!(supports_declaration(
+            "background-blend-mode",
+            "screen, overlay, screen"
+        ));
+        assert!(!supports_declaration("background-blend-mode", "auto"));
+        assert!(!supports_declaration(
+            "background-blend-mode",
+            "normal luminosity"
+        ));
+        assert!(!supports_declaration(
+            "background-blend-mode",
+            "plus-lighter"
+        ));
+        assert!(!supports_declaration("background-blend-mode", "normal,"));
+        assert!(supports_declaration("mix-blend-mode", "normal"));
+        assert!(supports_declaration("mix-blend-mode", "plus-lighter"));
+        assert!(supports_declaration("mix-blend-mode", "initial"));
+        assert!(!supports_declaration("mix-blend-mode", "auto"));
+        assert!(!supports_declaration("mix-blend-mode", "normal luminosity"));
+        assert!(!supports_declaration("mix-blend-mode", "normal, luminosity"));
+        assert!(!supports_declaration("isolation", "none"));
+        assert!(!supports_declaration("isolation", "auto isolate"));
+        assert!(supports_declaration("float", "left"));
+        assert!(supports_declaration("clear", "both"));
+        assert!(!supports_declaration("float", "bogus"));
+        assert!(supports_condition("(background-blend-mode: normal, luminosity)"));
+        assert!(!supports_condition("(mix-blend-mode: auto)"));
     }
 
     #[test]

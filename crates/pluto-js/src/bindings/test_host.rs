@@ -1117,6 +1117,10 @@ impl DomHost for TestHost {
         Some(self.dom.create_comment(data))
     }
 
+    fn create_processing_instruction(&mut self, target: &str, data: &str) -> Option<DomKey> {
+        Some(self.dom.create_pi(target, data))
+    }
+
     fn append_child(&mut self, parent: DomKey, child: DomKey) -> Result<(), DomHostError> {
         if self.dom.get(parent).is_none() || self.dom.get(child).is_none() {
             return Err(DomHostError::StaleKey);

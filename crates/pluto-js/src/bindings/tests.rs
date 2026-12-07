@@ -740,6 +740,423 @@ fn style_css_text_and_properties() {
 }
 
 #[test]
+fn record129_style_idl_attributes() {
+    // Record 129: `CSSStyleDeclaration` IDL attributes — the
+    // WPT parsing/computed/inheritance helpers set and read
+    // styles through `style.camelCase` / `style['kebab-case']`,
+    // which used to set unread expandos (the host style never
+    // changed) instead of routing through `setProperty` /
+    // `getPropertyValue`.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const p = document.getElementById('para'); \
+         p.style.color = 'red'; \
+         p.style.backgroundColor = 'blue'; \
+         p.style['margin-top'] = '3px'; \
+         p.style.float = 'left'; \
+         globalThis.__r = [p.style.color, p.style.backgroundColor, p.style.getPropertyValue('background-color'), p.style.getPropertyValue('margin-top'), p.style.cssFloat, p.getAttribute('style')].join('|');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "red|blue|blue|3px|left|color: red; background-color: blue; margin-top: 3px; float: left;"
+    );
+}
+
+#[test]
+fn record129_style_invalid_values_rejected() {
+    // Record 129: setting an IDL attribute to a value outside
+    // the property's grammar is silently ignored (CSSOM) — the
+    // WPT `test_invalid_value` helper relies on it, and the
+    // invalid files pass only when the bad value never lands.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const p = document.getElementById('para'); \
+         p.style.isolation = 'none'; \
+         p.style.mixBlendMode = 'auto'; \
+         p.style.backgroundBlendMode = 'normal luminosity'; \
+         p.style.isolation = 'isolate'; \
+         globalThis.__r = [p.style.getPropertyValue('isolation'), p.style.getPropertyValue('mix-blend-mode'), p.style.getPropertyValue('background-blend-mode'), p.style.isolation].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "isolate|||isolate");
+}
+
+#[test]
+fn record129_event_subclass_constructors() {
+    // Record 129: the WPT `Event-subclasses-constructors` file
+    // (0/49 before): UIEvent / FocusEvent / MouseEvent /
+    // WheelEvent / KeyboardEvent / CompositionEvent / TouchEvent /
+    // GamepadEvent with exact prototype chains, exact dict
+    // values, `isTrusted === false`, and the UIEvent view
+    // TypeError.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         out.push(new Event('x').isTrusted === false); \
+         out.push(Event.NONE === 0 && Event.CAPTURING_PHASE === 1 && Event.AT_TARGET === 2 && Event.BUBBLING_PHASE === 3); \
+         out.push(new FocusEvent('focus', {relatedTarget: document}) instanceof UIEvent); \
+         out.push(new FocusEvent('focus') instanceof Event); \
+         out.push(new MouseEvent('click') instanceof UIEvent); \
+         out.push(new WheelEvent('wheel') instanceof MouseEvent); \
+         out.push(new KeyboardEvent('keydown') instanceof UIEvent); \
+         out.push(new CompositionEvent('compositionstart') instanceof UIEvent); \
+         out.push(new TouchEvent('touchstart') instanceof UIEvent); \
+         out.push(new GamepadEvent('gamepadconnected') instanceof Event); \
+         const m = new MouseEvent('click', {ctrlKey: true, shiftKey: true, altKey: true, metaKey: true, screenX: 40, screenY: 40, clientX: 40, clientY: 40, button: 40, buttons: 40, relatedTarget: document, view: window, detail: 7}); \
+         out.push(m.ctrlKey && m.shiftKey && m.altKey && m.metaKey && m.screenX === 40 && m.clientX === 40 && m.button === 40 && m.buttons === 40 && m.relatedTarget === document && m.view === window && m.detail === 7); \
+         out.push(m.getModifierState('Control') && m.getModifierState('Shift') && !m.getModifierState('AltGraph')); \
+         const k = new KeyboardEvent('keydown', {key: 'string', code: 'string', location: 7, repeat: true, isComposing: true, charCode: 7, keyCode: 7, which: 7, ctrlKey: true}); \
+         out.push(k.key === 'string' && k.code === 'string' && k.location === 7 && k.repeat && k.isComposing && k.charCode === 7 && k.keyCode === 7 && k.which === 7 && k.ctrlKey); \
+         const w = new WheelEvent('wheel', {deltaX: 3.1, deltaY: 3.1, deltaZ: 3.1, deltaMode: 40}); \
+         out.push(w.deltaX === 3.1 && w.deltaY === 3.1 && w.deltaZ === 3.1 && w.deltaMode === 40); \
+         out.push(new CompositionEvent('compositionstart', {data: 'foo'}).data === 'foo'); \
+         out.push(Array.isArray(new TouchEvent('touchstart').touches)); \
+         out.push(new GamepadEvent('gamepadconnected').gamepad === null); \
+         let threw = false; try { new UIEvent('x', {view: 7}); } catch (e) { threw = e instanceof TypeError; } \
+         out.push(threw); \
+         class Sub extends Event {}; out.push(new Sub('x') instanceof Event); \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record129_event_listener_options_capture_coercion() {
+    // Record 129: the WPT `EventListenerOptions-capture` file
+    // (0/4 before): options are parsed BEFORE the null-listener
+    // early return (the `capture` getter must run), and boolean
+    // options coerce with real ToBoolean (2.3 / "AAAA" truthy,
+    // 0 / "" / NaN falsy).
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         let saw = false; const opts = {}; Object.defineProperty(opts, 'capture', { get() { saw = true; return true; } }); \
+         document.body.addEventListener('x', null, opts); out.push(saw); \
+         const el = document.getElementById('btn'); \
+         let n = 0; el.addEventListener('y', () => n++, {capture: 2}); el.dispatchEvent(new Event('y')); out.push(n === 1); \
+         let m = 0; el.addEventListener('z', () => m++, {capture: 'AAAA'}); el.dispatchEvent(new Event('z')); out.push(m === 1); \
+         out.push(Event.CAPTURING_PHASE === 1 && Event.BUBBLING_PHASE === 3); \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record129_passive_by_default() {
+    // Record 129: the WPT `passive-by-default` file (57
+    // subtests): `wheel` is passive by default on the window
+    // (preventDefault is a no-op, dispatch returns true) but
+    // NOT on a div; an explicit `{passive: false}` overrides
+    // the default, and `{passive: undefined}` does not.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         const div = document.getElementById('app'); \
+         let winPrevented = false; \
+         window.addEventListener('wheel', (e) => { e.preventDefault(); winPrevented = e.defaultPrevented; }); \
+         out.push(window.dispatchEvent(new WheelEvent('wheel', {cancelable: true})) === true); \
+         out.push(winPrevented === false); \
+         let divPrevented = false; \
+         div.addEventListener('wheel', (e) => { e.preventDefault(); divPrevented = e.defaultPrevented; }); \
+         out.push(div.dispatchEvent(new WheelEvent('wheel', {cancelable: true})) === false); \
+         out.push(divPrevented === true); \
+         let win2 = false; \
+         window.addEventListener('touchmove', (e) => { e.preventDefault(); }, {passive: false}); \
+         out.push(window.dispatchEvent(new TouchEvent('touchmove', {cancelable: true})) === false); \
+         let _ = win2; \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record129_object_listeners_this_and_handle_event() {
+    // Record 129: the WPT `EventTarget-this-of-listener` file
+    // (0/6 before): function listeners run with `this` = the
+    // target; object listeners run their CURRENT `handleEvent`
+    // with `this` = the object; a function that merely HAS a
+    // `handleEvent` property still runs as a function.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         const el = document.getElementById('btn'); \
+         let fnThis = null; el.addEventListener('a', function () { fnThis = this; }); \
+         el.dispatchEvent(new Event('a')); out.push(fnThis === el); \
+         const obj = {}; let objThis = null, objEvent = null; \
+         el.addEventListener('b', obj); \
+         obj.handleEvent = function (e) { objThis = this; objEvent = e; }; \
+         el.dispatchEvent(new Event('b')); out.push(objThis === obj && objEvent.type === 'b'); \
+         let calledFn = false; const fnWithHandle = function () { calledFn = true; }; \
+         fnWithHandle.handleEvent = function () { calledFn = 'wrong'; }; \
+         el.addEventListener('c', fnWithHandle); el.dispatchEvent(new Event('c')); \
+         out.push(calledFn === true); \
+         const noHandle = {}; el.addEventListener('d', noHandle); \
+         el.dispatchEvent(new Event('d')); out.push(true); \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record129_window_event_and_src_element() {
+    // Record 129: the WPT `event-global` file (0/8 before):
+    // `window.event` exists (initially `undefined`), is the
+    // event during dispatch, restores the OUTER event through
+    // nested dispatch, and is `undefined` again afterwards;
+    // `srcElement` mirrors `target`.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         out.push('event' in window && window.event === undefined); \
+         const el = document.getElementById('btn'); \
+         let during = null, src = null, nestedDuring = null, afterNested = null; \
+         el.addEventListener('outer', (e) => { \
+           during = window.event; src = e.srcElement; \
+           el.dispatchEvent(new Event('inner')); \
+           afterNested = window.event; \
+         }); \
+         el.addEventListener('inner', () => { nestedDuring = window.event; }); \
+         el.dispatchEvent(new Event('outer')); \
+         out.push(during !== null && during.type === 'outer'); \
+         out.push(src === el); \
+         out.push(nestedDuring !== null && nestedDuring.type === 'inner'); \
+         out.push(afterNested !== null && afterNested.type === 'outer'); \
+         out.push(window.event === undefined); \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record129_create_processing_instruction_and_attribute() {
+    // Record 129: the WPT `EventTarget-this-of-listener` file
+    // needs `createProcessingInstruction`, and
+    // `attributes-are-nodes` (0/4 before) needs
+    // `createAttribute` + `Attr` with a `Node` prototype and
+    // `HierarchyRequestError` from tree surgery.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         const pi = document.createProcessingInstruction('target', 'data'); \
+         out.push(pi.nodeType === 7 && pi.nodeName === 'target'); \
+         const attr = document.createAttribute('foo'); \
+         out.push(attr instanceof Node && attr.name === 'foo' && attr.value === '' && attr.ownerElement === null); \
+         out.push(Attr.prototype instanceof Node); \
+         let errName = ''; try { document.body.appendChild(attr); } catch (e) { errName = e.name; } \
+         out.push(errName === 'HierarchyRequestError'); \
+         let errName2 = ''; try { document.body.insertBefore(attr, null); } catch (e) { errName2 = e.name; } \
+         out.push(errName2 === 'HierarchyRequestError'); \
+         let bad = ''; try { document.createProcessingInstruction('xml', 'data'); } catch (e) { bad = e.name; } \
+         out.push(bad === 'InvalidCharacterError'); \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record129_input_type_setter_and_click_activation() {
+    // Record 129: the WPT
+    // `Event-dispatch-detached-input-and-change` file (4/12
+    // before): `input.type = 'checkbox'` must actually set the
+    // type (it was getter-only, so the setter silently did
+    // nothing), and a click on a checkbox toggles it and fires
+    // `input` then `change` — including a DETACHED control
+    // (WPT `Event-dispatch-click`: "disconnected checkbox should
+    // be checked"). The toggle is pre-click: handlers already
+    // see the new state.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         const cb = document.createElement('input'); cb.type = 'checkbox'; \
+         out.push(cb.type === 'checkbox'); \
+         document.body.appendChild(cb); \
+         const seen = []; cb.addEventListener('input', () => seen.push('input')); \
+         cb.addEventListener('change', () => seen.push('change')); \
+         let checkedInHandler = null; \
+         cb.addEventListener('click', () => { checkedInHandler = cb.checked; }); \
+         cb.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true})); \
+         out.push(cb.checked === true && checkedInHandler === true && seen.join(',') === 'input,change'); \
+         const detached = document.createElement('input'); detached.type = 'checkbox'; \
+         const seen2 = []; detached.addEventListener('input', () => seen2.push('input')); \
+         detached.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true})); \
+         out.push(detached.checked === true && seen2.join(',') === 'input'); \
+         const plain = document.createElement('input'); plain.type = 'checkbox'; \
+         document.body.appendChild(plain); \
+         plain.dispatchEvent(new Event('click', {bubbles: true, cancelable: true})); \
+         out.push(plain.checked === false); \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record129_event_target_constructor_and_performance() {
+    // Record 129: the WPT `event-global-event-targets` /
+    // `passive-by-default-non-node` / `generic-events-stay-cancelable`
+    // files (0/5, 0/2, 0/1 before): `new EventTarget()` with
+    // working listeners, `EventTarget` without `new` throws,
+    // and `performance` is an `EventTarget`.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         const et = new EventTarget(); let ran = 0; \
+         et.addEventListener('x', () => ran++); \
+         out.push(et.dispatchEvent(new Event('x')) === true && ran === 1); \
+         let threw = false; try { EventTarget(); } catch (e) { threw = e instanceof TypeError; } \
+         out.push(threw); \
+         let perfCount = 0; \
+         performance.addEventListener('y', () => perfCount++); \
+         out.push(performance.dispatchEvent(new Event('y')) === true && perfCount === 1); \
+         const et2 = new EventTarget(); \
+         et2.addEventListener('z', (e) => e.preventDefault(), {passive: true}); \
+         out.push(et2.dispatchEvent(new Event('z', {cancelable: true})) === true); \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record129_init_keyboard_event_dispatch_guard() {
+    // Record 129: the WPT `Event-init-while-dispatching` file
+    // (0/5 before): `initKeyboardEvent` works outside a
+    // dispatch, and every `init*` is a no-op while the event
+    // is dispatching.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         const k = new KeyboardEvent('keydown', {key: 'A'}); \
+         k.initKeyboardEvent('keydown', true, true, window, 'b', 2, 'Control Shift', true, ''); \
+         out.push(k.key === 'b' && k.location === 2 && k.ctrlKey && k.shiftKey && k.repeat); \
+         const el = document.getElementById('btn'); \
+         const e2 = new KeyboardEvent('keydown', {key: 'A'}); \
+         el.addEventListener('keydown', (e) => { \
+           e.initKeyboardEvent('keydown', true, true, window, 'z', 9, '', true, ''); \
+           e.initMouseEvent('click', true, true, window, 0, 0, 0, 0, 0, false, false, false, false, 0, null); \
+         }); \
+         el.dispatchEvent(e2); \
+         out.push(e2.key === 'A' && e2.location === 0 && e2.repeat === false); \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record129_timestamp_quantized_to_5_microseconds() {
+    // Record 129: the WPT `Event-timestamp-safe-resolution`
+    // file (0/1 before): `performance.now()` (and event
+    // `timeStamp`, which shares the clock) is quantized to
+    // 5-microsecond steps.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const n = performance.now(); const q = n / 0.005; \
+         globalThis.__r = Math.abs(q - Math.round(q)) < 0.0001; \
+         globalThis.__r2 = (() => { const t = new Event('x').timeStamp; const q2 = t / 0.005; return Math.abs(q2 - Math.round(q2)) < 0.0001; })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+    assert!(read_bool(&mut tab, "__r2"));
+}
+
+#[test]
+fn record129_element_from_point_validation() {
+    // Record 129: `document.elementFromPoint` /
+    // `elementsFromPoint` — non-finite coordinates and points
+    // outside the viewport return null / [] (the TestHost has
+    // no layout tree, so in-viewport points also return null
+    // here; the real hit-test path is covered by the layout
+    // `hit_test_all` test and the WPT re-run).
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = document.elementFromPoint(NaN, 0) === null && document.elementFromPoint(0, Infinity) === null && document.elementFromPoint(-1, 10) === null && document.elementFromPoint(100, 100) === null; \
+         globalThis.__r2 = Array.isArray(document.elementsFromPoint(NaN, 0)) && document.elementsFromPoint(NaN, 0).length === 0 && document.elementsFromPoint(100, 100).length === 0;",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+    assert!(read_bool(&mut tab, "__r2"));
+}
+
+#[test]
+fn record129_html_collection_proxy() {
+    // Record 129: the WPT `HTMLCollection-*` files (0/2, 0/4,
+    // 0/5, 0/7, 3/6, 0/2, 0/8, 0/7, 0/6 before): `children`
+    // and `getElementsBy*` return a live `HTMLCollection`
+    // Proxy — indexed access, `length`, `item` / `namedItem`,
+    // iteration, named properties, own-property descriptors,
+    // and the set/delete/defineProperty rules.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         const list = document.getElementById('list'); \
+         const c = list.children; \
+         out.push(c.length === 3 && c[0].textContent === 'one' && c[2].textContent === 'three'); \
+         out.push(c.item(0).textContent === 'one' && c.item(3) === null && c.item(4294967296).textContent === 'one' && c.item(-2) === null); \
+         out.push(c['2147483645'] === undefined); \
+         out.push([...c].map(e => e.textContent).join(',') === 'one,two,three'); \
+         out.push('length' in c && Symbol.iterator in c && !('values' in c) && !('entries' in c) && !('forEach' in c)); \
+         const names = Object.getOwnPropertyNames(c); \
+         out.push(names[0] === '0' && names[1] === '1' && names[2] === '2'); \
+         const d0 = Object.getOwnPropertyDescriptor(c, '0'); \
+         out.push(d0.value === c[0] && d0.writable === false && d0.enumerable === true && d0.configurable === true); \
+         const li = document.createElement('li'); li.id = 'fourth'; li.textContent = 'four'; \
+         list.appendChild(li); \
+         out.push(c.length === 4 && c[3].textContent === 'four'); \
+         out.push(c.fourth === li && c.namedItem('fourth') === li); \
+         out.push(c[''] === undefined && c.namedItem('') === null && !('' in c)); \
+         out.push(Object.getOwnPropertyNames(c).includes('fourth')); \
+         const dn = Object.getOwnPropertyDescriptor(c, 'fourth'); \
+         out.push(dn.value === li && dn.enumerable === false && dn.configurable === true); \
+         let threwStrict = false; try { 'use strict'; c[0] = 5; } catch (e) { threwStrict = e instanceof TypeError; } \
+         out.push(c[0].textContent === 'one'); \
+         c.customName = 'hello'; out.push(c.customName === 'hello'); \
+         delete c.customName; out.push(c.customName === undefined); \
+         out.push(c.namedItem('fourth') === li); \
+         const proto = Object.create(c); \
+         let threwLen = false; try { proto.length; } catch (e) { threwLen = e instanceof TypeError; } \
+         out.push(threwLen); \
+         out.push(proto.fourth === li); \
+         proto.fourth = 'foo'; out.push(proto.fourth === 'foo' && c.fourth === li); \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record129_html_collection_tag_ns_and_live_removal() {
+    // Record 129: `getElementsByTagNameNS` (document +
+    // element) and live removal — the collection reflects a
+    // removed element immediately, and the `*` / namespace
+    // forms work.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = (() => { const out = []; \
+         const all = document.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', '*'); \
+         out.push(all.length > 0); \
+         const lis = document.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'li'); \
+         out.push(lis.length === 3); \
+         const list = document.getElementById('list'); \
+         const scoped = list.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'li'); \
+         out.push(scoped.length === 3); \
+         const first = list.children[0]; list.removeChild(first); \
+         out.push(list.children.length === 2 && lis.length === 2); \
+         out.push(document.getElementsByTagName('li').length === 2); \
+         return out.every(Boolean); })();",
+    );
+    assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
 fn inner_html_round_trips_and_scripts_are_inert() {
     let mut tab = test_tab();
     run(
@@ -5576,3 +5993,105 @@ fn record101_jquery_ajax_probe() {
         assert_eq!(read_str(&mut tab, "window.__a"), "Hello|0|5");
         assert_eq!(read_str(&mut tab, "window.__b"), "<b>Hello</b>");
     }
+
+
+
+
+
+
+
+
+
+#[test]
+fn record129_onclick_handler_runs_and_blocks_activation() {
+    // Record 129: `el.onclick = fn` must register a listener, so
+    // the handler's preventDefault / type morph is seen by click
+    // activation; a disabled checkbox has no activation at all.
+    let mut tab = test_tab();
+    tab.eval_script(
+        "const cb = document.createElement('input'); \
+         document.body.appendChild(cb); \
+         cb.type = 'checkbox'; \
+         globalThis.__handlerRan = false; \
+         cb.onclick = (ev) => { globalThis.__handlerRan = true; cb.type = 'date'; ev.preventDefault(); }; \
+         cb.dispatchEvent(new MouseEvent('click', { cancelable: true })); \
+         const morphed = (__handlerRan === true && cb.checked === false && cb.type === 'date'); \
+         const dis = document.createElement('input'); \
+         document.body.appendChild(dis); \
+         dis.type = 'checkbox'; dis.disabled = true; dis.click(); \
+         globalThis.__r = morphed + '|' + (dis.checked === false);",
+        "test.js",
+    ).unwrap();
+    tab.run_until_idle().unwrap();
+    assert_eq!(
+        tab.eval_value("globalThis.__r").unwrap(),
+        JsValue::String("true|true".to_string())
+    );
+}
+
+#[test]
+fn record129_window_event_replaceable_survives_dispatch() {
+    // Record 129: a script-replaced `window.event` must not be
+    // taken over by a dispatch, during or after.
+    let mut tab = test_tab();
+    tab.eval_script(
+        "window.event = 'foo'; \
+         const target = document.createElement('div'); \
+         document.body.appendChild(target); \
+         globalThis.__during = 'unset'; globalThis.__fired = false; \
+         target.addEventListener('click', () => { globalThis.__during = window.event; globalThis.__fired = true; }); \
+         target.dispatchEvent(new Event('click')); \
+         globalThis.__r = (__during === 'foo') + '|' + (__fired === true) + '|' + (window.event === 'foo');",
+        "test.js",
+    ).unwrap();
+    tab.run_until_idle().unwrap();
+    assert_eq!(
+        tab.eval_value("globalThis.__r").unwrap(),
+        JsValue::String("true|true|true".to_string())
+    );
+}
+
+
+
+#[test]
+fn record129_legacy_canceled_microtask_sees_restored_state() {
+    // Record 129: a microtask queued by a click handler must run
+    // AFTER the dispatch completes — so after the canceled-activation
+    // steps restore the pre-click state. No microtask checkpoint
+    // runs between listeners (DOM "inner invoke").
+    let mut tab = test_tab();
+    tab.eval_script(
+        "const input = document.createElement('input'); \
+         input.type = 'checkbox'; input.disabled = true; \
+         globalThis.__order = []; \
+         input.onclick = (ev) => { __order.push('handler:' + input.checked); ev.preventDefault(); queueMicrotask(() => { __order.push('microtask:' + input.checked); }); }; \
+         input.dispatchEvent(new MouseEvent('click', { cancelable: true })); \
+         __order.push('after:' + input.checked);",
+        "test.js",
+    ).unwrap();
+    tab.run_until_idle().unwrap();
+    assert_eq!(
+        tab.eval_value("globalThis.__order.join(',')").unwrap(),
+        JsValue::String("handler:true,after:false,microtask:false".to_string())
+    );
+}
+
+#[test]
+fn record129_text_and_comment_constructors() {
+    // Record 129: `new Text(data)` / `new Comment(data)` are
+    // real constructors (the WPT click tests use `new Text(...)`
+    // as a dispatch target); called without `new` they throw.
+    let mut tab = test_tab();
+    tab.eval_script(
+        "const t = new Text('hello'); \
+         const c = new Comment('note'); \
+         const e = document.createElement('div'); e.appendChild(t); \
+         let threw = false; try { Text('x'); } catch (err) { threw = err instanceof TypeError; } \
+         globalThis.__r = (t.nodeType === 3 && t.data === 'hello' && t instanceof Text \
+           && c.nodeType === 8 && c.data === 'note' && c instanceof Comment \
+           && e.textContent === 'hello' && threw);",
+        "test.js",
+    ).unwrap();
+    tab.run_until_idle().unwrap();
+    assert!(read_bool(&mut tab, "__r"));
+}

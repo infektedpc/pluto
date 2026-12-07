@@ -535,6 +535,11 @@ impl LoopState {
 
     /// `performance.now()`: ms since this loop state was created.
     pub fn now_ms(&self) -> f64 {
-        self.created.elapsed().as_secs_f64() * 1000.0
+        let ms = self.created.elapsed().as_secs_f64() * 1000.0;
+        // Record 129: the WPT `Event-timestamp-safe-resolution`
+        // file requires event timestamps (and `performance.now()`,
+        // which shares this clock) to be quantized to at least
+        // 5-microsecond steps.
+        (ms / 0.005).floor() * 0.005
     }
 }

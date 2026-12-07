@@ -114,8 +114,31 @@ pub async fn run_one(
         tokio::time::sleep(poll_interval).await;
     }
     let duration = started.elapsed().as_millis() as u64;
-    match tab.eval(RESULTS_EXPR, Duration::from_secs(5)).await {
-        Some(json) => match parse_collected(json.trim()) {
+    // A DONE poll can time out (10 s) while the tab is busy, but
+    // the timed-out eval is still answered later — and that stale
+    // "true" / "false" can be consumed as the RESULTS answer
+    // (record 129: `Event-subclasses-constructors` read boolean
+    // `true` and lost all 49 subtests). A valid collector payload
+    // is a JSON object, never a bare boolean, so retry the eval
+    // while the answer is one; the stale answers are finite
+    // (bounded by the polls already sent), so a fresh read lands
+    // within a few attempts.
+    let mut attempts = 0;
+    let result_json = loop {
+        attempts += 1;
+        match tab.eval(RESULTS_EXPR, Duration::from_secs(5)).await {
+            Some(json) => {
+                let trimmed = json.trim();
+                if (trimmed == "true" || trimmed == "false") && attempts < 10 {
+                    continue;
+                }
+                break Some(trimmed.to_string());
+            }
+            None => break None,
+        }
+    };
+    match result_json {
+        Some(json) => match parse_collected(&json) {
             Ok(collected) => FileOutcome::Completed(TestResult {
                 test,
                 subsuite: String::new(),

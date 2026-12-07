@@ -924,7 +924,7 @@ fn install_bindings_in<'js>(
     events::install_events(&ctx, bindings).map_err(|e| format!("install events: {e}"))?;
     blob::install_blob(&ctx, bindings).map_err(|e| format!("install Blob: {e}"))?;
     dom::install_prototypes(&ctx, bindings).map_err(|e| format!("install prototypes: {e}"))?;
-    dom::install_dom_constructors(&ctx).map_err(|e| format!("install DOM constructors: {e}"))?;
+    dom::install_dom_constructors(&ctx, bindings).map_err(|e| format!("install DOM constructors: {e}"))?;
     dom::install_window(&ctx, bindings).map_err(|e| format!("install window: {e}"))?;
     dom::install_console(&ctx, bindings).map_err(|e| format!("install console: {e}"))?;
     dom::install_url(&ctx, bindings).map_err(|e| format!("install URL: {e}"))?;
@@ -932,6 +932,10 @@ fn install_bindings_in<'js>(
         .map_err(|e| format!("install structuredClone: {e}"))?;
     dom::install_dataset_helpers(&ctx, bindings)
         .map_err(|e| format!("install dataset helpers: {e}"))?;
+    dom::install_style_helpers(&ctx, bindings)
+        .map_err(|e| format!("install style helpers: {e}"))?;
+    dom::install_collection_helpers(&ctx, bindings)
+        .map_err(|e| format!("install collection helpers: {e}"))?;
     fetch::install_fetch(&ctx, state, bindings, fetch_tx, stream_tx.clone())
         .map_err(|e| format!("install fetch: {e}"))?;
     streams::install_streams(&ctx, bindings).map_err(|e| format!("install streams: {e}"))?;

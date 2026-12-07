@@ -364,6 +364,19 @@ pub trait DomHost {
     /// not hidden.
     fn geometry(&mut self, key: DomKey) -> Option<Geometry>;
 
+    /// Hit-test a point in page coordinates (record 129:
+    /// `document.elementFromPoint`): the topmost element's key,
+    /// if any. Default: no layout tree, nothing hit.
+    fn hit_test(&mut self, _x: f32, _y: f32) -> Option<DomKey> {
+        None
+    }
+
+    /// Every element at the point, topmost-first (record 129:
+    /// `document.elementsFromPoint`). Default: empty.
+    fn hit_test_all(&mut self, _x: f32, _y: f32) -> Vec<DomKey> {
+        Vec::new()
+    }
+
     /// How many forced synchronous layout flushes this document has
     /// performed. A debug counter so layout thrash is measurable in
     /// tests (wave 2 wires it to the layout actor).
@@ -524,6 +537,72 @@ pub trait DomHost {
         true
     }
 
+    /// Live collection items for `kind` under `scope` (record
+    /// 129): the shared walk behind `getElementsByTagNameNS`
+    /// and the `HTMLCollection` Proxy. `kind` is one of
+    /// `"children"`, `"tag"` (`arg` = tag or `"*"`), `"class"`
+    /// (`arg` = space-separated classes), `"tagNS"` (`arg` =
+    /// local name, `arg2` = namespace URI or `"*"`), `"name"`
+    /// (`arg` = the `name` attribute). Namespace matching uses
+    /// the host's `namespace_uri` convention ("" = the HTML
+    /// namespace, reported as
+    /// `http://www.w3.org/1999/xhtml`).
+    fn collection_items(&self, kind: &str, scope: DomKey, arg: &str, arg2: &str) -> Vec<DomKey> {
+        if kind == "children" {
+            return self.children(scope);
+        }
+        let mut out = Vec::new();
+        // Pre-order DFS in document order: the stack holds
+        // siblings in reverse, so each pop is the next node in
+        // document order.
+        let mut stack: Vec<DomKey> = self.children(scope);
+        stack.reverse();
+        while let Some(key) = stack.pop() {
+            let kids = self.children(key);
+            for kid in kids.iter().rev() {
+                stack.push(*kid);
+            }
+            if self.node_type(key) != Some(1) {
+                continue;
+            }
+            let matched = match kind {
+                "tag" => {
+                    arg == "*"
+                        || self
+                            .tag_name(key)
+                            .is_some_and(|t| t.eq_ignore_ascii_case(arg))
+                }
+                "tagNS" => {
+                    let ns_ok = arg2 == "*"
+                        || match self.namespace_uri(key) {
+                            Some(ns) if ns.is_empty() => {
+                                arg2 == "http://www.w3.org/1999/xhtml"
+                            }
+                            Some(ns) => ns == arg2,
+                            None => false,
+                        };
+                    let local_ok = arg == "*"
+                        || self
+                            .tag_name(key)
+                            .is_some_and(|t| t.eq_ignore_ascii_case(arg));
+                    ns_ok && local_ok
+                }
+                "class" => {
+                    let classes = self.get_attribute(key, "class").unwrap_or_default();
+                    let have: Vec<&str> = classes.split_ascii_whitespace().collect();
+                    arg.split_ascii_whitespace()
+                        .all(|tok| have.contains(&tok))
+                }
+                "name" => self.get_attribute(key, "name").as_deref() == Some(arg),
+                _ => false,
+            };
+            if matched {
+                out.push(key);
+            }
+        }
+        out
+    }
+
     /// Create a detached text node.
     fn create_text_node(&mut self, _data: &str) -> Option<DomKey> {
         None
@@ -532,6 +611,13 @@ pub trait DomHost {
     /// Create a detached comment node (Record 101:
     /// `document.createComment`). Default: not present.
     fn create_comment(&mut self, _data: &str) -> Option<DomKey> {
+        None
+    }
+
+    /// Create a detached processing-instruction node (record 129:
+    /// `document.createProcessingInstruction`). Default: not
+    /// present.
+    fn create_processing_instruction(&mut self, _target: &str, _data: &str) -> Option<DomKey> {
         None
     }
 

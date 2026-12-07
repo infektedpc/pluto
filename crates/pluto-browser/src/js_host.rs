@@ -885,6 +885,39 @@ impl BrowserDomHost {
         !self.dom.lock().unwrap().dirty_set().is_empty()
     }
 
+    /// Flush a dirty DOM into the layout actor's retained tree
+    /// (record 129): the shared preamble for hit-testing — a
+    /// `FlushGeometry` on the document node whose reply is
+    /// dropped (only the rebuild side effect is used). Returns
+    /// `None` when there is no document or the flush send
+    /// failed, so the caller answers empty.
+    fn flush_for_hit_test(&mut self) -> Option<()> {
+        if !self.dom_is_dirty() {
+            return Some(());
+        }
+        self.forced_flushes += 1;
+        if let Ok(mut counters) = perf::global().lock() {
+            counters.forced_flushes += 1;
+        }
+        let doc_id = self.document_node()?;
+        let (flush_tx, flush_rx) = mpsc::channel();
+        if self
+            .layout_tx
+            .send(LayoutJob::FlushGeometry {
+                document: Box::new(self.current_document()),
+                viewport: self.viewport,
+                state: self.element_state.clone(),
+                id: doc_id,
+                reply: flush_tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        let _ = flush_rx.recv_timeout(GEOMETRY_TIMEOUT);
+        Some(())
+    }
+
     /// Clear every dirty flag (called by the tab thread after a
     /// re-layout has consumed them).
     pub fn clear_dirty(&mut self) {
@@ -1509,6 +1542,10 @@ impl DomHost for BrowserDomHost {
         Some(self.dom.lock().unwrap().create_comment(data))
     }
 
+    fn create_processing_instruction(&mut self, target: &str, data: &str) -> Option<DomKey> {
+        Some(self.dom.lock().unwrap().create_pi(target, data))
+    }
+
     fn append_child(&mut self, parent: DomKey, child: DomKey) -> Result<(), DomHostError> {
         let mut dom = self.dom.lock().unwrap();
         if dom.get(parent).is_none() || dom.get(child).is_none() {
@@ -1919,6 +1956,53 @@ impl DomHost for BrowserDomHost {
         // re-lays out and submits a fresh display list, and clears
         // the bits then.
         rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()
+    }
+
+    /// Hit-test a point in page coordinates (record 129):
+    /// same forced-flush contract as [`DomHost::geometry`] — a
+    /// dirty DOM flushes first (a `FlushGeometry` on the
+    /// document node; only the flush side effect is used, the
+    /// geometry reply is dropped) — then the actor answers from
+    /// its retained tree.
+    fn hit_test(&mut self, x: f32, y: f32) -> Option<DomKey> {
+        self.flush_for_hit_test()?;
+        let (tx, rx) = mpsc::channel();
+        if self
+            .layout_tx
+            .send(LayoutJob::HitTestSync {
+                x,
+                y,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        // `std` channel + `recv_timeout`, like `geometry`: the tab
+        // thread runs inside a tokio runtime on the headless path,
+        // where `oneshot::blocking_recv` panics.
+        rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()
+    }
+
+    /// Every element at the point, topmost-first (record 129):
+    /// same forced-flush contract as [`DomHost::hit_test`].
+    fn hit_test_all(&mut self, x: f32, y: f32) -> Vec<DomKey> {
+        if self.flush_for_hit_test().is_none() {
+            return Vec::new();
+        }
+        let (tx, rx) = mpsc::channel();
+        if self
+            .layout_tx
+            .send(LayoutJob::HitTestAllSync {
+                x,
+                y,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.recv_timeout(GEOMETRY_TIMEOUT).ok().unwrap_or_default()
     }
 
     /// Resolve a drag selection's anchor/focus page points to DOM
@@ -3279,6 +3363,12 @@ impl DomHost for SharedHost {
     fn geometry(&mut self, key: DomKey) -> Option<Geometry> {
         self.0.lock().unwrap().geometry(key)
     }
+    fn hit_test(&mut self, x: f32, y: f32) -> Option<DomKey> {
+        self.0.lock().unwrap().hit_test(x, y)
+    }
+    fn hit_test_all(&mut self, x: f32, y: f32) -> Vec<DomKey> {
+        self.0.lock().unwrap().hit_test_all(x, y)
+    }
     fn selection_boundaries(
         &mut self,
         anchor: (f64, f64),
@@ -3358,6 +3448,9 @@ impl DomHost for SharedHost {
     }
     fn create_comment(&mut self, data: &str) -> Option<DomKey> {
         self.0.lock().unwrap().create_comment(data)
+    }
+    fn create_processing_instruction(&mut self, target: &str, data: &str) -> Option<DomKey> {
+        self.0.lock().unwrap().create_processing_instruction(target, data)
     }
     fn append_child(&mut self, parent: DomKey, child: DomKey) -> Result<(), DomHostError> {
         self.0.lock().unwrap().append_child(parent, child)
@@ -5013,6 +5106,7 @@ mod tests {
         assert_eq!(pending, vec![(outer, 0.0, 200.0)]);
     }
 
+
     #[test]
     fn record102_scroll_into_view_scrolls_the_container() {
         let _guard = flush_test_guard();
@@ -6110,3 +6204,4 @@ mod tests {
         assert!(host.lock().unwrap().eval_allowed());
     }
 }
+

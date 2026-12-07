@@ -759,6 +759,28 @@ pub(crate) enum LayoutJob {
         y: f32,
         reply: oneshot::Sender<Option<NodeId>>,
     },
+    /// Synchronous hit-test for the JS host's `elementFromPoint`
+    /// (record 129): same answer as `HitTest`, but the reply rides
+    /// a `std` channel, like `Geometry`/`FlushGeometry`. The tab
+    /// thread calls this synchronously from JS, and it runs inside
+    /// a tokio runtime on the headless path — `oneshot::blocking_recv`
+    /// panics there ("cannot block the current thread from within
+    /// a runtime"), while a `std` `recv_timeout` just parks the
+    /// thread. The async click path keeps the oneshot `HitTest`.
+    HitTestSync {
+        x: f32,
+        y: f32,
+        reply: std::sync::mpsc::Sender<Option<NodeId>>,
+    },
+    /// Synchronous `elementsFromPoint` (record 129): every node
+    /// at the point, topmost-first (same walk as `HitTest`, minus
+    /// the winner rule), over a `std` channel, for the same reason
+    /// as `HitTestSync`.
+    HitTestAllSync {
+        x: f32,
+        y: f32,
+        reply: std::sync::mpsc::Sender<Vec<NodeId>>,
+    },
     /// Set the viewport (page) scroll offset on the actor's
     /// retained tree (M6 Phase 3, Rec 1/3): sticky offsets are
     /// scroll-derived and fixed boxes hit-test in viewport
@@ -1599,6 +1621,17 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
             LayoutJob::HitTest { x, y, reply } => {
                 let target = tree.as_ref().and_then(|tree| tree.hit_test(x, y));
                 let _ = reply.send(target);
+            }
+            LayoutJob::HitTestSync { x, y, reply } => {
+                let target = tree.as_ref().and_then(|tree| tree.hit_test(x, y));
+                let _ = reply.send(target);
+            }
+            LayoutJob::HitTestAllSync { x, y, reply } => {
+                let targets = tree
+                    .as_ref()
+                    .map(|tree| tree.hit_test_all(x, y))
+                    .unwrap_or_default();
+                let _ = reply.send(targets);
             }
             LayoutJob::SetViewportScroll {
                 x,

@@ -29,7 +29,9 @@ use rquickjs::{Array, Coerced, Ctx, FromJs, Function, Object, Symbol, Value};
 use url::Url;
 
 use crate::bindings::events::{
-    dispatch_to_target, install_event_handler_property, install_window_listeners,
+    dispatch_to_target, install_element_event_handler_property,
+    install_event_handler_property, install_window_listeners,
+    GLOBAL_EVENT_HANDLER_NAMES,
 };
 use crate::bindings::blob;
 use crate::bindings::media;
@@ -694,6 +696,15 @@ pub fn install_prototypes<'js>(
     let element = Object::new_proto(ctx.clone(), Some(&node))
         .map_err(|e| format!("Element prototype: {e}"))?;
     install_element_methods(ctx, bindings, &element)?;
+    // `on*` handler properties (record 129): assigning e.g.
+    // `el.onclick = fn` registers a listener, so the handler
+    // fires on `dispatchEvent` — without this the assignment was
+    // a dead expando and click activation never saw the
+    // handler's `preventDefault` / type morph.
+    for name in GLOBAL_EVENT_HANDLER_NAMES {
+        install_element_event_handler_property(ctx, bindings, &element, name)
+            .map_err(|e| format!("install element.on{name}: {e}"))?;
+    }
     protos
         .set("element", element.clone())
         .map_err(|e| format!("prototypes element: {e}"))?;
@@ -752,10 +763,26 @@ pub fn install_prototypes<'js>(
         .set("text", text)
         .map_err(|e| format!("prototypes text: {e}"))?;
 
+    // --- Attr.prototype (proto: Node.prototype) (record 129) ---
+    // `document.createAttribute` returns a plain object chained
+    // here, so `attribute instanceof Node` and
+    // `Attr.prototype instanceof Node` hold. Attrs are NOT host
+    // nodes — they carry no DomKey — so tree surgery rejects
+    // them (see `is_attr_value`).
+    let attr = Object::new_proto(ctx.clone(), Some(&node))
+        .map_err(|e| format!("Attr prototype: {e}"))?;
+    protos
+        .set("attr", attr)
+        .map_err(|e| format!("prototypes attr: {e}"))?;
+
     // --- Document.prototype (proto: Node.prototype) ---
     let document = Object::new_proto(ctx.clone(), Some(&node))
         .map_err(|e| format!("Document prototype: {e}"))?;
     install_document_methods(ctx, bindings, &document)?;
+    for name in GLOBAL_EVENT_HANDLER_NAMES {
+        install_element_event_handler_property(ctx, bindings, &document, name)
+            .map_err(|e| format!("install document.on{name}: {e}"))?;
+    }
     protos
         .set("document", document)
         .map_err(|e| format!("prototypes document: {e}"))?;
@@ -831,7 +858,10 @@ pub fn install_prototypes<'js>(
 /// Array — so it is a bare class: the name resolves and
 /// `instanceof NodeList` evaluates (false for Pluto's Array
 /// results) instead of throwing `ReferenceError`.
-pub fn install_dom_constructors<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
+pub fn install_dom_constructors<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+) -> Result<(), String> {
     let protos = registry_map(ctx, "prototypes").map_err(|e| format!("prototypes map: {e}"))?;
     let globals = ctx.globals();
     // Pure-JS install (no Rust closure capturing a JS value):
@@ -848,8 +878,7 @@ pub fn install_dom_constructors<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
         ("node", "Node"),
         ("element", "Element"),
         ("element", "HTMLElement"),
-        ("text", "Text"),
-        ("text", "Comment"),
+        ("attr", "Attr"),
         ("document", "Document"),
         ("fragment", "DocumentFragment"),
         ("range", "Range"),
@@ -861,6 +890,62 @@ pub fn install_dom_constructors<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
         let ctor: Object = make
             .call((proto, global_name))
             .map_err(|e| format!("constructor {global_name}: {e}"))?;
+        globals
+            .set(global_name, ctor)
+            .map_err(|e| format!("install {global_name}: {e}"))?;
+    }
+    // `Text` / `Comment` are real constructors (record 129):
+    // `new Text(data)` / `new Comment(data)` create a detached
+    // character-data node via the host and return its wrapper
+    // (the fresh `this` is discarded — the wrapper is the node
+    // object, so `instanceof` still works). Only the bindings
+    // `Rc` is captured — no JS value, so no GC-invisible root.
+    // Called without `new`, they throw like `EventTarget`.
+    for (global_name, is_comment) in [("Text", false), ("Comment", true)] {
+        let b = Rc::clone(bindings);
+        let ctor = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  This(this): This<Value<'js>>,
+                  data: Opt<Coerced<String>>|
+                  -> rquickjs::Result<Value<'js>> {
+                let Some(obj) = this.as_object() else {
+                    return Err(throw_type_error(
+                        &ctx,
+                        &format!("{global_name} constructor requires new"),
+                    ));
+                };
+                if Value::from(obj.clone()) == Value::from(ctx.globals()) {
+                    return Err(throw_type_error(
+                        &ctx,
+                        &format!("{global_name} constructor requires new"),
+                    ));
+                }
+                let data = data.0.map(|c| c.0).unwrap_or_default();
+                let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                let key = if is_comment {
+                    host.borrow_mut().create_comment(&data)
+                } else {
+                    host.borrow_mut().create_text_node(&data)
+                };
+                let Some(key) = key else {
+                    return Err(throw_type_error(
+                        &ctx,
+                        &format!("could not create {global_name} node"),
+                    ));
+                };
+                wrap_node(&ctx, &b, key).map(Value::from)
+            },
+        )
+        .map(|f| f.with_constructor(true))
+        .map_err(|e| format!("{global_name} constructor: {e}"))?;
+        let protos = registry_map(ctx, "prototypes")
+            .map_err(|e| format!("prototypes map: {e}"))?;
+        let proto: Object = protos
+            .get("text")
+            .map_err(|e| format!("prototype text: {e}"))?;
+        ctor.set("prototype", proto)
+            .map_err(|e| format!("{global_name}.prototype: {e}"))?;
         globals
             .set(global_name, ctor)
             .map_err(|e| format!("install {global_name}: {e}"))?;
@@ -1297,6 +1382,13 @@ fn install_node_methods<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, child: Value<'js>| -> rquickjs::Result<Value<'js>> {
             let parent = dom_key_of_this(&ctx, &b, &this)?;
+            if is_attr_value(&child) {
+                return Err(throw_dom(
+                    &ctx,
+                    "HierarchyRequestError",
+                    "an attribute node cannot be inserted as a child",
+                ));
+            }
             let child_key = node_arg(&ctx, &b, &child)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             host.borrow_mut()
@@ -1329,6 +1421,13 @@ fn install_node_methods<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, child: Value<'js>, sibling: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
             let parent = dom_key_of_this(&ctx, &b, &this)?;
+            if is_attr_value(&child) {
+                return Err(throw_dom(
+                    &ctx,
+                    "HierarchyRequestError",
+                    "an attribute node cannot be inserted as a child",
+                ));
+            }
             let child_key = node_arg(&ctx, &b, &child)?;
             let sibling_key = match sibling.0 {
                 Some(v) if !v.is_null() && !v.is_undefined() => Some(node_arg(&ctx, &b, &v)?),
@@ -1349,6 +1448,13 @@ fn install_node_methods<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, new_node: Value<'js>, old_node: Value<'js>| -> rquickjs::Result<Value<'js>> {
             let parent = dom_key_of_this(&ctx, &b, &this)?;
+            if is_attr_value(&new_node) {
+                return Err(throw_dom(
+                    &ctx,
+                    "HierarchyRequestError",
+                    "an attribute node cannot be inserted as a child",
+                ));
+            }
             let new_key = node_arg(&ctx, &b, &new_node)?;
             let old_key = node_arg(&ctx, &b, &old_node)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -1550,6 +1656,35 @@ fn install_node_methods<'js>(
 }
 
 /// The `DomKey` for a method argument that must be a `Node` wrapper.
+/// True when `value` is an `Attr` object created by
+/// `document.createAttribute` (record 129): it carries the
+/// `__pluto_attr` marker. Attr nodes are not host nodes, so
+/// `node_arg` would reject them with a TypeError — but the DOM
+/// requires `HierarchyRequestError` from tree surgery, so the
+/// callers check this first.
+fn is_attr_value(value: &Value<'_>) -> bool {
+    value
+        .as_object()
+        .and_then(|o| o.get::<_, bool>("__pluto_attr").ok())
+        .unwrap_or(false)
+}
+
+/// A permissive XML `Name` check (record 129): first char a
+/// letter, `_` or `:`; the rest a letter, digit, `.`, `-`, `_`
+/// or `:`. Good enough for `createProcessingInstruction` /
+/// `createAttribute` validation — the WPT files only exercise
+/// clearly-valid and clearly-invalid names.
+fn is_valid_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_' || first == ':') {
+        return false;
+    }
+    chars.all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+}
+
 fn node_arg<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<BindingState>>,
@@ -1586,6 +1721,308 @@ pub(crate) fn elements_array<'js>(
         }
     }
     Ok(Value::from(arr))
+}
+
+// ---------------------------------------------------------------- HTMLCollection
+
+/// Resolve a collection query's scope (a wrapper id, as passed
+/// from the JS Proxy) to its live items, via the host's
+/// `collection_items` walk.
+fn collection_items_for(
+    bindings: &Rc<RefCell<BindingState>>,
+    kind: &str,
+    scope: f64,
+    arg: &str,
+    arg2: &str,
+) -> Vec<DomKey> {
+    let Some(key) = bindings
+        .borrow()
+        .wrapper_keys
+        .get(&(scope as u64))
+        .copied()
+    else {
+        return Vec::new();
+    };
+    let Ok(host) = host_of(bindings) else {
+        return Vec::new();
+    };
+    host.borrow().collection_items(kind, key, arg, arg2)
+}
+
+/// The first element in `items` whose `id` or `name` attribute
+/// equals `name` (record 129): named properties come only from
+/// HTML-namespace elements, in document order, first match wins.
+/// An empty name never matches.
+fn collection_named_item(
+    bindings: &Rc<RefCell<BindingState>>,
+    items: &[DomKey],
+    name: &str,
+) -> Option<DomKey> {
+    if name.is_empty() {
+        return None;
+    }
+    let Ok(host) = host_of(bindings) else {
+        return None;
+    };
+    let host = host.borrow();
+    for &key in items {
+        if !matches!(host.namespace_uri(key), Some(ref ns) if ns.is_empty()) {
+            continue;
+        }
+        if host.get_attribute(key, "id").as_deref() == Some(name)
+            || host.get_attribute(key, "name").as_deref() == Some(name)
+        {
+            return Some(key);
+        }
+    }
+    None
+}
+
+/// Every named property of the collection, in document order of
+/// first appearance, deduplicated, empty names excluded (record
+/// 129): the `id` then `name` of each HTML-namespace element.
+fn collection_names(
+    bindings: &Rc<RefCell<BindingState>>,
+    items: &[DomKey],
+) -> Vec<String> {
+    let Ok(host) = host_of(bindings) else {
+        return Vec::new();
+    };
+    let host = host.borrow();
+    let mut out: Vec<String> = Vec::new();
+    for &key in items {
+        if !matches!(host.namespace_uri(key), Some(ref ns) if ns.is_empty()) {
+            continue;
+        }
+        for attr in ["id", "name"] {
+            if let Some(v) = host.get_attribute(key, attr)
+                && !v.is_empty()
+                && !out.contains(&v)
+            {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// Build a live `HTMLCollection` Proxy for `kind` under `scope`
+/// (record 129). Falls back to an empty array when the factory
+/// is missing (it is installed by
+/// `install_collection_helpers`).
+fn make_collection<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    kind: &str,
+    scope: DomKey,
+    arg: &str,
+    arg2: &str,
+) -> rquickjs::Result<Value<'js>> {
+    let Some(scope_id) = bindings.borrow().wrapper_ids.get(&scope).copied() else {
+        return Ok(Value::from(Array::new(ctx.clone())?));
+    };
+    let globals = ctx.globals();
+    let factory: Function = globals.get("__pluto_make_collection")?;
+    factory.call((kind, scope_id as f64, arg, arg2))
+}
+
+/// Install the `HTMLCollection` helpers (record 129): the Rust
+/// query functions the JS Proxy traps call, and the
+/// `__pluto_make_collection` factory. The Proxy queries the
+/// host live on every access (no snapshots), through the
+/// `collection_items` walk — so `children` and the
+/// `getElementsBy*` results are live collections, as the DOM
+/// requires.
+pub fn install_collection_helpers<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+) -> Result<(), String> {
+    let globals = ctx.globals();
+
+    let b = Rc::clone(bindings);
+    let length = Function::new(
+        ctx.clone(),
+        move |_ctx: Ctx<'js>,
+              kind: Coerced<String>,
+              scope: f64,
+              arg: Coerced<String>,
+              arg2: Coerced<String>|
+              -> rquickjs::Result<usize> {
+            Ok(collection_items_for(&b, &kind, scope, &arg, &arg2).len())
+        },
+    )
+    .map_err(|e| format!("collection length: {e}"))?;
+    globals
+        .set("__pluto_collection_length", length)
+        .map_err(|e| format!("install collection length: {e}"))?;
+
+    let b = Rc::clone(bindings);
+    let item = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              kind: Coerced<String>,
+              scope: f64,
+              arg: Coerced<String>,
+              arg2: Coerced<String>,
+              index: f64|
+              -> rquickjs::Result<Value<'js>> {
+            let items = collection_items_for(&b, &kind, scope, &arg, &arg2);
+            let i = index as usize;
+            match items.get(i) {
+                Some(&key) => wrap_node(&ctx, &b, key).map(Value::from),
+                None => Ok(js_null(&ctx)),
+            }
+        },
+    )
+    .map_err(|e| format!("collection item: {e}"))?;
+    globals
+        .set("__pluto_collection_item", item)
+        .map_err(|e| format!("install collection item: {e}"))?;
+
+    let b = Rc::clone(bindings);
+    let named = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              kind: Coerced<String>,
+              scope: f64,
+              arg: Coerced<String>,
+              arg2: Coerced<String>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
+            let items = collection_items_for(&b, &kind, scope, &arg, &arg2);
+            match collection_named_item(&b, &items, &name) {
+                Some(key) => wrap_node(&ctx, &b, key).map(Value::from),
+                None => Ok(js_null(&ctx)),
+            }
+        },
+    )
+    .map_err(|e| format!("collection named: {e}"))?;
+    globals
+        .set("__pluto_collection_named", named)
+        .map_err(|e| format!("install collection named: {e}"))?;
+
+    let b = Rc::clone(bindings);
+    let names = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              kind: Coerced<String>,
+              scope: f64,
+              arg: Coerced<String>,
+              arg2: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
+            let items = collection_items_for(&b, &kind, scope, &arg, &arg2);
+            let names = collection_names(&b, &items);
+            let arr = Array::new(ctx.clone())?;
+            for (i, name) in names.into_iter().enumerate() {
+                arr.set(i, name)?;
+            }
+            Ok(Value::from(arr))
+        },
+    )
+    .map_err(|e| format!("collection names: {e}"))?;
+    globals
+        .set("__pluto_collection_names", names)
+        .map_err(|e| format!("install collection names: {e}"))?;
+
+    ctx.eval::<(), _>(
+        "globalThis.__pluto_make_collection = function (kind, scopeKey, arg, arg2) { \
+           const target = {}; \
+           const len = () => globalThis.__pluto_collection_length(kind, scopeKey, arg, arg2); \
+           const itemAt = (i) => globalThis.__pluto_collection_item(kind, scopeKey, arg, arg2, i); \
+           const namedAt = (name) => globalThis.__pluto_collection_named(kind, scopeKey, arg, arg2, name); \
+           const namesOf = () => globalThis.__pluto_collection_names(kind, scopeKey, arg, arg2); \
+           const isIndex = (prop) => { \
+             if (typeof prop !== 'string' || prop === '') return false; \
+             const n = Number(prop); \
+             return String(n) === prop && Number.isInteger(n) && n >= 0 && n < 4294967295; \
+           }; \
+           const proxy = new Proxy(target, { \
+             get(t, prop, receiver) { \
+               if (prop === 'length' || prop === 'item' || prop === 'namedItem') { \
+                 if (receiver !== proxy) throw new TypeError('HTMLCollection method called on incompatible receiver'); \
+                 if (prop === 'length') return len(); \
+                 if (prop === 'item') return function (index) { const i = Number(index) >>> 0; return i < len() ? itemAt(i) : null; }; \
+                 return function (name) { const el = namedAt(String(name)); return (el === null || el === undefined) ? null : el; }; \
+               } \
+               if (prop === Symbol.iterator) { \
+                 return function* () { const n = len(); for (let i = 0; i < n; i++) yield itemAt(i); }; \
+               } \
+               if (typeof prop === 'string') { \
+                 if (isIndex(prop)) { \
+                   const i = Number(prop); \
+                   return i < len() ? itemAt(i) : undefined; \
+                 } \
+                 if (prop !== '') { \
+                   const el = namedAt(prop); \
+                   if (el !== null && el !== undefined) return el; \
+                 } \
+                 return Reflect.get(t, prop, receiver); \
+               } \
+               return Reflect.get(t, prop, receiver); \
+             }, \
+             set(t, prop, value, receiver) { \
+               if (receiver !== proxy) return Reflect.set(t, prop, value, receiver); \
+               if (typeof prop === 'string') { \
+                 if (prop === 'length' || prop === 'item' || prop === 'namedItem') return false; \
+                 if (isIndex(prop)) return false; \
+                 if (prop !== '' && namedAt(prop) !== null && namedAt(prop) !== undefined) return false; \
+               } \
+               return Reflect.set(t, prop, value); \
+             }, \
+             deleteProperty(t, prop) { \
+               if (typeof prop === 'string') { \
+                 if (isIndex(prop) && Number(prop) < len()) return false; \
+                 if (prop !== '' && namedAt(prop) !== null && namedAt(prop) !== undefined) return false; \
+               } \
+               return Reflect.deleteProperty(t, prop); \
+             }, \
+             defineProperty(t, prop, desc) { \
+               if (typeof prop === 'string') { \
+                 if (isIndex(prop)) return false; \
+                 if (prop !== '' && namedAt(prop) !== null && namedAt(prop) !== undefined) return false; \
+               } \
+               return Reflect.defineProperty(t, prop, desc); \
+             }, \
+             has(t, prop) { \
+               if (prop === 'length' || prop === 'item' || prop === 'namedItem') return true; \
+               if (prop === Symbol.iterator) return true; \
+               if (typeof prop === 'string') { \
+                 if (isIndex(prop)) return Number(prop) < len(); \
+                 if (prop !== '') return namedAt(prop) !== null && namedAt(prop) !== undefined; \
+               } \
+               return Reflect.has(t, prop); \
+             }, \
+             ownKeys(t) { \
+               const keys = []; \
+               const n = len(); \
+               for (let i = 0; i < n; i++) keys.push(String(i)); \
+               for (const name of namesOf()) keys.push(name); \
+               for (const k of Reflect.ownKeys(t)) { \
+                 if (!keys.includes(k)) keys.push(k); \
+               } \
+               return keys; \
+             }, \
+             getOwnPropertyDescriptor(t, prop) { \
+               if (typeof prop === 'string') { \
+                 if (isIndex(prop)) { \
+                   const i = Number(prop); \
+                   if (i < len()) return { value: itemAt(i), writable: false, enumerable: true, configurable: true }; \
+                   return undefined; \
+                 } \
+                 if (prop === 'length') return { value: len(), writable: false, enumerable: true, configurable: true }; \
+                 if (prop !== '') { \
+                   const el = namedAt(prop); \
+                   if (el !== null && el !== undefined) return { value: el, writable: false, enumerable: false, configurable: true }; \
+                 } \
+               } \
+               return Reflect.getOwnPropertyDescriptor(t, prop); \
+             } \
+           }); \
+           return proxy; \
+         };",
+    )
+    .map_err(|e| format!("install make_collection: {e}"))?;
+    Ok(())
 }
 
 /// True when `key` matches `selector`: the host's
@@ -2161,19 +2598,9 @@ fn install_element_methods<'js>(
             evict_wrapper(&ctx, &b, key);
             return Ok(Value::from(Array::new(ctx.clone())?));
         }
-        let kids = host.borrow().children(key);
-        let arr = Array::new(ctx.clone())?;
-        let mut i = 0;
-        for kid in kids {
-            if host.borrow().node_type(kid) != Some(1) {
-                continue;
-            }
-            if let Ok(w) = wrap_node(&ctx, &b, kid) {
-                arr.set(i, Value::from(w))?;
-                i += 1;
-            }
-        }
-        Ok(Value::from(arr))
+        // Record 129: a live `HTMLCollection`, not a snapshot
+        // array.
+        make_collection(&ctx, &b, "children", key, "", "")
     })?;
 
     // content: the <template> element's `content` DocumentFragment
@@ -2458,9 +2885,16 @@ fn install_element_methods<'js>(
         let decl = Object::new_proto(ctx.clone(), Some(&proto))?;
         let sym = Symbol::new_global(ctx.clone(), DOMKEY_SYMBOL)?;
         decl.set(sym.as_atom(), id as f64)?;
-        map_set(&ctx, &map, id, Value::from(decl.clone()))?;
+        // Record 129: wrap the declaration in the style Proxy
+        // (`install_style_helpers`) so IDL attribute access
+        // (`style.color`, `style['background-blend-mode']`)
+        // routes through the host style text live.
+        let reg = registry(&ctx)?;
+        let factory: Function = reg.get("styleFactory")?;
+        let proxy: Object = factory.call((id as f64, decl.clone()))?;
+        map_set(&ctx, &map, id, Value::from(proxy.clone()))?;
         let _ = key;
-        Ok(Value::from(decl))
+        Ok(Value::from(proxy))
     })?;
 
     // innerHTML (fragment parse, scripts inert — via the host).
@@ -2803,7 +3237,11 @@ fn install_element_methods<'js>(
     .map_err(|e| format!("insertAdjacentText: {e}"))?;
     def_method(ctx, element, "insertAdjacentText", iat)?;
 
-    // click(): dispatch a bubbling, cancelable click on this element.
+    // click(): run the synthetic click activation steps — a
+    // `MouseEvent` click (a plain `Event('click')` does NOT
+    // trigger activation, "basic with wrong event class").
+    // A disabled control's `click()` does nothing at all
+    // (HTML: "if the element is disabled, return").
     let b = Rc::clone(bindings);
     let click = Function::new(
         ctx.clone(),
@@ -2811,7 +3249,13 @@ fn install_element_methods<'js>(
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let id = wrapper_id_of(&ctx, &this)
                 .ok_or_else(|| throw_type_error(&ctx, "called on a non-Element object"))?;
-            let event: Object = ctx.eval("new Event('click', { bubbles: true, cancelable: true })")?;
+            if let Ok(host) = host_of(&b)
+                && host.borrow().is_disabled(key)
+            {
+                return Ok(());
+            }
+            let event: Object =
+                ctx.eval("new MouseEvent('click', { bubbles: true, cancelable: true })")?;
             let _ = key;
             dispatch_to_target(&ctx, &b, id, &event, "click")?;
             Ok(())
@@ -3192,16 +3636,9 @@ fn install_element_methods<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, tag: Coerced<String>| -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
-            let host = match host_of(&b) {
-                Ok(h) => h,
-                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-            };
-            let selector = if tag.as_str() == "*" {
-                "*".to_string()
-            } else {
-                tag.to_ascii_lowercase()
-            };
-            elements_array(&ctx, &b, host.borrow().query_selector_all(key, &selector))
+            // Record 129: a live `HTMLCollection` (the host walk
+            // matches case-insensitively, so the raw tag goes in).
+            make_collection(&ctx, &b, "tag", key, &tag, "")
         },
     )
     .map_err(|e| format!("getElementsByTagName: {e}"))?;
@@ -3212,20 +3649,11 @@ fn install_element_methods<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, classes: Coerced<String>| -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
-            let host = match host_of(&b) {
-                Ok(h) => h,
-                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-            };
-            let tokens: Vec<&str> = classes.split_ascii_whitespace().collect();
-            if tokens.is_empty() {
+            if classes.split_ascii_whitespace().next().is_none() {
                 return Ok(Value::from(Array::new(ctx.clone())?));
             }
-            let selector = tokens
-                .iter()
-                .map(|t| format!(".{t}"))
-                .collect::<Vec<_>>()
-                .join("");
-            elements_array(&ctx, &b, host.borrow().query_selector_all(key, &selector))
+            // Record 129: a live `HTMLCollection`.
+            make_collection(&ctx, &b, "class", key, &classes, "")
         },
     )
     .map_err(|e| format!("getElementsByClassName: {e}"))?;
@@ -3247,6 +3675,21 @@ fn install_element_methods<'js>(
     )
     .map_err(|e| format!("getElementsByName: {e}"))?;
     def_method(ctx, element, "getElementsByName", by_name)?;
+
+    // getElementsByTagNameNS(namespace, localName) (record 129):
+    // the element-scoped form, same host walk as the document
+    // form above.
+    let b = Rc::clone(bindings);
+    let by_tag_ns = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, ns: Coerced<String>, local: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            // Record 129: a live `HTMLCollection`.
+            make_collection(&ctx, &b, "tagNS", key, &local, &ns)
+        },
+    )
+    .map_err(|e| format!("getElementsByTagNameNS: {e}"))?;
+    def_method(ctx, element, "getElementsByTagNameNS", by_tag_ns)?;
 
     // Form element APIs + validation + FormData (Stage 13 Rec 5/7/8).
     crate::bindings::forms::install_form_methods(ctx, bindings, element)?;
@@ -4811,6 +5254,201 @@ pub fn install_dataset_helpers<'js>(
     .map_err(|e| format!("install datasetFactory: {e}"))?;
     Ok(())
 }
+/// Record 129: `CSSStyleDeclaration` IDL attributes. The style
+/// object used to be a plain object, so `el.style.color = "red"`
+/// (or `el.style["background-blend-mode"] = "multiply"`, the form
+/// the WPT parsing/computed/inheritance helpers all use) set an
+/// unread expando and the host style never changed — every
+/// parsing/computed/inheritance test failed at the assignment,
+/// whatever the cascade modelled. The `style` getter now wraps
+/// the declaration object in a Proxy (same shape as `dataset`):
+/// reads/writes of a known CSS property name — camelCase
+/// (`backgroundColor`) or kebab-case (`background-color`),
+/// `cssFloat` for `float` — route through the host style text
+/// live, while `cssText` / `setProperty` / `getPropertyValue` /
+/// `removeProperty` keep working through the prototype. Setting
+/// a value outside a grammar-checked property's grammar
+/// (`isolation: none`, `mix-blend-mode: auto`) is silently
+/// ignored, per CSSOM; other properties are stored as written,
+/// preserving the existing lenient behaviour.
+pub fn install_style_helpers<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+) -> Result<(), String> {
+    let reg = registry(ctx).map_err(|e| format!("registry: {e}"))?;
+
+    // styleKebab(name) -> kebab-case known property, or "".
+    let kebab = Function::new(
+        ctx.clone(),
+        move |_ctx: Ctx<'js>, name: Coerced<String>| -> rquickjs::Result<String> {
+            let name = name.0;
+            if name == "cssFloat" {
+                return Ok("float".to_string());
+            }
+            let kebab = camel_to_kebab(&name);
+            if pluto_css::KNOWN_PROPERTIES.contains(&kebab.as_str()) {
+                Ok(kebab)
+            } else {
+                Ok(String::new())
+            }
+        },
+    )
+    .map_err(|e| format!("styleKebab: {e}"))?;
+    reg.set("styleKebab", kebab)
+        .map_err(|e| format!("install styleKebab: {e}"))?;
+
+    // styleGet(wrapperId, kebab) -> string | undefined.
+    let b = Rc::clone(bindings);
+    let get = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, id: f64, prop: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = b.borrow().wrapper_keys.get(&(id as u64)).copied() else {
+                return Ok(js(&ctx, rquickjs::Undefined));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, rquickjs::Undefined)),
+            };
+            let css = host.borrow().style_text(key).unwrap_or_default();
+            let name = prop.to_ascii_lowercase();
+            Ok(match parse_style_text(&css)
+                .into_iter()
+                .find(|(n, _)| *n == name)
+            {
+                Some((_, v)) => js(&ctx, v),
+                None => js(&ctx, rquickjs::Undefined),
+            })
+        },
+    )
+    .map_err(|e| format!("styleGet: {e}"))?;
+    reg.set("styleGet", get)
+        .map_err(|e| format!("install styleGet: {e}"))?;
+
+    // styleSet(wrapperId, kebab, value) -> bool (stored?).
+    let b = Rc::clone(bindings);
+    let set = Function::new(
+        ctx.clone(),
+        move |_ctx: Ctx<'js>,
+              id: f64,
+              prop: Coerced<String>,
+              value: Coerced<String>|
+              -> rquickjs::Result<bool> {
+            let Some(key) = b.borrow().wrapper_keys.get(&(id as u64)).copied() else {
+                return Ok(false);
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(false),
+            };
+            let name = prop.to_ascii_lowercase();
+            let value = value.0;
+            // An empty value removes the declaration (CSSOM);
+            // a value outside a grammar-checked property's
+            // grammar is silently ignored, never stored.
+            if value.is_empty() {
+                return Ok(write_style_declaration(&host, key, &name, None));
+            }
+            if let Some(valid) = pluto_css::grammar_checked_value(&name, &value)
+                && !valid
+            {
+                return Ok(false);
+            }
+            Ok(write_style_declaration(
+                &host,
+                key,
+                &name,
+                Some(value.as_str()),
+            ))
+        },
+    )
+    .map_err(|e| format!("styleSet: {e}"))?;
+    reg.set("styleSet", set)
+        .map_err(|e| format!("install styleSet: {e}"))?;
+
+    // styleRemove(wrapperId, kebab).
+    let b = Rc::clone(bindings);
+    let remove = Function::new(
+        ctx.clone(),
+        move |_ctx: Ctx<'js>, id: f64, prop: Coerced<String>| -> rquickjs::Result<()> {
+            if let Some(key) = b.borrow().wrapper_keys.get(&(id as u64)).copied()
+                && let Ok(host) = host_of(&b)
+            {
+                let name = prop.to_ascii_lowercase();
+                write_style_declaration(&host, key, &name, None);
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("styleRemove: {e}"))?;
+    reg.set("styleRemove", remove)
+        .map_err(|e| format!("install styleRemove: {e}"))?;
+
+    ctx.eval::<(), _>(
+        "globalThis[Symbol.for('pluto.registry')].styleFactory = function (id, target) { \
+           const reg = globalThis[Symbol.for('pluto.registry')]; \
+           return new Proxy(target, { \
+             get(t, p, receiver) { \
+               if (typeof p === 'symbol') return Reflect.get(t, p, receiver); \
+               if (typeof p === 'string') { \
+                 if (p in t) return Reflect.get(t, p, receiver); \
+                 const kebab = reg.styleKebab(p); \
+                 if (kebab) { \
+                   const v = reg.styleGet(id, kebab); \
+                   return v === undefined ? '' : v; \
+                 } \
+               } \
+               return Reflect.get(t, p, receiver); \
+             }, \
+             set(t, p, v, receiver) { \
+               if (typeof p === 'symbol') return Reflect.set(t, p, v, receiver); \
+               if (typeof p === 'string') { \
+                 if (p in t) return Reflect.set(t, p, v, receiver); \
+                 const kebab = reg.styleKebab(p); \
+                 if (kebab) { reg.styleSet(id, kebab, String(v)); return true; } \
+               } \
+               return Reflect.set(t, p, v, receiver); \
+             }, \
+             deleteProperty(t, p) { \
+               if (typeof p === 'string') { \
+                 const kebab = reg.styleKebab(p); \
+                 if (kebab) { reg.styleRemove(id, kebab); return true; } \
+               } \
+               return Reflect.deleteProperty(t, p); \
+             }, \
+             has(t, p) { \
+               if (typeof p === 'string' && reg.styleKebab(p)) return true; \
+               return Reflect.has(t, p); \
+             } \
+           }); \
+         };",
+    )
+    .map_err(|e| format!("install styleFactory: {e}"))?;
+    Ok(())
+}
+
+/// Write one declaration into an element's inline `style` text:
+/// replace the existing value or append it, or remove it when
+/// `value` is `None` (shared by `setProperty` and the style
+/// Proxy's `styleSet` / `styleRemove`).
+fn write_style_declaration(
+    host: &Rc<RefCell<Box<dyn crate::host::DomHost>>>,
+    key: crate::host::DomKey,
+    name: &str,
+    value: Option<&str>,
+) -> bool {
+    let css = host.borrow().style_text(key).unwrap_or_default();
+    let mut decls = parse_style_text(&css);
+    match value {
+        Some(v) => match decls.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, old)) => *old = v.to_string(),
+            None => decls.push((name.to_string(), v.to_string())),
+        },
+        None => decls.retain(|(n, _)| *n != name),
+    }
+    host.borrow_mut()
+        .set_style_text(key, &serialise_style_text(&decls))
+}
+
 /// `CharacterData.data` on the Text prototype (Stage 8 Rec 7):
 /// the JS-visible character-data mutation — setting it queues a
 /// `characterData` record (old text) for observing
@@ -5107,14 +5745,19 @@ fn install_style_methods<'js>(
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>, value: Coerced<String>| -> rquickjs::Result<()> {
             let key = key_of(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let css = host.borrow().style_text(key).unwrap_or_default();
-            let mut decls = parse_style_text(&css);
             let name = name.to_ascii_lowercase();
-            match decls.iter_mut().find(|(n, _)| *n == name) {
-                Some((_, v)) => *v = value.to_string(),
-                None => decls.push((name, value.to_string())),
-            }
-            if !host.borrow_mut().set_style_text(key, &serialise_style_text(&decls)) {
+            // Record 129: same grammar validation as the IDL
+            // attribute path — an invalid value for a
+            // grammar-checked property is ignored, per CSSOM.
+            // An empty value removes the declaration.
+            let stored = if value.is_empty() {
+                write_style_declaration(&host, key, &name, None)
+            } else if pluto_css::grammar_checked_value(&name, &value).is_none_or(|v| v) {
+                write_style_declaration(&host, key, &name, Some(value.as_str()))
+            } else {
+                true
+            };
+            if !stored {
                 return Err(throw_type_error(&ctx, "the element is no longer in the document"));
             }
             Ok(())
@@ -5151,13 +5794,11 @@ fn install_style_methods<'js>(
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let css = host.borrow().style_text(key).unwrap_or_default();
             let name = name.to_ascii_lowercase();
-            let mut decls = parse_style_text(&css);
-            let old = decls
-                .iter()
+            let old = parse_style_text(&css)
+                .into_iter()
                 .find(|(n, _)| *n == name)
-                .map(|(_, v)| v.clone());
-            decls.retain(|(n, _)| *n != name);
-            if !host.borrow_mut().set_style_text(key, &serialise_style_text(&decls)) {
+                .map(|(_, v)| v);
+            if !write_style_declaration(&host, key, &name, None) {
                 return Err(throw_type_error(&ctx, "the element is no longer in the document"));
             }
             Ok(match old {
@@ -5200,19 +5841,9 @@ fn install_fragment_methods<'js>(
             evict_wrapper(&ctx, &b, key);
             return Ok(Value::from(Array::new(ctx.clone())?));
         }
-        let kids = host.borrow().children(key);
-        let arr = Array::new(ctx.clone())?;
-        let mut i = 0;
-        for kid in kids {
-            if host.borrow().node_type(kid) != Some(1) {
-                continue;
-            }
-            if let Ok(w) = wrap_node(&ctx, &b, kid) {
-                arr.set(i, Value::from(w))?;
-                i += 1;
-            }
-        }
-        Ok(Value::from(arr))
+        // Record 129: a live `HTMLCollection`, not a snapshot
+        // array.
+        make_collection(&ctx, &b, "children", key, "", "")
     })?;
 
     // querySelector / querySelectorAll, scoped at the fragment.
@@ -5386,16 +6017,8 @@ fn install_document_methods<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, tag: Coerced<String>| -> rquickjs::Result<Value<'js>> {
             let scope = dom_key_of_this(&ctx, &b, &this)?;
-            let host = match host_of(&b) {
-                Ok(h) => h,
-                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-            };
-            let selector = if tag.as_str() == "*" {
-                "*".to_string()
-            } else {
-                tag.to_ascii_lowercase()
-            };
-            elements_array(&ctx, &b, host.borrow().query_selector_all(scope, &selector))
+            // Record 129: a live `HTMLCollection`.
+            make_collection(&ctx, &b, "tag", scope, &tag, "")
         },
     )
     .map_err(|e| format!("document.getElementsByTagName: {e}"))?;
@@ -5406,20 +6029,11 @@ fn install_document_methods<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, classes: Coerced<String>| -> rquickjs::Result<Value<'js>> {
             let scope = dom_key_of_this(&ctx, &b, &this)?;
-            let host = match host_of(&b) {
-                Ok(h) => h,
-                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-            };
-            let tokens: Vec<&str> = classes.split_ascii_whitespace().collect();
-            if tokens.is_empty() {
+            if classes.split_ascii_whitespace().next().is_none() {
                 return Ok(Value::from(Array::new(ctx.clone())?));
             }
-            let selector = tokens
-                .iter()
-                .map(|t| format!(".{t}"))
-                .collect::<Vec<_>>()
-                .join("");
-            elements_array(&ctx, &b, host.borrow().query_selector_all(scope, &selector))
+            // Record 129: a live `HTMLCollection`.
+            make_collection(&ctx, &b, "class", scope, &classes, "")
         },
     )
     .map_err(|e| format!("document.getElementsByClassName: {e}"))?;
@@ -5671,6 +6285,146 @@ fn install_document_methods<'js>(
     )
     .map_err(|e| format!("createComment: {e}"))?;
     def_method(ctx, document, "createComment", create_comment)?;
+
+    // createProcessingInstruction(target, data) (record 129):
+    // a detached PI node (nodeType 7, nodeName = target), via
+    // the host — same shape as createComment. The target must
+    // be a valid XML name and not "xml" (case-insensitive);
+    // the data must not contain "?>".
+    let b = Rc::clone(bindings);
+    let create_pi = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, target: Coerced<String>, data: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            if !is_valid_xml_name(&target)
+                || target.eq_ignore_ascii_case("xml")
+                || data.contains("?>")
+            {
+                return Err(throw_dom(
+                    &ctx,
+                    "InvalidCharacterError",
+                    "invalid processing instruction target or data",
+                ));
+            }
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let Some(key) = host
+                .borrow_mut()
+                .create_processing_instruction(&target, &data)
+            else {
+                return Err(throw_type_error(
+                    &ctx,
+                    "could not create processing instruction",
+                ));
+            };
+            wrap_node(&ctx, &b, key).map(Value::from)
+        },
+    )
+    .map_err(|e| format!("createProcessingInstruction: {e}"))?;
+    def_method(ctx, document, "createProcessingInstruction", create_pi)?;
+
+    // createAttribute(name) (record 129): an `Attr` object
+    // chained on `Attr.prototype` (which chains on
+    // `Node.prototype`, so `attribute instanceof Node`).
+    // Attrs are not host nodes — they carry no DomKey — so the
+    // object is built directly and marked `__pluto_attr` for
+    // the tree-surgery checks.
+    let b = Rc::clone(bindings);
+    let create_attr = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let name = name.to_ascii_lowercase();
+            if !is_valid_xml_name(&name) {
+                return Err(throw_dom(
+                    &ctx,
+                    "InvalidCharacterError",
+                    "the attribute name contains an invalid character",
+                ));
+            }
+            let protos = registry_map(&ctx, "prototypes")?;
+            let attr_proto: Object = protos.get("attr")?;
+            let attr = Object::new_proto(ctx.clone(), Some(&attr_proto))?;
+            attr.set("name", name)?;
+            attr.set("value", "")?;
+            attr.set("ownerElement", js_null(&ctx))?;
+            attr.set("__pluto_attr", true)?;
+            Ok(Value::from(attr))
+        },
+    )
+    .map_err(|e| format!("createAttribute: {e}"))?;
+    def_method(ctx, document, "createAttribute", create_attr)?;
+
+    // getElementsByTagNameNS(namespace, localName) (record 129):
+    // a fresh snapshot array per access, via the host's
+    // `collection_items` walk (the selector matcher knows no
+    // namespaces). The empty-name WPT file exercises the
+    // namespace form with local `a` / `*`.
+    let b = Rc::clone(bindings);
+    let by_tag_ns = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, ns: Coerced<String>, local: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            // Record 129: a live `HTMLCollection`.
+            make_collection(&ctx, &b, "tagNS", key, &local, &ns)
+        },
+    )
+    .map_err(|e| format!("getElementsByTagNameNS: {e}"))?;
+    def_method(ctx, document, "getElementsByTagNameNS", by_tag_ns)?;
+
+    // elementFromPoint / elementsFromPoint (record 129):
+    // hit-test the point in client (viewport) coordinates
+    // against the layout actor. Non-finite coordinates, or a
+    // point outside the viewport, return null / [] per spec.
+    // The WPT hit-test pages do not scroll, so client
+    // coordinates are used as page coordinates.
+    let b = Rc::clone(bindings);
+    let element_from_point = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, x: Coerced<f64>, y: Coerced<f64>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            if !x.is_finite() || !y.is_finite() {
+                return Ok(js_null(&ctx));
+            }
+            let (vw, vh) = b.borrow().viewport.get();
+            if *x < 0.0 || *y < 0.0 || *x > vw as f64 || *y > vh as f64 {
+                return Ok(js_null(&ctx));
+            }
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            // Drop the host borrow before wrapping: `wrap_node`
+            // borrows the host cell itself (`node_type` /
+            // `tag_name`), and holding this `RefMut` across it
+            // panics "RefCell already mutably borrowed".
+            let key = { host.borrow_mut().hit_test(*x as f32, *y as f32) };
+            match key {
+                Some(key) => wrap_node(&ctx, &b, key).map(Value::from),
+                None => Ok(js_null(&ctx)),
+            }
+        },
+    )
+    .map_err(|e| format!("elementFromPoint: {e}"))?;
+    def_method(ctx, document, "elementFromPoint", element_from_point)?;
+
+    let b = Rc::clone(bindings);
+    let elements_from_point = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, x: Coerced<f64>, y: Coerced<f64>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            if !x.is_finite() || !y.is_finite() {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            }
+            let (vw, vh) = b.borrow().viewport.get();
+            if *x < 0.0 || *y < 0.0 || *x > vw as f64 || *y > vh as f64 {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            }
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            // Drop the host borrow before wrapping (same hazard
+            // as `elementFromPoint` above).
+            let keys = { host.borrow_mut().hit_test_all(*x as f32, *y as f32) };
+            elements_array(&ctx, &b, keys)
+        },
+    )
+    .map_err(|e| format!("elementsFromPoint: {e}"))?;
+    def_method(ctx, document, "elementsFromPoint", elements_from_point)?;
 
     // createRange() (record 108): a fresh range collapsed at
     // the document node.

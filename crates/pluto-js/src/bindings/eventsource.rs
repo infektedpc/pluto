@@ -310,16 +310,20 @@ fn event_source_new<'js>(
         }
         None => false,
     };
-    let id = {
-        let mut s = bindings.borrow_mut();
-        let id = s.next_event_source_id;
-        s.next_event_source_id += 1;
-        id
-    };
     let protos = registry_map(ctx, "prototypes")?;
     let proto: Object = protos.get("eventSource")?;
     let obj = Object::new_proto(ctx.clone(), Some(&proto))?;
     let target_id = mint_standalone_target(ctx, bindings, &obj)?;
+    // Record 129: the state is keyed by the standalone target
+    // id, NOT a separate counter — `es_id_of` (used by
+    // `close()` / `readyState`) reads the target id off the
+    // object, so a separate `next_event_source_id` only matched
+    // by coincidence (both counters start at 1). Minting a
+    // standalone id for `performance` at realm setup shifted
+    // the wrapper counter by one, so `close()` looked up a
+    // nonexistent state, never set CLOSED, and the source
+    // reconnected forever.
+    let id = target_id;
     bindings.borrow_mut().event_sources.insert(
         id,
         EventSourceState {

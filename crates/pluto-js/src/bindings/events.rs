@@ -9,11 +9,12 @@
 //! click) arrives as a task on the user-interaction source — see
 //! [`dispatch_external`], driven by `TabJs::dispatch_event`.
 //!
-//! Each listener callback runs with a microtask checkpoint after it
-//! (the engine's pending-job queue is drained from inside the
-//! dispatch, one job at a time). A throwing listener is reported
-//! into [`BindingState::errors`] and dispatch continues with the
-//! next listener.
+//! Each listener callback runs without a microtask checkpoint
+//! after it (record 129): DOM "inner invoke" performs none
+//! between listeners — microtasks run after the dispatch
+//! completes, at the task's checkpoint. A throwing listener is
+//! reported into [`BindingState::errors`] and dispatch continues
+//! with the next listener.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -49,6 +50,79 @@ pub fn install_events<'js>(
         .set("dispatchEvent", dispatch)
         .map_err(|e| format!("dispatchEvent: {e}"))?;
 
+    // --- `EventTarget` constructor (record 129) ---
+    // `new EventTarget()` mints a registry target id on the
+    // instance (the same mechanism `WebSocket` / `EventSource`
+    // use, via `mint_standalone_target`); the prototype above
+    // carries the three listener methods. Calling it without
+    // `new` throws, per WebIDL.
+    let b = Rc::clone(bindings);
+    let event_target_ctor = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(obj) = this.as_object() else {
+                return Err(throw_type_error(
+                    &ctx,
+                    "EventTarget constructor requires new",
+                ));
+            };
+            if Value::from(obj.clone()) == Value::from(ctx.globals()) {
+                return Err(throw_type_error(
+                    &ctx,
+                    "EventTarget constructor requires new",
+                ));
+            }
+            mint_standalone_target(&ctx, &b, obj)?;
+            // Set the instance's prototype explicitly: the
+            // "prototype" property set below does not take
+            // effect for a Rust function, so without this the
+            // instance chains to `Object.prototype` and has no
+            // listener methods. The prototype is looked up from
+            // the registry on each call — capturing the `Object`
+            // in this closure would be a GC-invisible root and
+            // abort the process at `JS_FreeRuntime` (the same
+            // hazard `install_dom_constructors` documents).
+            let protos = registry_map(&ctx, "prototypes")?;
+            let proto: Object = protos.get("eventTarget")?;
+            obj.set_prototype(Some(&proto))?;
+            // Return `this` explicitly: a constructor that
+            // returns `undefined` makes `new EventTarget()`
+            // evaluate to `undefined` here (the Rust-function
+            // constructor path does not fall back to the fresh
+            // instance the way a JS function does).
+            Ok(this)
+        },
+    )
+    // A plain `Function::new` is not constructable — `new
+    // EventTarget()` throws "not a constructor" without the
+    // constructor bit (record 129).
+    .map(|f| f.with_constructor(true))
+    .map_err(|e| format!("EventTarget constructor: {e}"))?;
+    target_proto
+        .set("constructor", event_target_ctor.clone())
+        .map_err(|e| format!("EventTarget.prototype.constructor: {e}"))?;
+    event_target_ctor
+        .set("prototype", target_proto.clone())
+        .map_err(|e| format!("EventTarget.prototype: {e}"))?;
+    globals
+        .set("EventTarget", event_target_ctor)
+        .map_err(|e| format!("install EventTarget: {e}"))?;
+
+    // `performance` is an `EventTarget` (record 129): it is a
+    // plain object, so it gets the three listener methods
+    // directly. It is installed by the realm globals before the
+    // bindings run, so it exists by now.
+    if let Ok(perf) = globals.get::<_, Object>("performance") {
+        install_event_target_methods(ctx, bindings, &perf)?;
+    }
+
+    // `window.event` starts as `undefined` (record 129): the
+    // WPT `event-global` file asserts the own property exists.
+    // Dispatch sets it for the duration and restores it after.
+    globals
+        .set("event", js(ctx, ()))
+        .map_err(|e| format!("install window.event: {e}"))?;
+
     // --- Event / CustomEvent (JS constructors; the objects are pure
     // JS, the dispatch walk in Rust reads/writes their properties) ---
     ctx.eval::<(), _>(
@@ -58,25 +132,39 @@ pub fn install_events<'js>(
            this.bubbles = !!(eventInit && eventInit.bubbles); \
            this.cancelable = !!(eventInit && eventInit.cancelable); \
            this.composed = !!(eventInit && eventInit.composed); \
+           this.isTrusted = false; \
            this.target = null; this.currentTarget = null; this.eventPhase = 0; \
+           this.srcElement = null; \
            this.defaultPrevented = false; this.cancelBubble = false; \
            this.timeStamp = performance.now(); \
          }; \
+         Event.NONE = 0; Event.CAPTURING_PHASE = 1; Event.AT_TARGET = 2; Event.BUBBLING_PHASE = 3; \
          Event.prototype.preventDefault = function () { \
-           if (this.cancelable) this.defaultPrevented = true; \
+           if (this.cancelable && !this.__pluto_in_passive) this.defaultPrevented = true; \
          }; \
          Event.prototype.stopPropagation = function () { this.cancelBubble = true; }; \
          Event.prototype.stopImmediatePropagation = function () { \
            this.cancelBubble = true; this.__pluto_stop_immediate = true; \
          }; \
          Event.prototype.initEvent = function (type, bubbles, cancelable) { \
+           if (this.__pluto_dispatching) return; \
            this.type = String(type); \
            this.bubbles = !!bubbles; \
            this.cancelable = !!cancelable; \
            this.target = null; this.currentTarget = null; this.eventPhase = 0; \
            this.defaultPrevented = false; \
          }; \
+         Object.defineProperty(Event.prototype, 'returnValue', { \
+           get: function () { return !this.defaultPrevented; }, \
+           set: function (v) { if (!v) this.preventDefault(); }, \
+           configurable: true, enumerable: true \
+         }); \
+         Event.prototype.composedPath = function () { \
+           var p = this.__pluto_path; \
+           return Array.isArray(p) ? p.slice() : []; \
+         }; \
          Event.prototype.initUIEvent = function (type, bubbles, cancelable, view, detail) { \
+           if (this.__pluto_dispatching) return; \
            this.initEvent(type, bubbles, cancelable); \
            this.view = (view === undefined) ? null : view; \
            this.detail = (detail === undefined) ? 0 : Number(detail); \
@@ -88,27 +176,56 @@ pub fn install_events<'js>(
          CustomEvent.prototype = Object.create(Event.prototype); \
          CustomEvent.prototype.constructor = CustomEvent; \
          CustomEvent.prototype.initCustomEvent = function (type, bubbles, cancelable, detail) { \
+           if (this.__pluto_dispatching) return; \
            this.initEvent(type, bubbles, cancelable); \
            this.detail = (detail === undefined) ? null : detail; \
          }; \
-         globalThis.KeyboardEvent = function KeyboardEvent(type, eventInit) { \
+         globalThis.UIEvent = function UIEvent(type, eventInit) { \
+           if (!(this instanceof UIEvent)) throw new TypeError('UIEvent constructor requires new'); \
            Event.call(this, type, eventInit); \
-           this.key = (eventInit && 'key' in eventInit) ? String(eventInit.key) : ''; \
-           this.code = (eventInit && 'code' in eventInit) ? String(eventInit.code) : ''; \
-           this.repeat = !!(eventInit && eventInit.repeat); \
+           var view = (eventInit && 'view' in eventInit) ? eventInit.view : null; \
+           if (view !== null && view !== undefined && view !== window) throw new TypeError('UIEvent view must be a Window or null'); \
+           this.view = (view === undefined || view === null) ? null : view; \
+           this.detail = (eventInit && 'detail' in eventInit) ? Number(eventInit.detail) : 0; \
          }; \
-         KeyboardEvent.prototype = Object.create(Event.prototype); \
-         KeyboardEvent.prototype.constructor = KeyboardEvent; \
+         UIEvent.prototype = Object.create(Event.prototype); \
+         UIEvent.prototype.constructor = UIEvent; \
+         globalThis.FocusEvent = function FocusEvent(type, eventInit) { \
+           if (!(this instanceof FocusEvent)) throw new TypeError('FocusEvent constructor requires new'); \
+           UIEvent.call(this, type, eventInit); \
+           this.relatedTarget = (eventInit && 'relatedTarget' in eventInit) ? eventInit.relatedTarget : null; \
+         }; \
+         FocusEvent.prototype = Object.create(UIEvent.prototype); \
+         FocusEvent.prototype.constructor = FocusEvent; \
          globalThis.MouseEvent = function MouseEvent(type, eventInit) { \
-           Event.call(this, type, eventInit); \
+           if (!(this instanceof MouseEvent)) throw new TypeError('MouseEvent constructor requires new'); \
+           UIEvent.call(this, type, eventInit); \
+           this.__pluto_mouse_event = true; \
+           this.screenX = (eventInit && 'screenX' in eventInit) ? Number(eventInit.screenX) : 0; \
+           this.screenY = (eventInit && 'screenY' in eventInit) ? Number(eventInit.screenY) : 0; \
            this.clientX = (eventInit && 'clientX' in eventInit) ? Number(eventInit.clientX) : 0; \
            this.clientY = (eventInit && 'clientY' in eventInit) ? Number(eventInit.clientY) : 0; \
+           this.ctrlKey = !!(eventInit && eventInit.ctrlKey); \
+           this.shiftKey = !!(eventInit && eventInit.shiftKey); \
+           this.altKey = !!(eventInit && eventInit.altKey); \
+           this.metaKey = !!(eventInit && eventInit.metaKey); \
            this.button = (eventInit && 'button' in eventInit) ? Number(eventInit.button) : 0; \
            this.buttons = (eventInit && 'buttons' in eventInit) ? Number(eventInit.buttons) : 0; \
+           this.relatedTarget = (eventInit && 'relatedTarget' in eventInit) ? eventInit.relatedTarget : null; \
          }; \
-         MouseEvent.prototype = Object.create(Event.prototype); \
+         MouseEvent.prototype = Object.create(UIEvent.prototype); \
          MouseEvent.prototype.constructor = MouseEvent; \
+         MouseEvent.prototype.getModifierState = function (key) { \
+           switch (key) { \
+             case 'Control': return !!this.ctrlKey; \
+             case 'Shift': return !!this.shiftKey; \
+             case 'Alt': return !!this.altKey; \
+             case 'Meta': return !!this.metaKey; \
+             default: return false; \
+           } \
+         }; \
          MouseEvent.prototype.initMouseEvent = function (type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) { \
+           if (this.__pluto_dispatching) return; \
            this.initUIEvent(type, bubbles, cancelable, view, detail); \
            this.screenX = Number(screenX) || 0; this.screenY = Number(screenY) || 0; \
            this.clientX = Number(clientX) || 0; this.clientY = Number(clientY) || 0; \
@@ -116,6 +233,75 @@ pub fn install_events<'js>(
            this.button = Number(button) || 0; \
            this.relatedTarget = (relatedTarget === undefined) ? null : relatedTarget; \
          }; \
+         globalThis.WheelEvent = function WheelEvent(type, eventInit) { \
+           if (!(this instanceof WheelEvent)) throw new TypeError('WheelEvent constructor requires new'); \
+           MouseEvent.call(this, type, eventInit); \
+           this.deltaX = (eventInit && 'deltaX' in eventInit) ? Number(eventInit.deltaX) : 0; \
+           this.deltaY = (eventInit && 'deltaY' in eventInit) ? Number(eventInit.deltaY) : 0; \
+           this.deltaZ = (eventInit && 'deltaZ' in eventInit) ? Number(eventInit.deltaZ) : 0; \
+           this.deltaMode = (eventInit && 'deltaMode' in eventInit) ? Number(eventInit.deltaMode) : 0; \
+         }; \
+         WheelEvent.prototype = Object.create(MouseEvent.prototype); \
+         WheelEvent.prototype.constructor = WheelEvent; \
+         globalThis.KeyboardEvent = function KeyboardEvent(type, eventInit) { \
+           if (!(this instanceof KeyboardEvent)) throw new TypeError('KeyboardEvent constructor requires new'); \
+           UIEvent.call(this, type, eventInit); \
+           this.key = (eventInit && 'key' in eventInit) ? String(eventInit.key) : ''; \
+           this.code = (eventInit && 'code' in eventInit) ? String(eventInit.code) : ''; \
+           this.location = (eventInit && 'location' in eventInit) ? Number(eventInit.location) : 0; \
+           this.repeat = !!(eventInit && eventInit.repeat); \
+           this.isComposing = !!(eventInit && eventInit.isComposing); \
+           this.ctrlKey = !!(eventInit && eventInit.ctrlKey); \
+           this.shiftKey = !!(eventInit && eventInit.shiftKey); \
+           this.altKey = !!(eventInit && eventInit.altKey); \
+           this.metaKey = !!(eventInit && eventInit.metaKey); \
+           this.charCode = (eventInit && 'charCode' in eventInit) ? Number(eventInit.charCode) : 0; \
+           this.keyCode = (eventInit && 'keyCode' in eventInit) ? Number(eventInit.keyCode) : 0; \
+           this.which = (eventInit && 'which' in eventInit) ? Number(eventInit.which) : 0; \
+         }; \
+         KeyboardEvent.prototype = Object.create(UIEvent.prototype); \
+         KeyboardEvent.prototype.constructor = KeyboardEvent; \
+         KeyboardEvent.prototype.getModifierState = MouseEvent.prototype.getModifierState; \
+         KeyboardEvent.prototype.initKeyboardEvent = function (type, bubbles, cancelable, view, key, location, modifiersList, repeat, locale) { \
+           if (this.__pluto_dispatching) return; \
+           this.initUIEvent(type, bubbles, cancelable, view, 0); \
+           this.key = (key === undefined) ? '' : String(key); \
+           this.location = Number(location) || 0; \
+           var mods = (modifiersList === undefined || modifiersList === null) ? [] : String(modifiersList).split(' '); \
+           this.ctrlKey = mods.indexOf('Control') !== -1; \
+           this.shiftKey = mods.indexOf('Shift') !== -1; \
+           this.altKey = mods.indexOf('Alt') !== -1; \
+           this.metaKey = mods.indexOf('Meta') !== -1; \
+           this.repeat = !!repeat; \
+           this.locale = (locale === undefined) ? '' : String(locale); \
+         }; \
+         globalThis.CompositionEvent = function CompositionEvent(type, eventInit) { \
+           if (!(this instanceof CompositionEvent)) throw new TypeError('CompositionEvent constructor requires new'); \
+           UIEvent.call(this, type, eventInit); \
+           this.data = (eventInit && 'data' in eventInit) ? String(eventInit.data) : ''; \
+         }; \
+         CompositionEvent.prototype = Object.create(UIEvent.prototype); \
+         CompositionEvent.prototype.constructor = CompositionEvent; \
+         globalThis.TouchEvent = function TouchEvent(type, eventInit) { \
+           if (!(this instanceof TouchEvent)) throw new TypeError('TouchEvent constructor requires new'); \
+           UIEvent.call(this, type, eventInit); \
+           this.touches = (eventInit && 'touches' in eventInit && eventInit.touches) ? eventInit.touches : []; \
+           this.targetTouches = (eventInit && 'targetTouches' in eventInit && eventInit.targetTouches) ? eventInit.targetTouches : []; \
+           this.changedTouches = (eventInit && 'changedTouches' in eventInit && eventInit.changedTouches) ? eventInit.changedTouches : []; \
+           this.ctrlKey = !!(eventInit && eventInit.ctrlKey); \
+           this.shiftKey = !!(eventInit && eventInit.shiftKey); \
+           this.altKey = !!(eventInit && eventInit.altKey); \
+           this.metaKey = !!(eventInit && eventInit.metaKey); \
+         }; \
+         TouchEvent.prototype = Object.create(UIEvent.prototype); \
+         TouchEvent.prototype.constructor = TouchEvent; \
+         globalThis.GamepadEvent = function GamepadEvent(type, eventInit) { \
+           if (!(this instanceof GamepadEvent)) throw new TypeError('GamepadEvent constructor requires new'); \
+           Event.call(this, type, eventInit); \
+           this.gamepad = (eventInit && 'gamepad' in eventInit) ? eventInit.gamepad : null; \
+         }; \
+         GamepadEvent.prototype = Object.create(Event.prototype); \
+         GamepadEvent.prototype.constructor = GamepadEvent; \
          globalThis.InputEvent = function InputEvent(type, eventInit) { \
            Event.call(this, type, eventInit); \
            this.data = (eventInit && 'data' in eventInit) ? eventInit.data : null; \
@@ -210,6 +396,30 @@ fn make_listener_functions<'js>(
     Ok((add, remove, dispatch))
 }
 
+/// Install the three `EventTarget` methods on an arbitrary object
+/// (record 129): the `performance` object is an `EventTarget`
+/// but a plain object, so it gets the methods directly instead
+/// of inheriting a prototype.
+pub fn install_event_target_methods<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    obj: &Object<'js>,
+) -> Result<(), String> {
+    // The object needs a registry target id of its own, or
+    // `target_id_of_this` throws "not an EventTarget" when the
+    // methods run (the `performance` object has no DomKey).
+    mint_standalone_target(ctx, bindings, obj)
+        .map_err(|e| format!("mint standalone target: {e}"))?;
+    let (add, remove, dispatch) = make_listener_functions(ctx, bindings)?;
+    obj.set("addEventListener", add)
+        .map_err(|e| format!("addEventListener: {e}"))?;
+    obj.set("removeEventListener", remove)
+        .map_err(|e| format!("removeEventListener: {e}"))?;
+    obj.set("dispatchEvent", dispatch)
+        .map_err(|e| format!("dispatchEvent: {e}"))?;
+    Ok(())
+}
+
 /// Install the `EventTarget` methods directly on `globalThis`
 /// (`window` is an `EventTarget`, but the global object does not
 /// inherit `EventTarget.prototype`).
@@ -290,27 +500,111 @@ fn listener_array<'js>(
     Ok(value.as_object().and_then(|o| o.clone().into_array()))
 }
 
-/// Parse `addEventListener` options: `true` → capture; an object →
-/// `{ capture, once, passive }`. M4: `passive` is stored but the
-/// dispatch does not consult it (no scrolling to cancel yet).
-fn parse_options(
-    ctx: &Ctx<'_>,
-    options: Option<Value<'_>>,
-) -> rquickjs::Result<(bool, bool, bool)> {
+/// JS `ToBoolean` for an options value (record 129): the old
+/// code only recognised real booleans, so `addEventListener(t,
+/// h, 2.3)` and `{capture: 2}` silently became `capture: false`
+/// (the WPT `EventListenerOptions-capture` file fails all four
+/// of its tests on that alone).
+fn to_boolean(value: &Value<'_>) -> bool {
+    if let Some(b) = value.as_bool() {
+        return b;
+    }
+    if value.is_undefined() || value.is_null() {
+        return false;
+    }
+    if let Some(n) = value.as_number() {
+        return n != 0.0 && !n.is_nan();
+    }
+    if let Some(s) = value.as_string() {
+        // ToBoolean for strings: only "" is false. A string
+        // that fails UTF-8 conversion is still non-empty.
+        return s.to_string().map(|s| !s.is_empty()).unwrap_or(true);
+    }
+    // Objects, functions, symbols, bigints are truthy.
+    true
+}
+
+/// Parse `addEventListener` options: `true` → capture; an object
+/// → `{ capture, once, passive }`. Returns
+/// `(capture, once, passive)` where `passive` is `None` when the
+/// option was omitted (or explicitly `undefined`) — the caller
+/// fills the DOM "default passive value" in that case. Record
+/// 129: the old code read `passive` as a plain bool (so
+/// `{passive: undefined}` collapsed to `false`, breaking the
+/// `passive-by-default` file) and never consulted it at
+/// dispatch; both are fixed here and in `invoke_listeners`.
+fn parse_options<'js>(
+    ctx: &Ctx<'js>,
+    options: Option<Value<'js>>,
+) -> rquickjs::Result<(bool, bool, Option<bool>)> {
     let Some(options) = options else {
-        return Ok((false, false, false));
+        return Ok((false, false, None));
     };
-    if let Some(b) = options.as_bool() {
-        return Ok((b, false, false));
+    if options.is_undefined() || options.is_null() {
+        return Ok((false, false, None));
+    }
+    if options.is_bool() || options.is_number() || options.is_string() {
+        return Ok((to_boolean(&options), false, None));
     }
     if let Some(obj) = options.as_object() {
-        let capture: bool = obj.get("capture").unwrap_or(false);
-        let once: bool = obj.get("once").unwrap_or(false);
-        let passive: bool = obj.get("passive").unwrap_or(false);
-        return Ok((capture, once, passive));
+        let capture: Value = obj.get("capture").unwrap_or_else(|_| js(ctx, ()));
+        let once: Value = obj.get("once").unwrap_or_else(|_| js(ctx, ()));
+        let passive: Value = obj.get("passive").unwrap_or_else(|_| js(ctx, ()));
+        let passive = if passive.is_undefined() || passive.is_null() {
+            None
+        } else {
+            Some(to_boolean(&passive))
+        };
+        return Ok((to_boolean(&capture), to_boolean(&once), passive));
     }
-    let _ = ctx;
-    Ok((false, false, false))
+    Ok((false, false, None))
+}
+
+/// Whether `ty` is passive by default on `target` (DOM spec
+/// "default passive value", record 129): `touchstart` /
+/// `touchmove` / `wheel` / `mousewheel` are passive by default
+/// on the window, the document, the document element, and the
+/// body — and nowhere else (a `div`, a standalone `EventTarget`,
+/// `performance` are all non-passive by default).
+fn default_passive(
+    state: &Rc<RefCell<BindingState>>,
+    target: u64,
+    ty: &str,
+) -> bool {
+    if !matches!(ty, "touchstart" | "touchmove" | "wheel" | "mousewheel") {
+        return false;
+    }
+    if target == WINDOW_TARGET_ID {
+        return true;
+    }
+    let Some(key) = state.borrow().wrapper_keys.get(&target).copied() else {
+        return false;
+    };
+    let Some(host) = state.borrow().host.clone() else {
+        return false;
+    };
+    let host = host.borrow();
+    let Some(doc) = host.document_node() else {
+        return false;
+    };
+    if key == doc {
+        return true;
+    }
+    let html = host
+        .children(doc)
+        .into_iter()
+        .find(|k| host.node_type(*k) == Some(1));
+    if let Some(html) = html {
+        if key == html {
+            return true;
+        }
+        for kid in host.children(html) {
+            if host.tag_name(kid).as_deref() == Some("body") && key == kid {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn add_event_listener<'js>(
@@ -321,12 +615,25 @@ fn add_event_listener<'js>(
     listener: Value<'js>,
     options: Option<Value<'js>>,
 ) -> rquickjs::Result<()> {
-    // A null listener is ignored per DOM (not an error).
-    if listener.is_null() || listener.is_undefined() || !listener.is_function() {
+    // The options are read FIRST, even for a null listener: the
+    // WPT `EventListenerOptions-capture` file registers `null`
+    // with a getter-bearing options object and asserts the
+    // `capture` getter ran.
+    let (capture, once, passive_opt) = parse_options(ctx, options)?;
+    // A null / undefined listener is ignored per DOM (not an
+    // error). An object listener is accepted — its `handleEvent`
+    // is read at dispatch time, so it may be added later (the
+    // WPT `EventTarget-this-of-listener` file requires this).
+    if listener.is_null() || listener.is_undefined() {
         return Ok(());
     }
-    let (capture, once, passive) = parse_options(ctx, options)?;
+    if !listener.is_function() && listener.as_object().is_none() {
+        return Ok(());
+    }
     let target = target_id_of_this(ctx, state, &this)?;
+    // An omitted `passive` fills the default-passive rule for
+    // this target; an explicit value wins.
+    let passive = passive_opt.unwrap_or_else(|| default_passive(state, target, ty));
     let key = listeners_key(target, ty);
     let map = registry_map(ctx, "listeners")?;
     let mut records: Vec<Value> = Vec::new();
@@ -338,7 +645,7 @@ fn add_event_listener<'js>(
             }
         }
     }
-    // Duplicate (same function, same capture) is ignored.
+    // Duplicate (same function/object, same capture) is ignored.
     for record in &records {
         if let Some(obj) = record.as_object() {
             let func: Value = obj.get("func")?;
@@ -371,10 +678,15 @@ fn remove_event_listener<'js>(
     listener: Value<'js>,
     options: Option<Value<'js>>,
 ) -> rquickjs::Result<()> {
-    if listener.is_null() || listener.is_undefined() || !listener.is_function() {
+    // The options are read first, as in `add_event_listener`
+    // (the capture-getter test covers removal too).
+    let (capture, _, _) = parse_options(ctx, options)?;
+    if listener.is_null() || listener.is_undefined() {
         return Ok(());
     }
-    let (capture, _, _) = parse_options(ctx, options)?;
+    if !listener.is_function() && listener.as_object().is_none() {
+        return Ok(());
+    }
     let target = target_id_of_this(ctx, state, &this)?;
     let key = listeners_key(target, ty);
     let Some(arr) = listener_array(ctx, &key)? else {
@@ -465,8 +777,57 @@ pub fn dispatch_to_target<'js>(
     let bubbles: bool = event_obj.get("bubbles").unwrap_or(false);
     let cancelable: bool = event_obj.get("cancelable").unwrap_or(false);
     event_obj.set("target", target_object(ctx, state, target)?)?;
+    event_obj.set("srcElement", target_object(ctx, state, target)?)?;
     event_obj.set("__pluto_dispatching", true)?;
+    // `window.event` is the event being dispatched, for the
+    // duration of the dispatch (record 129). The previous value
+    // is restored on exit — including through nested dispatches
+    // (the outer event is restored, not `undefined`) — via the
+    // drop guard below. But a script-replaced value (e.g. the
+    // string `"foo"`) must survive the dispatch untouched:
+    // `window.event` is `[Replaceable]`, so once script assigns
+    // it, dispatch no longer takes it over
+    // (event-global-replaceable). Only take over when the current
+    // value is unset or already an event object.
+    let globals = ctx.globals();
+    let prev_window_event: Value = globals.get("event").unwrap_or_else(|_| js(ctx, ()));
+    let take_over = prev_window_event.is_undefined()
+        || is_event_object(ctx, &prev_window_event);
+    let _guard = if take_over {
+        let _ = globals.set("event", Value::from(event_obj.clone()));
+        Some(RestoreWindowEvent {
+            ctx: ctx.clone(),
+            prev: prev_window_event,
+        })
+    } else {
+        None
+    };
     let path = propagation_path(ctx, state, target);
+    // `composedPath()` (record 129): the path, target-first, for
+    // the duration of the dispatch; cleared to `[]` below so a
+    // post-click handler sees an empty path.
+    {
+        let arr = Array::new(ctx.clone())?;
+        for (i, &node) in path.iter().rev().enumerate() {
+            arr.set(i, target_object(ctx, state, node)?)?;
+        }
+        event_obj.set("__pluto_path", Value::from(arr))?;
+    }
+    // Pre-click activation (record 129, HTML "activation
+    // behavior"): a `click` that is a real mouse event toggles
+    // the nearest activatable checkbox/radio BEFORE the walk, so
+    // handlers already see the new state. A plain `Event('click')`
+    // (wrong event class) does not activate; neither does a
+    // non-bubbling event dispatched on a descendant (the parent
+    // is never reached). The pre-click state is snapshotted so a
+    // canceled click can undo it below.
+    let pre_click = if ty == "click"
+        && event_obj.get::<_, bool>("__pluto_mouse_event").unwrap_or(false)
+    {
+        pre_click_activation(state, &path, bubbles)?
+    } else {
+        None
+    };
     // Phases: capture (window → parent), target, bubble (parent → window).
     let mut stop_after_target = false;
     // Capture: path[0] is the window, path[last] is the target.
@@ -518,8 +879,218 @@ pub fn dispatch_to_target<'js>(
     event_obj.set("currentTarget", rquickjs::Null)?;
     event_obj.set("eventPhase", 0)?;
     event_obj.set("__pluto_dispatching", false)?;
+    event_obj.set("__pluto_in_passive", false)?;
+    event_obj.set("__pluto_path", Value::from(Array::new(ctx.clone())?))?;
+    // Post-click (record 129): a canceled click runs the
+    // "canceled activation steps" — undo the pre-click toggle,
+    // restoring the radio group too. Otherwise the "post-click"
+    // steps fire `input` then `change`. Neither step re-checks
+    // the type or the disabled flag: a handler that morphs the
+    // type or disables the control mid-dispatch must not change
+    // the outcome (legacy-canceled-activation behavior; disabling
+    // in `onclick` must not suppress `oninput` / `onchange`).
     let default_prevented: bool = event_obj.get("defaultPrevented").unwrap_or(false);
+    if let Some(pre) = pre_click {
+        if cancelable && default_prevented {
+            restore_pre_click(state, &pre);
+        } else {
+            for ev_ty in ["input", "change"] {
+                let event: Object = ctx.eval(format!(
+                    "new Event('{ev_ty}', {{ bubbles: true, cancelable: false }})"
+                ))?;
+                let _ = dispatch_to_target(ctx, state, pre.target_id, &event, ev_ty);
+            }
+        }
+    }
     Ok(!(cancelable && default_prevented))
+}
+
+/// Whether `value` looks like one of our Event objects (record 129):
+/// an object with a string `type`, a boolean `isTrusted`, and a
+/// numeric `timeStamp` — all three set by every event constructor.
+/// Tells a script-replaced `window.event` (e.g. `"foo"`) from the
+/// current event being dispatched.
+fn is_event_object<'js>(_ctx: &Ctx<'js>, value: &Value<'js>) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.get::<_, String>("type").is_ok()
+        && obj.get::<_, bool>("isTrusted").is_ok()
+        && obj.get::<_, f64>("timeStamp").is_ok()
+}
+
+/// Restores `globalThis.event` when the dispatch that set it
+/// returns (record 129): nested dispatches restore the outer
+/// event, not `undefined`.
+struct RestoreWindowEvent<'js> {
+    ctx: Ctx<'js>,
+    prev: Value<'js>,
+}
+
+impl Drop for RestoreWindowEvent<'_> {
+    fn drop(&mut self) {
+        let globals = self.ctx.globals();
+        let _ = globals.set("event", self.prev.clone());
+    }
+}
+
+/// The pre-click snapshot (record 129): the activation target's
+/// registry id plus the checked state of every radio in its group
+/// before the toggle, so a canceled click restores it exactly.
+struct PreClickState {
+    target_id: u64,
+    group_before: Vec<(u64, bool)>,
+}
+
+/// Pre-click activation for a `click` (record 129): find the
+/// nearest activatable checkbox/radio on the propagation path —
+/// the target itself, else (when the event bubbles) the nearest
+/// activatable ancestor — toggle it, and snapshot the radio
+/// group first. Runs before the dispatch walk, so handlers see
+/// the toggled state. Disconnected controls activate too (the
+/// WPT detached-click tests require it); `click()` on a disabled
+/// control never reaches here (it returns early in `click()`),
+/// while `dispatchEvent` activates even a disabled control
+/// (legacy-canceled-activation behavior).
+fn pre_click_activation(
+    state: &Rc<RefCell<BindingState>>,
+    path: &[u64],
+    bubbles: bool,
+) -> rquickjs::Result<Option<PreClickState>> {
+    let candidates: Vec<u64> = if bubbles {
+        path.iter().rev().copied().collect()
+    } else {
+        // A non-bubbling event never reaches the ancestors.
+        path.last().copied().into_iter().collect()
+    };
+    let Some(host) = state.borrow().host.clone() else {
+        return Ok(None);
+    };
+    for id in candidates {
+        let Some(key) = state.borrow().wrapper_keys.get(&id).copied() else {
+            continue;
+        };
+        let (is_input, ty) = {
+            let host = host.borrow();
+            let tag = host.tag_name(key);
+            (
+                tag.as_deref() == Some("input"),
+                host.input_type(key).unwrap_or_else(|| "text".to_string()),
+            )
+        };
+        if !is_input || !matches!(ty.as_str(), "checkbox" | "radio") {
+            continue;
+        }
+        // First activatable wins; ancestors past it never run.
+        let group_before = if ty == "radio" {
+            radio_group_members(state, key)
+                .into_iter()
+                .map(|(k, id)| {
+                    let checked = host.borrow().form_checked(k).unwrap_or(false);
+                    (id, checked)
+                })
+                .collect()
+        } else {
+            vec![(
+                id,
+                host.borrow().form_checked(key).unwrap_or(false),
+            )]
+        };
+        {
+            let mut host = host.borrow_mut();
+            if ty == "radio" {
+                for (k, _) in &group_before {
+                    let _ = host.set_form_checked(
+                        state.borrow().wrapper_keys.get(k).copied().unwrap_or(key),
+                        false,
+                    );
+                }
+                let _ = host.set_form_checked(key, true);
+            } else {
+                let checked = host.form_checked(key).unwrap_or(false);
+                let _ = host.set_form_checked(key, !checked);
+            }
+        }
+        return Ok(Some(PreClickState {
+            target_id: id,
+            group_before,
+        }));
+    }
+    Ok(None)
+}
+
+/// The radio group of `key` (record 129): radios with the same
+/// `name` in the same document tree and the same form owner,
+/// as `(DomKey, registry id)` pairs. A disconnected control's
+/// group is itself alone.
+fn radio_group_members(
+    state: &Rc<RefCell<BindingState>>,
+    key: DomKey,
+) -> Vec<(DomKey, u64)> {
+    let Some(host) = state.borrow().host.clone() else {
+        return Vec::new();
+    };
+    let name = host
+        .borrow()
+        .get_attribute(key, "name")
+        .unwrap_or_default();
+    let owner = host.borrow().form_owner(key);
+    let mut members: Vec<(DomKey, u64)> = Vec::new();
+    if let Some(doc) = host.borrow().document_node() {
+        // DFS the document tree in document order.
+        let mut stack = vec![doc];
+        while let Some(cur) = stack.pop() {
+            let children = host.borrow().children(cur);
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+            if cur == doc {
+                continue;
+            }
+            let (is_radio, same_name, same_owner) = {
+                let host = host.borrow();
+                let tag = host.tag_name(cur);
+                let is_radio = tag.as_deref() == Some("input")
+                    && host.input_type(cur).as_deref() == Some("radio");
+                let same_name = host
+                    .get_attribute(cur, "name")
+                    .unwrap_or_default()
+                    == name;
+                let same_owner = host.form_owner(cur) == owner;
+                (is_radio, same_name, same_owner)
+            };
+            if is_radio && same_name && same_owner
+                && let Some(id) = state.borrow().wrapper_ids.get(&cur).copied()
+            {
+                members.push((cur, id));
+            }
+        }
+    }
+    if members.iter().any(|(k, _)| *k == key) {
+        members
+    } else {
+        // Disconnected (or never wrapped): the group is itself.
+        match state.borrow().wrapper_ids.get(&key).copied() {
+            Some(id) => vec![(key, id)],
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Canceled activation steps (record 129): restore every group
+/// member's pre-click checked state, by registry id. Runs even
+/// when a handler morphed the type mid-dispatch — the snapshot
+/// is keyed by id, not by the current type.
+fn restore_pre_click(state: &Rc<RefCell<BindingState>>, pre: &PreClickState) {
+    let Some(host) = state.borrow().host.clone() else {
+        return;
+    };
+    let mut host = host.borrow_mut();
+    for (id, checked) in &pre.group_before {
+        if let Some(key) = state.borrow().wrapper_keys.get(id).copied() {
+            let _ = host.set_form_checked(key, *checked);
+        }
+    }
 }
 
 /// The JS object that is `currentTarget` for a registry target id:
@@ -663,7 +1234,8 @@ fn mint_wrapper_id(state: &Rc<RefCell<BindingState>>) -> u64 {
 /// Run the listeners registered on `node` for `ty`. `capture_only`
 /// selects the capture listeners (capture phase); `at_target` selects
 /// both capture and bubble listeners, in registration order (target
-/// phase). A microtask checkpoint runs after each listener.
+/// phase). No microtask checkpoint runs between listeners (record
+/// 129 — see the note at the end of the listener loop).
 fn invoke_listeners<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<BindingState>>,
@@ -678,7 +1250,7 @@ fn invoke_listeners<'js>(
         return Ok(());
     };
     let len: usize = arr.len();
-    let mut records: Vec<(Value, bool, bool)> = Vec::new();
+    let mut records: Vec<(Value, bool, bool, bool)> = Vec::new();
     for i in 0..len {
         let Ok(record) = arr.get::<Value>(i) else {
             continue;
@@ -687,33 +1259,61 @@ fn invoke_listeners<'js>(
             let func: Value = obj.get("func").unwrap_or_else(|_| js(ctx, ()));
             let capture: bool = obj.get("capture").unwrap_or(false);
             let once: bool = obj.get("once").unwrap_or(false);
-            if !func.is_function() {
-                continue;
-            }
-            if at_target || capture == capture_only {
-                records.push((func, capture, once));
+            let passive: bool = obj.get("passive").unwrap_or(false);
+            if (func.is_function() || func.as_object().is_some())
+                && (at_target || capture == capture_only)
+            {
+                records.push((func, capture, once, passive));
             }
         }
     }
     let mut ran_once: Vec<Value> = Vec::new();
-    for (func, _capture, once) in records {
+    for (func_value, _capture, once, passive) in records {
         if event_obj
             .get::<_, bool>("__pluto_stop_immediate")
             .unwrap_or(false)
         {
             break;
         }
-        let func = match Function::from_js(ctx, func) {
-            Ok(f) => f,
-            Err(_) => continue,
+        // `preventDefault()` is a no-op while a passive listener
+        // runs (DOM "in passive listener" flag): the flag lives
+        // on the event so the JS `preventDefault` can read it,
+        // and the previous value is restored afterwards so a
+        // nested dispatch does not leak it.
+        let prev_passive: bool = event_obj.get("__pluto_in_passive").unwrap_or(false);
+        let _ = event_obj.set("__pluto_in_passive", passive);
+        // A function listener runs with `this` = the
+        // currentTarget. An object listener runs its CURRENT
+        // `handleEvent` (looked up now, not at registration)
+        // with `this` = the object itself — and a function that
+        // merely HAS a `handleEvent` property still runs as a
+        // function (the WPT `EventTarget-this-of-listener` file
+        // asserts both). An object with no callable
+        // `handleEvent` is skipped, not an error.
+        let result: rquickjs::Result<Value> = if func_value.is_function() {
+            match Function::from_js(ctx, func_value.clone()) {
+                Ok(func) => {
+                    let this: Value = event_obj.get("currentTarget")?;
+                    func.call((This(this), Value::from(event_obj.clone())))
+                }
+                Err(_) => Ok(js(ctx, ())),
+            }
+        } else if let Some(obj) = func_value.as_object() {
+            let handler: Value = obj.get("handleEvent").unwrap_or_else(|_| js(ctx, ()));
+            match Function::from_js(ctx, handler) {
+                Ok(func) => func.call((
+                    This(Value::from(obj.clone())),
+                    Value::from(event_obj.clone()),
+                )),
+                Err(_) => Ok(js(ctx, ())),
+            }
+        } else {
+            Ok(js(ctx, ()))
         };
-        // `this` is the currentTarget.
-        let this: Value = event_obj.get("currentTarget")?;
-        let result: rquickjs::Result<Value> =
-            func.call((This(this), Value::from(event_obj.clone())));
         if once {
-            ran_once.push(Value::from(func.clone()));
+            ran_once.push(func_value);
         }
+        let _ = event_obj.set("__pluto_in_passive", prev_passive);
         match result {
             Ok(_) => {}
             Err(_) => {
@@ -732,10 +1332,15 @@ fn invoke_listeners<'js>(
                     .push(format!("event listener threw: {msg}"));
             }
         }
-        // Microtask checkpoint after each listener: drain the
-        // engine's pending jobs (promise reactions the listener
-        // queued) before the next listener runs.
-        while ctx.execute_pending_job() {}
+        // No microtask checkpoint here (record 129): DOM "inner
+        // invoke" performs none between listeners — microtasks run
+        // after the dispatch completes, at the task's checkpoint.
+        // Draining jobs after each listener was observably wrong:
+        // a microtask queued by a click handler ran mid-dispatch
+        // and saw the pre-click state before the canceled-activation
+        // steps restored it (legacy-canceled-activation behavior).
+        // The loop's `microtask_checkpoint` still drains jobs at
+        // task boundaries.
     }
     // `once` listeners fire at most once: drop the ones that ran.
     if !ran_once.is_empty() {
@@ -965,6 +1570,82 @@ pub fn dispatch_storage_event<'js>(
 /// registration order, with `once` never set; setting to `null` /
 /// `undefined` removes it; any other value is ignored (WebIDL:
 /// a non-callable handler is treated as `null`).
+/// The `on*` handler names of `GlobalEventHandlers` (record 129):
+/// installed on the Element and Document prototypes so assigning
+/// e.g. `el.onclick = fn` registers a listener under the same
+/// `"<target-id>:<type>"` key `addEventListener` uses.
+pub const GLOBAL_EVENT_HANDLER_NAMES: &[&str] = &[
+    "abort", "auxclick", "beforeinput", "blur", "cancel", "canplay",
+    "canplaythrough", "change", "click", "close", "contextmenu",
+    "cuechange", "dblclick", "drag", "dragend", "dragenter",
+    "dragleave", "dragover", "dragstart", "drop", "durationchange",
+    "emptied", "ended", "error", "focus", "focusin", "focusout",
+    "formdata", "input", "invalid", "keydown", "keypress", "keyup",
+    "load", "loadeddata", "loadedmetadata", "loadstart", "message",
+    "mousedown", "mouseenter", "mouseleave", "mousemove", "mouseout",
+    "mouseover", "mouseup", "mousewheel", "pause", "play", "playing",
+    "progress", "ratechange", "reset", "resize", "scroll", "seeked",
+    "seeking", "select", "slotchange", "stalled", "submit", "suspend",
+    "timeupdate", "toggle", "volumechange", "waiting", "wheel",
+];
+
+/// An `on*` handler property on a shared prototype (record 129):
+/// like [`install_event_handler_property`], but the target id is
+/// resolved from `this` at call time — the prototype is shared
+/// across elements, so no single id can be captured. Assigning a
+/// function registers it as a listener (replacing the previous
+/// handler); assigning anything else removes it. A `this` with no
+/// live target (the prototype itself) is a no-op.
+pub fn install_element_event_handler_property<'js>(
+    _ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    obj: &Object<'js>,
+    name: &str,
+) -> Result<(), String> {
+    use rquickjs::object::Accessor;
+    let prop = format!("on{name}");
+    let b = Rc::clone(bindings);
+    let name_get = name.to_string();
+    let get = move |ctx: Ctx<'js>, This(this): This<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Ok(id) = target_id_of_this(&ctx, &b, &this) else {
+            return Ok(js_null(&ctx));
+        };
+        let map = registry_map(&ctx, "onhandlers")?;
+        let value = map_get_str(&ctx, &map, &format!("{id}:{name_get}"))?;
+        if value.is_undefined() {
+            Ok(js_null(&ctx))
+        } else {
+            Ok(value)
+        }
+    };
+    let b = Rc::clone(bindings);
+    let name_set = name.to_string();
+    let set = move |ctx: Ctx<'js>, This(this): This<Value<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let Ok(id) = target_id_of_this(&ctx, &b, &this) else {
+            return Ok(());
+        };
+        let handlers = registry_map(&ctx, "onhandlers")?;
+        let key = format!("{id}:{name_set}");
+        let old = map_get_str(&ctx, &handlers, &key)?;
+        if old.is_function() {
+            remove_listener_record(&ctx, id, &name_set, &old)?;
+        }
+        if value.is_function() {
+            add_listener_record(&ctx, id, &name_set, value.clone())?;
+            map_set_str(&ctx, &handlers, &key, value)?;
+        } else {
+            map_delete_str(&ctx, &handlers, &key);
+        }
+        Ok(())
+    };
+    obj.prop(
+        prop.as_str(),
+        Accessor::new(get, set).enumerable().configurable(),
+    )
+    .map_err(|e| format!("on{name} property: {e}"))?;
+    Ok(())
+}
+
 pub fn install_event_handler_property<'js>(
     _ctx: &Ctx<'js>,
     bindings: &Rc<RefCell<BindingState>>,

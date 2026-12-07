@@ -609,8 +609,16 @@ pub fn install_form_methods<'js>(
         Ok(js(&ctx, host.borrow().get_attribute(key, "name").unwrap_or_default()))
     })?;
 
+    // `type` (record 129): the getter reflects the content
+    // attribute (`input` sanitizes to `text` when absent /
+    // unknown; `button` defaults to `submit`). It used to be
+    // getter-only, so `input.type = "checkbox"` silently did
+    // nothing and the click-activation check (which reads the
+    // type) never saw a checkbox — the setter below reflects
+    // the attribute for `input` / `button` and ignores the
+    // assignment for `select` / `textarea` (readonly there).
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "type", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+    let get_type = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
         let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
             return Ok(js_null(&ctx));
         };
@@ -631,7 +639,19 @@ pub fn install_form_methods<'js>(
             _ => return Ok(js_null(&ctx)),
         };
         Ok(js(&ctx, ty))
-    })?;
+    };
+    let b = Rc::clone(bindings);
+    let set_type = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let key = dom_key_of_this(&ctx, &b, &this)?;
+        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        let tag = host.borrow().tag_name(key).unwrap_or_default();
+        if matches!(tag.as_str(), "input" | "button") {
+            let v = to_dom_string(&ctx, &value)?;
+            host.borrow_mut().set_attribute(key, "type", &v);
+        }
+        Ok(())
+    };
+    def_accessor(ctx, element, "type", get_type, set_type)?;
 
     let b = Rc::clone(bindings);
     let set_disabled = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
