@@ -598,6 +598,25 @@ fn loopback_connect_denied(errno: i32) -> bool {
     errno != libc::ECONNREFUSED
 }
 
+/// Whether an errno from a capability `prctl` means the kernel
+/// does not know the cap at all: `EINVAL` is returned for a cap
+/// number above this kernel's `CAP_LAST_CAP`, so there is
+/// nothing to drop or to hold. Shared by the layer (a failed
+/// drop of an unknown cap is benign) and the probe (an unknown
+/// cap reads back as dropped). Pure — unit-tested.
+fn cap_unknown_on_kernel(errno: i32) -> bool {
+    errno == libc::EINVAL
+}
+
+/// Whether one `PR_CAPBSET_READ` result means the cap is
+/// dropped: it reads back absent (0), or the kernel does not
+/// know the cap (`EINVAL` — nothing to hold). A cap still
+/// present (1) or any other read error is not dropped.
+/// Pure — unit-tested.
+fn cap_read_means_dropped(ret: i32, errno: i32) -> bool {
+    ret == 0 || (ret == -1 && cap_unknown_on_kernel(errno))
+}
+
 /// Run the probes in the self-test grandchild. Only
 /// async-signal-safe calls; never returns (the caller `_exit`s).
 /// Probes run in [`SELF_TEST_PROBES`] order with the network
@@ -614,10 +633,17 @@ fn sandbox_self_test_grandchild(write_fd: RawFd, run_net_probe: bool) {
         "fs-proc-hidden",
         probe_open_must_fail(b"/proc/self/status\0"),
     );
-    // Capabilities dropped: `CAP_SYS_ADMIN` (21) must no longer
-    // be in the bounding set (`prctl` is allow-listed, so this
-    // runs after the filter too).
-    let caps_ok = unsafe { libc::prctl(libc::PR_CAPBSET_READ, 21, 0, 0, 0) } == 0;
+    // Capabilities dropped: the bounding set must be EMPTY
+    // (`prctl` is allow-listed, so this runs after the filter
+    // too). Record 127: checking only `CAP_SYS_ADMIN` (21) let
+    // the probe and the layer measure different things — the
+    // layer claims ALL caps dropped, so the probe checks all
+    // 41. A cap the kernel does not know (`EINVAL`) counts as
+    // dropped: there is nothing to hold.
+    let caps_ok = (0..=40).all(|cap| {
+        let ret = unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap, 0, 0, 0) };
+        cap_read_means_dropped(ret, io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    });
     self_test_write(write_fd, "caps-dropped", caps_ok);
     // `PR_SET_NO_NEW_PRIVS` must still be set.
     let nnp_ok = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1;
@@ -999,9 +1025,22 @@ fn make_empty_root() -> io::Result<String> {
 /// process still holds as inner-root), then `capset` clears the
 /// permitted / effective / inheritable sets (dropping one's own
 /// caps needs no privilege), then the ambient set is cleared.
+///
+/// Record 127: every bounding-set drop MUST be checked. Before
+/// this fix the returns were ignored, so on a host where the
+/// user namespace failed (GitHub Actions: unprivileged userns
+/// creation is denied, so the child has no `CAP_SETPCAP`) all
+/// 41 drops failed `EPERM` silently, `capset` still succeeded
+/// — dropping one's own caps needs no privilege — and the layer
+/// reported `capabilities=true` while the bounding set still
+/// held every cap. The self-test's `caps-dropped` probe
+/// correctly reported false, and the consistency assertion in
+/// `renderer_process_spawn.rs` failed on CI. A failed drop is
+/// a failed layer: return the error so the report tells the
+/// truth (degraded, not sandboxed).
 fn drop_capabilities() -> io::Result<()> {
     for cap in 0..=40 {
-        unsafe {
+        let ret = unsafe {
             libc::prctl(
                 libc::PR_CAPBSET_DROP,
                 cap as libc::c_ulong,
@@ -1010,6 +1049,15 @@ fn drop_capabilities() -> io::Result<()> {
                 0,
             )
         };
+        if ret != 0 {
+            let err = io::Error::last_os_error();
+            if cap_unknown_on_kernel(err.raw_os_error().unwrap_or(0)) {
+                // The cap does not exist on this kernel — there
+                // is nothing to drop.
+                continue;
+            }
+            return Err(err);
+        }
     }
     #[repr(C)]
     struct CapHeader {
@@ -2046,6 +2094,34 @@ mod tests {
     // classification — are unit-tested without forking. The
     // live probes only run in a real `--renderer` child (see
     // `tests/renderer_process_spawn.rs`).
+
+    // Record 127: the caps probe/layer reconciliation — the
+    // pure classification helpers the layer and the probe
+    // share, so a cap the kernel does not know (`EINVAL`) is
+    // benign on both sides, and any other failure is a real
+    // failure to drop. The live behaviour (layer false +
+    // probe false in a degraded environment) is proven by the
+    // `spawned_renderer_child_exchanges_messages_headless`
+    // integration test, which CI runs unprivileged.
+    #[test]
+    fn cap_unknown_on_kernel_is_only_einval() {
+        assert!(cap_unknown_on_kernel(libc::EINVAL));
+        assert!(!cap_unknown_on_kernel(libc::EPERM));
+        assert!(!cap_unknown_on_kernel(0));
+    }
+
+    #[test]
+    fn cap_read_means_dropped_classifies_results() {
+        // Absent from the bounding set: dropped.
+        assert!(cap_read_means_dropped(0, 0));
+        // Unknown to the kernel: nothing to hold, dropped.
+        assert!(cap_read_means_dropped(-1, libc::EINVAL));
+        // Still present: not dropped.
+        assert!(!cap_read_means_dropped(1, 0));
+        // Any other read error: not dropped (fail closed).
+        assert!(!cap_read_means_dropped(-1, libc::EPERM));
+        assert!(!cap_read_means_dropped(-1, 0));
+    }
 
     #[test]
     fn self_test_lines_parse_and_ignore_garbage() {
