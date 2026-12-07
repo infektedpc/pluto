@@ -241,6 +241,151 @@ fn record126_document_create_event_and_init() {
 }
 
 #[test]
+fn record130_create_event_uninitialized_dispatch_throws() {
+    // Record 130: an event from `document.createEvent` cannot
+    // be dispatched until an `init*` method runs (DOM:
+    // `InvalidStateError`).
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const btn = document.getElementById('btn'); \
+         let r = []; \
+         const e = document.createEvent('Event'); \
+         try { btn.dispatchEvent(e); r.push('no-throw'); } catch (err) { r.push(err.name); } \
+         e.initEvent('click', true, true); \
+         r.push(btn.dispatchEvent(e)); \
+         globalThis.__r = r.join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "InvalidStateError|true");
+}
+
+#[test]
+fn record130_create_event_new_interfaces() {
+    // Record 130: `createEvent` accepts the device-motion /
+    // orientation interfaces and the legacy `HTMLEvents` /
+    // `SVGEvents` aliases, returning an event-shaped object.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "let r = []; \
+         for (const iface of ['DeviceMotionEvent', 'DeviceOrientationEvent', 'HTMLEvents', 'SVGEvents']) { \
+           try { const e = document.createEvent(iface); r.push(e instanceof Event); } \
+           catch (err) { r.push(err.name); } \
+         } \
+         globalThis.__r = r.join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "true|true|true|true");
+}
+
+#[test]
+fn record130_init_event_requires_type_and_clears_flags() {
+    // Record 130: `initEvent` with no arguments throws
+    // `TypeError`, and re-initializing clears the propagation
+    // flags `stopPropagation` set.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "let r = []; \
+         const e = document.createEvent('Event'); \
+         try { e.initEvent(); r.push('no-throw'); } catch (err) { r.push(err.name); } \
+         e.initEvent('x', false, false); \
+         e.stopPropagation(); \
+         r.push(e.cancelBubble); \
+         e.initEvent('y', false, false); \
+         r.push(e.cancelBubble); r.push(e.type); \
+         globalThis.__r = r.join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "TypeError|true|false|y");
+}
+
+#[test]
+fn record130_cancel_bubble_is_set_true_only() {
+    // Record 130: assigning `false` to `cancelBubble` has no
+    // effect — only `stopPropagation` sets it.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const e = new Event('x'); \
+         e.cancelBubble = true; \
+         const a = e.cancelBubble; \
+         e.cancelBubble = false; \
+         const b = e.cancelBubble; \
+         e.stopPropagation(); \
+         const c = e.cancelBubble; \
+         globalThis.__r = [a, b, c].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "true|true|true");
+}
+
+#[test]
+fn record130_stopped_before_dispatch_runs_no_listeners() {
+    // Record 130: an event whose propagation was stopped before
+    // dispatch runs no listeners, and dispatch clears the flag
+    // so the event can be re-dispatched clean.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "let n = 0; \
+         const btn = document.getElementById('btn'); \
+         btn.addEventListener('x', () => { n++; }); \
+         const e = new Event('x', { bubbles: true }); \
+         e.stopPropagation(); \
+         btn.dispatchEvent(e); \
+         const after = e.cancelBubble; \
+         btn.dispatchEvent(new Event('x', { bubbles: true })); \
+         globalThis.__r = [n, after].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "1|false");
+}
+
+#[test]
+fn record130_page_transition_event() {
+    // Record 130: `PageTransitionEvent` exists, extends
+    // `Event`, and carries `persisted` (default `false`).
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const a = new PageTransitionEvent('pageshow', { persisted: true }); \
+         const b = new PageTransitionEvent('pagehide'); \
+         globalThis.__r = [a instanceof Event, a instanceof PageTransitionEvent, a.persisted, b.persisted, a.type].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "true|true|true|false|pageshow");
+}
+
+#[test]
+fn record130_dom_exception_global() {
+    // Record 130: a real `DOMException` global with the legacy
+    // code table (`InvalidStateError` is 11) and
+    // `e.constructor === DOMException`.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const e = new DOMException('bad state', 'InvalidStateError'); \
+         const d = new DOMException(); \
+         globalThis.__r = [e instanceof DOMException, e.name, e.code, e.message, e.constructor === DOMException, DOMException.INVALID_STATE_ERR, d.name, d.code, d.message].join('|');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "true|InvalidStateError|11|bad state|true|11|Error|0|"
+    );
+}
+
+#[test]
+fn record130_throw_dom_is_dom_exception() {
+    // Record 130: DOM errors thrown by bindings are real
+    // `DOMException`s (`NotSupportedError` is code 9), not
+    // plain `Error`s with `name` set.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "let r = []; \
+         try { document.createEvent('NoSuchEvent'); } catch (e) { r.push(e instanceof DOMException, e.name, e.code, e.constructor === DOMException); } \
+         globalThis.__r = r.join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "true|NotSupportedError|9|true");
+}
+
+#[test]
 fn timer_and_raf_maps_are_not_reachable_by_name() {
     // Wave-1 gap (a), fixed: the Maps live behind a symbol key.
     let mut tab = test_tab();

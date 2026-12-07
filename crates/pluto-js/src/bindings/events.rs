@@ -135,7 +135,8 @@ pub fn install_events<'js>(
            this.isTrusted = false; \
            this.target = null; this.currentTarget = null; this.eventPhase = 0; \
            this.srcElement = null; \
-           this.defaultPrevented = false; this.cancelBubble = false; \
+           this.defaultPrevented = false; this.__pluto_cancel_bubble = false; \
+           this.__pluto_initialized = true; \
            this.timeStamp = performance.now(); \
          }; \
          Event.NONE = 0; Event.CAPTURING_PHASE = 1; Event.AT_TARGET = 2; Event.BUBBLING_PHASE = 3; \
@@ -146,13 +147,26 @@ pub fn install_events<'js>(
          Event.prototype.stopImmediatePropagation = function () { \
            this.cancelBubble = true; this.__pluto_stop_immediate = true; \
          }; \
+         // Record 130: `cancelBubble` is a set-true-only latch
+         // (DOM: assigning `false` has no effect — only
+         // `stopPropagation` sets it, and dispatch clears it).
+         // The internal flag is `__pluto_cancel_bubble`; the
+         // Rust walk reads the accessor and clears the flag.
+         Object.defineProperty(Event.prototype, 'cancelBubble', { \
+           get: function () { return !!this.__pluto_cancel_bubble; }, \
+           set: function (v) { if (v) this.__pluto_cancel_bubble = true; }, \
+           configurable: true, enumerable: true \
+         }); \
          Event.prototype.initEvent = function (type, bubbles, cancelable) { \
            if (this.__pluto_dispatching) return; \
+           if (arguments.length < 1) throw new TypeError('Not enough arguments to Event.initEvent'); \
            this.type = String(type); \
            this.bubbles = !!bubbles; \
            this.cancelable = !!cancelable; \
            this.target = null; this.currentTarget = null; this.eventPhase = 0; \
            this.defaultPrevented = false; \
+           this.__pluto_cancel_bubble = false; this.__pluto_stop_immediate = false; \
+           this.__pluto_initialized = true; \
          }; \
          Object.defineProperty(Event.prototype, 'returnValue', { \
            get: function () { return !this.defaultPrevented; }, \
@@ -322,6 +336,18 @@ pub fn install_events<'js>(
          }; \
          HashChangeEvent.prototype = Object.create(Event.prototype); \
          HashChangeEvent.prototype.constructor = HashChangeEvent; \
+         // Record 130: `PageTransitionEvent` (HTML Standard) —
+         // the `pageshow` / `pagehide` event, carrying
+         // `persisted` (true when the page is restored from the
+         // back-forward cache). The WPT history-traversal file
+         // constructs one and reads `persisted`.
+         globalThis.PageTransitionEvent = function PageTransitionEvent(type, eventInit) { \
+           if (!(this instanceof PageTransitionEvent)) throw new TypeError('PageTransitionEvent constructor requires new'); \
+           Event.call(this, type, eventInit); \
+           this.persisted = !!(eventInit && eventInit.persisted); \
+         }; \
+         PageTransitionEvent.prototype = Object.create(Event.prototype); \
+         PageTransitionEvent.prototype.constructor = PageTransitionEvent; \
          globalThis.SecurityPolicyViolationEvent = function SecurityPolicyViolationEvent(type, eventInit) { \
            Event.call(this, type, eventInit); \
            this.blockedURI = (eventInit && 'blockedURI' in eventInit) ? String(eventInit.blockedURI) : ''; \
@@ -340,6 +366,45 @@ pub fn install_events<'js>(
          SecurityPolicyViolationEvent.prototype.constructor = SecurityPolicyViolationEvent;",
     )
     .map_err(|e| format!("install Event: {e}"))?;
+
+    // --- DOMException (record 130) ---
+    // A real `DOMException` global: the constructor sets the own
+    // `message` / `name` / legacy `code` (from the WebIDL code
+    // table — `InvalidStateError` is 11, `HierarchyRequestError`
+    // is 3, unknown names get 0), and instances have
+    // `constructor === DOMException`, which is what WPT's
+    // `assert_throws_dom` checks. `throw_dom` builds these;
+    // without the global it falls back to a plain `Error`.
+    // (QuickJS ships no `DOMException`, hence the JS shim.)
+    ctx.eval::<(), _>(
+        "globalThis.DOMException = function DOMException(message, name) { \
+           if (!(this instanceof DOMException)) throw new TypeError('DOMException constructor requires new'); \
+           this.message = (message === undefined) ? '' : String(message); \
+           this.name = (name === undefined) ? 'Error' : String(name); \
+           var codes = { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, \
+             InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8, \
+             NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11, \
+             SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, \
+             InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18, \
+             NetworkError: 19, AbortError: 20, URLMismatchError: 21, TimeoutError: 23, \
+             InvalidNodeTypeError: 24, DataCloneError: 25 }; \
+           this.code = (this.name in codes) ? codes[this.name] : 0; \
+         }; \
+         DOMException.INDEX_SIZE_ERR = 1; DOMException.HIERARCHY_REQUEST_ERR = 3; \
+         DOMException.WRONG_DOCUMENT_ERR = 4; DOMException.INVALID_CHARACTER_ERR = 5; \
+         DOMException.NO_MODIFICATION_ALLOWED_ERR = 7; DOMException.NOT_FOUND_ERR = 8; \
+         DOMException.NOT_SUPPORTED_ERR = 9; DOMException.INUSE_ATTRIBUTE_ERR = 10; \
+         DOMException.INVALID_STATE_ERR = 11; DOMException.SYNTAX_ERR = 12; \
+         DOMException.INVALID_MODIFICATION_ERR = 13; DOMException.NAMESPACE_ERR = 14; \
+         DOMException.INVALID_ACCESS_ERR = 15; DOMException.TYPE_MISMATCH_ERR = 17; \
+         DOMException.SECURITY_ERR = 18; DOMException.NETWORK_ERR = 19; \
+         DOMException.ABORT_ERR = 20; DOMException.URL_MISMATCH_ERR = 21; \
+         DOMException.TIMEOUT_ERR = 23; DOMException.INVALID_NODE_TYPE_ERR = 24; \
+         DOMException.DATA_CLONE_ERR = 25; \
+         DOMException.prototype.name = 'Error'; DOMException.prototype.message = ''; \
+         DOMException.prototype.code = 0;",
+    )
+    .map_err(|e| format!("install DOMException: {e}"))?;
 
     // Prototypes into the registry for the wrappers to chain from.
     let protos = registry_map(ctx, "prototypes").map_err(|e| format!("prototypes map: {e}"))?;
@@ -761,6 +826,21 @@ fn dispatch_event<'js>(
             "dispatchEvent: the event is already being dispatched",
         ));
     }
+    // Record 130: an event that was never initialized — one from
+    // `document.createEvent` before any `initEvent` call, or an
+    // event whose init was never run — cannot be dispatched
+    // (DOM: `InvalidStateError`). Events from the constructors
+    // carry `__pluto_initialized = true`.
+    if !event_obj
+        .get::<_, bool>("__pluto_initialized")
+        .unwrap_or(false)
+    {
+        return Err(throw_dom(
+            ctx,
+            "InvalidStateError",
+            "dispatchEvent: the event is not initialized",
+        ));
+    }
     let target = target_id_of_this(ctx, state, &this)?;
     dispatch_to_target(ctx, state, target, event_obj, &ty)
 }
@@ -829,9 +909,24 @@ pub fn dispatch_to_target<'js>(
         None
     };
     // Phases: capture (window → parent), target, bubble (parent → window).
+    // Record 130: a propagation flag set BEFORE dispatch starts
+    // (a handler from an earlier dispatch called
+    // `stopPropagation` and the event is re-dispatched, or
+    // `cancelBubble` was set directly) means no listener runs
+    // at all — the walk is skipped, but the cleanup below still
+    // runs (flags cleared, `window.event` restored).
+    let stopped_before = event_obj
+        .get::<_, bool>("cancelBubble")
+        .unwrap_or(false)
+        || event_obj
+            .get::<_, bool>("__pluto_stop_immediate")
+            .unwrap_or(false);
     let mut stop_after_target = false;
     // Capture: path[0] is the window, path[last] is the target.
     for (i, &node) in path.iter().enumerate() {
+        if stopped_before {
+            break;
+        }
         let at_target = i + 1 == path.len();
         let phase: u32 = if at_target { 2 } else { 1 };
         event_obj.set("eventPhase", phase)?;
@@ -856,7 +951,7 @@ pub fn dispatch_to_target<'js>(
             break;
         }
     }
-    if !stop_after_target && bubbles {
+    if !stop_after_target && !stopped_before && bubbles {
         // Bubble: ancestors from the target's parent back to the window.
         for (i, &node) in path.iter().rev().enumerate() {
             if i == 0 {
@@ -880,6 +975,14 @@ pub fn dispatch_to_target<'js>(
     event_obj.set("eventPhase", 0)?;
     event_obj.set("__pluto_dispatching", false)?;
     event_obj.set("__pluto_in_passive", false)?;
+    // Record 130: dispatch clears the propagation flags, so
+    // `cancelBubble` reads `false` after dispatch and a
+    // re-dispatched event starts clean. The `cancelBubble`
+    // accessor reads `__pluto_cancel_bubble`, so the internal
+    // flag is cleared (assigning `cancelBubble = false` would
+    // be a no-op under the set-true-only latch).
+    event_obj.set("__pluto_cancel_bubble", false)?;
+    event_obj.set("__pluto_stop_immediate", false)?;
     event_obj.set("__pluto_path", Value::from(Array::new(ctx.clone())?))?;
     // Post-click (record 129): a canceled click runs the
     // "canceled activation steps" — undo the pre-click toggle,

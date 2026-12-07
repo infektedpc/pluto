@@ -974,12 +974,28 @@ fn cubic_bezier_sample(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
 
 /// One `transition` entry: which property, how long, with what
 /// easing, after what delay. Durations/delays are seconds.
+/// `behavior` is CSS Transitions 2 `transition-behavior` (record
+/// 130): `normal` (the default — discrete properties flip
+/// instantly, no transition runs) or `allow-discrete` (discrete
+/// properties transition, flipping at 50%).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transition {
     pub property: String,
     pub duration: f32,
     pub timing: Easing,
     pub delay: f32,
+    pub behavior: TransitionBehavior,
+}
+
+/// CSS Transitions 2 `transition-behavior`: whether a transition
+/// runs for discrete (non-interpolable) properties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransitionBehavior {
+    /// Discrete properties change instantly; no transition.
+    #[default]
+    Normal,
+    /// Discrete properties transition, flipping at 50%.
+    AllowDiscrete,
 }
 
 impl Default for Transition {
@@ -989,6 +1005,7 @@ impl Default for Transition {
             duration: 0.0,
             timing: Easing::Ease,
             delay: 0.0,
+            behavior: TransitionBehavior::Normal,
         }
     }
 }
@@ -7350,6 +7367,22 @@ fn parse_transition_shorthand(raw: &str) -> Option<Vec<Transition>> {
                     }
                 }
                 _ => {
+                    // Record 130: `transition-behavior` in the
+                    // shorthand (`transition: float 1s
+                    // allow-discrete`). It must be classified
+                    // before the property fallback, or
+                    // `allow-discrete` would be read as a property
+                    // name. `normal` is a behavior keyword too
+                    // (no property is named `normal`).
+                    let lower = tok.to_ascii_lowercase();
+                    if lower == "allow-discrete" {
+                        t.behavior = TransitionBehavior::AllowDiscrete;
+                        continue;
+                    }
+                    if lower == "normal" {
+                        t.behavior = TransitionBehavior::Normal;
+                        continue;
+                    }
                     if let Some(e) = Easing::parse(tok) {
                         t.timing = e;
                     } else if !seen_property {
@@ -9692,6 +9725,7 @@ mod tests {
                 duration: 0.3,
                 timing: Easing::EaseIn,
                 delay: 0.1,
+                behavior: TransitionBehavior::Normal,
             }])
         );
         // Comma-separated lists, and `ms` durations.
@@ -9712,12 +9746,14 @@ mod tests {
                     duration: 0.3,
                     timing: Easing::Ease,
                     delay: 0.0,
+                    behavior: TransitionBehavior::Normal,
                 },
                 Transition {
                     property: "transform".to_string(),
                     duration: 1.0,
                     timing: Easing::Linear,
                     delay: 0.0,
+                    behavior: TransitionBehavior::Normal,
                 },
             ])
         );

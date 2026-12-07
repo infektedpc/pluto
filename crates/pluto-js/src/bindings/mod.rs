@@ -832,15 +832,30 @@ pub fn throw_type_error(ctx: &Ctx<'_>, msg: &str) -> rquickjs::Error {
 
 /// `throw_named` for a DOMException name (`HierarchyRequestError`,
 /// `NotFoundError`, `InvalidStateError`, `SyntaxError`, …).
-/// M4: QuickJS has no `DOMException` global, so the exception is a
-/// plain `Error` whose `name` is set to the DOM name — `err.name`
-/// reads correctly in page JS, which is what M4 tests assert on.
+/// Record 130: a real `DOMException` (installed by
+/// `install_events` as a JS shim, since QuickJS ships none) —
+/// `e.name`, `e.code`, and `e.constructor === DOMException`
+/// all read correctly in page JS, which is what WPT's
+/// `assert_throws_dom` checks. (Before record 130 this was a
+/// plain `Error` with `name` set, which failed the `code` and
+/// `constructor` checks.)
 pub fn throw_dom(ctx: &Ctx<'_>, name: &str, msg: &str) -> rquickjs::Error {
+    // Record 130: throw a real `DOMException` (installed by
+    // `install_events`) — WPT's `assert_throws_dom` checks
+    // `e.code` (the legacy code table), `e.name`, and
+    // `e.constructor === DOMException`. A realm without the
+    // global (none today) falls back to the old plain-`Error`
+    // shape instead of failing the throw itself.
     let value: Value = match ctx.eval::<Value, _>(format!(
-        "(() => {{ const e = new Error({msg:?}); e.name = {name:?}; return e; }})()"
+        "(() => {{ return new DOMException({msg:?}, {name:?}); }})()"
     )) {
         Ok(v) => v,
-        Err(e) => return e,
+        Err(_) => match ctx.eval::<Value, _>(format!(
+            "(() => {{ const e = new Error({msg:?}); e.name = {name:?}; return e; }})()"
+        )) {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
     };
     ctx.throw(value)
 }

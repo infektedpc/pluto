@@ -110,7 +110,7 @@ use pluto_css::{
     Easing, FillMode, FilterFunction, Gradient, GradientStop, IterationCount, Keyframes, Origin, PlayState,
     PseudoClass, PseudoElement, ResolvedClipShape, ResolvedCorners, Rule, Selector,
     ShapeRadius, SimpleSelector, Stylesheet, SupportsCondition, TransformList, TransformListExt,
-    Transition, Value, parse_value,
+    Transition, TransitionBehavior, Value, parse_value,
 };
 use pluto_html::{Dom, NodeId as DomId};
 use rayon::prelude::*;
@@ -459,6 +459,16 @@ pub enum EmptyCells {
 pub enum Isolation {
     Auto,
     Isolate,
+}
+
+/// `border-collapse` (initial `separate`, INHERITED — deliberately
+/// NOT reset in `reset_non_inherited`). Record 130 — the table
+/// painter does not collapse borders yet, so the value is
+/// carried, not rendered, like `empty-cells` above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderCollapse {
+    Separate,
+    Collapse,
 }
 
 /// A Compositing Level 1 `<blend-mode>` keyword (record 129):
@@ -854,6 +864,10 @@ pub struct ComputedStyle {
     /// `empty-cells` (initial `show`, INHERITED — deliberately NOT
     /// reset in `reset_non_inherited`). Record 129.
     pub empty_cells: EmptyCells,
+    /// `border-collapse` (initial `separate`, INHERITED —
+    /// deliberately NOT reset in `reset_non_inherited`).
+    /// Record 130.
+    pub border_collapse: BorderCollapse,
     /// `isolation` (initial `auto`, NOT inherited — reset in
     /// `reset_non_inherited`). Record 129.
     pub isolation: Isolation,
@@ -1101,6 +1115,7 @@ impl ComputedStyle {
             text_transform: TextTransform::None,
             visibility: Visibility::Visible,
             empty_cells: EmptyCells::Show,
+            border_collapse: BorderCollapse::Separate,
             isolation: Isolation::Auto,
             background_blend_mode: vec![BlendMode::Normal],
             mix_blend_mode: BlendMode::Normal,
@@ -1405,6 +1420,22 @@ impl ComputedStyle {
             }
             .to_string(),
         );
+        // Record 130: `border-collapse` in the computed-style
+        // readout, and the four border longhands. The border
+        // style is uniform across sides (record 92's `Border`
+        // design), so every side reads the shared style.
+        add(
+            "border-collapse",
+            match self.border_collapse {
+                BorderCollapse::Separate => "separate",
+                BorderCollapse::Collapse => "collapse",
+            }
+            .to_string(),
+        );
+        add("border-top-style", self.border.style.to_string());
+        add("border-right-style", self.border.style.to_string());
+        add("border-bottom-style", self.border.style.to_string());
+        add("border-left-style", self.border.style.to_string());
         // Record 129: both blend modes, always emitted (like
         // `isolation` above) so `"background-blend-mode" in
         // getComputedStyle(el)` holds and the initial value reads
@@ -12989,6 +13020,8 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         // keywords (`inherit` / `initial` / `unset` via
         // `apply_css_wide`).
         "empty-cells" => style.empty_cells = source.empty_cells,
+        // Record 130: `border-collapse` (inherited).
+        "border-collapse" => style.border_collapse = source.border_collapse,
         "isolation" => style.isolation = source.isolation,
         "background-blend-mode" => {
             style.background_blend_mode = source.background_blend_mode.clone()
@@ -13191,7 +13224,8 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         // Transitions / animations are stored as whole lists:
         // a css-wide keyword on one longhand copies the list.
         "transition" | "transition-property" | "transition-duration"
-        | "transition-timing-function" | "transition-delay" => {
+        | "transition-timing-function" | "transition-delay"
+        | "transition-behavior" => {
             style.transitions = source.transitions.clone();
         }
         "animation" | "animation-name" | "animation-duration" | "animation-timing-function"
@@ -13940,6 +13974,17 @@ fn apply_decl(
                 style.isolation = match k.as_str() {
                     "isolate" => Isolation::Isolate,
                     _ => Isolation::Auto,
+                };
+            }
+        }
+        // Record 130: `border-collapse` (initial `separate`,
+        // inherited). The table painter does not collapse
+        // borders yet — the value is carried, not rendered.
+        "border-collapse" => {
+            if let Value::Keyword(k) = value {
+                style.border_collapse = match k.as_str() {
+                    "collapse" => BorderCollapse::Collapse,
+                    _ => BorderCollapse::Separate,
                 };
             }
         }
@@ -15155,6 +15200,32 @@ fn apply_decl(
             if let Some(times) = times {
                 apply_transition_longhand(&mut style.transitions, &times, |t, d| {
                     t.delay = *d
+                });
+            }
+        }
+        // Record 130: `transition-behavior` (CSS Transitions 2):
+        // `normal` (default) or `allow-discrete`.
+        "transition-behavior" => {
+            let items = longhand_values(value);
+            let behaviors: Option<Vec<TransitionBehavior>> = items
+                .iter()
+                .map(|v| match v {
+                    Value::Keyword(k) => match k.as_str() {
+                        "allow-discrete" => Some(TransitionBehavior::AllowDiscrete),
+                        "normal" => Some(TransitionBehavior::Normal),
+                        _ => None,
+                    },
+                    Value::Raw(r) => match r.trim() {
+                        "allow-discrete" => Some(TransitionBehavior::AllowDiscrete),
+                        "normal" => Some(TransitionBehavior::Normal),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            if let Some(behaviors) = behaviors {
+                apply_transition_longhand(&mut style.transitions, &behaviors, |t, b| {
+                    t.behavior = *b
                 });
             }
         }
@@ -16727,11 +16798,34 @@ mod tests {
             pairs.get("font-weight").map(String::as_str),
             Some("700")
         );
-        // No border properties: borders are unmodelled, so the
-        // read-out must not invent border numbers.
+        // Record 130: the border style longhands and
+        // `border-collapse` ARE in the read-out now — they are
+        // real cascade values (initial `none` / `separate`),
+        // not invented numbers. The `border` shorthand itself
+        // stays absent when no border width is set.
+        assert_eq!(
+            pairs.get("border-top-style").map(String::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            pairs.get("border-right-style").map(String::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            pairs.get("border-bottom-style").map(String::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            pairs.get("border-left-style").map(String::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            pairs.get("border-collapse").map(String::as_str),
+            Some("separate")
+        );
         assert!(
-            pairs.keys().all(|k| !k.starts_with("border")),
-            "no border keys: {pairs:?}"
+            !pairs.contains_key("border"),
+            "no border shorthand without a width: {pairs:?}"
         );
     }
 

@@ -43,6 +43,16 @@ pub enum AnimatedValue {
     Colour(u8, u8, u8, f32),
     /// A `transform` function list.
     Transform(TransformList),
+    /// A keyword value (`visibility`, `float`, `clear`, the
+    /// border styles, ...). Record 130: discrete properties
+    /// carry their keywords through the engine so a transition
+    /// with `allow-discrete` (or a WAAPI keyframe) can flip
+    /// them at 50% instead of dropping the transition
+    /// outright. Keywords never interpolate — `lerp` returns
+    /// `None` and the caller falls back to the discrete
+    /// switch — except `visibility`, which has its own rule
+    /// (see [`discrete_sample`]).
+    Keyword(String),
 }
 
 impl AnimatedValue {
@@ -74,7 +84,18 @@ impl AnimatedValue {
             Value::Color(r, g, b) => Some(AnimatedValue::Colour(*r, *g, *b, 1.0)),
             Value::ColorA(r, g, b, a) => Some(AnimatedValue::Colour(*r, *g, *b, *a)),
             Value::Transform(list) => Some(AnimatedValue::Transform(list.clone())),
-            Value::Raw(s) => s.trim().parse::<f32>().ok().map(AnimatedValue::Number),
+            // Record 130: keywords are discrete values. A bare
+            // number in `Raw` form still resolves to `Number`
+            // (the `Raw` arm below); anything else becomes a
+            // `Keyword` so discrete transitions and keyframes can
+            // flip it instead of dropping the animation.
+            Value::Keyword(k) => Some(AnimatedValue::Keyword(k.clone())),
+            Value::Raw(s) => s
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .map(AnimatedValue::Number)
+                .or_else(|| Some(AnimatedValue::Keyword(s.trim().to_string()))),
             _ => None,
         }
     }
@@ -135,8 +156,46 @@ impl AnimatedValue {
                 }
             }
             AnimatedValue::Transform(list) => transform_to_css(list),
+            AnimatedValue::Keyword(k) => k.clone(),
         }
     }
+}
+
+/// Sample a discrete (non-interpolable) value pair at progress
+/// `t` in `[0, 1]`. Record 130 — CSS Transitions 2 / Web
+/// Animations 2:
+/// * The plain rule flips at 50%: `from` below 0.5, `to` at or
+///   above.
+/// * `visibility` is special: for progress strictly between 0
+///   and 1, the result is `visible` if EITHER endpoint is
+///   `visible` (so a visible→hidden transition stays visible
+///   until the end, and hidden→visible becomes visible
+///   immediately). `collapse` is treated as a plain flip
+///   (collapse→hidden at 0.5), matching the WPT expectation.
+pub fn discrete_sample(property: &str, from: &AnimatedValue, to: &AnimatedValue, t: f32) -> AnimatedValue {
+    if property == "visibility" {
+        let is_visible = |v: &AnimatedValue| {
+            matches!(v, AnimatedValue::Keyword(k) if k == "visible")
+        };
+        if t <= 0.0 {
+            return from.clone();
+        }
+        if t >= 1.0 {
+            return to.clone();
+        }
+        if is_visible(from) || is_visible(to) {
+            return AnimatedValue::Keyword("visible".to_string());
+        }
+        // Neither endpoint is visible (hidden/collapse): plain flip.
+        return if t < 0.5 { from.clone() } else { to.clone() };
+    }
+    if t < 0.5 { from.clone() } else { to.clone() }
+}
+
+/// True when `property` is discrete (non-interpolable): its
+/// values flip instead of lerping. Record 130.
+pub fn is_discrete_property(property: &str) -> bool {
+    DISCRETE_PROPERTIES.contains(&property)
 }
 
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
@@ -271,6 +330,35 @@ pub const ANIMATABLE_PROPERTIES: &[&str] = &[
     "top",
     "bottom",
     "font-size",
+    // Record 130: discrete properties — they animate only as
+    // flips (transitions need `transition-behavior:
+    // allow-discrete`; WAAPI keyframes flip at 50%). The
+    // engine carries them as `AnimatedValue::Keyword`.
+    "visibility",
+    "float",
+    "clear",
+    "border-collapse",
+    "empty-cells",
+    "isolation",
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+];
+
+/// The discrete subset of [`ANIMATABLE_PROPERTIES`]: properties
+/// whose values never interpolate. Record 130.
+pub const DISCRETE_PROPERTIES: &[&str] = &[
+    "visibility",
+    "float",
+    "clear",
+    "border-collapse",
+    "empty-cells",
+    "isolation",
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
 ];
 
 /// The animatable properties of `style` as `(property, css text)`
@@ -328,6 +416,58 @@ pub fn animated_value_of_style(
         "top" => dim_px(style.inset[0]),
         "bottom" => dim_px(style.inset[2]),
         "font-size" => Some(AnimatedValue::Number(style.font_size)),
+        // Record 130: discrete properties read as keywords.
+        // The border styles share one style across sides
+        // (record 92's `Border` design), so every side reads
+        // the same value.
+        "visibility" => Some(AnimatedValue::Keyword(
+            match style.visibility {
+                crate::Visibility::Visible => "visible",
+                crate::Visibility::Hidden => "hidden",
+                crate::Visibility::Collapse => "collapse",
+            }
+            .to_string(),
+        )),
+        "float" => Some(AnimatedValue::Keyword(
+            match style.float {
+                crate::Float::Left => "left",
+                crate::Float::Right => "right",
+                crate::Float::None => "none",
+            }
+            .to_string(),
+        )),
+        "clear" => Some(AnimatedValue::Keyword(
+            match style.clear {
+                crate::Clear::Left => "left",
+                crate::Clear::Right => "right",
+                crate::Clear::Both => "both",
+                crate::Clear::None => "none",
+            }
+            .to_string(),
+        )),
+        "border-collapse" => Some(AnimatedValue::Keyword(
+            match style.border_collapse {
+                crate::BorderCollapse::Separate => "separate",
+                crate::BorderCollapse::Collapse => "collapse",
+            }
+            .to_string(),
+        )),
+        "empty-cells" => Some(AnimatedValue::Keyword(
+            match style.empty_cells {
+                crate::EmptyCells::Show => "show",
+                crate::EmptyCells::Hide => "hide",
+            }
+            .to_string(),
+        )),
+        "isolation" => Some(AnimatedValue::Keyword(
+            match style.isolation {
+                crate::Isolation::Auto => "auto",
+                crate::Isolation::Isolate => "isolate",
+            }
+            .to_string(),
+        )),
+        "border-top-style" | "border-right-style" | "border-bottom-style"
+        | "border-left-style" => Some(AnimatedValue::Keyword(style.border.style.to_string())),
         _ => None,
     }
 }
@@ -358,8 +498,79 @@ pub fn apply_animated_value(style: &mut ComputedStyle, property: &str, value: &A
         ("top", AnimatedValue::Length(v)) => style.inset[0] = Some(Dim::Px(*v)),
         ("bottom", AnimatedValue::Length(v)) => style.inset[2] = Some(Dim::Px(*v)),
         ("font-size", AnimatedValue::Number(v)) => style.font_size = *v,
+        // Record 130: discrete properties write keywords back.
+        // The border styles share one style across sides, so a
+        // sampled side writes the shared style.
+        ("visibility", AnimatedValue::Keyword(k)) => {
+            style.visibility = match k.as_str() {
+                "hidden" => crate::Visibility::Hidden,
+                "collapse" => crate::Visibility::Collapse,
+                _ => crate::Visibility::Visible,
+            }
+        }
+        ("float", AnimatedValue::Keyword(k)) => {
+            style.float = match k.as_str() {
+                "left" => crate::Float::Left,
+                "right" => crate::Float::Right,
+                _ => crate::Float::None,
+            }
+        }
+        ("clear", AnimatedValue::Keyword(k)) => {
+            style.clear = match k.as_str() {
+                "left" => crate::Clear::Left,
+                "right" => crate::Clear::Right,
+                "both" => crate::Clear::Both,
+                _ => crate::Clear::None,
+            }
+        }
+        ("border-collapse", AnimatedValue::Keyword(k)) => {
+            style.border_collapse = match k.as_str() {
+                "collapse" => crate::BorderCollapse::Collapse,
+                _ => crate::BorderCollapse::Separate,
+            }
+        }
+        ("empty-cells", AnimatedValue::Keyword(k)) => {
+            style.empty_cells = match k.as_str() {
+                "hide" => crate::EmptyCells::Hide,
+                _ => crate::EmptyCells::Show,
+            }
+        }
+        ("isolation", AnimatedValue::Keyword(k)) => {
+            style.isolation = match k.as_str() {
+                "isolate" => crate::Isolation::Isolate,
+                _ => crate::Isolation::Auto,
+            }
+        }
+        (
+            "border-top-style" | "border-right-style" | "border-bottom-style"
+            | "border-left-style",
+            AnimatedValue::Keyword(k),
+        ) => {
+            if let Some(s) = border_style_keyword(k) {
+                style.border.style = s;
+            }
+        }
         _ => {}
     }
+}
+
+/// Parse a border-style keyword (record 130 — mirrors
+/// `border_style_keyword` in `lib.rs`, which is private there).
+fn border_style_keyword(kw: &str) -> Option<crate::BorderStyle> {
+    use crate::BorderStyle;
+    Some(match kw {
+        "none" => BorderStyle::None,
+        "hidden" => BorderStyle::Hidden,
+        "dotted" => BorderStyle::Dotted,
+        "dashed" => BorderStyle::Dashed,
+        "solid" => BorderStyle::Solid,
+        "double" => BorderStyle::Double,
+        "groove" => BorderStyle::Groove,
+        "ridge" => BorderStyle::Ridge,
+        "inset" => BorderStyle::Inset,
+        "outset" => BorderStyle::Outset,
+        _ => return None,
+    })
 }
 
 /// The timing parameters shared by CSS animations and WAAPI
@@ -822,11 +1033,13 @@ impl AnimationEngine {
                     list.remove(i);
                 } else {
                     let p = tr.spec.timing.sample(elapsed / dur);
-                    let value = tr
-                        .from
-                        .lerp(&tr.to, p, &self.ctx)
-                        .unwrap_or(if p < 0.5 { tr.from.clone() } else { tr.to.clone() });
                     let prop = tr.property.clone();
+                    let value = tr.from.lerp(&tr.to, p, &self.ctx).unwrap_or_else(|| {
+                        // Record 130: discrete pairs (keywords)
+                        // flip through `discrete_sample`, which
+                        // applies the `visibility` special rule.
+                        discrete_sample(&prop, &tr.from, &tr.to, p)
+                    });
                     push_changed(&mut out.changed, *id, prop, value);
                     i += 1;
                 }
@@ -1049,9 +1262,12 @@ fn sample_steps(
                     } else {
                         (e - *o0) / (*o1 - *o0)
                     };
-                    val = v0
-                        .lerp(v1, t, ctx)
-                        .unwrap_or(if t < 0.5 { v0.clone() } else { v1.clone() });
+                    val = v0.lerp(v1, t, ctx).unwrap_or_else(|| {
+                        // Record 130: discrete pairs (keywords)
+                        // flip through `discrete_sample`, which
+                        // applies the `visibility` special rule.
+                        discrete_sample(&prop, v0, v1, t)
+                    });
                     break;
                 }
             }
@@ -1079,7 +1295,7 @@ fn last_step_values(a: &RunningKeyframes) -> Vec<(String, AnimatedValue)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pluto_css::{Easing, Keyframes, Stylesheet};
+    use pluto_css::{Easing, Keyframes, Stylesheet, TransitionBehavior};
 
     fn ctx() -> CalcCtx {
         CalcCtx {
@@ -1130,6 +1346,7 @@ mod tests {
                 duration: 1.0,
                 timing: Easing::Linear,
                 delay: 0.0,
+                behavior: TransitionBehavior::Normal,
             },
             AnimatedValue::Number(0.0),
             AnimatedValue::Number(1.0),
@@ -1159,6 +1376,7 @@ mod tests {
                 duration: 1.0,
                 timing: Easing::Linear,
                 delay: 0.5,
+                behavior: TransitionBehavior::Normal,
             },
             AnimatedValue::Number(0.0),
             AnimatedValue::Number(1.0),
@@ -1185,6 +1403,7 @@ mod tests {
                 duration: 1.0,
                 timing: Easing::EaseIn,
                 delay: 0.0,
+                behavior: TransitionBehavior::Normal,
             },
             AnimatedValue::Number(0.0),
             AnimatedValue::Number(1.0),
@@ -1307,6 +1526,7 @@ mod tests {
                 duration: 1.0,
                 timing: Easing::Linear,
                 delay: 0.0,
+                behavior: TransitionBehavior::Normal,
             },
             AnimatedValue::Number(0.0),
             AnimatedValue::Number(1.0),
@@ -1337,6 +1557,7 @@ mod tests {
                 duration: 1.0,
                 timing: Easing::Linear,
                 delay: 0.0,
+                behavior: TransitionBehavior::Normal,
             },
             AnimatedValue::Number(0.0),
             AnimatedValue::Number(1.0),
@@ -1359,6 +1580,7 @@ mod tests {
                 duration: 1.0,
                 timing: Easing::Linear,
                 delay: 0.0,
+                behavior: TransitionBehavior::Normal,
             },
             AnimatedValue::Transform(vec![TransformFunction::TranslateX(CssLength::Px(0.0))]),
             AnimatedValue::Transform(vec![TransformFunction::TranslateX(CssLength::Px(100.0))]),
@@ -1513,5 +1735,157 @@ mod tests {
         assert_eq!(out.finished_events, vec![(id, "animationend")]);
         assert!(engine.running_css_animations(id).is_empty());
         assert!(!engine.pause_css(id, "fade", start + Duration::from_millis(1010)));
+    }
+
+    // Record 130: discrete animation interpolation.
+    fn kw(v: &AnimatedValue) -> &str {
+        match v {
+            AnimatedValue::Keyword(k) => k,
+            other => panic!("not a keyword: {other:?}"),
+        }
+    }
+
+    fn sampled_prop(out: &EngineOutcome, id: DomId, prop: &str) -> Option<AnimatedValue> {
+        out.changed.iter().find(|(e, _)| *e == id).and_then(|(_, vals)| {
+            vals.iter()
+                .find(|(p, _)| p == prop)
+                .map(|(_, v)| v.clone())
+        })
+    }
+
+    #[test]
+    fn discrete_sample_visibility_rule() {
+        let visible = AnimatedValue::Keyword("visible".to_string());
+        let hidden = AnimatedValue::Keyword("hidden".to_string());
+        let collapse = AnimatedValue::Keyword("collapse".to_string());
+        // Visible→hidden stays visible for any interior progress.
+        assert_eq!(kw(&discrete_sample("visibility", &visible, &hidden, 0.1)), "visible");
+        assert_eq!(kw(&discrete_sample("visibility", &visible, &hidden, 0.9)), "visible");
+        assert_eq!(kw(&discrete_sample("visibility", &visible, &hidden, 0.0)), "visible");
+        assert_eq!(kw(&discrete_sample("visibility", &visible, &hidden, 1.0)), "hidden");
+        // Hidden→visible becomes visible immediately.
+        assert_eq!(kw(&discrete_sample("visibility", &hidden, &visible, 0.1)), "visible");
+        // Neither endpoint visible: plain flip at 0.5.
+        assert_eq!(kw(&discrete_sample("visibility", &collapse, &hidden, 0.4)), "collapse");
+        assert_eq!(kw(&discrete_sample("visibility", &collapse, &hidden, 0.6)), "hidden");
+    }
+
+    #[test]
+    fn discrete_sample_plain_flip() {
+        let left = AnimatedValue::Keyword("left".to_string());
+        let right = AnimatedValue::Keyword("right".to_string());
+        assert_eq!(kw(&discrete_sample("float", &left, &right, 0.49)), "left");
+        assert_eq!(kw(&discrete_sample("float", &left, &right, 0.5)), "right");
+        assert_eq!(kw(&discrete_sample("float", &left, &right, 0.99)), "right");
+    }
+
+    #[test]
+    fn keyword_from_value() {
+        let ctx = ctx();
+        assert_eq!(
+            AnimatedValue::from_value(&Value::Keyword("hidden".to_string()), &ctx),
+            Some(AnimatedValue::Keyword("hidden".to_string()))
+        );
+        // A non-numeric raw value becomes a keyword; a numeric
+        // raw value still becomes a number.
+        assert_eq!(
+            AnimatedValue::from_value(&Value::Raw("solid".to_string()), &ctx),
+            Some(AnimatedValue::Keyword("solid".to_string()))
+        );
+        assert_eq!(
+            AnimatedValue::from_value(&Value::Raw("1.5".to_string()), &ctx),
+            Some(AnimatedValue::Number(1.5))
+        );
+        // Keywords never interpolate: lerp returns None.
+        let a = AnimatedValue::Keyword("left".to_string());
+        let b = AnimatedValue::Keyword("right".to_string());
+        assert_eq!(a.lerp(&b, 0.5, &ctx), None);
+    }
+
+    #[test]
+    fn discrete_transition_visibility_stays_visible_until_end() {
+        let mut engine = AnimationEngine::new();
+        let start = Instant::now();
+        let id = test_dom_id();
+        engine.start_transition(
+            id,
+            Transition {
+                property: "visibility".to_string(),
+                duration: 1.0,
+                timing: Easing::Linear,
+                delay: 0.0,
+                behavior: TransitionBehavior::Normal,
+            },
+            AnimatedValue::Keyword("visible".to_string()),
+            AnimatedValue::Keyword("hidden".to_string()),
+            start,
+        );
+        let out = engine.advance(start + Duration::from_millis(600));
+        assert_eq!(
+            kw(&sampled_prop(&out, id, "visibility").unwrap()),
+            "visible"
+        );
+        // Past the end the transition completes to `hidden`.
+        let out = engine.advance(start + Duration::from_millis(1100));
+        assert_eq!(
+            kw(&sampled_prop(&out, id, "visibility").unwrap()),
+            "hidden"
+        );
+    }
+
+    #[test]
+    fn discrete_transition_float_flips_at_half() {
+        let mut engine = AnimationEngine::new();
+        let start = Instant::now();
+        let id = test_dom_id();
+        engine.start_transition(
+            id,
+            Transition {
+                property: "float".to_string(),
+                duration: 1.0,
+                timing: Easing::Linear,
+                delay: 0.0,
+                behavior: TransitionBehavior::AllowDiscrete,
+            },
+            AnimatedValue::Keyword("left".to_string()),
+            AnimatedValue::Keyword("right".to_string()),
+            start,
+        );
+        let out = engine.advance(start + Duration::from_millis(400));
+        assert_eq!(kw(&sampled_prop(&out, id, "float").unwrap()), "left");
+        let out = engine.advance(start + Duration::from_millis(600));
+        assert_eq!(kw(&sampled_prop(&out, id, "float").unwrap()), "right");
+    }
+
+    #[test]
+    fn discrete_style_round_trip() {
+        let ctx = ctx();
+        let mut style = ComputedStyle::initial();
+        style.visibility = crate::Visibility::Hidden;
+        style.border_collapse = crate::BorderCollapse::Collapse;
+        assert_eq!(
+            animated_value_of_style(&style, "visibility", &ctx),
+            Some(AnimatedValue::Keyword("hidden".to_string()))
+        );
+        assert_eq!(
+            animated_value_of_style(&style, "border-collapse", &ctx),
+            Some(AnimatedValue::Keyword("collapse".to_string()))
+        );
+        assert_eq!(
+            animated_value_of_style(&style, "border-top-style", &ctx),
+            Some(AnimatedValue::Keyword("none".to_string()))
+        );
+        apply_animated_value(
+            &mut style,
+            "visibility",
+            &AnimatedValue::Keyword("visible".to_string()),
+        );
+        assert_eq!(style.visibility, crate::Visibility::Visible);
+        apply_animated_value(
+            &mut style,
+            "border-left-style",
+            &AnimatedValue::Keyword("solid".to_string()),
+        );
+        assert_eq!(style.border.style, crate::BorderStyle::Solid);
     }
 }

@@ -6183,7 +6183,16 @@ fn install_document_methods<'js>(
                 | "ProgressEvent" | "StorageEvent" | "PopStateEvent" | "HashChangeEvent"
                 | "ErrorEvent" | "AnimationEvent" | "TransitionEvent" | "MessageEvent"
                 | "CloseEvent" | "BeforeUnloadEvent" | "PageTransitionEvent" | "DragEvent"
-                | "ClipboardEvent" | "CompositionEvent" | "TextEvent" | "TouchEvent" => "Event",
+                | "ClipboardEvent" | "CompositionEvent" | "TextEvent" | "TouchEvent"
+                // Record 130: the legacy `HTMLEvents` /
+                // `SVGEvents` aliases are `Event`, and the
+                // device-motion/orientation interfaces have no
+                // constructor in Pluto yet — `createEvent`
+                // still returns an event-shaped object for them
+                // (the WPT dispatch test only needs the
+                // uninitialized-event error on dispatch).
+                | "HTMLEvents" | "SVGEvents" | "DeviceMotionEvent"
+                | "DeviceOrientationEvent" => "Event",
                 "CustomEvent" => "CustomEvent",
                 "MouseEvent" | "MouseEvents" | "PointerEvent" => "MouseEvent",
                 "KeyboardEvent" | "KeyboardEvents" => "KeyboardEvent",
@@ -6198,8 +6207,18 @@ fn install_document_methods<'js>(
             };
             // The constructor name comes from the fixed match above,
             // never from raw page input, so this eval is safe.
-            ctx.eval(format!("new {ctor}('')"))
-                .map_err(|e| throw_type_error(&ctx, &format!("createEvent: {e}")))
+            let event: Value<'js> = ctx
+                .eval(format!("new {ctor}('')"))
+                .map_err(|e| throw_type_error(&ctx, &format!("createEvent: {e}")))?;
+            // Record 130: `createEvent` returns an UNINITIALIZED
+            // event (DOM: `dispatchEvent` on it throws
+            // `InvalidStateError` until an `init*` method runs).
+            // The constructor sets the flag `true`, so clear it
+            // here.
+            if let Some(obj) = event.as_object() {
+                obj.set("__pluto_initialized", false)?;
+            }
+            Ok(event)
         },
     )
     .map_err(|e| format!("createEvent: {e}"))?;

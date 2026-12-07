@@ -49,9 +49,10 @@
 
 use super::*;
 use crate::animation::{
-    ANIMATABLE_PROPERTIES, AnimatedValue, animatable_pairs, animated_value_of_style,
-    apply_animated_value,
+    ANIMATABLE_PROPERTIES, AnimatedValue, animated_value_of_style, apply_animated_value,
+    is_discrete_property,
 };
+use pluto_css::TransitionBehavior;
 use pluto_html::DirtySet;
 
 /// What a restyle costs, in increasing severity. The order matters:
@@ -1234,7 +1235,27 @@ impl LayoutTree {
         let mut pending_animations: Vec<PendingAnimation> = Vec::new();
         let mut changed_styles: Vec<(DomId, Vec<(String, String)>)> = Vec::new();
         for &id in &dirty_els {
-            let (Some(old), Some(new)) = (self.node_styles.get(id), styles.get(&id)) else {
+            let Some(new) = styles.get(&id) else {
+                continue;
+            };
+            let Some(old) = self.node_styles.get(id) else {
+                // Record 130: an inserted element has no retained
+                // old style, so no transition or animation can
+                // start (there is no before-change value) — but
+                // its computed style IS new, and the
+                // `getComputedStyle` cache must carry it. Before
+                // this, a freshly-created element's first style
+                // resolution shipped nothing: `getComputedStyle`
+                // fell back to the raw inline declarations (so
+                // `float: initial` read back as `"initial"`, and
+                // properties only in `@keyframes` read as `""`),
+                // which is what the WPT interpolation and
+                // computed-value harnesses both hit — they create
+                // their targets fresh.
+                let pairs = new.to_pairs();
+                if !pairs.is_empty() {
+                    changed_styles.push((id, pairs));
+                }
                 continue;
             };
             let old = &old.computed;
@@ -1260,6 +1281,16 @@ impl LayoutTree {
                     vec![spec.property.as_str()]
                 };
                 for prop in props {
+                    // Record 130: a discrete property transitions
+                    // only with `transition-behavior:
+                    // allow-discrete`. With the default `normal`
+                    // behavior it flips instantly — no transition
+                    // starts, so the style change applies at once.
+                    if is_discrete_property(prop)
+                        && spec.behavior != TransitionBehavior::AllowDiscrete
+                    {
+                        continue;
+                    }
                     let (Some(from), Some(to)) = (
                         animated_value_of_style(old, prop, &ctx),
                         animated_value_of_style(new, prop, &ctx),
@@ -1303,7 +1334,15 @@ impl LayoutTree {
                     });
                 }
             }
-            let pairs = animatable_pairs(new, &ctx);
+            // Record 130: the `getComputedStyle` cache carries
+            // the FULL computed style (`to_pairs`), not just the
+            // animatable subset — the WPT computed-value tests
+            // assert `"background-blend-mode" in
+            // getComputedStyle(target)` and friends, and the old
+            // `animatable_pairs` readout left those absent (the
+            // styles were in `to_pairs` all along, just never
+            // shipped to JS).
+            let pairs = new.to_pairs();
             if !pairs.is_empty() {
                 changed_styles.push((id, pairs));
             }
@@ -2990,6 +3029,54 @@ mod tests {
             cached.1.iter().any(|(p, v)| p == "opacity" && v == "0.8"),
             "cache pairs: {:?}",
             cached.1
+        );
+    }
+
+    #[test]
+    fn inserted_element_reports_full_computed_style() {
+        // Record 130: a freshly-inserted element has no retained
+        // old style, so no transition/animation can start — but
+        // its first style resolution MUST still ship the full
+        // computed style in `changed_styles`, or
+        // `getComputedStyle` on it reads empty (the WPT
+        // interpolation + computed-value harnesses create their
+        // targets fresh, so they hit this on every subtest).
+        let (mut dom, sheet, mut tree) = build(
+            r#"<div class="wrap"><div class="ghost">G</div></div>"#,
+            ".wrap { position: relative; width: 400px; height: 300px; } \
+             .ghost { width: 100px; height: 100px; }",
+        );
+        let wrap = el(&dom, "div");
+        let fresh = dom.create_element("div");
+        dom.set_attribute(
+            fresh,
+            "style",
+            "float: right; background-blend-mode: multiply;",
+        );
+        dom.append_child(wrap, fresh);
+        dom.mark_dirty(fresh);
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        let cached = out
+            .changed_styles
+            .iter()
+            .find(|(id, _)| *id == fresh)
+            .expect("changed_styles names the inserted element");
+        assert!(
+            cached.1.iter().any(|(p, v)| p == "float" && v == "right"),
+            "cache pairs: {:?}",
+            cached.1
+        );
+        assert!(
+            cached
+                .1
+                .iter()
+                .any(|(p, v)| p == "background-blend-mode" && v == "multiply"),
+            "cache pairs: {:?}",
+            cached.1
+        );
+        assert!(
+            out.pending_transitions.is_empty(),
+            "no transition can start without a before-change value"
         );
     }
 
