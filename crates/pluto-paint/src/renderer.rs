@@ -7181,6 +7181,98 @@ mod tests {
     }
 
     #[test]
+    fn record122_clip_path_ellipse_renders_pixels() {
+        // Record 122: the ellipse probe record 113 left out —
+        // a red box clipped by a non-circular ellipse paints red
+        // inside the ellipse and white in the box's corners, so
+        // the SDF's per-axis radii are really doing the clip.
+        // (The circle test cannot catch an rx/ry swap; this one
+        // can: swapping the radii would flip the red region.)
+        let Some(bytes) = render_page_pixels(
+            "<html><head></head><body><div class=\"clip\"></div></body></html>",
+            ".clip { width: 200px; height: 100px; background-color: #ff0000; \
+             clip-path: ellipse(90px 40px at 50% 50%); }",
+        ) else {
+            return;
+        };
+        let px = |x, y| pixel(&bytes, 256, x, y);
+        // Box at (8, 8)..(208, 108); centre (108, 58), rx 90, ry 40.
+        assert_eq!(px(108, 58), [255, 0, 0, 255], "the centre is red");
+        assert_eq!(px(150, 58), [255, 0, 0, 255], "inside on the long axis is red");
+        assert_eq!(px(60, 58), [255, 0, 0, 255], "inside on the long axis is red");
+        assert_eq!(px(108, 30), [255, 0, 0, 255], "inside on the short axis is red");
+        assert_eq!(px(180, 40), [255, 0, 0, 255], "inside the ellipse is red");
+        assert_eq!(px(30, 58), [255, 0, 0, 255], "12px inside the left tip is red");
+        assert_eq!(px(12, 12), [255, 255, 255, 255], "the box's top-left corner is white");
+        assert_eq!(px(204, 12), [255, 255, 255, 255], "the box's top-right corner is white");
+        assert_eq!(px(12, 104), [255, 255, 255, 255], "the box's bottom-left corner is white");
+        assert_eq!(px(204, 104), [255, 255, 255, 255], "the box's bottom-right corner is white");
+        assert_eq!(px(15, 58), [255, 255, 255, 255], "just past the left tip is white");
+        assert_eq!(px(201, 58), [255, 255, 255, 255], "just past the right tip is white");
+        // Boundary with tolerance: the red run along the centre
+        // row should span the full 2*rx = 180px, and along the
+        // centre column the full 2*ry = 80px; the 1px AA at the
+        // edge may move the count by a pixel or two either way.
+        let redish = |p: [u8; 4]| p[0] > 200 && p[1] < 100;
+        let row = (0..256).filter(|&x| redish(px(x, 58))).count();
+        assert!(
+            (176..=184).contains(&row),
+            "centre row red run is 180px ± AA: got {row}"
+        );
+        let col = (0..256).filter(|&y| redish(px(108, y))).count();
+        assert!(
+            (77..=83).contains(&col),
+            "centre column red run is 80px ± AA: got {col}"
+        );
+    }
+
+    #[test]
+    fn record122_clip_path_ellipse_at_position_renders_pixels() {
+        // Record 122: the same probe for an offset ellipse —
+        // `at 40% 60%` moves the centre off the box centre, so
+        // the position math is exercised, not just a centred
+        // ellipse. Percentages also exercise the f32 dust path:
+        // 30% of 100px resolves to ry ≈ 30.000002 (record 113).
+        // (The centre is picked so the whole ellipse stays
+        // inside the box, so the row/column runs below measure
+        // the ellipse alone, not the box edge.)
+        let Some(bytes) = render_page_pixels(
+            "<html><head></head><body><div class=\"clip\"></div></body></html>",
+            ".clip { width: 200px; height: 100px; background-color: #ff0000; \
+             clip-path: ellipse(30% 30% at 40% 60%); }",
+        ) else {
+            return;
+        };
+        let px = |x, y| pixel(&bytes, 256, x, y);
+        // Box at (8, 8)..(208, 108); centre (88, 68), rx 60, ry ~30.
+        assert_eq!(px(88, 68), [255, 0, 0, 255], "the offset centre is red");
+        assert_eq!(px(130, 68), [255, 0, 0, 255], "inside on the long axis is red");
+        assert_eq!(px(88, 45), [255, 0, 0, 255], "inside on the short axis is red");
+        assert_eq!(px(60, 80), [255, 0, 0, 255], "inside the ellipse is red");
+        assert_eq!(px(40, 85), [255, 0, 0, 255], "inside near the lower-left is red");
+        assert_eq!(px(48, 28), [255, 255, 255, 255], "above the ellipse is white");
+        assert_eq!(px(88, 10), [255, 255, 255, 255], "above the ellipse is white");
+        assert_eq!(px(180, 40), [255, 255, 255, 255], "the box's top-right is white");
+        assert_eq!(px(200, 15), [255, 255, 255, 255], "the box's top-right corner is white");
+        assert_eq!(px(200, 100), [255, 255, 255, 255], "past the right tip is white");
+        assert_eq!(px(150, 95), [255, 255, 255, 255], "past the right tip is white");
+        assert_eq!(px(20, 20), [255, 255, 255, 255], "the box's top-left corner is white");
+        // Boundary with tolerance, as above: 2*rx = 120px along
+        // the centre row, 2*ry = 60px along the centre column.
+        let redish = |p: [u8; 4]| p[0] > 200 && p[1] < 100;
+        let row = (0..256).filter(|&x| redish(px(x, 68))).count();
+        assert!(
+            (116..=124).contains(&row),
+            "centre row red run is 120px ± AA: got {row}"
+        );
+        let col = (0..256).filter(|&y| redish(px(88, y))).count();
+        assert!(
+            (57..=63).contains(&col),
+            "centre column red run is 60px ± AA: got {col}"
+        );
+    }
+
+    #[test]
     fn record113_clip_path_path_renders_pixels() {
         // Record 113: the same probe for `path()` — the flattened
         // triangle clips exactly like the `polygon()` one.
