@@ -154,8 +154,10 @@ pub mod transport;
 /// existing postcard discriminants never move). 26 -> 27 (Record
 /// 140: the find-in-page channel — `FindText` / `FindNavigate` /
 /// `FindClear` / `FindResults`, appended last so existing
-/// postcard discriminants never move).
-pub const PROTOCOL_VERSION: u32 = 27;
+/// postcard discriminants never move). 27 -> 28 (Record 141:
+/// `BrowserToRenderer` gains `SetZoom`, appended last so
+/// existing postcard discriminants never move).
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -467,6 +469,17 @@ pub enum BrowserToRenderer {
     /// Appended at the end so existing variants keep their
     /// postcard discriminants.
     FindClear { epoch: u64 },
+    /// Set this tab's page-zoom factor (Record 141, M10 Rec 7):
+    /// the worker re-lays out at the CSS viewport (physical
+    /// viewport / factor) and the display list scales into
+    /// device px. `factor` is clamped to 0.25..=5.0 worker-side
+    /// (the shell's level list already lives inside it, but the
+    /// worker never trusts the shell's arithmetic). A stale
+    /// `epoch` is ignored outright, like the find channel — a
+    /// zoom for an old document must not land on the new one.
+    /// Appended at the end so existing variants keep their
+    /// postcard discriminants.
+    SetZoom { factor: f32, epoch: u64 },
 }
 
 /// Messages from the renderer worker to the browser (shell).
@@ -1834,8 +1847,23 @@ mod tests {
         // `BrowserToRenderer` gains `FindText` / `FindNavigate` /
         // `FindClear` and `RendererToBrowser` gains
         // `FindResults`, all appended last so existing postcard
-        // discriminants never move).
-        assert_eq!(PROTOCOL_VERSION, 27);
+        // discriminants never move), and 27 -> 28 (Record 141,
+        // M10 Rec 7: `BrowserToRenderer` gains `SetZoom`,
+        // appended last so existing postcard discriminants never
+        // move).
+        assert_eq!(PROTOCOL_VERSION, 28);
+    }
+
+    #[test]
+    fn set_zoom_round_trips_through_versioned_bytes() {
+        // Record 141 (M10 Rec 7): the zoom factor and its epoch
+        // survive the versioned envelope.
+        let zoom = BrowserToRenderer::SetZoom {
+            factor: 1.5,
+            epoch: 3,
+        };
+        let bytes = encode_message(&zoom);
+        assert_eq!(decode_message::<BrowserToRenderer>(&bytes), Ok(zoom));
     }
 
     #[test]

@@ -73,16 +73,25 @@ pub struct Compositor {
     /// `&mut`), cleared by activation. While set, a frame built
     /// with no pending list is a deadline-missed frame.
     awaiting_new_list: Cell<bool>,
-    /// Current viewport scroll offset, in page pixels. A `Cell`
-    /// because `submit` (a `&self` path) re-clamps it when a new
-    /// list lowers the maximum.
+    /// Current viewport scroll offset, in CSS pixels (layout
+    /// space — record 141, M10 Rec 7). A `Cell` because `submit`
+    /// (a `&self` path) re-clamps it when a new list lowers the
+    /// maximum. The shader's scroll uniform is this times the
+    /// zoom (the display list is device px — see `view()`).
     scroll: Cell<(f32, f32)>,
     /// Maximum viewport scroll, per axis (`content - viewport`,
-    /// clamped at zero — see the module docs). Unbounded until a
-    /// display list lands: with no page, there is nothing to
-    /// clamp against, and the worker's own clamp (its mirror of
-    /// this offset) is the authority until then.
+    /// clamped at zero — see the module docs), in CSS pixels.
+    /// Unbounded until a display list lands: with no page, there
+    /// is nothing to clamp against, and the worker's own clamp
+    /// (its mirror of this offset) is the authority until then.
     max_scroll: Cell<(f32, f32)>,
+    /// This tab's page-zoom factor (record 141, M10 Rec 7):
+    /// 1.0 is unzoomed. The display list is device px, so the
+    /// list-derived maximum is divided by it (scroll stays CSS
+    /// px) and incoming compositing updates — layout-space
+    /// matrices — have their translation scaled by it before
+    /// patching. Set by the shell (`Tab::zoom` moves with it).
+    zoom: Cell<f32>,
 }
 
 impl Compositor {
@@ -97,7 +106,16 @@ impl Compositor {
             awaiting_new_list: Cell::new(false),
             scroll: Cell::new((0.0, 0.0)),
             max_scroll: Cell::new((f32::INFINITY, f32::INFINITY)),
+            zoom: Cell::new(1.0),
         }
+    }
+
+    /// Set the tab's page-zoom factor (record 141, M10 Rec 7).
+    /// The stored scroll and maximum are already CSS px, so a
+    /// zoom change needs no re-clamp — the next submitted list
+    /// re-derives the maximum at the new zoom.
+    pub fn set_zoom(&self, factor: f32) {
+        self.zoom.set(factor);
     }
 
     /// Offer a worker-built list. It lands in the pending slot
@@ -129,7 +147,7 @@ impl Compositor {
         // re-clamp it here, at submit — leaving it stale until
         // the next scroll event self-heals it shows a blank gap
         // past the end of the content.
-        if let Some(max) = max_scroll_for(&display) {
+        if let Some(max) = max_scroll_for(&display, self.zoom.get()) {
             self.max_scroll.set(max);
             let (sx, sy) = self.scroll.get();
             self.scroll
@@ -247,8 +265,31 @@ impl Compositor {
     /// update is stale then; so is an update for any other
     /// epoch. `Arc::make_mut` clones the list only when an
     /// in-flight frame still holds it. Returns how many items
-    /// were patched.
+    /// were patched. Record 141 (M10 Rec 7): the updates arrive
+    /// in layout space (CSS px) but the list is device px, so
+    /// their translation is scaled by the zoom first — the same
+    /// rule as `DisplayItem::scale` for `PushTransform` (only
+    /// e/f move; the linear part is a factor, not a coordinate).
     pub fn apply_compositing_update(&self, epoch: u64, updates: &[CompositedUpdate]) -> usize {
+        let zoom = self.zoom.get();
+        let scaled;
+        let updates = if zoom != 1.0 {
+            scaled = updates
+                .iter()
+                .map(|u| CompositedUpdate {
+                    id: u.id,
+                    matrix: pluto_css::Affine {
+                        e: u.matrix.e * zoom,
+                        f: u.matrix.f * zoom,
+                        ..u.matrix
+                    },
+                    opacity: u.opacity,
+                })
+                .collect::<Vec<_>>();
+            &scaled[..]
+        } else {
+            updates
+        };
         if let Some(pending) = self.pending.borrow_mut().as_mut() {
             if pending.epoch == epoch {
                 return Arc::make_mut(&mut pending.display)
@@ -268,12 +309,14 @@ impl Compositor {
         Arc::make_mut(&mut active.display).apply_compositing_update(updates)
     }
 
-    /// Current scroll offset, in page pixels.
+    /// Current scroll offset, in CSS pixels (record 141,
+    /// M10 Rec 7 — the display list is device px, the scroll
+    /// is not).
     pub fn scroll(&self) -> (f32, f32) {
         self.scroll.get()
     }
 
-    /// Maximum scroll offset, in page pixels, from the newest
+    /// Maximum scroll offset, in CSS pixels, from the newest
     /// submitted display list — `(∞, ∞)` until a list lands.
     /// Diagnostic API, exercised by tests.
     #[allow(dead_code)]
@@ -281,7 +324,7 @@ impl Compositor {
         self.max_scroll.get()
     }
 
-    /// Scroll by (dx, dy) page pixels, clamped to `[0, max]` on
+    /// Scroll by (dx, dy) CSS pixels, clamped to `[0, max]` on
     /// both axes, where `max` is the newest list's `content -
     /// viewport` (see the module docs). The worker's mirror of
     /// this offset applies the same clamp from the layout tree,
@@ -320,8 +363,10 @@ impl Compositor {
 /// content, so this maximum can sit a hair above the worker's
 /// `content_height`-based one — the shell's clamp is the looser
 /// backstop, and the worker only ever sends deltas it already
-/// clamped, so the two never disagree in practice.
-fn max_scroll_for(display: &DisplayList) -> Option<(f32, f32)> {
+/// clamped, so the two never disagree in practice. Record 141
+/// (M10 Rec 7): the list is device px but the stored scroll is
+/// CSS px, so the result is divided by the zoom.
+fn max_scroll_for(display: &DisplayList, zoom: f32) -> Option<(f32, f32)> {
     let (canvas_w, canvas_h) = match display.0.first() {
         Some(DisplayItem::FillRect {
             x: 0.0,
@@ -333,8 +378,8 @@ fn max_scroll_for(display: &DisplayList) -> Option<(f32, f32)> {
         _ => return None,
     };
     let damage = display.1?;
-    let max_x = (damage.x + damage.width - canvas_w).max(0.0);
-    let max_y = (damage.y + damage.height - canvas_h).max(0.0);
+    let max_x = ((damage.x + damage.width - canvas_w) / zoom).max(0.0);
+    let max_y = ((damage.y + damage.height - canvas_h) / zoom).max(0.0);
     Some((max_x, max_y))
 }
 
@@ -671,5 +716,66 @@ mod tests {
         let short = list_with_canvas(800.0, 600.0);
         assert!(holder.submit(3, short, Arc::new(ResourceTable::new())));
         assert_eq!(holder.scroll(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn zoom_divides_the_list_derived_maximum_and_scales_compositing_updates() {
+        // Record 141 (M10 Rec 7): the display list is device px
+        // but the scroll is CSS px — at 2x zoom a list whose
+        // damage reaches y=2000 over a 1600x1200 canvas (an
+        // 800x600 CSS viewport) is a 400 CSS px maximum, not
+        // 800. And a compositing update arrives in layout space,
+        // so its translation doubles before patching (the linear
+        // part is untouched).
+        use pluto_css::Affine;
+        let mut holder = Compositor::new();
+        holder.set_zoom(2.0);
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::FillRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1600.0,
+            height: 1200.0,
+            color: [1.0; 4],
+        });
+        list.push(DisplayItem::FillRect {
+            x: 1400.0,
+            y: 1800.0,
+            width: 200.0,
+            height: 200.0,
+            color: [1.0; 4],
+        });
+        list.push(DisplayItem::PushTransform {
+            id: 7,
+            matrix: Affine::translate(10.0, 0.0),
+        });
+        list.push(DisplayItem::PopTransform);
+        assert!(holder.submit(1, Arc::new(list), Arc::new(ResourceTable::new())));
+        assert_eq!(holder.max_scroll(), (0.0, 400.0));
+        holder.scroll_by(0.0, 1000.0);
+        assert_eq!(holder.scroll(), (0.0, 400.0));
+        let _ = holder.display();
+        assert_eq!(
+            holder.apply_compositing_update(
+                1,
+                &[CompositedUpdate {
+                    id: 7,
+                    matrix: Affine::translate(30.0, 0.0),
+                    opacity: 1.0,
+                }]
+            ),
+            1
+        );
+        let patched = holder.display();
+        match patched
+            .0
+            .iter()
+            .find(|i| matches!(i, DisplayItem::PushTransform { .. }))
+        {
+            Some(DisplayItem::PushTransform { matrix, .. }) => {
+                assert_eq!(*matrix, Affine::translate(60.0, 0.0));
+            }
+            other => panic!("expected a patched PushTransform, got {other:?}"),
+        }
     }
 }

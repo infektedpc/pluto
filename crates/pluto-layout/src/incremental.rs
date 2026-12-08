@@ -1961,6 +1961,11 @@ impl LayoutTree {
         // hit-testing), the dark theme, and every downloaded font.
         let theme = self.theme;
         let viewport_scroll = self.viewport_scroll;
+        // Record 141 (M10 Rec 7): the zoom factor survives a
+        // rebuild like the theme and the scroll — the fresh tree
+        // lays out at the same CSS viewport, so it must scale its
+        // list by the same factor.
+        let zoom = self.zoom;
         let loaded_font_hashes = std::mem::take(&mut self.loaded_font_hashes);
         // M6 Phase 3 (Rec 11): the in-flight animation values
         // survive a rebuild like the theme and the scroll — the
@@ -1991,6 +1996,7 @@ impl LayoutTree {
                 fs,
                 &self.images,
                 theme,
+                zoom,
             ),
             None => Self::build_with_state_and_images(
                 dom,
@@ -2000,6 +2006,7 @@ impl LayoutTree {
                 state,
                 &self.images,
                 theme,
+                zoom,
             ),
         }?;
         *self = fresh;
@@ -2246,6 +2253,7 @@ impl LayoutTree {
                 fs,
                 &self.images,
                 self.theme,
+                self.zoom,
             ),
             None => Self::build_with_state_and_images(
                 dom,
@@ -2255,6 +2263,7 @@ impl LayoutTree {
                 state,
                 &self.images,
                 self.theme,
+                self.zoom,
             ),
         };
         let mut cold = match cold_result {
@@ -2544,6 +2553,7 @@ mod tests {
             &ElementState::default(),
             images,
             Theme::Light,
+            1.0,
         )
         .expect("cold layout builds")
     }

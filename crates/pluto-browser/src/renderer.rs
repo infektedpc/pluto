@@ -500,6 +500,13 @@ pub(crate) enum LayoutJob {
     LayoutTree {
         document: Box<Option<Document>>,
         viewport: (f32, f32),
+        /// The page-zoom factor (record 141, M10 Rec 7): the
+        /// `viewport` above is the CSS viewport (physical /
+        /// zoom), and a fresh build records this factor on the
+        /// tree so the display list scales into device px. A
+        /// change from the retained tree's zoom forces a full
+        /// rebuild, like a theme change.
+        zoom: f32,
         state: ElementState,
         offsets: HashMap<NodeId, (f32, f32)>,
         /// Try the Stage 8 Rec 6 incremental path on the actor's
@@ -1125,6 +1132,7 @@ fn build_full_tree(
     old_tree: Option<LayoutTree>,
     images: &ImageMap,
     theme: Theme,
+    zoom: f32,
 ) -> LayoutTree {
     let old_fonts = old_tree.and_then(|t| t.font_system);
     let result = match old_fonts {
@@ -1137,6 +1145,7 @@ fn build_full_tree(
             fonts,
             images,
             theme,
+            zoom,
         ),
         None => LayoutTree::build_with_state_and_images(
             doc.dom(),
@@ -1146,6 +1155,7 @@ fn build_full_tree(
             state,
             images,
             theme,
+            zoom,
         ),
     };
     match result {
@@ -1163,6 +1173,7 @@ fn build_full_tree(
                 state,
                 images,
                 theme,
+                zoom,
             )
             .unwrap_or_default()
         }
@@ -1188,6 +1199,7 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
             LayoutJob::LayoutTree {
                 document: new_document,
                 viewport,
+                zoom,
                 state,
                 offsets,
                 incremental,
@@ -1294,7 +1306,13 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 // A theme change or a newly landed web font is a
                 // full rebuild, not an incremental pass (the whole
                 // cascade re-evaluates under the new theme / faces).
-                let force_full = theme_changed || fonts_landed;
+                // Record 141 (M10 Rec 7): a zoom change is the
+                // same — the CSS viewport moved, so the retained
+                // tree's boxes are all stale.
+                let zoom_changed = tree
+                    .as_ref()
+                    .is_some_and(|t| t.zoom != zoom);
+                let force_full = theme_changed || fonts_landed || zoom_changed;
                 if incremental && !force_full
                     && let Some(retained) = tree.as_mut()
                 {
@@ -1347,7 +1365,7 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     let old_find_query = tree.as_ref().and_then(|t| t.find_query.clone());
                     let old_tree = tree.take();
                     let mut new_tree =
-                        build_full_tree(doc, viewport, &state, old_tree, &images, theme);
+                        build_full_tree(doc, viewport, &state, old_tree, &images, theme, zoom);
                     new_tree.highlight = old_highlight;
                     new_tree.text_selection = old_selection;
                     // M10 Rec 6: a rebuild of the same document
@@ -1630,12 +1648,16 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     .as_ref()
                     .map(|t| t.theme)
                     .unwrap_or(Theme::Light);
+                // Record 141 (M10 Rec 7): and its zoom factor,
+                // for the same reason — the flush rebuilds at
+                // the same CSS viewport.
+                let zoom = old_tree.as_ref().map(|t| t.zoom).unwrap_or(1.0);
                 // Stage 18 (M9 stage 3): and its DevTools
                 // highlight, like the `LayoutTree` job does.
                 let old_highlight = old_tree.as_ref().and_then(|t| t.highlight);
                 let old_selection = old_tree.as_ref().and_then(|t| t.text_selection);
                 let old_find_query = old_tree.as_ref().and_then(|t| t.find_query.clone());
-                let mut new_tree = build_full_tree(doc, viewport, &state, old_tree, &images, theme);
+                let mut new_tree = build_full_tree(doc, viewport, &state, old_tree, &images, theme, zoom);
                 new_tree.highlight = old_highlight;
                 new_tree.text_selection = old_selection;
                 // M10 Rec 6: same-document flush re-runs the
@@ -1669,10 +1691,13 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     .as_ref()
                     .map(|t| t.theme)
                     .unwrap_or(Theme::Light);
+                // Record 141 (M10 Rec 7): and its zoom factor,
+                // like `FlushGeometry` above.
+                let zoom = old_tree.as_ref().map(|t| t.zoom).unwrap_or(1.0);
                 let old_highlight = old_tree.as_ref().and_then(|t| t.highlight);
                 let old_selection = old_tree.as_ref().and_then(|t| t.text_selection);
                 let old_find_query = old_tree.as_ref().and_then(|t| t.find_query.clone());
-                let mut new_tree = build_full_tree(doc, viewport, &state, old_tree, &images, theme);
+                let mut new_tree = build_full_tree(doc, viewport, &state, old_tree, &images, theme, zoom);
                 new_tree.highlight = old_highlight;
                 new_tree.text_selection = old_selection;
                 // M10 Rec 6: same-document flush re-runs the
@@ -2444,7 +2469,17 @@ struct TabState {
     caret_blink_on: bool,
     /// Last heartbeat sent to the bridge (Stage 13 Rec 12b).
     last_heartbeat: std::time::Instant,
+    /// The layout viewport in PHYSICAL px (record 141, M10 Rec
+    /// 7): what the shell reports on `Resize`. Everything the
+    /// page sees — layout, `innerWidth`, media queries, viewport
+    /// units, image selection — uses the CSS viewport instead
+    /// (see [`TabState::css_viewport`]).
     viewport: (f32, f32),
+    /// The tab's page-zoom factor (record 141, M10 Rec 7): 1.0
+    /// is unzoomed. Set by the shell's `SetZoom`; the CSS
+    /// viewport is `viewport / zoom`, and the display list the
+    /// tree builds is scaled by this factor into device px.
+    zoom: f32,
     /// The viewport scroll offset, mirrored from the shell (Stage 8
     /// Rec 10): every viewport scroll flows through
     /// `emit_scroll_viewport`, which updates this with the same
@@ -2623,6 +2658,16 @@ enum StylesheetOutcome {
 }
 
 impl TabState {
+    /// The layout viewport in CSS px (record 141, M10 Rec 7):
+    /// the physical viewport divided by the zoom factor. This is
+    /// what the page sees — `window.innerWidth`, media queries,
+    /// viewport units, image selection, and the layout tree's
+    /// viewport are all CSS px; the display list scales back
+    /// into device px at build time.
+    fn css_viewport(&self) -> (f32, f32) {
+        (self.viewport.0 / self.zoom, self.viewport.1 / self.zoom)
+    }
+
     fn new(
         layout_tx: std::sync::mpsc::Sender<LayoutJob>,
         fetch_handle: tokio::runtime::Handle,
@@ -2749,6 +2794,7 @@ impl TabState {
             caret_blink_on: true,
             last_heartbeat: std::time::Instant::now(),
             viewport: page::DEFAULT_VIEWPORT,
+            zoom: 1.0,
             viewport_scroll: (0.0, 0.0),
             tab_started: std::time::Instant::now(),
             epoch: 0,
@@ -2808,7 +2854,8 @@ impl TabState {
             // default — the window is usually a real size by the
             // first navigation (and `TabJs::navigate` carries the
             // shared cell over, so later navigations keep it).
-            js.set_viewport(self.viewport.0, self.viewport.1);
+            let css = self.css_viewport();
+            js.set_viewport(css.0, css.1);
             js.set_dom_host(Box::new(crate::js_host::SharedHost(Rc::clone(&self.host))));
             let backend = std::sync::Arc::new(crate::js_host::PlutoFetchBackend::new(
                 self.fetch_source.clone(),
@@ -3374,6 +3421,16 @@ async fn handle_single_command(
         }
         BrowserToRenderer::Resize { width, height } => {
             resize(state, events, width, height).await;
+        }
+        BrowserToRenderer::SetZoom { factor, epoch } => {
+            // Record 141 (M10 Rec 7): a stale epoch is ignored
+            // outright, like the find channel — a zoom for an old
+            // document must not land on the new one. The shell
+            // re-applies the tab's zoom after `DidCommit`, so a
+            // zoom dropped mid-navigation still lands at commit.
+            if epoch == state.nav_epoch {
+                set_zoom(state, events, factor).await;
+            }
         }
         BrowserToRenderer::SetVisible { visible } => {
             // Stage 8 Rec 1: the shell forwards window
@@ -4092,7 +4149,7 @@ fn drain_animate_requests(state: &mut TabState) {
     let ctx = CalcCtx {
         font_size: 16.0,
         root_font_size: 16.0,
-        viewport: state.viewport,
+        viewport: state.css_viewport(),
         pct_basis: None,
     };
     for (id, anim_id, spec) in starts {
@@ -5672,7 +5729,7 @@ fn start_navigation_with_body(
     // fed — the tab thread never constructs a parser of its own.
     {
         let mut host = state.host.lock().unwrap();
-        host.set_viewport(state.viewport);
+        host.set_viewport(state.css_viewport());
         host.set_base_url(&url);
         host.set_element_state(state.element_state.clone());
     }
@@ -5696,7 +5753,7 @@ fn start_navigation_with_body(
         events: Some(state.events.clone()),
     };
     let tab_id = state.tab_id;
-    let viewport = state.viewport;
+    let viewport = state.css_viewport();
     // Stage 13 Rec 11: the previous document's URL is the
     // referrer for the mixed-download check (the broker owns the
     // loader-side referrer context in broker mode).
@@ -7085,7 +7142,7 @@ fn process_animation_outcome(
     let ctx = CalcCtx {
         font_size: 16.0,
         root_font_size: 16.0,
-        viewport: state.viewport,
+        viewport: state.css_viewport(),
         pct_basis: None,
     };
     for pa in &outcome.pending_animations {
@@ -7213,8 +7270,8 @@ async fn layout_and_submit(
                 // Record 106: `<img>` / `<picture>` sources
                 // resolve against the effective base.
                 doc.effective_base_url(),
-                state.viewport.0,
-                1.0,
+                state.css_viewport().0,
+                state.zoom,
             ),
             None => ImageMap::new(),
         };
@@ -7284,7 +7341,8 @@ async fn layout_and_submit(
         .collect();
     let job = LayoutJob::LayoutTree {
         document: Box::new(document),
-        viewport: state.viewport,
+        viewport: state.css_viewport(),
+        zoom: state.zoom,
         state: element_state,
         offsets: state.scroll_offsets.clone(),
         incremental,
@@ -7681,7 +7739,7 @@ async fn run_intersection_observer_step(state: &mut TabState) {
 /// in place; a still-pending job stays queued for the next tick.
 fn poll_animation_geometry(state: &mut TabState) {
     let (vx, vy) = state.viewport_scroll;
-    let (vw, vh) = state.viewport;
+    let (vw, vh) = state.css_viewport();
     let mut i = 0;
     while i < state.animation_geometry_pending.len() {
         let (id, rx) = &state.animation_geometry_pending[i];
@@ -7780,8 +7838,8 @@ fn check_lazy_images(state: &mut TabState) {
         // Record 106: lazy `<img>` sources resolve against the
         // effective base.
         doc.effective_base_url(),
-        state.viewport.0,
-        1.0,
+        state.css_viewport().0,
+        state.zoom,
     );
     for (node, req) in requests {
         if pending.contains(&node) || state.images.has_request(&req.url) {
@@ -7818,7 +7876,7 @@ fn check_lazy_images(state: &mut TabState) {
 /// the next check re-asks it.
 fn poll_lazy_geometry(state: &mut TabState) {
     let (vx, vy) = state.viewport_scroll;
-    let (vw, vh) = state.viewport;
+    let (vw, vh) = state.css_viewport();
     let margin = crate::images::LAZY_LOAD_MARGIN_PX;
     let mut i = 0;
     while i < state.lazy_geometry_pending.len() {
@@ -8536,7 +8594,7 @@ async fn scroll_rects_into_view(
         .map(|r| r[0] + r[2])
         .fold(f32::NEG_INFINITY, f32::max);
     let (vx, vy) = state.viewport_scroll;
-    let (vw, vh) = state.viewport;
+    let (vw, vh) = state.css_viewport();
     let target_x = if left < vx {
         left
     } else if right > vx + vw {
@@ -8785,7 +8843,10 @@ async fn handle_wheel(
     let (mut rx, mut ry) = match delta_mode {
         DeltaMode::Pixel => (dx, dy),
         DeltaMode::Line => (dx * 16.0, dy * 16.0),
-        DeltaMode::Page => (dx * state.viewport.0, dy * state.viewport.1),
+        DeltaMode::Page => {
+            let css = state.css_viewport();
+            (dx * css.0, dy * css.1)
+        }
     };
     if phase == WheelPhase::Began || state.wheel_chain.is_empty() {
         state.wheel_chain = scroll_chain(state, x, y).await;
@@ -8939,10 +9000,10 @@ async fn handle_key(
         "ArrowRight" => scroll_focused_or_viewport(state, events, 40.0, 0.0).await,
         "ArrowLeft" => scroll_focused_or_viewport(state, events, -40.0, 0.0).await,
         "PageDown" => {
-            scroll_focused_or_viewport(state, events, 0.0, state.viewport.1).await
+            scroll_focused_or_viewport(state, events, 0.0, state.css_viewport().1).await
         }
         "PageUp" => {
-            scroll_focused_or_viewport(state, events, 0.0, -state.viewport.1).await
+            scroll_focused_or_viewport(state, events, 0.0, -state.css_viewport().1).await
         }
         // `Home` and `End` jump to the ends of the page: a huge
         // delta is "scroll to the top / bottom" — `emit_scroll_viewport`
@@ -9040,7 +9101,7 @@ async fn activate_focused(
 ) {
     let Some(focused) = state.focused else {
         if key == " " {
-            scroll_focused_or_viewport(state, events, 0.0, state.viewport.1).await;
+            scroll_focused_or_viewport(state, events, 0.0, state.css_viewport().1).await;
         }
         return;
     };
@@ -9084,7 +9145,7 @@ async fn activate_focused(
         }
         _ => {
             if key == " " {
-                scroll_focused_or_viewport(state, events, 0.0, state.viewport.1).await;
+                scroll_focused_or_viewport(state, events, 0.0, state.css_viewport().1).await;
             }
         }
     }
@@ -9145,7 +9206,11 @@ async fn resize(
         return;
     }
     state.viewport = (width, height);
-    state.host.lock().unwrap().set_viewport((width, height));
+    // Record 141 (M10 Rec 7): the shell reports the physical
+    // viewport; the host, the JS realm, and the animation engine
+    // all read the CSS viewport (physical / zoom).
+    let css = state.css_viewport();
+    state.host.lock().unwrap().set_viewport(css);
     // Compat round 1: the JS realm reads the same viewport for
     // `window.matchMedia` / `innerWidth` / `innerHeight`, so a
     // resize must reach the tab's JS handle too (not just the
@@ -9153,19 +9218,53 @@ async fn resize(
     // navigation creates the realm — the default (1024×768)
     // already matches `state.viewport`'s initial value.
     if let Some(js) = state.tab_js.as_mut() {
-        js.set_viewport(width, height);
+        js.set_viewport(css.0, css.1);
     }
     // M6 Phase 3 (Rec 11): the engine resolves viewport units
     // against the current viewport.
     state.animation_engine.set_ctx(CalcCtx {
         font_size: 16.0,
         root_font_size: 16.0,
-        viewport: (width, height),
+        viewport: css,
         pct_basis: None,
     });
     if state.has_document {
         eprintln!("[pluto] worker viewport resized to {width}x{height}, re-layout");
         layout_and_submit(state, events, None, true, std::time::Instant::now()).await;
+    }
+}
+
+/// Apply a page-zoom factor (record 141, M10 Rec 7): clamp to
+/// the supported range, record it, re-point the host / JS realm
+/// / animation engine at the new CSS viewport, and re-lay out.
+/// A full rebuild, not an incremental pass — the CSS viewport
+/// moved, so the retained tree's boxes are all stale. A no-op
+/// when the factor is already current. With no document yet it
+/// just records the factor — the first layout uses it.
+async fn set_zoom(
+    state: &mut TabState,
+    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
+    factor: f32,
+) {
+    let factor = factor.clamp(0.25, 5.0);
+    if factor == state.zoom {
+        return;
+    }
+    state.zoom = factor;
+    let css = state.css_viewport();
+    state.host.lock().unwrap().set_viewport(css);
+    if let Some(js) = state.tab_js.as_mut() {
+        js.set_viewport(css.0, css.1);
+    }
+    state.animation_engine.set_ctx(CalcCtx {
+        font_size: 16.0,
+        root_font_size: 16.0,
+        viewport: css,
+        pct_basis: None,
+    });
+    if state.has_document {
+        eprintln!("[pluto] worker zoom set to {factor}, re-layout");
+        layout_and_submit(state, events, None, false, std::time::Instant::now()).await;
     }
 }
 

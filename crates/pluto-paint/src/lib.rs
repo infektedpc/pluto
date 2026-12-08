@@ -329,6 +329,15 @@ pub struct CompositedUpdate {
     pub opacity: f32,
 }
 
+/// The subpixel bin for a glyph position (record 141, M10 Rec
+/// 7): cosmic-text bins the fractional part of a glyph's page
+/// position into quarters (0 / 0.25 / 0.5 / 0.75). After a zoom
+/// scale the fractional part moves, so the bin is recomputed
+/// from the scaled position instead of carried over.
+fn subpixel_bin(position: f32) -> u8 {
+    ((position.rem_euclid(1.0) * 4.0) as u8).min(3)
+}
+
 impl DisplayItem {
     /// The item's bounds in layout space, when it has computable
     /// ones: the rect the item paints (a shadow's bounds are the
@@ -465,6 +474,233 @@ impl DisplayItem {
         let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
         let max_y = corners.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
         Some([min_x, min_y, max_x - min_x, max_y - min_y])
+    }
+
+    /// Scale every coordinate this item carries by `factor`
+    /// (record 141, M10 Rec 7 — page zoom): the list is built in
+    /// CSS px and this is the step that turns it into device px.
+    /// Glyphs scale their position AND their font size (the atlas
+    /// key carries the size, so the rasterized glyph is the zoomed
+    /// size and the text stays sharp, not a blown-up bitmap); the
+    /// subpixel bins are recomputed from the scaled positions.
+    /// Transform matrices scale as a whole (all six components —
+    /// `factor * (M * p) == (factor * M) * p`). `PushClip` shapes
+    /// scale their points / centre / radii; a raw `Path` `d` is a
+    /// string in the box's local coordinates and the builder
+    /// flattens paths to polygons before they reach the list, so
+    /// it never rides here — it is left untouched. Backdrop
+    /// `blur()` radii are resolved px at build time, so only the
+    /// `Px` arm scales. The caret's drawn width stays 2 device
+    /// px (the renderer hardcodes it — see `renderer.rs`): at
+    /// 200% zoom it reads as 1 CSS px wide, a cosmetic limit,
+    /// not a layout error.
+    pub fn scale(&mut self, factor: f32) {
+        if factor == 1.0 {
+            return;
+        }
+        let s = factor;
+        match self {
+            DisplayItem::FillRect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | DisplayItem::Image {
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | DisplayItem::Blob {
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | DisplayItem::SelectionRect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | DisplayItem::Highlight {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                *x *= s;
+                *y *= s;
+                *width *= s;
+                *height *= s;
+            }
+            DisplayItem::RoundedRect {
+                x,
+                y,
+                width,
+                height,
+                radii,
+                ..
+            } => {
+                *x *= s;
+                *y *= s;
+                *width *= s;
+                *height *= s;
+                *radii = radii.scaled_by(s);
+            }
+            DisplayItem::BoxShadow {
+                x,
+                y,
+                width,
+                height,
+                radii,
+                offset_x,
+                offset_y,
+                blur,
+                spread,
+                ..
+            } => {
+                *x *= s;
+                *y *= s;
+                *width *= s;
+                *height *= s;
+                *radii = radii.scaled_by(s);
+                *offset_x *= s;
+                *offset_y *= s;
+                *blur *= s;
+                *spread *= s;
+            }
+            DisplayItem::Border {
+                x,
+                y,
+                width,
+                height,
+                widths,
+                radii,
+                ..
+            } => {
+                *x *= s;
+                *y *= s;
+                *width *= s;
+                *height *= s;
+                for w in widths.iter_mut() {
+                    *w *= s;
+                }
+                *radii = radii.scaled_by(s);
+            }
+            DisplayItem::Glyphs { glyphs, .. } => {
+                for g in glyphs.iter_mut() {
+                    g.x *= s;
+                    g.y *= s;
+                    let size = f32::from_bits(g.key.font_size_bits) * s;
+                    g.key.font_size_bits = size.to_bits();
+                    g.key.x_bin = subpixel_bin(g.x);
+                    g.key.y_bin = subpixel_bin(g.y);
+                }
+            }
+            DisplayItem::PushClip {
+                x,
+                y,
+                width,
+                height,
+                radii,
+                shape,
+            } => {
+                *x *= s;
+                *y *= s;
+                *width *= s;
+                *height *= s;
+                if let Some(r) = radii {
+                    *r = r.scaled_by(s);
+                }
+                if let Some(shape) = shape {
+                    match shape {
+                        ResolvedClipShape::Polygon { points, .. } => {
+                            for p in points.iter_mut() {
+                                p[0] *= s;
+                                p[1] *= s;
+                            }
+                        }
+                        ResolvedClipShape::Ellipse {
+                            cx,
+                            cy,
+                            rx,
+                            ry,
+                        } => {
+                            *cx *= s;
+                            *cy *= s;
+                            *rx *= s;
+                            *ry *= s;
+                        }
+                        // A raw `Path` never reaches the list
+                        // (the builder flattens it first).
+                        ResolvedClipShape::Path { .. } => {}
+                    }
+                }
+            }
+            DisplayItem::Caret { x, y, height, .. } => {
+                *x *= s;
+                *y *= s;
+                *height *= s;
+            }
+            DisplayItem::PushTransform { matrix, .. } => {
+                // Record 141 (M10 Rec 7): only the translation
+                // scales. The matrix maps layout space to page
+                // space, and BOTH scale by the factor — so the
+                // new matrix is S·M·S⁻¹, which leaves the linear
+                // part (a scale/rotation factor, not a
+                // coordinate — see the validator's note below)
+                // untouched and scales only e/f. Scaling a/b/c/d
+                // too would double-scale the transform: a
+                // `translate(10px, 20px)` at 200% would render
+                // as scale(2) + translate(20, 40).
+                matrix.e *= s;
+                matrix.f *= s;
+            }
+            DisplayItem::VectorPath { vertices, bounds } => {
+                for v in vertices.iter_mut() {
+                    v.position[0] *= s;
+                    v.position[1] *= s;
+                }
+                bounds[0] *= s;
+                bounds[1] *= s;
+                bounds[2] *= s;
+                bounds[3] *= s;
+            }
+            DisplayItem::BackdropFilter {
+                x,
+                y,
+                width,
+                height,
+                radii,
+                filters,
+            } => {
+                *x *= s;
+                *y *= s;
+                *width *= s;
+                *height *= s;
+                if let Some(r) = radii {
+                    *r = r.scaled_by(s);
+                }
+                for f in filters.iter_mut() {
+                    if let FilterFunction::Blur(CssLength::Px(v)) = f {
+                        *v *= s;
+                    }
+                }
+            }
+            DisplayItem::PopClip
+            | DisplayItem::PopTransform
+            | DisplayItem::PushOpacity { .. }
+            | DisplayItem::PopOpacity
+            | DisplayItem::PushFixed
+            | DisplayItem::PopFixed => {}
+        }
     }
 }
 
@@ -715,6 +951,28 @@ impl DisplayList {
     pub fn clear(&mut self) {
         self.0.clear();
         self.1 = None;
+    }
+
+    /// Scale every coordinate in the list by `factor` (record
+    /// 141, M10 Rec 7 — page zoom): the list is built in CSS px
+    /// and this is the step that turns it into device px. The
+    /// damage rect scales with the items, so the compositor's
+    /// `content - viewport` derivation stays in the same space.
+    /// A factor of 1.0 is a no-op — the unzoomed path skips the
+    /// walk entirely.
+    pub fn scale(&mut self, factor: f32) {
+        if factor == 1.0 {
+            return;
+        }
+        for item in self.0.iter_mut() {
+            item.scale(factor);
+        }
+        if let Some(damage) = self.1.as_mut() {
+            damage.x *= factor;
+            damage.y *= factor;
+            damage.width *= factor;
+            damage.height *= factor;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1979,6 +2237,14 @@ impl DisplayList {
             }
         }
         list.1 = Some(damage);
+        // Record 141 (M10 Rec 7 — page zoom): the list was built
+        // in CSS px; scale it into device px against the tree's
+        // zoom factor. The damage rect scales with the items (see
+        // `DisplayList::scale`), so the compositor's `content -
+        // viewport` derivation and the shell's max-scroll stay in
+        // the same space as the painted items. At zoom 1.0 this
+        // is a no-op — the unzoomed path pays nothing.
+        list.scale(layout.zoom);
         (list, new_blobs)
     }
 
@@ -2923,6 +3189,162 @@ mod tests {
             }
             _ => false,
         }));
+    }
+
+    #[test]
+    fn display_list_scale_doubles_coords_and_glyph_sizes() {
+        // Record 141 (M10 Rec 7): `scale` is the zoom step — every
+        // coordinate doubles at 2x, and glyphs carry twice the font
+        // size (so the atlas rasterizes them at the zoomed size and
+        // the text stays sharp). The damage rect scales with the
+        // items, and 1.0 is a no-op.
+        let mut list = DisplayList::new();
+        list.push(DisplayItem::FillRect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 50.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+        });
+        let key = GlyphKey {
+            font_id: 7,
+            glyph_id: 42,
+            font_size_bits: 16.0f32.to_bits(),
+            x_bin: 1,
+            y_bin: 2,
+            font_weight: 400,
+            flags: 0,
+        };
+        list.push(DisplayItem::Glyphs {
+            color: [0.0, 0.0, 0.0, 1.0],
+            glyphs: vec![PaintGlyph {
+                key,
+                x: 10.25,
+                y: 20.5,
+            }],
+        });
+        list.push(DisplayItem::RoundedRect {
+            x: 5.0,
+            y: 5.0,
+            width: 50.0,
+            height: 40.0,
+            radii: ResolvedCorners {
+                top_left: (4.0, 4.0),
+                top_right: (0.0, 0.0),
+                bottom_right: (0.0, 0.0),
+                bottom_left: (0.0, 0.0),
+            },
+            color: [0.0, 1.0, 0.0, 1.0],
+        });
+        list.push(DisplayItem::PushTransform {
+            id: 9,
+            matrix: Affine {
+                a: std::f32::consts::FRAC_1_SQRT_2,
+                b: std::f32::consts::FRAC_1_SQRT_2,
+                c: -std::f32::consts::FRAC_1_SQRT_2,
+                d: std::f32::consts::FRAC_1_SQRT_2,
+                e: 3.0,
+                f: 4.0,
+            },
+        });
+        list.scale(1.0);
+        assert_eq!(list.0.len(), 4);
+        list.scale(2.0);
+        match &list.0[0] {
+            DisplayItem::FillRect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => assert_eq!((*x, *y, *width, *height), (20.0, 40.0, 200.0, 100.0)),
+            other => panic!("first item should be the scaled fill, got {other:?}"),
+        }
+        match &list.0[1] {
+            DisplayItem::Glyphs { glyphs, .. } => {
+                let g = &glyphs[0];
+                assert_eq!((g.x, g.y), (20.5, 41.0));
+                assert_eq!(f32::from_bits(g.key.font_size_bits), 32.0);
+                // 20.5 -> frac .5 -> bin 2; 41.0 -> frac 0 -> bin 0.
+                assert_eq!((g.key.x_bin, g.key.y_bin), (2, 0));
+            }
+            other => panic!("second item should be the scaled glyphs, got {other:?}"),
+        }
+        match &list.0[2] {
+            DisplayItem::RoundedRect { radii, .. } => {
+                assert_eq!(radii.top_left, (8.0, 8.0));
+            }
+            other => panic!("third item should be the scaled round rect, got {other:?}"),
+        }
+        match &list.0[3] {
+            DisplayItem::PushTransform { matrix, .. } => {
+                // Only the translation scales: the matrix maps
+                // layout space to page space, and both scale —
+                // the linear part is a rotation factor, not a
+                // coordinate, so it stays put (scaling it would
+                // double-scale the transform).
+                let r = std::f32::consts::FRAC_1_SQRT_2;
+                assert_eq!((matrix.a, matrix.b, matrix.c, matrix.d), (r, r, -r, r));
+                assert_eq!((matrix.e, matrix.f), (6.0, 8.0));
+            }
+            other => panic!("fourth item should be the scaled transform, got {other:?}"),
+        }
+        // Damage is the union of the pushed items (the fill at
+        // 10,20 100x50 plus the round rect at 5,5 50x40: x 5..110,
+        // y 5..70) — scaled with the items.
+        let damage = list.1.expect("damage set by push");
+        assert_eq!(
+            (damage.x, damage.y, damage.width, damage.height),
+            (10.0, 10.0, 210.0, 130.0)
+        );
+    }
+
+    #[test]
+    fn zoomed_tree_builds_device_px_list() {
+        // Record 141 (M10 Rec 7): the tree records the zoom and
+        // the built list comes out in device px — a 400x300 CSS
+        // viewport at 2x zoom paints an 800x600 canvas, and its
+        // glyphs carry twice the font size of the unzoomed list.
+        let dom = parse_html(EXAMPLE_COM);
+        let sheet = Stylesheet::parse(
+            "body { background-color: #f0f0f2; margin: 0; padding: 0; } \
+             div { width: 600px; margin: 5em auto; padding: 2em; background-color: #fdfdff; }",
+        );
+        let plain = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+            .expect("layout builds");
+        let plain_list = DisplayList::build(&plain);
+        let plain_size = glyph_font_size(&plain_list).expect("plain list has glyphs");
+        let zoomed = LayoutTree::build_with_state_and_images(
+            &dom,
+            &sheet,
+            400.0,
+            300.0,
+            &ElementState::default(),
+            &pluto_layout::ImageMap::default(),
+            Theme::Light,
+            2.0,
+        )
+        .expect("layout builds");
+        assert_eq!(zoomed.zoom, 2.0);
+        let zoomed_list = DisplayList::build(&zoomed);
+        match &zoomed_list.0[0] {
+            DisplayItem::FillRect { width, height, .. } => {
+                assert_eq!((*width, *height), (800.0, 600.0));
+            }
+            other => panic!("first item should be the zoomed canvas fill, got {other:?}"),
+        }
+        let zoomed_size = glyph_font_size(&zoomed_list).expect("zoomed list has glyphs");
+        assert!((zoomed_size - plain_size * 2.0).abs() < 0.01);
+    }
+
+    /// The first glyph font size in the list, if any.
+    fn glyph_font_size(list: &DisplayList) -> Option<f32> {
+        list.0.iter().find_map(|item| match item {
+            DisplayItem::Glyphs { glyphs, .. } => glyphs
+                .first()
+                .map(|g| f32::from_bits(g.key.font_size_bits)),
+            _ => None,
+        })
     }
 
     #[test]
@@ -4718,7 +5140,7 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        )
+            1.0,)
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         (dom, tree, list)
@@ -4746,7 +5168,7 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        )
+            1.0,)
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         let items = image_items(&list);
@@ -4809,7 +5231,7 @@ mod tests {
                 &ElementState::default(),
                 &images,
                 Theme::Light,
-            )
+                1.0,)
             .expect("layout builds");
             let mut cache = SvgRasterCache::new();
             let (list, _blobs) = DisplayList::build_with_svg_and_canvas(
@@ -4863,7 +5285,7 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        )
+            1.0,)
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         let items = image_items(&list);
@@ -4905,7 +5327,7 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        )
+            1.0,)
         .expect("layout builds");
         let div = tree
             .boxes()
@@ -4945,7 +5367,7 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        )
+            1.0,)
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         let items = image_items(&list);
@@ -4980,7 +5402,7 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        )
+            1.0,)
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         let items = image_items(&list);
@@ -5072,7 +5494,7 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        )
+            1.0,)
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         let items = image_items(&list);

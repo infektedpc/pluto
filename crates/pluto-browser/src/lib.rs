@@ -30,6 +30,7 @@ pub mod renderer_process;
 mod security;
 mod shell_theme;
 mod viewport;
+mod zoom;
 
 /// Test-only lock serialising the tests that mutate the
 /// process-global `HOME` env var (the permissions / storage /
@@ -430,6 +431,15 @@ struct Tab {
     /// disk and its renderer is shut down. Frozen tabs show a
     /// ❄ in the strip and a frozen-blue fill over the page.
     frozen: bool,
+    /// This tab's page-zoom factor (record 141, M10 Rec 7): 1.0
+    /// is unzoomed. The shell owns it — the worker mirrors it
+    /// (`TabState::zoom`) after a `SetZoom`, and the compositor
+    /// divides its list-derived max-scroll by it. Set from the
+    /// per-origin store on navigation (see `DidCommit`), from
+    /// the frozen state on unfreeze, and by the zoom actions
+    /// below; a frozen tab keeps its factor with no worker to
+    /// tell, and the next `RendererReady` re-syncs it.
+    zoom: f32,
     /// The freeze animation's progress, 0.0 (unfrozen) ..= 1.0
     /// (fully frozen): the glow sweeps the tab while it rises
     /// and the frozen-blue fill fades in with it; unfreezing
@@ -514,6 +524,7 @@ impl Tab {
             dead: false,
             cursor_kind: pluto_ipc::CursorKind::Default,
             frozen: false,
+            zoom: 1.0,
             freeze_progress: 0.0,
             frozen_state: None,
             name: None,
@@ -665,6 +676,12 @@ impl Tab {
         tab.history_index = tab.history.len().saturating_sub(1);
         tab.frozen = true;
         tab.freeze_progress = 1.0;
+        // Record 141 (M10 Rec 7): restore the frozen zoom — and
+        // keep the compositor in step, so the scroll maximum and
+        // the shader's scroll uniform use it from the first
+        // frame after unfreeze.
+        tab.zoom = state.zoom;
+        tab.compositor.set_zoom(state.zoom);
         tab.frozen_state = Some(state);
         tab
     }
@@ -1075,6 +1092,11 @@ pub struct PlutoBrowser {
     /// star, shown on the bookmarks bar and in the add/edit
     /// dialog.
     bookmarks: BookmarkStore,
+    /// The persisted per-origin page zoom (record 141, M10 Rec
+    /// 7): loaded once at startup, saved whenever a zoom
+    /// changes. The tab owns its current factor; this is the
+    /// durable copy `DidCommit` consults on navigation.
+    zoom_store: zoom::ZoomStore,
     /// Decoded custom favicons, by bookmark URL (follow-up UI
     /// work, 2026-11-27): loaded once at startup from the
     /// profile dir, so the bookmarks bar and the dialog render
@@ -1327,6 +1349,16 @@ pub enum Message {
     /// Find-in-page (Record 140, M10 Rec 6): open the find bar
     /// (Ctrl+F / the menu's "Find in Page") and focus its input.
     OpenFind,
+    /// Page zoom (Record 141, M10 Rec 7): step the active tab's
+    /// zoom to the next level up (Ctrl+= / the menu's "Zoom In").
+    ZoomIn,
+    /// Page zoom (Record 141, M10 Rec 7): step the active tab's
+    /// zoom to the next level down (Ctrl+- / the menu's
+    /// "Zoom Out").
+    ZoomOut,
+    /// Page zoom (Record 141, M10 Rec 7): reset the active tab's
+    /// zoom to 100% (Ctrl+0 / the menu's "Reset Zoom").
+    ZoomReset,
     /// Find-in-page: close the bar and clear the search.
     CloseFind,
     /// The find bar's input changed: re-search as the user types.
@@ -1880,6 +1912,11 @@ impl PlutoBrowser {
             title: tab.title.clone(),
             scroll: tab.compositor.scroll(),
             saved_at_unix: frozen::now_unix(),
+            // Record 141 (M10 Rec 7): the zoom rides with the
+            // frozen state — unfreeze restores it (see
+            // `Tab::new_frozen`), and the next `RendererReady`
+            // re-syncs it to the respawned worker.
+            zoom: tab.zoom,
             history: tab
                 .history
                 .iter()
@@ -2425,6 +2462,91 @@ impl PlutoBrowser {
         );
     }
 
+    /// Widget coordinates -> page coordinates (record 141, M10
+    /// Rec 7): the widget is device px, the page is CSS px — so
+    /// divide by the tab's zoom first, then add the viewport
+    /// scroll (which the compositor already stores in CSS px).
+    /// The worker hit-tests in page coordinates.
+    fn page_coords(&self, x: f32, y: f32) -> (f32, f32) {
+        let tab = self.active();
+        let zoom = tab.zoom;
+        let (sx, sy) = tab.compositor.scroll();
+        (x / zoom + sx, y / zoom + sy)
+    }
+
+    /// Send the active tab's current zoom to its worker (record
+    /// 141, M10 Rec 7): a `SetZoom` with the tab's `nav_epoch`
+    /// (adopted from `DidCommit` — a stale epoch is ignored
+    /// worker-side). No-op when the tab has no renderer yet.
+    fn send_zoom(&mut self) {
+        let tab_id = self.active().id;
+        self.send_zoom_to(tab_id);
+    }
+
+    /// Send one tab's current zoom to its worker (record 141,
+    /// M10 Rec 7): the per-tab form of `send_zoom`, for
+    /// `RendererReady` (the ready tab is not necessarily the
+    /// active one). No-op when the tab is gone.
+    fn send_zoom_to(&mut self, tab_id: u64) {
+        let Some(idx) = self.tab_index(tab_id) else {
+            return;
+        };
+        let (epoch, factor) = {
+            let tab = &self.tabs[idx];
+            (tab.nav_epoch, tab.zoom)
+        };
+        self.send_command_to(
+            tab_id,
+            BrowserToRenderer::SetZoom { factor, epoch },
+        );
+    }
+
+    /// Apply `factor` as the active tab's zoom (record 141, M10
+    /// Rec 7): persist it for the tab's current origin, record
+    /// it on the tab, keep the compositor's zoom in step, and
+    /// send it to the worker. A no-op when the factor is already
+    /// current. The origin is taken from the tab's active URL —
+    /// a zoom on an opaque origin (`about:blank`, `data:`) lives
+    /// in the tab only and is never persisted.
+    fn set_zoom(&mut self, factor: f32) {
+        let factor = zoom::clamp_factor(factor);
+        let (origin, current) = {
+            let tab = self.active();
+            (pluto_ipc::origin_of(&tab.active_url), tab.zoom)
+        };
+        if factor == current {
+            return;
+        }
+        let tab = self.active_mut();
+        tab.zoom = factor;
+        tab.compositor.set_zoom(factor);
+        self.zoom_store.set(&origin, factor);
+        self.zoom_store.save();
+        self.send_zoom();
+    }
+
+    /// Step the active tab's zoom to the next level up (record
+    /// 141, M10 Rec 7): `Ctrl++` and the hamburger menu's
+    /// Zoom In entry.
+    fn zoom_in(&mut self) {
+        let current = self.active().zoom;
+        self.set_zoom(zoom::step_in(current));
+    }
+
+    /// Step the active tab's zoom to the next level down (record
+    /// 141, M10 Rec 7): `Ctrl+-` and the hamburger menu's
+    /// Zoom Out entry.
+    fn zoom_out(&mut self) {
+        let current = self.active().zoom;
+        self.set_zoom(zoom::step_out(current));
+    }
+
+    /// Reset the active tab's zoom to 100% (record 141, M10 Rec
+    /// 7): `Ctrl+0` and the hamburger menu's Reset Zoom entry.
+    fn zoom_reset(&mut self) {
+        self.set_zoom(1.0);
+    }
+
     /// Clear the find results the bar is showing (Record 140,
     /// M10 Rec 6): the count goes blank, but the bar stays
     /// open with its query — the next Enter or keystroke
@@ -2758,6 +2880,9 @@ impl PlutoBrowser {
                 "DevTools" => Message::ShowDevTools,
                 "Downloads" => Message::ShowDownloads,
                 "Find in Page" => Message::OpenFind,
+                "Zoom In" => Message::ZoomIn,
+                "Zoom Out" => Message::ZoomOut,
+                "Reset Zoom" => Message::ZoomReset,
                 // `menu_items` is the pinned backend list; a new
                 // entry needs a message here too.
                 _ => unreachable!("menu item {label} has no message"),
@@ -5966,12 +6091,14 @@ fn selected_network_record(
 /// Bookmarks used to open the bookmark list panel here; the
 /// entry was removed 2026-11-28 (Joel) and the panel with it —
 /// bookmarks live on the bookmarks bar and in the add/edit
-/// dialog. Nothing else from the reference screenshot qualifies
-/// (no zoom / sync / profiles / passwords / extensions /
-/// print / save-page / translate backend, and Porn Mode is M12,
-/// not built), so none of it is listed. No shortcuts are shown
-/// next to the items: none of the screenshot's shortcuts are
-/// wired.
+/// dialog. Zoom is listed (Record 141, M10 Rec 7 — the backend
+/// landed with it: the worker lays out at the CSS viewport and
+/// the paint list scales to device px). Nothing else from the
+/// reference screenshot qualifies (no sync / profiles /
+/// passwords / extensions / print / save-page / translate
+/// backend, and Porn Mode is M12, not built), so none of it is
+/// listed. No shortcuts are shown next to the items: none of
+/// the screenshot's shortcuts are wired.
 pub fn menu_items() -> &'static [&'static str] {
     &[
         "History",
@@ -5981,6 +6108,9 @@ pub fn menu_items() -> &'static [&'static str] {
         "DevTools",
         "Downloads",
         "Find in Page",
+        "Zoom In",
+        "Zoom Out",
+        "Reset Zoom",
     ]
 }
 
@@ -6761,6 +6891,9 @@ impl Application for PlutoBrowser {
             // after.
             dark_theme: theme_pref_is_dark(prefs.theme),
             bookmarks,
+            // Record 141 (M10 Rec 7): the persisted per-origin
+            // zoom, loaded once at startup.
+            zoom_store: zoom::ZoomStore::load(),
             bookmark_favicons,
             default_favicon,
             bookmark_dialog: None,
@@ -7088,6 +7221,12 @@ impl Application for PlutoBrowser {
                 // evaluates `prefers-color-scheme` correctly.
                 let dark = self.dark_theme;
                 self.send_command_to(tab_id, BrowserToRenderer::SetTheme { dark });
+                // Record 141 (M10 Rec 7): a (re)started worker
+                // gets the tab's zoom — this covers fresh tabs,
+                // crash restarts, and unfreeze respawns (the
+                // frozen tab's factor is restored onto the tab
+                // before the worker starts, so it re-syncs here).
+                self.send_zoom_to(tab_id);
                 // Record 107: a script-opened tab's worker learns
                 // its opener here, before the first
                 // `CommitNavigation` below — `window.opener` is
@@ -7321,6 +7460,32 @@ impl Application for PlutoBrowser {
                             }
                             let tab_id = tab.id;
                             self.send_history_sync(tab_id);
+                        }
+                        // Record 141 (M10 Rec 7): a commit is a
+                        // new document on a (possibly) new origin
+                        // — apply that origin's stored zoom. The
+                        // tab keeps its factor across same-origin
+                        // navigations and reloads (no re-layout
+                        // when nothing changed); a different
+                        // origin's factor re-lays out the new page
+                        // at it. This also re-applies a zoom
+                        // dropped mid-navigation (a stale epoch at
+                        // the worker) and a restarted worker's
+                        // zoom. The epoch is the commit's own —
+                        // the worker's current one.
+                        let origin = pluto_ipc::origin_of(&url);
+                        let stored = self.zoom_store.get(&origin);
+                        if stored != self.tabs[tab_index].zoom {
+                            let tab = &mut self.tabs[tab_index];
+                            tab.zoom = stored;
+                            tab.compositor.set_zoom(stored);
+                            self.send_command_to(
+                                tab_id,
+                                BrowserToRenderer::SetZoom {
+                                    factor: stored,
+                                    epoch,
+                                },
+                            );
                         }
                         if is_active {
                             self.sync_window_title();
@@ -8613,10 +8778,12 @@ impl Application for PlutoBrowser {
                     _ => pluto_ipc::WheelPhase::Began,
                 };
                 self.last_wheel = Some(now);
-                let (sx, sy) = self.active().compositor.scroll();
+                // Record 141 (M10 Rec 7): widget -> page coords
+                // divides by the tab's zoom (see `page_coords`).
+                let (px, py) = self.page_coords(x, y);
                 self.send_command(BrowserToRenderer::InputEvent(InputEvent::Wheel {
-                    x: x + sx,
-                    y: y + sy,
+                    x: px,
+                    y: py,
                     dx,
                     dy,
                     delta_mode,
@@ -8631,11 +8798,11 @@ impl Application for PlutoBrowser {
                 // moves to the latest per frame. `button` is None
                 // (a move presses nothing); `buttons` is the mask
                 // of buttons currently held (for dragging).
-                let (sx, sy) = self.active().compositor.scroll();
+                let (px, py) = self.page_coords(x, y);
                 self.send_command(BrowserToRenderer::InputEvent(InputEvent::Pointer {
                     kind: pluto_ipc::PointerKind::Move,
-                    x: x + sx,
-                    y: y + sy,
+                    x: px,
+                    y: py,
                     button: None,
                     buttons: self.buttons_held,
                     modifiers: self.modifiers,
@@ -8656,11 +8823,11 @@ impl Application for PlutoBrowser {
                     && panel.pick_mode
                 {
                     panel.pick_mode = false;
-                    let (sx, sy) = self.active().compositor.scroll();
+                    let (px, py) = self.page_coords(x, y);
                     let epoch = self.active().inspector_epoch;
                     self.send_command(BrowserToRenderer::DevToolsPickNode {
-                        x: x + sx,
-                        y: y + sy,
+                        x: px,
+                        y: py,
                         epoch,
                     });
                     return Task::none();
@@ -8668,11 +8835,11 @@ impl Application for PlutoBrowser {
                 // Record the held button before forwarding, so the
                 // event's own `buttons` mask includes it.
                 self.buttons_held |= 1 << button;
-                let (sx, sy) = self.active().compositor.scroll();
+                let (px, py) = self.page_coords(x, y);
                 self.send_command(BrowserToRenderer::InputEvent(InputEvent::Pointer {
                     kind: pluto_ipc::PointerKind::Down,
-                    x: x + sx,
-                    y: y + sy,
+                    x: px,
+                    y: py,
                     button: Some(button),
                     buttons: self.buttons_held,
                     modifiers: self.modifiers,
@@ -8684,11 +8851,11 @@ impl Application for PlutoBrowser {
                 // Clear the released button before forwarding, so
                 // the event's own `buttons` mask excludes it.
                 self.buttons_held &= !(1 << button);
-                let (sx, sy) = self.active().compositor.scroll();
+                let (px, py) = self.page_coords(x, y);
                 self.send_command(BrowserToRenderer::InputEvent(InputEvent::Pointer {
                     kind: pluto_ipc::PointerKind::Up,
-                    x: x + sx,
-                    y: y + sy,
+                    x: px,
+                    y: py,
                     button: Some(button),
                     buttons: self.buttons_held,
                     modifiers: self.modifiers,
@@ -8811,6 +8978,27 @@ impl Application for PlutoBrowser {
                             } else {
                                 self.send_find_navigate(true);
                             }
+                            return Task::none();
+                        }
+                        "=" | "+" => {
+                            // Record 141 (M10 Rec 7): Ctrl+= /
+                            // Ctrl++ steps the page zoom in — never
+                            // forwarded to the page.
+                            self.zoom_in();
+                            return Task::none();
+                        }
+                        "-" | "_" => {
+                            // Record 141 (M10 Rec 7): Ctrl+- steps
+                            // the page zoom out — never forwarded
+                            // to the page.
+                            self.zoom_out();
+                            return Task::none();
+                        }
+                        "0" => {
+                            // Record 141 (M10 Rec 7): Ctrl+0 resets
+                            // the page zoom to 100% — never
+                            // forwarded to the page.
+                            self.zoom_reset();
                             return Task::none();
                         }
                         "Tab" => {
@@ -9399,6 +9587,24 @@ impl Application for PlutoBrowser {
                 // "Find in Page" — open the bar and focus its
                 // input.
                 return self.open_find();
+            }
+            Message::ZoomIn => {
+                // Record 141 (M10 Rec 7): the menu's "Zoom In"
+                // (the keyboard form is Ctrl+=, handled in the
+                // key handler above).
+                self.zoom_in();
+            }
+            Message::ZoomOut => {
+                // Record 141 (M10 Rec 7): the menu's "Zoom Out"
+                // (the keyboard form is Ctrl+-, handled in the
+                // key handler above).
+                self.zoom_out();
+            }
+            Message::ZoomReset => {
+                // Record 141 (M10 Rec 7): the menu's "Reset Zoom"
+                // (the keyboard form is Ctrl+0, handled in the
+                // key handler above).
+                self.zoom_reset();
             }
             Message::CloseFind => {
                 // Record 140 (M10 Rec 6): Escape / the bar's ×
@@ -10061,7 +10267,15 @@ impl Application for PlutoBrowser {
                 clear_color: [1.0, 1.0, 1.0, 1.0],
                 display: active.compositor.display(),
                 resources: Arc::clone(&active.resources),
-                scroll: active.compositor.scroll(),
+                // Record 141 (M10 Rec 7): the compositor keeps
+                // scroll in CSS px, but the display list is
+                // device px — the shader's scroll uniform scales
+                // with the zoom (it is subtracted from list
+                // coordinates in the vertex shader).
+                scroll: {
+                    let (sx, sy) = active.compositor.scroll();
+                    (sx * active.zoom, sy * active.zoom)
+                },
                 video_dirty: Arc::clone(&active.video_dirty),
                 // Stage 25: the worker's cursor shape for the
                 // page under the pointer — the viewport mirrors
@@ -10103,6 +10317,14 @@ impl Application for PlutoBrowser {
         let status_text = match active.sandbox_status_suffix() {
             Some(suffix) => format!("{status_text} — {suffix}"),
             None => status_text,
+        };
+        // Record 141 (M10 Rec 7): a non-default zoom rides the
+        // status line persistently, after the sandbox suffix —
+        // the user must always see the page is not at 100%.
+        let status_text = if active.zoom != 1.0 {
+            format!("{status_text} — Zoom {}", zoom::format_percent(active.zoom))
+        } else {
+            status_text
         };
         let status = widget::row([widget::text(status_text).size(12).into()]).padding(4);
 
@@ -10535,6 +10757,12 @@ mod tests {
         // it is listed, not excluded. Record 140 (M10 Rec 6):
         // Find in Page has a backend now (the find bar +
         // renderer search), so it is listed, not excluded.
+        // Record 141 (M10 Rec 7): Zoom In / Zoom Out / Reset
+        // Zoom have a backend now (the worker lays out at the
+        // CSS viewport, the paint list scales to device px), so
+        // they are listed — the old bare "Zoom" entry (a
+        // sub-menu in the reference screenshot, with no backend
+        // then) is not.
         assert_eq!(
             menu_items(),
             &[
@@ -10544,7 +10772,10 @@ mod tests {
                 "Settings",
                 "DevTools",
                 "Downloads",
-                "Find in Page"
+                "Find in Page",
+                "Zoom In",
+                "Zoom Out",
+                "Reset Zoom"
             ]
         );
         for forbidden in [
@@ -12015,6 +12246,7 @@ mod tests {
                     title: Some(title.to_string()),
                 },
             ],
+            zoom: 1.0,
         })
         .unwrap()
     }
@@ -14946,7 +15178,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.8"));
+        assert!(response.output.contains("pluto 0.10.9"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -15341,13 +15573,12 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.8"));
-        // The IPC protocol version (Record 140 bumped it 26 ->
-        // 27: the find-in-page handshake — `BrowserToRenderer`
-        // gains `FindText` / `FindNavigate` / `FindClear` and
-        // `RendererToBrowser` gains `FindResults`, all appended
-        // last so existing postcard discriminants never move).
-        assert!(version.output.contains("27"));
+        assert!(version.output.contains("0.10.9"));
+        // The IPC protocol version (Record 141 bumped it 27 ->
+        // 28: the page-zoom handshake — `BrowserToRenderer`
+        // gains `SetZoom`, appended last so existing postcard
+        // discriminants never move).
+        assert!(version.output.contains("28"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -15384,7 +15615,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.8"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.9"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

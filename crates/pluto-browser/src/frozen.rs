@@ -54,6 +54,18 @@ pub struct FrozenTabState {
     /// The tab's session history (URL + scroll per entry), so
     /// Back/Forward still work after an unfreeze.
     pub history: Vec<FrozenHistoryEntry>,
+    /// The tab's page-zoom factor at freeze time (record 141,
+    /// M10 Rec 7). `#[serde(default)]` so frozen states saved
+    /// before this record still load — they simply unfreeze at
+    /// 100%. A serde default for f32 would be 0.0 (a dead zoom),
+    /// so the default is the function below.
+    #[serde(default = "default_zoom")]
+    pub zoom: f32,
+}
+
+/// The zoom a pre-record-141 frozen state unfreezes at: 100%.
+fn default_zoom() -> f32 {
+    1.0
 }
 
 /// One session-history entry in a frozen tab's state.
@@ -180,6 +192,9 @@ mod tests {
                     title: Some("Example Page".to_string()),
                 },
             ],
+            // Record 141 (M10 Rec 7): the sample is zoomed, so
+            // the round-trip test proves the factor survives.
+            zoom: 1.5,
         }
     }
 
@@ -192,6 +207,20 @@ mod tests {
         assert_eq!(back, state);
         assert_eq!(back.history.len(), 2);
         assert_eq!(back.scroll, (0.0, 420.0));
+        assert_eq!(back.zoom, 1.5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frozen_state_without_zoom_loads_at_100_percent() {
+        // Record 141 (M10 Rec 7): a state saved before the zoom
+        // field existed has no `zoom` key — it must still load,
+        // at 100% (a serde default of 0.0 would be a dead zoom).
+        let dir = test_dir();
+        let json = r#"{"version":1,"tab_id":7,"url":"https://example.com/page","title":"Example Page","scroll":[0.0,420.0],"saved_at_unix":1700000000,"history":[]}"#;
+        std::fs::write(dir.join("tab-7.json"), json).unwrap();
+        let back = load(&dir, 7).expect("old-format state must load");
+        assert_eq!(back.zoom, 1.0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

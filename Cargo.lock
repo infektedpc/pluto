@@ -4604,7 +4604,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pluto-browser"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -4637,7 +4637,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-cli"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "clap",
  "pluto-cli-core",
@@ -4646,7 +4646,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-cli-core"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "clap",
  "serde",
@@ -4655,7 +4655,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-css"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -4664,7 +4664,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-html"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "serde_json",
  "slotmap",
@@ -4674,7 +4674,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-ipc"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "http",
  "pluto-css",
@@ -4690,7 +4690,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-js"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "base64 0.22.1",
  "pluto-css",
@@ -4711,7 +4711,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-layout"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "cosmic-text",
  "pluto-css",
@@ -4724,7 +4724,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-media"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "cpal",
  "matroska-demuxer",
@@ -4737,7 +4737,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-net"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4769,7 +4769,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-paint"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -4791,7 +4791,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-wpt"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "clap",
  "pluto-browser",

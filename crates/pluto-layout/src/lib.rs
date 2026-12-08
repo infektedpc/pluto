@@ -2783,6 +2783,17 @@ pub struct LayoutTree {
     pub root: Option<TaffyId>,
     pub boxes: Vec<LayoutBox>,
     pub viewport: (f32, f32),
+    /// The page-zoom factor this tree was laid out at (record
+    /// 141, M10 Rec 7): the viewport above is the CSS viewport
+    /// (physical size / zoom), and the display list built from
+    /// this tree is scaled by this factor into device px (see
+    /// [`DisplayList::scale`] — the tree itself stays in CSS px,
+    /// so hit-testing, find rects, and scroll math never see the
+    /// zoom). 1.0 is unzoomed. A full rebuild sets it; the
+    /// incremental path keeps the retained tree's value (a zoom
+    /// change is always a full rebuild — the tab thread passes
+    /// `incremental: false` for `SetZoom`).
+    pub zoom: f32,
     /// Canvas background: the html element's background, else the body's
     /// (CSS canvas rule), else white — a browser's canvas defaults to
     /// white when neither element sets one. Painted over the whole
@@ -3007,6 +3018,7 @@ impl LayoutTree {
             root: None,
             boxes: Vec::new(),
             viewport: (0.0, 0.0),
+            zoom: 1.0,
             canvas_background: [255, 255, 255],
             node_styles: SparseSecondaryMap::new(),
             matched_cache: MatchedCache::default(),
@@ -3071,6 +3083,7 @@ impl LayoutTree {
         // A fresh `FontSystem` scans the system fonts (~1.5 s):
         // fine for a first layout, but a full rebuild must not pay
         // it again — see `build_with_state_reusing_font_system`.
+        // No zoom on this path (tests / observers): 1.0.
         Self::build_with_state_and_font_system(
             dom,
             sheet,
@@ -3080,6 +3093,7 @@ impl LayoutTree {
             FontSystem::new(),
             &ImageMap::default(),
             theme,
+            1.0,
         )
     }
 
@@ -3089,7 +3103,11 @@ impl LayoutTree {
     /// and background-image boxes get their resource id. An image
     /// arrival rebuilds with the fuller map (full rebuild,
     /// coalesced per tick — the incremental path does not take an
-    /// image map; see the worker's `images_dirty` flag).
+    /// image map; see the worker's `images_dirty` flag). `zoom`
+    /// is the page-zoom factor (record 141, M10 Rec 7): the
+    /// viewport is the CSS viewport and the tree records the zoom
+    /// for the display-list scale.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_with_state_and_images(
         dom: &Dom,
         sheet: &Stylesheet,
@@ -3098,6 +3116,7 @@ impl LayoutTree {
         state: &ElementState,
         images: &ImageMap,
         theme: Theme,
+        zoom: f32,
     ) -> Result<Self, LayoutError> {
         Self::build_with_state_and_font_system(
             dom,
@@ -3108,6 +3127,7 @@ impl LayoutTree {
             FontSystem::new(),
             images,
             theme,
+            zoom,
         )
     }
 
@@ -3129,6 +3149,7 @@ impl LayoutTree {
         font_system: FontSystem,
         theme: Theme,
     ) -> Result<Self, LayoutError> {
+        // No zoom on this path (tests / observers): 1.0.
         Self::build_with_state_and_font_system(
             dom,
             sheet,
@@ -3138,12 +3159,14 @@ impl LayoutTree {
             font_system,
             &ImageMap::default(),
             theme,
+            1.0,
         )
     }
 
     /// Like [`build_with_state_reusing_font_system`](Self::build_with_state_reusing_font_system),
     /// but with the images decoded so far (Stage 11, M3) — the
-    /// entry the worker uses for image-arrival rebuilds.
+    /// entry the worker uses for image-arrival rebuilds. `zoom`
+    /// is the page-zoom factor (record 141, M10 Rec 7).
     #[allow(clippy::too_many_arguments)]
     pub fn build_with_state_reusing_font_system_and_images(
         dom: &Dom,
@@ -3154,6 +3177,7 @@ impl LayoutTree {
         font_system: FontSystem,
         images: &ImageMap,
         theme: Theme,
+        zoom: f32,
     ) -> Result<Self, LayoutError> {
         Self::build_with_state_and_font_system(
             dom,
@@ -3164,6 +3188,7 @@ impl LayoutTree {
             font_system,
             images,
             theme,
+            zoom,
         )
     }
 
@@ -3177,6 +3202,7 @@ impl LayoutTree {
         font_system: FontSystem,
         images: &ImageMap,
         theme: Theme,
+        zoom: f32,
     ) -> Result<Self, LayoutError> {
         let ua = Stylesheet::ua();
         // Two-phase style resolution (Stage 4 #5): every element's
@@ -3278,6 +3304,7 @@ impl LayoutTree {
             root: Some(root),
             boxes: Vec::new(),
             viewport: (viewport_width, viewport_height),
+            zoom,
             canvas_background: [255, 255, 255],
             node_styles,
             matched_cache,
@@ -21490,7 +21517,8 @@ mod tests {
             &ElementState::default(),
             images,
             Theme::Light,
-        )
+        
+            1.0,)
         .expect("layout builds");
         (dom, tree)
     }
@@ -21569,7 +21597,8 @@ mod tests {
             768.0,
             &ElementState::default(),
             &images,
-            Theme::Light
+            Theme::Light,
+            1.0,
         )
         .expect("layout builds");
         let img = box_for(&tree, &dom, "img");
@@ -21592,7 +21621,8 @@ mod tests {
             768.0,
             &ElementState::default(),
             &images,
-            Theme::Light
+            Theme::Light,
+            1.0,
         )
         .expect("layout builds");
         // The alt text flows inline as a span in the parent's text
@@ -21624,7 +21654,8 @@ mod tests {
             768.0,
             &ElementState::default(),
             &images,
-            Theme::Light
+            Theme::Light,
+            1.0,
         )
         .expect("layout builds");
         let img = box_for(&tree, &dom, "img");
@@ -21654,7 +21685,8 @@ mod tests {
             768.0,
             &ElementState::default(),
             &images,
-            Theme::Light
+            Theme::Light,
+            1.0,
         )
         .expect("layout builds");
         let div = box_for(&tree, &dom, "div");
@@ -21673,7 +21705,8 @@ mod tests {
             &ElementState::default(),
             &ImageMap::default(),
             Theme::Light,
-        )
+        
+            1.0,)
         .expect("layout builds");
         let div = box_for(&tree, &dom, "div");
         assert_eq!(div.background_image, None);
@@ -21697,7 +21730,8 @@ mod tests {
             &ElementState::default(),
             &ImageMap::default(),
             Theme::Light,
-        )
+        
+            1.0,)
         .expect("layout builds");
         let div = box_for(&tree, &dom, "div");
         let gradient = div
@@ -21721,7 +21755,8 @@ mod tests {
             &ElementState::default(),
             &ImageMap::default(),
             Theme::Light,
-        )
+        
+            1.0,)
         .expect("layout builds");
         let div = box_for(&tree, &dom, "div");
         assert_eq!(div.style.background_gradient, None);
@@ -21739,7 +21774,8 @@ mod tests {
             &ElementState::default(),
             &ImageMap::default(),
             Theme::Light,
-        )
+        
+            1.0,)
         .expect("layout builds");
         let div = box_for(&tree, &dom, "div");
         assert!(div.style.background_gradient.is_some());
@@ -22422,7 +22458,8 @@ mod tests {
             &ElementState::default(),
             &videos,
             Theme::Light,
-        )
+        
+            1.0,)
         .expect("layout builds");
         (dom, tree)
     }
@@ -22470,7 +22507,8 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        )
+        
+            1.0,)
         .expect("layout builds");
         let video = box_for(&tree, &dom, "video");
         assert_eq!((video.width, video.height), (640.0, 360.0));
@@ -22501,7 +22539,8 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        )
+        
+            1.0,)
         .expect("layout builds");
         let video = box_for(&tree, &dom, "video");
         assert_eq!((video.width, video.height), (320.0, 180.0));
