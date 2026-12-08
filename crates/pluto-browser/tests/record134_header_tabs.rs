@@ -103,22 +103,35 @@ fn record134_blank_tabs_keep_default_icon_and_no_title() {
 }
 
 #[test]
-fn record134_active_tab_wears_a_steady_blue_glow_ring() {
-    // The active tab's indicator is a full AddressGlow outline
-    // (fraction 1.0, complete — the steady bright state, no
-    // comet tip, no fade), pushed under the chip. It is distinct
-    // from the freeze sweep, which is a partial arc driven by
-    // freeze_progress.
+fn record136_active_tab_has_plain_blue_outline_not_a_glow_ring() {
+    // Record 136 corrects record 134: the active tab's indicator
+    // is a plain blue outline — the 2px accent border in
+    // `tab_chip_style` — not the AddressGlow ring record 134
+    // stacked under the chip in `tab_button`. The loading glow
+    // stays on the address bar only (`AddressGlow::for_active`
+    // is still used there); no glow canvas is built for a tab.
     let src = lib_rs();
-    let body = fn_body(&src, "tab_button<'a>");
+    let chip = fn_body(&src, "tab_chip_style");
     assert!(
-        body.contains("if active {"),
-        "tab_button must add a glow for the active tab"
+        chip.contains("if active { 2.0 } else { 1.0 },"),
+        "tab_chip_style must give the active tab a 2px border and an inactive tab 1px"
     );
     assert!(
-        body.contains("fraction: 1.0,")
-            && body.contains("complete: true,"),
-        "the active tab's glow must be the steady full outline (fraction 1.0, complete: true)"
+        chip.contains("crate::shell_theme::accent(theme)"),
+        "the active tab's border must be the accent blue"
+    );
+    let button = fn_body(&src, "tab_button<'a>");
+    assert!(
+        !button.contains("complete: true,"),
+        "tab_button must not build an AddressGlow ring for the active tab"
+    );
+    assert!(
+        !button.contains("if active {"),
+        "tab_button must not add any underlay for the active tab"
+    );
+    assert!(
+        src.contains("AddressGlow::for_active"),
+        "the address-bar loading glow must still exist (record 136 touches tabs only)"
     );
 }
 

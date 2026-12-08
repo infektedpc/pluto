@@ -2837,15 +2837,17 @@ impl PlutoBrowser {
     }
 
     /// One horizontal tab in the header strip: favicon, site name,
-    /// and a close button, in the chip style (active = accent
-    /// border + a steady blue glow ring around the chip, record
-    /// 134). Clicking selects the tab; the × closes it. While
-    /// the tab is freezing, the loading glow sweeps its outline
-    /// (fraction = the freeze progress) — the same ring as the
-    /// address-bar glow, riding under the button the way the glow
-    /// rides under the address bar. A fully frozen tab's whole
-    /// chip is filled freeze blue (record 134), so it is
-    /// unmistakable at a glance.
+    /// and a close button, in the chip style (active = a plain
+    /// blue outline, the 2px accent border in `tab_chip_style`,
+    /// record 136 — the AddressGlow ring record 134 stacked under
+    /// the chip was a mistake: Joel never meant the loading glow
+    /// to move to the tabs). Clicking selects the tab; the ×
+    /// closes it. While the tab is freezing, the loading glow
+    /// sweeps its outline (fraction = the freeze progress) — the
+    /// same ring as the address-bar glow, riding under the button
+    /// the way the glow rides under the address bar. A fully
+    /// frozen tab's whole chip is filled freeze blue (record
+    /// 134), so it is unmistakable at a glance.
     /// (Record 131: the tab no longer plays a slide on select —
     /// the switch is instant.)
     fn tab_button<'a>(&'a self, index: usize, tab: &'a Tab) -> Element<'a, Message> {
@@ -2889,20 +2891,20 @@ impl PlutoBrowser {
         .height(Length::Fixed(TAB_BAR_BUTTON));
         let chip = widget::container(button)
             .style(move |theme| tab_chip_style(theme, active, tab.frozen));
-        // Record 134: the rings under the chip. The freeze sweep
-        // (while the tab is freezing) and the active ring (a
-        // steady full outline, fraction 1.0 + complete — the
-        // brightened full-outline state of the same AddressGlow
-        // canvas, no comet tip, no fade) are independent: a
-        // freezing active tab shows both, the ring saying active
-        // and the sweeping tip saying freezing. A fully frozen
-        // tab needs no ring — its whole chip is freeze blue (see
+        // Record 136: the only thing under the chip is the freeze
+        // sweep (while the tab is freezing). The active tab wears
+        // NO glow ring: record 134 stacked the AddressGlow
+        // full-outline canvas under the chip, but Joel only ever
+        // wanted a plain blue outline — that is the 2px accent
+        // border in `tab_chip_style`, not a glow. The loading
+        // glow stays on the address bar only. A fully frozen tab
+        // needs no sweep — its whole chip is freeze blue (see
         // `tab_chip_style`) — so the sweep stops at progress 1.0.
-        let mut glows: Vec<
+        let mut underlays: Vec<
             cosmic::iced::Element<'_, Message, cosmic::Theme, cosmic::iced::Renderer>,
         > = Vec::new();
         if tab.frozen && tab.freeze_progress < 1.0 {
-            glows.push(
+            underlays.push(
                 cosmic::iced::widget::canvas(address_glow::AddressGlow {
                     fraction: tab.freeze_progress,
                     alpha: 1.0,
@@ -2914,25 +2916,12 @@ impl PlutoBrowser {
                 .into(),
             );
         }
-        if active {
-            glows.push(
-                cosmic::iced::widget::canvas(address_glow::AddressGlow {
-                    fraction: 1.0,
-                    alpha: 1.0,
-                    complete: true,
-                    radius: SHELL_RADIUS,
-                })
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            );
-        }
-        if glows.is_empty() {
+        if underlays.is_empty() {
             return chip.into();
         }
         let mut stack = cosmic::iced::widget::stack(vec![chip.into()]);
-        for glow in glows {
-            stack = stack.push_under(glow);
+        for underlay in underlays {
+            stack = stack.push_under(underlay);
         }
         stack
             .width(Length::Fixed(TAB_WIDTH))
@@ -4925,8 +4914,9 @@ fn small_text_input_style() -> cosmic::theme::TextInput {
 /// frozen tab is unmistakable at a glance. The white title, the
 /// favicon, and the close × sit on top of the fill. The border
 /// rule is unchanged (2px accent when active, 1px divider
-/// otherwise); the active tab's glow ring is drawn by
-/// `tab_button`, not here.
+/// otherwise); the active tab's outline IS that 2px accent
+/// border (record 136: the AddressGlow ring record 134 stacked
+/// under the chip is gone — a plain blue outline, no glow).
 fn tab_chip_style(
     theme: &cosmic::Theme,
     active: bool,
@@ -9568,19 +9558,40 @@ mod tests {
         restore_test_home(home);
     }
 
-    // Record 134: the active tab wears a steady blue glow ring
-    // (the AddressGlow full outline, built under the chip in
-    // `tab_button`), and a frozen tab's whole chip is filled
+    // Record 136 corrects record 134: the active tab's indicator
+    // is a plain blue outline — the 2px accent border in
+    // `tab_chip_style` — NOT the AddressGlow glow ring record 134
+    // stacked under the chip. The loading glow stays on the
+    // address bar only. A frozen tab's whole chip is still filled
     // freeze blue (`tab_chip_style` background = GLOW_BLUE).
-    // Both are exercised here: the strip builds with an active
-    // tab and with a frozen one, and the chip style function is
-    // asserted directly — it is pure, so its background is the
-    // contract.
+    // Both are asserted directly on the pure style function.
     #[test]
-    fn header_tab_bar_active_glow_and_frozen_fill() {
+    fn header_tab_bar_active_outline_and_frozen_fill() {
         use cosmic::iced::core::Background;
         let theme = cosmic::theme::active();
         let component = &theme.current_container().component;
+        // Active: a plain blue outline — 2px, accent colour
+        // (#3E88FF). Frozen or not, the border rule is the same.
+        for frozen in [false, true] {
+            let style = tab_chip_style(&theme, true, frozen);
+            assert_eq!(
+                style.border.width, 2.0,
+                "an active tab's outline must be 2px (frozen={frozen})"
+            );
+            assert_eq!(
+                style.border.color,
+                crate::shell_theme::accent(&theme),
+                "an active tab's outline must be the accent blue (frozen={frozen})"
+            );
+        }
+        // Inactive: a 1px divider edge, not an outline.
+        for frozen in [false, true] {
+            let style = tab_chip_style(&theme, false, frozen);
+            assert_eq!(
+                style.border.width, 1.0,
+                "an inactive tab has only the 1px divider edge (frozen={frozen})"
+            );
+        }
         // Frozen: the whole chip is freeze blue, active or not.
         for active in [false, true] {
             let style = tab_chip_style(&theme, active, true);
@@ -9606,9 +9617,9 @@ mod tests {
             ))),
             "an inactive unfrozen tab keeps the base chip background"
         );
-        // The strip builds with an active tab (glow ring under
-        // its chip) and with a frozen tab (blue fill + ❄).
-        let (dir, home, mut app) = test_shell("tab-glow-fill");
+        // The strip builds with an active tab (plain blue outline,
+        // no glow ring) and with a frozen tab (blue fill + ❄).
+        let (dir, home, mut app) = test_shell("tab-outline-fill");
         app.new_tab("https://example.com".to_string());
         let _ = app.header_tab_bar();
         let (tx, _rx) = pluto_ipc::command_channel();
@@ -13160,7 +13171,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.3"));
+        assert!(response.output.contains("pluto 0.10.4"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -13555,7 +13566,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.3"));
+        assert!(version.output.contains("0.10.4"));
         // The IPC protocol version (Record 125 bumped it 24 ->
         // 25: `SandboxReport` gained the self-test results, and
         // `RendererToBrowser` gained `RendererMode`, appended
@@ -13597,7 +13608,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.3"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.4"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app
