@@ -1016,7 +1016,7 @@ close), `bookmark list|add|remove` (persisted),
 `console clear`, `devtools hide`, `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.10 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.11 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -1984,7 +1984,13 @@ privacy controls, and extensibility.
   scroll with "‹"/"›" arrows and no scrollbar ever; titles fade
   at the right edge instead of hard-clipping; hover shows a
   preview popup with title + URL + a labelled thumbnail
-  placeholder, no page capture exists).
+  placeholder, no page capture exists), reverse scrolling
+  (Record 143, M10 Rec 8: a "Reverse scrolling" checkbox in
+  about:settings, persisted in preferences.json, default off;
+  when on, the shell negates the wheel dy before the worker
+  sees it, so pages, nested containers, and wheel chaining
+  reverse together; horizontal scrolling and zoom unaffected;
+  touchpad two-finger scroll shares the same path).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

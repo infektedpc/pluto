@@ -1127,6 +1127,11 @@ pub struct PlutoBrowser {
     /// 2026-11-28): toggled by the hamburger menu's "Bookmarks
     /// bar" checkbox, persisted in `preferences.json`.
     show_bookmarks_bar: bool,
+    /// Whether wheel scrolling is reversed (record 143, M10
+    /// Rec 8): toggled by the settings page's "Reverse
+    /// scrolling" checkbox, persisted in `preferences.json`.
+    /// Off by default.
+    reverse_scrolling: bool,
     /// Whether the bookmarks bar is in edit mode (bookmarks
     /// round, 2026-11-28): toggled by the pencil at the bar's
     /// far right; chips show a × to remove them, and chip clicks
@@ -1311,6 +1316,10 @@ pub enum Message {
     /// The hamburger menu's "Bookmarks bar" checkbox: show or
     /// hide the bar (persisted).
     ToggleBookmarksBar,
+    /// The settings page's "Reverse scrolling" checkbox
+    /// (record 143, M10 Rec 8): flip the wheel direction
+    /// (persisted, takes effect immediately).
+    ToggleReverseScrolling,
     /// The bookmarks bar's pencil: enter/leave edit mode.
     ToggleBookmarksEditMode,
     /// Right-click on a bookmark chip in the bar: open its
@@ -2665,6 +2674,7 @@ impl PlutoBrowser {
     fn save_prefs(&self) {
         save_shell_prefs(&ShellPrefs {
             show_bookmarks_bar: self.show_bookmarks_bar,
+            reverse_scrolling: self.reverse_scrolling,
             theme: self.theme_pref,
             homepage: self.homepage.clone(),
             search_provider: self.search_provider,
@@ -4153,6 +4163,13 @@ impl PlutoBrowser {
         } else {
             "Bookmarks bar"
         };
+        // Record 143: the reverse-scrolling toggle, in the
+        // settings page's ✓ idiom like the bookmarks bar.
+        let scroll_label = if self.reverse_scrolling {
+            "Reverse scrolling ✓"
+        } else {
+            "Reverse scrolling"
+        };
         let mut children: Vec<Element<'_, Message>> = vec![
             widget::text("Settings").size(20).into(),
             widget::text("Theme").size(12).into(),
@@ -4177,6 +4194,17 @@ impl PlutoBrowser {
                 self.show_bookmarks_bar,
                 Message::ToggleBookmarksBar,
             ),
+            widget::text("Scrolling").size(12).into(),
+            option(
+                scroll_label.to_string(),
+                self.reverse_scrolling,
+                Message::ToggleReverseScrolling,
+            ),
+            widget::text(
+                "Wheel up scrolls down, like a touchscreen. Applies immediately, to pages and nested containers; horizontal scrolling and zoom are unaffected.",
+            )
+            .size(12)
+            .into(),
         ];
         if let Some(error) = &draft.homepage_error {
             children.push(widget::text(error.clone()).size(12).into());
@@ -6608,6 +6636,12 @@ struct ShellPrefs {
     /// maximised when it closed. `None` on a first run (or an
     /// old prefs file) — the window opens maximised instead.
     window_geometry: Option<WindowGeometry>,
+    /// Whether wheel scrolling is reversed (record 143, M10
+    /// Rec 8): wheel up scrolls down, the natural-scrolling
+    /// direction. Off by default — an old prefs file without
+    /// the key loads as off, so existing behaviour is
+    /// unchanged unless Joel turns it on.
+    reverse_scrolling: bool,
 }
 
 impl Default for ShellPrefs {
@@ -6620,6 +6654,7 @@ impl Default for ShellPrefs {
             devtools_height_frac: DEVTOOLS_HEIGHT_DEFAULT_FRAC,
             devtools_view: DevToolsView::default(),
             window_geometry: None,
+            reverse_scrolling: false,
         }
     }
 }
@@ -6688,6 +6723,11 @@ fn load_shell_prefs() -> ShellPrefs {
     {
         prefs.window_geometry = Some(geometry);
     }
+    // Record 143: reverse scrolling — a missing key (an old
+    // prefs file) loads as off, never a failed launch.
+    if let Some(JsonValue::Bool(reverse)) = parsed.get("reverse_scrolling") {
+        prefs.reverse_scrolling = *reverse;
+    }
     prefs
 }
 
@@ -6698,13 +6738,14 @@ fn save_shell_prefs(prefs: &ShellPrefs) {
         return;
     };
     let mut text = format!(
-        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{}}}",
+        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{},\"reverse_scrolling\":{}}}",
         prefs.show_bookmarks_bar,
         json_escape(prefs.theme.key()),
         json_escape(&prefs.homepage),
         json_escape(prefs.search_provider.key()),
         prefs.devtools_height_frac,
         json_escape(prefs.devtools_view.key()),
+        prefs.reverse_scrolling,
     );
     // Record 135: the saved geometry rides in the same file,
     // as an optional key — an old file without it loads as
@@ -6719,6 +6760,21 @@ fn save_shell_prefs(prefs: &ShellPrefs) {
     }
     if let Err(e) = write_file_atomic(&dir, PREFS_FILE, &text) {
         eprintln!("[pluto] failed to save preferences ({e})");
+    }
+}
+
+/// Record 143 (M10 Rec 8): the vertical wheel delta after
+/// the reverse-scrolling setting. On: the sign flips, so
+/// wheel up scrolls down (the natural-scrolling direction);
+/// off: the delta passes through unchanged. Pure, so the
+/// unit test pins the sign without a shell. Only `dy` ever
+/// passes through here — horizontal scrolling (`dx`) is
+/// never inverted.
+fn reverse_scroll_dy(dy: f32, reverse_scrolling: bool) -> f32 {
+    if reverse_scrolling {
+        -dy
+    } else {
+        dy
     }
 }
 
@@ -7315,6 +7371,10 @@ impl Application for PlutoBrowser {
             // the context menu, the folder dropdown, and the
             // folder dialog all start closed.
             show_bookmarks_bar: prefs.show_bookmarks_bar,
+            // Record 143: reverse scrolling comes from the
+            // persisted preferences; off on a first run or an
+            // old prefs file without the key.
+            reverse_scrolling: prefs.reverse_scrolling,
             bookmarks_edit_mode: false,
             bar_context_menu: None,
             bar_context_chip: false,
@@ -9255,6 +9315,18 @@ impl Application for PlutoBrowser {
                     _ => pluto_ipc::WheelPhase::Began,
                 };
                 self.last_wheel = Some(now);
+                // Record 143 (M10 Rec 8): reverse scrolling
+                // flips the vertical delta here, before the
+                // worker sees it — the page, nested containers,
+                // and wheel chaining all reverse together,
+                // because the worker owns them all from this one
+                // forwarded delta. Horizontal scrolling (dx) is
+                // never flipped, and zoom has no wheel gesture
+                // (keyboard/menu only, record 141), so nothing
+                // else changes. Touchpad two-finger scroll
+                // arrives through the same WheelScrolled event,
+                // so it reverses too.
+                let dy = reverse_scroll_dy(dy, self.reverse_scrolling);
                 // Record 141 (M10 Rec 7): widget -> page coords
                 // divides by the tab's zoom (see `page_coords`).
                 let (px, py) = self.page_coords(x, y);
@@ -9926,6 +9998,14 @@ impl Application for PlutoBrowser {
                     self.bookmarks_edit_mode = false;
                     self.close_bar_popups();
                 }
+            }
+            Message::ToggleReverseScrolling => {
+                // Record 143: flip and persist at once — the
+                // next wheel event already uses the new value,
+                // so the toggle takes effect immediately, with
+                // no restart and no worker round-trip.
+                self.reverse_scrolling = !self.reverse_scrolling;
+                self.save_prefs();
             }
             Message::ToggleBookmarksEditMode => {
                 self.bookmarks_edit_mode = !self.bookmarks_edit_mode;
@@ -15150,6 +15230,74 @@ mod tests {
     }
 
     #[test]
+    fn reverse_scroll_dy_flips_sign_when_on() {
+        // Record 143: the pure sign flip — off passes the
+        // delta through, on negates it, zero stays zero.
+        assert_eq!(reverse_scroll_dy(120.0, false), 120.0);
+        assert_eq!(reverse_scroll_dy(-48.0, false), -48.0);
+        assert_eq!(reverse_scroll_dy(120.0, true), -120.0);
+        assert_eq!(reverse_scroll_dy(-48.0, true), 48.0);
+        assert_eq!(reverse_scroll_dy(0.0, true), 0.0);
+    }
+
+    #[test]
+    fn reverse_scrolling_toggle_persists() {
+        // Record 143: the toggle writes preferences.json and
+        // a fresh shell in the same temp HOME reads it back.
+        let (dir, home, mut app) = test_shell("reverse-scroll-toggle");
+        assert!(!app.reverse_scrolling);
+        assert!(!load_shell_prefs().reverse_scrolling);
+        let _ = app.update(Message::ToggleReverseScrolling);
+        assert!(app.reverse_scrolling);
+        assert!(load_shell_prefs().reverse_scrolling);
+        let (app2, _) = PlutoBrowser::init(Core::default(), false);
+        assert!(app2.reverse_scrolling);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn record143_scrolled_forwards_flipped_dy_when_reversed() {
+        // Record 143: the fake worker channel proves the
+        // shell's sends — off, the wheel delta forwards
+        // unchanged; on, dy flips and dx does not.
+        let (dir, home, mut app) = test_shell("scroll-flip");
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let _ = app.update(Message::Scrolled {
+            x: 10.0,
+            y: 20.0,
+            dx: 5.0,
+            dy: -120.0,
+            delta_mode: pluto_ipc::DeltaMode::Pixel,
+        });
+        match rx.try_recv().unwrap() {
+            BrowserToRenderer::InputEvent(InputEvent::Wheel { dx, dy, .. }) => {
+                assert_eq!(dx, 5.0);
+                assert_eq!(dy, -120.0);
+            }
+            other => panic!("expected a Wheel event, got {other:?}"),
+        }
+        let _ = app.update(Message::ToggleReverseScrolling);
+        let _ = app.update(Message::Scrolled {
+            x: 10.0,
+            y: 20.0,
+            dx: 5.0,
+            dy: -120.0,
+            delta_mode: pluto_ipc::DeltaMode::Pixel,
+        });
+        match rx.try_recv().unwrap() {
+            BrowserToRenderer::InputEvent(InputEvent::Wheel { dx, dy, .. }) => {
+                assert_eq!(dx, 5.0);
+                assert_eq!(dy, 120.0);
+            }
+            other => panic!("expected a Wheel event, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
     fn keyword_in_address_bar_navigates_to_bookmark() {
         let (dir, home, mut app) = test_shell("keyword-nav");
         let url = "https://github.com/";
@@ -15787,7 +15935,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.10"));
+        assert!(response.output.contains("pluto 0.10.11"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -16182,7 +16330,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.10"));
+        assert!(version.output.contains("0.10.11"));
         // The IPC protocol version (Record 141 bumped it 27 ->
         // 28: the page-zoom handshake — `BrowserToRenderer`
         // gains `SetZoom`, appended last so existing postcard
@@ -16224,7 +16372,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.10"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.11"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app
