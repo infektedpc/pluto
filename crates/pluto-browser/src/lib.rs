@@ -1036,6 +1036,24 @@ pub struct PlutoBrowser {
     /// area only. Starts at the default window size; corrected
     /// by `WindowResized`.
     window_size: (f32, f32),
+    /// The window's last reported position in logical px
+    /// (record 135): `WindowMoved` updates it. `None` until
+    /// the first move — and forever on Wayland, which never
+    /// reports a window position.
+    window_position: Option<(f32, f32)>,
+    /// The last saved window geometry (record 135): loaded
+    /// from preferences at startup, updated by the debounced
+    /// geometry save, and written back by `save_prefs` so a
+    /// preference change never clobbers it.
+    window_geometry: Option<WindowGeometry>,
+    /// Whether the tracked geometry changed since the last
+    /// save (record 135): set by `WindowResized` /
+    /// `WindowMoved`, cleared by the geometry save.
+    geometry_dirty: bool,
+    /// Generation counter for the debounced geometry save
+    /// (record 135): each schedule bumps it; a delayed save
+    /// whose generation no longer matches is stale and ignored.
+    geometry_save_gen: u64,
     /// The DevTools panel's persisted height fraction (Stage
     /// 21): 0.45 of the window height by default; dragging the
     /// panel's bottom edge changes it and persists it.
@@ -1241,6 +1259,29 @@ pub enum Message {
     /// window size — distinct from `ViewportResized`, which is
     /// the page area only.
     WindowResized(f32, f32),
+    /// The window itself moved (record 135): the position feeds
+    /// the remembered window geometry — distinct from
+    /// `WindowResized`, which is the size only. Never fires on
+    /// Wayland, which does not report window positions.
+    WindowMoved(f32, f32),
+    /// The user asked the window to close (record 135):
+    /// best-effort geometry save. The window closes
+    /// immediately after this event (`exit_on_close`), so this
+    /// message may never be processed — the debounced save from
+    /// the last geometry event is the reliable one.
+    WindowCloseRequested,
+    /// The debounced window-geometry save is due (record 135):
+    /// `generation` must match the latest schedule, or the save is
+    /// stale and ignored.
+    SaveWindowGeometry(u64),
+    /// The live maximised query for a due geometry save
+    /// answered (record 135): `generation` is re-checked, since a
+    /// newer geometry event may have arrived during the
+    /// round-trip.
+    WindowGeometryResolved {
+        generation: u64,
+        maximized: bool,
+    },
     /// Re-assert square window corners after a resize (corner
     /// fix, 2026-11-30): libcosmic's `WindowMaximized` arm
     /// overwrites `sharp_corners` with the maximized flag on
@@ -2107,7 +2148,32 @@ impl PlutoBrowser {
             search_provider: self.search_provider,
             devtools_height_frac: self.devtools_height_frac,
             devtools_view: self.devtools_view,
+            // Record 135: the last saved geometry rides along
+            // with every prefs write — a preference change must
+            // never clobber it.
+            window_geometry: self.window_geometry,
         });
+    }
+
+    /// Schedule a debounced window-geometry save (record 135):
+    /// the write lands 500 ms after the last geometry event, so
+    /// a drag-resize writes once instead of once per motion
+    /// event (each write fsyncs). A newer schedule supersedes
+    /// an older one via the generation counter; nothing is
+    /// scheduled when the geometry has not changed.
+    fn schedule_geometry_save(&mut self) -> Task<Message> {
+        if !self.geometry_dirty {
+            return Task::none();
+        }
+        self.geometry_save_gen += 1;
+        let generation = self.geometry_save_gen;
+        Task::perform(
+            async move {
+                tokio::time::sleep(GEOMETRY_SAVE_DEBOUNCE).await;
+                Message::SaveWindowGeometry(generation)
+            },
+            cosmic::Action::App,
+        )
     }
 
     /// Start a navigation in the active tab: update the address
@@ -5343,6 +5409,11 @@ struct ShellPrefs {
     devtools_height_frac: f32,
     /// The DevTools panel's last view (Stage 21).
     devtools_view: DevToolsView,
+    /// The window's last saved geometry (record 135): the
+    /// floating size + position and whether the window was
+    /// maximised when it closed. `None` on a first run (or an
+    /// old prefs file) — the window opens maximised instead.
+    window_geometry: Option<WindowGeometry>,
 }
 
 impl Default for ShellPrefs {
@@ -5354,6 +5425,7 @@ impl Default for ShellPrefs {
             search_provider: page::SearchProvider::default(),
             devtools_height_frac: DEVTOOLS_HEIGHT_DEFAULT_FRAC,
             devtools_view: DevToolsView::default(),
+            window_geometry: None,
         }
     }
 }
@@ -5415,6 +5487,13 @@ fn load_shell_prefs() -> ShellPrefs {
     {
         prefs.devtools_view = view;
     }
+    // Record 135: the saved window geometry — a missing or
+    // malformed object means none, never a failed launch.
+    if let Some(obj) = parsed.get("window_geometry")
+        && let Some(geometry) = parse_window_geometry(obj)
+    {
+        prefs.window_geometry = Some(geometry);
+    }
     prefs
 }
 
@@ -5424,7 +5503,7 @@ fn save_shell_prefs(prefs: &ShellPrefs) {
     let Some(dir) = profile_dir() else {
         return;
     };
-    let text = format!(
+    let mut text = format!(
         "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{}}}",
         prefs.show_bookmarks_bar,
         json_escape(prefs.theme.key()),
@@ -5433,9 +5512,216 @@ fn save_shell_prefs(prefs: &ShellPrefs) {
         prefs.devtools_height_frac,
         json_escape(prefs.devtools_view.key()),
     );
+    // Record 135: the saved geometry rides in the same file,
+    // as an optional key — an old file without it loads as
+    // `None`, and a file that gains it stays readable by the
+    // same loader.
+    if let Some(geometry) = &prefs.window_geometry {
+        text.pop();
+        text.push_str(&format!(
+            ",\"window_geometry\":{}}}",
+            window_geometry_json(geometry)
+        ));
+    }
     if let Err(e) = write_file_atomic(&dir, PREFS_FILE, &text) {
         eprintln!("[pluto] failed to save preferences ({e})");
     }
+}
+
+/// The minimum saved window size (record 135): a rect smaller
+/// than this is degenerate (a minimised window, a corrupt file)
+/// and restores as maximised instead.
+const GEOMETRY_MIN_WIDTH: f32 = 200.0;
+const GEOMETRY_MIN_HEIGHT: f32 = 150.0;
+
+/// How much of a restored window must stay on-screen (record
+/// 135): a saved position is clamped so at least this many
+/// logical px of the window overlap the monitor.
+const GEOMETRY_MIN_VISIBLE: f32 = 100.0;
+
+/// The debounce between the last geometry event and the
+/// preferences write (record 135): a drag-resize fires dozens
+/// of events a second, and each write fsyncs — one write 500 ms
+/// after the user stops moving is enough.
+const GEOMETRY_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A saved window geometry (record 135): the floating size +
+/// position and whether the window was maximised when it closed.
+/// `position` is `None` when the platform never reported one
+/// (Wayland never fires `Moved`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WindowGeometry {
+    width: f32,
+    height: f32,
+    position: Option<(f32, f32)>,
+    maximized: bool,
+}
+
+/// What to do with the window at startup (record 135).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WindowRestore {
+    /// No usable saved geometry (or the window was maximised):
+    /// open maximised.
+    Maximized,
+    /// Open at this size, and move there too when a position is
+    /// known; without one the window manager places it.
+    Rect {
+        position: Option<(f32, f32)>,
+        size: (f32, f32),
+    },
+}
+
+/// Resolve saved geometry against the current monitor (record
+/// 135). Pure — unit-tested without a display. `monitor` is
+/// `None` when the platform does not report one (before the
+/// window exists, or on a backend without monitor queries):
+/// the rect is then trusted if it is sane, since there is
+/// nothing to clamp it against.
+fn resolve_window_restore(
+    saved: Option<WindowGeometry>,
+    monitor: Option<(f32, f32)>,
+) -> WindowRestore {
+    let Some(geometry) = saved else {
+        return WindowRestore::Maximized;
+    };
+    if geometry.maximized {
+        return WindowRestore::Maximized;
+    }
+    let (mut width, mut height) = (geometry.width, geometry.height);
+    if !width.is_finite()
+        || !height.is_finite()
+        || width < GEOMETRY_MIN_WIDTH
+        || height < GEOMETRY_MIN_HEIGHT
+    {
+        return WindowRestore::Maximized;
+    }
+    let Some((monitor_w, monitor_h)) = monitor else {
+        return WindowRestore::Rect {
+            position: geometry
+                .position
+                .filter(|(x, y)| x.is_finite() && y.is_finite()),
+            size: (width, height),
+        };
+    };
+    if !monitor_w.is_finite() || !monitor_h.is_finite() {
+        return WindowRestore::Maximized;
+    }
+    // Clamp the size into the monitor: a saved rect from a
+    // bigger (or now-unplugged) display must not open larger
+    // than the screen it is on.
+    width = width.min(monitor_w);
+    height = height.min(monitor_h);
+    if width < GEOMETRY_MIN_WIDTH || height < GEOMETRY_MIN_HEIGHT {
+        return WindowRestore::Maximized;
+    }
+    let Some((x, y)) = geometry.position else {
+        return WindowRestore::Rect {
+            position: None,
+            size: (width, height),
+        };
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return WindowRestore::Rect {
+            position: None,
+            size: (width, height),
+        };
+    }
+    // Fully off-screen (e.g. the monitor it was on is gone):
+    // maximised is the only safe landing.
+    if x >= monitor_w || y >= monitor_h || x + width <= 0.0 || y + height <= 0.0 {
+        return WindowRestore::Maximized;
+    }
+    // Partly off-screen: pull it back until at least
+    // GEOMETRY_MIN_VISIBLE px overlap the monitor.
+    let x = x.clamp(
+        -(width - GEOMETRY_MIN_VISIBLE),
+        monitor_w - GEOMETRY_MIN_VISIBLE,
+    );
+    let y = y.clamp(
+        -(height - GEOMETRY_MIN_VISIBLE),
+        monitor_h - GEOMETRY_MIN_VISIBLE,
+    );
+    WindowRestore::Rect {
+        position: Some((x, y)),
+        size: (width, height),
+    }
+}
+
+/// Encode a saved geometry as the `window_geometry` value in
+/// `preferences.json` (record 135). The position keys are
+/// omitted when the platform never reported one.
+fn window_geometry_json(geometry: &WindowGeometry) -> String {
+    match geometry.position {
+        Some((x, y)) => format!(
+            "{{\"x\":{x},\"y\":{y},\"width\":{},\"height\":{},\"maximized\":{}}}",
+            geometry.width, geometry.height, geometry.maximized
+        ),
+        None => format!(
+            "{{\"width\":{},\"height\":{},\"maximized\":{}}}",
+            geometry.width, geometry.height, geometry.maximized
+        ),
+    }
+}
+
+/// Decode a `window_geometry` object (record 135): a missing or
+/// mistyped key means no geometry — the caller falls back to
+/// maximised, never a failed launch.
+fn parse_window_geometry(value: &JsonValue) -> Option<WindowGeometry> {
+    let width = value.get("width")?.as_f64()? as f32;
+    let height = value.get("height")?.as_f64()? as f32;
+    let position = match (value.get("x"), value.get("y")) {
+        (Some(x), Some(y)) => {
+            let (x, y) = (x.as_f64()? as f32, y.as_f64()? as f32);
+            Some((x, y))
+        }
+        _ => None,
+    };
+    let maximized = matches!(value.get("maximized"), Some(JsonValue::Bool(true)));
+    Some(WindowGeometry {
+        width,
+        height,
+        position,
+        maximized,
+    })
+}
+
+/// Build the startup window-restore task (record 135): ask the
+/// shell for the monitor the window is on, resolve the saved
+/// geometry against it, and apply the result — maximise, or
+/// resize (+ move, when the platform reports a position). The
+/// main window is `Id::RESERVED` (iced opens it with that id
+/// before `init` runs, so the id is valid here).
+fn window_restore_task(saved: Option<WindowGeometry>) -> Task<Message> {
+    cosmic::iced::window::monitor_size(cosmic::iced::window::Id::RESERVED).then(
+        move |monitor| {
+            let monitor = monitor.map(|size| (size.width, size.height));
+            match resolve_window_restore(saved, monitor) {
+                WindowRestore::Maximized => {
+                    cosmic::iced::window::maximize::<cosmic::Action<Message>>(
+                        cosmic::iced::window::Id::RESERVED,
+                        true,
+                    )
+                }
+                WindowRestore::Rect { position, size } => {
+                    let mut tasks: Vec<Task<Message>> = vec![
+                        cosmic::iced::window::resize::<cosmic::Action<Message>>(
+                            cosmic::iced::window::Id::RESERVED,
+                            cosmic::iced::Size::new(size.0, size.1),
+                        ),
+                    ];
+                    if let Some((x, y)) = position {
+                        tasks.push(
+                            cosmic::iced::window::move_to::<cosmic::Action<Message>>(
+                                cosmic::iced::window::Id::RESERVED,
+                                cosmic::iced::Point::new(x, y),
+                            ),
+                        );
+                    }
+                    Task::batch(tasks)
+                }
+            }
+        },
+    )
 }
 
 /// The command a New Window spawns: this executable, with no
@@ -5513,6 +5799,20 @@ fn window_visibility(
         // page area only).
         cosmic::iced::event::Event::Window(cosmic::iced::window::Event::Resized(size)) => {
             Some(Message::WindowResized(size.width, size.height))
+        }
+        // Record 135: the window position — the remembered
+        // geometry needs it alongside the size. Never fires on
+        // Wayland (no window positions there), so the position
+        // simply stays `None` on that backend.
+        cosmic::iced::event::Event::Window(cosmic::iced::window::Event::Moved(position)) => {
+            Some(Message::WindowMoved(position.x, position.y))
+        }
+        // Record 135: the close request — a best-effort
+        // geometry save. The window closes right after this
+        // event, so the handler may never run; the debounced
+        // save is the reliable one.
+        cosmic::iced::event::Event::Window(cosmic::iced::window::Event::CloseRequested) => {
+            Some(Message::WindowCloseRequested)
         }
         _ => None,
     }
@@ -5828,6 +6128,14 @@ impl Application for PlutoBrowser {
             // the DevTools height and view come from the
             // persisted preferences.
             window_size: page::DEFAULT_VIEWPORT,
+            // Record 135: no position is known until the first
+            // move; the saved geometry (if any) is restored by
+            // the task below, and the debounced save keeps it
+            // current from then on.
+            window_position: None,
+            window_geometry: prefs.window_geometry,
+            geometry_dirty: false,
+            geometry_save_gen: 0,
             devtools_height_frac: prefs.devtools_height_frac,
             devtools_view: prefs.devtools_view,
             menu_open: false,
@@ -5876,7 +6184,12 @@ impl Application for PlutoBrowser {
             },
             cosmic::Action::App,
         );
-        (app, Task::batch(vec![theme_task, refresh_task]))
+        // Record 135: restore the remembered window geometry —
+        // maximised when there is none (or the window was
+        // maximised), else the saved size (+ position, when the
+        // platform reports one).
+        let restore_task = window_restore_task(prefs.window_geometry);
+        (app, Task::batch(vec![theme_task, refresh_task, restore_task]))
     }
 
     /// The OS theme mode changed (M6 Phase 3, Rec 12): libcosmic
@@ -6186,6 +6499,11 @@ impl Application for PlutoBrowser {
                         }
                     }
                 }
+                // Record 135: focus loss is a good save point —
+                // the user has stopped interacting with the
+                // window, and unlike `CloseRequested` it is never
+                // raced by teardown. A no-op when nothing changed.
+                return self.schedule_geometry_save();
             }
             Message::RendererEvent(tab_id, event) => {
                 let Some(tab_index) = self.tab_index(tab_id) else {
@@ -8081,6 +8399,9 @@ impl Application for PlutoBrowser {
                 // window is restored.
                 if width >= 1.0 && height >= 1.0 {
                     self.window_size = (width, height);
+                    // Record 135: a real size is new geometry —
+                    // mark it dirty for the debounced save.
+                    self.geometry_dirty = true;
                 }
                 // Corner fix (2026-11-30): a resize is exactly
                 // when libcosmic overwrites `sharp_corners` with
@@ -8091,13 +8412,79 @@ impl Application for PlutoBrowser {
                 // the one that sticks; the immediate set covers
                 // the case where the overwrite already happened.
                 self.core.window.sharp_corners = true;
-                return Task::perform(
-                    async {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        Message::SharpCornersReassert
-                    },
-                    cosmic::Action::App,
-                );
+                return Task::batch(vec![
+                    Task::perform(
+                        async {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            Message::SharpCornersReassert
+                        },
+                        cosmic::Action::App,
+                    ),
+                    // Record 135: the debounced geometry save.
+                    self.schedule_geometry_save(),
+                ]);
+            }
+            Message::WindowMoved(x, y) => {
+                // Record 135: track the position for the
+                // geometry save. A move during a drag fires
+                // constantly; the save is debounced, so this
+                // only marks dirty and schedules.
+                if x.is_finite() && y.is_finite() {
+                    self.window_position = Some((x, y));
+                    self.geometry_dirty = true;
+                }
+                return self.schedule_geometry_save();
+            }
+            Message::WindowCloseRequested => {
+                // Record 135: best-effort save on close. The
+                // window closes immediately after this event, so
+                // this schedule usually never fires — the
+                // debounced save from the last geometry event is
+                // the reliable one. Returning the schedule costs
+                // nothing and covers a slow close.
+                return self.schedule_geometry_save();
+            }
+            Message::SaveWindowGeometry(generation) => {
+                // Record 135: only the latest generation saves;
+                // older delayed saves are stale. The maximised
+                // flag needs a live query — libcosmic's
+                // `core.window.is_maximized` is never maintained
+                // on this (X11) path, so ask the shell instead
+                // of reading a stale field.
+                if generation != self.geometry_save_gen || !self.geometry_dirty {
+                    return Task::none();
+                }
+                return cosmic::iced::window::is_maximized(cosmic::iced::window::Id::RESERVED)
+                    .map(move |maximized| {
+                        cosmic::Action::App(Message::WindowGeometryResolved { generation, maximized })
+                    });
+            }
+            Message::WindowGeometryResolved { generation, maximized } => {
+                // Record 135: re-check the generation — a newer
+                // geometry event may have arrived during the
+                // `is_maximized` round-trip.
+                if generation != self.geometry_save_gen || !self.geometry_dirty {
+                    return Task::none();
+                }
+                self.geometry_dirty = false;
+                let geometry = WindowGeometry {
+                    width: self.window_size.0,
+                    height: self.window_size.1,
+                    position: self.window_position,
+                    maximized,
+                };
+                // A degenerate size must never overwrite the
+                // last good rect (a minimised window reports
+                // 0, and `WindowResized` already ignores those
+                // — this is the belt to those braces).
+                if geometry.width.is_finite()
+                    && geometry.height.is_finite()
+                    && geometry.width >= GEOMETRY_MIN_WIDTH
+                    && geometry.height >= GEOMETRY_MIN_HEIGHT
+                {
+                    self.window_geometry = Some(geometry);
+                    self.save_prefs();
+                }
             }
             Message::SharpCornersReassert => {
                 // See `WindowResized`: Pluto wants square corners
@@ -8716,9 +9103,6 @@ pub fn run() -> cosmic::iced::Result {
     if let Some((fd, tab_id)) = renderer_process::parse_renderer_args() {
         std::process::exit(renderer_process::run_renderer_child(fd, tab_id));
     }
-    // NOTE: this libcosmic pin has no `Settings::size()` builder (the field
-    // is pub(crate)); the default window is 1024x768. Resize after launch
-    // or set it once a size builder exists upstream.
     // Record 131: client-side decorations, always — Pluto draws
     // its own frame with libcosmic and the tabs live in the
     // header bar. The old decoration flags and the session
@@ -8729,7 +9113,19 @@ pub fn run() -> cosmic::iced::Result {
     // `init` shows the header bar.
     let client_decorations = true;
     eprintln!("[pluto] window decorations: client-side (libcosmic)");
-    let settings = cosmic::app::Settings::default().client_decorations(client_decorations);
+    // Record 135: open at the saved size when there is one.
+    // `Settings::size()` exists on this pin (the old comment
+    // claiming otherwise was wrong — a compile probe proves
+    // it): the window is created at the saved size, so a
+    // restored window never flashes at the default 1024x768.
+    // The position and the maximised state still go through
+    // the init task — `Settings` has no position, and the
+    // monitor size is only known once the window exists.
+    let mut settings = cosmic::app::Settings::default().client_decorations(client_decorations);
+    let saved_geometry = load_shell_prefs().window_geometry;
+    if let WindowRestore::Rect { size, .. } = resolve_window_restore(saved_geometry, None) {
+        settings = settings.size(cosmic::iced::Size::new(size.0, size.1));
+    }
     cosmic::app::run::<PlutoBrowser>(settings, client_decorations)
 }
 
@@ -12764,7 +13160,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.2"));
+        assert!(response.output.contains("pluto 0.10.3"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -13159,7 +13555,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.2"));
+        assert!(version.output.contains("0.10.3"));
         // The IPC protocol version (Record 125 bumped it 24 ->
         // 25: `SandboxReport` gained the self-test results, and
         // `RendererToBrowser` gained `RendererMode`, appended
@@ -13201,7 +13597,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.2"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.3"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app
@@ -13394,6 +13790,216 @@ mod tests {
         let loaded = load_shell_prefs();
         assert_eq!(loaded.devtools_height_frac, 0.6);
         assert_eq!(loaded.devtools_view, DevToolsView::Terminal);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn record135_resolve_window_restore() {
+        // Record 135: the startup restore resolution, pure —
+        // no display needed.
+        let monitor = Some((1920.0, 1080.0));
+        // No saved geometry → maximised.
+        assert_eq!(
+            resolve_window_restore(None, monitor),
+            WindowRestore::Maximized
+        );
+        // A maximised window reopens maximised, whatever the rect.
+        assert_eq!(
+            resolve_window_restore(
+                Some(WindowGeometry {
+                    width: 800.0,
+                    height: 600.0,
+                    position: Some((100.0, 100.0)),
+                    maximized: true,
+                }),
+                monitor
+            ),
+            WindowRestore::Maximized
+        );
+        // A sane rect on the same monitor comes back unchanged.
+        assert_eq!(
+            resolve_window_restore(
+                Some(WindowGeometry {
+                    width: 1280.0,
+                    height: 800.0,
+                    position: Some((100.0, 120.0)),
+                    maximized: false,
+                }),
+                monitor
+            ),
+            WindowRestore::Rect {
+                position: Some((100.0, 120.0)),
+                size: (1280.0, 800.0),
+            }
+        );
+        // A rect bigger than the monitor clamps to it.
+        assert_eq!(
+            resolve_window_restore(
+                Some(WindowGeometry {
+                    width: 2560.0,
+                    height: 1600.0,
+                    position: Some((0.0, 0.0)),
+                    maximized: false,
+                }),
+                monitor
+            ),
+            WindowRestore::Rect {
+                position: Some((0.0, 0.0)),
+                size: (1920.0, 1080.0),
+            }
+        );
+        // Fully off-screen (the monitor it was on is gone) →
+        // maximised.
+        assert_eq!(
+            resolve_window_restore(
+                Some(WindowGeometry {
+                    width: 1280.0,
+                    height: 800.0,
+                    position: Some((3000.0, 0.0)),
+                    maximized: false,
+                }),
+                monitor
+            ),
+            WindowRestore::Maximized
+        );
+        // Partly off-screen pulls back until 100 px overlap.
+        assert_eq!(
+            resolve_window_restore(
+                Some(WindowGeometry {
+                    width: 1280.0,
+                    height: 800.0,
+                    position: Some((1850.0, 100.0)),
+                    maximized: false,
+                }),
+                monitor
+            ),
+            WindowRestore::Rect {
+                position: Some((1820.0, 100.0)),
+                size: (1280.0, 800.0),
+            }
+        );
+        // Degenerate sizes → maximised.
+        for (width, height) in [
+            (0.0, 800.0),
+            (1280.0, 0.0),
+            (100.0, 800.0),
+            (f32::NAN, 800.0),
+        ] {
+            assert_eq!(
+                resolve_window_restore(
+                    Some(WindowGeometry {
+                        width,
+                        height,
+                        position: Some((0.0, 0.0)),
+                        maximized: false,
+                    }),
+                    monitor
+                ),
+                WindowRestore::Maximized,
+                "degenerate {width}x{height} must maximise"
+            );
+        }
+        // No monitor info: a sane rect is trusted as-is.
+        assert_eq!(
+            resolve_window_restore(
+                Some(WindowGeometry {
+                    width: 1280.0,
+                    height: 800.0,
+                    position: Some((100.0, 100.0)),
+                    maximized: false,
+                }),
+                None
+            ),
+            WindowRestore::Rect {
+                position: Some((100.0, 100.0)),
+                size: (1280.0, 800.0),
+            }
+        );
+        // No position (Wayland): size-only restore.
+        assert_eq!(
+            resolve_window_restore(
+                Some(WindowGeometry {
+                    width: 1280.0,
+                    height: 800.0,
+                    position: None,
+                    maximized: false,
+                }),
+                monitor
+            ),
+            WindowRestore::Rect {
+                position: None,
+                size: (1280.0, 800.0),
+            }
+        );
+    }
+
+    #[test]
+    fn record135_window_geometry_round_trips_in_prefs() {
+        // Record 135: the geometry rides in preferences.json
+        // alongside the other shell prefs, survives a reload,
+        // and is absent (not an error) in old files.
+        let (dir, home, _app) = test_shell("record135-geometry");
+        assert_eq!(load_shell_prefs().window_geometry, None);
+        let geometry = WindowGeometry {
+            width: 1280.0,
+            height: 800.0,
+            position: Some((100.0, 120.0)),
+            maximized: false,
+        };
+        save_shell_prefs(&ShellPrefs {
+            window_geometry: Some(geometry),
+            ..ShellPrefs::default()
+        });
+        assert_eq!(load_shell_prefs().window_geometry, Some(geometry));
+        // A maximised window round-trips as maximised.
+        save_shell_prefs(&ShellPrefs {
+            window_geometry: Some(WindowGeometry {
+                maximized: true,
+                ..geometry
+            }),
+            ..ShellPrefs::default()
+        });
+        assert_eq!(
+            load_shell_prefs().window_geometry,
+            Some(WindowGeometry {
+                maximized: true,
+                ..geometry
+            })
+        );
+        // A hand-written file without the key loads as None —
+        // old prefs files keep working.
+        std::fs::write(
+            shell_prefs_file().expect("temp HOME has a profile dir"),
+            "{\"version\":3,\"show_bookmarks_bar\":true}",
+        )
+        .unwrap();
+        assert_eq!(load_shell_prefs().window_geometry, None);
+        // A corrupt geometry object is ignored, not fatal.
+        std::fs::write(
+            shell_prefs_file().expect("temp HOME has a profile dir"),
+            "{\"version\":3,\"window_geometry\":{\"width\":\"wide\"}}",
+        )
+        .unwrap();
+        assert_eq!(load_shell_prefs().window_geometry, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn record135_window_events_track_geometry_for_save() {
+        // Record 135: resize/move events update the tracked
+        // geometry and mark it dirty for the debounced save.
+        // The delayed save task itself is dropped here — the
+        // round-trip to `is_maximized` needs a live window.
+        let (dir, home, mut app) = test_shell("record135-track");
+        assert!(!app.geometry_dirty);
+        let _ = app.update(Message::WindowResized(1280.0, 800.0));
+        assert_eq!(app.window_size, (1280.0, 800.0));
+        assert!(app.geometry_dirty);
+        let _ = app.update(Message::WindowMoved(100.0, 120.0));
+        assert_eq!(app.window_position, Some((100.0, 120.0)));
+        assert!(app.geometry_dirty);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

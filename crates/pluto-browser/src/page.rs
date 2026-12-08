@@ -137,11 +137,11 @@ impl LoadSinks {
 /// get DNS-only prefetch.
 pub const MAX_PRECONNECTS_PER_PAGE: usize = 3;
 
-/// Startup guess for the layout viewport: the default window size (no
-/// `Settings::size()` in this libcosmic pin, so the window opens
-/// 1024x768). The viewport widget reports its real bounds on the first
-/// frame and the shell corrects this; it is never used as a layout
-/// size after that.
+/// Startup guess for the layout viewport: the default window size (record
+/// 135 sets the real saved size via `Settings::size()` when there is one;
+/// with none the window opens 1024x768). The viewport widget reports its
+/// real bounds on the first frame and the shell corrects this; it is never
+/// used as a layout size after that.
 pub const DEFAULT_VIEWPORT: (f32, f32) = (1024.0, 768.0);
 
 /// Total render-blocking budget for external stylesheets, from the
