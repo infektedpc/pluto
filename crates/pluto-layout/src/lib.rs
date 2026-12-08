@@ -2866,6 +2866,18 @@ pub struct LayoutTree {
     /// selected glyphs (see [`LayoutTree::selection_highlight_rects`]).
     /// Same paint-only contract as `highlight` above.
     pub text_selection: Option<TextSelection>,
+    /// The find-in-page matches (M10 Rec 6): one entry per
+    /// matched occurrence of the last search, in document
+    /// order, painting yellow behind the matched glyphs in the
+    /// next display list (see [`LayoutTree::find_match_rects`]).
+    /// `find_current` is the match the bar has jumped to — it
+    /// paints orange instead. Same paint-only contract as
+    /// `highlight` above. A full rebuild re-runs the stored
+    /// `find_query` against the new layout; a navigation
+    /// clears all three (the new tree starts empty).
+    pub find_matches: Vec<FindMatch>,
+    pub find_current: Option<usize>,
+    pub find_query: Option<FindQuery>,
     /// Scroll-derived sticky offsets (M6 Phase 3, Rec 3), keyed by
     /// taffy node: `(dx, dy)` added to the sticky subtree's boxes
     /// when they are re-collected. Recomputed from scratch on every
@@ -2902,6 +2914,30 @@ pub struct LayoutTree {
 pub struct TextSelection {
     pub anchor: (f32, f32),
     pub focus: (f32, f32),
+}
+
+/// One find-in-page match (M10 Rec 6): the rects of one
+/// matched occurrence, as (leaf box index, [x, y, w, h]) in
+/// layout coordinates — the same space
+/// [`LayoutTree::selection_highlight_rects`] returns, so paint
+/// can emit them the same way. A match that wraps lines has
+/// one rect per line run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindMatch {
+    pub rects: Vec<(usize, [f32; 4])>,
+}
+
+/// The find-in-page query a tree was last searched with (M10
+/// Rec 6): carried over a full rebuild so the matches re-run
+/// against the new layout instead of vanishing on a DOM
+/// mutation (the worker's `LayoutTree` job handler re-runs
+/// [`LayoutTree::find_text`] with it). A navigation clears it
+/// — the new tree starts with no query, like the highlight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindQuery {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
 }
 
 /// The outcome of a detailed hit-test (Stage 25): which DOM
@@ -2987,6 +3023,9 @@ impl LayoutTree {
             viewport_scroll: (0.0, 0.0),
             highlight: None,
             text_selection: None,
+            find_matches: Vec::new(),
+            find_current: None,
+            find_query: None,
             sticky_offsets: HashMap::new(),
             loaded_font_hashes: HashSet::new(),
             animation_overrides: Vec::new(),
@@ -3255,6 +3294,9 @@ impl LayoutTree {
             viewport_scroll: (0.0, 0.0),
             highlight: None,
             text_selection: None,
+            find_matches: Vec::new(),
+            find_current: None,
+            find_query: None,
             sticky_offsets: HashMap::new(),
             loaded_font_hashes: HashSet::new(),
             animation_overrides: Vec::new(),
@@ -5558,6 +5600,37 @@ impl LayoutTree {
         Some((i, start + line_boundary(&glyphs[start..end], lx)))
     }
 
+    /// One rect per line run of the given reading-order glyphs
+    /// (a contiguous slice of one leaf's
+    /// [`Self::reading_order_glyphs`]): each run of glyphs
+    /// sharing a `line_top` becomes `[first.x, top, last.x +
+    /// last.advance - first.x, line_height]`, so the rect sits
+    /// exactly under its glyphs. The selection and find
+    /// highlight rects share this — both paint under the text.
+    fn line_rects_for_glyphs(leaf: &LayoutBox, glyphs: &[&ShapedGlyph]) -> Vec<[f32; 4]> {
+        let line_height = leaf.text.as_ref().map(|t| t.line_height).unwrap_or(0.0);
+        let mut out: Vec<[f32; 4]> = Vec::new();
+        let mut i = 0;
+        while i < glyphs.len() {
+            let top = glyphs[i].line_top;
+            let mut j = i;
+            while j < glyphs.len() && glyphs[j].line_top == top {
+                j += 1;
+            }
+            let run = &glyphs[i..j];
+            let first = run.first().expect("non-empty run");
+            let last = run.last().expect("non-empty run");
+            out.push([
+                first.x,
+                top,
+                last.x + last.advance - first.x,
+                line_height,
+            ]);
+            i = j;
+        }
+        out
+    }
+
     /// Highlight rects for the tree's `text_selection`: one
     /// rect per selected line run, as (leaf box index, [x, y,
     /// w, h]) in layout coordinates — the space the display
@@ -5595,31 +5668,211 @@ impl LayoutTree {
                 continue;
             }
             let glyphs = Self::reading_order_glyphs(leaf);
-            let line_height = leaf.text.as_ref().map(|t| t.line_height).unwrap_or(0.0);
             let covered = &glyphs[from..to];
-            let mut i = 0;
-            while i < covered.len() {
-                let top = covered[i].line_top;
-                let mut j = i;
-                while j < covered.len() && covered[j].line_top == top {
-                    j += 1;
-                }
-                let run = &covered[i..j];
-                let first = run.first().expect("non-empty run");
-                let last = run.last().expect("non-empty run");
-                out.push((
-                    leaf_idx,
-                    [
-                        first.x,
-                        top,
-                        last.x + last.advance - first.x,
-                        line_height,
-                    ],
-                ));
-                i = j;
+            for r in Self::line_rects_for_glyphs(leaf, covered) {
+                out.push((leaf_idx, r));
             }
         }
         out
+    }
+
+    /// Search the laid-out text for `query` (M10 Rec 6) and
+    /// store the matches on the tree, so the next display list
+    /// paints them. Case-insensitive substring search by
+    /// default; `case_sensitive` and `whole_word` narrow it.
+    /// An empty query clears the search (0 matches). The
+    /// current match becomes the first one, or `None` when
+    /// there are no matches. Returns the match count.
+    pub fn find_text(&mut self, query: &str, case_sensitive: bool, whole_word: bool) -> usize {
+        if query.is_empty() {
+            self.clear_find();
+            return 0;
+        }
+        let q = FindQuery {
+            query: query.to_string(),
+            case_sensitive,
+            whole_word,
+        };
+        let mut matches: Vec<FindMatch> = Vec::new();
+        for (leaf_idx, leaf) in self.boxes.iter().enumerate() {
+            matches.extend(Self::find_matches_in_leaf(leaf_idx, leaf, &q));
+        }
+        let total = matches.len();
+        self.find_current = if total > 0 { Some(0) } else { None };
+        self.find_matches = matches;
+        self.find_query = Some(q);
+        total
+    }
+
+    /// Advance the current match, wrapping at the ends (M10
+    /// Rec 6): `forward` is next, `false` is previous.
+    /// `None` when there are no matches.
+    pub fn find_navigate(&mut self, forward: bool) -> Option<usize> {
+        if self.find_matches.is_empty() {
+            self.find_current = None;
+            return None;
+        }
+        let total = self.find_matches.len();
+        let next = match self.find_current {
+            Some(cur) => {
+                if forward {
+                    (cur + 1) % total
+                } else {
+                    (cur + total - 1) % total
+                }
+            }
+            None => 0,
+        };
+        self.find_current = Some(next);
+        Some(next)
+    }
+
+    /// Clear every find state (M10 Rec 6): matches, current
+    /// match, and the stored query.
+    pub fn clear_find(&mut self) {
+        self.find_matches.clear();
+        self.find_current = None;
+        self.find_query = None;
+    }
+
+    /// All match rects for the display list, as (leaf box
+    /// index, rect, is_current) in layout coordinates (M10
+    /// Rec 6): the current match is flagged so paint can give
+    /// it the strong colour while the rest stay dim.
+    pub fn find_match_rects(&self) -> Vec<(usize, [f32; 4], bool)> {
+        let mut out: Vec<(usize, [f32; 4], bool)> = Vec::new();
+        for (i, m) in self.find_matches.iter().enumerate() {
+            let current = self.find_current == Some(i);
+            for (leaf, r) in &m.rects {
+                out.push((*leaf, *r, current));
+            }
+        }
+        out
+    }
+
+    /// The current match's rects, flattened to page
+    /// coordinates (M10 Rec 6): what the worker scrolls into
+    /// view after a search or a prev/next step. Empty when
+    /// there is no current match.
+    pub fn current_find_rects(&self) -> Vec<[f32; 4]> {
+        match self.find_current.and_then(|i| self.find_matches.get(i)) {
+            Some(m) => m.rects.iter().map(|(_, r)| *r).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The matches of `query` inside one text leaf, in reading
+    /// order (M10 Rec 6). The search runs over the leaf's
+    /// concatenated span text — the PROCESSED text
+    /// (whitespace-collapsed, `text-transform` applied), the
+    /// same text the glyphs' `byte_offset`s index into — so a
+    /// match is a byte range there, mapped to glyphs by
+    /// `byte_offset`, then grouped into one rect per line run.
+    /// Case-insensitive matching compares per char
+    /// (`to_lowercase` per char — a whole-string
+    /// `to_lowercase` would shift byte offsets, since some
+    /// chars lowercase to more bytes). Whole-word requires a
+    /// non-word char (or an edge) on both sides. A match whose
+    /// glyphs are empty — e.g. only collapsed whitespace,
+    /// which shapes no glyphs — yields no rect and is not
+    /// counted, so the count and the painted rects never
+    /// disagree.
+    /// Honest limit: a match spanning two leaves (text split
+    /// across block boundaries) is not found — each leaf is
+    /// searched on its own. Inline elements inside one block
+    /// share a leaf (merged inline content), so matches across
+    /// `<b>` / `<a>` / `<span>` inside a paragraph ARE found.
+    fn find_matches_in_leaf(leaf_idx: usize, leaf: &LayoutBox, q: &FindQuery) -> Vec<FindMatch> {
+        let Some(text) = leaf.text.as_ref() else {
+            return Vec::new();
+        };
+        if leaf.glyphs.is_empty() {
+            return Vec::new();
+        }
+        let haystack: String = text.spans.iter().map(|s| s.text.as_str()).collect();
+        if haystack.is_empty() {
+            return Vec::new();
+        }
+        let needle: Vec<char> = q.query.chars().collect();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let hay_chars: Vec<char> = haystack.chars().collect();
+        let byte_offsets: Vec<usize> = haystack.char_indices().map(|(i, _)| i).collect();
+        let total_bytes = haystack.len();
+        let eq = |a: char, b: char| -> bool {
+            if q.case_sensitive {
+                a == b
+            } else {
+                // Fold one char at a time: a multi-char fold
+                // (e.g. 'İ' → 'i' + combining dot) never equals
+                // a single needle char, so require the fold to
+                // be exactly one char on both sides.
+                let mut al = a.to_lowercase();
+                let mut bl = b.to_lowercase();
+                match (al.next(), bl.next()) {
+                    (Some(x), Some(y)) => x == y && al.next().is_none() && bl.next().is_none(),
+                    _ => false,
+                }
+            }
+        };
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut out: Vec<FindMatch> = Vec::new();
+        let mut start = 0usize;
+        while start + needle.len() <= hay_chars.len() {
+            let hit = hay_chars[start..start + needle.len()]
+                .iter()
+                .zip(needle.iter())
+                .all(|(a, b)| eq(*a, *b));
+            if hit
+                && (!q.whole_word
+                    || (start == 0 || !is_word(hay_chars[start - 1]))
+                        && (start + needle.len() == hay_chars.len()
+                            || !is_word(hay_chars[start + needle.len()])))
+            {
+                let from_byte = byte_offsets[start];
+                let to_byte = if start + needle.len() == hay_chars.len() {
+                    total_bytes
+                } else {
+                    byte_offsets[start + needle.len()]
+                };
+                if let Some(m) =
+                    Self::match_rects_for_byte_range(leaf_idx, leaf, from_byte, to_byte)
+                {
+                    out.push(m);
+                }
+                start += needle.len();
+            } else {
+                start += 1;
+            }
+        }
+        out
+    }
+
+    /// Rects for one byte range of a leaf's concatenated span
+    /// text (M10 Rec 6): the glyphs whose `byte_offset` falls
+    /// inside [from_byte, to_byte), grouped by line. `None`
+    /// when no glyph renders the range.
+    fn match_rects_for_byte_range(
+        leaf_idx: usize,
+        leaf: &LayoutBox,
+        from_byte: usize,
+        to_byte: usize,
+    ) -> Option<FindMatch> {
+        let glyphs = Self::reading_order_glyphs(leaf);
+        let covered: Vec<&ShapedGlyph> = glyphs
+            .iter()
+            .copied()
+            .filter(|g| g.byte_offset >= from_byte && g.byte_offset < to_byte)
+            .collect();
+        if covered.is_empty() {
+            return None;
+        }
+        let rects = Self::line_rects_for_glyphs(leaf, &covered)
+            .into_iter()
+            .map(|r| (leaf_idx, r))
+            .collect();
+        Some(FindMatch { rects })
     }
 
     /// Map a page point to a DOM text boundary (Record 109
@@ -23453,6 +23706,103 @@ mod tests {
                     .contains(&tree.boxes.iter().position(|b| std::ptr::eq(b, leaves[1])).unwrap()),
             "rects in both leaves, got {leaf_ids:?}"
         );
+    }
+
+    #[test]
+    fn find_text_counts_case_insensitive_substring_matches() {
+        // Find-in-page (M10 Rec 6): the default search is a
+        // case-insensitive substring search over the laid-out
+        // text — "test" matches "test" and the "Test" inside
+        // "Testing", across both paragraphs.
+        let dom = parse_html(
+            r#"<!doctype html><html><head><style>body { margin: 0; }</style></head><body><p>Hello world, this is a test. Testing the test finder.</p><p>Second test paragraph here.</p></body></html>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        assert_eq!(tree.find_text("test", false, false), 4);
+        assert_eq!(tree.find_current, Some(0));
+        assert_eq!(tree.find_matches.len(), 4);
+        // Every match paints at least one rect.
+        assert!(
+            tree.find_matches.iter().all(|m| !m.rects.is_empty()),
+            "every match has rects"
+        );
+        assert_eq!(tree.find_match_rects().len(), 4, "one rect per match here");
+    }
+
+    #[test]
+    fn find_text_rects_cover_the_matched_word() {
+        // Find-in-page (M10 Rec 6): the rect for "world"
+        // starts at the 'w' glyph's left edge and ends at the
+        // 'd' glyph's right edge, one line high.
+        let mut tree = selection_tree();
+        let (glyphs, line_height) = first_leaf_glyphs(&tree);
+        // "Hello world, ..." — the 'w' of "world" is byte 6.
+        let w = glyphs.iter().find(|g| g.byte_offset == 6).expect("'w' glyph");
+        let d = glyphs.iter().find(|g| g.byte_offset == 10).expect("'d' glyph");
+        assert_eq!(tree.find_text("world", false, false), 1);
+        let rects = tree.current_find_rects();
+        assert_eq!(rects.len(), 1, "one line run, got {rects:?}");
+        let r = rects[0];
+        assert!((r[0] - w.x).abs() < 0.5, "rect starts at 'w', got {}", r[0]);
+        assert!(
+            (r[0] + r[2] - (d.x + d.advance)).abs() < 0.5,
+            "rect ends at 'd' right edge, got {}",
+            r[0] + r[2]
+        );
+        assert!((r[1] - w.line_top).abs() < 0.5, "rect sits on the line");
+        assert!((r[3] - line_height).abs() < 0.5, "rect is one line high");
+    }
+
+    #[test]
+    fn find_text_case_sensitive_and_whole_word_narrow_it() {
+        // Find-in-page (M10 Rec 6): case-sensitive "test"
+        // skips the capital "Test" in "Testing", and whole-word
+        // skips the "test" inside "Testing" altogether.
+        let dom = parse_html(
+            r#"<!doctype html><html><head><style>body { margin: 0; }</style></head><body><p>Hello world, this is a test. Testing the test finder.</p><p>Second test paragraph here.</p></body></html>"#,
+        );
+        let sheet = Stylesheet::parse("");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        assert_eq!(tree.find_text("test", true, false), 3, "skips capital Test");
+        assert_eq!(tree.find_text("test", false, true), 3, "skips Testing");
+        assert_eq!(tree.find_text("Test", true, false), 1, "only Testing's Test");
+        assert_eq!(tree.find_text("test", true, true), 3, "both narrowings agree here");
+    }
+
+    #[test]
+    fn find_navigate_wraps_and_clear_empties() {
+        // Find-in-page (M10 Rec 6): next/previous wrap at the
+        // ends, and clearing empties matches, current, and the
+        // stored query.
+        let mut tree = selection_tree();
+        assert_eq!(tree.find_text("test", false, false), 1);
+        assert_eq!(tree.find_navigate(true), Some(0), "one match wraps to itself");
+        assert_eq!(tree.find_navigate(false), Some(0), "backwards too");
+        tree.clear_find();
+        assert!(tree.find_matches.is_empty(), "matches cleared");
+        assert_eq!(tree.find_current, None, "current cleared");
+        assert_eq!(tree.find_query, None, "query cleared");
+        assert!(tree.find_match_rects().is_empty(), "no rects after clear");
+        assert!(tree.current_find_rects().is_empty(), "no current rects after clear");
+        assert_eq!(tree.find_navigate(true), None, "navigate with no matches");
+    }
+
+    #[test]
+    fn find_text_no_match_and_empty_query_are_empty() {
+        // Find-in-page (M10 Rec 6): a query with no matches
+        // stores nothing and leaves the current match unset;
+        // an empty query clears a previous search.
+        let mut tree = selection_tree();
+        assert_eq!(tree.find_text("zzz", false, false), 0);
+        assert_eq!(tree.find_current, None, "no current match");
+        assert!(tree.find_match_rects().is_empty(), "no rects");
+        assert_eq!(tree.find_text("test", false, false), 1);
+        assert_eq!(tree.find_text("", false, false), 0, "empty query clears");
+        assert!(tree.find_matches.is_empty(), "matches cleared by empty query");
+        assert_eq!(tree.find_query, None, "query cleared by empty query");
     }
 
     /// Record 92 item 1 (Wikipedia globe): an absolutely-positioned

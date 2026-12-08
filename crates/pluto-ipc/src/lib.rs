@@ -147,8 +147,15 @@ pub mod transport;
 /// existing postcard discriminants never move). 24 -> 25 (Record
 /// 125: `SandboxReport` gains the self-test results, and
 /// `RendererToBrowser` gains `RendererMode`, appended last so
-/// existing postcard discriminants never move).
-pub const PROTOCOL_VERSION: u32 = 26;
+/// existing postcard discriminants never move). 25 -> 26 (Record
+/// 138: the downloads channel — `DownloadOffered` /
+/// `DownloadChunk` / `DownloadStreamEnd` / `DownloadGone` /
+/// `DownloadAccepted` / `DownloadCancelled`, appended last so
+/// existing postcard discriminants never move). 26 -> 27 (Record
+/// 140: the find-in-page channel — `FindText` / `FindNavigate` /
+/// `FindClear` / `FindResults`, appended last so existing
+/// postcard discriminants never move).
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -426,6 +433,40 @@ pub enum BrowserToRenderer {
     /// worker does not know is ignored. Appended at the end so
     /// existing variants keep their postcard discriminants.
     DownloadCancelled { download_id: u64 },
+    /// Search the current page's text (Record 140, M10 Rec 6):
+    /// the worker searches the laid-out text (case-insensitive
+    /// substring by default; `case_sensitive` / `whole_word`
+    /// narrow it), stores the matches on the layout tree so the
+    /// next display list paints them, jumps to the first match,
+    /// scrolls it into view, and answers with
+    /// [`RendererToBrowser::FindResults`]. An empty query
+    /// clears the search. A stale `epoch` is ignored outright
+    /// — a search for an old document must not land on the new
+    /// one. Appended at the end so existing variants keep their
+    /// postcard discriminants.
+    FindText {
+        query: String,
+        case_sensitive: bool,
+        whole_word: bool,
+        epoch: u64,
+    },
+    /// Step to the next (`forward: true`) or previous match
+    /// (Record 140, M10 Rec 6): wraps at the ends, scrolls the
+    /// new current match into view, and answers with
+    /// [`RendererToBrowser::FindResults`]. With no matches
+    /// there is nothing to step to — the answer carries
+    /// `current: None`. A stale `epoch` is ignored outright.
+    /// Appended at the end so existing variants keep their
+    /// postcard discriminants.
+    FindNavigate { forward: bool, epoch: u64 },
+    /// Clear the find-in-page search (Record 140, M10 Rec 6):
+    /// the worker drops the matches, the current match, and the
+    /// stored query, and re-collects so the highlights leave
+    /// the display list. No answer — the shell already knows
+    /// it cleared. A stale `epoch` is ignored outright.
+    /// Appended at the end so existing variants keep their
+    /// postcard discriminants.
+    FindClear { epoch: u64 },
 }
 
 /// Messages from the renderer worker to the browser (shell).
@@ -881,6 +922,20 @@ pub enum RendererToBrowser {
     /// come. Appended at the end so existing variants keep
     /// their postcard discriminants.
     DownloadGone { download_id: u64 },
+    /// The find-in-page answer (Record 140, M10 Rec 6): the
+    /// result of a `FindText` or `FindNavigate` — `total`
+    /// matches for the query, `current` the index the bar has
+    /// jumped to (`None` when there are no matches). The shell
+    /// adopts it when the epoch is current for the tab; the
+    /// match rects themselves stay on the worker (it paints
+    /// them and scrolls to them), so the answer stays small.
+    /// Appended at the end so existing variants keep their
+    /// postcard discriminants.
+    FindResults {
+        epoch: u64,
+        total: usize,
+        current: Option<usize>,
+    },
 }
 
 /// The largest body chunk a download streams per IPC message
@@ -1774,8 +1829,13 @@ mod tests {
         // `DownloadChunk` / `DownloadStreamEnd` / `DownloadGone`
         // and `BrowserToRenderer` gains `DownloadAccepted` /
         // `DownloadCancelled`, all appended last so existing
-        // postcard discriminants never move).
-        assert_eq!(PROTOCOL_VERSION, 26);
+        // postcard discriminants never move), and 26 -> 27
+        // (Record 140, M10 Rec 6: the find-in-page channel —
+        // `BrowserToRenderer` gains `FindText` / `FindNavigate` /
+        // `FindClear` and `RendererToBrowser` gains
+        // `FindResults`, all appended last so existing postcard
+        // discriminants never move).
+        assert_eq!(PROTOCOL_VERSION, 27);
     }
 
     #[test]
@@ -2251,6 +2311,65 @@ mod tests {
             let bytes = encode_message(&message);
             let back: BrowserToRenderer =
                 decode_message(&bytes).expect("browser message decodes");
+            assert_eq!(
+                postcard::to_allocvec(&back).unwrap(),
+                postcard::to_allocvec(&message).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn find_messages_round_trip_through_versioned_bytes() {
+        // Record 140 (M10 Rec 6): the find-in-page channel —
+        // the search ask (with both options on), the navigate
+        // asks, the clear, and the answer with and without a
+        // current match — survives the versioned envelope.
+        for message in [
+            BrowserToRenderer::FindText {
+                query: "domain".to_string(),
+                case_sensitive: true,
+                whole_word: true,
+                epoch: 2,
+            },
+            BrowserToRenderer::FindText {
+                query: String::new(),
+                case_sensitive: false,
+                whole_word: false,
+                epoch: 2,
+            },
+            BrowserToRenderer::FindNavigate {
+                forward: true,
+                epoch: 2,
+            },
+            BrowserToRenderer::FindNavigate {
+                forward: false,
+                epoch: 2,
+            },
+            BrowserToRenderer::FindClear { epoch: 2 },
+        ] {
+            let bytes = encode_message(&message);
+            let back: BrowserToRenderer =
+                decode_message(&bytes).expect("browser message decodes");
+            assert_eq!(
+                postcard::to_allocvec(&back).unwrap(),
+                postcard::to_allocvec(&message).unwrap()
+            );
+        }
+        for message in [
+            RendererToBrowser::FindResults {
+                epoch: 2,
+                total: 3,
+                current: Some(1),
+            },
+            RendererToBrowser::FindResults {
+                epoch: 2,
+                total: 0,
+                current: None,
+            },
+        ] {
+            let bytes = encode_message(&message);
+            let back: RendererToBrowser =
+                decode_message(&bytes).expect("renderer message decodes");
             assert_eq!(
                 postcard::to_allocvec(&back).unwrap(),
                 postcard::to_allocvec(&message).unwrap()

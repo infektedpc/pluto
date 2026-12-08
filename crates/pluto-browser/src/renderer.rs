@@ -836,6 +836,36 @@ pub(crate) enum LayoutJob {
     SetTextSelection {
         selection: Option<pluto_layout::TextSelection>,
     },
+    /// Search the laid-out text (M10 Rec 6): the actor runs
+    /// [`pluto_layout::LayoutTree::find_text`] on its retained
+    /// tree — storing the matches, the current match (first),
+    /// and the query — and replies with the total, the current
+    /// index, and the current match's rects, so the tab thread
+    /// can scroll it into view. No tree (or an empty query)
+    /// answers zero matches. Appended at the end so existing
+    /// variants keep their discriminants.
+    FindText {
+        query: String,
+        case_sensitive: bool,
+        whole_word: bool,
+        reply: oneshot::Sender<FindOutcome>,
+    },
+    /// Step the current find match (M10 Rec 6): wraps at the
+    /// ends, replies with the new current index, the total,
+    /// and the new current match's rects. No matches answers
+    /// `current: None`. Appended at the end so existing
+    /// variants keep their discriminants.
+    FindNavigate {
+        forward: bool,
+        reply: oneshot::Sender<FindOutcome>,
+    },
+    /// Clear the find-in-page search (M10 Rec 6): drops the
+    /// matches, the current match, and the stored query from
+    /// the retained tree. Fire-and-forget, like `SetHighlight`
+    /// — the tab thread re-collects + submits after sending
+    /// this. Appended at the end so existing variants keep
+    /// their discriminants.
+    FindClear,
 }
 
 /// One node's computed style + box, as the layout actor answers
@@ -855,6 +885,17 @@ pub(crate) struct InspectNodeData {
     /// retained by the style pass in cascade order — carried
     /// to the shell as `DevToolsMatchedRule`s.
     pub matched: Vec<pluto_layout::MatchedRule>,
+}
+
+/// The answer to a [`LayoutJob::FindText`] /
+/// [`LayoutJob::FindNavigate`] (M10 Rec 6): the match count,
+/// the current match's index (`None` when there are no
+/// matches), and the current match's rects in page
+/// coordinates — what the tab thread scrolls into view.
+pub(crate) struct FindOutcome {
+    pub total: usize,
+    pub current: Option<usize>,
+    pub current_rects: Vec<[f32; 4]>,
 }
 
 /// One entry of a wheel scroll chain (Stage 8 Rec 9): the scroll
@@ -1303,11 +1344,23 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     // relayout; a dead id draws nothing anyway.
                     let old_highlight = tree.as_ref().and_then(|t| t.highlight);
                     let old_selection = tree.as_ref().and_then(|t| t.text_selection);
+                    let old_find_query = tree.as_ref().and_then(|t| t.find_query.clone());
                     let old_tree = tree.take();
                     let mut new_tree =
                         build_full_tree(doc, viewport, &state, old_tree, &images, theme);
                     new_tree.highlight = old_highlight;
                     new_tree.text_selection = old_selection;
+                    // M10 Rec 6: a rebuild of the same document
+                    // re-runs the find query against the new
+                    // layout, so the matches survive a relayout
+                    // instead of vanishing on a DOM mutation. A
+                    // navigation clears the query first (the tab
+                    // thread sends `FindClear` at navigation
+                    // start), so a new page never inherits the
+                    // old page's search.
+                    if let Some(q) = old_find_query {
+                        new_tree.find_text(&q.query, q.case_sensitive, q.whole_word);
+                    }
                     if !offsets.is_empty() {
                         for (&id, &(x, y)) in &offsets {
                             new_tree.set_scroll_offset(id, x, y);
@@ -1581,9 +1634,16 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 // highlight, like the `LayoutTree` job does.
                 let old_highlight = old_tree.as_ref().and_then(|t| t.highlight);
                 let old_selection = old_tree.as_ref().and_then(|t| t.text_selection);
+                let old_find_query = old_tree.as_ref().and_then(|t| t.find_query.clone());
                 let mut new_tree = build_full_tree(doc, viewport, &state, old_tree, &images, theme);
                 new_tree.highlight = old_highlight;
                 new_tree.text_selection = old_selection;
+                // M10 Rec 6: same-document flush re-runs the
+                // find query against the new layout (see the
+                // `LayoutTree` job handler above).
+                if let Some(q) = old_find_query {
+                    new_tree.find_text(&q.query, q.case_sensitive, q.whole_word);
+                }
                 let geometry = geometry_of(&new_tree, id);
                 tree = Some(new_tree);
                 let _ = reply.send(geometry);
@@ -1611,9 +1671,16 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     .unwrap_or(Theme::Light);
                 let old_highlight = old_tree.as_ref().and_then(|t| t.highlight);
                 let old_selection = old_tree.as_ref().and_then(|t| t.text_selection);
+                let old_find_query = old_tree.as_ref().and_then(|t| t.find_query.clone());
                 let mut new_tree = build_full_tree(doc, viewport, &state, old_tree, &images, theme);
                 new_tree.highlight = old_highlight;
                 new_tree.text_selection = old_selection;
+                // M10 Rec 6: same-document flush re-runs the
+                // find query against the new layout (see the
+                // `LayoutTree` job handler above).
+                if let Some(q) = old_find_query {
+                    new_tree.find_text(&q.query, q.case_sensitive, q.whole_word);
+                }
                 let metrics = metrics_of(&new_tree, Some(doc.dom()), id);
                 tree = Some(new_tree);
                 let _ = reply.send(metrics);
@@ -1734,6 +1801,62 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 // re-collects after sending this.
                 if let Some(tree) = tree.as_mut() {
                     tree.text_selection = selection;
+                }
+            }
+            LayoutJob::FindText {
+                query,
+                case_sensitive,
+                whole_word,
+                reply,
+            } => {
+                // M10 Rec 6: search the retained tree — the
+                // matches, the current match, and the query are
+                // stored on it, so the next display-list build
+                // paints them. No tree yet answers zero matches.
+                let outcome = match tree.as_mut() {
+                    Some(tree) => {
+                        let total = tree.find_text(&query, case_sensitive, whole_word);
+                        FindOutcome {
+                            total,
+                            current: tree.find_current,
+                            current_rects: tree.current_find_rects(),
+                        }
+                    }
+                    None => FindOutcome {
+                        total: 0,
+                        current: None,
+                        current_rects: Vec::new(),
+                    },
+                };
+                let _ = reply.send(outcome);
+            }
+            LayoutJob::FindNavigate { forward, reply } => {
+                // M10 Rec 6: step the current match (wrapping)
+                // and answer with the new current index, the
+                // total, and the new current match's rects. No
+                // tree, or no matches, answers `current: None`.
+                let outcome = match tree.as_mut() {
+                    Some(tree) => FindOutcome {
+                        total: tree.find_matches.len(),
+                        current: tree.find_navigate(forward),
+                        current_rects: tree.current_find_rects(),
+                    },
+                    None => FindOutcome {
+                        total: 0,
+                        current: None,
+                        current_rects: Vec::new(),
+                    },
+                };
+                let _ = reply.send(outcome);
+            }
+            LayoutJob::FindClear => {
+                // M10 Rec 6: drop the matches, the current
+                // match, and the stored query — the next
+                // display-list build paints no find highlights.
+                // Same no-reply contract as `SetHighlight` —
+                // the tab thread re-collects after sending this.
+                if let Some(tree) = tree.as_mut() {
+                    tree.clear_find();
                 }
             }
         }
@@ -3654,6 +3777,93 @@ async fn handle_single_command(
                 }
             }
         }
+        BrowserToRenderer::FindText {
+            query,
+            case_sensitive,
+            whole_word,
+            epoch,
+        } => {
+            // M10 Rec 6: a stale epoch is ignored outright — a
+            // search for an old document must not land on the
+            // new one. Otherwise search the retained tree (the
+            // actor stores the matches + current match + query),
+            // scroll the first match into view, re-collect so
+            // the highlights paint, and answer with the count +
+            // current index. A dead actor answers zero matches.
+            if epoch == state.nav_epoch {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let outcome = if state
+                    .layout_tx
+                    .send(LayoutJob::FindText {
+                        query,
+                        case_sensitive,
+                        whole_word,
+                        reply: reply_tx,
+                    })
+                    .is_ok()
+                {
+                    reply_rx.await.ok()
+                } else {
+                    None
+                };
+                let outcome = outcome.unwrap_or(FindOutcome {
+                    total: 0,
+                    current: None,
+                    current_rects: Vec::new(),
+                });
+                scroll_rects_into_view(state, events, &outcome.current_rects).await;
+                recollect_and_submit(state, events).await;
+                let _ = events.try_send(RendererToBrowser::FindResults {
+                    epoch: state.nav_epoch,
+                    total: outcome.total,
+                    current: outcome.current,
+                });
+            }
+        }
+        BrowserToRenderer::FindNavigate { forward, epoch } => {
+            // M10 Rec 6: same shape as `FindText` above — step
+            // the current match (wrapping), scroll it into
+            // view, re-collect, answer. No matches answers
+            // `current: None`.
+            if epoch == state.nav_epoch {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let outcome = if state
+                    .layout_tx
+                    .send(LayoutJob::FindNavigate {
+                        forward,
+                        reply: reply_tx,
+                    })
+                    .is_ok()
+                {
+                    reply_rx.await.ok()
+                } else {
+                    None
+                };
+                let outcome = outcome.unwrap_or(FindOutcome {
+                    total: 0,
+                    current: None,
+                    current_rects: Vec::new(),
+                });
+                scroll_rects_into_view(state, events, &outcome.current_rects).await;
+                recollect_and_submit(state, events).await;
+                let _ = events.try_send(RendererToBrowser::FindResults {
+                    epoch: state.nav_epoch,
+                    total: outcome.total,
+                    current: outcome.current,
+                });
+            }
+        }
+        BrowserToRenderer::FindClear { epoch } => {
+            // M10 Rec 6: a stale epoch is ignored outright.
+            // Otherwise drop the search from the actor and
+            // re-collect so the highlights leave the display
+            // list. No answer — the shell already knows it
+            // cleared.
+            if epoch == state.nav_epoch {
+                let _ = state.layout_tx.send(LayoutJob::FindClear);
+                recollect_and_submit(state, events).await;
+            }
+        }
         BrowserToRenderer::DevToolsStyleOverride {
             node,
             property,
@@ -5353,6 +5563,13 @@ fn start_navigation_with_body(
         .layout_tx
         .send(LayoutJob::SetTextSelection { selection: None });
     state.text_selection = None;
+    // M10 Rec 6: a navigation drops the old page's find
+    // search with its highlight — the matches belong to the
+    // old document, and the rebuild of the new page must not
+    // re-run the old query (the actor's rebuild carry-over
+    // only re-runs a query the tree still holds, and this
+    // clear runs before the new tree builds).
+    let _ = state.layout_tx.send(LayoutJob::FindClear);
     state.nav_replace = replace;
     state.pending_popstate = if traversal {
         Some(state_json.clone())
@@ -8287,6 +8504,68 @@ async fn page_max_scroll(state: &TabState) -> (f32, f32) {
         return (0.0, 0.0);
     }
     reply_rx.await.unwrap_or((0.0, 0.0))
+}
+
+/// Scroll the given page-space rects into view with the
+/// smallest scroll that shows them (M10 Rec 6): when the
+/// rects' span is already fully visible, no scroll; otherwise
+/// scroll just enough to bring the nearest edge in — the
+/// Firefox find behaviour, not the anchor jump-to-top. The
+/// delta rides `ScrollViewport` (the shell owns the viewport
+/// scroll) and `apply_viewport_scroll` syncs the actor's tree,
+/// exactly like the scroll-to-anchor path in
+/// `navigate_same_document` — the target clamps to the page's
+/// max scroll, so a match past the end still lands as far as
+/// the page goes.
+async fn scroll_rects_into_view(
+    state: &mut TabState,
+    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
+    rects: &[[f32; 4]],
+) {
+    if rects.is_empty() {
+        return;
+    }
+    let top = rects.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
+    let bottom = rects
+        .iter()
+        .map(|r| r[1] + r[3])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let left = rects.iter().map(|r| r[0]).fold(f32::INFINITY, f32::min);
+    let right = rects
+        .iter()
+        .map(|r| r[0] + r[2])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let (vx, vy) = state.viewport_scroll;
+    let (vw, vh) = state.viewport;
+    let target_x = if left < vx {
+        left
+    } else if right > vx + vw {
+        right - vw
+    } else {
+        vx
+    };
+    let target_y = if top < vy {
+        top
+    } else if bottom > vy + vh {
+        bottom - vh
+    } else {
+        vy
+    };
+    if (target_x, target_y) == (vx, vy) {
+        return;
+    }
+    let (max_x, max_y) = page_max_scroll(state).await;
+    let clamped = (
+        target_x.clamp(0.0, max_x),
+        target_y.clamp(0.0, max_y),
+    );
+    if clamped != state.viewport_scroll {
+        let (dx, dy) = (clamped.0 - vx, clamped.1 - vy);
+        state.viewport_scroll = clamped;
+        if emit_tab(events, RendererToBrowser::ScrollViewport { dx, dy }).await {
+            let _ = apply_viewport_scroll(state, events).await;
+        }
+    }
 }
 
 /// Maximum scroll offset of one scroll container from the layout

@@ -308,6 +308,13 @@ pub const DEVTOOLS_HIGHLIGHT_COLOR: [f32; 4] = [0.16, 0.47, 1.0, 1.0];
 /// readable. Shared with the worker's tests; the colour lives
 /// here because this crate emits the rects.
 pub const TEXT_SELECTION_COLOR: [f32; 4] = [207.0 / 255.0, 125.0 / 255.0, 1.0, 1.0];
+/// Find-in-page match colours (M10 Rec 6): every match paints
+/// dim yellow behind its glyphs, the current match paints
+/// strong orange — the Firefox idiom, so the jumped-to match
+/// stands out from the rest. Both are fills under the text,
+/// like the selection colour above.
+pub const FIND_MATCH_COLOR: [f32; 4] = [1.0, 0.85, 0.0, 0.45];
+pub const FIND_CURRENT_COLOR: [f32; 4] = [1.0, 0.6, 0.0, 0.8];
 
 /// One element's compositing state (M6 Phase 2, Rec 9): the
 /// transform/opacity of a single element, keyed by the same id its
@@ -1302,6 +1309,18 @@ impl DisplayList {
         for (leaf, rect) in layout.selection_highlight_rects() {
             selection_by_leaf.entry(leaf).or_default().push(rect);
         }
+        // Find-in-page matches (M10 Rec 6): same grouping as
+        // the selection above — one rect per line run, emitted
+        // just before the leaf's glyphs so the fill sits under
+        // the text. The current match rides the strong orange,
+        // the rest the dim yellow.
+        let mut find_by_leaf: HashMap<usize, Vec<([f32; 4], bool)>> = HashMap::new();
+        for (leaf, rect, current) in layout.find_match_rects() {
+            find_by_leaf
+                .entry(leaf)
+                .or_default()
+                .push((rect, current));
+        }
         // Damage: the canvas plus every box's transformed bounds
         // (glyph-only boxes contribute their box rects here, since
         // glyph items carry no bounds of their own); item bounds
@@ -1812,6 +1831,25 @@ impl DisplayList {
                             width: r[2],
                             height: r[3],
                             color: TEXT_SELECTION_COLOR,
+                        });
+                    }
+                }
+                // Find-in-page matches (M10 Rec 6): same spot
+                // as the selection — under the glyphs, before
+                // them in the list. The current match is orange,
+                // the rest dim yellow.
+                if let Some(rects) = find_by_leaf.get(&bi) {
+                    for (r, current) in rects {
+                        list.0.push(DisplayItem::SelectionRect {
+                            x: r[0],
+                            y: r[1],
+                            width: r[2],
+                            height: r[3],
+                            color: if *current {
+                                FIND_CURRENT_COLOR
+                            } else {
+                                FIND_MATCH_COLOR
+                            },
                         });
                     }
                 }
@@ -3180,6 +3218,50 @@ mod tests {
         assert_eq!(
             glyph_color, plain_glyph_color,
             "the highlight never recolours the text"
+        );
+    }
+
+    #[test]
+    fn find_matches_paint_yellow_with_orange_current_under_glyphs() {
+        // Find-in-page (M10 Rec 6): every match paints as a
+        // `SelectionRect` under the glyphs — dim yellow for the
+        // matches, strong orange for the current one. "domain"
+        // occurs 3 times on example.com ("Domain" in the
+        // heading, twice in the paragraph), so one rect is
+        // orange and two are yellow.
+        let mut tree = example_tree();
+        assert_eq!(tree.find_text("domain", false, false), 3);
+        let list = DisplayList::build(&tree);
+        let rects: Vec<[f32; 4]> = list
+            .0
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::SelectionRect { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 3, "one rect per match, got {}", rects.len());
+        assert_eq!(
+            rects.iter().filter(|c| **c == FIND_CURRENT_COLOR).count(),
+            1,
+            "exactly one current match"
+        );
+        assert_eq!(
+            rects.iter().filter(|c| **c == FIND_MATCH_COLOR).count(),
+            2,
+            "the rest are dim matches"
+        );
+        let first_glyph = list
+            .0
+            .iter()
+            .position(|i| matches!(i, DisplayItem::Glyphs { .. }))
+            .expect("glyphs still paint");
+        assert!(
+            list.0.iter().take(first_glyph).any(|i| matches!(
+                i,
+                DisplayItem::SelectionRect { .. }
+            )),
+            "the matches paint before the glyphs, so they sit under them"
         );
     }
 

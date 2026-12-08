@@ -1016,7 +1016,7 @@ close), `bookmark list|add|remove` (persisted),
 `console clear`, `devtools hide`, `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.7 (IPC protocol 26)`). The socket
+`version` (`pluto 0.10.8 (IPC protocol 27)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -1973,7 +1973,10 @@ privacy controls, and extensibility.
 - **Browser features**: persistent bookmarks, substring history search
   (URLs + titles, Record 139; full-text over page content is a Vault
   concern, not browser history), download manager (pluto-net streaming
-  to disk), find-in-page (Ctrl+F), zoom scaling (Ctrl+ / Ctrl-).
+  to disk), find-in-page (Ctrl+F, Record 140: renderer text search +
+  match rects, dim-yellow matches / orange current, count "N of M",
+  next/previous, Match case / Whole word; matches spanning block
+  boundaries are not found), zoom scaling (Ctrl+ / Ctrl-).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

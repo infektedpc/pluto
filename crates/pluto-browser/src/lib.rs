@@ -947,6 +947,28 @@ struct DevToolsPanel {
     terminal_focused: bool,
 }
 
+/// The open find-in-page bar (Record 140, M10 Rec 6): one bar
+/// for the whole window, following the active tab. `query` is
+/// the text in the input; `total` / `current` are the last
+/// `FindResults` for the query on `tab_id` (`total: None`
+/// means no search has run yet for the current query — the bar
+/// shows no count). `case_sensitive` / `whole_word` are the
+/// search options. The bar survives a tab switch with its
+/// query, and the results survive too — after a switch the
+/// count goes blank (it belongs to the old tab's document) and
+/// reappears when switching back, its matches still live
+/// worker-side; a navigation commit clears the results, since
+/// the document is new.
+#[derive(Debug, Clone)]
+struct FindBarState {
+    query: String,
+    total: Option<usize>,
+    current: Option<usize>,
+    case_sensitive: bool,
+    whole_word: bool,
+    tab_id: u64,
+}
+
 impl DevToolsPanel {
     /// Open a panel at the persisted height and view (Stage 21):
     /// the slide starts hidden and animates open.
@@ -1165,6 +1187,10 @@ pub struct PlutoBrowser {
     /// substring over URLs + titles, case-insensitive; empty
     /// shows the newest 50 unfiltered.
     history_search: String,
+    /// The open find-in-page bar, if any (Record 140, M10 Rec
+    /// 6): opened by Ctrl+F / the menu's "Find in Page",
+    /// closed by Escape / its × button.
+    find_bar: Option<FindBarState>,
     /// The address-bar load glow's fade (2026-11-30): `Some(elapsed)`
     /// while the full-outline flash + fade runs after a load
     /// completes — 0.0..0.35 s is the flash, 0.35..1.15 s fades to
@@ -1298,6 +1324,24 @@ pub enum Message {
     /// The tabs keep their console lines — reopening shows
     /// what was captured while it was closed.
     CloseDevTools,
+    /// Find-in-page (Record 140, M10 Rec 6): open the find bar
+    /// (Ctrl+F / the menu's "Find in Page") and focus its input.
+    OpenFind,
+    /// Find-in-page: close the bar and clear the search.
+    CloseFind,
+    /// The find bar's input changed: re-search as the user types.
+    FindQueryChanged(String),
+    /// Find-in-page: step to the next match (Enter in the input,
+    /// or Ctrl+G anywhere).
+    FindNext,
+    /// Find-in-page: step to the previous match (Ctrl+Shift+G).
+    FindPrevious,
+    /// Find-in-page: toggle the "Match case" option and re-search
+    /// with the current query.
+    FindToggleCase,
+    /// Find-in-page: toggle the "Whole word" option and re-search
+    /// with the current query.
+    FindToggleWholeWord,
     /// F12 (Stage 21, M9 stage 6): toggle the DevTools panel —
     /// the Guake-style drop-down. The same toggle the hamburger
     /// menu's "DevTools" entry opens; closing is instant (the
@@ -2290,6 +2334,111 @@ impl PlutoBrowser {
             BrowserToRenderer::DevToolsHighlight { node, epoch },
         );
     }
+
+    /// Open the find bar (Record 140, M10 Rec 6): a fresh bar
+    /// for the active tab, input focused. Reopening keeps the
+    /// query and its results. The hamburger menu closes, like
+    /// every other menu action. Returns the focus task for the
+    /// bar's input.
+    fn open_find(&mut self) -> Task<Message> {
+        self.menu_open = false;
+        if self.find_bar.is_none() {
+            let tab_id = self.active().id;
+            self.find_bar = Some(FindBarState {
+                query: String::new(),
+                total: None,
+                current: None,
+                case_sensitive: false,
+                whole_word: false,
+                tab_id,
+            });
+        }
+        Self::focus_text_input("find-input")
+    }
+
+    /// Close the find bar and clear the search (Record 140, M10
+    /// Rec 6): tells the active tab's worker to drop its
+    /// matches (no answer expected), so the highlights leave
+    /// the display list.
+    fn close_find(&mut self) {
+        if self.find_bar.take().is_some() {
+            let (tab_id, epoch) = {
+                let tab = self.active();
+                (tab.id, tab.nav_epoch)
+            };
+            self.send_command_to(tab_id, BrowserToRenderer::FindClear { epoch });
+        }
+    }
+
+    /// Send the find bar's current query to the active tab's
+    /// worker (Record 140, M10 Rec 6): a `FindText` with the
+    /// tab's `nav_epoch` (adopted from `DidCommit` — a stale
+    /// epoch is ignored worker-side). Retargets the bar at the
+    /// active tab, so a search after a tab switch starts fresh
+    /// there. No-op when the bar is closed or the tab has no
+    /// renderer yet. The answer comes back as `FindResults`.
+    fn send_find_text(&mut self) {
+        let Some(bar) = &self.find_bar else {
+            return;
+        };
+        let (query, case_sensitive, whole_word) =
+            (bar.query.clone(), bar.case_sensitive, bar.whole_word);
+        let (tab_id, epoch) = {
+            let tab = self.active();
+            (tab.id, tab.nav_epoch)
+        };
+        if let Some(bar) = &mut self.find_bar {
+            bar.tab_id = tab_id;
+        }
+        self.send_command_to(
+            tab_id,
+            BrowserToRenderer::FindText {
+                query,
+                case_sensitive,
+                whole_word,
+                epoch,
+            },
+        );
+    }
+
+    /// Step the current match (Record 140, M10 Rec 6): a
+    /// `FindNavigate` to the active tab's worker. With no
+    /// search run yet for the current query — or after a tab
+    /// switch, where the bar's results belong to another tab —
+    /// re-search first (Enter on a fresh bar searches, then
+    /// jumps to the first match). No-op when the bar is closed.
+    fn send_find_navigate(&mut self, forward: bool) {
+        let Some(bar) = &self.find_bar else {
+            return;
+        };
+        if bar.total.is_none() || bar.tab_id != self.active().id {
+            self.send_find_text();
+            return;
+        }
+        let (tab_id, epoch) = {
+            let tab = self.active();
+            (tab.id, tab.nav_epoch)
+        };
+        self.send_command_to(
+            tab_id,
+            BrowserToRenderer::FindNavigate { forward, epoch },
+        );
+    }
+
+    /// Clear the find results the bar is showing (Record 140,
+    /// M10 Rec 6): the count goes blank, but the bar stays
+    /// open with its query — the next Enter or keystroke
+    /// re-searches. Used on a navigation commit (the results
+    /// belong to the old document). A tab switch needs no
+    /// clearing: the bar's count is only shown while its
+    /// `tab_id` is the active tab (see `find_bar_row`), and
+    /// switching back shows the old count again.
+    fn clear_find_results(&mut self) {
+        if let Some(bar) = &mut self.find_bar {
+            bar.total = None;
+            bar.current = None;
+        }
+    }
     /// Tell a tab's worker the shell's session-history length and
     /// index (Stage 16 Phase 3, Rec 8 — finisher): the worker's
     /// realm mirrors them, so `history.length` and the `popstate`
@@ -2608,6 +2757,7 @@ impl PlutoBrowser {
                 "Settings" => Message::ShowSettings,
                 "DevTools" => Message::ShowDevTools,
                 "Downloads" => Message::ShowDownloads,
+                "Find in Page" => Message::OpenFind,
                 // `menu_items` is the pinned backend list; a new
                 // entry needs a message here too.
                 _ => unreachable!("menu item {label} has no message"),
@@ -3140,6 +3290,79 @@ impl PlutoBrowser {
             .width(Length::Fixed(TAB_WIDTH))
             .height(Length::Fixed(TAB_BAR_BUTTON))
             .into()
+    }
+
+    /// The find-in-page bar (Record 140, M10 Rec 6): a row
+    /// directly below the nav / bookmarks bar, above the page.
+    /// The input searches as the user types (Enter steps to the
+    /// next match); the count reads "N of M", "No matches", or
+    /// nothing before the first search. "Match case" and "Whole
+    /// word" are text-button toggles in the menu's ✓ idiom (the
+    /// bookmarks-bar checkbox pattern) — this iced pin has no
+    /// proven checkbox widget in the shell. `None` when the bar
+    /// is closed — the row takes no space at all.
+    fn find_bar_row(&self) -> Option<Element<'_, Message>> {
+        let bar = self.find_bar.as_ref()?;
+        // The count belongs to `bar.tab_id`'s document — after a
+        // tab switch it goes blank (the bar keeps its query) until
+        // the new tab is searched; switching back shows the old
+        // tab's count again, its matches still live worker-side.
+        let count = if bar.tab_id == self.active().id {
+            match (bar.total, bar.current) {
+                (Some(0), _) => "No matches".to_string(),
+                (Some(total), Some(current)) => format!("{} of {}", current + 1, total),
+                (Some(total), None) => format!("{total} matches"),
+                (None, _) => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let case_label = if bar.case_sensitive {
+            "Match case ✓"
+        } else {
+            "Match case"
+        };
+        let whole_label = if bar.whole_word {
+            "Whole word ✓"
+        } else {
+            "Whole word"
+        };
+        Some(
+            widget::row([
+                widget::text_input("Find in page", &bar.query)
+                    .id("find-input".into())
+                    .on_input(Message::FindQueryChanged)
+                    .on_submit(|_| Message::FindNext)
+                    .style(small_text_input_style())
+                    .width(Length::Fill)
+                    .into(),
+                widget::text(count).size(12).into(),
+                widget::button::text("Previous")
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::FindPrevious)
+                    .into(),
+                widget::button::text("Next")
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::FindNext)
+                    .into(),
+                widget::button::text(case_label)
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::FindToggleCase)
+                    .into(),
+                widget::button::text(whole_label)
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::FindToggleWholeWord)
+                    .into(),
+                widget::button::text("×")
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::CloseFind)
+                    .into(),
+            ])
+            .spacing(8)
+            .padding(8)
+            .align_y(Alignment::Center)
+            .into(),
+        )
     }
 
     /// The frozen tab's cover (record 110): when the ACTIVE tab
@@ -5737,12 +5960,14 @@ fn selected_network_record(
 /// (settings-as-a-tab-page, 2026-11-29), DevTools opens the console panel (Stage
 /// 17, M9 stages 1–2). Downloads opens the downloads list
 /// (Record 138, M9 Rec 4 — prompt + sink + list landed
-/// together, so the menu item is no longer forbidden).
+/// together, so the menu item is no longer forbidden). Find in
+/// Page opens the find bar (Record 140, M10 Rec 6 — Ctrl+F
+/// without the menu).
 /// Bookmarks used to open the bookmark list panel here; the
 /// entry was removed 2026-11-28 (Joel) and the panel with it —
 /// bookmarks live on the bookmarks bar and in the add/edit
 /// dialog. Nothing else from the reference screenshot qualifies
-/// (no zoom / find / sync / profiles / passwords / extensions /
+/// (no zoom / sync / profiles / passwords / extensions /
 /// print / save-page / translate backend, and Porn Mode is M12,
 /// not built), so none of it is listed. No shortcuts are shown
 /// next to the items: none of the screenshot's shortcuts are
@@ -5755,6 +5980,7 @@ pub fn menu_items() -> &'static [&'static str] {
         "Settings",
         "DevTools",
         "Downloads",
+        "Find in Page",
     ]
 }
 
@@ -6574,6 +6800,7 @@ impl Application for PlutoBrowser {
             menu_open: false,
             panel: None,
             history_search: String::new(),
+            find_bar: None,
             // Address-bar glow (2026-11-30): no fade running at
             // startup — the glow only appears once a load does.
             address_glow_fade: None,
@@ -7015,6 +7242,12 @@ impl Application for PlutoBrowser {
                         // dialog. Downloads already streaming are
                         // untouched — they finish in the background.
                         self.cancel_tab_downloads(tab_id);
+                        // Record 140 (M10 Rec 6): a commit is a
+                        // new document — the old page's find
+                        // results are stale. The bar stays open
+                        // with its query; the count goes blank
+                        // until the user searches again.
+                        self.clear_find_results();
                         // Stage 13 Rec 12c: the crash page commits
                         // like any page, but it must not touch the
                         // URL, title, or history — the address bar
@@ -7509,6 +7742,31 @@ impl Application for PlutoBrowser {
                             self.download_dialog = Some(DownloadDialog::new(
                                 key, tab_id, download_id, prompt, &url,
                             ));
+                        }
+                    }
+                    RendererToBrowser::FindResults {
+                        epoch,
+                        total,
+                        current,
+                    } => {
+                        // Record 140 (M10 Rec 6): the worker's
+                        // answer to a `FindText` / `FindNavigate`
+                        // — the count the bar shows. A stale
+                        // answer (an epoch older than the tab's
+                        // current navigation) is dropped: the bar
+                        // keeps whatever it had (the new document
+                        // cleared it at commit). Results from a
+                        // background tab are dropped too — the bar
+                        // follows the active tab, and a background
+                        // answer must never overwrite the active
+                        // tab's count.
+                        if epoch < self.tabs[tab_index].nav_epoch || !is_active {
+                            return Task::none();
+                        }
+                        if let Some(bar) = &mut self.find_bar {
+                            bar.total = Some(total);
+                            bar.current = current;
+                            bar.tab_id = tab_id;
                         }
                     }
                     RendererToBrowser::DownloadChunk { download_id, bytes } => {
@@ -8490,6 +8748,18 @@ impl Application for PlutoBrowser {
                         _ => {}
                     }
                 }
+                // Record 140 (M10 Rec 6): Escape closes the find
+                // bar when it is open — on press only, never
+                // forwarded to the page. With no bar open,
+                // Escape falls through to the page exactly as
+                // before (unlike the DevTools panel, where
+                // Escape does nothing by Joel's call — the find
+                // bar is a transient overlay, so Escape dismisses
+                // it, the Firefox idiom).
+                if pressed && !repeat && key == "Escape" && self.find_bar.is_some() {
+                    self.close_find();
+                    return Task::none();
+                }
                 // Stage 11 Rec 4: tab shortcuts, intercepted here
                 // — never forwarded to the page. Ctrl+T opens a
                 // tab, Ctrl+W closes the active tab, Ctrl+Tab
@@ -8514,8 +8784,33 @@ impl Application for PlutoBrowser {
                             // Record 110: freeze / unfreeze the
                             // active tab. Shift is required, so a
                             // plain Ctrl+F (find-in-page, M10 Rec
-                            // 6 — not built yet) stays free.
+                            // 6) stays free for the find bar.
                             self.toggle_freeze_tab();
+                            return Task::none();
+                        }
+                        "f" | "F" => {
+                            // Record 140 (M10 Rec 6): plain
+                            // Ctrl+F opens the find bar (and
+                            // focuses its input) — never forwarded
+                            // to the page.
+                            return self.open_find();
+                        }
+                        "g" | "G" => {
+                            // Record 140 (M10 Rec 6): Ctrl+G steps
+                            // to the next match, Ctrl+Shift+G to
+                            // the previous one — the Firefox idiom
+                            // for stepping without touching the
+                            // input. With no bar open, either opens
+                            // the bar first (then Enter / Ctrl+G
+                            // searches).
+                            if self.find_bar.is_none() {
+                                return self.open_find();
+                            }
+                            if modifiers.shift {
+                                self.send_find_navigate(false);
+                            } else {
+                                self.send_find_navigate(true);
+                            }
                             return Task::none();
                         }
                         "Tab" => {
@@ -9098,6 +9393,62 @@ impl Application for PlutoBrowser {
                 // root and re-expands from the cache. Stage 21:
                 // closing is instant — see `close_devtools`.
                 self.close_devtools();
+            }
+            Message::OpenFind => {
+                // Record 140 (M10 Rec 6): Ctrl+F / the menu's
+                // "Find in Page" — open the bar and focus its
+                // input.
+                return self.open_find();
+            }
+            Message::CloseFind => {
+                // Record 140 (M10 Rec 6): Escape / the bar's ×
+                // button — close the bar and clear the search.
+                self.close_find();
+            }
+            Message::FindQueryChanged(query) => {
+                // Record 140 (M10 Rec 6): typing re-searches as
+                // the user types — the worker answers with
+                // `FindResults` and the bar shows the new count.
+                // The results belong to the active tab: a query
+                // typed after a tab switch starts a fresh search
+                // there.
+                if let Some(bar) = &mut self.find_bar {
+                    bar.query = query;
+                    bar.total = None;
+                    bar.current = None;
+                }
+                self.send_find_text();
+            }
+            Message::FindNext => {
+                // Record 140 (M10 Rec 6): Enter in the input /
+                // Ctrl+G — step to the next match (or search
+                // first, when no search has run yet).
+                self.send_find_navigate(true);
+            }
+            Message::FindPrevious => {
+                // Record 140 (M10 Rec 6): Ctrl+Shift+G — step
+                // to the previous match.
+                self.send_find_navigate(false);
+            }
+            Message::FindToggleCase => {
+                // Record 140 (M10 Rec 6): flip "Match case" and
+                // re-search with the current query.
+                if let Some(bar) = &mut self.find_bar {
+                    bar.case_sensitive = !bar.case_sensitive;
+                    bar.total = None;
+                    bar.current = None;
+                }
+                self.send_find_text();
+            }
+            Message::FindToggleWholeWord => {
+                // Record 140 (M10 Rec 6): flip "Whole word" and
+                // re-search with the current query.
+                if let Some(bar) = &mut self.find_bar {
+                    bar.whole_word = !bar.whole_word;
+                    bar.total = None;
+                    bar.current = None;
+                }
+                self.send_find_text();
             }
             Message::ToggleDevTools => {
                 // Stage 21 (M9 stage 6): F12's path — see
@@ -9775,6 +10126,13 @@ impl Application for PlutoBrowser {
             children.push(self.list_panel(panel));
             children.push(widget::divider::horizontal::default().into());
         }
+        // Record 140 (M10 Rec 6): the find-in-page bar, when
+        // open — between the panel/bookmarks rows and the page.
+        // Closed, it takes no space at all.
+        if let Some(row) = self.find_bar_row() {
+            children.push(row);
+            children.push(widget::divider::horizontal::default().into());
+        }
         // Record 110: the frozen tab's fill rides over the page
         // area (a no-op when the active tab is not freezing).
         children.push(self.frozen_overlay(content));
@@ -10174,7 +10532,9 @@ mod tests {
         // multi-tab shell), so it is listed, not excluded.
         // Record 138 (M10 Rec 4): Downloads has a backend now
         // (prompt + streaming sink + list landed together), so
-        // it is listed, not excluded.
+        // it is listed, not excluded. Record 140 (M10 Rec 6):
+        // Find in Page has a backend now (the find bar +
+        // renderer search), so it is listed, not excluded.
         assert_eq!(
             menu_items(),
             &[
@@ -10183,7 +10543,8 @@ mod tests {
                 "New Window",
                 "Settings",
                 "DevTools",
-                "Downloads"
+                "Downloads",
+                "Find in Page"
             ]
         );
         for forbidden in [
@@ -10195,7 +10556,6 @@ mod tests {
             "Extensions and Themes",
             "Print",
             "Save Page As",
-            "Find in Page",
             "Translate Page",
             "Zoom",
         ] {
@@ -10555,6 +10915,316 @@ mod tests {
             loaded[0].title.as_deref(),
             Some("Rust (programming language) - Wikipedia")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // Record 140 (M10 Rec 6): the find bar through the shell —
+    // open, type (searches as you type, the worker is asked
+    // over the fake channel), results land the count, Enter
+    // steps forward, Ctrl+Shift+G steps back, Escape closes the
+    // bar and clears the search worker-side. The fake worker
+    // channel (`renderer_tx`) proves the shell's sends, not just
+    // its state.
+    #[test]
+    fn record140_find_bar_search_steps_and_closes() {
+        let (dir, home, mut app) = test_shell("find-bar-flow");
+        let tab_id = app.active().id;
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        // The bar starts closed and takes no space.
+        assert!(app.find_bar.is_none());
+        assert!(app.find_bar_row().is_none());
+        let _ = app.update(Message::OpenFind);
+        assert!(app.find_bar.is_some());
+        assert_eq!(app.find_bar.as_ref().unwrap().query, "");
+        assert!(app.find_bar_row().is_some());
+        // Typing searches at once.
+        let _ = app.update(Message::FindQueryChanged("domain".to_string()));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrowserToRenderer::FindText {
+                query: "domain".to_string(),
+                case_sensitive: false,
+                whole_word: false,
+                epoch: 0,
+            }
+        );
+        // The worker's answer lands the count.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::FindResults {
+                epoch: 0,
+                total: 3,
+                current: Some(0),
+            },
+        ));
+        let bar = app.find_bar.as_ref().unwrap();
+        assert_eq!(bar.total, Some(3));
+        assert_eq!(bar.current, Some(0));
+        // Enter steps to the next match.
+        let _ = app.update(Message::FindNext);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrowserToRenderer::FindNavigate {
+                forward: true,
+                epoch: 0
+            }
+        );
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::FindResults {
+                epoch: 0,
+                total: 3,
+                current: Some(1),
+            },
+        ));
+        assert_eq!(app.find_bar.as_ref().unwrap().current, Some(1));
+        // Ctrl+Shift+G steps back.
+        let _ = app.update(Message::KeyEvent {
+            key: "g".to_string(),
+            code: "KeyG".to_string(),
+            pressed: true,
+            repeat: false,
+            modifiers: pluto_ipc::Modifiers {
+                shift: true,
+                ctrl: true,
+                alt: false,
+                meta: false,
+            },
+        });
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrowserToRenderer::FindNavigate {
+                forward: false,
+                epoch: 0
+            }
+        );
+        // Escape closes the bar and clears the search.
+        let _ = app.update(Message::KeyEvent {
+            key: "Escape".to_string(),
+            code: "Escape".to_string(),
+            pressed: true,
+            repeat: false,
+            modifiers: pluto_ipc::Modifiers::default(),
+        });
+        assert!(app.find_bar.is_none());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrowserToRenderer::FindClear { epoch: 0 }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // Record 140 (M10 Rec 6): no match shows as total 0; a
+    // stale answer (older epoch) and a commit clear the count
+    // without closing the bar; the option toggles re-search with
+    // the new option.
+    #[test]
+    fn record140_find_no_match_stale_results_and_commit_clear() {
+        let (dir, home, mut app) = test_shell("find-no-match");
+        let tab_id = app.active().id;
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let commit = |url: &str, epoch: u64| {
+            Message::RendererEvent(
+                tab_id,
+                RendererToBrowser::DidCommit {
+                    url: url.to_string(),
+                    status: format!("Loaded {url}"),
+                    replace: false,
+                    epoch,
+                    meta_refresh: None,
+                },
+            )
+        };
+        let _ = app.update(commit("https://example.com/", 1));
+        // The commit also syncs the session history to the
+        // worker — drain it so the channel shows the find sends.
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrowserToRenderer::HistorySync {
+                length: 1,
+                index: 0
+            }
+        );
+        let _ = app.update(Message::OpenFind);
+        let _ = app.update(Message::FindQueryChanged("zzz".to_string()));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrowserToRenderer::FindText {
+                query: "zzz".to_string(),
+                case_sensitive: false,
+                whole_word: false,
+                epoch: 1,
+            }
+        );
+        // A stale answer (epoch 0 < the tab's 1) is dropped.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::FindResults {
+                epoch: 0,
+                total: 9,
+                current: Some(0),
+            },
+        ));
+        assert_eq!(app.find_bar.as_ref().unwrap().total, None);
+        // The fresh answer lands: no match.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::FindResults {
+                epoch: 1,
+                total: 0,
+                current: None,
+            },
+        ));
+        let bar = app.find_bar.as_ref().unwrap();
+        assert_eq!(bar.total, Some(0));
+        assert_eq!(bar.current, None);
+        // A commit clears the count but keeps the bar + query.
+        let _ = app.update(commit("https://example.org/", 2));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrowserToRenderer::HistorySync {
+                length: 2,
+                index: 1
+            }
+        );
+        let bar = app.find_bar.as_ref().unwrap();
+        assert_eq!(bar.query, "zzz");
+        assert_eq!(bar.total, None);
+        assert_eq!(bar.current, None);
+        // The option toggles re-search with the new option.
+        let _ = app.update(Message::FindToggleCase);
+        assert!(app.find_bar.as_ref().unwrap().case_sensitive);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrowserToRenderer::FindText {
+                query: "zzz".to_string(),
+                case_sensitive: true,
+                whole_word: false,
+                epoch: 2,
+            }
+        );
+        let _ = app.update(Message::FindToggleWholeWord);
+        assert!(app.find_bar.as_ref().unwrap().whole_word);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrowserToRenderer::FindText {
+                query: "zzz".to_string(),
+                case_sensitive: true,
+                whole_word: true,
+                epoch: 2,
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // Record 140 (M10 Rec 6): Ctrl+F opens the bar; the bar
+    // follows the active tab — after a switch its results are
+    // kept (not cleared) but the next step re-searches on the
+    // new tab, and a background tab's answer is dropped.
+    #[test]
+    fn record140_find_ctrl_f_opens_and_results_follow_active_tab() {
+        let (dir, home, mut app) = test_shell("find-tab-follow");
+        let tab1_id = app.active().id;
+        let (tx1, mut rx1) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx1);
+        // Ctrl+F opens the bar.
+        let _ = app.update(Message::KeyEvent {
+            key: "f".to_string(),
+            code: "KeyF".to_string(),
+            pressed: true,
+            repeat: false,
+            modifiers: pluto_ipc::Modifiers {
+                shift: false,
+                ctrl: true,
+                alt: false,
+                meta: false,
+            },
+        });
+        assert!(app.find_bar.is_some());
+        let _ = app.update(Message::FindQueryChanged("domain".to_string()));
+        assert_eq!(
+            rx1.try_recv().unwrap(),
+            BrowserToRenderer::FindText {
+                query: "domain".to_string(),
+                case_sensitive: false,
+                whole_word: false,
+                epoch: 0,
+            }
+        );
+        let _ = app.update(Message::RendererEvent(
+            tab1_id,
+            RendererToBrowser::FindResults {
+                epoch: 0,
+                total: 2,
+                current: Some(0),
+            },
+        ));
+        assert_eq!(app.find_bar.as_ref().unwrap().total, Some(2));
+        // A new tab becomes active with its own worker channel;
+        // the bar stays open with its query and its old results
+        // are kept — but the next step re-searches here, it does
+        // not navigate the old tab's matches.
+        app.new_tab("https://example.org".to_string());
+        let tab2_id = app.active().id;
+        assert_ne!(tab2_id, tab1_id);
+        let (tx2, mut rx2) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx2);
+        let bar = app.find_bar.as_ref().unwrap();
+        assert_eq!(bar.query, "domain");
+        assert_eq!(bar.total, Some(2));
+        assert_eq!(bar.tab_id, tab1_id);
+        let _ = app.update(Message::FindNext);
+        assert_eq!(
+            rx2.try_recv().unwrap(),
+            BrowserToRenderer::FindText {
+                query: "domain".to_string(),
+                case_sensitive: false,
+                whole_word: false,
+                epoch: 0,
+            }
+        );
+        let _ = app.update(Message::RendererEvent(
+            tab2_id,
+            RendererToBrowser::FindResults {
+                epoch: 0,
+                total: 1,
+                current: Some(0),
+            },
+        ));
+        let bar = app.find_bar.as_ref().unwrap();
+        assert_eq!(bar.total, Some(1));
+        assert_eq!(bar.tab_id, tab2_id);
+        // Switching back: a background tab's answer is dropped.
+        app.select_tab(0);
+        let _ = app.update(Message::RendererEvent(
+            tab2_id,
+            RendererToBrowser::FindResults {
+                epoch: 0,
+                total: 7,
+                current: Some(3),
+            },
+        ));
+        let bar = app.find_bar.as_ref().unwrap();
+        assert_eq!(bar.total, Some(1));
+        assert_eq!(bar.tab_id, tab2_id);
+        // The active tab's answer lands and retargets the bar.
+        let _ = app.update(Message::RendererEvent(
+            tab1_id,
+            RendererToBrowser::FindResults {
+                epoch: 0,
+                total: 2,
+                current: Some(1),
+            },
+        ));
+        let bar = app.find_bar.as_ref().unwrap();
+        assert_eq!(bar.total, Some(2));
+        assert_eq!(bar.current, Some(1));
+        assert_eq!(bar.tab_id, tab1_id);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -14276,7 +14946,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.7"));
+        assert!(response.output.contains("pluto 0.10.8"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -14671,15 +15341,13 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.7"));
-        // The IPC protocol version (Record 138 bumped it 25 ->
-        // 26: the download handshake — `RendererToBrowser`
-        // gains `DownloadOffered` / `DownloadChunk` /
-        // `DownloadStreamEnd` / `DownloadGone` and
-        // `BrowserToRenderer` gains `DownloadAccepted` /
-        // `DownloadCancelled`, all appended last so existing
-        // postcard discriminants never move).
-        assert!(version.output.contains("26"));
+        assert!(version.output.contains("0.10.8"));
+        // The IPC protocol version (Record 140 bumped it 26 ->
+        // 27: the find-in-page handshake — `BrowserToRenderer`
+        // gains `FindText` / `FindNavigate` / `FindClear` and
+        // `RendererToBrowser` gains `FindResults`, all appended
+        // last so existing postcard discriminants never move).
+        assert!(version.output.contains("27"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -14716,7 +15384,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.7"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.8"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app
