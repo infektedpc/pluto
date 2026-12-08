@@ -726,6 +726,60 @@ struct FolderDialog {
     name: String,
 }
 
+/// The download prompt dialog's draft state (Record 138, M10
+/// Rec 4): opened when a worker offers a download, closed on
+/// Save / Save As / Cancel. Nothing is written until Save —
+/// the prompt is the gate, and there is no silent auto-save:
+/// the default is prompt always. The filename is editable
+/// (Save As picks a location instead); for an ELF / script /
+/// archive payload the dialog shows the "Keep" warning and the
+/// Save button IS the explicit keep (its label says so), so
+/// the download cannot complete without the user keeping it.
+#[derive(Debug, Clone)]
+struct DownloadDialog {
+    /// `(tab id, worker download id)` — the manager key, and
+    /// the id the accept/cancel answers carry back to the
+    /// worker.
+    key: crate::downloads::DownloadKey,
+    /// The tab that offered the download.
+    tab_id: u64,
+    /// The worker's download id (echoed in the IPC answers).
+    download_id: u64,
+    /// The prompt the worker sent (filename + origin + size +
+    /// the "Keep" flag).
+    prompt: crate::downloads::DownloadPrompt,
+    /// The URL the response came from (shown in the dialog).
+    url: String,
+    /// The editable filename, prefilled with the prompt's —
+    /// sanitised again on save, so an edited name cannot
+    /// smuggle in a path.
+    filename: String,
+    /// The last save failure, shown in the dialog.
+    error: Option<String>,
+}
+
+impl DownloadDialog {
+    /// Open the dialog for an offered download: prefill the
+    /// filename with the prompt's (sanitised) name.
+    fn new(
+        key: crate::downloads::DownloadKey,
+        tab_id: u64,
+        download_id: u64,
+        prompt: crate::downloads::DownloadPrompt,
+        url: &str,
+    ) -> Self {
+        DownloadDialog {
+            key,
+            tab_id,
+            download_id,
+            filename: prompt.filename.clone(),
+            prompt,
+            url: url.to_string(),
+            error: None,
+        }
+    }
+}
+
 /// The Settings page's draft state (settings round,
 /// 2026-11-28; moved from the dialog onto the settings tab,
 /// settings-as-a-tab-page 2026-11-29): only the homepage is a
@@ -985,6 +1039,16 @@ pub struct PlutoBrowser {
     /// The open bookmark dialog, if any (follow-up UI work,
     /// 2026-11-27): the star opens this instead of toggling.
     bookmark_dialog: Option<BookmarkDialog>,
+    /// The shell's download manager (Record 138, M10 Rec 4):
+    /// every offered / streaming / saved / cancelled / failed
+    /// download, with the temp-file sinks the bytes stream
+    /// through. The worker never writes a file; the shell
+    /// writes here.
+    downloads: crate::downloads::DownloadManager,
+    /// The open download prompt dialog, if any (Record 138):
+    /// a worker offered a download and the user has not
+    /// answered yet. Nothing is written until Save.
+    download_dialog: Option<DownloadDialog>,
     /// Whether the bookmarks bar is shown (bookmarks round,
     /// 2026-11-28): toggled by the hamburger menu's "Bookmarks
     /// bar" checkbox, persisted in `preferences.json`.
@@ -1350,6 +1414,37 @@ pub enum Message {
     ShowHistory,
     /// Close the open list panel.
     ClosePanel,
+    /// Menu: open the Downloads list panel (Record 138, M10
+    /// Rec 4): the shell's download manager records, with
+    /// filename + size + state + progress and an open-folder
+    /// action for completed downloads.
+    ShowDownloads,
+    /// The download prompt's filename field changed.
+    DownloadDialogFilenameChanged(String),
+    /// The download prompt's Save button: save into the
+    /// default download folder under the dialog's filename.
+    /// For a payload that needs a "Keep" this IS the explicit
+    /// keep (the button label says so when it applies).
+    DownloadSave,
+    /// The download prompt's "Save As…" button: open the file
+    /// picker for a location, then save there.
+    DownloadSaveAs,
+    /// The Save As file picker returned: `None` means the user
+    /// cancelled (the dialog stays open); `Some(path)` is the
+    /// chosen destination.
+    DownloadSaveAsPicked(Option<std::path::PathBuf>),
+    /// The download prompt's Cancel button: abandon the
+    /// download (nothing was written) and close the dialog.
+    DownloadCancel,
+    /// A queued download's "Review" button in the Downloads
+    /// panel: reopen the prompt for it.
+    DownloadReview(crate::downloads::DownloadKey),
+    /// A Downloads-panel Cancel button: cancel an in-progress
+    /// (or queued) download — the temp file is removed.
+    DownloadPanelCancel(crate::downloads::DownloadKey),
+    /// A Downloads-panel "Open folder" button: open the folder
+    /// holding a completed download in the file manager.
+    DownloadPanelOpenFolder(crate::downloads::DownloadKey),
     /// Navigate to a URL picked from a list panel (a bookmark or
     /// a history entry — already a committed URL).
     NavigateTo(String),
@@ -2034,6 +2129,85 @@ impl PlutoBrowser {
             }
     }
 
+    /// Cancel a tab's still-queued (unanswered) downloads and
+    /// close its prompt dialog, if open (Record 138, M10 Rec 4):
+    /// the tab navigated on — committed or failed — so the worker
+    /// already dropped the offered body and the prompt can never
+    /// be answered. Downloads already streaming are untouched:
+    /// they finish in the background, and their rows stay live
+    /// in the Downloads panel.
+    fn cancel_tab_downloads(&mut self, tab_id: u64) {
+        let queued: Vec<crate::downloads::DownloadKey> = self
+            .downloads
+            .records()
+            .iter()
+            .filter(|record| {
+                record.key.0 == tab_id
+                    && record.state == crate::downloads::DownloadState::Queued
+            })
+            .map(|record| record.key)
+            .collect();
+        for key in queued {
+            self.downloads.cancel(key);
+        }
+        if self
+            .download_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.tab_id == tab_id)
+        {
+            self.download_dialog = None;
+        }
+    }
+
+    /// Save an offered download (Record 138, M10 Rec 4): start
+    /// the manager's sink in `dest_dir` under `filename`, then
+    /// tell the worker to stream — or, when a complete `.part`
+    /// already finalised the file at once, tell the worker to
+    /// drop its body instead. `kept` is the user's explicit
+    /// "Keep": Save IS the keep for a payload that needs one
+    /// (the button label says so), so it is always true here.
+    /// On failure the dialog reopens with the error — the offer
+    /// stays queued, so the user can retry or cancel.
+    fn save_download(
+        &mut self,
+        dialog: DownloadDialog,
+        dest_dir: std::path::PathBuf,
+        filename: String,
+    ) {
+        let key = dialog.key;
+        match self.downloads.begin(key, &dest_dir, &filename, true) {
+            Ok(crate::downloads::BeginOutcome::Started) => {
+                self.send_command_to(
+                    dialog.tab_id,
+                    BrowserToRenderer::DownloadAccepted {
+                        download_id: dialog.download_id,
+                    },
+                );
+                if let Some(tab) = self.tab_mut(dialog.tab_id) {
+                    tab.status = format!("Downloading {filename}…");
+                }
+            }
+            Ok(crate::downloads::BeginOutcome::CompletedImmediately(dest)) => {
+                // A complete `.part` already held the whole file —
+                // no streaming needed; the worker drops its body.
+                self.send_command_to(
+                    dialog.tab_id,
+                    BrowserToRenderer::DownloadCancelled {
+                        download_id: dialog.download_id,
+                    },
+                );
+                if let Some(tab) = self.tab_mut(dialog.tab_id) {
+                    tab.status = format!("Downloaded {filename} to {}", dest.display());
+                }
+            }
+            Err(e) => {
+                let mut dialog = dialog;
+                dialog.error = Some(format!("Could not save: {e}"));
+                self.download_dialog = Some(dialog);
+            }
+        }
+    }
+
     /// Clear the inspector's per-tab state (Stage 18, M9 stage
     /// 3): tree cache, expanded set, selection, details, gone
     /// flag. The epoch is NOT cleared — it is the latest known
@@ -2395,6 +2569,7 @@ impl PlutoBrowser {
                 "New Window" => Message::NewWindow,
                 "Settings" => Message::ShowSettings,
                 "DevTools" => Message::ShowDevTools,
+                "Downloads" => Message::ShowDownloads,
                 // `menu_items` is the pinned backend list; a new
                 // entry needs a message here too.
                 _ => unreachable!("menu item {label} has no message"),
@@ -3222,6 +3397,91 @@ impl PlutoBrowser {
                 .into(),
         );
         children.push(widget::row(buttons).spacing(8).into());
+        let panel = widget::column(children).spacing(8).padding(12);
+        let boxed = widget::container(panel)
+            .width(Length::Fixed(BOOKMARK_DIALOG_WIDTH))
+            .style(panel_container_style);
+        widget::container(boxed)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// The download prompt dialog (Record 138, M10 Rec 4): the
+    /// shell's rendering of a `DownloadPrompt` — filename (editable),
+    /// origin, size, the "Keep" warning for ELF / script / archive
+    /// payloads, and Save / Save As… / Cancel. The filename input
+    /// submits to Save, like the bookmark dialog's fields. The Save
+    /// button IS the explicit keep when one is needed (its label
+    /// says so); Save As… opens the file picker for a location.
+    /// Nothing is written until one of the two save buttons lands.
+    fn download_dialog_overlay<'a>(
+        &'a self,
+        dialog: &'a DownloadDialog,
+    ) -> Element<'a, Message> {
+        let size_text = match dialog.prompt.size {
+            Some(size) => format!("{size} bytes"),
+            None => "unknown size".to_string(),
+        };
+        let filename_input = widget::text_input("Filename", &dialog.filename)
+            .id("download-dialog-filename".into())
+            .on_input(Message::DownloadDialogFilenameChanged)
+            .on_submit(|_| Message::DownloadSave)
+            .style(small_text_input_style())
+            .width(Length::Fill);
+        let mut children: Vec<Element<'_, Message>> = vec![
+            widget::text("Download file").size(16).into(),
+            widget::text("Filename").size(12).into(),
+            filename_input.into(),
+            widget::text(format!("From {} — {}", dialog.prompt.origin, dialog.url))
+                .size(12)
+                .into(),
+            widget::text(format!("Size: {size_text}")).size(12).into(),
+        ];
+        if dialog.prompt.needs_keep_confirmation {
+            children.push(
+                widget::text(format!(
+                    "This file can harm your computer (executable, script, or archive). Only keep it if you trust {}.",
+                    dialog.prompt.origin
+                ))
+                .size(12)
+                .into(),
+            );
+        }
+        if let Some(error) = &dialog.error {
+            children.push(widget::text(error.clone()).size(12).into());
+        }
+        let save_label = if dialog.prompt.needs_keep_confirmation {
+            "Keep and save"
+        } else {
+            "Save"
+        };
+        let save_as_label = if dialog.prompt.needs_keep_confirmation {
+            "Keep and save as…"
+        } else {
+            "Save as…"
+        };
+        children.push(
+            widget::row([
+                cosmic::iced::widget::space().width(Length::Fill).into(),
+                widget::button::text("Cancel")
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::DownloadCancel)
+                    .into(),
+                widget::button::text(save_as_label)
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::DownloadSaveAs)
+                    .into(),
+                widget::button::text(save_label)
+                    .class(small_button_style(SmallButtonBase::Suggested, false))
+                    .on_press(Message::DownloadSave)
+                    .into(),
+            ])
+            .spacing(8)
+            .into(),
+        );
         let panel = widget::column(children).spacing(8).padding(12);
         let boxed = widget::container(panel)
             .width(Length::Fixed(BOOKMARK_DIALOG_WIDTH))
@@ -4142,6 +4402,7 @@ impl PlutoBrowser {
     fn list_panel(&self, panel: Panel) -> Element<'_, Message> {
         let title = match panel {
             Panel::History => "History",
+            Panel::Downloads => "Downloads",
         };
         let mut children: Vec<Element<'_, Message>> = vec![
             widget::row([
@@ -4174,6 +4435,35 @@ impl PlutoBrowser {
                     );
                 }
             }
+            Panel::Downloads => {
+                // Record 138 (M10 Rec 4): the manager's records,
+                // newest first — filename, size, state, progress,
+                // and the actions each state offers (Review /
+                // Cancel while waiting or streaming, Open folder
+                // once saved). An empty list says so instead of
+                // showing a blank panel.
+                let records = self.downloads.records();
+                if records.is_empty() {
+                    children.push(
+                        widget::text("No downloads yet — files you save will appear here.")
+                            .into(),
+                    );
+                }
+                for record in records.iter().rev() {
+                    let state_text = download_record_state_text(record);
+                    children.push(
+                        widget::row([
+                            widget::text(format!("{} — {state_text}", record.filename))
+                                .size(12)
+                                .into(),
+                            download_record_action(record),
+                        ])
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    );
+                }
+            }
         }
         widget::container(widget::column(children).spacing(4).padding(8))
             .width(Length::Fill)
@@ -4182,10 +4472,72 @@ impl PlutoBrowser {
     }
 }
 
+/// One Downloads-panel row's state text (Record 138, M10 Rec
+/// 4): size + state + progress, so the row reads without a
+/// second line — `report.pdf — Downloading 512 / 1024 bytes`,
+/// `tool.zip — Waiting for your answer`, `f.bin — Saved`,
+/// `x.exe — Failed: size mismatch`.
+fn download_record_state_text(record: &crate::downloads::DownloadRecord) -> String {
+    use crate::downloads::DownloadState;
+    match record.state {
+        DownloadState::Queued => "Waiting for your answer".to_string(),
+        DownloadState::Downloading => match record.expected_size {
+            Some(total) => format!("Downloading {} / {total} bytes", record.received),
+            None => format!("Downloading {} bytes", record.received),
+        },
+        DownloadState::Completed => match record.expected_size {
+            Some(total) => format!("Saved — {total} bytes"),
+            None => format!("Saved — {} bytes", record.received),
+        },
+        DownloadState::Cancelled => "Cancelled".to_string(),
+        DownloadState::Failed => match &record.error {
+            Some(error) => format!("Failed: {error}"),
+            None => "Failed".to_string(),
+        },
+    }
+}
+
+/// One Downloads-panel row's action button (Record 138, M10
+/// Rec 4): Review / Cancel while the download is waiting or
+/// streaming, Open folder once it saved, nothing once it is
+/// over (a cancelled / failed row is just a record).
+fn download_record_action(record: &crate::downloads::DownloadRecord) -> Element<'_, Message> {
+    use crate::downloads::DownloadState;
+    match record.state {
+        DownloadState::Queued => widget::row([
+            widget::button::text("Review")
+                .class(small_button_style(SmallButtonBase::Text, false))
+                .on_press(Message::DownloadReview(record.key))
+                .into(),
+            widget::button::text("Cancel")
+                .class(small_button_style(SmallButtonBase::Text, false))
+                .on_press(Message::DownloadPanelCancel(record.key))
+                .into(),
+        ])
+        .spacing(4)
+        .into(),
+        DownloadState::Downloading => widget::button::text("Cancel")
+            .class(small_button_style(SmallButtonBase::Text, false))
+            .on_press(Message::DownloadPanelCancel(record.key))
+            .into(),
+        DownloadState::Completed => widget::button::text("Open folder")
+            .class(small_button_style(SmallButtonBase::Text, false))
+            .on_press(Message::DownloadPanelOpenFolder(record.key))
+            .into(),
+        DownloadState::Cancelled | DownloadState::Failed => {
+            widget::text("").size(12).into()
+        }
+    }
+}
+
 /// Which list panel the hamburger menu opened, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     History,
+    /// The Downloads list (Record 138, M10 Rec 4): the
+    /// manager's records — filename, size, state, progress,
+    /// open-in-folder for completed downloads.
+    Downloads,
 }
 
 /// Most history entries the History panel shows (most recent
@@ -4370,9 +4722,18 @@ async fn pick_favicon_file() -> Option<Result<(Vec<u8>, pluto_paint::DecodedImag
     }
 }
 
-/// The bookmarks bar's entries, in store order (follow-up UI
-/// work, 2026-11-27): a bookmark chip or a folder chip per
-/// entry. The bar reads the store, never a hardcoded list.
+/// The Save As file picker (Record 138, M10 Rec 4): the OS
+/// save dialog, prefilled with the prompt's filename, in the
+/// default download folder. `None` means the user cancelled
+/// (the prompt dialog stays open).
+async fn pick_download_path(filename: &str) -> Option<std::path::PathBuf> {
+    let dest_dir = crate::downloads::DownloadManager::default_download_dir();
+    let mut dialog = rfd::AsyncFileDialog::new().set_file_name(filename);
+    if let Some(dir) = dest_dir {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file().await.map(|picked| picked.path().to_path_buf())
+}
 pub fn bookmarks_bar_entries(store: &BookmarkStore) -> Vec<BarEntry> {
     store
         .entries()
@@ -5308,17 +5669,27 @@ fn selected_network_record(
 /// in this window (Stage 11 Rec 4), New Window spawns a second
 /// Pluto process, Settings opens the Settings page in a tab
 /// (settings-as-a-tab-page, 2026-11-29), DevTools opens the console panel (Stage
-/// 17, M9 stages 1–2). Bookmarks used to open the bookmark list
-/// panel here; the entry was removed 2026-11-28 (Joel) and the
-/// panel with it — bookmarks live on the bookmarks bar and in
-/// the add/edit dialog. Nothing else from the reference
-/// screenshot qualifies (no download-prompt UI, no zoom / find /
-/// sync / profiles / passwords / extensions / print / save-page /
-/// translate backend, and Porn Mode is M12, not built), so none
-/// of it is listed. No shortcuts are shown next to the items:
-/// none of the screenshot's shortcuts are wired.
+/// 17, M9 stages 1–2). Downloads opens the downloads list
+/// (Record 138, M9 Rec 4 — prompt + sink + list landed
+/// together, so the menu item is no longer forbidden).
+/// Bookmarks used to open the bookmark list panel here; the
+/// entry was removed 2026-11-28 (Joel) and the panel with it —
+/// bookmarks live on the bookmarks bar and in the add/edit
+/// dialog. Nothing else from the reference screenshot qualifies
+/// (no zoom / find / sync / profiles / passwords / extensions /
+/// print / save-page / translate backend, and Porn Mode is M12,
+/// not built), so none of it is listed. No shortcuts are shown
+/// next to the items: none of the screenshot's shortcuts are
+/// wired.
 pub fn menu_items() -> &'static [&'static str] {
-    &["History", "New Tab", "New Window", "Settings", "DevTools"]
+    &[
+        "History",
+        "New Tab",
+        "New Window",
+        "Settings",
+        "DevTools",
+        "Downloads",
+    ]
 }
 
 /// The theme preference (settings round, 2026-11-28):
@@ -6097,6 +6468,8 @@ impl Application for PlutoBrowser {
             bookmark_favicons,
             default_favicon,
             bookmark_dialog: None,
+            downloads: crate::downloads::DownloadManager::new(),
+            download_dialog: None,
             // Bookmarks round (2026-11-28): the bar's visibility
             // comes from the persisted preferences; edit mode,
             // the context menu, the folder dropdown, and the
@@ -6562,6 +6935,15 @@ impl Application for PlutoBrowser {
                         if self.devtools_panel.is_some() {
                             self.request_inspector_root(tab_index);
                         }
+                        // Record 138 (M10 Rec 4): a commit means
+                        // the tab navigated on — any download it
+                        // offered is abandoned (the worker dropped
+                        // the body when this navigation started),
+                        // so its prompt can never be answered;
+                        // cancel the queued record and close the
+                        // dialog. Downloads already streaming are
+                        // untouched — they finish in the background.
+                        self.cancel_tab_downloads(tab_id);
                         // Stage 13 Rec 12c: the crash page commits
                         // like any page, but it must not touch the
                         // URL, title, or history — the address bar
@@ -6988,6 +7370,122 @@ impl Application for PlutoBrowser {
                         let tab = &mut self.tabs[tab_index];
                         tab.status = format!("Failed: {reason}");
                         tab.progress = None;
+                        // Record 138 (M10 Rec 4): a failed load
+                        // abandons any download the tab offered —
+                        // the worker dropped the body when this
+                        // navigation failed, so the queued record
+                        // can never stream; cancel it (and close
+                        // its prompt) instead of leaving a row
+                        // that waits forever.
+                        self.cancel_tab_downloads(tab_id);
+                    }
+                    RendererToBrowser::DownloadOffered {
+                        download_id,
+                        url,
+                        filename,
+                        origin,
+                        size,
+                        needs_keep_confirmation,
+                        epoch,
+                    } => {
+                        // Record 138 (M10 Rec 4): the worker
+                        // offers a download — prompt always, no
+                        // silent auto-save. A stale offer (an
+                        // epoch older than the tab's current
+                        // navigation) is dropped whole and the
+                        // worker is told to forget it, like a
+                        // stale `LoadFailed` above.
+                        let tab = &mut self.tabs[tab_index];
+                        if epoch < tab.nav_epoch {
+                            self.send_command_to(
+                                tab_id,
+                                BrowserToRenderer::DownloadCancelled { download_id },
+                            );
+                            return Task::none();
+                        }
+                        let key = (tab_id, download_id);
+                        let prompt = crate::downloads::DownloadPrompt {
+                            filename,
+                            origin,
+                            size,
+                            needs_keep_confirmation,
+                        };
+                        self.downloads.offer(key, &prompt, &url);
+                        let tab = &mut self.tabs[tab_index];
+                        tab.status = format!("Download: {} — choose where to save", prompt.filename);
+                        tab.progress = None;
+                        // The prompt opens at once when no other
+                        // download dialog is open; otherwise the
+                        // offer queues in the manager and the user
+                        // reviews it from the Downloads panel
+                        // (its row gets a Review button) — one
+                        // prompt at a time, never a stack.
+                        if self.download_dialog.is_none() {
+                            self.download_dialog = Some(DownloadDialog::new(
+                                key, tab_id, download_id, prompt, &url,
+                            ));
+                        }
+                    }
+                    RendererToBrowser::DownloadChunk { download_id, bytes } => {
+                        // Record 138 (M10 Rec 4): one chunk of an
+                        // accepted download — write it through the
+                        // sink. A chunk for an unknown download
+                        // (cancelled after the accept went out) is
+                        // dropped; the temp file is already gone
+                        // with the cancel.
+                        let key = (tab_id, download_id);
+                        if let Err(e) = self.downloads.write_chunk(key, &bytes) {
+                            eprintln!("[pluto] download chunk dropped: {e}");
+                        }
+                    }
+                    RendererToBrowser::DownloadStreamEnd { download_id } => {
+                        // Record 138 (M10 Rec 4): the worker sent
+                        // the last chunk — verify the size and
+                        // finalise into the download folder. A
+                        // size mismatch fails the record (the temp
+                        // file is removed; no truncated file ever
+                        // lands). The status line says where it
+                        // saved.
+                        let key = (tab_id, download_id);
+                        match self.downloads.finish(key) {
+                            Ok(dest) => {
+                                let filename = self
+                                    .downloads
+                                    .record(key)
+                                    .map(|record| record.filename.clone())
+                                    .unwrap_or_else(|| "file".to_string());
+                                let tab = &mut self.tabs[tab_index];
+                                tab.status =
+                                    format!("Downloaded {filename} to {}", dest.display());
+                            }
+                            Err(reason) => {
+                                let tab = &mut self.tabs[tab_index];
+                                tab.status = format!("Download failed: {reason}");
+                            }
+                        }
+                    }
+                    RendererToBrowser::DownloadGone { download_id } => {
+                        // Record 138 (M10 Rec 4): the worker has
+                        // no pending download for this id — an
+                        // accept raced a new navigation, or a
+                        // superseding offer replaced it. Fail the
+                        // record (and close its prompt) instead of
+                        // waiting on a stream that will never come.
+                        let key = (tab_id, download_id);
+                        self.downloads.fail(
+                            key,
+                            "the download is no longer available — the tab navigated away"
+                                .to_string(),
+                        );
+                        if self
+                            .download_dialog
+                            .as_ref()
+                            .is_some_and(|dialog| dialog.key == key)
+                        {
+                            self.download_dialog = None;
+                        }
+                        let tab = &mut self.tabs[tab_index];
+                        tab.status = "Download cancelled — the tab navigated away".to_string();
                     }
                     RendererToBrowser::CancelResource { request_id } => {
                         // Stage 13 Rec 11: the fetch lives
@@ -8179,6 +8677,156 @@ impl Application for PlutoBrowser {
                 self.panel = Some(Panel::History);
                 self.close_bar_popups();
             }
+            Message::ShowDownloads => {
+                self.menu_open = false;
+                self.panel = Some(Panel::Downloads);
+                self.close_bar_popups();
+            }
+            Message::DownloadDialogFilenameChanged(filename) => {
+                if let Some(dialog) = self.download_dialog.as_mut() {
+                    dialog.filename = filename;
+                }
+            }
+            Message::DownloadSave => {
+                let Some(dialog) = self.download_dialog.take() else {
+                    return Task::none();
+                };
+                let Some(dest_dir) =
+                    crate::downloads::DownloadManager::default_download_dir()
+                else {
+                    let mut dialog = dialog;
+                    dialog.error = Some(
+                        "No home directory — pick a location with Save As…".to_string(),
+                    );
+                    self.download_dialog = Some(dialog);
+                    return Task::none();
+                };
+                let filename = dialog.filename.clone();
+                self.save_download(dialog, dest_dir, filename);
+            }
+            Message::DownloadSaveAs => {
+                let Some(dialog) = &self.download_dialog else {
+                    return Task::none();
+                };
+                let filename = dialog.filename.clone();
+                return Task::perform(
+                    async move { Message::DownloadSaveAsPicked(pick_download_path(&filename).await) },
+                    cosmic::Action::App,
+                );
+            }
+            Message::DownloadSaveAsPicked(picked) => {
+                let Some(dialog) = self.download_dialog.take() else {
+                    // The prompt closed while the picker was out
+                    // (the tab navigated on) — nothing to save.
+                    return Task::none();
+                };
+                let Some(path) = picked else {
+                    // The picker was cancelled — the prompt stays
+                    // open, so the user can Save or Cancel.
+                    self.download_dialog = Some(dialog);
+                    return Task::none();
+                };
+                let filename = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dialog.filename.clone());
+                let dest_dir = path.parent().map(|dir| dir.to_path_buf()).or_else(
+                    crate::downloads::DownloadManager::default_download_dir,
+                );
+                let Some(dest_dir) = dest_dir else {
+                    let mut dialog = dialog;
+                    dialog.error = Some(
+                        "No folder for this file — pick a location with Save As…".to_string(),
+                    );
+                    self.download_dialog = Some(dialog);
+                    return Task::none();
+                };
+                self.save_download(dialog, dest_dir, filename);
+            }
+            Message::DownloadCancel => {
+                let Some(dialog) = self.download_dialog.take() else {
+                    return Task::none();
+                };
+                self.downloads.cancel(dialog.key);
+                self.send_command_to(
+                    dialog.tab_id,
+                    BrowserToRenderer::DownloadCancelled {
+                        download_id: dialog.download_id,
+                    },
+                );
+            }
+            Message::DownloadReview(key) => {
+                // Reopen the prompt for a queued download (its
+                // row's Review button). A prompt already open for
+                // another download is replaced — that offer stays
+                // queued in the manager and can be reviewed again
+                // from the panel.
+                let Some(record) = self.downloads.record(key) else {
+                    return Task::none();
+                };
+                if record.state != crate::downloads::DownloadState::Queued {
+                    return Task::none();
+                }
+                let prompt = crate::downloads::DownloadPrompt {
+                    filename: record.filename.clone(),
+                    origin: record.origin.clone(),
+                    size: record.expected_size,
+                    needs_keep_confirmation: record.needs_keep_confirmation,
+                };
+                self.download_dialog = Some(DownloadDialog::new(
+                    key,
+                    key.0,
+                    key.1,
+                    prompt,
+                    &record.url.clone(),
+                ));
+            }
+            Message::DownloadPanelCancel(key) => {
+                let state = self
+                    .downloads
+                    .record(key)
+                    .map(|record| record.state);
+                self.downloads.cancel(key);
+                if self
+                    .download_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.key == key)
+                {
+                    self.download_dialog = None;
+                }
+                // Only a waiting or streaming download has a
+                // worker-side body to drop; a finished record's
+                // cancel is a no-op and needs no answer.
+                if matches!(
+                    state,
+                    Some(
+                        crate::downloads::DownloadState::Queued
+                            | crate::downloads::DownloadState::Downloading
+                    )
+                ) {
+                    self.send_command_to(
+                        key.0,
+                        BrowserToRenderer::DownloadCancelled { download_id: key.1 },
+                    );
+                }
+            }
+            Message::DownloadPanelOpenFolder(key) => {
+                // Open the folder holding a completed download
+                // in the file manager (best-effort: a missing
+                // `xdg-open` just logs, it never errors the UI).
+                if let Some(record) = self.downloads.record(key)
+                    && let Some(dest) = &record.dest_path
+                    && let Some(folder) = dest.parent()
+                {
+                    let folder = folder.to_path_buf();
+                    if let Err(e) = std::process::Command::new("xdg-open")
+                        .arg(&folder)
+                        .spawn()
+                    {
+                        eprintln!("[pluto] could not open folder {}: {e}", folder.display());
+                    }
+                }
+            }
             Message::ClosePanel => {
                 self.panel = None;
                 self.close_bar_popups();
@@ -8994,13 +9642,19 @@ impl Application for PlutoBrowser {
         // The status line sits at the bottom of the window, below the
         // page — like a browser status bar — not under the nav bar.
         // While a load is in flight it shows the progress instead
-        // of the last status text (Stage 11 Rec 9).
+        // of the last status text (Stage 11 Rec 9). While a
+        // download streams and no page load is in flight, it shows
+        // the download's progress instead (Record 138, M10 Rec 4)
+        // — progress the user can see without opening the panel.
         let status_text = match active.progress {
             Some((received, Some(total))) => {
                 format!("Loading… {received} / {total} bytes")
             }
             Some((received, None)) => format!("Loading… {received} bytes"),
-            None => active.status.clone(),
+            None => match self.downloads.active_summary() {
+                Some(summary) => summary,
+                None => active.status.clone(),
+            },
         };
         // Record 125 (M10 Rec 3): the sandbox state rides the
         // status line persistently — a degraded/disabled/
@@ -9057,6 +9711,15 @@ impl Application for PlutoBrowser {
         }
         if let Some(dialog) = &self.bookmark_dialog {
             layers.push(self.bookmark_dialog_overlay(dialog));
+        }
+        // Record 138 (M10 Rec 4): the download prompt rides on
+        // top too, above the bookmark dialog — the two dialogs
+        // never open together (a download offer while the
+        // bookmark dialog is open queues in the manager; see
+        // `DownloadOffered`), but the layer order is the safe
+        // one either way.
+        if let Some(dialog) = &self.download_dialog {
+            layers.push(self.download_dialog_overlay(dialog));
         }
         // Stage 17 (M9 stages 1–2): the DevTools console panel
         // rides on top too, above the bookmark dialog.
@@ -9422,16 +10085,25 @@ mod tests {
         // menu (add the item to `menu_items` and the case here).
         // Stage 11 Rec 4: New Tab has a backend now (the
         // multi-tab shell), so it is listed, not excluded.
+        // Record 138 (M10 Rec 4): Downloads has a backend now
+        // (prompt + streaming sink + list landed together), so
+        // it is listed, not excluded.
         assert_eq!(
             menu_items(),
-            &["History", "New Tab", "New Window", "Settings", "DevTools"]
+            &[
+                "History",
+                "New Tab",
+                "New Window",
+                "Settings",
+                "DevTools",
+                "Downloads"
+            ]
         );
         for forbidden in [
             "Bookmarks",
             "Sync and save data",
             "Profiles",
             "Porn Mode",
-            "Downloads",
             "Passwords",
             "Extensions and Themes",
             "Print",
@@ -9445,6 +10117,249 @@ mod tests {
                 "menu must not list {forbidden} (no working backend)"
             );
         }
+    }
+
+    // Record 138 (M10 Rec 4): the full download flow through the
+    // shell — offer opens the prompt, Save tells the worker to
+    // stream, chunks land in the temp file, the end marker
+    // finalises into ~/Downloads, and the Downloads panel lists
+    // the saved file. The fake worker channel (`renderer_tx`)
+    // proves the shell's answers, not just its state.
+    #[test]
+    fn download_offer_opens_prompt_and_save_streams_to_disk() {
+        let (dir, home, mut app) = test_shell("download-offer-save");
+        let tab_id = app.active().id;
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DownloadOffered {
+                download_id: 3,
+                url: "https://example.com/report.pdf".to_string(),
+                filename: "report.pdf".to_string(),
+                origin: "https://example.com".to_string(),
+                size: Some(6),
+                needs_keep_confirmation: false,
+                epoch: 0,
+            },
+        ));
+        let key = (tab_id, 3);
+        assert!(app.download_dialog.is_some());
+        assert_eq!(app.download_dialog.as_ref().unwrap().filename, "report.pdf");
+        assert_eq!(
+            app.downloads.record(key).unwrap().state,
+            crate::downloads::DownloadState::Queued
+        );
+        // The prompt dialog renders (filename + origin + size).
+        let _ = app.download_dialog_overlay(app.download_dialog.as_ref().unwrap());
+        let _ = app.update(Message::DownloadSave);
+        assert!(app.download_dialog.is_none());
+        assert_eq!(
+            app.downloads.record(key).unwrap().state,
+            crate::downloads::DownloadState::Downloading
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BrowserToRenderer::DownloadAccepted { download_id: 3 }
+        );
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DownloadChunk {
+                download_id: 3,
+                bytes: b"abc".to_vec(),
+            },
+        ));
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DownloadChunk {
+                download_id: 3,
+                bytes: b"def".to_vec(),
+            },
+        ));
+        assert_eq!(app.downloads.record(key).unwrap().received, 6);
+        assert!(
+            app.downloads
+                .active_summary()
+                .unwrap()
+                .contains("report.pdf")
+        );
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DownloadStreamEnd { download_id: 3 },
+        ));
+        let record = app.downloads.record(key).unwrap();
+        assert_eq!(record.state, crate::downloads::DownloadState::Completed);
+        let dest = record.dest_path.clone().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+        assert_eq!(
+            record.sha256_hex.as_deref(),
+            Some(crate::downloads::hash_bytes(b"abcdef").as_str())
+        );
+        assert!(app.active().status.contains("Downloaded report.pdf"));
+        // The Downloads panel lists it.
+        let _ = app.update(Message::ShowDownloads);
+        assert_eq!(app.panel, Some(Panel::Downloads));
+        let _ = app.list_panel(Panel::Downloads);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // Record 138 (M10 Rec 4): cancel abandons the offer (the
+    // worker is told, the record cancels, nothing is written);
+    // a "gone" offer fails the record and closes the prompt;
+    // a stale offer (older epoch) is dropped and the worker is
+    // told to forget it. A payload that needs a Keep renders
+    // the prompt with the keep warning.
+    #[test]
+    fn download_cancel_and_gone_and_stale_offer() {
+        let (dir, home, mut app) = test_shell("download-cancel-keep");
+        let tab_id = app.active().id;
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let offer = |download_id: u64, filename: &str, keep: bool, epoch: u64| {
+            RendererToBrowser::DownloadOffered {
+                download_id,
+                url: format!("https://example.com/{filename}"),
+                filename: filename.to_string(),
+                origin: "https://example.com".to_string(),
+                size: None,
+                needs_keep_confirmation: keep,
+                epoch,
+            }
+        };
+        // An ELF payload: the prompt wants a Keep.
+        let _ = app.update(Message::RendererEvent(tab_id, offer(5, "tool", true, 0)));
+        let dialog = app.download_dialog.as_ref().unwrap();
+        assert!(dialog.prompt.needs_keep_confirmation);
+        let _ = app.download_dialog_overlay(dialog);
+        let _ = app.update(Message::DownloadCancel);
+        assert!(app.download_dialog.is_none());
+        assert_eq!(
+            app.downloads.record((tab_id, 5)).unwrap().state,
+            crate::downloads::DownloadState::Cancelled
+        );
+        assert_eq!(
+            next_download_answer(&mut rx),
+            BrowserToRenderer::DownloadCancelled { download_id: 5 }
+        );
+        // A gone offer fails the record and closes the prompt.
+        let _ = app.update(Message::RendererEvent(tab_id, offer(6, "f.bin", false, 0)));
+        assert!(app.download_dialog.is_some());
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DownloadGone { download_id: 6 },
+        ));
+        assert_eq!(
+            app.downloads.record((tab_id, 6)).unwrap().state,
+            crate::downloads::DownloadState::Failed
+        );
+        assert!(app.download_dialog.is_none());
+        // A commit advances the tab's epoch; an older offer is
+        // stale — dropped, and the worker is told to forget it.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DidCommit {
+                url: "https://example.com/".to_string(),
+                status: "Loaded https://example.com/".to_string(),
+                replace: false,
+                epoch: 4,
+                meta_refresh: None,
+            },
+        ));
+        let _ = app.update(Message::RendererEvent(tab_id, offer(7, "old.bin", false, 0)));
+        assert!(app.download_dialog.is_none());
+        assert!(app.downloads.record((tab_id, 7)).is_none());
+        assert_eq!(
+            next_download_answer(&mut rx),
+            BrowserToRenderer::DownloadCancelled { download_id: 7 }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // Record 138 (M10 Rec 4): a commit abandons a still-queued
+    // offer (prompt closes, record cancels — the worker already
+    // dropped the body), but a download already streaming
+    // survives the navigation and finishes in the background.
+    #[test]
+    fn download_commit_abandons_queued_offer_but_not_streaming() {
+        let (dir, home, mut app) = test_shell("download-commit-abandon");
+        let tab_id = app.active().id;
+        let (tx, mut rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let commit = |epoch: u64| {
+            RendererToBrowser::DidCommit {
+                url: "https://example.com/".to_string(),
+                status: "Loaded https://example.com/".to_string(),
+                replace: false,
+                epoch,
+                meta_refresh: None,
+            }
+        };
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DownloadOffered {
+                download_id: 1,
+                url: "https://example.com/a.bin".to_string(),
+                filename: "a.bin".to_string(),
+                origin: "https://example.com".to_string(),
+                size: Some(3),
+                needs_keep_confirmation: false,
+                epoch: 0,
+            },
+        ));
+        assert!(app.download_dialog.is_some());
+        let _ = app.update(Message::RendererEvent(tab_id, commit(1)));
+        assert!(app.download_dialog.is_none());
+        assert_eq!(
+            app.downloads.record((tab_id, 1)).unwrap().state,
+            crate::downloads::DownloadState::Cancelled
+        );
+        // A streaming download survives the next commit.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DownloadOffered {
+                download_id: 2,
+                url: "https://example.com/b.bin".to_string(),
+                filename: "b.bin".to_string(),
+                origin: "https://example.com".to_string(),
+                size: Some(3),
+                needs_keep_confirmation: false,
+                epoch: 1,
+            },
+        ));
+        let _ = app.update(Message::DownloadSave);
+        assert_eq!(
+            next_download_answer(&mut rx),
+            BrowserToRenderer::DownloadAccepted { download_id: 2 }
+        );
+        assert_eq!(
+            app.downloads.record((tab_id, 2)).unwrap().state,
+            crate::downloads::DownloadState::Downloading
+        );
+        let _ = app.update(Message::RendererEvent(tab_id, commit(2)));
+        assert_eq!(
+            app.downloads.record((tab_id, 2)).unwrap().state,
+            crate::downloads::DownloadState::Downloading,
+            "a streaming download survives its tab navigating on"
+        );
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DownloadChunk {
+                download_id: 2,
+                bytes: b"abc".to_vec(),
+            },
+        ));
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DownloadStreamEnd { download_id: 2 },
+        ));
+        assert_eq!(
+            app.downloads.record((tab_id, 2)).unwrap().state,
+            crate::downloads::DownloadState::Completed
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
     }
 
     #[test]
@@ -10218,6 +11133,25 @@ mod tests {
         let (mut app, _) = PlutoBrowser::init(Core::default(), false);
         app.active_mut().title = "Example Domain".to_string();
         (dir, guard, app)
+    }
+
+    /// The shell's next download answer on a fake worker channel
+    /// (Record 138, M10 Rec 4): `DownloadAccepted` /
+    /// `DownloadCancelled`, skipping the other commands the shell
+    /// sends the worker in the same flow (a commit's
+    /// `HistorySync` lands in the channel too — the download
+    /// answer is what the test is proving, not the sync).
+    fn next_download_answer(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<BrowserToRenderer>,
+    ) -> BrowserToRenderer {
+        loop {
+            match rx.try_recv() {
+                Ok(msg @ (BrowserToRenderer::DownloadAccepted { .. }
+                | BrowserToRenderer::DownloadCancelled { .. })) => return msg,
+                Ok(_) => continue,
+                Err(_) => panic!("the shell sent no download answer"),
+            }
+        }
     }
 
     /// A frozen tab's saved JSON, for seeding the frozen-tabs
@@ -13171,7 +14105,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.5"));
+        assert!(response.output.contains("pluto 0.10.6"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -13566,12 +14500,15 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.5"));
-        // The IPC protocol version (Record 125 bumped it 24 ->
-        // 25: `SandboxReport` gained the self-test results, and
-        // `RendererToBrowser` gained `RendererMode`, appended
-        // last so existing postcard discriminants never move).
-        assert!(version.output.contains("25"));
+        assert!(version.output.contains("0.10.6"));
+        // The IPC protocol version (Record 138 bumped it 25 ->
+        // 26: the download handshake — `RendererToBrowser`
+        // gains `DownloadOffered` / `DownloadChunk` /
+        // `DownloadStreamEnd` / `DownloadGone` and
+        // `BrowserToRenderer` gains `DownloadAccepted` /
+        // `DownloadCancelled`, all appended last so existing
+        // postcard discriminants never move).
+        assert!(version.output.contains("26"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -13608,7 +14545,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.5"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.6"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

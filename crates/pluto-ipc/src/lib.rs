@@ -58,8 +58,7 @@ pub mod transport;
 /// The protocol version every encoded message carries. Bump on any
 /// breaking change to the enums below.
 ///
-/// v15 (Stage 18, M9 stage 3): the DevTools inspector channel.
-/// [`BrowserToRenderer::DevToolsDomChildren`] /
+/// v15 (Stage 18, M9 stage 3): the DevTools inspector channel./// [`BrowserToRenderer::DevToolsDomChildren`] /
 /// `DevToolsInspectNode` / `DevToolsPickNode` /
 /// `DevToolsHighlight` and
 /// [`RendererToBrowser::DevToolsChildren`] / `DevToolsNode` /
@@ -149,7 +148,7 @@ pub mod transport;
 /// 125: `SandboxReport` gains the self-test results, and
 /// `RendererToBrowser` gains `RendererMode`, appended last so
 /// existing postcard discriminants never move).
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -414,6 +413,19 @@ pub enum BrowserToRenderer {
     /// it already pushed. Appended at the end so existing variants
     /// keep their postcard discriminants.
     CspViolation { report: CspViolationReport },
+    /// The user accepted a download the worker offered (Record
+    /// 138, M10 Rec 4): the worker streams the pending body's
+    /// chunks (`DownloadChunk`, then `DownloadStreamEnd`) to the
+    /// shell. Appended at the end so existing variants keep
+    /// their postcard discriminants.
+    DownloadAccepted { download_id: u64 },
+    /// The user cancelled a download the worker offered — or the
+    /// tab navigated away / closed while the offer was pending
+    /// (Record 138, M10 Rec 4): the worker drops the pending
+    /// body (nothing was written) and forgets the id. An id the
+    /// worker does not know is ignored. Appended at the end so
+    /// existing variants keep their postcard discriminants.
+    DownloadCancelled { download_id: u64 },
 }
 
 /// Messages from the renderer worker to the browser (shell).
@@ -819,7 +831,63 @@ pub enum RendererToBrowser {
     /// at the end so existing variants keep their postcard
     /// discriminants.
     RendererMode { in_process: bool },
+    /// A navigation's response said "save", not "render"
+    /// (Record 138, M10 Rec 4): the worker holds the whole
+    /// body in memory as a pending download and asks the shell
+    /// to prompt first — prompt always, no silent auto-save.
+    /// `download_id` is the worker's per-tab counter (the shell
+    /// keys its manager by `(tab_id, download_id)`); `filename`
+    /// / `origin` / `size` / `needs_keep_confirmation` are the
+    /// `DownloadPrompt` fields, flattened so this crate does not
+    /// depend on `pluto-browser`'s downloads module; `epoch` is
+    /// the worker's navigation epoch (the shell drops an offer
+    /// older than the tab's current navigation, like a stale
+    /// `LoadFailed`). Nothing is written yet — the body streams
+    /// only after the shell answers `DownloadAccepted`, and the
+    /// worker drops it on `DownloadCancelled` or a new
+    /// navigation. Appended at the end so existing variants keep
+    /// their postcard discriminants.
+    DownloadOffered {
+        download_id: u64,
+        url: String,
+        filename: String,
+        origin: String,
+        size: Option<u64>,
+        needs_keep_confirmation: bool,
+        epoch: u64,
+    },
+    /// One chunk of an accepted download's body (Record 138,
+    /// M10 Rec 4): at most `DOWNLOAD_IPC_CHUNK_BYTES` per
+    /// message, far under the 64 MiB frame cap — the worker
+    /// streams the body it already holds, chunk by chunk, and
+    /// the shell's download manager writes each chunk through
+    /// `DownloadSink`. Appended at the end so existing variants
+    /// keep their postcard discriminants.
+    DownloadChunk {
+        download_id: u64,
+        bytes: Vec<u8>,
+    },
+    /// The last chunk of an accepted download was sent (Record
+    /// 138, M10 Rec 4): the shell verifies the received size
+    /// against `Content-Length` and finalises the temp file into
+    /// the download folder. Appended at the end so existing
+    /// variants keep their postcard discriminants.
+    DownloadStreamEnd { download_id: u64 },
+    /// The worker has no pending download for this id (Record
+    /// 138, M10 Rec 4): sent in answer to a `DownloadAccepted`
+    /// that raced a new navigation (which drops the pending
+    /// body) or a superseding offer — the shell fails the
+    /// record instead of waiting on a stream that will never
+    /// come. Appended at the end so existing variants keep
+    /// their postcard discriminants.
+    DownloadGone { download_id: u64 },
 }
+
+/// The largest body chunk a download streams per IPC message
+/// (Record 138, M10 Rec 4): 256 KiB — far under the 64 MiB
+/// frame cap, large enough that a multi-MB download is tens of
+/// messages, not thousands.
+pub const DOWNLOAD_IPC_CHUNK_BYTES: usize = 256 * 1024;
 
 /// The mouse cursor shape for the page area (Stage 25): the
 /// worker-side mirror of iced's `mouse::Interaction` for the
@@ -1700,8 +1768,14 @@ mod tests {
         // never move), and 24 -> 25 (Record 125: `SandboxReport`
         // gains the self-test results, and `RendererToBrowser`
         // gains `RendererMode`, appended last so existing
+        // postcard discriminants never move), and 25 -> 26
+        // (Record 138, M10 Rec 4: the download handshake —
+        // `RendererToBrowser` gains `DownloadOffered` /
+        // `DownloadChunk` / `DownloadStreamEnd` / `DownloadGone`
+        // and `BrowserToRenderer` gains `DownloadAccepted` /
+        // `DownloadCancelled`, all appended last so existing
         // postcard discriminants never move).
-        assert_eq!(PROTOCOL_VERSION, 25);
+        assert_eq!(PROTOCOL_VERSION, 26);
     }
 
     #[test]
@@ -2121,6 +2195,66 @@ mod tests {
         ] {
             let bytes = encode_message(&message);
             let _: RendererToBrowser = decode_message(&bytes).expect("renderer message decodes");
+        }
+    }
+
+    #[test]
+    fn download_messages_round_trip_through_versioned_bytes() {
+        // Record 138 (M10 Rec 4): the download handshake —
+        // offer (prompt fields flattened), one chunk, the end
+        // marker, the gone marker, and both shell answers —
+        // survives the
+        // versioned envelope, including an unknown-size offer
+        // (`size: None`) and an empty chunk.
+        for message in [
+            RendererToBrowser::DownloadOffered {
+                download_id: 3,
+                url: "https://example.com/report.pdf".to_string(),
+                filename: "report.pdf".to_string(),
+                origin: "https://example.com".to_string(),
+                size: Some(1024),
+                needs_keep_confirmation: false,
+                epoch: 2,
+            },
+            RendererToBrowser::DownloadOffered {
+                download_id: 4,
+                url: "https://example.com/tool".to_string(),
+                filename: "tool".to_string(),
+                origin: "https://example.com".to_string(),
+                size: None,
+                needs_keep_confirmation: true,
+                epoch: 2,
+            },
+            RendererToBrowser::DownloadChunk {
+                download_id: 3,
+                bytes: vec![0, 1, 2, 255],
+            },
+            RendererToBrowser::DownloadChunk {
+                download_id: 3,
+                bytes: Vec::new(),
+            },
+            RendererToBrowser::DownloadStreamEnd { download_id: 3 },
+            RendererToBrowser::DownloadGone { download_id: 9 },
+        ] {
+            let bytes = encode_message(&message);
+            let back: RendererToBrowser =
+                decode_message(&bytes).expect("renderer message decodes");
+            assert_eq!(
+                postcard::to_allocvec(&back).unwrap(),
+                postcard::to_allocvec(&message).unwrap()
+            );
+        }
+        for message in [
+            BrowserToRenderer::DownloadAccepted { download_id: 3 },
+            BrowserToRenderer::DownloadCancelled { download_id: 4 },
+        ] {
+            let bytes = encode_message(&message);
+            let back: BrowserToRenderer =
+                decode_message(&bytes).expect("browser message decodes");
+            assert_eq!(
+                postcard::to_allocvec(&back).unwrap(),
+                postcard::to_allocvec(&message).unwrap()
+            );
         }
     }
 

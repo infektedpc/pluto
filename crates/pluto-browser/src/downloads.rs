@@ -57,8 +57,9 @@
 //!   if the server supports it; on completion the size is verified
 //!   against `Content-Length` when present.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The longest filename Pluto will save (bytes-as-chars cap; the
@@ -810,6 +811,446 @@ pub fn size_matches_content_length(size: u64, content_length: Option<u64>) -> bo
     content_length.is_none_or(|len| size == len)
 }
 
+// --- Shell download manager (Record 138, M10 Rec 4) ---
+
+/// A download's key: `(tab id, the worker's per-tab download
+/// id)`. The worker's counter is per tab (and per process — in
+/// in-process mode all tabs share one process), so the bare id
+/// alone is not unique shell-side; the pair is.
+pub type DownloadKey = (u64, u64);
+
+/// Where a download sits in its life: offered (prompt not yet
+/// answered), streaming to the temp file, saved, abandoned, or
+/// failed. A `Queued` download has written nothing; a
+/// `Downloading` one owns a temp file; a `Completed` one has a
+/// final path in the download folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadState {
+    /// Offered by the worker, awaiting the prompt's answer.
+    Queued,
+    /// Accepted; chunks are streaming into the temp file.
+    Downloading,
+    /// Finalised into the download folder.
+    Completed,
+    /// Cancelled by the user (temp file removed) or abandoned
+    /// (tab navigated away / closed while queued).
+    Cancelled,
+    /// Failed (size mismatch, write error, finalise error) —
+    /// `error` on the record says why.
+    Failed,
+}
+
+/// One download, as the Downloads list shows it: filename, size,
+/// state, progress, and (once saved) where it landed + its
+/// SHA-256. The manager owns these; the shell only renders them.
+#[derive(Debug, Clone)]
+pub struct DownloadRecord {
+    /// `(tab id, worker download id)`.
+    pub key: DownloadKey,
+    /// Sanitised filename from the prompt.
+    pub filename: String,
+    /// Serialized origin of the download URL.
+    pub origin: String,
+    /// The URL the response came from.
+    pub url: String,
+    /// Expected size from `Content-Length`, when the server sent
+    /// one (`None` = unknown — progress shows bytes, not a %).
+    pub expected_size: Option<u64>,
+    /// Bytes received so far (chunks written to the temp file).
+    pub received: u64,
+    /// Current state.
+    pub state: DownloadState,
+    /// Final path, once `Completed`.
+    pub dest_path: Option<PathBuf>,
+    /// SHA-256 (lowercase hex) of the saved bytes, once
+    /// `Completed` — the hash the sink computed as it wrote.
+    pub sha256_hex: Option<String>,
+    /// Failure reason, once `Failed`.
+    pub error: Option<String>,
+    /// The prompt wanted an explicit "Keep" (ELF / script /
+    /// archive payload).
+    pub needs_keep_confirmation: bool,
+    /// The user explicitly kept it (the Save button was the
+    /// keep confirmation — see the shell dialog).
+    pub kept: bool,
+}
+
+impl DownloadRecord {
+    /// `true` once the download is over one way or another
+    /// (saved, cancelled, or failed) — never evicted while
+    /// active, evictable once terminal (see `DownloadManager`).
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.state,
+            DownloadState::Completed | DownloadState::Cancelled | DownloadState::Failed
+        )
+    }
+}
+
+/// Most records the manager keeps in memory (Record 138): the
+/// list is a session list, not a persisted history — the oldest
+/// terminal record is evicted past this cap, so a long session
+/// cannot grow the shell's list without bound. Active downloads
+/// are never evicted.
+pub const DOWNLOAD_RECORD_CAP: usize = 100;
+
+/// The outcome of [`DownloadManager::begin`]: either the sink
+/// started and chunks should stream, or a complete `.part` file
+/// was already on disk and the download finished without any
+/// streaming at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeginOutcome {
+    /// Sink created; the worker should stream chunks now.
+    Started,
+    /// A complete `.part` from an earlier interrupted attempt
+    /// was finalised straight into the download folder — the
+    /// worker must drop its pending body, not stream it.
+    CompletedImmediately(PathBuf),
+}
+
+/// An in-progress download's sink plus where it is headed.
+struct ActiveDownload {
+    sink: DownloadSink,
+    dest_dir: PathBuf,
+    filename: String,
+    expected_size: Option<u64>,
+}
+
+/// The shell-side download manager (Record 138, M10 Rec 4): owns
+/// every download the shell knows about — offered, streaming,
+/// saved, cancelled, failed — and the temp-file sinks the bytes
+/// stream through. The worker never writes a file (it is
+/// chrooted); the shell writes here, through [`DownloadSink`],
+/// and finalises with [`finalize_download`].
+///
+/// The flow: the worker offers (`offer` — nothing written, the
+/// prompt decides); the user saves (`begin` — sink created in
+/// the temp dir, or a complete `.part` finalised at once); chunks
+/// arrive (`write_chunk`); the stream ends (`finish` — size
+/// verified against `Content-Length`, then finalised); or the
+/// user cancels (`cancel` — sink dropped, temp file removed).
+/// Resume: a `.part` for the destination that is already
+/// complete (`resume_is_complete`) finalises without re-fetching
+/// — the v1 navigation body is already complete in the worker,
+/// so a `Range` re-fetch is the follow-up, not this round
+/// (`resume_range_header` stays the helper for that path).
+pub struct DownloadManager {
+    /// Records in offer order (oldest first); the list panel
+    /// renders them newest first.
+    records: Vec<DownloadRecord>,
+    /// Live sinks, keyed by download.
+    active: HashMap<DownloadKey, ActiveDownload>,
+    /// Temp-dir override (tests only): `None` in production,
+    /// where [`DownloadManager::temp_dir`] (the profile dir)
+    /// is used. Tests point this at a scratch dir so no test
+    /// ever writes into the real `~/.config/pluto`.
+    temp_dir_override: Option<PathBuf>,
+}
+
+impl Default for DownloadManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DownloadManager {
+    /// An empty manager.
+    pub fn new() -> Self {
+        DownloadManager {
+            records: Vec::new(),
+            active: HashMap::new(),
+            temp_dir_override: None,
+        }
+    }
+
+    /// An empty manager whose temp files go in `dir` (tests):
+    /// the production manager always uses [`Self::temp_dir`].
+    #[cfg(test)]
+    fn with_temp_dir(dir: PathBuf) -> Self {
+        DownloadManager {
+            records: Vec::new(),
+            active: HashMap::new(),
+            temp_dir_override: Some(dir),
+        }
+    }
+
+    /// The temp-file dir: `~/.config/pluto/downloads/`
+    /// (`None` when there is no profile dir — no `HOME`).
+    pub fn temp_dir() -> Option<PathBuf> {
+        crate::security::profile_dir().map(|dir| dir.join("downloads"))
+    }
+
+    /// The default save folder: `$HOME/Downloads`
+    /// (`None` when `HOME` is unset — the dialog then forces
+    /// "Save As", which picks a location explicitly).
+    pub fn default_download_dir() -> Option<PathBuf> {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads"))
+    }
+
+    /// Record an offered download (prompt not yet answered).
+    /// Nothing is written; the record is `Queued` until the
+    /// user saves or cancels it.
+    pub fn offer(&mut self, key: DownloadKey, prompt: &DownloadPrompt, url: &str) {
+        // Cap: evict the oldest terminal record first, so a
+        // long session cannot grow the list without bound.
+        // Active downloads are never evicted.
+        while self.records.len() >= DOWNLOAD_RECORD_CAP {
+            let Some(pos) = self.records.iter().position(|r| r.is_terminal()) else {
+                break;
+            };
+            self.records.remove(pos);
+        }
+        self.records.push(DownloadRecord {
+            key,
+            filename: prompt.filename.clone(),
+            origin: prompt.origin.clone(),
+            url: url.to_string(),
+            expected_size: prompt.size,
+            received: 0,
+            state: DownloadState::Queued,
+            dest_path: None,
+            sha256_hex: None,
+            error: None,
+            needs_keep_confirmation: prompt.needs_keep_confirmation,
+            kept: false,
+        });
+    }
+
+    /// The record for `key`, if the manager knows it.
+    pub fn record(&self, key: DownloadKey) -> Option<&DownloadRecord> {
+        self.records.iter().find(|r| r.key == key)
+    }
+
+    /// All records, in offer order (oldest first).
+    pub fn records(&self) -> &[DownloadRecord] {
+        &self.records
+    }
+
+    /// The status line's download text, when a download is
+    /// actively streaming: `Downloading <name> — <received> /
+    /// <total> bytes` (or just the bytes when the total is
+    /// unknown). `None` when nothing is streaming — the status
+    /// line then shows the load / tab status as before.
+    pub fn active_summary(&self) -> Option<String> {
+        let record = self
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.state == DownloadState::Downloading)?;
+        Some(match record.expected_size {
+            Some(total) => format!(
+                "Downloading {} — {} / {total} bytes",
+                record.filename, record.received
+            ),
+            None => format!("Downloading {} — {} bytes", record.filename, record.received),
+        })
+    }
+
+    /// Start saving a queued download into `dest_dir` under
+    /// `filename` (sanitised): create the sink in the temp dir
+    /// and mark the record `Downloading`. `kept` records the
+    /// user's explicit "Keep" for a payload that needed one.
+    ///
+    /// `.part` fast path: when the plain destination does not
+    /// exist yet and `<dest>.part` from an earlier interrupted
+    /// attempt is already complete (`resume_is_complete`), the
+    /// part is finalised straight away and the download
+    /// completes without any streaming — the caller must tell
+    /// the worker to drop its pending body, not stream it. A
+    /// stale (incomplete) part is removed and the download
+    /// starts fresh.
+    pub fn begin(
+        &mut self,
+        key: DownloadKey,
+        dest_dir: &Path,
+        filename: &str,
+        kept: bool,
+    ) -> io::Result<BeginOutcome> {
+        let record = self
+            .records
+            .iter_mut()
+            .find(|r| r.key == key)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown download"))?;
+        if record.state != DownloadState::Queued {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "download is not queued",
+            ));
+        }
+        record.kept = kept;
+        let clean = sanitize_filename(filename);
+        let plain_dest = dest_dir.join(&clean);
+        let part = part_path_for(&plain_dest);
+        if !plain_dest.exists()
+            && let Ok(part_meta) = std::fs::metadata(&part)
+        {
+            let part_len = part_meta.len();
+            if resume_is_complete(part_len, record.expected_size) {
+                let (sha256_hex, size) = hash_file(&part)?;
+                let finished = FinishedDownload {
+                    path: part,
+                    sha256_hex,
+                    size,
+                };
+                let dest = finalize_download(&finished, dest_dir, &clean)?;
+                let record = self
+                    .records
+                    .iter_mut()
+                    .find(|r| r.key == key)
+                    .expect("record present");
+                record.state = DownloadState::Completed;
+                record.received = size;
+                record.dest_path = Some(dest.clone());
+                record.sha256_hex = Some(finished.sha256_hex);
+                return Ok(BeginOutcome::CompletedImmediately(dest));
+            }
+            // Stale part: an interrupted attempt that never
+            // finished — remove it, start fresh below.
+            let _ = std::fs::remove_file(&part);
+        }
+        let Some(temp_dir) = self
+            .temp_dir_override
+            .clone()
+            .or_else(Self::temp_dir)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no profile dir for download temp files (HOME unset)",
+            ));
+        };
+        let sink = DownloadSink::create_in(&temp_dir)?;
+        self.active.insert(
+            key,
+            ActiveDownload {
+                sink,
+                dest_dir: dest_dir.to_path_buf(),
+                filename: clean,
+                expected_size: record.expected_size,
+            },
+        );
+        let record = self
+            .records
+            .iter_mut()
+            .find(|r| r.key == key)
+            .expect("record present");
+        record.state = DownloadState::Downloading;
+        Ok(BeginOutcome::Started)
+    }
+
+    /// Write one chunk into the download's temp file (and its
+    /// running SHA-256). Returns the bytes received so far.
+    /// A chunk for an unknown or non-streaming download is an
+    /// error — the worker must not stream before `begin`.
+    pub fn write_chunk(&mut self, key: DownloadKey, bytes: &[u8]) -> io::Result<u64> {
+        let active = self
+            .active
+            .get_mut(&key)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "download is not streaming"))?;
+        active.sink.write_chunk(bytes)?;
+        let received = active.sink.bytes_written();
+        if let Some(record) = self.records.iter_mut().find(|r| r.key == key) {
+            record.received = received;
+        }
+        Ok(received)
+    }
+
+    /// The stream ended: verify the received size against
+    /// `Content-Length` (when the server sent one) and finalise
+    /// the temp file into the download folder. On a size
+    /// mismatch the temp file is removed and the record fails —
+    /// a truncated download never lands as a complete file.
+    pub fn finish(&mut self, key: DownloadKey) -> Result<PathBuf, String> {
+        let active = self.active.remove(&key).ok_or_else(|| {
+            let reason = "download is not streaming".to_string();
+            self.fail(key, reason.clone());
+            reason
+        })?;
+        let fail = |manager: &mut Self, reason: String| -> String {
+            manager.fail(key, reason.clone());
+            reason
+        };
+        let finished = match active.sink.finish() {
+            Ok(finished) => finished,
+            Err(e) => {
+                return Err(fail(self, format!("could not finish download: {e}")));
+            }
+        };
+        if !size_matches_content_length(finished.size, active.expected_size) {
+            let _ = std::fs::remove_file(&finished.path);
+            return Err(fail(
+                self,
+                format!(
+                    "size mismatch: received {} bytes, expected {}",
+                    finished.size,
+                    active.expected_size.unwrap_or(0)
+                ),
+            ));
+        }
+        let dest = match finalize_download(&finished, &active.dest_dir, &active.filename) {
+            Ok(dest) => dest,
+            Err(e) => {
+                let _ = std::fs::remove_file(&finished.path);
+                return Err(fail(self, format!("could not save download: {e}")));
+            }
+        };
+        if let Some(record) = self.records.iter_mut().find(|r| r.key == key) {
+            record.state = DownloadState::Completed;
+            record.received = finished.size;
+            record.dest_path = Some(dest.clone());
+            record.sha256_hex = Some(finished.sha256_hex);
+        }
+        Ok(dest)
+    }
+
+    /// Cancel a download: a streaming one drops its sink and
+    /// removes the temp file; a queued one just never starts.
+    /// A finished download is untouched — cancelling it is a
+    /// no-op, not a delete.
+    pub fn cancel(&mut self, key: DownloadKey) {
+        if let Some(active) = self.active.remove(&key) {
+            let _ = std::fs::remove_file(active.sink.path());
+        }
+        if let Some(record) = self.records.iter_mut().find(|r| r.key == key)
+            && !record.is_terminal()
+        {
+            record.state = DownloadState::Cancelled;
+        }
+    }
+
+    /// Mark a download failed with `reason`: a streaming one
+    /// drops its sink and removes the temp file, like a cancel.
+    pub fn fail(&mut self, key: DownloadKey, reason: String) {
+        if let Some(active) = self.active.remove(&key) {
+            let _ = std::fs::remove_file(active.sink.path());
+        }
+        if let Some(record) = self.records.iter_mut().find(|r| r.key == key)
+            && !record.is_terminal()
+        {
+            record.state = DownloadState::Failed;
+            record.error = Some(reason);
+        }
+    }
+}
+
+/// SHA-256 (lowercase hex) + size of a file's bytes, streamed in
+/// 64 KiB reads — the `.part` fast path hashes the file without
+/// loading it whole.
+fn hash_file(path: &Path) -> io::Result<(String, u64)> {
+    let mut file = File::open(path)?;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 65536];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((to_hex(hasher.finish().as_ref()), size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,5 +1712,220 @@ mod tests {
             "http://cdn.example.com/f.zip",
             Some("inline")
         ));
+    }
+
+    // --- Shell download manager (Record 138, M10 Rec 4) ---
+
+    /// A scratch dir for one manager test: unique per test, so
+    /// parallel tests never share temp files or destinations.
+    fn manager_test_dir(name: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "pluto-download-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let temp = base.join("temp");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        (temp, dest)
+    }
+
+    fn test_prompt(filename: &str, size: Option<u64>) -> DownloadPrompt {
+        DownloadPrompt {
+            filename: filename.to_string(),
+            origin: "https://example.com".to_string(),
+            size,
+            needs_keep_confirmation: false,
+        }
+    }
+
+    #[test]
+    fn manager_offer_begin_write_finish_saves_file_0644() {
+        let (temp, dest) = manager_test_dir("manager-save");
+        let mut manager = DownloadManager::with_temp_dir(temp);
+        let key = (1, 7);
+        manager.offer(key, &test_prompt("report.pdf", Some(6)), "https://example.com/report.pdf");
+        let record = manager.record(key).unwrap();
+        assert_eq!(record.state, DownloadState::Queued);
+        assert_eq!(record.filename, "report.pdf");
+        assert_eq!(record.received, 0);
+        assert!(manager.active_summary().is_none());
+        assert_eq!(
+            manager.begin(key, &dest, "report.pdf", false).unwrap(),
+            BeginOutcome::Started
+        );
+        assert_eq!(manager.record(key).unwrap().state, DownloadState::Downloading);
+        manager.write_chunk(key, b"abc").unwrap();
+        manager.write_chunk(key, b"def").unwrap();
+        assert_eq!(manager.record(key).unwrap().received, 6);
+        assert_eq!(
+            manager.active_summary().as_deref(),
+            Some("Downloading report.pdf — 6 / 6 bytes")
+        );
+        let saved = manager.finish(key).unwrap();
+        assert_eq!(saved.file_name().unwrap(), "report.pdf");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"abcdef");
+        let record = manager.record(key).unwrap();
+        assert_eq!(record.state, DownloadState::Completed);
+        assert_eq!(record.sha256_hex.as_deref(), Some(hash_bytes(b"abcdef").as_str()));
+        assert_eq!(record.dest_path.as_deref(), Some(saved.as_path()));
+        assert!(manager.active_summary().is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&saved).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+            assert_eq!(mode & 0o111, 0);
+        }
+        // A chunk after finish is an error, not a silent write.
+        assert!(manager.write_chunk(key, b"x").is_err());
+        let _ = std::fs::remove_dir_all(dest.parent().unwrap());
+    }
+
+    #[test]
+    fn manager_size_mismatch_fails_and_removes_temp() {
+        let (temp, dest) = manager_test_dir("manager-mismatch");
+        let mut manager = DownloadManager::with_temp_dir(temp.clone());
+        let key = (1, 8);
+        manager.offer(key, &test_prompt("f.bin", Some(999)), "https://example.com/f.bin");
+        manager.begin(key, &dest, "f.bin", false).unwrap();
+        manager.write_chunk(key, b"abc").unwrap();
+        let temp_before: Vec<PathBuf> = std::fs::read_dir(&temp)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        assert_eq!(temp_before.len(), 1, "one temp file while streaming");
+        let err = manager.finish(key).unwrap_err();
+        assert!(err.contains("size mismatch"), "mismatch reported: {err}");
+        let record = manager.record(key).unwrap();
+        assert_eq!(record.state, DownloadState::Failed);
+        assert!(record.error.as_deref().unwrap().contains("size mismatch"));
+        assert!(!temp_before[0].exists(), "temp file removed on mismatch");
+        assert!(!dest.join("f.bin").exists(), "no truncated file lands");
+        let _ = std::fs::remove_dir_all(dest.parent().unwrap());
+    }
+
+    #[test]
+    fn manager_cancel_removes_temp_and_queued_cancel_never_writes() {
+        let (temp, dest) = manager_test_dir("manager-cancel");
+        let mut manager = DownloadManager::with_temp_dir(temp.clone());
+        let key = (1, 9);
+        manager.offer(key, &test_prompt("a.bin", Some(10)), "https://example.com/a.bin");
+        // Cancel while queued: nothing was ever written.
+        manager.cancel(key);
+        assert_eq!(manager.record(key).unwrap().state, DownloadState::Cancelled);
+        assert!(std::fs::read_dir(&temp).unwrap().next().is_none());
+        // A second download, cancelled mid-stream: temp removed.
+        let key2 = (1, 10);
+        manager.offer(key2, &test_prompt("b.bin", Some(10)), "https://example.com/b.bin");
+        manager.begin(key2, &dest, "b.bin", false).unwrap();
+        manager.write_chunk(key2, b"abc").unwrap();
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 1);
+        manager.cancel(key2);
+        assert_eq!(manager.record(key2).unwrap().state, DownloadState::Cancelled);
+        assert!(std::fs::read_dir(&temp).unwrap().next().is_none());
+        assert!(!dest.join("b.bin").exists());
+        // Cancelling a finished download is a no-op, not a delete.
+        let key3 = (1, 11);
+        manager.offer(key3, &test_prompt("c.bin", Some(3)), "https://example.com/c.bin");
+        manager.begin(key3, &dest, "c.bin", false).unwrap();
+        manager.write_chunk(key3, b"abc").unwrap();
+        let saved = manager.finish(key3).unwrap();
+        manager.cancel(key3);
+        assert_eq!(manager.record(key3).unwrap().state, DownloadState::Completed);
+        assert!(saved.exists(), "cancel must not delete a saved file");
+        let _ = std::fs::remove_dir_all(dest.parent().unwrap());
+    }
+
+    #[test]
+    fn manager_complete_part_finalizes_without_streaming() {
+        let (temp, dest) = manager_test_dir("manager-part");
+        let mut manager = DownloadManager::with_temp_dir(temp);
+        let key = (1, 12);
+        // An earlier interrupted attempt left a complete .part.
+        std::fs::write(dest.join("report.pdf.part"), b"complete-bytes").unwrap();
+        manager.offer(
+            key,
+            &test_prompt("report.pdf", Some(14)),
+            "https://example.com/report.pdf",
+        );
+        let outcome = manager.begin(key, &dest, "report.pdf", false).unwrap();
+        let dest_path = match outcome {
+            BeginOutcome::CompletedImmediately(path) => path,
+            BeginOutcome::Started => panic!("complete .part must finalise at once"),
+        };
+        assert_eq!(dest_path.file_name().unwrap(), "report.pdf");
+        assert_eq!(std::fs::read(&dest_path).unwrap(), b"complete-bytes");
+        assert!(!dest.join("report.pdf.part").exists(), ".part consumed");
+        let record = manager.record(key).unwrap();
+        assert_eq!(record.state, DownloadState::Completed);
+        assert_eq!(
+            record.sha256_hex.as_deref(),
+            Some(hash_bytes(b"complete-bytes").as_str())
+        );
+        // No sink was ever created, so finish() has nothing to do —
+        // the download is already complete.
+        assert!(manager.finish(key).is_err());
+        let _ = std::fs::remove_dir_all(dest.parent().unwrap());
+    }
+
+    #[test]
+    fn manager_stale_part_is_removed_and_download_starts_fresh() {
+        let (temp, dest) = manager_test_dir("manager-stale-part");
+        let mut manager = DownloadManager::with_temp_dir(temp);
+        let key = (1, 13);
+        // An earlier interrupted attempt left an incomplete .part.
+        std::fs::write(dest.join("f.bin.part"), b"ab").unwrap();
+        manager.offer(key, &test_prompt("f.bin", Some(10)), "https://example.com/f.bin");
+        assert_eq!(
+            manager.begin(key, &dest, "f.bin", false).unwrap(),
+            BeginOutcome::Started
+        );
+        assert!(!dest.join("f.bin.part").exists(), "stale part removed");
+        manager.write_chunk(key, b"0123456789").unwrap();
+        let saved = manager.finish(key).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"0123456789");
+        let _ = std::fs::remove_dir_all(dest.parent().unwrap());
+    }
+
+    #[test]
+    fn manager_unknown_size_shows_bytes_not_percent() {
+        let (temp, dest) = manager_test_dir("manager-unknown-size");
+        let mut manager = DownloadManager::with_temp_dir(temp);
+        let key = (2, 1);
+        manager.offer(key, &test_prompt("stream.bin", None), "https://example.com/stream.bin");
+        manager.begin(key, &dest, "stream.bin", false).unwrap();
+        manager.write_chunk(key, b"abc").unwrap();
+        assert_eq!(
+            manager.active_summary().as_deref(),
+            Some("Downloading stream.bin — 3 bytes")
+        );
+        // No Content-Length: any size finalises.
+        let saved = manager.finish(key).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(dest.parent().unwrap());
+    }
+
+    #[test]
+    fn manager_evicts_oldest_terminal_record_past_cap() {
+        let (temp, _dest) = manager_test_dir("manager-cap");
+        let mut manager = DownloadManager::with_temp_dir(temp);
+        for i in 0..=DOWNLOAD_RECORD_CAP as u64 {
+            let key = (1, i);
+            manager.offer(key, &test_prompt("f.bin", None), "https://example.com/f.bin");
+            manager.cancel(key);
+        }
+        assert_eq!(manager.records().len(), DOWNLOAD_RECORD_CAP);
+        assert!(manager.record((1, 0)).is_none(), "oldest evicted");
+        assert!(manager.record((1, DOWNLOAD_RECORD_CAP as u64)).is_some());
+        // A queued (non-terminal) offer still lands — the cap
+        // evicts a terminal record to make room, never an active
+        // one.
+        let queued_key = (1, 9999);
+        manager.offer(queued_key, &test_prompt("live.bin", None), "https://example.com/live.bin");
+        assert!(manager.record(queued_key).is_some());
+        assert_eq!(manager.records().len(), DOWNLOAD_RECORD_CAP);
+        let _ = std::fs::remove_dir_all(_dest.parent().unwrap());
     }
 }

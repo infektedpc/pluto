@@ -2085,11 +2085,36 @@ enum LoadOutcome {
         document: Box<Document>,
         final_url: String,
     },
+    /// Record 138 (M10 Rec 4): the navigation's response said
+    /// "save" — the prompt + whole body, for the shell's
+    /// download manager. The body is a plain `Vec<u8>` (already
+    /// heap-allocated — boxing it would be a pointless extra
+    /// allocation, clippy `box_collection`); the prompt's `size`
+    /// already carries the `Content-Length`, so no separate
+    /// length rides along.
+    Download {
+        epoch: u64,
+        prompt: crate::downloads::DownloadPrompt,
+        body: Vec<u8>,
+        final_url: String,
+    },
     Failed {
         epoch: u64,
         url: String,
         reason: String,
     },
+}
+
+/// A download the worker offered and is holding the body for
+/// (Record 138, M10 Rec 4): the shell prompts first, and the
+/// body streams only on `DownloadAccepted` — or is dropped on
+/// `DownloadCancelled` / a new navigation. One pending download
+/// per tab: a second offer replaces the first (the shell is told
+/// to cancel the old id first — see `handle_nav_outcome`).
+struct PendingDownload {
+    download_id: u64,
+    prompt: crate::downloads::DownloadPrompt,
+    body: Vec<u8>,
 }
 
 /// The tab thread's state: everything the per-tab worker owns.
@@ -2322,6 +2347,17 @@ struct TabState {
     /// Rec 8): `DidCommit` carries it to the shell, which replaces
     /// instead of pushing. Set by `start_navigation`.
     nav_replace: bool,
+    /// The download this tab offered and is holding the body
+    /// for (Record 138, M10 Rec 4): set in `handle_nav_outcome`
+    /// when a navigation resolves to a download, cleared on
+    /// `DownloadAccepted` (after streaming), `DownloadCancelled`,
+    /// or a new navigation. One at a time: a second offer
+    /// replaces the first.
+    pending_download: Option<PendingDownload>,
+    /// The next per-tab download id (Record 138): minted in
+    /// `handle_nav_outcome`, echoed in the offer and in the
+    /// shell's accept/cancel answers.
+    next_download_id: u64,
     /// Pending `popstate` for a Back/Forward traversal (Stage 16
     /// Phase 3, Rec 8/9): `Some(state_json)` while a traversal
     /// navigation is in flight — the state is restored into the
@@ -2596,6 +2632,8 @@ impl TabState {
             nav_epoch: 0,
             nav_cancel: None,
             nav_replace: false,
+            pending_download: None,
+            next_download_id: 0,
             pending_popstate: None,
             staged_history_push: Vec::new(),
             staged_history_replace: Vec::new(),
@@ -3302,6 +3340,79 @@ async fn handle_single_command(
             };
             if let Some(js) = state.tab_js.as_mut() {
                 js.deliver_ws_event(ws_event);
+            }
+        }
+        BrowserToRenderer::DownloadAccepted { download_id } => {
+            // Record 138 (M10 Rec 4): the user saved the offered
+            // download — stream the pending body to the shell in
+            // `DOWNLOAD_IPC_CHUNK_BYTES` pieces, then the end
+            // marker. The shell writes each chunk through
+            // `DownloadSink` and finalises on the end marker.
+            // An unknown id means the offer is gone (a new
+            // navigation dropped it, or a superseding offer
+            // replaced it) — answer `DownloadGone` so the shell
+            // fails the record instead of waiting on a stream
+            // that will never come. (The check reads first: a
+            // stale accept must never drop a live pending
+            // download for another id.) A send that fails means
+            // the shell is gone; the rest of the chunks are
+            // dropped with it, and the tab loop carries on.
+            if !state
+                .pending_download
+                .as_ref()
+                .is_some_and(|p| p.download_id == download_id)
+            {
+                let _ = emit_tab(
+                    events,
+                    RendererToBrowser::DownloadGone { download_id },
+                )
+                .await;
+                return true;
+            }
+            let pending = state
+                .pending_download
+                .take()
+                .expect("pending download checked above");
+            eprintln!(
+                "[pluto-worker] download accepted id={download_id} file={} bytes={}",
+                pending.prompt.filename,
+                pending.body.len()
+            );
+            let mut sent = true;
+            for chunk in pending.body.chunks(pluto_ipc::DOWNLOAD_IPC_CHUNK_BYTES) {
+                if !emit_tab(
+                    events,
+                    RendererToBrowser::DownloadChunk {
+                        download_id,
+                        bytes: chunk.to_vec(),
+                    },
+                )
+                .await
+                {
+                    sent = false;
+                    break;
+                }
+            }
+            if sent {
+                let _ = emit_tab(
+                    events,
+                    RendererToBrowser::DownloadStreamEnd { download_id },
+                )
+                .await;
+            }
+        }
+        BrowserToRenderer::DownloadCancelled { download_id } => {
+            // Record 138 (M10 Rec 4): the user cancelled the
+            // offered download (or the tab navigated away while
+            // the prompt was open) — drop the pending body.
+            // Nothing was written; an unknown id is ignored
+            // (the offer already streamed, or never existed).
+            if state
+                .pending_download
+                .as_ref()
+                .is_some_and(|p| p.download_id == download_id)
+            {
+                state.pending_download = None;
             }
         }
         BrowserToRenderer::DevToolsEval { source } => {
@@ -5217,6 +5328,14 @@ fn start_navigation_with_body(
     if let Some(handle) = state.load_handle.take() {
         handle.abort();
     }
+    // Record 138 (M10 Rec 4): a new navigation abandons any
+    // pending download offer — its body is dropped here, and
+    // the shell closes the prompt when this navigation commits
+    // (or fails), cancelling the queued record. An accept that
+    // races the abandon gets `DownloadGone` (see
+    // `handle_single_command`), so the shell never waits on a
+    // stream that will never come.
+    state.pending_download = None;
     state.nav_epoch += 1;
     let epoch = state.nav_epoch;
     // Stage 18 (M9 stage 3): a navigation drops the old page's
@@ -5386,9 +5505,23 @@ fn start_navigation_with_body(
         )
         .await;
         let outcome = match outcome {
-            Ok((document, final_url)) => LoadOutcome::Loaded {
+            Ok(page::PageLoad::Document(document, final_url)) => LoadOutcome::Loaded {
                 epoch,
-                document: Box::new(document),
+                document,
+                final_url,
+            },
+            // Record 138 (M10 Rec 4): a download resolves here,
+            // not as a failure — the body rides to the tab thread,
+            // which offers it to the shell for the prompt.
+            Ok(page::PageLoad::Download {
+                prompt,
+                body,
+                final_url,
+                ..
+            }) => LoadOutcome::Download {
+                epoch,
+                prompt,
+                body,
                 final_url,
             },
             Err(reason) => LoadOutcome::Failed {
@@ -5415,7 +5548,9 @@ async fn handle_nav_outcome(
     outcome: LoadOutcome,
 ) {
     let epoch = match &outcome {
-        LoadOutcome::Loaded { epoch, .. } | LoadOutcome::Failed { epoch, .. } => *epoch,
+        LoadOutcome::Loaded { epoch, .. }
+        | LoadOutcome::Download { epoch, .. }
+        | LoadOutcome::Failed { epoch, .. } => *epoch,
     };
     if epoch != state.nav_epoch {
         eprintln!("[pluto] discarding stale navigation outcome (epoch {epoch})");
@@ -5516,6 +5651,52 @@ async fn handle_nav_outcome(
                 && let Some(js) = state.tab_js.as_mut() {
                     js.dispatch_popstate(state_json);
                 }
+        }
+        LoadOutcome::Download {
+            prompt,
+            body,
+            final_url,
+            ..
+        } => {
+            // Record 138 (M10 Rec 4): the navigation resolved to
+            // a download — no document commits, no error page,
+            // no history entry: the tab keeps showing its current
+            // page, and the shell prompts for the save. The body
+            // stays in the worker until the shell answers.
+            eprintln!(
+                "[pluto-worker] nav outcome download epoch={epoch} url={final_url} file={}",
+                prompt.filename
+            );
+            // A second offer replaces the first: the old body is
+            // dropped, and the shell is told its offer is gone
+            // (its prompt closes; the record fails — it never
+            // streams).
+            if let Some(old) = state.pending_download.take() {
+                let _ = emit_tab(
+                    events,
+                    RendererToBrowser::DownloadGone {
+                        download_id: old.download_id,
+                    },
+                )
+                .await;
+            }
+            let download_id = state.next_download_id;
+            state.next_download_id += 1;
+            let offer = RendererToBrowser::DownloadOffered {
+                download_id,
+                url: final_url.clone(),
+                filename: prompt.filename.clone(),
+                origin: prompt.origin.clone(),
+                size: prompt.size,
+                needs_keep_confirmation: prompt.needs_keep_confirmation,
+                epoch,
+            };
+            state.pending_download = Some(PendingDownload {
+                download_id,
+                prompt,
+                body,
+            });
+            let _ = emit_tab(events, offer).await;
         }
         LoadOutcome::Failed { url, reason, .. } => {
             eprintln!("[pluto] worker fetch failed: {reason}");

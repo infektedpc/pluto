@@ -742,6 +742,45 @@ pub struct PostBody {
 }
 
 /// Load a page, with an optional [`ScriptHooks`] runner attached:
+/// What a navigation load produced (Record 138, M10 Rec 4):
+/// either a parsed document ready to commit, or a download —
+/// the response said "save", never "render". A download carries
+/// the whole body: the shell's download manager streams it to
+/// disk through `DownloadSink` (v1 — the body is already in
+/// memory here; a chunked broker stream is the follow-up, not
+/// this round). The bytes are never parsed and nothing is
+/// written by the loader itself.
+pub enum PageLoad {
+    /// A parsed document plus its final URL (after redirects).
+    /// Boxed: a `Document` is far larger than the `Download`
+    /// variant's payloads (clippy `large_enum_variant`).
+    Document(Box<Document>, String),
+    /// A download: the prompt the shell shows (filename +
+    /// origin + size + the "Keep" flag), the whole response
+    /// body, and the final URL. The prompt's `size` is filled
+    /// from the response's `Content-Length` (see the loader
+    /// below) — no separate length rides along.
+    Download {
+        prompt: crate::downloads::DownloadPrompt,
+        body: Vec<u8>,
+        final_url: String,
+    },
+}
+
+impl PageLoad {
+    /// The loaded document + final URL, or panic: for tests
+    /// whose fixture is a page, never a download.
+    #[cfg(test)]
+    fn expect_document(self) -> (Document, String) {
+        match self {
+            PageLoad::Document(document, url) => (*document, url),
+            PageLoad::Download { prompt, .. } => {
+                panic!("expected a document, got a download: {}", prompt.filename)
+            }
+        }
+    }
+}
+
 /// parser-blocking scripts execute at their pause, async scripts on
 /// arrival, defer scripts after the parse, and `DOMContentLoaded`
 /// fires once the defer queue drains. `None` keeps the old
@@ -763,14 +802,17 @@ pub async fn load_page_cancellable_with_hooks(
     // `Referer`. False for every other navigation (typed URL,
     // link click, reload, traversal).
     no_referrer: bool,
-) -> Result<(Document, String), String> {
+) -> Result<PageLoad, String> {
     // Stage 13 Rec 12c: the internal crash page renders locally
     // — no fetch, no gates — from the fixed crash document. It is
     // only ever reached by the shell navigating a crashed tab to
     // `about:crashed`; it is not a user-navigable URL.
     if url == "about:crashed" {
-        return Ok((
-            parse_document_with_base(&crash_document(), "about:crashed"),
+        return Ok(PageLoad::Document(
+            Box::new(parse_document_with_base(
+                &crash_document(),
+                "about:crashed",
+            )),
             "about:crashed".to_string(),
         ));
     }
@@ -785,11 +827,11 @@ pub async fn load_page_cancellable_with_hooks(
     // rejects non-http(s) schemes — that is the `fetch()` API,
     // not the document loader, and stays as is.
     if url == "about:blank" {
-        return Ok((
-            parse_document_with_base(
+        return Ok(PageLoad::Document(
+            Box::new(parse_document_with_base(
                 "<!doctype html><html><head></head><body></body></html>",
                 "about:blank",
-            ),
+            )),
             "about:blank".to_string(),
         ));
     }
@@ -822,7 +864,7 @@ pub async fn load_page_cancellable_with_hooks(
     // (bytes vs Content-Length) to the shell's progress bar via
     // the sink; without a sink the callback is a no-op.
     let progress_tx = sinks.progress.clone();
-    let response = match fetch
+    let mut response = match fetch
         .fetch_with_progress(request, cancel.clone(), move |received, total| {
             if let Some(tx) = &progress_tx {
                 let _ = tx.send((received, total));
@@ -878,10 +920,12 @@ pub async fn load_page_cancellable_with_hooks(
     // (the net layer already refused attachment-disposition
     // mixed downloads; this also catches an octet-stream
     // download served over http from a secure context).
-    // The save itself needs the prompt UI (M10): the report
-    // forbids silent auto-save, so until the prompt exists the
-    // load fails with the filename — the bytes are never parsed
-    // and nothing is written to disk.
+    // Record 138 (M10 Rec 4): a download is a `PageLoad`
+    // outcome, not an error — the worker routes the prompt +
+    // body to the shell's download manager, which prompts first
+    // (prompt always, no silent auto-save) and only then
+    // streams the body through `DownloadSink`. The bytes are
+    // never parsed and nothing is written here.
     {
         use crate::downloads::{DownloadDecision, decide_with_sniff, is_mixed_download_blocked};
         let disposition = response
@@ -923,16 +967,21 @@ pub async fn load_page_cancellable_with_hooks(
             DownloadDecision::BlockMixed => {
                 return Err(format!("mixed download blocked: {final_url}"));
             }
-            DownloadDecision::Download(prompt) => {
-                let size = response
+            DownloadDecision::Download(mut prompt) => {
+                // The decision inputs carry no length; the
+                // prompt's `size` is filled here from the
+                // response headers (see `DownloadPrompt`).
+                let content_length = response
                     .headers
                     .get("content-length")
                     .and_then(|v| v.to_str().ok())
-                    .unwrap_or("unknown");
-                return Err(format!(
-                    "download: {} ({} bytes) from {} — saving needs the download prompt (M10)",
-                    prompt.filename, size, prompt.origin
-                ));
+                    .and_then(|v| v.parse::<u64>().ok());
+                prompt.size = content_length;
+                return Ok(PageLoad::Download {
+                    prompt,
+                    body: std::mem::take(&mut response.body),
+                    final_url,
+                });
             }
         }
     }
@@ -1031,7 +1080,7 @@ pub async fn load_page_cancellable_with_hooks(
         document.defer_scripts.len(),
         document.async_scripts.len()
     );
-    Ok((document, final_url))
+    Ok(PageLoad::Document(Box::new(document), final_url))
 }
 
 /// Fire-and-forget fetches for the preload scanner's discoveries.
@@ -2983,7 +3032,7 @@ mod tests {
         let (doc, final_url) =
             load_page_cancellable_with_hooks(&fetch, url.clone(), CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
                 .await
-                .expect("page loads");
+                .expect("page loads").expect_document();
         assert_eq!(final_url, url);
         // Layout at a non-default viewport: the viewport flows
         // through the fetch path, and the canvas covers it exactly.
@@ -3033,13 +3082,23 @@ mod tests {
         let url = format!("http://127.0.0.1:{}/", addr.port());
         let loader = ResourceLoader::new();
         let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
-        let err = load_page_cancellable_with_hooks(&fetch, url, CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
+        // Record 138 (M10 Rec 4): an attachment is a download
+        // outcome now, not a load error — the prompt + body go
+        // to the shell's download manager, and the bytes are
+        // never parsed as a page.
+        let loaded = load_page_cancellable_with_hooks(&fetch, url, CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
             .await
-            .expect_err("an attachment must not load as a page");
-        assert!(
-            err.starts_with("download: evil.html"),
-            "the load fails naming the file, never parsing it: {err}"
-        );
+            .expect("an attachment load resolves to a download, not an error");
+        let PageLoad::Download {
+            prompt, body, ..
+        } = loaded
+        else {
+            panic!("an attachment must load as a download, never as a page");
+        };
+        assert_eq!(prompt.filename, "evil.html");
+        assert_eq!(prompt.origin, format!("http://127.0.0.1:{}", addr.port()));
+        assert_eq!(prompt.size, Some(body.len() as u64));
+        assert!(!body.is_empty(), "the body rides along for the sink");
     }
 
     /// Stage 11 Rec 1/9/10: a load reports image discoveries to
@@ -3082,7 +3141,7 @@ mod tests {
             module_sources: None,
             events: None,
         };
-        let (_, _) = load_page_cancellable_with_hooks(
+        let _ = load_page_cancellable_with_hooks(
             &fetch,
             url.clone(),
             CancellationToken::new(),
@@ -3096,7 +3155,7 @@ mod tests {
             false,
         )
         .await
-        .expect("page loads");
+        .expect("page loads").expect_document();
         // Exactly one image report: the 1x candidate for DPR 1.0 —
         // the 2x candidate and the plain src are never reported.
         let req = img_rx.try_recv().expect("one image report");
@@ -3140,7 +3199,7 @@ mod tests {
             false,
         )
         .await
-        .expect("about:blank loads without a fetch");
+        .expect("about:blank loads without a fetch").expect_document();
         assert_eq!(final_url, "about:blank");
         assert_eq!(document.base_url(), "about:blank");
         let dom = document.dom();
@@ -3169,7 +3228,7 @@ mod tests {
             false,
         )
         .await
-        .expect("about:crashed loads without a fetch");
+        .expect("about:crashed loads without a fetch").expect_document();
         assert_eq!(final_url, "about:crashed");
         let dom = document.dom();
         let root = dom.root().expect("crash page has a root");
@@ -3295,7 +3354,7 @@ mod tests {
         let (doc, _final_url) =
             load_page_cancellable_with_hooks(&fetch, url.clone(), CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
                 .await
-                .expect("page loads");
+                .expect("page loads").expect_document();
         assert_eq!(doc.base_url, url);
         let hits = hits.lock().unwrap();
         // The document, both sheets, the import, and both scripts
@@ -3403,7 +3462,7 @@ mod tests {
         let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
         let (doc, _) = load_page_cancellable_with_hooks(&fetch, url, CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
             .await
-            .expect("page loads");
+            .expect("page loads").expect_document();
         // Both paragraphs rendered (the parser resumed past the
         // inline script), and the script text was held.
         let display = layout_for(&doc, (800.0, 600.0));
@@ -3469,7 +3528,7 @@ mod tests {
         let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
         let (doc, _) = load_page_cancellable_with_hooks(&fetch, url, CancellationToken::new(), None, LoadSinks::none(), 0, 0, DEFAULT_VIEWPORT, None, "", false)
             .await
-            .expect("page loads despite the missing sheet");
+            .expect("page loads despite the missing sheet").expect_document();
         let display = layout_for(&doc, (800.0, 600.0));
         assert!(matches!(
             display.0[0],
@@ -3548,7 +3607,7 @@ mod tests {
             false,
         )
         .await
-        .expect("page loads despite the slow sheet");
+        .expect("page loads despite the slow sheet").expect_document();
         // The load committed at the 5 s deadline, not at the 6 s
         // sheet: it did not wait the sheet out.
         assert!(
