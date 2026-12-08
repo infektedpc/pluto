@@ -1174,6 +1174,23 @@ pub struct PlutoBrowser {
     /// area only. Starts at the default window size; corrected
     /// by `WindowResized`.
     window_size: (f32, f32),
+    /// The header tab strip's horizontal scroll offset in
+    /// logical px (record 142): reported by the strip
+    /// scrollable's `on_scroll`, so the scroll arrows know
+    /// which end is exhausted and the tab preview popup knows
+    /// where its tab sits. Starts at 0 (scrolled fully left).
+    tab_scroll_offset: f32,
+    /// The header tab strip's maximum scroll offset (record
+    /// 142): content width minus viewport width, from the same
+    /// `on_scroll` report; 0 when everything fits.
+    tab_scroll_max: f32,
+    /// The tab the mouse is hovering for the preview popup
+    /// (record 142): `Some(strip index)` while the cursor is
+    /// over a tab chip, else `None`. Cleared whenever the tab
+    /// list changes (new / close / select), since indices
+    /// shift — the overlay also guards the index, so a stale
+    /// value shows nothing instead of the wrong tab.
+    tab_preview: Option<usize>,
     /// The window's last reported position in logical px
     /// (record 135): `WindowMoved` updates it. `None` until
     /// the first move — and forever on Wayland, which never
@@ -1574,6 +1591,28 @@ pub enum Message {
     /// Select the tab at this strip index (Stage 11 Rec 4):
     /// clicking its tab-strip button, plus Ctrl+Tab to cycle.
     SelectTab(usize),
+    /// The header tab strip scrolled (record 142): the
+    /// scrollable's viewport report — the shell stores the
+    /// offset and max so the scroll arrows know which end is
+    /// exhausted and the preview popup knows where its tab
+    /// sits. No scrollbar is ever shown (the strip uses a
+    /// hidden scrollbar); the arrows are the scroll control.
+    TabStripScrolled(cosmic::iced::widget::scrollable::Viewport),
+    /// Scroll the header tab strip one tab width left (record
+    /// 142): the strip's "‹" arrow. Disabled (no press) at
+    /// offset 0.
+    TabStripScrollLeft,
+    /// Scroll the header tab strip one tab width right (record
+    /// 142): the strip's "›" arrow. Disabled (no press) at the
+    /// maximum offset.
+    TabStripScrollRight,
+    /// The mouse entered a tab chip (record 142): show that
+    /// tab's preview popup (title + URL + thumbnail
+    /// placeholder) under the strip.
+    TabPreviewHover(usize),
+    /// The mouse left a tab chip (record 142): hide the
+    /// preview popup.
+    TabPreviewLeave,
     /// Freeze / unfreeze the active tab (record 110): Ctrl+Shift+F
     /// and the hamburger menu's Freeze entry. A frozen tab's state
     /// is saved to disk and its renderer is shut down; unfreezing
@@ -3166,6 +3205,100 @@ impl PlutoBrowser {
         )
     }
 
+    /// The tab preview popup (record 142, Firefox-style round):
+    /// the hovered tab's title + URL + a thumbnail placeholder,
+    /// under the header strip and anchored to the tab's strip
+    /// position (see `tab_preview_left`). The popup holds no
+    /// interactive widgets, so it never takes focus, and it
+    /// closes when the mouse leaves the tab chip
+    /// (`TabPreviewLeave`) or the tab list changes. There is
+    /// no thumbnail source in the shell — no page capture
+    /// exists — so the thumbnail area is an honestly labelled
+    /// placeholder, never a faked screenshot. A tab with no
+    /// title shows its URL as the heading (the URL is real,
+    /// not an invented title).
+    fn tab_preview_overlay(&self) -> Option<Element<'_, Message>> {
+        let index = self.tab_preview?;
+        let tab = self.tabs.get(index)?;
+        let width = tab_width_for(
+            self.tabs.len(),
+            tab_strip_width(self.window_size.0),
+        );
+        let left = tab_preview_left(
+            index,
+            width,
+            self.tab_scroll_offset,
+            self.window_size.0,
+        );
+        let title = if tab.title.is_empty() {
+            tab.active_url.clone()
+        } else {
+            tab.title.clone()
+        };
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        items.push(
+            widget::row([
+                self.favicon_element(tab),
+                widget::text(title)
+                    .size(13)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into(),
+        );
+        items.push(
+            widget::text(tab.active_url.clone())
+                .size(11)
+                .width(Length::Fill)
+                .into(),
+        );
+        items.push(
+            widget::container(
+                widget::text("Thumbnail not captured").size(11),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(130.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|theme: &cosmic::Theme| {
+                use cosmic::iced::core::{Background, Border, Color, border::Radius};
+                let component = &theme.current_container().component;
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(Color::from(component.base))),
+                    border: Border {
+                        radius: Radius::from(4.0),
+                        width: 1.0,
+                        color: Color::from(component.divider),
+                    },
+                    ..Default::default()
+                }
+            })
+            .into(),
+        );
+        let panel = widget::column(items).spacing(8).padding(8);
+        let boxed = widget::container(panel)
+            .width(Length::Fixed(TAB_PREVIEW_WIDTH))
+            .style(panel_container_style);
+        Some(
+            widget::column([
+                cosmic::iced::widget::space()
+                    .height(Length::Fixed(TAB_PREVIEW_TOP))
+                    .into(),
+                widget::row([
+                    cosmic::iced::widget::space()
+                        .width(Length::Fixed(left))
+                        .into(),
+                    boxed.into(),
+                    cosmic::iced::widget::space().width(Length::Fill).into(),
+                ])
+                .into(),
+            ])
+            .into(),
+        )
+    }
+
     /// A folder's dropdown under the bookmarks bar (bookmarks
     /// round, 2026-11-28): the folder's bookmarks, one click to
     /// navigate; an empty folder says so instead of showing a
@@ -3267,13 +3400,25 @@ impl PlutoBrowser {
     /// spanning the full width, with the floating tab columns
     /// layered on top of it (and the hover flyout above those).
     /// The header tab strip (record 131, replaces the bottom tab
-    /// bar of record 110): one horizontal tab per open tab —
-    /// favicon + site name (28-char ellipsis, as the old flyout
-    /// showed) — plus the "+" new-tab button. The strip scrolls
-    /// horizontally when the tabs overflow; each tab keeps its
-    /// fixed width, so tabs never shrink to nothing. A frozen tab
-    /// shows a ❄ before its name.
+    /// bar of record 110; Firefox-style round, record 142): one
+    /// horizontal tab per open tab — favicon + site name — plus
+    /// the "+" new-tab button. A frozen tab shows a ❄ before
+    /// its name.
     ///
+    /// Record 142 (Joel's five requirements): the strip NEVER
+    /// shows a scrollbar (the scrollable uses a hidden
+    /// scrollbar); tabs SHRINK as more open, from 176 px down
+    /// to a 76 px minimum, and only when pinned at the minimum
+    /// and still overflowing does the strip scroll; the title
+    /// text FADES at its right edge instead of hard-clipping
+    /// (see `tab_button`); SCROLL ARROWS ("‹" / "›") appear at
+    /// the strip ends when it overflows, each disabled at its
+    /// end; hovering a tab shows a PREVIEW popup (title + URL +
+    /// thumbnail placeholder) under the strip (see
+    /// `tab_preview_overlay`). The arrows take layout space
+    /// only when the strip overflows at minimum width, and
+    /// their presence is a pure function of tab count and strip
+    /// width — never of scroll state — so they cannot flap.
     /// The strip is `Fill` width inside the header's center
     /// region (record 134): libcosmic's header bar wraps the
     /// center elements in a Fill-width container with
@@ -3295,9 +3440,13 @@ impl PlutoBrowser {
     /// exactly this); the header's own start/end padding and the
     /// gap before the window controls still drag.
     fn header_tab_bar(&self) -> Element<'_, Message> {
+        let count = self.tabs.len();
+        let strip_width = tab_strip_width(self.window_size.0);
+        let overflow = tab_strip_overflow(count, strip_width);
+        let width = tab_width_for(count, strip_width);
         let mut children: Vec<Element<'_, Message>> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
-            children.push(self.tab_button(i, tab));
+            children.push(self.tab_button(i, tab, width));
         }
         children.push(
             widget::button::text("+")
@@ -3311,16 +3460,44 @@ impl PlutoBrowser {
             .spacing(TAB_GAP)
             .width(Length::Shrink)
             .align_y(Alignment::Center);
-        // Record 134: the scrollable viewport is Fill, so the
-        // strip takes the whole center region and the tabs start
-        // at the left. The row inside stays Shrink (content-sized)
-        // so overflow still scrolls exactly as record 131 proved.
-        cosmic::iced::widget::scrollable(row)
+        // Record 142: the scrollbar is hidden — NO SCROLLBAR
+        // EVER — and the strip reports its viewport, so the
+        // arrows and the preview anchor know the scroll offset.
+        let scrolled = cosmic::iced::widget::scrollable(row)
+            .id(cosmic::iced::core::widget::Id::new(TAB_STRIP_SCROLL_ID))
             .width(Length::Fill)
             .height(Length::Fixed(TAB_BAR_BUTTON))
             .direction(cosmic::iced::widget::scrollable::Direction::Horizontal(
-                Default::default(),
+                cosmic::iced::widget::scrollable::Scrollbar::hidden(),
             ))
+            .on_scroll(Message::TabStripScrolled);
+        if !overflow {
+            return scrolled.into();
+        }
+        // Record 142: scroll arrows at both ends, in-flow like
+        // Firefox — each is a live button only while its
+        // direction has room; at an end it renders without a
+        // press (the theme's disabled look) instead of
+        // vanishing, so the strip never re-lays-out as the
+        // arrows enable/disable.
+        let mut left = widget::button::text("‹")
+            .class(accent_hover_button_style(SmallButtonBase::Text, false))
+            .width(Length::Fixed(TAB_BAR_BUTTON))
+            .height(Length::Fixed(TAB_BAR_BUTTON));
+        if self.tab_scroll_offset > 0.0 {
+            left = left.on_press(Message::TabStripScrollLeft);
+        }
+        let mut right = widget::button::text("›")
+            .class(accent_hover_button_style(SmallButtonBase::Text, false))
+            .width(Length::Fixed(TAB_BAR_BUTTON))
+            .height(Length::Fixed(TAB_BAR_BUTTON));
+        if self.tab_scroll_offset < self.tab_scroll_max {
+            right = right.on_press(Message::TabStripScrollRight);
+        }
+        widget::row([left.into(), scrolled.into(), right.into()])
+            .spacing(TAB_GAP)
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
             .into()
     }
 
@@ -3338,13 +3515,28 @@ impl PlutoBrowser {
     /// 134), so it is unmistakable at a glance.
     /// (Record 131: the tab no longer plays a slide on select —
     /// the switch is instant.)
-    fn tab_button<'a>(&'a self, index: usize, tab: &'a Tab) -> Element<'a, Message> {
+    ///
+    /// Record 142: `width` is the shared tab width for this
+    /// strip (see `tab_width_for`) — tabs shrink as more open
+    /// instead of a fixed 176 px. The title is NOT ellipsized:
+    /// the full title renders and clips at the title box's
+    /// edge, where the fade overlay dissolves it — a hard "…"
+    /// cut is exactly what Joel asked to replace. Hovering the
+    /// chip shows the tab preview popup (`TabPreviewHover` /
+    /// `TabPreviewLeave`); the mouse area reports enter/exit
+    /// only, so clicks still reach the buttons inside it.
+    fn tab_button<'a>(
+        &'a self,
+        index: usize,
+        tab: &'a Tab,
+        width: f32,
+    ) -> Element<'a, Message> {
         let active = index == self.active_tab;
         let mut row_children: Vec<Element<'_, Message>> = vec![self.favicon_element(tab)];
         let title = if tab.frozen {
-            format!("❄ {}", ellipsize(&tab.title, 28))
+            format!("❄ {}", tab.title)
         } else {
-            ellipsize(&tab.title, 28)
+            tab.title.clone()
         };
         // Record 134: the title is scheme white, not the
         // inherited theme text colour — the chip sits on the dark
@@ -3353,15 +3545,40 @@ impl PlutoBrowser {
         // `favicon_element`: `.color()` does not compile on the
         // pinned libcosmic — `Text::Custom` is a fn pointer, so
         // `From<StyleFn>` is unimplemented for `theme::Text`.)
-        row_children.push(
-            widget::text(title)
-                .class(cosmic::theme::Text::Color(crate::shell_theme::white(
-                    &cosmic::theme::active(),
-                )))
-                .width(Length::Fill)
-                .size(12)
-                .into(),
-        );
+        //
+        // Record 142: the title area is a stack — the text, and
+        // the fade canvas over its right edge. Both children
+        // ride in full-height containers so the text stays
+        // vertically centred in the 28 px chip (a bare text
+        // child would sit at the stack's top). The fade's end
+        // colour is the chip's own background, so it is
+        // invisible over empty space and only shows where
+        // glyphs run under it.
+        let theme = cosmic::theme::active();
+        let fade_end = tab_chip_background(&theme, active, tab.frozen);
+        let title_area = cosmic::iced::widget::stack(vec![
+            widget::container(
+                widget::text(title)
+                    .class(cosmic::theme::Text::Color(crate::shell_theme::white(&theme)))
+                    .width(Length::Fill)
+                    .size(12),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .into(),
+            widget::container(
+                cosmic::iced::widget::canvas(TabTitleFade { end: fade_end })
+                    .width(Length::Fixed(TAB_TITLE_FADE_WIDTH))
+                    .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .into(),
+        ])
+        .width(Length::Fill);
+        row_children.push(title_area.into());
         row_children.push(
             widget::button::text("×")
                 .class(accent_hover_button_style(SmallButtonBase::Text, false))
@@ -3375,7 +3592,7 @@ impl PlutoBrowser {
         )
         .class(cosmic::theme::Button::Transparent)
         .on_press(Message::SelectTab(index))
-        .width(Length::Fixed(TAB_WIDTH))
+        .width(Length::Fixed(width))
         .height(Length::Fixed(TAB_BAR_BUTTON));
         let chip = widget::container(button)
             .style(move |theme| tab_chip_style(theme, active, tab.frozen));
@@ -3404,16 +3621,21 @@ impl PlutoBrowser {
                 .into(),
             );
         }
-        if underlays.is_empty() {
-            return chip.into();
-        }
-        let mut stack = cosmic::iced::widget::stack(vec![chip.into()]);
-        for underlay in underlays {
-            stack = stack.push_under(underlay);
-        }
-        stack
-            .width(Length::Fixed(TAB_WIDTH))
-            .height(Length::Fixed(TAB_BAR_BUTTON))
+        let element: Element<'_, Message> = if underlays.is_empty() {
+            chip.into()
+        } else {
+            let mut stack = cosmic::iced::widget::stack(vec![chip.into()]);
+            for underlay in underlays {
+                stack = stack.push_under(underlay);
+            }
+            stack
+                .width(Length::Fixed(width))
+                .height(Length::Fixed(TAB_BAR_BUTTON))
+                .into()
+        };
+        cosmic::iced::widget::mouse_area(element)
+            .on_enter(Message::TabPreviewHover(index))
+            .on_exit(Message::TabPreviewLeave)
             .into()
     }
 
@@ -5083,6 +5305,208 @@ pub const TAB_GAP: f32 = 4.0;
 /// scrolls the strip instead.
 pub const TAB_WIDTH: f32 = 176.0;
 
+/// One horizontal tab's MINIMUM width in the header tab strip
+/// (record 142, Firefox-style round): tabs shrink toward this
+/// as more open — favicon + a sliver of title + the × — and
+/// only when pinned here and still overflowing does the strip
+/// scroll. Below this a tab is unreadable, so the strip
+/// scrolls instead of shrinking further.
+pub const TAB_MIN_WIDTH: f32 = 76.0;
+
+/// The header tab strip's width reserve (record 142): the
+/// center slot libcosmic gives the strip is the window width
+/// minus this. Derived from the pinned libcosmic's header
+/// layout (`header_bar.rs` + `app/mod.rs`): the header content
+/// is the window minus 16 px of horizontal padding (7 px
+/// header + 1 px outer frame floating, 8 + 0 maximised — the
+/// same 16 either way), and the center slot loses the end
+/// controls (three 32 px window buttons + 2 × `space_xxs`
+/// spacing ≈ 112 px) plus the 8 px slot gaps on both sides —
+/// 16 + 112 + 8 + 8 = 144. Deliberately conservative: if the
+/// theme ever widens the controls, tabs shrink a touch early
+/// rather than overflowing with no arrows to scroll them.
+pub const TAB_STRIP_RESERVE: f32 = 144.0;
+
+/// The header tab strip's left edge in window coordinates
+/// (record 142): outer frame 1 px + header left padding 7 px
+/// + empty start slot 0 px + the 8 px slot gap = 16 px
+///   (maximised: 0 + 8 + 0 + 8 — the same 16). The tab preview
+///   popup anchors to this + the tab's strip offset.
+pub const TAB_STRIP_LEFT: f32 = 16.0;
+
+/// The scrollable strip's widget id (record 142): the scroll
+/// arrows drive it with `scrollable::scroll_to`.
+pub const TAB_STRIP_SCROLL_ID: &str = "pluto-tab-strip";
+
+/// How wide the title-fade overlay is (record 142): the
+/// rightmost 24 px of a tab's title area fade from transparent
+/// to the chip background, so a clipped title dissolves
+/// instead of ending in a hard edge.
+pub const TAB_TITLE_FADE_WIDTH: f32 = 24.0;
+
+/// The tab preview popup's top edge (record 142): the header
+/// is 48 px tall (32 px bar + padding, floating or maximised),
+/// so 52 px clears it with a 4 px gap.
+pub const TAB_PREVIEW_TOP: f32 = 52.0;
+
+/// The tab preview popup's fixed width (record 142): title +
+/// URL over a 232 px thumbnail placeholder.
+pub const TAB_PREVIEW_WIDTH: f32 = 264.0;
+
+/// The header tab strip's width from the window width (record
+/// 142): the center slot libcosmic gives the strip — see
+/// [`TAB_STRIP_RESERVE`].
+pub fn tab_strip_width(window_width: f32) -> f32 {
+    (window_width - TAB_STRIP_RESERVE).max(0.0)
+}
+
+/// Whether the tab strip overflows at its minimum tab width
+/// (record 142): `tab_count` tabs pinned at [`TAB_MIN_WIDTH`]
+/// plus the gaps between them and the "+" button still exceed
+/// the strip. This is the ONLY overflow test — tabs shrink
+/// first (Firefox), the strip scrolls only when shrinking
+/// cannot fit them. A pure function of count and strip width,
+/// so the arrows' presence never depends on scroll state and
+/// cannot flap.
+pub fn tab_strip_overflow(tab_count: usize, strip_width: f32) -> bool {
+    let count = tab_count as f32;
+    count * TAB_MIN_WIDTH + count * TAB_GAP + TAB_BAR_BUTTON > strip_width
+}
+
+/// One tab's width for `tab_count` tabs in a strip
+/// `strip_width` wide (record 142): the strip's width shared
+/// evenly, clamped to [`TAB_MIN_WIDTH`]..=[`TAB_WIDTH`].
+/// When the strip overflows, the scroll arrows' space is
+/// reserved first (two 28 px arrows + gaps), so the width the
+/// tabs compute from is the viewport they actually get — the
+/// arrows never steal space after the fact. Pure and total:
+/// zero tabs is the maximum width (never divide by zero).
+pub fn tab_width_for(tab_count: usize, strip_width: f32) -> f32 {
+    if tab_count == 0 {
+        return TAB_WIDTH;
+    }
+    let count = tab_count as f32;
+    let available = if tab_strip_overflow(tab_count, strip_width) {
+        strip_width - 2.0 * (TAB_BAR_BUTTON + TAB_GAP)
+    } else {
+        strip_width
+    };
+    let width = (available - count * TAB_GAP - TAB_BAR_BUTTON) / count;
+    width.clamp(TAB_MIN_WIDTH, TAB_WIDTH)
+}
+
+/// The scroll target for a strip arrow (record 142): one tab
+/// width in `direction` (-1 left, +1 right), clamped to
+/// `[0, max_offset]`. Pure, so the arrow behaviour is
+/// testable without driving the scrollable.
+pub fn tab_scroll_target(current: f32, direction: f32, step: f32, max_offset: f32) -> f32 {
+    (current + direction * step).clamp(0.0, max_offset.max(0.0))
+}
+
+/// A tab strip's left edge for the preview popup (record 142):
+/// the strip's left edge plus the hovered tab's offset in the
+/// scrolled content, clamped so the popup never runs off the
+/// window's right edge. Pure, so the anchor math is testable
+/// without building the overlay.
+pub fn tab_preview_left(
+    tab_index: usize,
+    tab_width: f32,
+    scroll_offset: f32,
+    window_width: f32,
+) -> f32 {
+    let x = TAB_STRIP_LEFT + tab_index as f32 * (tab_width + TAB_GAP) - scroll_offset;
+    x.clamp(8.0, (window_width - TAB_PREVIEW_WIDTH - 8.0).max(8.0))
+}
+
+/// The tab-title fade gradient (record 142): a horizontal
+/// gradient across a fade of `width` px, transparent at the
+/// left (offset 0) and the chip background at the right
+/// (offset 1). The graphics `Linear` takes absolute
+/// start/end points in the frame's own space, so there is no
+/// angle convention to get wrong — start is the fade's left
+/// edge, end its right edge. Pure, so the stops and direction
+/// are unit-tested without rendering.
+pub fn tab_title_fade_gradient(
+    end: cosmic::iced::core::Color,
+    width: f32,
+) -> cosmic::iced::widget::canvas::gradient::Linear {
+    cosmic::iced::widget::canvas::gradient::Linear::new(
+        cosmic::iced::core::Point::new(0.0, 0.0),
+        cosmic::iced::core::Point::new(width, 0.0),
+    )
+    .add_stop(0.0, cosmic::iced::core::Color::TRANSPARENT)
+    .add_stop(1.0, end)
+}
+
+/// The tab-title fade (record 142): a canvas that paints the
+/// fade gradient over the title's right edge, so a clipped
+/// title dissolves instead of ending in a hard edge. The end
+/// colour is the chip's own background (see
+/// `tab_chip_background`), so the fade is invisible over
+/// empty space and only shows where glyphs run under it. The
+/// canvas itself captures no input — it rides inside the tab
+/// button, and clicks still reach the button.
+struct TabTitleFade {
+    end: cosmic::iced::core::Color,
+}
+
+impl
+    cosmic::iced::widget::canvas::Program<
+        Message,
+        cosmic::Theme,
+        cosmic::iced::Renderer,
+    > for TabTitleFade
+{
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &cosmic::iced::Renderer,
+        _theme: &cosmic::Theme,
+        bounds: cosmic::iced::core::Rectangle,
+        _cursor: cosmic::iced::core::mouse::Cursor,
+    ) -> Vec<cosmic::iced::widget::canvas::Geometry> {
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return Vec::new();
+        }
+        let mut frame = cosmic::iced::widget::canvas::Frame::new(
+            renderer,
+            cosmic::iced::core::Size::new(bounds.width, bounds.height),
+        );
+        frame.fill(
+            &cosmic::iced::widget::canvas::Path::rectangle(
+                cosmic::iced::core::Point::ORIGIN,
+                cosmic::iced::core::Size::new(bounds.width, bounds.height),
+            ),
+            cosmic::iced::widget::canvas::Fill::from(tab_title_fade_gradient(
+                self.end,
+                bounds.width,
+            )),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+/// The tab chip's background colour (record 142): frozen is
+/// the freeze blue, active the hover shade, inactive the base
+/// shade. Shared by `tab_chip_style` and the title-fade end
+/// colour, so the fade always matches the chip it covers.
+fn tab_chip_background(
+    theme: &cosmic::Theme,
+    active: bool,
+    frozen: bool,
+) -> cosmic::iced::core::Color {
+    let component = &theme.current_container().component;
+    if frozen {
+        address_glow::GLOW_BLUE
+    } else if active {
+        cosmic::iced::core::Color::from(component.hover)
+    } else {
+        cosmic::iced::core::Color::from(component.base)
+    }
+}
+
 /// A tab button's height inside the header tab strip (the
 /// libcosmic header bar is 48 px tall; the 28 px chip centres
 /// in it).
@@ -5699,35 +6123,22 @@ fn tab_chip_style(
 ) -> cosmic::iced::widget::container::Style {
     use cosmic::iced::core::{Background, Border, Color, Shadow, Vector, border::Radius};
     let component = &theme.current_container().component;
-    let (background, border_color, border_width) = if frozen {
-        (
-            address_glow::GLOW_BLUE,
-            if active {
-                crate::shell_theme::accent(theme)
-            } else {
-                Color::from(component.divider)
-            },
-            if active { 2.0 } else { 1.0 },
-        )
-    } else if active {
-        (
-            Color::from(component.hover),
-            crate::shell_theme::accent(theme),
-            2.0,
-        )
-    } else {
-        (
-            Color::from(component.base),
-            Color::from(component.divider),
-            1.0,
-        )
-    };
+    // Record 142: the background comes from
+    // `tab_chip_background` (shared with the title fade), so
+    // the two can never drift apart. The border depends only
+    // on active: 2 px accent for the active tab, 1 px divider
+    // otherwise — frozen or not.
+    let background = tab_chip_background(theme, active, frozen);
     cosmic::iced::widget::container::Style {
         background: Some(Background::Color(background)),
         border: Border {
             radius: Radius::from(SHELL_RADIUS),
-            width: border_width,
-            color: border_color,
+            width: if active { 2.0 } else { 1.0 },
+            color: if active {
+                crate::shell_theme::accent(theme)
+            } else {
+                Color::from(component.divider)
+            },
         },
         shadow: Shadow {
             color: Color {
@@ -6920,6 +7331,11 @@ impl Application for PlutoBrowser {
             // the DevTools height and view come from the
             // persisted preferences.
             window_size: page::DEFAULT_VIEWPORT,
+            // Record 142: the strip starts unscrolled with no
+            // preview showing.
+            tab_scroll_offset: 0.0,
+            tab_scroll_max: 0.0,
+            tab_preview: None,
             // Record 135: no position is known until the first
             // move; the saved geometry (if any) is restored by
             // the task below, and the debounced save keeps it
@@ -7163,14 +7579,75 @@ impl Application for PlutoBrowser {
                 // Record 93: the "+" button (and the menu's New
                 // Tab entry) opens a blank tab — the user types
                 // where to go, instead of loading the homepage.
+                // Record 142: the tab indices shift, so the
+                // hover preview (if any) is stale — clear it.
                 self.menu_open = false;
+                self.tab_preview = None;
                 self.new_tab("about:blank".to_string());
             }
             Message::CloseTab(index) => {
+                // Record 142: closing a tab shifts every later
+                // index, so the hover preview (if any) is stale.
+                self.tab_preview = None;
                 self.close_tab(index);
             }
             Message::SelectTab(index) => {
+                // Record 142: selecting a tab moves the hover
+                // target under the cursor — clear the preview
+                // and let the next enter event re-show it.
+                self.tab_preview = None;
                 self.select_tab(index);
+            }
+            Message::TabStripScrolled(viewport) => {
+                // Record 142: the strip's viewport report —
+                // store the offset and the max so the arrows and
+                // the preview anchor stay correct. The max is
+                // content minus viewport, floored at 0.
+                self.tab_scroll_offset = viewport.absolute_offset().x;
+                self.tab_scroll_max = (viewport.content_bounds().width
+                    - viewport.bounds().width)
+                    .max(0.0);
+            }
+            Message::TabStripScrollLeft | Message::TabStripScrollRight => {
+                // Record 142: one tab width in the arrow's
+                // direction, clamped to [0, max]. The task
+                // drives the scrollable by id — the offset in
+                // state updates when the scrollable reports
+                // back via `TabStripScrolled`, so the arrows
+                // never desync from the real position.
+                let direction = if matches!(message, Message::TabStripScrollLeft) {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let step = tab_width_for(
+                    self.tabs.len(),
+                    tab_strip_width(self.window_size.0),
+                );
+                let target = tab_scroll_target(
+                    self.tab_scroll_offset,
+                    direction,
+                    step,
+                    self.tab_scroll_max,
+                );
+                return cosmic::iced::widget::scrollable::scroll_to(
+                    cosmic::iced::core::widget::Id::new(TAB_STRIP_SCROLL_ID),
+                    cosmic::iced::core::widget::operation::scrollable::AbsoluteOffset {
+                        x: Some(target),
+                        y: None,
+                    },
+                );
+            }
+            Message::TabPreviewHover(index) => {
+                // Record 142: show the preview only for a tab
+                // that still exists — a hover that arrives
+                // after the tab closed is dropped.
+                if index < self.tabs.len() {
+                    self.tab_preview = Some(index);
+                }
+            }
+            Message::TabPreviewLeave => {
+                self.tab_preview = None;
             }
             Message::ToggleFreezeTab => {
                 self.menu_open = false;
@@ -10404,6 +10881,12 @@ impl Application for PlutoBrowser {
         if let Some(popup) = self.folder_popup_overlay() {
             layers.push(popup);
         }
+        // Record 142: the tab preview popup rides on top of
+        // everything — it is transient hover UI, above the
+        // folder popup and the dialogs.
+        if let Some(preview) = self.tab_preview_overlay() {
+            layers.push(preview);
+        }
         if let Some(folder_dialog) = self.folder_dialog_overlay() {
             layers.push(folder_dialog);
         }
@@ -11460,17 +11943,41 @@ mod tests {
         restore_test_home(home);
     }
 
-    // Record 131: the tabs live in the header bar now, not a
-    // bottom bar. The constant pin is the contract: tabs are a
-    // fixed width (never shrink to nothing; overflow scrolls the
-    // strip instead) and 28 px tall, centred in the 48 px header.
+    // Record 142 (Firefox-style round, supersedes record
+    // 131's fixed-width contract): tabs SHRINK as more open —
+    // from 176 px down to a 76 px minimum — and only when
+    // pinned at the minimum and still overflowing does the
+    // strip scroll. The width math is pure, so it is asserted
+    // directly; the strip itself is built headlessly with
+    // several tabs (and a frozen one) to prove the pieces fit.
     #[test]
-    fn header_tab_bar_has_fixed_width_tabs() {
+    fn header_tab_bar_tabs_shrink_then_scroll() {
         assert_eq!(TAB_WIDTH, 176.0);
+        assert_eq!(TAB_MIN_WIDTH, 76.0);
         assert_eq!(TAB_BAR_BUTTON, 28.0);
         const { assert!(TAB_WIDTH > TAB_BAR_BUTTON) };
-        // The strip builds with several tabs (and a frozen one) —
-        // the header helper is exercised headlessly; the
+        const { assert!(TAB_MIN_WIDTH > TAB_BAR_BUTTON) };
+        // The strip at a 1920 px window is 1776 px wide.
+        assert_eq!(tab_strip_width(1920.0), 1776.0);
+        // One tab, and nine tabs, fit at full width.
+        assert_eq!(tab_width_for(1, 1776.0), 176.0);
+        assert_eq!(tab_width_for(9, 1776.0), 176.0);
+        // Ten tabs shrink evenly instead of scrolling:
+        // (1776 - 10*4 - 28) / 10 = 170.8.
+        assert!((tab_width_for(10, 1776.0) - 170.8).abs() < 0.01);
+        assert!(!tab_strip_overflow(10, 1776.0));
+        // Thirty tabs pin at the minimum and overflow:
+        // 30*76 + 30*4 + 28 = 2428 > 1776.
+        assert_eq!(tab_width_for(30, 1776.0), 76.0);
+        assert!(tab_strip_overflow(30, 1776.0));
+        // A narrow 800 px window shrinks five tabs to 121.6.
+        assert_eq!(tab_strip_width(800.0), 656.0);
+        assert!((tab_width_for(5, 656.0) - 121.6).abs() < 0.01);
+        assert!(!tab_strip_overflow(5, 656.0));
+        // Zero tabs never divides by zero.
+        assert_eq!(tab_width_for(0, 1776.0), 176.0);
+        // The strip builds with several tabs (and a frozen one)
+        // — the header helper is exercised headlessly; the
         // assertions are on the state that builds it.
         let (dir, home, mut app) = test_shell("tab-bar-widths");
         app.new_tab("https://example.com".to_string());
@@ -11479,6 +11986,108 @@ mod tests {
         let _ = app.header_tab_bar();
         // The strip is what the header's center region shows.
         assert_eq!(app.header_center().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // Record 142: the title fade runs transparent (left) to
+    // the chip background (right) across exactly the fade
+    // width — the stops and the direction are asserted on the
+    // gradient data, without rendering.
+    #[test]
+    fn tab_title_fade_gradient_runs_transparent_to_chip() {
+        let end = cosmic::iced::core::Color::from_rgb(0.2, 0.3, 0.4);
+        let gradient = tab_title_fade_gradient(end, 24.0);
+        assert_eq!(gradient.start.x, 0.0);
+        assert_eq!(gradient.end.x, 24.0);
+        assert_eq!(gradient.start.y, gradient.end.y);
+        let stops: Vec<_> = gradient.stops.iter().flatten().collect();
+        assert_eq!(stops.len(), 2);
+        assert_eq!(stops[0].offset, 0.0);
+        assert_eq!(stops[0].color, cosmic::iced::core::Color::TRANSPARENT);
+        assert_eq!(stops[1].offset, 1.0);
+        assert_eq!(stops[1].color, end);
+    }
+
+    // Record 142: the fade's end colour is the chip's own
+    // background — frozen is freeze blue, active the hover
+    // shade, inactive the base shade — so the fade can never
+    // show a seam against its chip.
+    #[test]
+    fn tab_chip_background_matches_chip_style() {
+        use cosmic::iced::core::Background;
+        let theme = cosmic::theme::active();
+        for (active, frozen) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            assert_eq!(
+                tab_chip_style(&theme, active, frozen).background,
+                Some(Background::Color(tab_chip_background(
+                    &theme, active, frozen
+                ))),
+                "chip background must equal the fade end colour (active={active}, frozen={frozen})"
+            );
+        }
+    }
+
+    // Record 142: an arrow step is one tab width, clamped to
+    // [0, max] — left never goes below 0, right never past
+    // the max, and a zero max pins both.
+    #[test]
+    fn tab_scroll_target_clamps_to_the_strip_ends() {
+        assert_eq!(tab_scroll_target(0.0, -1.0, 176.0, 500.0), 0.0);
+        assert_eq!(tab_scroll_target(100.0, -1.0, 176.0, 500.0), 0.0);
+        assert_eq!(tab_scroll_target(100.0, 1.0, 176.0, 500.0), 276.0);
+        assert_eq!(tab_scroll_target(400.0, 1.0, 176.0, 500.0), 500.0);
+        assert_eq!(tab_scroll_target(0.0, 1.0, 176.0, 0.0), 0.0);
+    }
+
+    // Record 142: the preview popup anchors to its tab's
+    // strip position minus the scroll offset, and clamps
+    // inside the window — tab 0 sits at the strip's left
+    // edge, a scrolled tab further left, and a tab near the
+    // right edge never pushes the popup off-screen.
+    #[test]
+    fn tab_preview_left_anchors_to_the_tab() {
+        assert_eq!(tab_preview_left(0, 176.0, 0.0, 1920.0), 16.0);
+        assert_eq!(tab_preview_left(2, 176.0, 0.0, 1920.0), 376.0);
+        assert_eq!(tab_preview_left(2, 176.0, 100.0, 1920.0), 276.0);
+        assert_eq!(
+            tab_preview_left(10, 176.0, 0.0, 1920.0),
+            1920.0 - TAB_PREVIEW_WIDTH - 8.0
+        );
+    }
+
+    // Record 142: hovering a tab shows its preview (title +
+    // URL + placeholder); leaving hides it; closing a tab
+    // clears it (indices shift); a hover for a tab that no
+    // longer exists shows nothing.
+    #[test]
+    fn tab_preview_overlay_follows_hover_and_tab_changes() {
+        let (dir, home, mut app) = test_shell("tab-preview");
+        app.new_tab("https://example.com".to_string());
+        assert!(app.tab_preview_overlay().is_none());
+        let _ = app.update(Message::TabPreviewHover(1));
+        assert_eq!(app.tab_preview, Some(1));
+        assert!(app.tab_preview_overlay().is_some());
+        let _ = app.update(Message::TabPreviewLeave);
+        assert_eq!(app.tab_preview, None);
+        assert!(app.tab_preview_overlay().is_none());
+        // A hover for a missing tab is dropped.
+        let _ = app.update(Message::TabPreviewHover(99));
+        assert_eq!(app.tab_preview, None);
+        assert!(app.tab_preview_overlay().is_none());
+        // Closing a tab clears a live preview.
+        let _ = app.update(Message::TabPreviewHover(1));
+        assert_eq!(app.tab_preview, Some(1));
+        let _ = app.update(Message::CloseTab(1));
+        assert_eq!(app.tab_preview, None);
+        assert!(app.tab_preview_overlay().is_none());
+        // Selecting a tab clears it too.
+        let _ = app.update(Message::TabPreviewHover(0));
+        assert_eq!(app.tab_preview, Some(0));
+        let _ = app.update(Message::SelectTab(0));
+        assert_eq!(app.tab_preview, None);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -15178,7 +15787,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.9"));
+        assert!(response.output.contains("pluto 0.10.10"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -15573,7 +16182,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.9"));
+        assert!(version.output.contains("0.10.10"));
         // The IPC protocol version (Record 141 bumped it 27 ->
         // 28: the page-zoom handshake — `BrowserToRenderer`
         // gains `SetZoom`, appended last so existing postcard
@@ -15615,7 +16224,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.9"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.10"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

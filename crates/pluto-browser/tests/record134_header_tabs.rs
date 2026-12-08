@@ -137,17 +137,27 @@ fn record136_active_tab_has_plain_blue_outline_not_a_glow_ring() {
 
 #[test]
 fn record134_frozen_tab_chip_is_filled_freeze_blue() {
-    // A frozen tab's whole chip is freeze blue — the style
-    // function backgrounds a frozen chip with GLOW_BLUE
-    // (#3E88FF), not just a glow or an accent edge.
+    // A frozen tab's whole chip is freeze blue — the fill
+    // backgrounds a frozen chip with GLOW_BLUE (#3E88FF), not
+    // just a glow or an accent edge. Record 142 moved the
+    // fill decision into the shared `tab_chip_background`
+    // (the title fade needs the same colour), so the pin
+    // follows it there — and `tab_chip_style` must still
+    // take its background from that helper, so the chip
+    // really gets the fill.
     let src = lib_rs();
-    let body = fn_body(&src, "tab_chip_style");
+    let bg = fn_body(&src, "tab_chip_background");
     assert!(
-        body.contains("address_glow::GLOW_BLUE"),
-        "tab_chip_style must fill a frozen tab's chip with GLOW_BLUE"
+        bg.contains("address_glow::GLOW_BLUE"),
+        "tab_chip_background must fill a frozen tab's chip with GLOW_BLUE"
     );
     assert!(
-        body.contains("if frozen {"),
-        "tab_chip_style must branch on frozen for the fill"
+        bg.contains("if frozen {"),
+        "tab_chip_background must branch on frozen for the fill"
+    );
+    let chip = fn_body(&src, "tab_chip_style");
+    assert!(
+        chip.contains("tab_chip_background(theme, active, frozen)"),
+        "tab_chip_style must fill the chip from the shared tab_chip_background"
     );
 }
