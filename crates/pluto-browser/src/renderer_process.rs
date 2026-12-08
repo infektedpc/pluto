@@ -330,6 +330,21 @@ fn install_seccomp_with_self_test() -> (bool, Vec<(String, bool)>) {
             return (false, vec![("self-test-setup".to_string(), false)]);
         }
     };
+    // Record 137: in LOG mode the filter is installed but only
+    // logging — `ptrace` is allowed through and the seccomp-ptrace
+    // probe fails, exactly like a broken install, while the layer
+    // still reports ok. That is the case the self-test exists to
+    // catch, but without this line the failure reads as a broken
+    // filter instead of a diagnostic mode left on (Joel's Dec 7
+    // run showed exactly that signature: layers all ok,
+    // seccomp-ptrace FAIL). Say so once, here, where the mode is
+    // chosen — the probe still fails, correctly, because the
+    // filter is not enforcing.
+    if env_flag_on(SANDBOX_LOG_ENV) {
+        sandbox_warn(
+            "seccomp filter in LOG mode (PLUTO_SANDBOX_LOG=1): syscalls are logged, not blocked — the seccomp-ptrace probe is expected to fail",
+        );
+    }
     let self_test = run_sandbox_self_test(&program);
     match install_seccomp_filter(&program.prog) {
         Ok(()) => (true, self_test),
@@ -340,14 +355,20 @@ fn install_seccomp_with_self_test() -> (bool, Vec<(String, bool)>) {
     }
 }
 
-/// The self-test's probes, in run order. `seccomp-ptrace` runs
-/// LAST: it is the only probe expected to kill the grandchild
-/// (the filter blocks `ptrace`), and the parent reads that death
-/// as a pass — so no probe may follow it. `net-loopback-down`
-/// runs only when the net namespace is opted in (see
+/// The self-test's probes, in run order. `seccomp-install`
+/// runs FIRST: it is the grandchild's own `install_seccomp_filter`
+/// result (record 137 — a failed install used to hide behind a
+/// swallowed error while the ptrace probe took the blame, so the
+/// install is now a probe of its own and its errno rides the pipe
+/// as `seccomp-install-errno=<n>`). `seccomp-ptrace` runs LAST:
+/// it is the only probe expected to kill the grandchild (the
+/// filter blocks `ptrace`), and the parent reads that death as a
+/// pass — so no probe may follow it. `net-loopback-down` runs
+/// only when the net namespace is opted in (see
 /// [`run_sandbox_self_test`]); it is inserted before
 /// `seccomp-ptrace` when it runs.
 const SELF_TEST_PROBES: &[&str] = &[
+    "seccomp-install",
     "fs-etc-passwd",
     "fs-proc-hidden",
     "caps-dropped",
@@ -363,6 +384,13 @@ const SELF_TEST_PROBES: &[&str] = &[
 /// grandchild never reports is a failure — except
 /// `seccomp-ptrace`, where death by the filter IS the pass (see
 /// [`finalize_self_test`]).
+///
+/// Record 137: the grandchild's install result is reported, not
+/// swallowed — it writes `seccomp-install=1` / `=0` FIRST, and on
+/// failure a `seccomp-install-errno=<n>` line, so a failed install
+/// can no longer hide while the ptrace probe takes the blame. The
+/// parent logs the errno (see below); the install probe itself
+/// rides the report to the shell.
 ///
 /// The network probe only runs when the net namespace is opted
 /// in (`PLUTO_SANDBOX_NET_NS=1`) and sockets are allow-listed:
@@ -399,7 +427,23 @@ fn run_sandbox_self_test(program: &SeccompProgram) -> Vec<(String, bool)> {
         // `_exit` (see `install_seccomp_with_self_test`).
         unsafe {
             libc::close(read_fd);
-            let _ = install_seccomp_filter(&program.prog);
+            // Record 137: report the install, don't swallow it.
+            // A failed install used to hide behind `let _ =`
+            // while the ptrace probe took the blame for a filter
+            // that was never there — the install is now the first
+            // probe, and its errno rides the pipe so the parent
+            // can log it (see `parse_install_errno`).
+            match install_seccomp_filter(&program.prog) {
+                Ok(()) => self_test_write(write_fd, "seccomp-install", true),
+                Err(e) => {
+                    self_test_write(write_fd, "seccomp-install", false);
+                    self_test_write_value(
+                        write_fd,
+                        "seccomp-install-errno",
+                        e.raw_os_error().unwrap_or(0),
+                    );
+                }
+            }
             sandbox_self_test_grandchild(write_fd, run_net_probe);
             libc::_exit(0);
         }
@@ -410,20 +454,47 @@ fn run_sandbox_self_test(program: &SeccompProgram) -> Vec<(String, bool)> {
         libc::close(write_fd);
         libc::fcntl(read_fd, libc::F_SETFL, libc::O_NONBLOCK);
     }
-    let (reported, killed_by_seccomp) = drain_self_test_pipe(read_fd, pid);
+    let (reported, killed_by_seccomp, install_errno) = drain_self_test_pipe(read_fd, pid);
     unsafe {
         libc::close(read_fd);
     }
-    finalize_self_test(&reported, &expected, killed_by_seccomp)
+    let finalised = finalize_self_test(&reported, &expected, killed_by_seccomp);
+    // Record 137: a failed grandchild install is now visible —
+    // the errno goes to the child's stderr (the channel Joel
+    // pastes from) and the `seccomp-install` probe rides the
+    // report to the shell's status line. Without the errno the
+    // next run would be as blind as the Dec 7 one, where only
+    // `seccomp-ptrace=FAIL` showed and the install was merely
+    // suspected.
+    if finalised
+        .iter()
+        .any(|(name, ok)| name == "seccomp-install" && !*ok)
+    {
+        match install_errno {
+            Some(errno) => sandbox_warn(&format!(
+                "self-test: grandchild seccomp install failed: {}",
+                io::Error::from_raw_os_error(errno)
+            )),
+            None => sandbox_warn(
+                "self-test: grandchild seccomp install failed (no errno reported)",
+            ),
+        }
+    }
+    finalised
 }
 
 /// Read the grandchild's probe lines and reap it, with a 5 s
 /// deadline (a stuck grandchild is SIGKILLed; its unreported
-/// probes finalise as failures). Returns the parsed lines and
+/// probes finalise as failures). Returns the parsed lines,
 /// whether the grandchild died to the seccomp filter — killed by
 /// `SIGSYS`, or exit code 127 from the TRAP-mode handler (see
-/// [`sigsys_handler`]).
-fn drain_self_test_pipe(read_fd: RawFd, pid: libc::pid_t) -> (Vec<(String, bool)>, bool) {
+/// [`sigsys_handler`]) — and the grandchild's seccomp-install
+/// errno, if it reported one (record 137, see
+/// [`parse_install_errno`]).
+fn drain_self_test_pipe(
+    read_fd: RawFd,
+    pid: libc::pid_t,
+) -> (Vec<(String, bool)>, bool, Option<i32>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 256];
@@ -473,7 +544,21 @@ fn drain_self_test_pipe(read_fd: RawFd, pid: libc::pid_t) -> (Vec<(String, bool)
     }
     let killed_by_seccomp = (libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS)
         || (libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 127);
-    (parse_self_test_lines(&buf), killed_by_seccomp)
+    (parse_self_test_lines(&buf), killed_by_seccomp, parse_install_errno(&buf))
+}
+
+/// The grandchild's seccomp-install errno, if it reported one:
+/// the first `seccomp-install-errno=<decimal>` line in the pipe
+/// bytes (record 137). Anything else on that line — no line, a
+/// non-numeric value — is no errno, not a made-up one. Pure —
+/// unit-tested without forking.
+fn parse_install_errno(buf: &[u8]) -> Option<i32> {
+    let text = String::from_utf8_lossy(buf);
+    text.lines().find_map(|line| {
+        line.strip_prefix("seccomp-install-errno=")?
+            .parse::<i32>()
+            .ok()
+    })
 }
 
 /// Parse the grandchild's `name=1` / `name=0` lines. Pure —
@@ -534,6 +619,55 @@ fn self_test_write(fd: RawFd, name: &str, ok: bool) {
     buf[name_bytes.len() + 2] = b'\n';
     unsafe {
         libc::write(fd, buf.as_ptr() as *const libc::c_void, len);
+    }
+}
+
+/// Write one `name=<decimal>\n` probe line to the pipe (record
+/// 137: the grandchild's seccomp-install errno). Async-signal-safe
+/// (stack buffer, one `write`, digits formatted by hand — no
+/// allocation, no formatting machinery); a line that does not fit
+/// is dropped rather than truncated.
+fn self_test_write_value(fd: RawFd, name: &str, value: i32) {
+    let mut buf = [0u8; 64];
+    let name_bytes = name.as_bytes();
+    let mut digits = [0u8; 12];
+    let mut dlen = 0usize;
+    let mut n: i64 = value as i64;
+    let neg = n < 0;
+    if neg {
+        n = -n;
+    }
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            dlen += 1;
+            n /= 10;
+        }
+    }
+    let total = name_bytes.len() + 1 + usize::from(neg) + dlen + 1;
+    if total > buf.len() {
+        return;
+    }
+    let mut pos = 0usize;
+    buf[..name_bytes.len()].copy_from_slice(name_bytes);
+    pos += name_bytes.len();
+    buf[pos] = b'=';
+    pos += 1;
+    if neg {
+        buf[pos] = b'-';
+        pos += 1;
+    }
+    for i in (0..dlen).rev() {
+        buf[pos] = digits[i];
+        pos += 1;
+    }
+    buf[pos] = b'\n';
+    pos += 1;
+    unsafe {
+        libc::write(fd, buf.as_ptr() as *const libc::c_void, pos);
     }
 }
 
@@ -2142,6 +2276,7 @@ mod tests {
     #[test]
     fn self_test_finalize_uses_reported_values() {
         let reported = vec![
+            ("seccomp-install".to_string(), true),
             ("fs-etc-passwd".to_string(), true),
             ("fs-proc-hidden".to_string(), true),
             ("caps-dropped".to_string(), true),
@@ -2163,6 +2298,7 @@ mod tests {
         // pass for that probe — it could not write the result
         // down because the filter killed the call.
         let reported = vec![
+            ("seccomp-install".to_string(), true),
             ("fs-etc-passwd".to_string(), true),
             ("fs-proc-hidden".to_string(), true),
             ("caps-dropped".to_string(), true),
@@ -2180,7 +2316,10 @@ mod tests {
         // The grandchild exited cleanly (no filter death) without
         // reporting `seccomp-ptrace`: the `ptrace` call returned,
         // so the filter did not enforce — a failure, not a pass.
+        // (Its install reported ok first: the filter was there,
+        // it just did not kill — the LOG-mode shape.)
         let reported = vec![
+            ("seccomp-install".to_string(), true),
             ("fs-etc-passwd".to_string(), true),
             ("fs-proc-hidden".to_string(), true),
             ("caps-dropped".to_string(), true),
@@ -2203,6 +2342,7 @@ mod tests {
         // on — is unproven, so it fails rather than passing
         // silently.
         let reported = vec![
+            ("seccomp-install".to_string(), true),
             ("fs-etc-passwd".to_string(), true),
             ("caps-dropped".to_string(), true),
             ("no-new-privs".to_string(), true),
@@ -2216,6 +2356,64 @@ mod tests {
                 .map(|(_, ok)| *ok),
             Some(false),
             "an unreported probe finalises as a failure: {finalised:?}"
+        );
+    }
+
+    #[test]
+    fn parse_install_errno_reads_the_reported_errno() {
+        // Record 137: the grandchild's install errno rides the
+        // pipe as `seccomp-install-errno=<n>` — the parent reads
+        // it back to log it, instead of guessing.
+        assert_eq!(
+            parse_install_errno(b"seccomp-install=0\nseccomp-install-errno=13\n"),
+            Some(13)
+        );
+        assert_eq!(
+            parse_install_errno(b"seccomp-install=1\nfs-etc-passwd=1\n"),
+            None,
+            "no errno line means no errno, not a made-up one"
+        );
+        assert_eq!(
+            parse_install_errno(b"seccomp-install-errno=abc\n"),
+            None,
+            "a non-numeric errno is no errno"
+        );
+        assert_eq!(parse_install_errno(b""), None);
+    }
+
+    #[test]
+    fn self_test_finalize_install_failure_is_a_fail() {
+        // Record 137: the install is a probe of its own — a
+        // reported failure finalises as a failure, and an
+        // unreported install (grandchild died before writing)
+        // fails rather than passing silently. Either way the
+        // status line now names the install, not just ptrace.
+        let reported = vec![
+            ("seccomp-install".to_string(), false),
+            ("fs-etc-passwd".to_string(), true),
+            ("fs-proc-hidden".to_string(), true),
+            ("caps-dropped".to_string(), true),
+            ("no-new-privs".to_string(), true),
+            ("seccomp-ptrace".to_string(), false),
+        ];
+        let finalised = finalize_self_test(&reported, SELF_TEST_PROBES, false);
+        assert_eq!(
+            finalised
+                .iter()
+                .find(|(name, _)| name == "seccomp-install")
+                .map(|(_, ok)| *ok),
+            Some(false),
+            "a reported install failure finalises as a failure: {finalised:?}"
+        );
+        let unreported = vec![("fs-etc-passwd".to_string(), true)];
+        let finalised = finalize_self_test(&unreported, SELF_TEST_PROBES, false);
+        assert_eq!(
+            finalised
+                .iter()
+                .find(|(name, _)| name == "seccomp-install")
+                .map(|(_, ok)| *ok),
+            Some(false),
+            "an unreported install finalises as a failure: {finalised:?}"
         );
     }
 

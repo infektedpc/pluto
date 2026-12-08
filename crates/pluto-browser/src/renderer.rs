@@ -8919,26 +8919,12 @@ mod tests {
             })
             .await
             .expect("navigation sends");
-        // Stage 13 Rec 11: the broker-mode child asks the browser
-        // for the document — even `about:blank`, which has no fetch.
-        // Answer that ask the way the broker would (Error
-        // `invalid_url`) and the worker renders the error page.
-        // The error page arrives as a display list first, then the
-        // reason — the same order as the in-process worker.
-        let answer_blank_ask = async |browser: &mut pluto_ipc::transport::ChannelTransport,
-                                      request: pluto_ipc::ResourceRequest| {
-            assert_eq!(request.url, "about:blank", "only the blank page is asked");
-            browser
-                .send_message(&BrowserToRenderer::ResourceEvent(
-                    pluto_ipc::ResourceEvent::Error {
-                        request_id: request.request_id,
-                        code: "invalid_url".to_string(),
-                        reason: "non-http(s) scheme".to_string(),
-                    },
-                ))
-                .await
-                .expect("error event sends");
-        };
+        // Record 137: `about:blank` renders locally — no fetch at
+        // all — so the worker commits the blank page and paints
+        // its background. Any `RequestResource` for it is a
+        // regression (the old broker path answered it with
+        // `invalid_url` and rendered the error page).
+        let mut committed = false;
         let bytes = loop {
             let msg = tokio::time::timeout(
                 Duration::from_secs(20),
@@ -8950,51 +8936,47 @@ mod tests {
             .expect("a message arrives");
             match msg {
                 RendererToBrowser::SubmitDisplayList { bytes, .. } => break bytes,
-                RendererToBrowser::RequestResource(request) => {
-                    answer_blank_ask(&mut browser, request).await;
+                RendererToBrowser::DidCommit { url, .. } => {
+                    // DidCommit is emitted synchronously in
+                    // `handle_nav_outcome`, before the layout
+                    // actor submits the list.
+                    assert_eq!(url, "about:blank", "commit is for the blank page");
+                    committed = true;
                 }
                 RendererToBrowser::Heartbeat
                 | RendererToBrowser::SandboxReport { .. }
                 | RendererToBrowser::RendererMode { .. } => {}
-                other => panic!("expected SubmitDisplayList first, got {other:?}"),
+                other => panic!("unexpected renderer message before the display list, got {other:?}"),
             }
         };
+        assert!(committed, "DidCommit arrived for the blank page");
         {
             let list = DisplayList::from_bytes(&bytes).expect("list bytes decode");
-            assert!(!list.is_empty(), "error page still paints");
-        }
-        // The error page's title may interleave as a
-        // `TitleChanged` between the display list and the
-        // failure (the worker coalesces it onto the submit).
-        let mut second;
-        loop {
-            second = tokio::time::timeout(
-                Duration::from_secs(20),
-                recv_renderer_message(&mut browser),
-            )
-            .await
-            .expect("second reply arrives in time")
-            .expect("recv succeeds")
-            .expect("a message arrives");
-            match second {
-                RendererToBrowser::RequestResource(request) => {
-                    answer_blank_ask(&mut browser, request).await;
-                }
-                RendererToBrowser::Heartbeat
-                | RendererToBrowser::SandboxReport { .. }
-                | RendererToBrowser::RendererMode { .. } => {}
-                RendererToBrowser::TitleChanged { .. } => continue,
-                _ => break,
-            }
-        }
-        match second {
-            RendererToBrowser::LoadFailed { url, reason, epoch } => {
-                assert_eq!(url, "about:blank");
-                assert!(!reason.is_empty());
-                // One navigation into a fresh worker: epoch 1.
-                assert_eq!(epoch, 1, "failure carries the navigation epoch");
-            }
-            other => panic!("expected LoadFailed, got {other:?}"),
+            // The blank page paints exactly its background — one
+            // full-viewport white fill, no glyphs, no error
+            // content. (The old error page painted 5 items / 90
+            // glyphs instead.) This worker never got a Resize, so
+            // the viewport is the default one.
+            let (vw, vh) = page::DEFAULT_VIEWPORT;
+            assert_eq!(
+                list.0.len(),
+                1,
+                "blank page paints only its background: {list:?}"
+            );
+            assert!(
+                matches!(
+                    &list.0[0],
+                    pluto_paint::DisplayItem::FillRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                        color
+                    } if *x == 0.0 && *y == 0.0 && *width == vw && *height == vh
+                        && *color == [1.0, 1.0, 1.0, 1.0]
+                ),
+                "blank page background is one full-viewport white fill: {list:?}"
+            );
         }
         browser
             .send_message(&BrowserToRenderer::Shutdown)

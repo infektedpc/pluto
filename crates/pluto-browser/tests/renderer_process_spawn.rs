@@ -47,10 +47,12 @@ async fn spawned_renderer_child_exchanges_messages_headless() {
         .send(&BrowserToRenderer::SetVisible { visible: true })
         .await
         .expect("visibility sends");
-    // `about:blank` has no fetch — pluto-net rejects non-http(s)
-    // schemes before any network — so this exercises the full
-    // pipeline (load → error page → display list) with zero network
-    // access.
+    // Record 137: `about:blank` renders locally — no fetch at
+    // all — so this exercises the full pipeline (local load →
+    // commit → display list) with zero network access, and any
+    // `RequestResource` for it is a regression (the old broker
+    // path answered it with `invalid_url` and rendered the error
+    // page).
     renderer
         .send(&BrowserToRenderer::CommitNavigation {
             url: "about:blank".to_string(),
@@ -65,6 +67,7 @@ async fn spawned_renderer_child_exchanges_messages_headless() {
     // before the first navigation — drain that report (and any
     // heartbeat) and assert it names the load-bearing layers.
     let mut saw_report = false;
+    let mut committed = false;
     let bytes = loop {
         let msg = tokio::time::timeout(Duration::from_secs(20), renderer.recv())
             .await
@@ -92,6 +95,7 @@ async fn spawned_renderer_child_exchanges_messages_headless() {
                 // fails — the filter is installed but only
                 // logging, and the probe is what catches it.)
                 for probe in [
+                    "seccomp-install",
                     "fs-etc-passwd",
                     "fs-proc-hidden",
                     "caps-dropped",
@@ -129,58 +133,60 @@ async fn spawned_renderer_child_exchanges_messages_headless() {
                     layer_ok("seccomp"),
                     "seccomp probe matches the seccomp layer: layers={layers:?} self_test={self_test:?}"
                 );
+                // Record 137: the install probe names the
+                // grandchild's OWN install attempt, which is
+                // independent of the parent's layer result — a
+                // grandchild install can fail while the parent's
+                // succeeds, and that mismatch is itself the
+                // diagnostic, so it is NOT equated to the layer.
+                // It passes absolutely here: the sandbox VM
+                // installs every layer, grandchild included.
+                assert!(
+                    probe_ok("seccomp-install"),
+                    "grandchild seccomp install passes here: {self_test:?}"
+                );
                 saw_report = true;
+            }
+            RendererToBrowser::DidCommit { url, .. } => {
+                // Record 137: the blank page commits — DidCommit
+                // is emitted synchronously in `handle_nav_outcome`,
+                // before the layout actor submits the list.
+                assert_eq!(url, "about:blank", "commit is for the blank page");
+                committed = true;
             }
             RendererToBrowser::SubmitDisplayList { bytes, .. } => break bytes,
             RendererToBrowser::Heartbeat => {}
-            RendererToBrowser::RequestResource(request) => {
-                // `about:blank` has no fetch: the broker answers
-                // it with an Error (`invalid_url`) and the worker
-                // renders the error page. The test plays the
-                // broker's part for this one request — the real
-                // broker path is proven by the no-socket test.
-                assert_eq!(request.url, "about:blank", "only the blank page is asked");
-                renderer
-                    .send(&BrowserToRenderer::ResourceEvent(
-                        pluto_ipc::ResourceEvent::Error {
-                            request_id: request.request_id,
-                            code: "invalid_url".to_string(),
-                            reason: "non-http(s) scheme".to_string(),
-                        },
-                    ))
-                    .await
-                    .expect("error event sends");
-            }
             other => panic!("expected SubmitDisplayList, got {other:?}"),
         }
     };
     assert!(saw_report, "sandbox report arrived before the first list");
-    // The error page arrives as a display list first, then the
-    // reason for the status line. A `TitleChanged` for the error
-    // page's title may interleave between the two (the worker
-    // coalesces it onto the submit) — skip it here.
+    assert!(committed, "DidCommit arrived for the blank page");
+    // Record 137: the blank page commits and paints nothing —
+    // no error page, no LoadFailed. A non-empty list here would
+    // mean the error page (or some other content) rendered.
     let list = DisplayList::from_bytes(&bytes).expect("list bytes decode");
-    assert!(!list.is_empty(), "error page still paints");
-    let mut second;
-    loop {
-        second = tokio::time::timeout(Duration::from_secs(20), renderer.recv())
-            .await
-            .expect("second reply arrives in time")
-            .expect("recv succeeds")
-            .expect("a message arrives");
-        if !matches!(second, RendererToBrowser::TitleChanged { .. }) {
-            break;
-        }
-    }
-    match second {
-        RendererToBrowser::LoadFailed { url, reason, epoch } => {
-            assert_eq!(url, "about:blank");
-            assert!(!reason.is_empty());
-            // One navigation into a fresh worker: epoch 1.
-            assert_eq!(epoch, 1, "failure carries the navigation epoch");
-        }
-        other => panic!("expected LoadFailed, got {other:?}"),
-    }
+    // Record 137: the blank page paints exactly its background —
+    // one full-viewport white fill, no glyphs, no error content.
+    // (The old error page painted 5 items / 90 glyphs instead.)
+    assert_eq!(
+        list.0.len(),
+        1,
+        "blank page paints only its background: {list:?}"
+    );
+    assert!(
+        matches!(
+            &list.0[0],
+            pluto_paint::DisplayItem::FillRect {
+                x,
+                y,
+                width,
+                height,
+                color
+            } if *x == 0.0 && *y == 0.0 && *width == 800.0 && *height == 600.0
+                && *color == [1.0, 1.0, 1.0, 1.0]
+        ),
+        "blank page background is one full-viewport white fill: {list:?}"
+    );
     assert!(renderer.is_alive(), "child stays alive after the exchange");
     assert_eq!(
         renderer.close().await,
@@ -291,31 +297,49 @@ async fn sandboxed_renderer_exchange_under_trap_diagnostics() {
                         .any(|(n, ok)| n == "seccomp-ptrace" && *ok),
                     "seccomp-ptrace passes under the trap filter: {self_test:?}"
                 );
+                // Record 137: the install probe is named too — the
+                // install itself runs before the filter exists, so
+                // TRAP mode changes nothing about it.
+                assert!(
+                    self_test
+                        .iter()
+                        .any(|(n, ok)| n == "seccomp-install" && *ok),
+                    "seccomp-install passes under the trap filter: {self_test:?}"
+                );
+            }
+            RendererToBrowser::DidCommit { url, .. } => {
+                // Record 137: the blank page commits locally now.
+                assert_eq!(url, "about:blank", "commit is for the blank page");
             }
             RendererToBrowser::SubmitDisplayList { bytes, .. } => break bytes,
             RendererToBrowser::Heartbeat => {}
-            RendererToBrowser::RequestResource(request) => {
-                // `about:blank` has no fetch: the broker answers
-                // it with an Error (`invalid_url`) and the worker
-                // renders the error page (see the headless test).
-                assert_eq!(request.url, "about:blank", "only the blank page is asked");
-                renderer
-                    .send(&BrowserToRenderer::ResourceEvent(
-                        pluto_ipc::ResourceEvent::Error {
-                            request_id: request.request_id,
-                            code: "invalid_url".to_string(),
-                            reason: "non-http(s) scheme".to_string(),
-                        },
-                    ))
-                    .await
-                    .expect("error event sends");
-            }
             other => panic!("expected SubmitDisplayList, got {other:?}"),
         }
     };
     {
         let list = DisplayList::from_bytes(&bytes).expect("list bytes decode");
-        assert!(!list.is_empty(), "error page still paints under the sandbox");
+        // Record 137: the blank page paints exactly its background
+        // — one full-viewport white fill, no glyphs, no error
+        // content — same as the headless test above.
+        assert_eq!(
+            list.0.len(),
+            1,
+            "blank page paints only its background: {list:?}"
+        );
+        assert!(
+            matches!(
+                &list.0[0],
+                pluto_paint::DisplayItem::FillRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color
+                } if *x == 0.0 && *y == 0.0 && *width == 800.0 && *height == 600.0
+                    && *color == [1.0, 1.0, 1.0, 1.0]
+            ),
+            "blank page background is one full-viewport white fill: {list:?}"
+        );
     }
     assert!(renderer.is_alive(), "child stays alive after the exchange");
     assert_eq!(
@@ -435,6 +459,18 @@ async fn sandbox_log_mode_self_test_catches_unenforced_filter() {
                         .iter()
                         .any(|(n, ok)| n == "seccomp-ptrace" && !*ok),
                     "seccomp-ptrace fails under LOG (filter not enforcing): {self_test:?}"
+                );
+                // Record 137: the install itself SUCCEEDS under
+                // LOG — the filter is installed, only logging —
+                // so `seccomp-install` stays ok while the ptrace
+                // probe fails. That split is the diagnostic: an
+                // install failure would fail both, LOG mode fails
+                // only the ptrace probe.
+                assert!(
+                    self_test
+                        .iter()
+                        .any(|(n, ok)| n == "seccomp-install" && *ok),
+                    "seccomp-install passes under LOG (install is fine, enforcement is off): {self_test:?}"
                 );
                 break;
             }

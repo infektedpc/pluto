@@ -774,6 +774,25 @@ pub async fn load_page_cancellable_with_hooks(
             "about:crashed".to_string(),
         ));
     }
+    // Record 137: `about:blank` renders locally — no fetch, no
+    // gates — from the fixed empty document. It is the browser's
+    // blank page (new tabs, `window.open` with no URL), and an
+    // internal `about:` page must never go through the network
+    // fetch path: sending it through the broker made pluto-net
+    // reject it with `invalid_url`, the worker rendered the error
+    // page, and the status line reported a failed load (Joel's
+    // Dec 7 screenshot). The fetch-API gate in `js_host` still
+    // rejects non-http(s) schemes — that is the `fetch()` API,
+    // not the document loader, and stays as is.
+    if url == "about:blank" {
+        return Ok((
+            parse_document_with_base(
+                "<!doctype html><html><head></head><body></body></html>",
+                "about:blank",
+            ),
+            "about:blank".to_string(),
+        ));
+    }
     // Stage 9 Rec 7 (T11): scheme allowlist at the load entry
     // point — defence in depth behind `normalize_url` (link clicks
     // and other callers reach here without it). A disallowed scheme
@@ -3098,6 +3117,40 @@ mod tests {
     /// locally — no fetch, no gates — and commits as
     /// `about:crashed` so the shell can show it on a dead tab
     /// while the address bar keeps the real URL.
+    #[tokio::test]
+    async fn load_page_about_blank_renders_blank_page_without_a_fetch() {
+        // Record 137: the blank page is synthesised locally — a
+        // fetch of `about:blank` would fail `invalid_url` in
+        // pluto-net, so returning `Ok` here with an empty document
+        // proves the loader never fetched. (The `Direct` loader
+        // has no server behind it; any fetch attempt errors.)
+        let loader = ResourceLoader::new();
+        let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
+        let (document, final_url) = load_page_cancellable_with_hooks(
+            &fetch,
+            "about:blank".to_string(),
+            CancellationToken::new(),
+            None,
+            LoadSinks::none(),
+            0,
+            0,
+            DEFAULT_VIEWPORT,
+            None,
+            "",
+            false,
+        )
+        .await
+        .expect("about:blank loads without a fetch");
+        assert_eq!(final_url, "about:blank");
+        assert_eq!(document.base_url(), "about:blank");
+        let dom = document.dom();
+        let root = dom.root().expect("blank page has a root");
+        assert!(
+            dom.descendant_text(root).trim().is_empty(),
+            "blank page has no text content"
+        );
+    }
+
     #[tokio::test]
     async fn load_page_about_crashed_renders_crash_page() {
         let loader = ResourceLoader::new();
