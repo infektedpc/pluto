@@ -1,0 +1,140 @@
+//! Record 134 grep-gate: the header tab strip is left-aligned
+//! (Fill viewport, tabs start at the left), the tab title is
+//! scheme white, and the chip shows the site's fetched favicon.
+//! The pinned iced version's `Widget` trait exposes no `width()`
+//! on `&dyn Widget`, so the strip's declared width cannot be
+//! read off the element tree — these tests pin the source the
+//! way record 131's gate does. They read the source tree (via
+//! `CARGO_MANIFEST_DIR`) instead of the crate, so the tokens
+//! can appear here without tripping the gate themselves.
+
+use std::path::PathBuf;
+
+fn src_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+fn lib_rs() -> String {
+    std::fs::read_to_string(src_dir().join("lib.rs")).expect("lib.rs is readable")
+}
+
+/// The body of `fn name(` in the source: from the signature to
+/// the next `fn ` at the same indent. Enough to scope a token
+/// check to one function.
+fn fn_body(src: &str, name: &str) -> String {
+    let sig = format!("fn {name}(");
+    let start = src
+        .find(&sig)
+        .unwrap_or_else(|| panic!("lib.rs must contain `{sig}`"));
+    let rest = &src[start..];
+    let end = rest[1..]
+        .find("\n    fn ")
+        .map(|i| i + 1)
+        .unwrap_or(rest.len());
+    rest[..end].to_string()
+}
+
+#[test]
+fn record134_tab_strip_viewport_is_fill_not_shrink() {
+    let src = lib_rs();
+    let body = fn_body(&src, "header_tab_bar");
+    // The scrollable viewport must fill the header's center
+    // region: libcosmic centers a Shrink child, so Shrink is
+    // the record 131 centering bug back again.
+    assert!(
+        body.contains("cosmic::iced::widget::scrollable(row)"),
+        "header_tab_bar must build the strip as a scrollable"
+    );
+    assert!(
+        body.contains(".width(Length::Fill)"),
+        "the tab strip scrollable must be Length::Fill so tabs start at the left"
+    );
+    // The row inside stays Shrink (content-sized): that is what
+    // keeps overflow scrolling exactly as record 131 proved.
+    assert!(
+        body.contains(".width(Length::Shrink)"),
+        "the tab row inside the scrollable must stay Shrink so overflow scrolls"
+    );
+}
+
+#[test]
+fn record134_tab_title_is_scheme_white() {
+    let src = lib_rs();
+    let body = fn_body(&src, "tab_button<'a>");
+    // The title text must carry the white class — the inherited
+    // theme text colour is not guaranteed white on the dark
+    // header bar.
+    assert!(
+        body.contains("cosmic::theme::Text::Color(crate::shell_theme::white("),
+        "tab_button must render the title with Text::Color(shell_theme::white(..))"
+    );
+}
+
+#[test]
+fn record134_tab_chip_shows_the_sites_fetched_favicon() {
+    let src = lib_rs();
+    let body = fn_body(&src, "favicon_element");
+    // The chip renders the tab's fetched favicon from the
+    // resources table — not a placeholder. The fetch path is the
+    // worker's FaviconChanged -> tab.favicon_id (record 93);
+    // the header chip reuses it, it does not invent its own.
+    assert!(
+        body.contains("tab.favicon_id"),
+        "favicon_element must render the tab's fetched favicon (tab.favicon_id)"
+    );
+    assert!(
+        body.contains("pluto_paint::Resource::Image"),
+        "favicon_element must render the fetched favicon image from the resources table"
+    );
+}
+
+#[test]
+fn record134_blank_tabs_keep_default_icon_and_no_title() {
+    // Blank tabs (about:blank, no title/favicon) keep the
+    // default icon: favicon_element falls back to
+    // `default_favicon` (Pluto's own icon), never an invented
+    // placeholder title.
+    let src = lib_rs();
+    let body = fn_body(&src, "favicon_element");
+    assert!(
+        body.contains("self.default_favicon"),
+        "favicon_element must fall back to the default icon when a tab has no site favicon"
+    );
+}
+
+#[test]
+fn record134_active_tab_wears_a_steady_blue_glow_ring() {
+    // The active tab's indicator is a full AddressGlow outline
+    // (fraction 1.0, complete — the steady bright state, no
+    // comet tip, no fade), pushed under the chip. It is distinct
+    // from the freeze sweep, which is a partial arc driven by
+    // freeze_progress.
+    let src = lib_rs();
+    let body = fn_body(&src, "tab_button<'a>");
+    assert!(
+        body.contains("if active {"),
+        "tab_button must add a glow for the active tab"
+    );
+    assert!(
+        body.contains("fraction: 1.0,")
+            && body.contains("complete: true,"),
+        "the active tab's glow must be the steady full outline (fraction 1.0, complete: true)"
+    );
+}
+
+#[test]
+fn record134_frozen_tab_chip_is_filled_freeze_blue() {
+    // A frozen tab's whole chip is freeze blue — the style
+    // function backgrounds a frozen chip with GLOW_BLUE
+    // (#3E88FF), not just a glow or an accent edge.
+    let src = lib_rs();
+    let body = fn_body(&src, "tab_chip_style");
+    assert!(
+        body.contains("address_glow::GLOW_BLUE"),
+        "tab_chip_style must fill a frozen tab's chip with GLOW_BLUE"
+    );
+    assert!(
+        body.contains("if frozen {"),
+        "tab_chip_style must branch on frozen for the fill"
+    );
+}

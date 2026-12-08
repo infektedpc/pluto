@@ -2720,13 +2720,19 @@ impl PlutoBrowser {
     /// fixed width, so tabs never shrink to nothing. A frozen tab
     /// shows a ❄ before its name.
     ///
-    /// The strip is `Shrink` width inside the header's center
-    /// region, so it sits centred with empty header on both
-    /// sides until the tabs overflow — that empty header is the
-    /// drag space (Firefox lesson: the bar's empty areas drag
-    /// the window, double-click there toggles maximise). The
-    /// header bar itself owns the drag / double-click / window
-    /// controls (libcosmic's `header_bar` wires `on_drag`,
+    /// The strip is `Fill` width inside the header's center
+    /// region (record 134): libcosmic's header bar wraps the
+    /// center elements in a Fill-width container with
+    /// `align_x(Center)`, so a `Shrink` strip sat centred with
+    /// empty header on both sides — the bug Joel's screenshot
+    /// showed. A Fill strip takes the whole center region, and
+    /// the row inside stays `Shrink` (content-sized), so the
+    /// tabs start at the left and grow right, like Firefox. The
+    /// empty header to the right of the tabs is the drag space
+    /// (Firefox lesson: the bar's empty areas drag the window,
+    /// double-click there toggles maximise). The header bar
+    /// itself owns the drag / double-click / window controls
+    /// (libcosmic's `header_bar` wires `on_drag`,
     /// `on_double_click`, and the min/max/close buttons); the
     /// tab buttons and the "+" are interactive children, so they
     /// never start a drag. When the tabs fill the whole header
@@ -2751,8 +2757,12 @@ impl PlutoBrowser {
             .spacing(TAB_GAP)
             .width(Length::Shrink)
             .align_y(Alignment::Center);
+        // Record 134: the scrollable viewport is Fill, so the
+        // strip takes the whole center region and the tabs start
+        // at the left. The row inside stays Shrink (content-sized)
+        // so overflow still scrolls exactly as record 131 proved.
         cosmic::iced::widget::scrollable(row)
-            .width(Length::Shrink)
+            .width(Length::Fill)
             .height(Length::Fixed(TAB_BAR_BUTTON))
             .direction(cosmic::iced::widget::scrollable::Direction::Horizontal(
                 Default::default(),
@@ -2762,14 +2772,17 @@ impl PlutoBrowser {
 
     /// One horizontal tab in the header strip: favicon, site name,
     /// and a close button, in the chip style (active = accent
-    /// border). Clicking selects the tab; the × closes it. While
+    /// border + a steady blue glow ring around the chip, record
+    /// 134). Clicking selects the tab; the × closes it. While
     /// the tab is freezing, the loading glow sweeps its outline
     /// (fraction = the freeze progress) — the same ring as the
     /// address-bar glow, riding under the button the way the glow
-    /// rides under the address bar.
+    /// rides under the address bar. A fully frozen tab's whole
+    /// chip is filled freeze blue (record 134), so it is
+    /// unmistakable at a glance.
     /// (Record 131: the tab no longer plays a slide on select —
     /// the switch is instant.)
-    fn tab_button(&self, index: usize, tab: &Tab) -> Element<'_, Message> {
+    fn tab_button<'a>(&'a self, index: usize, tab: &'a Tab) -> Element<'a, Message> {
         let active = index == self.active_tab;
         let mut row_children: Vec<Element<'_, Message>> = vec![self.favicon_element(tab)];
         let title = if tab.frozen {
@@ -2777,7 +2790,22 @@ impl PlutoBrowser {
         } else {
             ellipsize(&tab.title, 28)
         };
-        row_children.push(widget::text(title).width(Length::Fill).size(12).into());
+        // Record 134: the title is scheme white, not the
+        // inherited theme text colour — the chip sits on the dark
+        // header bar, so the site name must read white. (Same
+        // `Text::Color` pattern as the fallback letter in
+        // `favicon_element`: `.color()` does not compile on the
+        // pinned libcosmic — `Text::Custom` is a fn pointer, so
+        // `From<StyleFn>` is unimplemented for `theme::Text`.)
+        row_children.push(
+            widget::text(title)
+                .class(cosmic::theme::Text::Color(crate::shell_theme::white(
+                    &cosmic::theme::active(),
+                )))
+                .width(Length::Fill)
+                .size(12)
+                .into(),
+        );
         row_children.push(
             widget::button::text("×")
                 .class(accent_hover_button_style(SmallButtonBase::Text, false))
@@ -2793,9 +2821,22 @@ impl PlutoBrowser {
         .on_press(Message::SelectTab(index))
         .width(Length::Fixed(TAB_WIDTH))
         .height(Length::Fixed(TAB_BAR_BUTTON));
-        let chip = widget::container(button).style(move |theme| tab_chip_style(theme, active));
+        let chip = widget::container(button)
+            .style(move |theme| tab_chip_style(theme, active, tab.frozen));
+        // Record 134: the rings under the chip. The freeze sweep
+        // (while the tab is freezing) and the active ring (a
+        // steady full outline, fraction 1.0 + complete — the
+        // brightened full-outline state of the same AddressGlow
+        // canvas, no comet tip, no fade) are independent: a
+        // freezing active tab shows both, the ring saying active
+        // and the sweeping tip saying freezing. A fully frozen
+        // tab needs no ring — its whole chip is freeze blue (see
+        // `tab_chip_style`) — so the sweep stops at progress 1.0.
+        let mut glows: Vec<
+            cosmic::iced::Element<'_, Message, cosmic::Theme, cosmic::iced::Renderer>,
+        > = Vec::new();
         if tab.frozen && tab.freeze_progress < 1.0 {
-            let glow: cosmic::iced::Element<'_, Message, cosmic::Theme, cosmic::iced::Renderer> =
+            glows.push(
                 cosmic::iced::widget::canvas(address_glow::AddressGlow {
                     fraction: tab.freeze_progress,
                     alpha: 1.0,
@@ -2804,14 +2845,33 @@ impl PlutoBrowser {
                 })
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into();
-            return cosmic::iced::widget::stack(vec![chip.into()])
-                .push_under(glow)
-                .width(Length::Fixed(TAB_WIDTH))
-                .height(Length::Fixed(TAB_BAR_BUTTON))
-                .into();
+                .into(),
+            );
         }
-        chip.into()
+        if active {
+            glows.push(
+                cosmic::iced::widget::canvas(address_glow::AddressGlow {
+                    fraction: 1.0,
+                    alpha: 1.0,
+                    complete: true,
+                    radius: SHELL_RADIUS,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            );
+        }
+        if glows.is_empty() {
+            return chip.into();
+        }
+        let mut stack = cosmic::iced::widget::stack(vec![chip.into()]);
+        for glow in glows {
+            stack = stack.push_under(glow);
+        }
+        stack
+            .width(Length::Fixed(TAB_WIDTH))
+            .height(Length::Fixed(TAB_BAR_BUTTON))
+            .into()
     }
 
     /// The frozen tab's cover (record 110): when the ACTIVE tab
@@ -4792,10 +4852,33 @@ fn small_text_input_style() -> cosmic::theme::TextInput {
 /// background, a 4.0px radius, a 1px divider border (2px accent
 /// when active), and a drop shadow so the chip stays readable
 /// floating over any page (UI round, 2026-11-27).
-fn tab_chip_style(theme: &cosmic::Theme, active: bool) -> cosmic::iced::widget::container::Style {
+///
+/// Record 134: a frozen tab's background is solid freeze blue
+/// (`address_glow::GLOW_BLUE`, Pluto's accent `#3E88FF`) — the
+/// whole chip is filled, not just a glow or an accent edge, so a
+/// frozen tab is unmistakable at a glance. The white title, the
+/// favicon, and the close × sit on top of the fill. The border
+/// rule is unchanged (2px accent when active, 1px divider
+/// otherwise); the active tab's glow ring is drawn by
+/// `tab_button`, not here.
+fn tab_chip_style(
+    theme: &cosmic::Theme,
+    active: bool,
+    frozen: bool,
+) -> cosmic::iced::widget::container::Style {
     use cosmic::iced::core::{Background, Border, Color, Shadow, Vector, border::Radius};
     let component = &theme.current_container().component;
-    let (background, border_color, border_width) = if active {
+    let (background, border_color, border_width) = if frozen {
+        (
+            address_glow::GLOW_BLUE,
+            if active {
+                crate::shell_theme::accent(theme)
+            } else {
+                Color::from(component.divider)
+            },
+            if active { 2.0 } else { 1.0 },
+        )
+    } else if active {
         (
             Color::from(component.hover),
             crate::shell_theme::accent(theme),
@@ -9029,6 +9112,118 @@ mod tests {
         restore_test_home(home);
     }
 
+    // Record 134: the strip must be Fill width — libcosmic's
+    // header bar centers a Shrink child, so a Shrink strip is
+    // the record 131 centering bug back again (tabs centred with
+    // empty header on both sides). Fill takes the whole center
+    // region, so the tabs start at the left and grow right.
+    // (The width itself is pinned by the record134 grep-gate:
+    // this iced version's `Widget` trait exposes no `width()`
+    // on `&dyn Widget`, so the element tree cannot report it.)
+    //
+    // Same round: a titled tab carries its site favicon (the
+    // worker's `FaviconChanged` lands in `favicon_id`, and the
+    // chip renders that image), and its title is scheme white
+    // (`shell_theme::white`) so it reads on the dark header bar.
+    // A blank tab keeps the default icon and no invented title.
+    #[test]
+    fn header_tab_bar_strip_left_aligned_white_title_site_favicon() {
+        let (dir, home, mut app) = test_shell("tab-strip-left");
+        app.new_tab("https://example.com".to_string());
+        app.new_tab("https://example.org".to_string());
+        assert_eq!(app.tabs.len(), 3);
+        // The strip builds with titled tabs (white title + site
+        // favicon path) and with the blank tab.
+        let _ = app.header_tab_bar();
+        // The title colour the chip uses is scheme white.
+        assert_eq!(
+            crate::shell_theme::white(&cosmic::theme::active()),
+            cosmic::iced::core::Color::WHITE,
+            "tab titles must be white on the dark header bar"
+        );
+        // A titled tab with a fetched favicon carries it.
+        let tab_id = app.tabs[1].id;
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::ResourceReady {
+                epoch: 0,
+                resource_id: ResourceId(7),
+                resource: Resource::Image {
+                    width: 32,
+                    height: 32,
+                    rgba: vec![200; 32 * 32 * 4],
+                },
+            },
+        ));
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::FaviconChanged {
+                resource_id: Some(ResourceId(7)),
+            },
+        ));
+        assert_eq!(app.tabs[1].favicon_id, Some(ResourceId(7)));
+        let _ = app.favicon_element(&app.tabs[1]);
+        let _ = app.header_tab_bar();
+        // A blank tab has no site favicon and no invented title.
+        let _ = app.update(Message::NewTab);
+        assert_eq!(app.active().favicon_id, None);
+        let _ = app.header_tab_bar();
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // Record 134: the active tab wears a steady blue glow ring
+    // (the AddressGlow full outline, built under the chip in
+    // `tab_button`), and a frozen tab's whole chip is filled
+    // freeze blue (`tab_chip_style` background = GLOW_BLUE).
+    // Both are exercised here: the strip builds with an active
+    // tab and with a frozen one, and the chip style function is
+    // asserted directly — it is pure, so its background is the
+    // contract.
+    #[test]
+    fn header_tab_bar_active_glow_and_frozen_fill() {
+        use cosmic::iced::core::Background;
+        let theme = cosmic::theme::active();
+        let component = &theme.current_container().component;
+        // Frozen: the whole chip is freeze blue, active or not.
+        for active in [false, true] {
+            let style = tab_chip_style(&theme, active, true);
+            assert_eq!(
+                style.background,
+                Some(Background::Color(address_glow::GLOW_BLUE)),
+                "a frozen tab's chip must be filled freeze blue (active={active})"
+            );
+        }
+        // Not frozen: the old backgrounds stand — active is the
+        // hover shade, inactive the base shade.
+        assert_eq!(
+            tab_chip_style(&theme, true, false).background,
+            Some(Background::Color(cosmic::iced::core::Color::from(
+                component.hover
+            ))),
+            "an active unfrozen tab keeps the hover chip background"
+        );
+        assert_eq!(
+            tab_chip_style(&theme, false, false).background,
+            Some(Background::Color(cosmic::iced::core::Color::from(
+                component.base
+            ))),
+            "an inactive unfrozen tab keeps the base chip background"
+        );
+        // The strip builds with an active tab (glow ring under
+        // its chip) and with a frozen tab (blue fill + ❄).
+        let (dir, home, mut app) = test_shell("tab-glow-fill");
+        app.new_tab("https://example.com".to_string());
+        let _ = app.header_tab_bar();
+        let (tx, _rx) = pluto_ipc::command_channel();
+        app.active_mut().renderer_tx = Some(tx);
+        let _ = app.update(Message::ToggleFreezeTab);
+        assert!(app.active().frozen);
+        let _ = app.header_tab_bar();
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
     #[test]
     fn tab_switch_is_instant_with_no_animation() {
         // Record 131: opening a blank tab and selecting an
@@ -12569,7 +12764,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.1"));
+        assert!(response.output.contains("pluto 0.10.2"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -12964,7 +13159,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.1"));
+        assert!(version.output.contains("0.10.2"));
         // The IPC protocol version (Record 125 bumped it 24 ->
         // 25: `SandboxReport` gained the self-test results, and
         // `RendererToBrowser` gained `RendererMode`, appended
@@ -13006,7 +13201,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.1"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.2"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app
