@@ -54,6 +54,14 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: TabAction,
     },
+    /// Open or close the spatial canvas (Record 144, M10
+    /// Rec 8): the zoomable tab view that replaces the page
+    /// area. The canvas is chrome, not a navigation — opening
+    /// it sends no resize to any worker.
+    Canvas {
+        #[command(subcommand)]
+        action: CanvasAction,
+    },
     /// List, add, or remove bookmarks.
     Bookmark {
         #[command(subcommand)]
@@ -140,6 +148,16 @@ pub enum TabAction {
         /// The URL to open.
         url: Option<String>,
     },
+}
+
+/// The `canvas` subcommands (Record 144, M10 Rec 8).
+#[derive(Subcommand, Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CanvasAction {
+    /// Open the spatial canvas view (the header tab strip
+    /// hides while it is open; Esc closes it).
+    Open,
+    /// Close the spatial canvas view, back to the page view.
+    Close,
 }
 
 /// The `bookmark` subcommands.
@@ -322,6 +340,9 @@ pub const COMMAND_SPELLINGS: &[&str] = &[
     "bookmark list",
     "bookmark remove",
     "back",
+    "canvas",
+    "canvas close",
+    "canvas open",
     "console",
     "console clear",
     "devtools",
@@ -448,6 +469,18 @@ mod tests {
             }
         );
         assert_eq!(
+            parse("canvas open"),
+            CliCommand::Canvas {
+                action: CanvasAction::Open
+            }
+        );
+        assert_eq!(
+            parse("canvas close"),
+            CliCommand::Canvas {
+                action: CanvasAction::Close
+            }
+        );
+        assert_eq!(
             parse("bookmark list"),
             CliCommand::Bookmark {
                 action: BookmarkAction::List
@@ -559,6 +592,7 @@ mod tests {
         let err = parse_command_line("help").unwrap_err();
         assert!(err.contains("theme"), "{err}");
         assert!(err.contains("tab"), "{err}");
+        assert!(err.contains("canvas"), "{err}");
         assert!(err.contains("bookmark"), "{err}");
         assert!(err.contains("js"), "{err}");
     }
@@ -566,6 +600,11 @@ mod tests {
     #[test]
     fn completion_candidates() {
         assert_eq!(complete_command("t"), vec!["tab", "tab close", "tab list", "tab open", "tab switch", "theme"]);
+        assert_eq!(
+            complete_command("canvas"),
+            vec!["canvas", "canvas close", "canvas open"]
+        );
+        assert_eq!(complete_command("canvas "), vec!["canvas close", "canvas open"]);
         assert_eq!(
             complete_command("tab "),
             vec!["tab close", "tab list", "tab open", "tab switch"]

@@ -26,8 +26,8 @@ use crate::{Message, PlutoBrowser, ThemePref, page};
 use crate::bookmarks::save_bookmarks;
 use crate::history::load_history;
 use pluto_cli_core::{
-    BlockerAction, BookmarkAction, CliCommand, CliRequest, CliResponse, ConsoleAction,
-    DevToolsAction, NetworkAction, TabAction, ThemeMode, cli_socket_path,
+    BlockerAction, BookmarkAction, CanvasAction, CliCommand, CliRequest, CliResponse,
+    ConsoleAction, DevToolsAction, NetworkAction, TabAction, ThemeMode, cli_socket_path,
 };
 use cosmic::Application as _;
 use cosmic::app::Task;
@@ -321,6 +321,19 @@ impl PlutoBrowser {
                         self.tabs.len(),
                         self.tabs[self.active_tab].title
                     ))
+                }
+            },
+            CliCommand::Canvas { action } => match action {
+                // Record 144 (M10 Rec 8): the spatial canvas
+                // commands — the same open/close the hamburger
+                // menu's "Canvas" entry and Escape run.
+                CanvasAction::Open => {
+                    self.open_canvas();
+                    CliOutcome::ok("canvas open".to_string())
+                }
+                CanvasAction::Close => {
+                    self.close_canvas();
+                    CliOutcome::ok("canvas closed".to_string())
                 }
             },
             CliCommand::Bookmark { action } => match action {

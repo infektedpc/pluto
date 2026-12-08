@@ -1010,13 +1010,15 @@ one shared handler in the shell (`execute_cli_command`,
 keyword → bookmark, empty → homepage, words → search,
 else URL), `tab list|switch|close|open` (the real vertical
 rail, 1-based index first, then id; the last tab cannot
-close), `bookmark list|add|remove` (persisted),
+close), `canvas open|close` (Record 144, M10 Rec 8: the
+spatial canvas view — the header tab strip hides while it
+is open, Escape closes it), `bookmark list|add|remove` (persisted),
 `history [n]` (persisted file, newest first), `reload`
 / `back` / `forward` / `home`, `network clear`,
 `console clear`, `devtools hide`, `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.11 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.12 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -1985,12 +1987,21 @@ privacy controls, and extensibility.
   at the right edge instead of hard-clipping; hover shows a
   preview popup with title + URL + a labelled thumbnail
   placeholder, no page capture exists), reverse scrolling
-  (Record 143, M10 Rec 8: a "Reverse scrolling" checkbox in
-  about:settings, persisted in preferences.json, default off;
-  when on, the shell negates the wheel dy before the worker
-  sees it, so pages, nested containers, and wheel chaining
-  reverse together; horizontal scrolling and zoom unaffected;
-  touchpad two-finger scroll shares the same path).
+  (Record 143, inserted after the tab round at Joel's
+  request — not part of the M10 research order: a "Reverse
+  scrolling" checkbox in about:settings, persisted in
+  preferences.json, default off; when on, the shell negates
+  the wheel dy before the worker sees it, so pages, nested
+  containers, and wheel chaining reverse together;
+  horizontal scrolling and zoom unaffected; touchpad
+  two-finger scroll shares the same path), spatial canvas
+  (Record 144, M10 Rec 8, first slice: the mode switch
+  only — hamburger "Canvas" entry (✓ while open), `canvas
+  open` / `canvas close` terminal commands, Escape to leave,
+  the header tab strip hides while the canvas is open, and
+  an empty canvas state; nodes, drag, and groups land in
+  later rounds; no thumbnails — no render-to-texture path
+  exists yet).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

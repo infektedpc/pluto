@@ -1173,6 +1173,14 @@ pub struct PlutoBrowser {
     /// stages 1–2): opened from the hamburger menu's
     /// "DevTools" entry. The panel follows the active tab.
     devtools_panel: Option<DevToolsPanel>,
+    /// Whether the spatial canvas view is open (Record 144,
+    /// M10 Rec 8, first slice): the zoomable tab view that
+    /// replaces the page area. While open the header tab strip
+    /// hides — the canvas is the tab view — and closing
+    /// returns to the page view with the active tab unchanged.
+    /// Never persisted: the canvas restores closed, like the
+    /// DevTools panel.
+    canvas_open: bool,
     /// The window's size in logical px (Stage 21, M9 stage 6):
     /// the DevTools dropdown anchors to the address bar, so it
     /// needs the window width — the `viewport` field is the page
@@ -1372,6 +1380,13 @@ pub enum Message {
     /// The tabs keep their console lines — reopening shows
     /// what was captured while it was closed.
     CloseDevTools,
+    /// Spatial canvas (Record 144, M10 Rec 8): toggle the
+    /// canvas view — the spatial tab view that replaces the
+    /// page area. The hamburger menu's "Canvas" entry (✓
+    /// while open) and Escape use the same toggle; the
+    /// `canvas open` / `canvas close` terminal commands
+    /// open and close it directly.
+    ToggleCanvas,
     /// Find-in-page (Record 140, M10 Rec 6): open the find bar
     /// (Ctrl+F / the menu's "Find in Page") and focus its input.
     OpenFind,
@@ -2425,6 +2440,25 @@ impl PlutoBrowser {
     /// query and its results. The hamburger menu closes, like
     /// every other menu action. Returns the focus task for the
     /// bar's input.
+    /// Open the spatial canvas view (Record 144, M10 Rec 8):
+    /// the header tab strip hides (the canvas is the tab
+    /// view) and any hover preview is dropped with it — a
+    /// stale preview would float over the canvas. The canvas
+    /// is chrome, not a navigation: opening sends no Resize
+    /// to any worker and touches no tab's compositor.
+    fn open_canvas(&mut self) {
+        self.menu_open = false;
+        self.tab_preview = None;
+        self.canvas_open = true;
+    }
+
+    /// Close the spatial canvas view (Record 144, M10 Rec 8):
+    /// back to the page view with the active tab unchanged.
+    /// Closing never closes a tab.
+    fn close_canvas(&mut self) {
+        self.canvas_open = false;
+    }
+
     fn open_find(&mut self) -> Task<Message> {
         self.menu_open = false;
         if self.find_bar.is_none() {
@@ -2983,6 +3017,23 @@ impl PlutoBrowser {
                 .width(Length::Fill)
                 .into(),
         );
+        // Record 144 (M10 Rec 8): the spatial canvas toggle —
+        // the same ✓ idiom as the bookmarks-bar checkbox
+        // above. Checked = the canvas view is open; it is not
+        // in `menu_items` (that list is pinned to working
+        // backends with static labels), like the Freeze entry.
+        let canvas_label = if self.canvas_open {
+            "Canvas ✓"
+        } else {
+            "Canvas"
+        };
+        items.push(
+            widget::button::text(canvas_label)
+                .class(small_button_style(SmallButtonBase::Text, false))
+                .on_press(Message::ToggleCanvas)
+                .width(Length::Fill)
+                .into(),
+        );
         let panel = widget::column(items).spacing(4).padding(8);
         let boxed = widget::container(panel)
             .width(Length::Fixed(MENU_PANEL_WIDTH))
@@ -2992,6 +3043,38 @@ impl PlutoBrowser {
             boxed.into(),
         ])
         .into()
+    }
+
+    /// The spatial canvas view (Record 144, M10 Rec 8, first
+    /// slice): the mode switch only — an empty canvas with a
+    /// "no tabs" state. Nodes (Rec 2), drag (Rec 3), and
+    /// groups (Rec 4) land in later rounds; this round proves
+    /// the switch works. The canvas is chrome, not a
+    /// navigation: it sends no Resize to any worker and the
+    /// pages underneath are untouched, so closing returns to
+    /// the page view with the active tab unchanged.
+    fn canvas_view(&self) -> Element<'_, Message> {
+        let count = self.tabs.len();
+        let body = widget::column([
+            widget::text("Spatial canvas").size(20).into(),
+            widget::text(format!(
+                "{count} tab{} — nodes land in the next round; for now this is the empty canvas.",
+                if count == 1 { "" } else { "s" }
+            ))
+            .size(14)
+            .into(),
+            widget::text("Esc returns to the page view.")
+                .size(12)
+                .into(),
+        ])
+        .spacing(8)
+        .align_x(Alignment::Center);
+        widget::container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
     }
 
     /// The bookmarks bar, directly below the nav bar (UI round,
@@ -7239,6 +7322,14 @@ impl Application for PlutoBrowser {
     /// min/max/close ride at the header's end (libcosmic wires
     /// all three) and never collide with the strip.
     fn header_center(&self) -> Vec<Element<'_, Message>> {
+        // Record 144 (M10 Rec 8): while the canvas is open
+        // the tab strip hides — the canvas is the tab view,
+        // and two tab strips over the same tabs would fight.
+        // libcosmic shows the title text instead when the
+        // center is empty.
+        if self.canvas_open {
+            return vec![];
+        }
         vec![self.header_tab_bar()]
     }
 
@@ -7386,6 +7477,10 @@ impl Application for PlutoBrowser {
             homepage: prefs.homepage.clone(),
             search_provider: prefs.search_provider,
             devtools_panel: None,
+            // Record 144 (M10 Rec 8): the canvas restores
+            // closed — a spatial view greeting you on launch
+            // is a surprise, same rule as the DevTools panel.
+            canvas_open: false,
             // Stage 21 (M9 stage 6): the window size starts at
             // the default and is corrected by `WindowResized`;
             // the DevTools height and view come from the
@@ -9476,6 +9571,15 @@ impl Application for PlutoBrowser {
                     self.close_find();
                     return Task::none();
                 }
+                // Record 144 (M10 Rec 8): Escape closes the
+                // canvas when it is open — after the find bar
+                // (which closes first), on press only, never
+                // forwarded to the page. Closing never closes a
+                // tab; the active tab is unchanged.
+                if pressed && !repeat && key == "Escape" && self.canvas_open {
+                    self.close_canvas();
+                    return Task::none();
+                }
                 // Stage 11 Rec 4: tab shortcuts, intercepted here
                 // — never forwarded to the page. Ctrl+T opens a
                 // tab, Ctrl+W closes the active tab, Ctrl+Tab
@@ -10139,6 +10243,16 @@ impl Application for PlutoBrowser {
                 // closing is instant — see `close_devtools`.
                 self.close_devtools();
             }
+            Message::ToggleCanvas => {
+                // Record 144 (M10 Rec 8): the hamburger menu's
+                // "Canvas" entry — the same toggle Escape and
+                // the `canvas` terminal commands run.
+                if self.canvas_open {
+                    self.close_canvas();
+                } else {
+                    self.open_canvas();
+                }
+            }
             Message::OpenFind => {
                 // Record 140 (M10 Rec 6): Ctrl+F / the menu's
                 // "Find in Page" — open the bar and focus its
@@ -10801,7 +10915,9 @@ impl Application for PlutoBrowser {
         .padding(8)
         .align_y(Alignment::Center);
 
-        // The content area: the Settings page for a settings
+        // The content area: the spatial canvas when it is
+        // open (Record 144, M10 Rec 8 — it replaces the page
+        // area whole), else the Settings page for a settings
         // tab (settings-as-a-tab-page, 2026-11-29), else the
         // viewport, which draws whatever the compositor holder
         // currently holds; the worker updates it from its thread.
@@ -10812,7 +10928,9 @@ impl Application for PlutoBrowser {
         // table is insert-only, so the live table is always a
         // superset of the submitted one; the display list itself
         // still goes through pending/activate).
-        let content: Element<'_, Message> = if active.is_settings() {
+        let content: Element<'_, Message> = if self.canvas_open {
+            self.canvas_view()
+        } else if active.is_settings() {
             match active.settings_draft.as_ref() {
                 Some(draft) => self.settings_page(draft),
                 // A settings tab always carries its draft; this
@@ -10914,7 +11032,13 @@ impl Application for PlutoBrowser {
         }
         // Record 110: the frozen tab's fill rides over the page
         // area (a no-op when the active tab is not freezing).
-        children.push(self.frozen_overlay(content));
+        // Record 144 (M10 Rec 8): the canvas is chrome, not a
+        // page — the frozen overlay never rides over it.
+        if self.canvas_open {
+            children.push(content);
+        } else {
+            children.push(self.frozen_overlay(content));
+        }
         children.push(widget::divider::horizontal::default().into());
         // Address-bar glow (2026-11-30): the 3px bottom progress
         // bar (Stage 11 Rec 9) is gone — the load progress now
@@ -13644,6 +13768,60 @@ mod tests {
     }
 
     #[test]
+    fn canvas_toggle_from_menu_hides_strip_and_esc_closes() {
+        // Record 144 (M10 Rec 8, first slice): the hamburger
+        // menu's "Canvas" entry opens the canvas view, the
+        // header tab strip hides while it is open (the canvas
+        // is the tab view), and Escape closes it again — the
+        // active tab is unchanged throughout. The view builds
+        // with the canvas open (the empty state, no nodes yet).
+        let (dir, home, mut app) = test_shell("canvas-toggle");
+        assert!(!app.canvas_open);
+        assert!(!app.header_center().is_empty());
+        let _ = app.update(Message::ToggleMenu);
+        assert!(app.menu_open);
+        let _ = app.update(Message::ToggleCanvas);
+        assert!(!app.menu_open);
+        assert!(app.canvas_open);
+        assert!(app.header_center().is_empty());
+        let _ = app.view();
+        let _ = app.update(Message::KeyEvent {
+            key: "Escape".to_string(),
+            code: "Escape".to_string(),
+            pressed: true,
+            repeat: false,
+            modifiers: pluto_ipc::Modifiers::default(),
+        });
+        assert!(!app.canvas_open);
+        assert!(!app.header_center().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn canvas_terminal_commands_open_and_close() {
+        // Record 144 (M10 Rec 8): `canvas open` / `canvas
+        // close` run the same open/close the menu and Escape
+        // run — the commands wrap the existing shell methods,
+        // like every other terminal command.
+        let (dir, home, mut app) = test_shell("canvas-terminal");
+        let opened = app.execute_cli_command(pluto_cli_core::CliCommand::Canvas {
+            action: pluto_cli_core::CanvasAction::Open,
+        });
+        assert!(opened.ok);
+        assert_eq!(opened.output, "canvas open");
+        assert!(app.canvas_open);
+        let closed = app.execute_cli_command(pluto_cli_core::CliCommand::Canvas {
+            action: pluto_cli_core::CanvasAction::Close,
+        });
+        assert!(closed.ok);
+        assert_eq!(closed.output, "canvas closed");
+        assert!(!app.canvas_open);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
     fn devtools_console_lines_route_to_the_tab_and_cap() {
         // Stage 17 (M9 stages 1–2): a `ConsoleLines` drain
         // reaches the shell-side buffer of the tab it belongs
@@ -15935,7 +16113,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.11"));
+        assert!(response.output.contains("pluto 0.10.12"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -16330,7 +16508,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.11"));
+        assert!(version.output.contains("0.10.12"));
         // The IPC protocol version (Record 141 bumped it 27 ->
         // 28: the page-zoom handshake — `BrowserToRenderer`
         // gains `SetZoom`, appended last so existing postcard
@@ -16372,7 +16550,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.11"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.12"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app
