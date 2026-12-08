@@ -767,7 +767,7 @@ worker landed bindings without wiring and a non-compiling tree
 (255 errors: a dropped `libc` dep, un-updated `CommitNavigation`
 / `DidCommit` / `WebSocketEvent` consumers); the finisher
 restored the build and wired every path. The shell owns the
-session history as `{url, state_json, scroll}` entries:
+session history as `{url, state_json, scroll, title}` entries:
 `pushState` / `replaceState` arrive as `HistoryPush` /
 `HistoryReplace` (staged by the sync drain, forwarded by the
 async drain), `history.back()` / `forward()` / `go(n)` as
@@ -1016,7 +1016,7 @@ close), `bookmark list|add|remove` (persisted),
 `console clear`, `devtools hide`, `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.6 (IPC protocol 26)`). The socket
+`version` (`pluto 0.10.7 (IPC protocol 26)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -1970,9 +1970,10 @@ privacy controls, and extensibility.
   land: HSTS → blocker → CSP → CORS → cache → network).
 - **Post-M5 (Stage 5 #16, feature-gated, only after measurement)**:
   HTTP/3, DNS-over-HTTPS, TLS 0-RTT — do not build before then.
-- **Browser features**: persistent bookmarks, full-text history search,
-  download manager (pluto-net streaming to disk), find-in-page (Ctrl+F),
-  zoom scaling (Ctrl+ / Ctrl-).
+- **Browser features**: persistent bookmarks, substring history search
+  (URLs + titles, Record 139; full-text over page content is a Vault
+  concern, not browser history), download manager (pluto-net streaming
+  to disk), find-in-page (Ctrl+F), zoom scaling (Ctrl+ / Ctrl-).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

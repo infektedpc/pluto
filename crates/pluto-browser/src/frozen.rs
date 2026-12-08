@@ -57,10 +57,15 @@ pub struct FrozenTabState {
 }
 
 /// One session-history entry in a frozen tab's state.
+/// `title` is `#[serde(default)]` so frozen states saved
+/// before Record 139 (M10 Rec 5) still load — they simply
+/// have no title on their entries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrozenHistoryEntry {
     pub url: String,
     pub scroll: (f32, f32),
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// The frozen-state dir (`None` when `HOME` is unset — the tab
@@ -167,10 +172,12 @@ mod tests {
                 FrozenHistoryEntry {
                     url: "https://example.com/".to_string(),
                     scroll: (0.0, 0.0),
+                    title: Some("Example".to_string()),
                 },
                 FrozenHistoryEntry {
                     url: "https://example.com/page".to_string(),
                     scroll: (0.0, 420.0),
+                    title: Some("Example Page".to_string()),
                 },
             ],
         }

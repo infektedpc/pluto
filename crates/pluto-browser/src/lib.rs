@@ -53,7 +53,7 @@ use bookmarks::{
     delete_bookmark_favicon, load_bookmark_favicon, load_bookmarks, save_bookmark_favicon,
     save_bookmarks,
 };
-use history::{load_history, save_history};
+use history::{HistoryRecord, load_history, save_history};
 use crate::js_host::storage::{JsonValue, json_escape, parse_json, write_file_atomic};
 use crate::security::profile_dir;
 use compositor::Compositor;
@@ -68,17 +68,21 @@ use viewport::WebViewport;
 
 /// One session-history entry (Stage 16 Phase 3, Rec 8 — finisher):
 /// the committed URL, the `history.state` JSON the page pushed for
-/// it (`None` = no state, `history.state` reads `null`), and the
-/// viewport scroll the page was last left at. The shell owns the
-/// entries; the worker mirrors the current entry's state in its
-/// realm and fires `popstate` on traversal. Scroll is restored on
-/// traversal / reload when the new list lands (see Tab's
-/// `pending_scroll_restore`); a fresh navigation resets it.
+/// it (`None` = no state, `history.state` reads `null`), the
+/// viewport scroll the page was last left at, and the page title
+/// once the worker reported it (Record 139, M10 Rec 5 — `None`
+/// = unknown, so the History panel searches the URL alone).
+/// The shell owns the entries; the worker mirrors the current
+/// entry's state in its realm and fires `popstate` on traversal.
+/// Scroll is restored on traversal / reload when the new list
+/// lands (see Tab's `pending_scroll_restore`); a fresh
+/// navigation resets it.
 #[derive(Debug, Clone, PartialEq)]
 struct HistoryEntry {
     url: String,
     state_json: Option<String>,
     scroll: (f32, f32),
+    title: Option<String>,
 }
 
 impl HistoryEntry {
@@ -87,8 +91,33 @@ impl HistoryEntry {
             url,
             state_json: None,
             scroll: (0.0, 0.0),
+            title: None,
         }
     }
+
+    fn with_title(url: String, title: Option<String>) -> Self {
+        HistoryEntry {
+            url,
+            state_json: None,
+            scroll: (0.0, 0.0),
+            title,
+        }
+    }
+}
+
+/// The persisted form of a tab's session history (Record 139,
+/// M10 Rec 5): URL + title per entry, in order — the three
+/// save sites and the TitleChanged handler all build it the
+/// same way, so a title never survives in one path and drops
+/// in another.
+fn history_records(history: &[HistoryEntry]) -> Vec<HistoryRecord> {
+    history
+        .iter()
+        .map(|entry| HistoryRecord {
+            url: entry.url.clone(),
+            title: entry.title.clone(),
+        })
+        .collect()
 }
 
 /// One tab (Stage 11 Rec 4): its own compositor holder, history,
@@ -630,6 +659,7 @@ impl Tab {
                 url: entry.url.clone(),
                 state_json: None,
                 scroll: entry.scroll,
+                title: entry.title.clone(),
             })
             .collect();
         tab.history_index = tab.history.len().saturating_sub(1);
@@ -1131,6 +1161,10 @@ pub struct PlutoBrowser {
     /// The open History list panel, if any: history from the
     /// active tab's session history.
     panel: Option<Panel>,
+    /// The History panel's search query (Record 139, M10 Rec 5):
+    /// substring over URLs + titles, case-insensitive; empty
+    /// shows the newest 50 unfiltered.
+    history_search: String,
     /// The address-bar load glow's fade (2026-11-30): `Some(elapsed)`
     /// while the full-outline flash + fade runs after a load
     /// completes — 0.0..0.35 s is the flash, 0.35..1.15 s fades to
@@ -1412,6 +1446,9 @@ pub enum Message {
     ToggleMenu,
     /// Menu: open the History list panel.
     ShowHistory,
+    /// The History panel's search box: substring over URLs +
+    /// titles, case-insensitive (Record 139, M10 Rec 5).
+    HistorySearchChanged(String),
     /// Close the open list panel.
     ClosePanel,
     /// Menu: open the Downloads list panel (Record 138, M10
@@ -1805,6 +1842,7 @@ impl PlutoBrowser {
                 .map(|entry| frozen::FrozenHistoryEntry {
                     url: entry.url.clone(),
                     scroll: entry.scroll,
+                    title: entry.title.clone(),
                 })
                 .collect(),
         };
@@ -4418,21 +4456,49 @@ impl PlutoBrowser {
         ];
         match panel {
             Panel::History => {
-                let history = &self.active().history;
-                if history.is_empty() {
+                // Record 139 (M10 Rec 5): a search box over the
+                // active tab's session history — substring over
+                // URL + title, case-insensitive. Empty shows the
+                // newest 50 unfiltered, as before.
+                children.push(
+                    widget::text_input("Search history…", &self.history_search)
+                        .on_input(Message::HistorySearchChanged)
+                        .style(small_text_input_style())
+                        .into(),
+                );
+                let records = history_records(&self.active().history);
+                if records.is_empty() {
                     children.push(
                         widget::text("No history yet — pages you visit will appear here.")
                             .into(),
                     );
-                }
-                for entry in history.iter().rev().take(HISTORY_PANEL_LIMIT) {
-                    children.push(
-                        widget::button::text(entry.url.clone())
-                            .class(small_button_style(SmallButtonBase::Text, false))
-                            .on_press(Message::NavigateTo(entry.url.clone()))
-                            .width(Length::Fill)
+                } else {
+                    let shown = crate::history::search_history(&records, &self.history_search);
+                    if shown.is_empty() {
+                        children.push(
+                            widget::text(format!(
+                                "No history matches \"{}\".",
+                                self.history_search
+                            ))
                             .into(),
-                    );
+                        );
+                    }
+                    for record in shown {
+                        // A known title leads (the match may be
+                        // in it), the URL follows so the row still
+                        // says where it goes; no title, just the URL.
+                        let label = match &record.title {
+                            Some(title) => format!("{title}\n{}", record.url),
+                            None => record.url.clone(),
+                        };
+                        children.push(
+                            widget::button::text(label)
+                                .class(small_button_style(SmallButtonBase::Text, false))
+                                .on_press(Message::NavigateTo(record.url.clone()))
+                                .width(Length::Fill)
+                                .into(),
+                        );
+                    }
                 }
             }
             Panel::Downloads => {
@@ -6446,9 +6512,13 @@ impl Application for PlutoBrowser {
             eprintln!("[pluto] bundled Pluto icon undecodable; tabs show letters");
         }
         let mut first_tab = Tab::new(0, url.clone());
-        // Persisted history stores URLs only (Stage 10 Rec 8) —
+        // Persisted history stores URL + title (Record 139, M10
+        // Rec 5; a version-1 file loads with no titles) —
         // restored entries have no state and no scroll.
-        first_tab.history = history.into_iter().map(HistoryEntry::new).collect();
+        first_tab.history = history
+            .into_iter()
+            .map(|record| HistoryEntry::with_title(record.url, record.title))
+            .collect();
         first_tab.history_index = history_index;
         let mut app = Self {
             core,
@@ -6503,6 +6573,7 @@ impl Application for PlutoBrowser {
             devtools_view: prefs.devtools_view,
             menu_open: false,
             panel: None,
+            history_search: String::new(),
             // Address-bar glow (2026-11-30): no fade running at
             // startup — the glow only appears once a load does.
             address_glow_fade: None,
@@ -6990,6 +7061,9 @@ impl Application for PlutoBrowser {
                                 entry.url = url.clone();
                                 entry.state_json = None;
                                 entry.scroll = (0.0, 0.0);
+                                // A new URL means a new document —
+                                // the old title is stale.
+                                entry.title = None;
                             } else {
                                 tab.history.push(HistoryEntry::new(url.clone()));
                                 tab.history_index = tab.history.len() - 1;
@@ -7010,12 +7084,7 @@ impl Application for PlutoBrowser {
                             // bookmarks) — a background tab's history
                             // does not overwrite the file.
                             if is_active {
-                                let urls: Vec<String> = tab
-                                    .history
-                                    .iter()
-                                    .map(|entry| entry.url.clone())
-                                    .collect();
-                                save_history(&urls);
+                                save_history(&history_records(&tab.history));
                             }
                             let tab_id = tab.id;
                             self.send_history_sync(tab_id);
@@ -7317,9 +7386,25 @@ impl Application for PlutoBrowser {
                         if epoch < tab.nav_epoch {
                             return Task::none();
                         }
-                        tab.title = title;
+                        tab.title = title.clone();
                         tab.title_epoch = epoch;
+                        // Record 139 (M10 Rec 5): the title
+                        // belongs to the current history entry
+                        // too, so the History panel can search
+                        // it — and it persists with the entry.
+                        // An empty title means "not known yet",
+                        // not a title worth storing.
+                        if let Some(entry) = tab.history.get_mut(tab.history_index)
+                            && entry.url == tab.active_url
+                        {
+                            entry.title = if title.is_empty() {
+                                None
+                            } else {
+                                Some(title)
+                            };
+                        }
                         if is_active {
+                            save_history(&history_records(&tab.history));
                             self.sync_window_title();
                         }
                     }
@@ -7834,24 +7919,20 @@ impl Application for PlutoBrowser {
                                 url: url.clone(),
                                 state_json,
                                 scroll: (0.0, 0.0),
+                                title: None,
                             });
                             tab.history_index = tab.history.len() - 1;
                             tab.active_url = url.clone();
                             tab.url_input = url.clone();
                             let persist = if is_active {
-                                Some(
-                                    tab.history
-                                        .iter()
-                                        .map(|entry| entry.url.clone())
-                                        .collect::<Vec<String>>(),
-                                )
+                                Some(history_records(&tab.history))
                             } else {
                                 None
                             };
                             (tab.id, persist)
                         };
-                        if let Some(urls) = persist {
-                            save_history(&urls);
+                        if let Some(records) = persist {
+                            save_history(&records);
                         }
                         if is_active {
                             self.sync_window_title();
@@ -7868,30 +7949,29 @@ impl Application for PlutoBrowser {
                             if let Some(entry) = tab.history.get_mut(tab.history_index) {
                                 entry.url = url.clone();
                                 entry.state_json = state_json;
+                                // A new URL means a new document —
+                                // the old title is stale.
+                                entry.title = None;
                             } else {
                                 tab.history.push(HistoryEntry {
                                     url: url.clone(),
                                     state_json,
                                     scroll: (0.0, 0.0),
+                                    title: None,
                                 });
                                 tab.history_index = tab.history.len() - 1;
                             }
                             tab.active_url = url.clone();
                             tab.url_input = url.clone();
                             let persist = if is_active {
-                                Some(
-                                    tab.history
-                                        .iter()
-                                        .map(|entry| entry.url.clone())
-                                        .collect::<Vec<String>>(),
-                                )
+                                Some(history_records(&tab.history))
                             } else {
                                 None
                             };
                             (tab.id, persist)
                         };
-                        if let Some(urls) = persist {
-                            save_history(&urls);
+                        if let Some(records) = persist {
+                            save_history(&records);
                         }
                         if is_active {
                             self.sync_window_title();
@@ -8674,8 +8754,15 @@ impl Application for PlutoBrowser {
             }
             Message::ShowHistory => {
                 self.menu_open = false;
+                // Record 139 (M10 Rec 5): the panel opens
+                // unfiltered — a stale query from the last
+                // visit would hide entries for no reason.
+                self.history_search = String::new();
                 self.panel = Some(Panel::History);
                 self.close_bar_popups();
+            }
+            Message::HistorySearchChanged(query) => {
+                self.history_search = query;
             }
             Message::ShowDownloads => {
                 self.menu_open = false;
@@ -10390,6 +10477,88 @@ mod tests {
         assert_eq!(shown[49].url, "https://example.com/10");
     }
 
+    #[test]
+    fn record139_title_lands_on_history_entry_and_search_finds_it() {
+        // Record 139 (M10 Rec 5): a TitleChanged stores the
+        // title on the current history entry (and persists it),
+        // and the panel's search matches it — substring over
+        // URL + title, case-insensitive, newest first.
+        let (dir, home, mut app) = test_shell("history-search-title");
+        let tab_id = app.active().id;
+        let commit = |url: &str, epoch: u64| {
+            Message::RendererEvent(
+                tab_id,
+                RendererToBrowser::DidCommit {
+                    url: url.to_string(),
+                    status: format!("Loaded {url}"),
+                    replace: false,
+                    epoch,
+                    meta_refresh: None,
+                },
+            )
+        };
+        let title = |title: &str, epoch: u64| {
+            Message::RendererEvent(
+                tab_id,
+                RendererToBrowser::TitleChanged {
+                    title: title.to_string(),
+                    epoch,
+                },
+            )
+        };
+        let _ = app.update(commit("https://en.wikipedia.org/wiki/Rust", 1));
+        let _ = app.update(title("Rust (programming language) - Wikipedia", 1));
+        let _ = app.update(commit("https://example.com/", 2));
+        let _ = app.update(title("Example Domain", 2));
+        let history = &app.active().history;
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[0].title.as_deref(),
+            Some("Rust (programming language) - Wikipedia")
+        );
+        assert_eq!(history[1].title.as_deref(), Some("Example Domain"));
+        // The panel filter, over the same entries the view
+        // renders: title-only match, URL match, no match.
+        let query = "rust".to_lowercase();
+        let shown: Vec<&HistoryEntry> = history
+            .iter()
+            .rev()
+            .filter(|entry| {
+                crate::history::history_matches(&entry.url, entry.title.as_deref(), &query)
+            })
+            .take(HISTORY_PANEL_LIMIT)
+            .collect();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].url, "https://en.wikipedia.org/wiki/Rust");
+        let query = "example".to_lowercase();
+        let shown: Vec<&HistoryEntry> = history
+            .iter()
+            .rev()
+            .filter(|entry| {
+                crate::history::history_matches(&entry.url, entry.title.as_deref(), &query)
+            })
+            .take(HISTORY_PANEL_LIMIT)
+            .collect();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].url, "https://example.com/");
+        let query = "zzz-no-such-page".to_lowercase();
+        assert!(history.iter().rev().all(|entry| !crate::history::history_matches(
+            &entry.url,
+            entry.title.as_deref(),
+            &query
+        )));
+        // And the title survived to disk in the version-2
+        // file, so a restart still searches it.
+        let loaded = crate::history::load_history();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded[0].title.as_deref(),
+            Some("Rust (programming language) - Wikipedia")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
     // Record 131: the tabs live in the header bar now, not a
     // bottom bar. The constant pin is the contract: tabs are a
     // fixed width (never shrink to nothing; overflow scrolls the
@@ -11168,10 +11337,12 @@ mod tests {
                 frozen::FrozenHistoryEntry {
                     url: "https://example.com/".to_string(),
                     scroll: (0.0, 0.0),
+                    title: Some("Example".to_string()),
                 },
                 frozen::FrozenHistoryEntry {
                     url: url.to_string(),
                     scroll,
+                    title: Some(title.to_string()),
                 },
             ],
         })
@@ -14105,7 +14276,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.6"));
+        assert!(response.output.contains("pluto 0.10.7"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -14500,7 +14671,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.6"));
+        assert!(version.output.contains("0.10.7"));
         // The IPC protocol version (Record 138 bumped it 25 ->
         // 26: the download handshake — `RendererToBrowser`
         // gains `DownloadOffered` / `DownloadChunk` /
@@ -14545,7 +14716,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.6"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.7"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

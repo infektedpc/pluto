@@ -377,7 +377,12 @@ impl PlutoBrowser {
                             .rev()
                             .take(n)
                             .enumerate()
-                            .map(|(i, url)| format!("{}. {url}", i + 1))
+                            .map(|(i, record)| match &record.title {
+                                // Record 139 (M10 Rec 5): a known
+                                // title leads, the URL follows.
+                                Some(title) => format!("{}. {title} — {}", i + 1, record.url),
+                                None => format!("{}. {}", i + 1, record.url),
+                            })
                             .collect::<Vec<_>>()
                             .join("\n"),
                     )

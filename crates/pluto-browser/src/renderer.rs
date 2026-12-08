@@ -2569,7 +2569,7 @@ impl TabState {
         // URLs (fragment-stripped keys, as on commit).
         let visited_urls: HashSet<String> = crate::history::load_history()
             .iter()
-            .map(|url| visited_key(url).to_string())
+            .map(|record| visited_key(&record.url).to_string())
             .collect();
         Self {
             tab_id,
@@ -14553,8 +14553,11 @@ mod tests {
     async fn visited_urls_seeded_from_persisted_history() {
         let _home = worker_home();
         crate::history::save_history(&[
-            "https://example.com/a".to_string(),
-            "https://example.com/b#frag".to_string(),
+            crate::history::HistoryRecord { url: "https://example.com/a".to_string(), title: None },
+            crate::history::HistoryRecord {
+                url: "https://example.com/b#frag".to_string(),
+                title: Some("B Page".to_string()),
+            },
         ]);
         let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
         let state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0);
