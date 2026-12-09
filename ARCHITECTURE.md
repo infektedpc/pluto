@@ -1015,10 +1015,13 @@ spatial canvas view — the header tab strip hides while it
 is open, Escape closes it), `bookmark list|add|remove` (persisted),
 `history [n]` (persisted file, newest first), `reload`
 / `back` / `forward` / `home`, `network clear`,
-`console clear`, `devtools hide`, `js` (page-privilege,
+`console clear`, `devtools hide`, `blocker refresh|stats|
+site [host]` (Record 146, M10 Rec 10: stats count the active
+tab's network log, site flips per-site blocking for the host
+or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.13 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.14 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2014,7 +2017,7 @@ privacy controls, and extensibility.
     hiding driven by the lists' cosmetic rules. `blocker.rs`
     parses `##` / `#@#` rules into `CosmeticRule`s (domain
     lists with `~` exclusions; procedural `#?#`, scriptlet
-    `##+js`, and `:style(` rules stay ignored — Round 3); the
+    `##+js`, and `:style(` rules landed in Round 3); the
     tab thread takes the applicable selectors for the
     document's host (domain-anchored first, generic last,
     deduped, capped at 1024 — `Blocker::cosmetic_hide_selectors`,
@@ -2025,13 +2028,50 @@ privacy controls, and extensibility.
     `User`-origin "Cosmetic filter" entry — so the space
     collapses for free). Re-matched when the document epoch or
     the DOM revision changes, so page-JS-added nodes hide too.
-    Limits: no scriptlets / procedural / `:style(` rules yet
-    (Round 3); the hide set re-matches the whole tree on any
+    Limits: the hide set re-matches the whole tree on any
     DOM revision bump (bounded by the selector cap, unmeasured
     — see the frame-time histogram before raising it).
-  - **Round 3 — advanced**: scriptlet injection, redirect/replace
-    rules, anti-circumvention handling, per-site toggles, custom
-    lists, and block stats in the UI.
+  - **Round 3 — advanced (Record 146, M10 Rec 10)**:
+    scriptlets, procedural rules, `:style(` rules,
+    `$redirect`, per-site toggles, and block stats.
+    `blocker.rs` parses `##+js(name, args…)` into
+    `ScriptletRule`s, `#?#` into `ProceduralRule`s
+    (`:upward(n)` / `:upward(selector)` ancestor hiding,
+    `:remove()` as a hide — the visual equivalent, the node
+    stays in the DOM), and `:style(` into `StyleRule`s
+    (declarations split on `;`, a malformed declaration
+    dropped and the rest kept — ABP leniency). The tab thread
+    takes the applicable actions for the document's host
+    (`Blocker::cosmetic_actions`, `$document` exceptions
+    short-circuit it), matches them with the style matcher,
+    hides `:upward()` ancestors, and applies `:style(`
+    declarations at style time (the same DevTools-override
+    mechanism, one key below the hide, so a hide's
+    `display: none` still wins a node that is both hidden and
+    styled). Scriptlets come from a closed built-in library in
+    pluto-js (`abort-on-property-read` /
+    `abort-on-property-write`, `set-constant`, `remove-attr` —
+    arguments embedded as JSON string literals, never
+    interpolated raw; an unknown name resolves to nothing and
+    is never executed) and run once per navigation epoch,
+    before the first page script of that epoch, via
+    `TabJs::eval_script` (no CSP gate — a content script is
+    exempt from page CSP, and the blocker is the browser, not
+    the page). `$redirect=<name>` rules are answered with a
+    built-in resource (`noop.js` / `noop.css` / `noop.txt` /
+    `noop.html` / `empty` / `1x1.gif` / `2x2.png` / `32x32.png`)
+    as a synthetic 200 response — never for documents, never
+    for an unknown name (a plain block instead). `blocker site
+    [host]` flips per-site blocking (writes
+    `@@||host^$document` to `user-filters.txt` and reloads the
+    user list in place; no host means the active tab's site;
+    takes effect on the next navigation — reload to see it).
+    `blocker stats` counts the active tab's network log
+    (requests, blocked by filter, done, in flight, other
+    errors, cancelled). Limits: custom lists are still just
+    `user-filters.txt` (no list-manager UI yet);
+    anti-circumvention handling beyond the four scriptlets is
+    not in this slice.
   The porn-mode list (M12) is an extra list set on top of this
   engine, not a second blocker.
 - **Web extensions — native Wasm only (Joel, 2026-11-28)**: no

@@ -2326,6 +2326,21 @@ struct TabState {
     /// resolves, and DomIds collide across documents only when
     /// the structure is the same, which the epoch guard covers.
     cosmetic_selectors: Vec<pluto_css::Selector>,
+    /// `:upward()` actions for `cosmetic_doc_url`: (base
+    /// selector, ancestor target), parsed at refresh time
+    /// (Round 3, M10 Rec 10).
+    cosmetic_upward: Vec<(pluto_css::Selector, UpwardParsed)>,
+    /// `:style(` rules for `cosmetic_doc_url`: (selector,
+    /// declarations), parsed at refresh time (Round 3).
+    cosmetic_style_rules: Vec<(pluto_css::Selector, Vec<(String, String)>)>,
+    /// Per-node `:style(` declarations for the current
+    /// document, computed alongside `cosmetic_hidden` — rides
+    /// the layout job's `ElementState` like the hide set.
+    cosmetic_styles: HashMap<NodeId, Vec<(String, String)>>,
+    /// Navigation epoch scriptlets were last injected for
+    /// (Round 3): scriptlets run once per epoch, before the
+    /// first page script of that epoch executes.
+    scriptlets_run_epoch: Option<u64>,
     cosmetic_doc_url: String,
     cosmetic_hidden: HashSet<NodeId>,
     cosmetic_doc_epoch: Option<u64>,
@@ -2770,6 +2785,10 @@ impl TabState {
             text_selection: None,
             devtools_overrides: HashMap::new(),
             cosmetic_selectors: Vec::new(),
+            cosmetic_upward: Vec::new(),
+            cosmetic_style_rules: Vec::new(),
+            cosmetic_styles: HashMap::new(),
+            scriptlets_run_epoch: None,
             cosmetic_doc_url: String::new(),
             cosmetic_hidden: HashSet::new(),
             cosmetic_doc_epoch: None,
@@ -4080,6 +4099,43 @@ fn handle_exec(state: &mut TabState, msg: crate::js_host::ExecMsg) {
     let Some(js) = state.tab_js.as_mut() else {
         return;
     };
+    // Round 3 (M10 Rec 10): scriptlets run once per epoch,
+    // before the first page script of that epoch executes —
+    // every page script arrives here, so the first `ExecMsg`
+    // of the epoch is the document-start point. Browser-trusted
+    // code with page privileges (the research report's trust
+    // boundary): injected via `TabJs::eval_script`, which the
+    // page's CSP does not gate — a content script is exempt
+    // from page CSP in every real browser, and the blocker is
+    // the browser, not the page. A throwing scriptlet is
+    // recorded in the tab's script errors (the `eval_script`
+    // contract), not fatal; a poisoned realm aborts the
+    // injection for this document.
+    if state.scriptlets_run_epoch != Some(epoch) {
+        state.scriptlets_run_epoch = Some(epoch);
+        let url = state.host.lock().unwrap().base_url().to_string();
+        let scriptlets = {
+            let blocker = state.loader.blocker();
+            let blocker = blocker.lock().unwrap();
+            blocker.scriptlets_for(&url)
+        };
+        for scriptlet in scriptlets {
+            let Some(source) = pluto_js::scriptlet_source(&scriptlet.name, &scriptlet.args)
+            else {
+                eprintln!(
+                    "[pluto] scriptlet {}: unknown scriptlet, skipped (url={})",
+                    scriptlet.name, url
+                );
+                continue;
+            };
+            eprintln!("[pluto] scriptlet {} injected for {}", scriptlet.name, url);
+            if let Err(e) =
+                js.eval_script(&source, &format!("pluto-scriptlet:{}", scriptlet.name))
+            {
+                eprintln!("[pluto] scriptlet {} failed: {e}", scriptlet.name);
+            }
+        }
+    }
     // Stage 15 (M7 Phase 1, Rec 11): the CSP gate for inline
     // scripts — the CURRENT document's policies, stashed on the
     // shared host by the load task from the document response's
@@ -7369,6 +7425,7 @@ async fn layout_and_submit(
         .map(|(id, decls)| (*id, decls.clone()))
         .collect();
     element_state.cosmetic_hidden = state.cosmetic_hidden.clone();
+    element_state.cosmetic_styles = state.cosmetic_styles.clone();
     let job = LayoutJob::LayoutTree {
         document: Box::new(document),
         viewport: state.css_viewport(),
@@ -8133,27 +8190,48 @@ fn visited_link_ids(doc: &Document, visited_urls: &HashSet<String>) -> HashSet<p
     out
 }
 
-/// Match the cosmetic hide selectors against the DOM (M10 Rec 9,
-/// Round 2): every element node any selector matches is hidden.
-/// Pure — the caller decides when to recompute (document /
-/// revision change) and stores the result on the tab state. The
-/// match reuses `selector_matches`, the same matcher style
-/// resolution uses, so a cosmetic selector means exactly what the
-/// same selector would mean in a stylesheet (including `:has()`,
-/// `:nth-child()`, and combinators). Detached nodes (a node
-/// removed from the tree but still wrapped in JS) can match, but
-/// they are never laid out, so a stale id in the set hides
-/// nothing. `state` is the pass's `ElementState` — dynamic
-/// pseudos (`:hover`, …) evaluate against the live sets, not a
-/// frozen copy.
-fn cosmetic_hidden_nodes(
+/// A parsed `:upward()` target (Round 3, M10 Rec 10): the Nth
+/// ancestor, or the nearest ancestor matching a selector.
+#[derive(Debug, Clone)]
+enum UpwardParsed {
+    Ancestors(usize),
+    Matching(pluto_css::Selector),
+}
+
+/// A cosmetic match result: the hidden node set, and the
+/// per-node `:style(` declarations. A named alias because the
+/// bare tuple trips `clippy::type-complexity`.
+type CosmeticMatch = (HashSet<NodeId>, HashMap<NodeId, Vec<(String, String)>>);
+
+/// Match the cosmetic actions against the DOM (M10 Rec 9 hide
+/// set, extended by Rec 10 Round 3): hide selectors,
+/// `:upward()` ancestor hides, and `:style(` declarations.
+/// Returns the hidden node set and the per-node style
+/// declarations. Pure — the caller decides when to recompute
+/// (document / revision change) and stores the result on the
+/// tab state. The match reuses `selector_matches`, the same
+/// matcher style resolution uses, so a cosmetic selector means
+/// exactly what the same selector would mean in a stylesheet
+/// (including `:has()`, `:nth-child()`, and combinators).
+/// Detached nodes (a node removed from the tree but still
+/// wrapped in JS) can match, but they are never laid out, so a
+/// stale id in the set hides nothing. `state` is the pass's
+/// `ElementState` — dynamic pseudos (`:hover`, …) evaluate
+/// against the live sets, not a frozen copy. A `:remove()`
+/// rule arrives here as a plain hide: the visual equivalent —
+/// the node stays in the DOM (page JS can still find it), only
+/// its box is gone.
+fn cosmetic_matched_nodes(
     dom: &pluto_html::Dom,
     selectors: &[pluto_css::Selector],
+    upward: &[(pluto_css::Selector, UpwardParsed)],
+    styles: &[(pluto_css::Selector, Vec<(String, String)>)],
     state: &ElementState,
-) -> HashSet<NodeId> {
-    let mut out = HashSet::new();
-    if selectors.is_empty() {
-        return out;
+) -> CosmeticMatch {
+    let mut hidden = HashSet::new();
+    let mut styled: HashMap<NodeId, Vec<(String, String)>> = HashMap::new();
+    if selectors.is_empty() && upward.is_empty() && styles.is_empty() {
+        return (hidden, styled);
     }
     for id in dom.all_node_ids() {
         // Elements only: text / comment / document nodes never
@@ -8165,27 +8243,63 @@ fn cosmetic_hidden_nodes(
             .iter()
             .any(|sel| pluto_layout::selector_matches(dom, id, sel, state))
         {
-            out.insert(id);
+            hidden.insert(id);
+        }
+        for (sel, target) in upward {
+            if !pluto_layout::selector_matches(dom, id, sel, state) {
+                continue;
+            }
+            let ancestor = match target {
+                UpwardParsed::Ancestors(n) => {
+                    let mut cur = Some(id);
+                    for _ in 0..*n {
+                        cur = cur.and_then(|c| dom.get(c).and_then(|node| node.parent));
+                    }
+                    cur
+                }
+                UpwardParsed::Matching(sel) => {
+                    let mut cur = dom.get(id).and_then(|node| node.parent);
+                    while let Some(c) = cur {
+                        if pluto_layout::selector_matches(dom, c, sel, state) {
+                            break;
+                        }
+                        cur = dom.get(c).and_then(|node| node.parent);
+                    }
+                    cur
+                }
+            };
+            if let Some(a) = ancestor {
+                hidden.insert(a);
+            }
+        }
+        for (sel, decls) in styles {
+            if pluto_layout::selector_matches(dom, id, sel, state) {
+                styled
+                    .entry(id)
+                    .or_default()
+                    .extend(decls.iter().cloned());
+            }
         }
     }
-    out
+    (hidden, styled)
 }
 
 /// Refresh the tab's cosmetic state for the document this pass
-/// lays out (M10 Rec 9). No-op when there is no document, or
-/// the document is not the committed one for this navigation —
-/// the title read's epoch guard: during a stalled fetch the old
-/// page is still on screen, and its hide set is the correct one
-/// for the page being shown. The selector list is rebuilt from
-/// the blocker's lists when the document URL changes
-/// (domain-anchored first, generic last, capped — the blocker
-/// owns that order); the hide set is re-matched when the
-/// document epoch changes (a new document at the same URL) or
-/// the DOM revision changes (page JS mutated the tree). A
-/// revision bump from an attribute-only change still re-matches
-/// the whole tree — the known Round 2 perf tradeoff, bounded by
-/// the selector cap; measure with the frame-time histogram
-/// before optimising it.
+/// lays out (M10 Rec 9, extended by Rec 10 Round 3). No-op
+/// when there is no document, or the document is not the
+/// committed one for this navigation — the title read's epoch
+/// guard: during a stalled fetch the old page is still on
+/// screen, and its hide set is the correct one for the page
+/// being shown. The action list is rebuilt from the blocker's
+/// lists when the document URL changes (domain-anchored first,
+/// generic last, capped — the blocker owns that order); the
+/// hide set and the per-node style declarations are
+/// re-matched when the document epoch changes (a new document
+/// at the same URL) or the DOM revision changes (page JS
+/// mutated the tree). A revision bump from an attribute-only
+/// change still re-matches the whole tree — the known Round 2
+/// perf tradeoff, bounded by the selector cap; measure with
+/// the frame-time histogram before optimising it.
 fn refresh_cosmetic_hidden(state: &mut TabState, document: &Option<Document>) {
     let Some(doc) = document.as_ref().or(state.document.as_ref()) else {
         return;
@@ -8195,16 +8309,50 @@ fn refresh_cosmetic_hidden(state: &mut TabState, document: &Option<Document>) {
     }
     let url = doc.base_url();
     if state.cosmetic_doc_url.as_str() != url {
-        let selectors = {
+        let actions = {
             let blocker = state.loader.blocker();
             let blocker = blocker.lock().unwrap();
-            blocker
-                .cosmetic_hide_selectors(url)
-                .iter()
-                .flat_map(|text| pluto_css::parse_selectors(text))
-                .collect::<Vec<_>>()
+            blocker.cosmetic_actions(url)
         };
+        let mut selectors = Vec::new();
+        let mut upward = Vec::new();
+        let mut style_rules = Vec::new();
+        for action in actions {
+            match action {
+                pluto_net::blocker::CosmeticAction::Hide { selector } => {
+                    selectors.extend(pluto_css::parse_selectors(&selector));
+                }
+                pluto_net::blocker::CosmeticAction::HideAncestor { selector, upward: up } => {
+                    let target = match up {
+                        pluto_net::blocker::Upward::Ancestors(n) => UpwardParsed::Ancestors(n),
+                        pluto_net::blocker::Upward::Matching(text) => {
+                            match pluto_css::parse_selectors(&text).into_iter().next() {
+                                Some(sel) => UpwardParsed::Matching(sel),
+                                // An unparseable upward selector
+                                // never matches — the rule hides
+                                // nothing instead of hiding the
+                                // wrong ancestor.
+                                None => continue,
+                            }
+                        }
+                    };
+                    for sel in pluto_css::parse_selectors(&selector) {
+                        upward.push((sel, target.clone()));
+                    }
+                }
+                pluto_net::blocker::CosmeticAction::Style {
+                    selector,
+                    declarations,
+                } => {
+                    for sel in pluto_css::parse_selectors(&selector) {
+                        style_rules.push((sel, declarations.clone()));
+                    }
+                }
+            }
+        }
         state.cosmetic_selectors = selectors;
+        state.cosmetic_upward = upward;
+        state.cosmetic_style_rules = style_rules;
         state.cosmetic_doc_url = url.to_string();
         // Force the re-match below.
         state.cosmetic_doc_epoch = None;
@@ -8212,11 +8360,15 @@ fn refresh_cosmetic_hidden(state: &mut TabState, document: &Option<Document>) {
     let revision = doc.dom().revision();
     if state.cosmetic_doc_epoch != state.document_epoch || revision != state.cosmetic_dom_revision
     {
-        state.cosmetic_hidden = cosmetic_hidden_nodes(
+        let (hidden, styled) = cosmetic_matched_nodes(
             doc.dom(),
             &state.cosmetic_selectors,
+            &state.cosmetic_upward,
+            &state.cosmetic_style_rules,
             &state.element_state,
         );
+        state.cosmetic_hidden = hidden;
+        state.cosmetic_styles = styled;
         state.cosmetic_dom_revision = revision;
         state.cosmetic_doc_epoch = state.document_epoch;
     }
@@ -15412,8 +15564,15 @@ mod tests {
         );
         let selectors = pluto_css::parse_selectors(".ad-banner, #sponsor");
         assert_eq!(selectors.len(), 2);
-        let hidden = cosmetic_hidden_nodes(&dom, &selectors, &ElementState::default());
+        let (hidden, styled) = cosmetic_matched_nodes(
+            &dom,
+            &selectors,
+            &[],
+            &[],
+            &ElementState::default(),
+        );
         assert_eq!(hidden.len(), 2);
+        assert!(styled.is_empty(), "no :style( rules, no styles");
         let ad = dom
             .all_node_ids()
             .into_iter()
@@ -15510,6 +15669,243 @@ mod tests {
         }
         assert!(!saw_red, "the hidden ad paints no red rect");
         assert!(saw_green, "the unhidden sibling still paints green");
+    }
+
+    /// M10 Rec 10 (Round 3): the matcher maps `:upward()` to
+    /// the ancestor and `:style(` to the per-node declaration
+    /// map — the wrapper hides (not the inner div that
+    /// matched), and the styled node carries its declarations.
+    #[test]
+    fn cosmetic_matched_nodes_upward_and_style() {
+        let dom = pluto_html::parse(
+            "<!doctype html><html><body><div class=\"wrapper\"><div class=\"inner\">IN</div></div>\
+             <div class=\"ad\">AD</div></body></html>",
+        );
+        let wrapper = dom
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| dom.attr(id, "class") == Some("wrapper"))
+            .expect("wrapper exists");
+        let inner = dom
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| dom.attr(id, "class") == Some("inner"))
+            .expect("inner exists");
+        let ad = dom
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| dom.attr(id, "class") == Some("ad"))
+            .expect("ad exists");
+        let upward_sel = pluto_css::parse_selectors(".inner")
+            .into_iter()
+            .next()
+            .expect("inner selector parses");
+        let wrapper_sel = pluto_css::parse_selectors(".wrapper")
+            .into_iter()
+            .next()
+            .expect("wrapper selector parses");
+        let ad_sel = pluto_css::parse_selectors(".ad")
+            .into_iter()
+            .next()
+            .expect("ad selector parses");
+        let (hidden, styled) = cosmetic_matched_nodes(
+            &dom,
+            &[],
+            &[(upward_sel, UpwardParsed::Matching(wrapper_sel))],
+            &[(
+                ad_sel,
+                vec![("color".to_string(), "red".to_string())],
+            )],
+            &ElementState::default(),
+        );
+        assert_eq!(hidden.len(), 1, "only the wrapper hides");
+        assert!(hidden.contains(&wrapper));
+        assert!(!hidden.contains(&inner), "the matched node itself stays");
+        assert_eq!(styled.len(), 1);
+        assert_eq!(
+            styled.get(&ad).expect("ad styled"),
+            &vec![("color".to_string(), "red".to_string())]
+        );
+    }
+
+    /// M10 Rec 10 (Round 3): end to end — a domain-anchored
+    /// `:style(` rule restyles its element in the submitted
+    /// display list (the ad's inline red background becomes
+    /// blue), while the unstyled sibling still paints green.
+    /// The per-node declaration map on the tab state names
+    /// exactly the ad node.
+    #[tokio::test]
+    async fn record146_style_rule_restyles_ad_in_display_list() {
+        let _home = worker_home();
+        let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        std::thread::Builder::new()
+            .name("pluto-layout".to_string())
+            .spawn(move || layout_thread(layout_rx))
+            .expect("layout actor thread spawns");
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+        );
+        let (events_tx, mut events_rx) =
+            tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        // A user list with one domain-anchored `:style(` rule.
+        state.loader.blocker().lock().unwrap().load_list(
+            pluto_net::blocker::ListSource::User,
+            "example.com##.ad-banner:style(background-color: #0000ff)\n",
+        );
+        let doc = page::parse_document_with_base(
+            "<!doctype html><html><head><title>T</title></head><body>\
+             <div class=\"ad-banner\" style=\"width:100px;height:50px;background-color:#ff0000\">AD</div>\
+             <div class=\"content\" style=\"width:100px;height:50px;background-color:#00ff00\">HI</div>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let ad_id = doc
+            .dom()
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| doc.dom().attr(id, "class") == Some("ad-banner"))
+            .expect("ad div exists");
+        state.document = Some(doc.clone());
+        state.document_epoch = Some(0);
+        let submitted = layout_and_submit(
+            &mut state,
+            &events_tx,
+            Some(doc),
+            false,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert!(submitted, "the cosmetic build still submits");
+        assert_eq!(state.cosmetic_styles.len(), 1, "only the ad restyles");
+        assert_eq!(
+            state.cosmetic_styles.get(&ad_id).expect("ad styled"),
+            &vec![("background-color".to_string(), "#0000ff".to_string())]
+        );
+        let event = tokio::time::timeout(Duration::from_secs(20), events_rx.recv())
+            .await
+            .expect("a display list arrives in time")
+            .expect("events channel stays open");
+        let bytes = match event {
+            RendererToBrowser::SubmitDisplayList { bytes, .. } => bytes,
+            other => panic!("expected SubmitDisplayList, got {other:?}"),
+        };
+        let list = DisplayList::from_bytes(&bytes).expect("list bytes decode");
+        assert!(!list.is_empty());
+        let mut saw_red = false;
+        let mut saw_blue = false;
+        let mut saw_green = false;
+        for item in list.0.iter() {
+            if let DisplayItem::FillRect { color, .. } = item {
+                // #ff0000 / #0000ff / #00ff00, with float slack.
+                if color[0] > 0.9 && color[1] < 0.1 && color[2] < 0.1 {
+                    saw_red = true;
+                }
+                if color[0] < 0.1 && color[1] < 0.1 && color[2] > 0.9 {
+                    saw_blue = true;
+                }
+                if color[0] < 0.1 && color[1] > 0.9 && color[2] < 0.1 {
+                    saw_green = true;
+                }
+            }
+        }
+        assert!(!saw_red, "the restyled ad paints no red rect");
+        assert!(saw_blue, "the restyled ad paints blue");
+        assert!(saw_green, "the unstyled sibling still paints green");
+    }
+
+    /// M10 Rec 10 (Round 3): end to end — a domain-anchored
+    /// `:upward(1)` rule hides the matched node's parent from
+    /// the submitted display list (no red rect for the wrapper,
+    /// and the inner child inside it paints nothing either),
+    /// while the hide set on the tab state names the wrapper,
+    /// not the inner div.
+    #[tokio::test]
+    async fn record146_upward_rule_hides_ancestor_from_display_list() {
+        let _home = worker_home();
+        let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        std::thread::Builder::new()
+            .name("pluto-layout".to_string())
+            .spawn(move || layout_thread(layout_rx))
+            .expect("layout actor thread spawns");
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+        );
+        let (events_tx, mut events_rx) =
+            tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        // A user list with one domain-anchored `:upward()` rule.
+        state.loader.blocker().lock().unwrap().load_list(
+            pluto_net::blocker::ListSource::User,
+            "example.com#?#.inner:upward(1)\n",
+        );
+        let doc = page::parse_document_with_base(
+            "<!doctype html><html><head><title>T</title></head><body>\
+             <div class=\"wrapper\" style=\"width:100px;height:50px;background-color:#ff0000\">\
+             <div class=\"inner\" style=\"width:100px;height:50px;background-color:#00ff00\">IN</div></div>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let wrapper_id = doc
+            .dom()
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| doc.dom().attr(id, "class") == Some("wrapper"))
+            .expect("wrapper div exists");
+        let inner_id = doc
+            .dom()
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| doc.dom().attr(id, "class") == Some("inner"))
+            .expect("inner div exists");
+        state.document = Some(doc.clone());
+        state.document_epoch = Some(0);
+        let submitted = layout_and_submit(
+            &mut state,
+            &events_tx,
+            Some(doc),
+            false,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert!(submitted, "the cosmetic build still submits");
+        assert_eq!(state.cosmetic_hidden.len(), 1, "only the wrapper hides");
+        assert!(state.cosmetic_hidden.contains(&wrapper_id));
+        assert!(!state.cosmetic_hidden.contains(&inner_id));
+        let event = tokio::time::timeout(Duration::from_secs(20), events_rx.recv())
+            .await
+            .expect("a display list arrives in time")
+            .expect("events channel stays open");
+        let bytes = match event {
+            RendererToBrowser::SubmitDisplayList { bytes, .. } => bytes,
+            other => panic!("expected SubmitDisplayList, got {other:?}"),
+        };
+        let list = DisplayList::from_bytes(&bytes).expect("list bytes decode");
+        let mut saw_red = false;
+        let mut saw_green = false;
+        for item in list.0.iter() {
+            if let DisplayItem::FillRect { color, .. } = item {
+                if color[0] > 0.9 && color[1] < 0.1 && color[2] < 0.1 {
+                    saw_red = true;
+                }
+                if color[0] < 0.1 && color[1] > 0.9 && color[2] < 0.1 {
+                    saw_green = true;
+                }
+            }
+        }
+        assert!(!saw_red, "the hidden wrapper paints no red rect");
+        assert!(
+            !saw_green,
+            "the child inside the hidden wrapper paints nothing"
+        );
     }
 
     /// Record 128: a frame tick during a navigation — while the

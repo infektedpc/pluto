@@ -100,6 +100,11 @@ pub const MAX_REGEX_RULES: usize = 512;
 /// frame-time histogram before raising it.
 pub const MAX_COSMETIC_SELECTORS: usize = 1024;
 
+/// Scriptlets injected for one document are bounded like the
+/// selector cap: a list that ships hundreds of scriptlets for
+/// one page is a mistake, and each injection is a realm turn.
+pub const MAX_SCRIPTLETS: usize = 64;
+
 /// Minimum time between list fetches: refresh at most once every
 /// ~4 h (report §h: "at most once every ~4–6 h"). A refresh
 /// inside the window is a no-op (`SkippedRecent`).
@@ -182,14 +187,16 @@ fn type_option_bit(name: &str) -> Option<u32> {
 }
 
 /// Whether a token is a recognised `$option` name at all
-/// (type, third-party, domain=, important, match-case). Used to
-/// decide whether a `$suffix` is really an options list or just
-/// a `$` inside the pattern (e.g. a query string).
+/// (type, third-party, domain=, important, match-case,
+/// redirect=). Used to decide whether a `$suffix` is really
+/// an options list or just a `$` inside the pattern (e.g. a
+/// query string).
 fn is_known_option(token: &str) -> bool {
     let name = token.strip_prefix('~').unwrap_or(token);
     type_option_bit(name).is_some()
         || matches!(name, "third-party" | "3p" | "important" | "match-case")
         || name.starts_with("domain=")
+        || name.starts_with("redirect=")
 }
 
 // ---------------------------------------------------------------------
@@ -252,6 +259,11 @@ pub struct MatchedRule {
     pub exception: bool,
     /// `$important` rule (overrides exceptions).
     pub important: bool,
+    /// `$redirect=<name>` (Round 3, M10 Rec 10): instead of
+    /// erroring, the fetch is answered with the named built-in
+    /// redirect resource (see [`redirect_resource`]). `None`
+    /// for an ordinary block.
+    pub redirect: Option<String>,
 }
 
 /// Outcome of refreshing one list.
@@ -379,17 +391,434 @@ struct Rule {
     /// `$match-case`: match case-sensitively. Default (absent)
     /// is case-insensitive.
     match_case: bool,
-    /// The public "why was this blocked" record.
+    /// The public "why was this blocked" record — including
+    /// `$redirect=<name>` (Round 3), which rides `info`
+    /// because the fetch gate reads the winning rule's record.
     info: MatchedRule,
+}
+
+/// One parsed scriptlet rule (Round 3, M10 Rec 10):
+/// `[domains]##+js(name, args…)` injects the named scriptlet —
+/// a browser-trusted JS snippet from the built-in library in
+/// `pluto-js` — into the page at document start, before any
+/// page script runs. `[domains]#@#+js(…)` is the exception: it
+/// cancels an injection with the same name and arguments on the
+/// same document. Unknown scriptlet names are never injected
+/// (the library is a closed set; a list naming a scriptlet
+/// Pluto does not ship is ignored, not executed).
+#[derive(Debug, Clone)]
+struct ScriptletRule {
+    /// Which list the rule came from (a reload replaces only
+    /// that source's rules).
+    source: ListSource,
+    /// Positive domains (lowercased), as in [`CosmeticRule`].
+    domains: Vec<String>,
+    /// `~`-prefixed domains (lowercased): a match vetoes.
+    excluded: Vec<String>,
+    /// The library name (`abort-on-property-read`, …).
+    name: String,
+    /// Arguments, quotes stripped (`"a b"` → `a b`).
+    args: Vec<String>,
+    /// `#@#+js(…)` exception rule (un-inject).
+    exception: bool,
+}
+
+/// Which ancestor a procedural `:upward()` hides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Upward {
+    /// Hide the Nth ancestor (1 = the parent).
+    Ancestors(usize),
+    /// Hide the nearest ancestor matching this selector.
+    Matching(String),
+}
+
+/// One parsed procedural cosmetic rule (Round 3):
+/// `[domains]#?#selector` hides like `##`; a trailing
+/// `:remove()` hides too — the visual equivalent (the node
+/// stays in the DOM; the renderer documents the difference);
+/// a trailing `:upward(n)` / `:upward(selector)` hides the
+/// ancestor instead. Other procedural operators
+/// (`:matches-css(`, `:xpath(`, `:contains(`, `:has-text(`,
+/// `:matches-attr(`, `:min-text-length(`, `:nth-ancestor(`,
+/// `:if(`, `:if-not(`, `:watch-attr(`) are NOT stored: rules
+/// that need them stay ignored, exactly as Round 2 ignored
+/// all of `#?#`.
+#[derive(Debug, Clone)]
+struct ProceduralRule {
+    source: ListSource,
+    domains: Vec<String>,
+    excluded: Vec<String>,
+    /// The base selector text (without the trailing operator).
+    selector: String,
+    /// `:upward(…)` target, if any. A trailing `:remove()`
+    /// needs no field: it maps to the same `Hide` action as a
+    /// plain `#?#` rule (see [`CosmeticAction::Hide`]).
+    upward: Option<Upward>,
+    /// `#@#?#…` exception rule.
+    exception: bool,
+}
+
+/// One parsed `:style(` rule (Round 3):
+/// `[domains]##selector:style(declarations)` applies the
+/// declarations to every element the selector matches, at
+/// style time, above the author cascade (the same synthetic
+/// cascade key as the hide rule, one step below a DevTools
+/// override). `!important` on a declaration is stripped —
+/// the application key is already important.
+#[derive(Debug, Clone)]
+struct StyleRule {
+    source: ListSource,
+    domains: Vec<String>,
+    excluded: Vec<String>,
+    /// The selector text (before `:style(`).
+    selector: String,
+    /// `(property, value)` pairs, in rule order.
+    declarations: Vec<(String, String)>,
+    /// `#@#selector:style(…)` exception rule.
+    exception: bool,
+}
+
+/// What `parse_cosmetic` found on one list line (Round 3
+/// extends Round 2's single hide kind).
+enum CosmeticParsed {
+    Hide(CosmeticRule),
+    Scriptlet(ScriptletRule),
+    Procedural(ProceduralRule),
+    Style(StyleRule),
+}
+
+/// One scriptlet injection for a document: the library name
+/// and its arguments, in list order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scriptlet {
+    /// The library name (`abort-on-property-read`, …).
+    pub name: String,
+    /// Arguments, quotes stripped.
+    pub args: Vec<String>,
+}
+
+/// One cosmetic action for a document (Round 3): what the
+/// renderer does with elements a rule's selector matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CosmeticAction {
+    /// Hide the matched elements (`##`, `#?#`, `#?#…:remove()`).
+    Hide { selector: String },
+    /// Hide an ancestor of each matched element (`:upward()`).
+    HideAncestor { selector: String, upward: Upward },
+    /// Apply these declarations to each matched element
+    /// (`:style(`).
+    Style {
+        selector: String,
+        declarations: Vec<(String, String)>,
+    },
+}
+
+/// The procedural operators this slice does NOT implement:
+/// a `#?#` base selector containing one stays ignored.
+const UNSUPPORTED_PROCEDURAL_OPS: &[&str] = &[
+    ":matches-css(",
+    ":xpath(",
+    ":contains(",
+    ":has-text(",
+    ":matches-attr(",
+    ":min-text-length(",
+    ":nth-ancestor(",
+    ":if(",
+    ":if-not(",
+    ":watch-attr(",
+    ":style(",
+];
+
+/// Parse a cosmetic domain list (`example.com,~excluded.org`):
+/// every comma-separated entry is empty or `[~]name` with only
+/// letters, digits, `-` and `.`. Returns `None` when any entry
+/// is not a domain — the line is not a cosmetic rule at all.
+fn parse_domain_list(text: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let mut domains = Vec::new();
+    let mut excluded = Vec::new();
+    for entry in text.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (name, negated) = match entry.strip_prefix('~') {
+            Some(rest) => (rest, true),
+            None => (entry, false),
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        {
+            return None;
+        }
+        if negated {
+            excluded.push(name.to_lowercase());
+        } else {
+            domains.push(name.to_lowercase());
+        }
+    }
+    Some((domains, excluded))
+}
+
+/// Split on `sep` at paren/bracket/brace depth 0, respecting
+/// single/double quotes and backslash escapes — for `+js(`
+/// argument lists and `:style(` declaration lists, where a
+/// bare split would cut inside a string or a nested call.
+fn split_top_level(text: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut cur = String::new();
+    for c in text.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if in_single || in_double => {
+                cur.push(c);
+                escaped = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(c);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(c);
+            }
+            '(' | '[' | '{' if !in_single && !in_double => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' | ']' | '}' if !in_single && !in_double => {
+                depth -= 1;
+                cur.push(c);
+            }
+            _ if c == sep && depth == 0 && !in_single && !in_double => {
+                out.push(cur);
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Index of the `)` matching the `(` at `open`, quote- and
+/// escape-aware. `None` when the parens never balance.
+fn find_matching_close(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_single || in_double => escaped = true,
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'(' if !in_single && !in_double => depth += 1,
+            b')' if !in_single && !in_double => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strip one pair of matching surrounding quotes (`'…'` or
+/// `"…"`), if present — `+js(` arguments arrive quoted in the
+/// lists.
+fn strip_quotes(arg: &str) -> String {
+    let arg = arg.trim();
+    if arg.len() >= 2 {
+        let (first, last) = (arg.chars().next(), arg.chars().last());
+        if (first == Some('\'') && last == Some('\''))
+            || (first == Some('"') && last == Some('"'))
+        {
+            return arg[1..arg.len() - 1].to_string();
+        }
+    }
+    arg.to_string()
+}
+
+/// Parse a scriptlet body (`+js(name, args…)`): the first
+/// top-level comma separates the library name from its
+/// arguments. `None` when the parens never balance or the
+/// name is empty.
+fn parse_scriptlet(
+    source: ListSource,
+    domains_text: &str,
+    body: &str,
+    exception: bool,
+) -> Option<ScriptletRule> {
+    let open = body.find("+js(")? + 3;
+    let close = find_matching_close(body, open)?;
+    let inner = &body[open + 1..close];
+    let mut parts = split_top_level(inner, ',');
+    if parts.is_empty() {
+        return None;
+    }
+    let name = parts.remove(0).trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let args = parts
+        .iter()
+        .map(|a| strip_quotes(a))
+        .filter(|a| !a.is_empty())
+        .collect::<Vec<_>>();
+    let (domains, excluded) = parse_domain_list(domains_text)?;
+    Some(ScriptletRule {
+        source,
+        domains,
+        excluded,
+        name,
+        args,
+        exception,
+    })
+}
+
+/// Parse a procedural body (the text after `#?#`): an optional
+/// trailing `:remove()` or `:upward(…)` operator, then the
+/// base selector. `None` when the base is empty or needs a
+/// procedural operator this slice does not implement.
+fn parse_procedural(
+    source: ListSource,
+    domains_text: &str,
+    body: &str,
+    exception: bool,
+) -> Option<ProceduralRule> {
+    let body = body.trim();
+    let (base, upward) = if let Some(stripped) = body.strip_suffix(":remove()") {
+        (stripped.trim(), None)
+    } else if let Some(up_pos) = body.rfind(":upward(") {
+        let open = up_pos + ":upward".len();
+        let close = find_matching_close(body, open)?;
+        if close != body.len() - 1 {
+            // `:upward(` is not the trailing operator — the
+            // rest is not a shape this slice understands.
+            return None;
+        }
+        let arg = body[open + 1..close].trim();
+        let upward = if let Ok(n) = arg.parse::<usize>() {
+            Upward::Ancestors(n)
+        } else if !arg.is_empty() {
+            Upward::Matching(arg.to_string())
+        } else {
+            return None;
+        };
+        (body[..up_pos].trim(), Some(upward))
+    } else {
+        (body, None)
+    };
+    if base.is_empty()
+        || UNSUPPORTED_PROCEDURAL_OPS
+            .iter()
+            .any(|op| base.contains(op))
+    {
+        return None;
+    }
+    let (domains, excluded) = parse_domain_list(domains_text)?;
+    Some(ProceduralRule {
+        source,
+        domains,
+        excluded,
+        selector: base.to_string(),
+        upward,
+        exception,
+    })
+}
+
+/// Parse a `:style(` body (`selector:style(declarations)`):
+/// the selector is everything before the first `:style(`,
+/// the declarations are inside its matching paren. `None`
+/// when either side is empty or the parens never balance.
+/// A malformed declaration (no `:`, empty name or value, a
+/// non-`[a-z-]` name) is dropped and the rest still apply —
+/// ABP leniency: one typo in a list must not kill the rule.
+fn parse_style_rule(
+    source: ListSource,
+    domains_text: &str,
+    body: &str,
+    exception: bool,
+) -> Option<StyleRule> {
+    let style_pos = body.find(":style(")?;
+    let selector = body[..style_pos].trim();
+    if selector.is_empty() {
+        return None;
+    }
+    let open = style_pos + ":style".len();
+    let close = find_matching_close(body, open)?;
+    if !body[close + 1..].trim().is_empty() {
+        return None;
+    }
+    let decls_text = &body[open + 1..close];
+    let mut declarations = Vec::new();
+    for decl in split_top_level(decls_text, ';') {
+        let decl = decl.trim();
+        if decl.is_empty() {
+            continue;
+        }
+        let Some((prop, value)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim().to_lowercase();
+        let mut value = value.trim().to_string();
+        // `!important` is stripped: the application key is
+        // already important (see the layout side).
+        if let Some(stripped) = value
+            .to_lowercase()
+            .strip_suffix("!important")
+            .map(|s| s.trim().to_string())
+        {
+            value = stripped;
+        }
+        if prop.is_empty()
+            || value.is_empty()
+            || !prop
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || c == '-')
+        {
+            continue;
+        }
+        declarations.push((prop, value));
+    }
+    if declarations.is_empty() {
+        return None;
+    }
+    let (domains, excluded) = parse_domain_list(domains_text)?;
+    Some(StyleRule {
+        source,
+        domains,
+        excluded,
+        selector: selector.to_string(),
+        declarations,
+        exception,
+    })
 }
 
 /// One parsed cosmetic (element-hiding) rule (Round 2, M10 Rec 9):
 /// `[domains]##selector` hides, `[domains]#@#selector` unhides
 /// (an exception — it cancels a hide rule with the same selector
-/// text on the same document). Procedural (`#?#`) and scriptlet
-/// (`##+js`) rules are NOT represented here: they are Round 3 and
-/// `parse_cosmetic` returns `None` for them, so they stay ignored
-/// exactly as Round 1 ignored all cosmetics.
+/// text on the same document). Procedural (`#?#`), scriptlet
+/// (`##+js`), and `:style(` rules live in their own structs
+/// ([`ProceduralRule`], [`ScriptletRule`], [`StyleRule`]) —
+/// see [`parse_cosmetic`].
 #[derive(Debug, Clone)]
 struct CosmeticRule {
     /// Which list the rule came from (a reload replaces only
@@ -413,10 +842,10 @@ struct CosmeticRule {
 }
 
 /// Parse one list line as a cosmetic rule, if it is one.
-/// Returns `None` for non-cosmetic lines AND for procedural
-/// (`#?#`), scriptlet (`##+js`), and `:style(` lines — those are
-/// Round 3, not hide rules, and the caller falls through to the
-/// network path, which skips them exactly as before.
+/// Returns `None` for non-cosmetic lines. Round 2 hide rules
+/// (`##` / `#@#`) parse to [`CosmeticParsed::Hide`]; Round 3
+/// adds scriptlets (`##+js`, `#@#+js`), procedural rules
+/// (`#?#`, `#@#?#`), and `:style(` rules.
 ///
 /// The domain list must look like domains: every comma-separated
 /// entry is empty or `[~]name` with only letters, digits, `-`
@@ -424,7 +853,7 @@ struct CosmeticRule {
 /// a fragment, `||example.com/page##section`) is NOT a cosmetic
 /// rule — it falls through and is skipped as a network line, as
 /// Round 1 did, instead of hiding every `<section>` on the web.
-fn parse_cosmetic(source: ListSource, line: &str) -> Option<CosmeticRule> {
+fn parse_cosmetic(source: ListSource, line: &str) -> Option<CosmeticParsed> {
     // The earliest of the three cosmetic markers wins; `#@#`
     // and `#?#` do not contain `##`, so the three searches do
     // not overlap.
@@ -436,71 +865,60 @@ fn parse_cosmetic(source: ListSource, line: &str) -> Option<CosmeticRule> {
     .into_iter()
     .filter_map(|(pos, marker, exception)| pos.map(|p| (p, marker, exception)))
     .min_by_key(|(pos, _, _)| *pos)?;
-    // Procedural rules are Round 3.
-    if marker == "#?#" {
-        return None;
+    // Procedural rules (`#?#`, and `#@#?#` — an exception
+    // marker in front of a procedural body) are Round 3.
+    let body = line[pos + marker.len()..].trim();
+    let proc_body = body.strip_prefix("?#").unwrap_or(body);
+    if marker == "#?#" || body.starts_with("?#") {
+        return parse_procedural(source, &line[..pos], proc_body, exception)
+            .map(CosmeticParsed::Procedural);
     }
     let domains_text = &line[..pos];
-    let selector = line[pos + marker.len()..].trim();
-    // Scriptlets (`##+js(...)`) and style-injection rules
-    // (`##selector:style(...)`) are Round 3, not hiding.
-    if selector.starts_with("+js(") || selector.contains(":style(") || selector.is_empty() {
+    let selector = body;
+    // Scriptlets (`##+js(...)`, `#@#+js(...)`) are Round 3,
+    // not hiding.
+    if selector.starts_with("+js(") {
+        return parse_scriptlet(source, domains_text, selector, exception)
+            .map(CosmeticParsed::Scriptlet);
+    }
+    // Style-injection rules (`##selector:style(...)`) are
+    // Round 3, not hiding.
+    if selector.contains(":style(") {
+        return parse_style_rule(source, domains_text, selector, exception)
+            .map(CosmeticParsed::Style);
+    }
+    if selector.is_empty() {
         return None;
     }
-    let mut domains = Vec::new();
-    let mut excluded = Vec::new();
-    for entry in domains_text.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let (name, negated) = match entry.strip_prefix('~') {
-            Some(rest) => (rest, true),
-            None => (entry, false),
-        };
-        // A domain is `[a-z0-9.-]+` — anything else (a `/`, a
-        // `|`, a `*`, a `?`) means this is not a domain list at
-        // all and the line is not a cosmetic rule.
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-        {
-            return None;
-        }
-        if negated {
-            excluded.push(name.to_lowercase());
-        } else {
-            domains.push(name.to_lowercase());
-        }
-    }
-    Some(CosmeticRule {
+    let (domains, excluded) = parse_domain_list(domains_text)?;
+    Some(CosmeticParsed::Hide(CosmeticRule {
         source,
         domains,
         excluded,
         selector: selector.to_string(),
         exception,
-    })
+    }))
 }
 
-/// Does this cosmetic rule apply to a document on `host`
-/// (already lowercased)? A negated domain matching the host
-/// vetoes the rule; with no positive domains the rule applies
-/// everywhere the veto does not reach (generic, or
-/// exclusion-only); otherwise one positive domain must match
-/// (the host itself or a subdomain).
-fn cosmetic_rule_applies(rule: &CosmeticRule, host: &str) -> bool {
-    if rule
-        .excluded
+/// Does a cosmetic rule with these domains apply to a
+/// document on `host` (already lowercased)? A negated domain
+/// matching the host vetoes the rule; with no positive domains
+/// the rule applies everywhere the veto does not reach
+/// (generic, or exclusion-only); otherwise one positive domain
+/// must match (the host itself or a subdomain). Shared by all
+/// four cosmetic rule kinds — they all carry the same
+/// `domains` / `excluded` shape.
+fn cosmetic_rule_applies(domains: &[String], excluded: &[String], host: &str) -> bool {
+    if excluded
         .iter()
         .any(|d| host_domain_offset(host, d).is_some())
     {
         return false;
     }
-    if rule.domains.is_empty() {
+    if domains.is_empty() {
         return true;
     }
-    rule.domains
+    domains
         .iter()
         .any(|d| host_domain_offset(host, d).is_some())
 }
@@ -561,9 +979,16 @@ pub struct Blocker {
     /// Parsed cosmetic (element-hiding) rules (Round 2, M10
     /// Rec 9), in load order. Matched per document, not per
     /// request — see [`Blocker::cosmetic_hide_selectors`].
-    /// Procedural / scriptlet rules are not stored (see
-    /// [`parse_cosmetic`]).
     cosmetic_rules: Vec<CosmeticRule>,
+    /// Parsed scriptlet rules (Round 3, M10 Rec 10), in load
+    /// order — see [`Blocker::scriptlets_for`].
+    scriptlet_rules: Vec<ScriptletRule>,
+    /// Parsed procedural cosmetic rules (Round 3), in load
+    /// order — see [`Blocker::cosmetic_actions`].
+    procedural_rules: Vec<ProceduralRule>,
+    /// Parsed `:style(` rules (Round 3), in load order — see
+    /// [`Blocker::cosmetic_actions`].
+    style_rules: Vec<StyleRule>,
     /// Fetch metadata per list.
     meta: HashMap<ListSource, ListMeta>,
     /// Regex rules ignored because the [`MAX_REGEX_RULES`] cap
@@ -594,6 +1019,49 @@ impl Blocker {
         blocker
     }
 
+    /// Flip the per-site blocking toggle for `host` (Round 3,
+    /// M10 Rec 10): appends `@@||host^$document` to the user
+    /// list file in `dir` to disable blocking for the site, or
+    /// removes that line to re-enable it, then reloads the user
+    /// list in place so the toggle applies to the next
+    /// navigation (network, cosmetic, and scriptlets all honour
+    /// the `$document` exception). Returns `Ok(true)` when
+    /// blocking is now DISABLED for the host. The host is
+    /// normalised (scheme/path stripped, lowercased), so a full
+    /// page URL toggles its site; an empty host after
+    /// normalisation is an `InvalidInput` error, never a
+    /// garbage rule. The line is matched exactly — a
+    /// hand-edited user list carrying the same rule toggles off
+    /// the same way. A missing user file is created.
+    pub fn toggle_site(&mut self, dir: &Path, host: &str) -> std::io::Result<bool> {
+        let host = normalize_site_host(host);
+        if host.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "no site host to toggle",
+            ));
+        }
+        let line = format!("@@||{host}^$document");
+        let path = dir.join(ListSource::User.file_name());
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut lines: Vec<&str> = text.lines().collect();
+        let disabled = if lines.iter().any(|l| l.trim() == line) {
+            lines.retain(|l| l.trim() != line);
+            false
+        } else {
+            lines.push(&line);
+            true
+        };
+        let mut out = lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(&path, &out)?;
+        self.load_list(ListSource::User, &out);
+        Ok(disabled)
+    }
+
     /// Parse `text` as a filter list and REPLACE that source's
     /// rules with the result. The matching core's test seam, and
     /// what [`Blocker::refresh`] calls after a successful fetch.
@@ -601,6 +1069,9 @@ impl Blocker {
     pub fn load_list(&mut self, source: ListSource, text: &str) {
         self.rules.retain(|r| r.info.source != source);
         self.cosmetic_rules.retain(|r| r.source != source);
+        self.scriptlet_rules.retain(|r| r.source != source);
+        self.procedural_rules.retain(|r| r.source != source);
+        self.style_rules.retain(|r| r.source != source);
         // The cap counts regex rules across ALL lists, so start
         // from the ones still compiled after this source's old
         // rules were dropped.
@@ -620,6 +1091,15 @@ impl Blocker {
                 }
                 ParseOutcome::Cosmetic(rule) => {
                     self.cosmetic_rules.push(rule);
+                }
+                ParseOutcome::Scriptlet(rule) => {
+                    self.scriptlet_rules.push(rule);
+                }
+                ParseOutcome::Procedural(rule) => {
+                    self.procedural_rules.push(rule);
+                }
+                ParseOutcome::Style(rule) => {
+                    self.style_rules.push(rule);
                 }
                 ParseOutcome::RegexCapped => {
                     skipped_here += 1;
@@ -653,6 +1133,24 @@ impl Blocker {
     /// across all lists (Round 2, M10 Rec 9).
     pub fn cosmetic_rule_count(&self) -> usize {
         self.cosmetic_rules.len()
+    }
+
+    /// Parsed scriptlet rules currently loaded, across all
+    /// lists (Round 3, M10 Rec 10).
+    pub fn scriptlet_rule_count(&self) -> usize {
+        self.scriptlet_rules.len()
+    }
+
+    /// Parsed procedural cosmetic rules currently loaded,
+    /// across all lists (Round 3).
+    pub fn procedural_rule_count(&self) -> usize {
+        self.procedural_rules.len()
+    }
+
+    /// Parsed `:style(` rules currently loaded, across all
+    /// lists (Round 3).
+    pub fn style_rule_count(&self) -> usize {
+        self.style_rules.len()
     }
 
     /// True when no list is loaded (or all loaded lists were
@@ -713,57 +1211,206 @@ impl Blocker {
         self.page_has_document_exception(document_url, &host)
     }
 
-    /// Hide selectors for one document (Round 2, M10 Rec 9):
-    /// the cosmetic rules that apply to `document_url`'s host,
-    /// as CSS selector strings. The caller parses them with the
-    /// stylesheet's selector parser and matches them against the
-    /// DOM; matched elements are hidden with `display: none` at
-    /// style time, so the space they occupied collapses for free
-    /// (no separate collapse pass).
-    ///
-    /// Order is domain-anchored rules first (in load order),
-    /// generic rules last, deduplicated, and capped at
-    /// [`MAX_COSMETIC_SELECTORS`] — matching every cosmetic rule
-    /// against every node is the Round 2 perf risk, and the cap
-    /// bounds it. A `#@#` exception rule cancels a hide rule
-    /// with the same selector text on the same document. A
-    /// `$document` exception disables cosmetic filtering for the
-    /// page entirely. An unparseable document URL (no host)
-    /// yields no selectors — a blank page has nothing to hide.
-    pub fn cosmetic_hide_selectors(&self, document_url: &str) -> Vec<String> {
+    /// Scriptlets to inject for one document (Round 3, M10
+    /// Rec 10): the `##+js` rules that apply to
+    /// `document_url`'s host, in list order, deduplicated,
+    /// capped at [`MAX_SCRIPTLETS`]. A `#@#+js` exception
+    /// cancels an injection with the same name and arguments
+    /// on the same document. A `$document` exception disables
+    /// injection for the page entirely. An unparseable document
+    /// URL (no host) yields nothing. The caller resolves each
+    /// name against the built-in scriptlet library — an unknown
+    /// name is skipped there, never executed.
+    pub fn scriptlets_for(&self, document_url: &str) -> Vec<Scriptlet> {
         if self.is_document_disabled(document_url) {
             return Vec::new();
         }
         let Some(host) = url_host(document_url) else {
             return Vec::new();
         };
-        let mut anchored: Vec<&str> = Vec::new();
-        let mut generic: Vec<&str> = Vec::new();
-        let mut exceptions: HashSet<&str> = HashSet::new();
+        let mut exceptions: HashSet<(&str, &[String])> = HashSet::new();
+        let mut out: Vec<Scriptlet> = Vec::new();
+        let mut seen: HashSet<(&str, &[String])> = HashSet::new();
+        for rule in &self.scriptlet_rules {
+            if !cosmetic_rule_applies(&rule.domains, &rule.excluded, &host) {
+                continue;
+            }
+            let key = (rule.name.as_str(), rule.args.as_slice());
+            if rule.exception {
+                exceptions.insert(key);
+            } else if !exceptions.contains(&key) && seen.insert(key) {
+                out.push(Scriptlet {
+                    name: rule.name.clone(),
+                    args: rule.args.clone(),
+                });
+                if out.len() >= MAX_SCRIPTLETS {
+                    break;
+                }
+            }
+        }
+        // An exception listed AFTER its injection still cancels
+        // it (lists do not guarantee exception order).
+        if !exceptions.is_empty() {
+            out.retain(|s| !exceptions.contains(&(s.name.as_str(), s.args.as_slice())));
+        }
+        out
+    }
+
+    /// Cosmetic actions for one document (Rounds 2–3): the
+    /// hide / hide-ancestor / style actions that apply to
+    /// `document_url`'s host. Order is domain-anchored rules
+    /// first (in load order), generic rules last, deduplicated,
+    /// and capped at [`MAX_COSMETIC_SELECTORS`] — the cap bounds
+    /// the same matching cost as Round 2's selector cap, shared
+    /// across all three action kinds.
+    ///
+    /// A `#@#` exception cancels an action whose selector text
+    /// it matches (for a `:style(` action, either the bare
+    /// selector or the full `selector:style(…)` text). A
+    /// `$document` exception disables cosmetic filtering for
+    /// the page entirely. An unparseable document URL (no host)
+    /// yields no actions.
+    pub fn cosmetic_actions(&self, document_url: &str) -> Vec<CosmeticAction> {
+        if self.is_document_disabled(document_url) {
+            return Vec::new();
+        }
+        let Some(host) = url_host(document_url) else {
+            return Vec::new();
+        };
+        // (action, dedupe key)
+        let mut anchored: Vec<(CosmeticAction, String)> = Vec::new();
+        let mut generic: Vec<(CosmeticAction, String)> = Vec::new();
+        let mut exceptions: HashSet<String> = HashSet::new();
+        let push = |list: &mut Vec<(CosmeticAction, String)>,
+                       action: CosmeticAction,
+                       key: String| {
+            list.push((action, key));
+        };
         for rule in &self.cosmetic_rules {
-            if !cosmetic_rule_applies(rule, &host) {
+            if !cosmetic_rule_applies(&rule.domains, &rule.excluded, &host) {
                 continue;
             }
             if rule.exception {
-                exceptions.insert(rule.selector.as_str());
+                exceptions.insert(rule.selector.clone());
             } else if rule.domains.is_empty() && rule.excluded.is_empty() {
-                generic.push(rule.selector.as_str());
+                let key = format!("hide:{}", rule.selector);
+                push(&mut generic, CosmeticAction::Hide {
+                    selector: rule.selector.clone(),
+                }, key);
             } else {
-                anchored.push(rule.selector.as_str());
+                let key = format!("hide:{}", rule.selector);
+                push(&mut anchored, CosmeticAction::Hide {
+                    selector: rule.selector.clone(),
+                }, key);
             }
         }
-        let mut out: Vec<String> = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::new();
-        for selector in anchored.into_iter().chain(generic) {
-            if exceptions.contains(selector) || !seen.insert(selector) {
+        for rule in &self.procedural_rules {
+            if !cosmetic_rule_applies(&rule.domains, &rule.excluded, &host) {
                 continue;
             }
-            out.push(selector.to_string());
+            if rule.exception {
+                exceptions.insert(rule.selector.clone());
+                continue;
+            }
+            let (action, key) = match &rule.upward {
+                Some(upward) => (
+                    CosmeticAction::HideAncestor {
+                        selector: rule.selector.clone(),
+                        upward: upward.clone(),
+                    },
+                    format!("upward:{}:{:?}", rule.selector, upward),
+                ),
+                None => (
+                    CosmeticAction::Hide {
+                        selector: rule.selector.clone(),
+                    },
+                    format!("hide:{}", rule.selector),
+                ),
+            };
+            if rule.domains.is_empty() && rule.excluded.is_empty() {
+                push(&mut generic, action, key);
+            } else {
+                push(&mut anchored, action, key);
+            }
+        }
+        for rule in &self.style_rules {
+            if !cosmetic_rule_applies(&rule.domains, &rule.excluded, &host) {
+                continue;
+            }
+            if rule.exception {
+                exceptions.insert(rule.selector.clone());
+                exceptions.insert(format!(
+                    "{}:style({})",
+                    rule.selector,
+                    rule.declarations
+                        .iter()
+                        .map(|(p, v)| format!("{p}: {v}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+                continue;
+            }
+            let key = format!(
+                "style:{}:{:?}",
+                rule.selector, rule.declarations
+            );
+            let action = CosmeticAction::Style {
+                selector: rule.selector.clone(),
+                declarations: rule.declarations.clone(),
+            };
+            if rule.domains.is_empty() && rule.excluded.is_empty() {
+                push(&mut generic, action, key);
+            } else {
+                push(&mut anchored, action, key);
+            }
+        }
+        let mut out: Vec<CosmeticAction> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (action, key) in anchored.into_iter().chain(generic) {
+            let cancelled = match &action {
+                CosmeticAction::Hide { selector }
+                | CosmeticAction::HideAncestor { selector, .. } => {
+                    exceptions.contains(selector)
+                }
+                CosmeticAction::Style {
+                    selector,
+                    declarations,
+                } => {
+                    exceptions.contains(selector)
+                        || exceptions.contains(&format!(
+                            "{}:style({})",
+                            selector,
+                            declarations
+                                .iter()
+                                .map(|(p, v)| format!("{p}: {v}"))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ))
+                }
+            };
+            if cancelled || !seen.insert(key) {
+                continue;
+            }
+            out.push(action);
             if out.len() >= MAX_COSMETIC_SELECTORS {
                 break;
             }
         }
         out
+    }
+
+    /// Hide selectors for one document (Round 2, M10 Rec 9):
+    /// the `Hide` actions from [`Blocker::cosmetic_actions`],
+    /// as CSS selector strings. Kept for the Round 2 callers
+    /// and tests; new code should use `cosmetic_actions`.
+    pub fn cosmetic_hide_selectors(&self, document_url: &str) -> Vec<String> {
+        self.cosmetic_actions(document_url)
+            .into_iter()
+            .filter_map(|a| match a {
+                CosmeticAction::Hide { selector } => Some(selector),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The matching core: is this request blocked, and by which
@@ -1133,6 +1780,31 @@ fn url_host(url: &str) -> Option<String> {
         .map(|h| h.to_lowercase())
 }
 
+/// The host of a URL, lowercased, or `None` when the URL has
+/// no host (`about:blank`, a bare path, …). The per-site
+/// toggle's default-host lookup (Round 3).
+pub fn site_host(url: &str) -> Option<String> {
+    url_host(url)
+}
+
+/// Normalise a per-site toggle argument (Round 3) to a bare
+/// lowercase host: a full URL yields its host, a bare host
+/// (optionally with a path or port) yields itself, lowercased.
+/// An IPv6 literal keeps its brackets (no port strip).
+fn normalize_site_host(host: &str) -> String {
+    let host = host.trim();
+    if let Some(h) = url_host(host) {
+        return h;
+    }
+    let host = host.split('/').next().unwrap_or(host);
+    let host = if host.starts_with('[') {
+        host
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    host.to_lowercase()
+}
+
 /// The URL after `scheme://` (host + path + query + fragment),
 /// for `||` domain-anchored matching. URLs without `://` are
 /// returned whole.
@@ -1303,10 +1975,16 @@ enum ParseOutcome {
     /// A cosmetic (element-hiding) rule: parsed, not a network
     /// rule (Round 2, M10 Rec 9).
     Cosmetic(CosmeticRule),
+    /// A scriptlet rule (`##+js`, Round 3, M10 Rec 10).
+    Scriptlet(ScriptletRule),
+    /// A procedural cosmetic rule (`#?#`, Round 3).
+    Procedural(ProceduralRule),
+    /// A `:style(` rule (Round 3).
+    Style(StyleRule),
     /// A regex rule beyond [`MAX_REGEX_RULES`]: ignored.
     RegexCapped,
-    /// Comment, header, procedural / scriptlet cosmetic rule,
-    /// blank line, or malformed line: ignored.
+    /// Comment, header, blank line, or malformed line:
+    /// ignored.
     Skip,
 }
 
@@ -1318,15 +1996,21 @@ fn parse_rule(source: ListSource, line_no: usize, line: &str, regex_count: usize
     if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
         return ParseOutcome::Skip;
     }
-    // Cosmetic rules (Round 2, M10 Rec 9) are parsed into
-    // `CosmeticRule`s, not network rules. A line starting with
+    // Cosmetic rules (Rounds 2–3) are parsed into their own
+    // rule kinds, not network rules. A line starting with
     // `@@` is a network exception, never a cosmetic rule — the
-    // intercept runs before the `@@` strip. Procedural (`#?#`),
-    // scriptlet (`##+js`), and `:style(` lines parse to `None`
-    // and fall through to the network path, which skips them
-    // exactly as Round 1 skipped all cosmetics.
-    if !line.starts_with("@@") && let Some(rule) = parse_cosmetic(source, line) {
-        return ParseOutcome::Cosmetic(rule);
+    // intercept runs before the `@@` strip. A cosmetic line
+    // that parses to `None` (an unsupported procedural
+    // operator, an unparseable scriptlet, …) falls through to
+    // the network path, which skips it exactly as Round 1
+    // skipped all cosmetics.
+    if !line.starts_with("@@") && let Some(parsed) = parse_cosmetic(source, line) {
+        return match parsed {
+            CosmeticParsed::Hide(rule) => ParseOutcome::Cosmetic(rule),
+            CosmeticParsed::Scriptlet(rule) => ParseOutcome::Scriptlet(rule),
+            CosmeticParsed::Procedural(rule) => ParseOutcome::Procedural(rule),
+            CosmeticParsed::Style(rule) => ParseOutcome::Style(rule),
+        };
     }
     let mut rest = line;
     let mut exception = false;
@@ -1418,6 +2102,7 @@ fn parse_rule(source: ListSource, line_no: usize, line: &str, regex_count: usize
             line: line_no,
             exception,
             important: opts.important,
+            redirect: opts.redirect,
         },
     })
 }
@@ -1468,11 +2153,12 @@ struct ParsedOptions {
     domains: Vec<DomainRestriction>,
     important: bool,
     match_case: bool,
+    redirect: Option<String>,
 }
 
 /// Parse a `$options` list (comma-separated, `~` negates).
 /// Unknown options are ignored (ABP leniency — lists contain
-/// options Pluto does not implement yet, e.g. `csp=`, `redirect=`).
+/// options Pluto does not implement yet, e.g. `csp=`).
 fn parse_options(options: Option<&str>) -> ParsedOptions {
     let mut types: Option<u32> = None;
     let mut negated_types: u32 = 0;
@@ -1480,6 +2166,7 @@ fn parse_options(options: Option<&str>) -> ParsedOptions {
     let mut domains = Vec::new();
     let mut important = false;
     let mut match_case = false;
+    let mut redirect = None;
     let Some(options) = options else {
         return ParsedOptions {
             types,
@@ -1487,6 +2174,7 @@ fn parse_options(options: Option<&str>) -> ParsedOptions {
             domains,
             important,
             match_case,
+            redirect,
         };
     };
     for raw in options.split(',') {
@@ -1535,8 +2223,14 @@ fn parse_options(options: Option<&str>) -> ParsedOptions {
                         });
                     }
                 }
-                // Anything else (csp=, redirect=, badfilter, …)
-                // is not implemented in Round 1: ignored.
+                // Anything else (csp=, badfilter, …) is not
+                // implemented: ignored.
+                if let Some(value) = name.strip_prefix("redirect=") {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        redirect = Some(value.to_string());
+                    }
+                }
             }
         }
     }
@@ -1553,6 +2247,7 @@ fn parse_options(options: Option<&str>) -> ParsedOptions {
         domains,
         important,
         match_case,
+        redirect,
     }
 }
 
@@ -1738,6 +2433,56 @@ async fn fetch_list(
 /// Where fetched lists live on disk, for the finisher: the
 /// profile dir (`$HOME/.config/pluto/`). Kept as a helper so
 /// the browser-side wiring does not re-derive the path.
+/// Built-in redirect resources (Round 3, M10 Rec 10):
+/// `$redirect=<name>` answers the blocked fetch with one of
+/// these instead of an error. Names follow uBO's
+/// redirect-resources. An unknown name returns `None` — the
+/// caller blocks the request instead (fail closed: serving
+/// the wrong bytes for a script the page expects to be a
+/// library would be worse than blocking it). The bytes are
+/// deliberately inert: empty scripts / stylesheets / pages,
+/// a 1×1 transparent GIF, transparent PNGs.
+pub fn redirect_resource(name: &str) -> Option<(&'static str, &'static [u8])> {
+    Some(match name {
+        "noop.js" => ("application/javascript", b""),
+        "noop.css" => ("text/css", b""),
+        "noop.txt" => ("text/plain", b""),
+        "noop.html" => ("text/html", b""),
+        "empty" => ("application/octet-stream", b""),
+        "1x1.gif" => (
+            "image/gif",
+            // 1×1 transparent GIF (43 bytes).
+            &[
+                0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x00,
+                0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02,
+                0x44, 0x01, 0x00, 0x3B,
+            ],
+        ),
+        "2x2.png" => (
+            "image/png",
+            // 2×2 transparent PNG (68 bytes).
+            &[
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0,
+                0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156,
+                99, 96, 64, 7, 0, 0, 18, 0, 1, 119, 241, 250, 0, 0, 0, 0, 0, 73, 69, 78, 68,
+                174, 66, 96, 130,
+            ],
+        ),
+        "32x32.png" => (
+            "image/png",
+            // 32×32 transparent PNG (83 bytes).
+            &[
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 32, 0, 0,
+                0, 32, 8, 6, 0, 0, 0, 115, 122, 122, 244, 0, 0, 0, 26, 73, 68, 65, 84, 120,
+                156, 237, 193, 1, 1, 0, 0, 0, 130, 32, 255, 175, 110, 72, 64, 1, 0, 0, 0, 239,
+                6, 16, 32, 0, 1, 25, 67, 52, 238, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+            ],
+        ),
+        _ => return None,
+    })
+}
+
 pub fn profile_list_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join(".config").join("pluto"))
@@ -2552,6 +3297,207 @@ mod tests {
         let b = blocker_with("/foo?bar\n");
         assert!(blocked(&b, "https://example.com/foo?bar", Destination::Image, PAGE).is_some());
         assert!(blocked(&b, "https://example.com/foo/bar", Destination::Image, PAGE).is_none());
+    }
+
+    // --- Round 3 (M10 Rec 10): scriptlets, procedural rules,
+    // `:style(` rules, `$redirect` ------------------------------
+
+    #[test]
+    fn scriptlet_rule_parses_name_and_args() {
+        // `##+js(name, arg, ...)` — the name and its args ride
+        // the rule; the library in pluto-js resolves the name.
+        let b = blocker_with(
+            "example.com##+js(abort-on-property-read, foo.bar)\n\
+             example.com##+js(set-constant, ads, false)\n",
+        );
+        let found = b.scriptlets_for("https://example.com/page");
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "abort-on-property-read");
+        assert_eq!(found[0].args, vec!["foo.bar".to_string()]);
+        assert_eq!(found[1].name, "set-constant");
+        assert_eq!(found[1].args, vec!["ads".to_string(), "false".to_string()]);
+        assert!(b.scriptlets_for("https://other.com/").is_empty());
+    }
+
+    #[test]
+    fn procedural_upward_and_remove_parse_to_actions() {
+        // `:upward(1)` hides the 1st ancestor of each match;
+        // `:upward(.wrapper)` hides the nearest matching
+        // ancestor; `:remove()` is a plain hide (Round 3: the
+        // visual equivalent — the node stays in the DOM).
+        let b = blocker_with(
+            "example.com#?#.inner:upward(1)\n\
+             example.com#?#.card:upward(.wrapper)\n\
+             example.com#?#.ad:remove()\n",
+        );
+        let actions = b.cosmetic_actions("https://example.com/");
+        assert_eq!(actions.len(), 3);
+        match &actions[0] {
+            CosmeticAction::HideAncestor { selector, upward } => {
+                assert_eq!(selector, ".inner");
+                assert!(matches!(upward, Upward::Ancestors(1)));
+            }
+            other => panic!("expected HideAncestor, got {other:?}"),
+        }
+        match &actions[1] {
+            CosmeticAction::HideAncestor { selector, upward } => {
+                assert_eq!(selector, ".card");
+                assert!(matches!(upward, Upward::Matching(s) if s == ".wrapper"));
+            }
+            other => panic!("expected HideAncestor, got {other:?}"),
+        }
+        match &actions[2] {
+            CosmeticAction::Hide { selector } => assert_eq!(selector, ".ad"),
+            other => panic!("expected Hide, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn style_rule_parses_declarations() {
+        // `:style(prop: value; ...)` — declarations are split
+        // on `;`, each `name: value` trimmed; a declaration
+        // without `:` is dropped, never a parse error.
+        let b = blocker_with(
+            "example.com##.ad:style(background-color: #0000ff; color: red)\n\
+             example.com##.box:style(bogus; width: 10px)\n",
+        );
+        let actions = b.cosmetic_actions("https://example.com/");
+        assert_eq!(actions.len(), 2);
+        match &actions[0] {
+            CosmeticAction::Style {
+                selector,
+                declarations,
+            } => {
+                assert_eq!(selector, ".ad");
+                assert_eq!(
+                    declarations,
+                    &vec![
+                        ("background-color".to_string(), "#0000ff".to_string()),
+                        ("color".to_string(), "red".to_string()),
+                    ]
+                );
+            }
+            other => panic!("expected Style, got {other:?}"),
+        }
+        match &actions[1] {
+            CosmeticAction::Style {
+                selector,
+                declarations,
+            } => {
+                assert_eq!(selector, ".box");
+                assert_eq!(
+                    declarations,
+                    &vec![("width".to_string(), "10px".to_string())]
+                );
+            }
+            other => panic!("expected Style, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn redirect_option_rides_the_matched_rule() {
+        // `$redirect=<name>` — the name rides the matched rule
+        // for the service to serve. A document still blocks
+        // (an untyped redirect rule matches it); the service
+        // layer refuses to serve a redirect for a document, so
+        // the block stands instead of an empty page.
+        let b = blocker_with(
+            "||ads.example.com^$script,redirect=noop.js\n\
+             ||img.example.com^$redirect=noop.js\n",
+        );
+        let hit = blocked(
+            &b,
+            "https://ads.example.com/x.js",
+            Destination::Script,
+            PAGE,
+        )
+        .expect("script blocks");
+        assert_eq!(hit.redirect.as_deref(), Some("noop.js"));
+        assert!(blocked(
+            &b,
+            "https://img.example.com/x.png",
+            Destination::Document,
+            PAGE,
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn redirect_resources_are_known_and_typed() {
+        let (ct, body) = redirect_resource("noop.js").expect("noop.js exists");
+        assert_eq!(ct, "application/javascript");
+        assert!(body.is_empty());
+        let (ct, body) = redirect_resource("1x1.gif").expect("1x1.gif exists");
+        assert_eq!(ct, "image/gif");
+        assert_eq!(body.len(), 43);
+        let (ct, body) = redirect_resource("2x2.png").expect("2x2.png exists");
+        assert_eq!(ct, "image/png");
+        assert_eq!(body.len(), 68);
+        assert!(redirect_resource("no-such-resource").is_none());
+    }
+
+    #[test]
+    fn record146_counts_cover_the_new_rule_kinds() {
+        let b = blocker_with(
+            "example.com##+js(abort-on-property-read, x)\n\
+             example.com#?#.inner:upward(1)\n\
+             example.com##.ad:style(color: red)\n",
+        );
+        assert_eq!(b.scriptlet_rule_count(), 1);
+        assert_eq!(b.procedural_rule_count(), 1);
+        assert_eq!(b.style_rule_count(), 1);
+    }
+
+    #[test]
+    fn toggle_site_flips_the_document_exception() {
+        let dir = std::env::temp_dir().join("pluto-blocker-test-toggle-site");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = blocker_with("||tracker.com^\n");
+        // Blocking live before the toggle.
+        assert!(blocked(
+            &b,
+            "https://tracker.com/x.js",
+            Destination::Script,
+            "https://news.example.com/article"
+        )
+        .is_some());
+        // Off: a full page URL toggles by its host; the
+        // exception lands in the user file and the blocker
+        // reloads, so the same tracker URL now passes on that
+        // page.
+        assert!(b
+            .toggle_site(&dir, "https://news.example.com/article")
+            .unwrap());
+        assert!(std::fs::read_to_string(dir.join("user-filters.txt"))
+            .unwrap()
+            .contains("@@||news.example.com^$document"));
+        assert!(b.is_document_disabled("https://news.example.com/article"));
+        assert!(blocked(
+            &b,
+            "https://tracker.com/x.js",
+            Destination::Script,
+            "https://news.example.com/article"
+        )
+        .is_none());
+        // Another site is unaffected.
+        assert!(!b.is_document_disabled("https://other.example.com/"));
+        // On: the line leaves the file and blocking resumes.
+        assert!(!b.toggle_site(&dir, "news.example.com").unwrap());
+        assert!(!std::fs::read_to_string(dir.join("user-filters.txt"))
+            .unwrap()
+            .contains("@@||news.example.com^$document"));
+        assert!(!b.is_document_disabled("https://news.example.com/article"));
+        assert!(blocked(
+            &b,
+            "https://tracker.com/x.js",
+            Destination::Script,
+            "https://news.example.com/article"
+        )
+        .is_some());
+        // An empty host is an error, never a garbage rule.
+        assert!(b.toggle_site(&dir, "").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

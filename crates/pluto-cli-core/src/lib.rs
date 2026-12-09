@@ -197,6 +197,19 @@ pub enum BlockerAction {
     /// their sources, and forcing a re-fetch would just
     /// re-download the same bytes.
     Refresh,
+    /// Block stats for the active tab: requests seen, how many
+    /// the filter blocked, and the other outcomes (Round 3,
+    /// M10 Rec 10).
+    Stats,
+    /// Flip blocking for one site: disables it (writes
+    /// `@@||host^$document` to the user list) when on, and
+    /// re-enables it when off. With no host, the active tab's
+    /// site. Takes effect on the next navigation — reload the
+    /// page to see it (Round 3).
+    Site {
+        /// The site host; defaults to the active tab's site.
+        host: Option<String>,
+    },
 }
 
 /// The `console` subcommands.
@@ -339,6 +352,10 @@ pub const COMMAND_SPELLINGS: &[&str] = &[
     "bookmark add",
     "bookmark list",
     "bookmark remove",
+    "blocker",
+    "blocker refresh",
+    "blocker site",
+    "blocker stats",
     "back",
     "canvas",
     "canvas close",
@@ -537,6 +554,32 @@ mod tests {
             }
         );
         assert_eq!(parse("version"), CliCommand::Version);
+        assert_eq!(
+            parse("blocker refresh"),
+            CliCommand::Blocker {
+                action: BlockerAction::Refresh
+            }
+        );
+        assert_eq!(
+            parse("blocker stats"),
+            CliCommand::Blocker {
+                action: BlockerAction::Stats
+            }
+        );
+        assert_eq!(
+            parse("blocker site"),
+            CliCommand::Blocker {
+                action: BlockerAction::Site { host: None }
+            }
+        );
+        assert_eq!(
+            parse("blocker site example.com"),
+            CliCommand::Blocker {
+                action: BlockerAction::Site {
+                    host: Some("example.com".to_string())
+                }
+            }
+        );
     }
 
     #[test]

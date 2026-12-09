@@ -2390,6 +2390,14 @@ pub struct ElementState {
     /// `display: none`, so it never lays out and the space it
     /// occupied collapses.
     pub cosmetic_hidden: HashSet<DomId>,
+    /// Cosmetic `:style(` declarations for this pass (M10
+    /// Rec 10, Round 3): per-node `(property, raw value)`
+    /// pairs from list `:style(` rules for this document.
+    /// Overlaid by the tab thread per pass, exactly like
+    /// `cosmetic_hidden` — applied fresh above the cascade,
+    /// never cached, never written into the `Dom` or the
+    /// author sheet.
+    pub cosmetic_styles: HashMap<DomId, Vec<(String, String)>>,
     pub hover: HashSet<DomId>,
     pub active: HashSet<DomId>,
     pub focus: HashSet<DomId>,
@@ -10813,6 +10821,14 @@ struct StyleCtx<'a> {
     /// element's pseudos never lay out because the element
     /// itself has no box.
     cosmetic_hidden: Option<&'a HashSet<DomId>>,
+    /// Cosmetic `:style(` declarations for this pass (M10
+    /// Rec 10, Round 3), borrowed from
+    /// `state.cosmetic_styles`: per-node `(property, raw value)`
+    /// pairs. `None` for pseudo styles, which never restyle
+    /// from a list rule — a hidden element's pseudos never lay
+    /// out, and a styled element's pseudos resolve from the
+    /// element's own declarations.
+    cosmetic_styles: Option<&'a HashMap<DomId, Vec<(String, String)>>>,
     /// The matched-rule cache, read-only during the pass (Round 1,
     /// record 86). `None` when the caller has no cache (pseudo
     /// styles, which are never cached). The caller guarantees the
@@ -10896,6 +10912,7 @@ fn resolve_styles(
             root_font_size,
             overrides: &state.devtools_overrides,
             cosmetic_hidden: Some(&state.cosmetic_hidden),
+            cosmetic_styles: Some(&state.cosmetic_styles),
             cache: Some(cache_read),
         };
         let resolve_one =
@@ -11029,6 +11046,7 @@ fn resolve_document_styles(
         root_font_size,
         overrides: &[],
         cosmetic_hidden: None,
+        cosmetic_styles: None,
         cache: None,
     };
     let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, styles.keys().copied());
@@ -11142,6 +11160,7 @@ pub(crate) fn resolve_subtree_styles(
         root_font_size: root_font_size_seed,
         overrides: &[],
         cosmetic_hidden: None,
+        cosmetic_styles: None,
         cache: None,
     };
     let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, sub_ids.into_iter());
@@ -12246,6 +12265,50 @@ fn resolve_style(
                 important: true,
                 winning: false,
             }],
+        });
+    }
+
+    // M10 Rec 10 (Round 3, `:style(` rules): a node with
+    // list declarations gets them as override declarations —
+    // the same mechanism as the hide above, one synthetic key
+    // below it (`u32::MAX - 2`), so a hide's `display: none`
+    // still wins the `display` property on a node that is both
+    // hidden and styled, and a DevTools override still wins
+    // everything. Recorded as the same `User`-origin
+    // "Cosmetic filter" entry, so the inspector shows where
+    // the declarations came from. Applied fresh per pass above
+    // the matched-rule cache, like the hide — a node leaving
+    // the map un-styles on the next pass without any cache
+    // invalidation.
+    if let Some(node_decls) = ctx
+        .cosmetic_styles
+        .and_then(|styles| styles.get(&id))
+    {
+        let entry_idx = matched.len();
+        let mut entry_decls: Vec<MatchedDecl> = Vec::new();
+        for (property, raw) in node_decls {
+            let key = CascadeKey {
+                origin_rank: u8::MAX,
+                important: true,
+                layer_order: i32::MAX,
+                inline: true,
+                specificity: (u32::MAX, u32::MAX, u32::MAX),
+                source_order: u32::MAX - 2,
+            };
+            decls.push((key, property.clone(), parse_value(raw)));
+            matched_keys.push((key, entry_idx, entry_decls.len()));
+            entry_decls.push(MatchedDecl {
+                property: property.clone(),
+                value: raw.clone(),
+                important: true,
+                winning: false,
+            });
+        }
+        matched.push(MatchedRule {
+            selector: "Cosmetic filter".to_string(),
+            origin: MatchedOrigin::User,
+            source_order: u32::MAX - 2,
+            declarations: entry_decls,
         });
     }
     decls.sort_by_key(|(key, _, _)| *key);

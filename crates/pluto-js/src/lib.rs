@@ -46,6 +46,7 @@ pub mod host;
 pub mod module_loader;
 pub mod probe;
 pub mod realm;
+pub mod scriptlets;
 pub mod tab;
 
 pub use bindings::{FetchBackend, FetchCompletion, FetchError, FetchRequest, FetchResponse, ResponseType};
@@ -67,4 +68,5 @@ pub use host::{
     CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry,
 };
 pub use realm::{DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SCRIPT_BUDGET, RealmConfig, TabRealm};
+pub use scriptlets::scriptlet_source;
 pub use tab::{TabJs, TurnOutcome};

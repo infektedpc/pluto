@@ -481,6 +481,87 @@ impl PlutoBrowser {
                     task,
                 }
             }
+            CliCommand::Blocker {
+                action: BlockerAction::Stats,
+            } => {
+                // Round 3 (M10 Rec 10): block stats for the
+                // active tab, counted from the broker's network
+                // log — the same records the network panel shows.
+                // A blocked request is an `Error` outcome whose
+                // code is `blocked_by_filter`; anything else that
+                // errored is reported separately, so a spike in
+                // failures is not mistaken for blocking.
+                let tab_id = self.active().id;
+                let records = self.broker.network_records(tab_id);
+                let total = records.len();
+                let mut blocked = 0;
+                let mut done = 0;
+                let mut in_flight = 0;
+                let mut other_errors = 0;
+                let mut cancelled = 0;
+                for record in &records {
+                    match &record.outcome {
+                        crate::broker::NetworkOutcome::Error { code, .. }
+                            if code == "blocked_by_filter" =>
+                        {
+                            blocked += 1;
+                        }
+                        crate::broker::NetworkOutcome::Error { .. } => other_errors += 1,
+                        crate::broker::NetworkOutcome::Done => done += 1,
+                        crate::broker::NetworkOutcome::InFlight => in_flight += 1,
+                        crate::broker::NetworkOutcome::Cancelled { .. } => cancelled += 1,
+                    }
+                }
+                CliOutcome::ok(format!(
+                    "blocker stats (tab {tab_id}): {total} requests, {blocked} blocked by filter, \
+                     {done} done, {in_flight} in flight, {other_errors} other errors, {cancelled} cancelled"
+                ))
+            }
+            CliCommand::Blocker {
+                action: BlockerAction::Site { host },
+            } => {
+                // Round 3 (M10 Rec 10): per-site toggle. No host
+                // means the active tab's site; a page with no
+                // host (about:blank, …) has nothing to toggle.
+                // The toggle writes the user list and reloads it
+                // in place — the next navigation on that site is
+                // unblocked (or blocked again). The current page
+                // is untouched until it reloads: its document
+                // exception is read at navigation time, and its
+                // cosmetic hide set was built for the old state.
+                let host = match host {
+                    Some(host) => host,
+                    None => match pluto_net::blocker::site_host(&self.active().active_url) {
+                        Some(host) => host,
+                        None => {
+                            return CliOutcome::err(
+                                "no site for the active tab (not a web page)".to_string(),
+                            );
+                        }
+                    },
+                };
+                let Some(dir) = pluto_net::blocker::profile_list_dir() else {
+                    return CliOutcome::err(
+                        "no profile directory — cannot write the user list".to_string(),
+                    );
+                };
+                match self
+                    .broker
+                    .loader()
+                    .blocker()
+                    .lock()
+                    .unwrap()
+                    .toggle_site(&dir, &host)
+                {
+                    Ok(true) => CliOutcome::ok(format!(
+                        "blocking disabled for {host} — reload the page to see it"
+                    )),
+                    Ok(false) => CliOutcome::ok(format!(
+                        "blocking re-enabled for {host} — reload the page to see it"
+                    )),
+                    Err(e) => CliOutcome::err(format!("could not toggle {host}: {e}")),
+                }
+            }
             CliCommand::Console {
                 action: ConsoleAction::Clear,
             } => {
