@@ -2381,6 +2381,15 @@ pub struct ElementState {
     /// property. The value is parsed with `parse_value` at
     /// apply time, never embedded in a stylesheet string.
     pub devtools_overrides: Vec<(DomId, Vec<(String, String)>)>,
+    /// Cosmetic-filter hide set for this pass (M10 Rec 9, Round
+    /// 2): node ids whose elements matched a list cosmetic rule
+    /// for this document. Overlaid by the tab thread per pass,
+    /// exactly like `devtools_overrides` — applied fresh above
+    /// the cascade, never cached, never written into the `Dom`
+    /// or the author sheet. An element in the set resolves with
+    /// `display: none`, so it never lays out and the space it
+    /// occupied collapses.
+    pub cosmetic_hidden: HashSet<DomId>,
     pub hover: HashSet<DomId>,
     pub active: HashSet<DomId>,
     pub focus: HashSet<DomId>,
@@ -10797,6 +10806,13 @@ struct StyleCtx<'a> {
     /// stage 4), borrowed from `state.devtools_overrides`:
     /// `(node, [(property, raw value string)])`.
     overrides: &'a [(DomId, Vec<(String, String)>)],
+    /// Cosmetic-filter hide set for this pass (M10 Rec 9, Round
+    /// 2), borrowed from `state.cosmetic_hidden`: node ids whose
+    /// elements matched a list cosmetic rule for this document.
+    /// `None` for pseudo styles, which never hide — a hidden
+    /// element's pseudos never lay out because the element
+    /// itself has no box.
+    cosmetic_hidden: Option<&'a HashSet<DomId>>,
     /// The matched-rule cache, read-only during the pass (Round 1,
     /// record 86). `None` when the caller has no cache (pseudo
     /// styles, which are never cached). The caller guarantees the
@@ -10879,6 +10895,7 @@ fn resolve_styles(
             theme,
             root_font_size,
             overrides: &state.devtools_overrides,
+            cosmetic_hidden: Some(&state.cosmetic_hidden),
             cache: Some(cache_read),
         };
         let resolve_one =
@@ -11011,6 +11028,7 @@ fn resolve_document_styles(
         theme,
         root_font_size,
         overrides: &[],
+        cosmetic_hidden: None,
         cache: None,
     };
     let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, styles.keys().copied());
@@ -11123,6 +11141,7 @@ pub(crate) fn resolve_subtree_styles(
         theme,
         root_font_size: root_font_size_seed,
         overrides: &[],
+        cosmetic_hidden: None,
         cache: None,
     };
     let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, sub_ids.into_iter());
@@ -12186,6 +12205,47 @@ fn resolve_style(
             origin: MatchedOrigin::DevTools,
             source_order: u32::MAX,
             declarations: entry_decls,
+        });
+    }
+
+    // M10 Rec 9 (Round 2, cosmetic filtering): a node in the
+    // pass's hide set gets `display: none` — the same override
+    // mechanism as a DevTools override, one synthetic key below
+    // it, so an explicit DevTools override on the same property
+    // still wins (the sort is stable and the keys order it; the
+    // winner-marking below then crowns the DevTools decl). The
+    // rule is recorded as a `User`-origin "Cosmetic filter"
+    // entry, so the inspector shows where the hide came from:
+    // browser-supplied, not author CSS and not a DevTools edit.
+    // Applied fresh per pass above the matched-rule cache, like
+    // the DevTools overrides — a cached entry never suppresses
+    // a hide, and a node leaving the set un-hides on the next
+    // pass without any cache invalidation.
+    if ctx
+        .cosmetic_hidden
+        .is_some_and(|hidden| hidden.contains(&id))
+    {
+        let entry_idx = matched.len();
+        let key = CascadeKey {
+            origin_rank: u8::MAX,
+            important: true,
+            layer_order: i32::MAX,
+            inline: true,
+            specificity: (u32::MAX, u32::MAX, u32::MAX),
+            source_order: u32::MAX - 1,
+        };
+        decls.push((key, "display".to_string(), parse_value("none")));
+        matched_keys.push((key, entry_idx, 0));
+        matched.push(MatchedRule {
+            selector: "Cosmetic filter".to_string(),
+            origin: MatchedOrigin::User,
+            source_order: u32::MAX - 1,
+            declarations: vec![MatchedDecl {
+                property: "display".to_string(),
+                value: "none".to_string(),
+                important: true,
+                winning: false,
+            }],
         });
     }
     decls.sort_by_key(|(key, _, _)| *key);
@@ -21430,6 +21490,47 @@ mod tests {
         assert!(last.declarations[0].winning);
         // The author winner lost its crown.
         assert!(!winning(matched_for(ns, ".hot"), "color").winning);
+    }
+
+    #[test]
+    fn cosmetic_hidden_node_resolves_display_none() {
+        // M10 Rec 9 (Round 2): a node in the pass's cosmetic
+        // hide set resolves with `display: none`, recorded as a
+        // `User`-origin "Cosmetic filter" entry — and the
+        // unhidden sibling is untouched.
+        let dom =
+            parse_html("<html><body><div class=\"ad\">ad</div><p>hi</p></body></html>");
+        let sheet = Stylesheet::parse("div { display: block; }");
+        let ua = Stylesheet::ua();
+        let ad = find_element(&dom, dom.root().unwrap(), "div").unwrap();
+        let p = find_element(&dom, dom.root().unwrap(), "p").unwrap();
+        let mut hidden = HashSet::new();
+        hidden.insert(ad);
+        let state = ElementState {
+            cosmetic_hidden: hidden,
+            ..Default::default()
+        };
+        let (styles, node_styles, _) = resolve_document_styles(
+            &dom, &ua, &sheet, false, (800.0, 600.0), &state, Theme::Light,
+            &mut MatchedCache::default(),
+        );
+        let pairs = styles.get(&ad).unwrap().to_pairs();
+        assert!(
+            pairs.iter().any(|(n, v)| n == "display" && v == "none"),
+            "ad resolves display:none: {pairs:?}"
+        );
+        let p_pairs = styles.get(&p).unwrap().to_pairs();
+        assert!(
+            p_pairs.iter().any(|(n, v)| n == "display" && v == "block"),
+            "unhidden sibling keeps its display: {p_pairs:?}"
+        );
+        let ns = node_styles.get(ad).expect("node style for the ad");
+        let last = ns.matched.last().expect("cosmetic entry last");
+        assert_eq!(last.origin, MatchedOrigin::User);
+        assert_eq!(last.selector, "Cosmetic filter");
+        assert_eq!(last.declarations.len(), 1);
+        assert_eq!(last.declarations[0].property, "display");
+        assert!(last.declarations[0].winning);
     }
 
     #[test]

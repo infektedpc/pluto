@@ -2312,6 +2312,24 @@ struct TabState {
     /// and reset on navigation / reload (Joel has not decided
     /// whether they should persist; see ARCHITECTURE.md).
     devtools_overrides: HashMap<NodeId, Vec<(String, String)>>,
+    /// Cosmetic filtering (M10 Rec 9, Round 2): the parsed hide
+    /// selectors for `cosmetic_doc_url`, the node ids they match
+    /// in the current document, and the inputs they were computed
+    /// from. The selector list is rebuilt when the document URL
+    /// changes; the hide set is re-matched when the document
+    /// epoch changes (a new document at the same URL — a reload)
+    /// or the DOM revision changes (page JS added / removed /
+    /// reclassed nodes). The hide set rides the layout job's
+    /// `ElementState` like the DevTools overrides — applied fresh
+    /// every pass, never cached. Stale ids are harmless:
+    /// `resolve_style` only looks up nodes in the DOM it
+    /// resolves, and DomIds collide across documents only when
+    /// the structure is the same, which the epoch guard covers.
+    cosmetic_selectors: Vec<pluto_css::Selector>,
+    cosmetic_doc_url: String,
+    cosmetic_hidden: HashSet<NodeId>,
+    cosmetic_doc_epoch: Option<u64>,
+    cosmetic_dom_revision: u64,
     /// The last title sent to the shell (Stage 11 Rec 8):
     /// `TitleChanged` fires at most once per submit, only when
     /// the title actually changed.
@@ -2751,6 +2769,11 @@ impl TabState {
             devtools_highlight: None,
             text_selection: None,
             devtools_overrides: HashMap::new(),
+            cosmetic_selectors: Vec::new(),
+            cosmetic_doc_url: String::new(),
+            cosmetic_hidden: HashSet::new(),
+            cosmetic_doc_epoch: None,
+            cosmetic_dom_revision: 0,
             last_title: String::new(),
             document_epoch: None,
             favicon_url: None,
@@ -7333,12 +7356,19 @@ async fn layout_and_submit(
     // carrier — the same shape as the hover / visited / form
     // sets). The host's copy (`restyle`'s `set_element_state`)
     // does NOT carry them: the host never resolves styles.
+    // M10 Rec 9 (Round 2, cosmetic filtering): the hide set
+    // for the document this pass lays out is refreshed first
+    // (a no-op when nothing changed), then rides in the same
+    // way — the style pass hides matched elements with
+    // `display: none`, above the author cascade.
+    refresh_cosmetic_hidden(state, &document);
     let mut element_state = state.element_state.clone();
     element_state.devtools_overrides = state
         .devtools_overrides
         .iter()
         .map(|(id, decls)| (*id, decls.clone()))
         .collect();
+    element_state.cosmetic_hidden = state.cosmetic_hidden.clone();
     let job = LayoutJob::LayoutTree {
         document: Box::new(document),
         viewport: state.css_viewport(),
@@ -8101,6 +8131,95 @@ fn visited_link_ids(doc: &Document, visited_urls: &HashSet<String>) -> HashSet<p
         stack.extend(dom.children(id).iter().rev());
     }
     out
+}
+
+/// Match the cosmetic hide selectors against the DOM (M10 Rec 9,
+/// Round 2): every element node any selector matches is hidden.
+/// Pure — the caller decides when to recompute (document /
+/// revision change) and stores the result on the tab state. The
+/// match reuses `selector_matches`, the same matcher style
+/// resolution uses, so a cosmetic selector means exactly what the
+/// same selector would mean in a stylesheet (including `:has()`,
+/// `:nth-child()`, and combinators). Detached nodes (a node
+/// removed from the tree but still wrapped in JS) can match, but
+/// they are never laid out, so a stale id in the set hides
+/// nothing. `state` is the pass's `ElementState` — dynamic
+/// pseudos (`:hover`, …) evaluate against the live sets, not a
+/// frozen copy.
+fn cosmetic_hidden_nodes(
+    dom: &pluto_html::Dom,
+    selectors: &[pluto_css::Selector],
+    state: &ElementState,
+) -> HashSet<NodeId> {
+    let mut out = HashSet::new();
+    if selectors.is_empty() {
+        return out;
+    }
+    for id in dom.all_node_ids() {
+        // Elements only: text / comment / document nodes never
+        // match a selector (and never lay out).
+        if dom.tag(id).is_none() {
+            continue;
+        }
+        if selectors
+            .iter()
+            .any(|sel| pluto_layout::selector_matches(dom, id, sel, state))
+        {
+            out.insert(id);
+        }
+    }
+    out
+}
+
+/// Refresh the tab's cosmetic state for the document this pass
+/// lays out (M10 Rec 9). No-op when there is no document, or
+/// the document is not the committed one for this navigation —
+/// the title read's epoch guard: during a stalled fetch the old
+/// page is still on screen, and its hide set is the correct one
+/// for the page being shown. The selector list is rebuilt from
+/// the blocker's lists when the document URL changes
+/// (domain-anchored first, generic last, capped — the blocker
+/// owns that order); the hide set is re-matched when the
+/// document epoch changes (a new document at the same URL) or
+/// the DOM revision changes (page JS mutated the tree). A
+/// revision bump from an attribute-only change still re-matches
+/// the whole tree — the known Round 2 perf tradeoff, bounded by
+/// the selector cap; measure with the frame-time histogram
+/// before optimising it.
+fn refresh_cosmetic_hidden(state: &mut TabState, document: &Option<Document>) {
+    let Some(doc) = document.as_ref().or(state.document.as_ref()) else {
+        return;
+    };
+    if state.document_epoch != Some(state.nav_epoch) {
+        return;
+    }
+    let url = doc.base_url();
+    if state.cosmetic_doc_url.as_str() != url {
+        let selectors = {
+            let blocker = state.loader.blocker();
+            let blocker = blocker.lock().unwrap();
+            blocker
+                .cosmetic_hide_selectors(url)
+                .iter()
+                .flat_map(|text| pluto_css::parse_selectors(text))
+                .collect::<Vec<_>>()
+        };
+        state.cosmetic_selectors = selectors;
+        state.cosmetic_doc_url = url.to_string();
+        // Force the re-match below.
+        state.cosmetic_doc_epoch = None;
+    }
+    let revision = doc.dom().revision();
+    if state.cosmetic_doc_epoch != state.document_epoch || revision != state.cosmetic_dom_revision
+    {
+        state.cosmetic_hidden = cosmetic_hidden_nodes(
+            doc.dom(),
+            &state.cosmetic_selectors,
+            &state.element_state,
+        );
+        state.cosmetic_dom_revision = revision;
+        state.cosmetic_doc_epoch = state.document_epoch;
+    }
 }
 
 /// Recompute `state.element_state.visited` from the current
@@ -15281,6 +15400,116 @@ mod tests {
             state.frame_times().p50(FramePhase::Collect).is_some(),
             "the scroll's collect phase was attributed"
         );
+    }
+
+    /// M10 Rec 9 (Round 2): the hide-set matcher finds every
+    /// element any selector matches, and nothing else.
+    #[test]
+    fn cosmetic_hidden_nodes_matches_selectors() {
+        let dom = pluto_html::parse(
+            "<!doctype html><html><body><div class=\"ad-banner\">AD</div>\
+             <div class=\"content\">HI</div><div id=\"sponsor\">SP</div></body></html>",
+        );
+        let selectors = pluto_css::parse_selectors(".ad-banner, #sponsor");
+        assert_eq!(selectors.len(), 2);
+        let hidden = cosmetic_hidden_nodes(&dom, &selectors, &ElementState::default());
+        assert_eq!(hidden.len(), 2);
+        let ad = dom
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| dom.attr(id, "class") == Some("ad-banner"))
+            .expect("ad div exists");
+        let sponsor = dom
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| dom.attr(id, "id") == Some("sponsor"))
+            .expect("sponsor div exists");
+        assert!(hidden.contains(&ad));
+        assert!(hidden.contains(&sponsor));
+    }
+
+    /// M10 Rec 9 (Round 2): end to end — a domain-anchored
+    /// cosmetic rule hides its element from the submitted display
+    /// list (no red rect for the ad), while the unhidden sibling
+    /// still paints (its green rect is there). The hide set on
+    /// the tab state names exactly the ad node.
+    #[tokio::test]
+    async fn record145_cosmetic_filter_hides_ad_from_display_list() {
+        let _home = worker_home();
+        let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        std::thread::Builder::new()
+            .name("pluto-layout".to_string())
+            .spawn(move || layout_thread(layout_rx))
+            .expect("layout actor thread spawns");
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+        );
+        let (events_tx, mut events_rx) =
+            tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        // A user list with one domain-anchored hide rule.
+        state.loader.blocker().lock().unwrap().load_list(
+            pluto_net::blocker::ListSource::User,
+            "example.com##.ad-banner\n",
+        );
+        let doc = page::parse_document_with_base(
+            "<!doctype html><html><head><title>T</title></head><body>\
+             <div class=\"ad-banner\" style=\"width:100px;height:50px;background-color:#ff0000\">AD</div>\
+             <div class=\"content\" style=\"width:100px;height:50px;background-color:#00ff00\">HI</div>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let ad_id = doc
+            .dom()
+            .all_node_ids()
+            .into_iter()
+            .find(|&id| doc.dom().attr(id, "class") == Some("ad-banner"))
+            .expect("ad div exists");
+        // Install the document as the committed one, exactly as
+        // `handle_nav_outcome` does — the cosmetic refresh only
+        // trusts a document whose epoch matches the navigation.
+        state.document = Some(doc.clone());
+        state.document_epoch = Some(0);
+        let submitted = layout_and_submit(
+            &mut state,
+            &events_tx,
+            Some(doc),
+            false,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert!(submitted, "the cosmetic build still submits");
+        assert_eq!(state.cosmetic_hidden.len(), 1, "only the ad hides");
+        assert!(state.cosmetic_hidden.contains(&ad_id));
+        let event = tokio::time::timeout(Duration::from_secs(20), events_rx.recv())
+            .await
+            .expect("a display list arrives in time")
+            .expect("events channel stays open");
+        let bytes = match event {
+            RendererToBrowser::SubmitDisplayList { bytes, .. } => bytes,
+            other => panic!("expected SubmitDisplayList, got {other:?}"),
+        };
+        let list = DisplayList::from_bytes(&bytes).expect("list bytes decode");
+        assert!(!list.is_empty());
+        let mut saw_red = false;
+        let mut saw_green = false;
+        for item in list.0.iter() {
+            if let DisplayItem::FillRect { color, .. } = item {
+                // #ff0000 / #00ff00, with float slack.
+                if color[0] > 0.9 && color[1] < 0.1 && color[2] < 0.1 {
+                    saw_red = true;
+                }
+                if color[0] < 0.1 && color[1] > 0.9 && color[2] < 0.1 {
+                    saw_green = true;
+                }
+            }
+        }
+        assert!(!saw_red, "the hidden ad paints no red rect");
+        assert!(saw_green, "the unhidden sibling still paints green");
     }
 
     /// Record 128: a frame tick during a navigation — while the

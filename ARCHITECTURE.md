@@ -1018,7 +1018,7 @@ is open, Escape closes it), `bookmark list|add|remove` (persisted),
 `console clear`, `devtools hide`, `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.12 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.13 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2010,9 +2010,25 @@ privacy controls, and extensibility.
     defaults; `@@` exceptions, `$document` per-site disable;
     evaluated in the browser process before cache lookup; list
     updates over HTTPS with ETag, keep last-good.
-  - **Round 2 — cosmetic**: element hiding driven by the lists'
-    cosmetic rules, applied through pluto-css (hide matched
-    elements, collapse the space they leave).
+  - **Round 2 — cosmetic (Record 145, M10 Rec 9)**: element
+    hiding driven by the lists' cosmetic rules. `blocker.rs`
+    parses `##` / `#@#` rules into `CosmeticRule`s (domain
+    lists with `~` exclusions; procedural `#?#`, scriptlet
+    `##+js`, and `:style(` rules stay ignored — Round 3); the
+    tab thread takes the applicable selectors for the
+    document's host (domain-anchored first, generic last,
+    deduped, capped at 1024 — `Blocker::cosmetic_hide_selectors`,
+    `$document` exceptions short-circuit it), matches them
+    against the DOM with the style matcher, and hides matched
+    elements with `display: none` at style time (the DevTools
+    override mechanism, one key below it, recorded as a
+    `User`-origin "Cosmetic filter" entry — so the space
+    collapses for free). Re-matched when the document epoch or
+    the DOM revision changes, so page-JS-added nodes hide too.
+    Limits: no scriptlets / procedural / `:style(` rules yet
+    (Round 3); the hide set re-matches the whole tree on any
+    DOM revision bump (bounded by the selector cap, unmeasured
+    — see the frame-time histogram before raising it).
   - **Round 3 — advanced**: scriptlet injection, redirect/replace
     rules, anti-circumvention handling, per-site toggles, custom
     lists, and block stats in the UI.

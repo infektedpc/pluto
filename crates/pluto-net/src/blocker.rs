@@ -13,10 +13,16 @@
 //!
 //! Round 1 is network rules ONLY:
 //!
-//! - NO cosmetic filtering: `##` / `#@#` / `#?#` rules (including
-//!   `##+js` scriptlets) are parsed and ignored. Cosmetic
-//!   filtering is Round 2 (M10, via `pluto-css`).
 //! - NO scriptlets.
+//!
+//! Round 2 (M10 Rec 9, record 145) is cosmetic filtering: `##` /
+//! `#@#` hide rules are parsed into [`CosmeticRule`]s and matched
+//! against the document's DOM by the tab thread (see
+//! [`Blocker::cosmetic_hide_selectors`]), which hides matched
+//! elements with `display: none` at style time. Procedural
+//! (`#?#`) and scriptlet (`##+js`) rules are still parsed and
+//! ignored — they are Round 3, which needs a JS injection point
+//! and a body filter the engine does not have yet.
 //!
 //! Matching shape (report §h): `||domain^` rules compile into a
 //! hash set keyed by domain for O(1) lookup (the lookup walks the
@@ -49,7 +55,7 @@
 //! (the browser UI), not just here — this comment is the code-side
 //! record of that obligation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -82,6 +88,17 @@ pub const BLOCKER_META_FILE: &str = "blocker-meta.json";
 /// `regex` crate cannot compile at all; beyond this cap extras
 /// are ignored and counted (see [`Blocker::regex_skipped`]).
 pub const MAX_REGEX_RULES: usize = 512;
+
+/// Maximum hide selectors returned for one document (see
+/// [`Blocker::cosmetic_hide_selectors`]). EasyList ships tens of
+/// thousands of generic cosmetic rules; matching every one against
+/// every node on every DOM change is the Round 2 perf risk, so the
+/// list is capped — domain-anchored rules first (most cosmetic
+/// rules are domain-scoped, and the ones for this page are the
+/// ones that matter), generic rules last, and the tail is dropped.
+/// A tunable bound, not a measured optimum: measure with the
+/// frame-time histogram before raising it.
+pub const MAX_COSMETIC_SELECTORS: usize = 1024;
 
 /// Minimum time between list fetches: refresh at most once every
 /// ~4 h (report §h: "at most once every ~4–6 h"). A refresh
@@ -366,6 +383,128 @@ struct Rule {
     info: MatchedRule,
 }
 
+/// One parsed cosmetic (element-hiding) rule (Round 2, M10 Rec 9):
+/// `[domains]##selector` hides, `[domains]#@#selector` unhides
+/// (an exception — it cancels a hide rule with the same selector
+/// text on the same document). Procedural (`#?#`) and scriptlet
+/// (`##+js`) rules are NOT represented here: they are Round 3 and
+/// `parse_cosmetic` returns `None` for them, so they stay ignored
+/// exactly as Round 1 ignored all cosmetics.
+#[derive(Debug, Clone)]
+struct CosmeticRule {
+    /// Which list the rule came from (a reload replaces only
+    /// that source's rules, cosmetic included).
+    source: ListSource,
+    /// Positive domains (lowercased): the rule applies on the
+    /// domain or any subdomain. Empty = the rule is generic (or
+    /// exclusion-only — see `excluded`).
+    domains: Vec<String>,
+    /// `~`-prefixed domains (lowercased): a match vetoes the
+    /// rule even when a positive domain matched (or when there
+    /// are no positive domains at all).
+    excluded: Vec<String>,
+    /// The CSS selector text to hide. Parsed by the caller with
+    /// the stylesheet's selector parser; an unparseable selector
+    /// (a `:style(` rule the blocker could not tell apart, a
+    /// pseudo-element, …) parses to nothing and never matches.
+    selector: String,
+    /// `#@#` exception rule (unhide).
+    exception: bool,
+}
+
+/// Parse one list line as a cosmetic rule, if it is one.
+/// Returns `None` for non-cosmetic lines AND for procedural
+/// (`#?#`), scriptlet (`##+js`), and `:style(` lines — those are
+/// Round 3, not hide rules, and the caller falls through to the
+/// network path, which skips them exactly as before.
+///
+/// The domain list must look like domains: every comma-separated
+/// entry is empty or `[~]name` with only letters, digits, `-`
+/// and `.`. A `##` inside anything else (a network pattern with
+/// a fragment, `||example.com/page##section`) is NOT a cosmetic
+/// rule — it falls through and is skipped as a network line, as
+/// Round 1 did, instead of hiding every `<section>` on the web.
+fn parse_cosmetic(source: ListSource, line: &str) -> Option<CosmeticRule> {
+    // The earliest of the three cosmetic markers wins; `#@#`
+    // and `#?#` do not contain `##`, so the three searches do
+    // not overlap.
+    let (pos, marker, exception) = [
+        (line.find("##"), "##", false),
+        (line.find("#@#"), "#@#", true),
+        (line.find("#?#"), "#?#", false),
+    ]
+    .into_iter()
+    .filter_map(|(pos, marker, exception)| pos.map(|p| (p, marker, exception)))
+    .min_by_key(|(pos, _, _)| *pos)?;
+    // Procedural rules are Round 3.
+    if marker == "#?#" {
+        return None;
+    }
+    let domains_text = &line[..pos];
+    let selector = line[pos + marker.len()..].trim();
+    // Scriptlets (`##+js(...)`) and style-injection rules
+    // (`##selector:style(...)`) are Round 3, not hiding.
+    if selector.starts_with("+js(") || selector.contains(":style(") || selector.is_empty() {
+        return None;
+    }
+    let mut domains = Vec::new();
+    let mut excluded = Vec::new();
+    for entry in domains_text.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (name, negated) = match entry.strip_prefix('~') {
+            Some(rest) => (rest, true),
+            None => (entry, false),
+        };
+        // A domain is `[a-z0-9.-]+` — anything else (a `/`, a
+        // `|`, a `*`, a `?`) means this is not a domain list at
+        // all and the line is not a cosmetic rule.
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        {
+            return None;
+        }
+        if negated {
+            excluded.push(name.to_lowercase());
+        } else {
+            domains.push(name.to_lowercase());
+        }
+    }
+    Some(CosmeticRule {
+        source,
+        domains,
+        excluded,
+        selector: selector.to_string(),
+        exception,
+    })
+}
+
+/// Does this cosmetic rule apply to a document on `host`
+/// (already lowercased)? A negated domain matching the host
+/// vetoes the rule; with no positive domains the rule applies
+/// everywhere the veto does not reach (generic, or
+/// exclusion-only); otherwise one positive domain must match
+/// (the host itself or a subdomain).
+fn cosmetic_rule_applies(rule: &CosmeticRule, host: &str) -> bool {
+    if rule
+        .excluded
+        .iter()
+        .any(|d| host_domain_offset(host, d).is_some())
+    {
+        return false;
+    }
+    if rule.domains.is_empty() {
+        return true;
+    }
+    rule.domains
+        .iter()
+        .any(|d| host_domain_offset(host, d).is_some())
+}
+
 /// Which precedence class a matching rule falls in
 /// (`$important` block > `@@` exception > ordinary block).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,6 +558,12 @@ pub struct Blocker {
     /// against the top-level site disables blocking for the
     /// whole page.
     document_exceptions: Vec<usize>,
+    /// Parsed cosmetic (element-hiding) rules (Round 2, M10
+    /// Rec 9), in load order. Matched per document, not per
+    /// request — see [`Blocker::cosmetic_hide_selectors`].
+    /// Procedural / scriptlet rules are not stored (see
+    /// [`parse_cosmetic`]).
+    cosmetic_rules: Vec<CosmeticRule>,
     /// Fetch metadata per list.
     meta: HashMap<ListSource, ListMeta>,
     /// Regex rules ignored because the [`MAX_REGEX_RULES`] cap
@@ -455,6 +600,7 @@ impl Blocker {
     /// A malformed line is skipped, never fatal.
     pub fn load_list(&mut self, source: ListSource, text: &str) {
         self.rules.retain(|r| r.info.source != source);
+        self.cosmetic_rules.retain(|r| r.source != source);
         // The cap counts regex rules across ALL lists, so start
         // from the ones still compiled after this source's old
         // rules were dropped.
@@ -471,6 +617,9 @@ impl Blocker {
                         regex_count += 1;
                     }
                     self.rules.push(rule);
+                }
+                ParseOutcome::Cosmetic(rule) => {
+                    self.cosmetic_rules.push(rule);
                 }
                 ParseOutcome::RegexCapped => {
                     skipped_here += 1;
@@ -498,6 +647,12 @@ impl Blocker {
     /// Compiled rules from one list.
     pub fn rule_count_for(&self, source: ListSource) -> usize {
         self.rules.iter().filter(|r| r.info.source == source).count()
+    }
+
+    /// Parsed cosmetic (element-hiding) rules currently loaded,
+    /// across all lists (Round 2, M10 Rec 9).
+    pub fn cosmetic_rule_count(&self) -> usize {
+        self.cosmetic_rules.len()
     }
 
     /// True when no list is loaded (or all loaded lists were
@@ -544,6 +699,71 @@ impl Blocker {
                 self.document_exceptions.push(idx);
             }
         }
+    }
+
+    /// True when a `$document` exception matches this page: the
+    /// page is excepted from blocking — network AND cosmetic —
+    /// for its whole lifetime. The same short-circuit the network
+    /// rules use ([`Blocker::is_blocked`]), exposed so the
+    /// cosmetic path can honour it without re-matching requests.
+    pub fn is_document_disabled(&self, document_url: &str) -> bool {
+        let Some(host) = url_host(document_url) else {
+            return false;
+        };
+        self.page_has_document_exception(document_url, &host)
+    }
+
+    /// Hide selectors for one document (Round 2, M10 Rec 9):
+    /// the cosmetic rules that apply to `document_url`'s host,
+    /// as CSS selector strings. The caller parses them with the
+    /// stylesheet's selector parser and matches them against the
+    /// DOM; matched elements are hidden with `display: none` at
+    /// style time, so the space they occupied collapses for free
+    /// (no separate collapse pass).
+    ///
+    /// Order is domain-anchored rules first (in load order),
+    /// generic rules last, deduplicated, and capped at
+    /// [`MAX_COSMETIC_SELECTORS`] — matching every cosmetic rule
+    /// against every node is the Round 2 perf risk, and the cap
+    /// bounds it. A `#@#` exception rule cancels a hide rule
+    /// with the same selector text on the same document. A
+    /// `$document` exception disables cosmetic filtering for the
+    /// page entirely. An unparseable document URL (no host)
+    /// yields no selectors — a blank page has nothing to hide.
+    pub fn cosmetic_hide_selectors(&self, document_url: &str) -> Vec<String> {
+        if self.is_document_disabled(document_url) {
+            return Vec::new();
+        }
+        let Some(host) = url_host(document_url) else {
+            return Vec::new();
+        };
+        let mut anchored: Vec<&str> = Vec::new();
+        let mut generic: Vec<&str> = Vec::new();
+        let mut exceptions: HashSet<&str> = HashSet::new();
+        for rule in &self.cosmetic_rules {
+            if !cosmetic_rule_applies(rule, &host) {
+                continue;
+            }
+            if rule.exception {
+                exceptions.insert(rule.selector.as_str());
+            } else if rule.domains.is_empty() && rule.excluded.is_empty() {
+                generic.push(rule.selector.as_str());
+            } else {
+                anchored.push(rule.selector.as_str());
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for selector in anchored.into_iter().chain(generic) {
+            if exceptions.contains(selector) || !seen.insert(selector) {
+                continue;
+            }
+            out.push(selector.to_string());
+            if out.len() >= MAX_COSMETIC_SELECTORS {
+                break;
+            }
+        }
+        out
     }
 
     /// The matching core: is this request blocked, and by which
@@ -1080,10 +1300,13 @@ fn wildcard_match(tokens: &[Token], text: &[char]) -> bool {
 
 enum ParseOutcome {
     Rule(Rule),
+    /// A cosmetic (element-hiding) rule: parsed, not a network
+    /// rule (Round 2, M10 Rec 9).
+    Cosmetic(CosmeticRule),
     /// A regex rule beyond [`MAX_REGEX_RULES`]: ignored.
     RegexCapped,
-    /// Comment, header, cosmetic rule, blank line, or malformed
-    /// line: ignored.
+    /// Comment, header, procedural / scriptlet cosmetic rule,
+    /// blank line, or malformed line: ignored.
     Skip,
 }
 
@@ -1094,6 +1317,16 @@ fn parse_rule(source: ListSource, line_no: usize, line: &str, regex_count: usize
     let line = line.trim();
     if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
         return ParseOutcome::Skip;
+    }
+    // Cosmetic rules (Round 2, M10 Rec 9) are parsed into
+    // `CosmeticRule`s, not network rules. A line starting with
+    // `@@` is a network exception, never a cosmetic rule — the
+    // intercept runs before the `@@` strip. Procedural (`#?#`),
+    // scriptlet (`##+js`), and `:style(` lines parse to `None`
+    // and fall through to the network path, which skips them
+    // exactly as Round 1 skipped all cosmetics.
+    if !line.starts_with("@@") && let Some(rule) = parse_cosmetic(source, line) {
+        return ParseOutcome::Cosmetic(rule);
     }
     let mut rest = line;
     let mut exception = false;
@@ -1118,8 +1351,11 @@ fn parse_rule(source: ListSource, line_no: usize, line: &str, regex_count: usize
         split_pattern_options(rest)
     };
 
-    // Cosmetic rules (`##`, `#@#`, `#?#` — including `##+js`
-    // scriptlets) are Round 2: parse and ignore.
+    // Cosmetic rules were intercepted above (a parseable `##` /
+    // `#@#` line returned `Cosmetic`); what reaches here is a
+    // procedural / scriptlet / malformed cosmetic line, or a
+    // network pattern that merely contains `##` — all skipped,
+    // exactly as Round 1 skipped them.
     if pattern.contains("##") || pattern.contains("#@#") || pattern.contains("#?#") {
         return ParseOutcome::Skip;
     }
@@ -1963,6 +2199,155 @@ mod tests {
         );
         assert_eq!(b.rule_count(), 1);
         assert!(blocked(&b, "https://tracker.com/x", Destination::Script, PAGE).is_some());
+    }
+
+    // --- cosmetic filtering (Round 2, M10 Rec 9) --------------------
+
+    #[test]
+    fn cosmetic_rules_parse_but_are_not_network_rules() {
+        let b = blocker_with(
+            "##.ad-banner\n\
+             example.com##.sponsored\n\
+             example.com,other.org##.shared\n\
+             example.com##+js(abort-on-property-read, foo)\n\
+             example.com#?#.procedural\n\
+             example.com##.styled:style(display: none)\n\
+             #@#.ad-allowed\n\
+             ||tracker.com^\n",
+        );
+        // Only the network rule counts as a network rule…
+        assert_eq!(b.rule_count(), 1);
+        // …but the hide rules and the exception are stored as
+        // cosmetics: one generic, two domain-anchored, one
+        // exception. Scriptlet, procedural, and `:style(`
+        // lines are Round 3 — parsed and ignored, as before.
+        assert_eq!(b.cosmetic_rule_count(), 4);
+    }
+
+    #[test]
+    fn cosmetic_hide_selectors_are_domain_scoped() {
+        let b = blocker_with(
+            "##.generic-ad\n\
+             example.com##.sponsored\n\
+             other.org##.elsewhere\n\
+             sub.example.com##.sub-only\n",
+        );
+        let on_example = b.cosmetic_hide_selectors("https://example.com/page");
+        // Domain-anchored first, generic last.
+        assert_eq!(on_example, vec![".sponsored", ".generic-ad"]);
+        // Subdomains inherit their parent's rules…
+        let on_sub = b.cosmetic_hide_selectors("https://sub.example.com/page");
+        assert_eq!(on_sub, vec![".sponsored", ".sub-only", ".generic-ad"]);
+        // …but another site's rules never leak in.
+        let on_other = b.cosmetic_hide_selectors("https://other.org/page");
+        assert_eq!(on_other, vec![".elsewhere", ".generic-ad"]);
+    }
+
+    #[test]
+    fn cosmetic_exception_cancels_the_same_selector() {
+        let b = blocker_with(
+            "##.ad-banner\n\
+             example.com##.sponsored\n\
+             example.com#@#.sponsored\n",
+        );
+        // The exception unhides `.sponsored` on example.com…
+        assert_eq!(
+            b.cosmetic_hide_selectors("https://example.com/page"),
+            vec![".ad-banner"]
+        );
+        // …but the same selector stays hidden elsewhere, and
+        // the generic rule is untouched everywhere.
+        assert_eq!(
+            b.cosmetic_hide_selectors("https://other.org/page"),
+            vec![".ad-banner"]
+        );
+    }
+
+    #[test]
+    fn cosmetic_negated_domain_vetoes_the_rule() {
+        let b = blocker_with(
+            "example.com,~sub.example.com##.ad\n\
+             ~example.com##.everywhere-but\n\
+             ##.generic\n",
+        );
+        assert_eq!(
+            b.cosmetic_hide_selectors("https://example.com/page"),
+            vec![".ad", ".generic"]
+        );
+        // The negated subdomain vetoes the first rule…
+        assert_eq!(
+            b.cosmetic_hide_selectors("https://sub.example.com/page"),
+            vec![".generic"]
+        );
+        // …and the exclusion-only rule applies everywhere else.
+        assert_eq!(
+            b.cosmetic_hide_selectors("https://other.org/page"),
+            vec![".everywhere-but", ".generic"]
+        );
+    }
+
+    #[test]
+    fn cosmetic_document_exception_disables_hiding() {
+        let b = blocker_with(
+            "##.ad-banner\n\
+             ||tracker.com^\n\
+             @@||news.example.com^$document\n",
+        );
+        assert!(b
+            .cosmetic_hide_selectors("https://news.example.com/article")
+            .is_empty());
+        assert_eq!(
+            b.cosmetic_hide_selectors("https://other.org/article"),
+            vec![".ad-banner"]
+        );
+        assert!(b.is_document_disabled("https://news.example.com/article"));
+        assert!(!b.is_document_disabled("https://other.org/article"));
+    }
+
+    #[test]
+    fn cosmetic_selectors_dedupe_and_cap() {
+        let mut text = String::new();
+        // The same selector from two lists must appear once.
+        text.push_str("##.dup\n##.dup\n");
+        for i in 0..(MAX_COSMETIC_SELECTORS + 10) {
+            text.push_str(&format!("##.tail{i:04}\n"));
+        }
+        let b = blocker_with(&text);
+        let selectors = b.cosmetic_hide_selectors("https://example.com/page");
+        assert_eq!(selectors.len(), MAX_COSMETIC_SELECTORS);
+        assert_eq!(selectors[0], ".dup");
+        // The cap cuts the tail, not the head.
+        assert!(selectors.contains(&format!(".tail{:04}", MAX_COSMETIC_SELECTORS - 2)));
+        assert!(!selectors.contains(&format!(".tail{:04}", MAX_COSMETIC_SELECTORS)));
+    }
+
+    #[test]
+    fn cosmetic_double_hash_in_a_network_pattern_is_not_a_rule() {
+        // A `##` inside a network pattern (a URL fragment) is
+        // not a cosmetic rule — it stays ignored, as Round 1
+        // ignored it, instead of hiding every `<section>`.
+        let b = blocker_with("||example.com/page##section\n");
+        assert_eq!(b.rule_count(), 0);
+        assert_eq!(b.cosmetic_rule_count(), 0);
+        assert!(b
+            .cosmetic_hide_selectors("https://example.com/page")
+            .is_empty());
+    }
+
+    #[test]
+    fn cosmetic_load_list_replaces_only_that_source() {
+        let mut b = Blocker::new();
+        b.load_list(ListSource::EasyList, "##.a\n");
+        b.load_list(ListSource::EasyPrivacy, "##.b\n");
+        assert_eq!(b.cosmetic_rule_count(), 2);
+        b.load_list(ListSource::EasyList, "##.c\n");
+        assert_eq!(b.cosmetic_rule_count(), 2);
+        // Load order survives the replace: `.b` (EasyPrivacy,
+        // kept) precedes `.c` (EasyList, reloaded).
+        assert_eq!(
+            b.cosmetic_hide_selectors("https://example.com/page"),
+            vec![".b", ".c"]
+        );
     }
 
     #[test]
