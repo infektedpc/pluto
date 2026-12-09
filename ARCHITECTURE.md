@@ -1021,7 +1021,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.14 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.15 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2004,7 +2004,18 @@ privacy controls, and extensibility.
   the header tab strip hides while the canvas is open, and
   an empty canvas state; nodes, drag, and groups land in
   later rounds; no thumbnails — no render-to-texture path
-  exists yet).
+  exists yet), parallel parser-blocking scripts (Record 147,
+  perf Fix 1, inserted at Joel's request — not part of the
+  M10 research order: a parser-blocking script fetch is
+  bounded by a 2 s grace (`SCRIPT_FETCH_GRACE`) instead of
+  the scheduler's 20 s, so a stalled script is skipped and
+  the parse resumes; async/defer scripts never stall the
+  feed on their fetch and are drained at the end of the
+  parse; module import graphs are fetched one depth level at
+  a time concurrently (`join_all` per level). Execution order
+  is unchanged — parallel fetch, ordered execution; a module
+  entry whose preload fetch landed first still gets its
+  import graph walked).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:
