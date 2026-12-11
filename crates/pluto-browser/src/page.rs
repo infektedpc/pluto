@@ -70,9 +70,13 @@
 //!   loader; dedup is the Stage 5 scheduler's job (same
 //!   URL + destination + credentials + top-level site coalesce), so
 //!   scanner and parser fetches never double-download. Scanning the
-//!   whole body post-fetch is the M2 simplification: true network
-//!   streaming (`fetch_stream` -> feed chunks as they arrive) is the
-//!   follow-up.
+//!   whole body post-fetch was the M2 simplification; Record 150
+//!   landed the follow-up — true network streaming: the document
+//!   fetch is an event stream (`FetchSource::fetch_stream`), chunks
+//!   feed the parser as they arrive, the preload scan runs once
+//!   over the first 64 KiB, and a snapshot of the document-so-far
+//!   commits for first paint when `<body>` is created, so a page
+//!   paints before its body finishes arriving.
 //!
 //! Stylesheet arrival is a full restyle (M2 rule): the merged sheet
 //! is rebuilt from the document's style sources in document order —
@@ -83,7 +87,7 @@
 //! resolve against.
 
 use crate::images::ImageRequest;
-use pluto_css::{MediaCondition, Stylesheet};
+use crate::renderer::LoadOutcome;use pluto_css::{MediaCondition, Stylesheet};
 use pluto_html::DomEvent;
 use pluto_html::{
     Dom, NodeId, Parser, resolve_url, scan_hints, scan_with_viewport,
@@ -91,7 +95,7 @@ use pluto_html::{
 use pluto_html::{Destination as HtmlDestination, Priority as HtmlPriority};
 use pluto_ipc::{
     CredentialsMode, Destination, Origin, Priority, RendererToBrowser, RequestMode,
-    ResourceRequest, origin_of,
+    ResourceEvent, ResourceRequest, origin_of,
 };
 use pluto_js::ModuleSources;
 use pluto_layout::{ElementState, LayoutTree, Theme};
@@ -127,6 +131,12 @@ pub struct LoadSinks {
     /// so the shell can extend the broker's policy container in
     /// broker mode. `None` in tests / loads with no shell.
     pub events: Option<tokio::sync::mpsc::Sender<RendererToBrowser>>,
+    /// Record 150: the tab thread's outcome sender for first-paint
+    /// partial documents — the load sends a snapshot of the document
+    /// as parsed so far when `<body>` is first created, so the tab
+    /// paints before the body finishes arriving. `None` in tests /
+    /// loads with no shell (the load just never sends one).
+    pub partial_tx: Option<tokio::sync::mpsc::UnboundedSender<LoadOutcome>>,
 }
 
 impl LoadSinks {
@@ -189,6 +199,40 @@ pub const MAX_MODULE_IMPORT_DEPTH: usize = 16;
 /// document is typically ~14 KiB (TCP initcwnd); 4 KiB feeds exercise
 /// the chunked path without drowning the event loop.
 pub const FEED_CHUNK_BYTES: usize = 4096;
+
+/// Record 150: total document-fetch budget from the moment the fetch
+/// is requested — not when the scheduler dequeues it. The broker's
+/// 30 s Document total (`pluto_net::total_timeout`) only starts at
+/// dequeue, so a fetch starved behind the per-origin cap of 6 waited
+/// forever with no timeout at all: the status line spun on
+/// "Loading… N bytes" and nothing ever painted. The loader-side
+/// deadline covers queue wait too; when it fires with bytes already
+/// in hand the load finishes with the partial body instead of
+/// erroring, and with no bytes at all it fails visibly (naming the
+/// queue) instead of spinning forever.
+pub const DOCUMENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Record 150: a body stream that delivers no event for this long
+/// after the first event is stalled — finish with the bytes that
+/// arrived instead of waiting for a `Done` that never comes. The
+/// case that motivated it: good.com returned all 174,313 bytes and
+/// the stream simply never ended, so the old code sat on a blank
+/// white page forever ("Loading... 174313 bytes"). 10 s, matching
+/// the net layer's time-to-first-byte bound. Before any event
+/// arrives only the request timeout applies (the fetch may still be
+/// queued, or the server still answering).
+pub const DOCUMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Record 150: bytes of body to accumulate before the preload scan
+/// fires once (the old code scanned the whole body after the fetch;
+/// the stream feeds the parser as chunks arrive, so the scan runs
+/// over the first 64 KiB instead — head + early body, where the
+/// preloads live — and the parser's own discoveries cover the rest).
+pub const PRELOAD_SCAN_BYTES: usize = 65536;
+
+/// Record 150: bytes of body prefix the render/download sniff
+/// decision reads (was a `1445` literal at the decision site).
+pub const DOWNLOAD_DECISION_PREFIX: usize = 1445;
 
 /// A parsed page: the DOM plus its merged author stylesheet, the base
 /// URL relative URLs resolve against, and the scripts the parse held
@@ -811,7 +855,7 @@ pub async fn load_page_cancellable_with_hooks(
     url: String,
     cancel: CancellationToken,
     mut hooks: Option<Box<dyn ScriptHooks + '_>>,
-    sinks: LoadSinks,
+    mut sinks: LoadSinks,
     tab_id: u64,
     epoch: u64,
     viewport: (f32, f32),
@@ -880,190 +924,392 @@ pub async fn load_page_cancellable_with_hooks(
             .push(("Content-Type".to_string(), post.content_type));
     }
     eprintln!("[pluto] fetching {url}");
+    // Record 150: the document streams now — chunks feed the parser
+    // as they arrive instead of buffering the whole body first (the
+    // old code awaited the full `fetch_with_progress` response, so
+    // nothing parsed — and nothing painted — until the last byte
+    // landed, and a stream that never ended sat on a blank white
+    // page forever: good.com, "Loading... 174313 bytes"). Two
+    // bounds ride the stream: the request timeout starts when the
+    // fetch is requested (the broker's 30 s Document total only
+    // starts at dequeue, so queue wait behind the per-origin cap
+    // was unbounded), and the idle timeout ends a stalled body
+    // with the bytes that arrived.
+    let requested_at = tokio::time::Instant::now();
+    let total_deadline = requested_at + DOCUMENT_REQUEST_TIMEOUT;
+    let (mut stream, stream_cancel) = fetch.fetch_stream(request, cancel.clone()).await;
     // Stage 11 Rec 9: the document fetch streams its progress
     // (bytes vs Content-Length) to the shell's progress bar via
     // the sink; without a sink the callback is a no-op.
     let progress_tx = sinks.progress.clone();
-    let mut response = match fetch
-        .fetch_with_progress(request, cancel.clone(), move |received, total| {
-            if let Some(tx) = &progress_tx {
-                let _ = tx.send((received, total));
-            }
-        })
-        .await
-    {
-        Ok(response) => response,
-        Err(e) => {
-            eprintln!("[pluto] fetch failed: {e}");
-            return Err(e.to_string());
+    // Stream state. `prefix` buffers bytes until the
+    // render/download decision can run (1445 bytes or stream end);
+    // `scanned` accumulates bytes for the one preload scan (64 KiB);
+    // once parsing starts, chunks feed the parser directly and
+    // neither buffer grows.
+    let mut headers: Option<http::HeaderMap> = None;
+    let mut csp: Option<PolicySet> = None;
+    let mut final_url = String::new();
+    let mut total: Option<u64> = None;
+    let mut received: u64 = 0;
+    let mut fed_chunks: usize = 0;
+    let mut got_headers = false;
+    let mut got_any_event = false;
+    let mut last_event_at = requested_at;
+    let mut ended = false;
+    let mut stalled = false;
+    let mut decided = false;
+    let mut is_download = false;
+    let mut download_prompt: Option<crate::downloads::DownloadPrompt> = None;
+    let mut download_body: Vec<u8> = Vec::new();
+    let mut prefix: Vec<u8> = Vec::new();
+    let mut scanned: Vec<u8> = Vec::new();
+    let mut scan_done = false;
+    let mut load: Option<StreamingLoad<'_>> = None;
+    let mut partial_generation: Option<u32> = None;
+    // The stream loop: headers, then chunks, then Done — or a stall.
+    // Everything the old code did after the whole-body fetch now
+    // happens here, as events arrive: the CSP is built from the
+    // headers (before the first chunk is fed), the render/download
+    // decision runs once 1445 bytes are buffered (or the stream
+    // ends), the preload scan fires once over the first 64 KiB, and
+    // the parser is fed chunk by chunk. A first-paint snapshot
+    // goes out when `<body>` is created.
+    'stream: loop {
+        if ended {
+            break 'stream;
         }
-    };
-    let final_url = response.final_url.to_string();
-    eprintln!(
-        "[pluto] fetched {} ({} bytes), parsing",
-        final_url,
-        response.body.len()
-    );
-    // Stage 15 (M7 Phase 1, Rec 11): the document's CSP, built
-    // from its response headers (same extraction as the fetch-side
-    // gate in `pluto-net`). It is stashed on the shared host
-    // BEFORE the first chunk is fed — so a parser-blocking inline
-    // script is gated under the CURRENT document's policies — and
-    // carried into the streaming load for the inline-`<style>`
-    // gate at `finish_document`. Replaced unconditionally: a
-    // document with no CSP headers clears the previous
-    // document's policies. This is the execution-time source of
-    // truth in both fetch modes (in Broker mode the worker-side
-    // loader never sees the document response).
-    let csp = {
-        let enforce: Vec<&str> = response
-            .headers
-            .get_all("content-security-policy")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
-        let report_only: Vec<&str> = response
-            .headers
-            .get_all("content-security-policy-report-only")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
-        PolicySet::from_headers(&enforce, &report_only)
-    };
-    if let Some(hooks) = hooks.as_mut() {
-        hooks.set_document_csp(csp.clone());
-    }
-    // Stage 9 Rec 13 (downloads): decide render-vs-download
-    // BEFORE parsing — a response that says "download" must
-    // never render as a page (an attachment served as text/html
-    // must not execute). The mixed-download block runs first
-    // (the net layer already refused attachment-disposition
-    // mixed downloads; this also catches an octet-stream
-    // download served over http from a secure context).
-    // Record 138 (M10 Rec 4): a download is a `PageLoad`
-    // outcome, not an error — the worker routes the prompt +
-    // body to the shell's download manager, which prompts first
-    // (prompt always, no silent auto-save) and only then
-    // streams the body through `DownloadSink`. The bytes are
-    // never parsed and nothing is written here.
-    {
-        use crate::downloads::{DownloadDecision, decide_with_sniff, is_mixed_download_blocked};
-        let disposition = response
-            .headers
-            .get("content-disposition")
-            .and_then(|v| v.to_str().ok());
-        let content_type = response
-            .headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok());
-        let nosniff = response
-            .headers
-            .get("x-content-type-options")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("nosniff"));
-        // The previous document is the secure context a mixed
-        // download is judged against; a typed first navigation
-        // has none, so the mixed check passes through to `decide`.
-        // Stage 13 Rec 11: the referrer arrives as a parameter
-        // — in broker mode the loader-side referrer context lives
-        // in the broker, not in this process.
-        let page_origin = referrer_url.to_string();
-        if is_mixed_download_blocked(&page_origin, &final_url, disposition) {
-            return Err(format!("mixed download blocked: {final_url}"));
-        }
-        let prefix_len = response.body.len().min(1445);
-        match decide_with_sniff(
-            disposition,
-            content_type,
-            &final_url,
-            // `<a download>` forces download, but navigations
-            // carry no download attribute (the IPC shape has no
-            // such flag — threading it is a follow-up).
-            false,
-            &response.body[..prefix_len],
-            nosniff,
-        ) {
-            DownloadDecision::RenderInline => {}
-            DownloadDecision::BlockMixed => {
-                return Err(format!("mixed download blocked: {final_url}"));
+        // The next deadline: the request timeout always applies; the
+        // idle timeout only once an event has arrived (before that,
+        // the fetch may still be queued or the server still
+        // answering — the broker's own TTFB bound covers that leg).
+        let deadline = if got_any_event {
+            std::cmp::min(total_deadline, last_event_at + DOCUMENT_IDLE_TIMEOUT)
+        } else {
+            total_deadline
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                stream_cancel.cancel().await;
+                return Err("navigation cancelled".to_string());
             }
-            DownloadDecision::Download(mut prompt) => {
-                // The decision inputs carry no length; the
-                // prompt's `size` is filled here from the
-                // response headers (see `DownloadPrompt`).
-                let content_length = response
-                    .headers
-                    .get("content-length")
+            _ = tokio::time::sleep_until(deadline) => {
+                if tokio::time::Instant::now() >= total_deadline {
+                    if received > 0 {
+                        eprintln!("[pluto] document fetch hit the 30 s request timeout with {received} bytes in hand; finishing with the partial body");
+                        stalled = true;
+                        ended = true;
+                        stream_cancel.cancel().await;
+                    } else {
+                        return Err(format!(
+                            "document fetch timed out after 30 s with no response (still queued behind the per-origin cap, or the server never answered): {url}"
+                        ));
+                    }
+                } else if received > 0 {
+                    // Idle: no event for 10 s mid-body.
+                    eprintln!("[pluto] document stream stalled after {received} bytes (no event for 10 s); finishing with the partial body");
+                    stalled = true;
+                    ended = true;
+                    stream_cancel.cancel().await;
+                } else {
+                    return Err(format!(
+                        "document stream stalled: headers arrived but no body bytes followed within 10 s: {url}"
+                    ));
+                }
+            }
+            event = stream.recv() => {
+                let Some(event) = event else {
+                    // The stream ended without a terminal event
+                    // (the broker died or the forward broke): the
+                    // old code errored here, and so does the new
+                    // one — a partial body from a dead broker
+                    // would paint over a fetch path that is gone.
+                    return Err("broker stream ended".to_string());
+                };
+                got_any_event = true;
+                last_event_at = tokio::time::Instant::now();
+                match event {
+                    ResourceEvent::ResponseHeaders { url: u, headers: h, content_length, .. } => {
+                        let mut map = http::HeaderMap::new();
+                        for (name, value) in h {
+                            if let (Ok(n), Ok(v)) = (
+                                http::header::HeaderName::from_bytes(name.as_bytes()),
+                                http::header::HeaderValue::from_str(&value),
+                            ) {
+                                map.append(n, v);
+                            }
+                        }
+                        // Stage 15 (M7 Phase 1, Rec 11): the
+                        // document's CSP, built from its response
+                        // headers (same extraction as the fetch-side
+                        // gate in `pluto-net`). It is stashed on
+                        // the shared host BEFORE the first chunk is
+                        // fed — so a parser-blocking inline script
+                        // is gated under the CURRENT document's
+                        // policies — and carried into the streaming
+                        // load for the inline-`<style>` gate at
+                        // `finish_document`. Replaced
+                        // unconditionally: a document with no CSP
+                        // headers clears the previous document's
+                        // policies. This is the execution-time
+                        // source of truth in both fetch modes (in
+                        // Broker mode the worker-side loader never
+                        // sees the document response).
+                        let enforce: Vec<&str> = map
+                            .get_all("content-security-policy")
+                            .iter()
+                            .filter_map(|v| v.to_str().ok())
+                            .collect();
+                        let report_only: Vec<&str> = map
+                            .get_all("content-security-policy-report-only")
+                            .iter()
+                            .filter_map(|v| v.to_str().ok())
+                            .collect();
+                        csp = Some(PolicySet::from_headers(&enforce, &report_only));
+                        final_url = u;
+                        total = content_length;
+                        headers = Some(map);
+                        got_headers = true;
+                        if let Some(tx) = &progress_tx {
+                            let _ = tx.send((0, total));
+                        }
+                    }
+                    ResourceEvent::BodyChunk { bytes, .. } => {
+                        if !got_headers {
+                            return Err("document stream delivered a body chunk before headers".to_string());
+                        }
+                        received += bytes.len() as u64;
+                        if let Some(tx) = &progress_tx {
+                            let _ = tx.send((received, total));
+                        }
+                        if is_download {
+                            download_body.extend_from_slice(&bytes);
+                        } else if let Some(load) = load.as_mut() {
+                            if !scan_done {
+                                scanned.extend_from_slice(&bytes);
+                            }
+                            load.drive(&bytes).await?;
+                            fed_chunks += 1;
+                        } else {
+                            prefix.extend_from_slice(&bytes);
+                            if !scan_done {
+                                scanned.extend_from_slice(&bytes);
+                            }
+                        }
+                    }
+                    ResourceEvent::Done { .. } => {
+                        ended = true;
+                    }
+                    ResourceEvent::Error { code, reason, .. } => {
+                        eprintln!("[pluto] fetch failed: {code}: {reason}");
+                        return Err(format!("{code}: {reason}"));
+                    }
+                    ResourceEvent::Cancelled { .. } => {
+                        return Err("navigation cancelled".to_string());
+                    }
+                }
+            }
+        }
+        // Stage 9 Rec 13 (downloads): decide render-vs-download
+        // BEFORE parsing — a response that says "download" must
+        // never render as a page (an attachment served as text/html
+        // must not execute). The mixed-download block runs first
+        // (the net layer already refused attachment-disposition
+        // mixed downloads; this also catches an octet-stream
+        // download served over http from a secure context).
+        // Record 138 (M10 Rec 4): a download is a `PageLoad`
+        // outcome, not an error — the worker routes the prompt +
+        // body to the shell's download manager, which prompts first
+        // (prompt always, no silent auto-save) and only then
+        // streams the body through `DownloadSink`. The bytes are
+        // never parsed and nothing is written here. Record 150:
+        // the decision runs once 1445 bytes are buffered (or the
+        // stream ends), not after the whole body — the bytes after
+        // the decision keep arriving into the download body (or
+        // the parser) as they land.
+        if !decided && (prefix.len() >= DOWNLOAD_DECISION_PREFIX || ended) {
+            let Some(headers) = headers.as_ref() else {
+                return Err("document fetch ended without response headers".to_string());
+            };
+            decided = true;
+            {
+                use crate::downloads::{DownloadDecision, decide_with_sniff, is_mixed_download_blocked};
+                let disposition = headers
+                    .get("content-disposition")
+                    .and_then(|v| v.to_str().ok());
+                let content_type = headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok());
+                let nosniff = headers
+                    .get("x-content-type-options")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok());
-                prompt.size = content_length;
-                return Ok(PageLoad::Download {
-                    prompt,
-                    body: std::mem::take(&mut response.body),
-                    final_url,
+                    .is_some_and(|v| v.eq_ignore_ascii_case("nosniff"));
+                // The previous document is the secure context a mixed
+                // download is judged against; a typed first navigation
+                // has none, so the mixed check passes through to `decide`.
+                // Stage 13 Rec 11: the referrer arrives as a parameter
+                // — in broker mode the loader-side referrer context lives
+                // in the broker, not in this process.
+                let page_origin = referrer_url.to_string();
+                if is_mixed_download_blocked(&page_origin, &final_url, disposition) {
+                    return Err(format!("mixed download blocked: {final_url}"));
+                }
+                let prefix_len = prefix.len().min(DOWNLOAD_DECISION_PREFIX);
+                match decide_with_sniff(
+                    disposition,
+                    content_type,
+                    &final_url,
+                    // `<a download>` forces download, but navigations
+                    // carry no download attribute (the IPC shape has no
+                    // such flag — threading it is a follow-up).
+                    false,
+                    &prefix[..prefix_len],
+                    nosniff,
+                ) {
+                    DownloadDecision::RenderInline => {
+                        // Wave 2b: the parser lives in an `Rc<RefCell>` so the script
+                        // runner (via the host) can reach its `DocumentWriter` while
+                        // the load drives it.
+                        let parser = std::rc::Rc::new(std::cell::RefCell::new(
+                            Parser::with_document_url(&final_url),
+                        ));
+                        // Stage 11 Rec 10: the parser selects srcset / <picture>
+                        // candidates against the real viewport, so its viewport must
+                        // be the tab's, not the scanner default. DPR is 1.0: the
+                        // worker has no HiDPI plumbing yet (the shell's scale factor
+                        // never reaches it) — a follow-up threads it through.
+                        parser.borrow_mut().set_viewport(viewport.0, 1.0);
+                        // The runner attaches the host to this parser's shared `Dom`
+                        // before the first chunk is fed (see `parser_created`), and
+                        // the document's CSP is stashed on it before the first
+                        // chunk is fed too (see the headers arm above).
+                        let csp = csp.take().unwrap_or_default();
+                        if let Some(h) = hooks.as_mut() {
+                            h.set_document_csp(csp.clone());
+                            h.parser_created(&parser);
+                        }
+                        let mut new_load = StreamingLoad::new(
+                            fetch.clone(),
+                            cancel.clone(),
+                            final_url.clone(),
+                            parser,
+                            hooks.take(),
+                            std::mem::take(&mut sinks),
+                            tab_id,
+                            epoch,
+                            csp,
+                        );
+                        // Feed the buffered prefix in 4 KiB chunks,
+                        // like the old whole-body feed.
+                        let buffered = std::mem::take(&mut prefix);
+                        for chunk in buffered.chunks(FEED_CHUNK_BYTES) {
+                            if cancel.is_cancelled() {
+                                return Err("navigation cancelled".to_string());
+                            }
+                            new_load.drive(chunk).await?;
+                            fed_chunks += 1;
+                        }
+                        load = Some(new_load);
+                    }
+                    DownloadDecision::BlockMixed => {
+                        return Err(format!("mixed download blocked: {final_url}"));
+                    }
+                    DownloadDecision::Download(mut prompt) => {
+                        // The decision inputs carry no length; the
+                        // prompt's `size` is filled here from the
+                        // response headers (see `DownloadPrompt`).
+                        let content_length = headers
+                            .get("content-length")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.parse::<u64>().ok());
+                        prompt.size = content_length;
+                        is_download = true;
+                        download_prompt = Some(prompt);
+                        download_body = std::mem::take(&mut prefix);
+                    }
+                }
+            }
+        }
+        // Record 150: first paint — once `<body>` is created the
+        // document-so-far snapshots to the tab thread, which lays it
+        // out and paints it while the body keeps streaming. The
+        // snapshot fires once per parser generation (an encoding
+        // restart bumps the generation, so a restarted parse paints
+        // again from its new body). The partial carries no history,
+        // no DidCommit, no favicon/fonts — the final Loaded outcome
+        // still does all of that. Gated on `!ended`: a partial is
+        // only worth sending while the body is still streaming.
+        // Once the stream has ended the final Loaded is imminent,
+        // and a display list submitted before DidCommit would
+        // break the navigation event order the tab thread (and
+        // its tests) rely on — DidCommit first, then the display
+        // list. A page that arrives whole therefore paints exactly
+        // as before; only a page still in flight paints early.
+        if let Some(load) = load.as_mut()
+            && !ended
+            && load.body_created()
+            && partial_generation != Some(load.parser_generation())
+        {
+            let snapshot = load.snapshot_document();
+            let generation = load.parser_generation();
+            if let Some(tx) = &load.sinks.partial_tx {
+                let _ = tx.send(LoadOutcome::Partial {
+                    epoch,
+                    document: Box::new(snapshot),
                 });
             }
+            partial_generation = Some(generation);
+        }
+        // Preload scan (R4): run ONCE over the first 64 KiB and
+        // fire off fetches for what it finds. The scheduler dedups
+        // these against the parser-driven fetches. The old code
+        // scanned the whole body post-fetch; Record 150 scans the
+        // first 64 KiB as they arrive (a subresource past 64 KiB
+        // is still found by the parser's own discovery while the
+        // body streams).
+        if !scan_done
+            && !is_download
+            && (scanned.len() >= PRELOAD_SCAN_BYTES || ended)
+            && let Some(load) = load.as_ref()
+        {
+            fire_preloads(
+                fetch,
+                &scanned,
+                &final_url,
+                cancel.clone(),
+                &load.sinks,
+                tab_id,
+                epoch,
+                viewport,
+            );
+            // Stage 11 Rec 6: warm the connection hints the scanner
+            // recorded (`<link rel="preconnect">` / `dns-prefetch`) on a
+            // detached task — the parse must not wait on a TLS handshake.
+            fire_connection_hints(fetch, &scanned, &final_url);
+            scan_done = true;
+            scanned.clear();
         }
     }
-    // Preload scan (R4): run over the whole fetched body before
-    // parsing and fire off fetches for what it finds. The scheduler
-    // dedups these against the parser-driven fetches below. True
-    // network streaming (feed chunks as they arrive) is the
-    // follow-up — see the module docs.
-    fire_preloads(
-        fetch,
-        &response.body,
-        &final_url,
-        cancel.clone(),
-        &sinks,
-        tab_id,
-        epoch,
-        viewport,
-    );
-    // Stage 11 Rec 6: warm the connection hints the scanner
-    // recorded (`<link rel="preconnect">` / `dns-prefetch`) on a
-    // detached task — the parse must not wait on a TLS handshake.
-    fire_connection_hints(fetch, &response.body, &final_url);
-    // Wave 2b: the parser lives in an `Rc<RefCell>` so the script
-    // runner (via the host) can reach its `DocumentWriter` while
-    // the load drives it.
-    let parser = std::rc::Rc::new(std::cell::RefCell::new(Parser::with_document_url(
-        &final_url,
-    )));
-    // Stage 11 Rec 10: the parser selects srcset / <picture>
-    // candidates against the real viewport, so its viewport must
-    // be the tab's, not the scanner default. DPR is 1.0: the
-    // worker has no HiDPI plumbing yet (the shell's scale factor
-    // never reaches it) — a follow-up threads it through.
-    parser.borrow_mut().set_viewport(viewport.0, 1.0);
-    // The runner attaches the host to this parser's shared `Dom`
-    // before the first chunk is fed (see `parser_created`).
-    if let Some(hooks) = hooks.as_mut() {
-        hooks.parser_created(&parser);
-    }
-    let mut load = StreamingLoad::new(
-        fetch.clone(),
-        cancel.clone(),
-        final_url.clone(),
-        parser,
-        hooks,
-        sinks,
-        tab_id,
-        epoch,
-        csp,
-    );
-    let mut fed_chunks = 0usize;
-    for chunk in response.body.chunks(FEED_CHUNK_BYTES) {
-        if cancel.is_cancelled() {
-            return Err("navigation cancelled".to_string());
-        }
-        load.drive(chunk).await?;
-        fed_chunks += 1;
-    }
-    eprintln!("[pluto-worker] parse fed url={} chunks={} bytes={}", final_url, fed_chunks, response.body.len());
     if cancel.is_cancelled() {
         return Err("navigation cancelled".to_string());
     }
+    if is_download {
+        // Record 138 (M10 Rec 4): a download is a `PageLoad`
+        // outcome, not an error — the worker routes the prompt +
+        // body to the shell's download manager, which prompts first
+        // (prompt always, no silent auto-save) and only then
+        // streams the body through `DownloadSink`. The bytes are
+        // never parsed and nothing is written here.
+        return Ok(PageLoad::Download {
+            prompt: download_prompt.expect("download prompt set with the decision"),
+            body: download_body,
+            final_url,
+        });
+    }
+    let Some(mut load) = load else {
+        return Err("document load ended with no parse started".to_string());
+    };
+    eprintln!("[pluto-worker] parse fed url={} chunks={} bytes={} stalled={}", final_url, fed_chunks, received, stalled);
     // Fix 1 (perf, record 147): async / defer scripts parked
     // during the feed (their fetch had not landed when found)
     // get their end-of-parse drain here — before the defer
@@ -1288,6 +1534,14 @@ struct StreamingLoad<'h> {
     restarted: bool,
     /// Whether the unsupported-encoding note has been logged once.
     encoding_logged: bool,
+    /// Record 150: `<body>` has been created by the parse so far —
+    /// the first-paint trigger (the head is parsed by then, so a
+    /// snapshot has a title and stylesheets to paint with).
+    body_created: bool,
+    /// Record 150: parse generation, bumped on the one encoding
+    /// restart — a snapshot taken before the restart is in the
+    /// wrong encoding, so the load re-snapshots after one.
+    parser_generation: u32,
 }
 
 impl<'h> StreamingLoad<'h> {
@@ -1323,6 +1577,8 @@ impl<'h> StreamingLoad<'h> {
             blocking_deadline: tokio::time::Instant::now() + RENDER_BLOCKING_TIMEOUT,
             restarted: false,
             encoding_logged: false,
+            body_created: false,
+            parser_generation: 0,
         }
     }
 
@@ -1331,6 +1587,37 @@ impl<'h> StreamingLoad<'h> {
     /// from the finished document).
     fn take_hooks(&mut self) -> Option<Box<dyn ScriptHooks + 'h>> {
         self.hooks.take()
+    }
+
+    /// Whether `<body>` has been created by the parse so far
+    /// (Record 150: the first-paint trigger).
+    fn body_created(&self) -> bool {
+        self.body_created
+    }
+
+    /// Parse generation, bumped on the one encoding restart
+    /// (Record 150: the load re-snapshots after one).
+    fn parser_generation(&self) -> u32 {
+        self.parser_generation
+    }
+
+    /// Record 150: a first-paint snapshot of the document as parsed
+    /// so far — the live DOM cloned out of the parser, merged with
+    /// the sheets fetched so far. The load keeps parsing afterwards;
+    /// the snapshot is a transient paint, replaced by the finished
+    /// document at commit. Deferred/async/held scripts are empty
+    /// here (scripts execute at the final parse, not at first
+    /// paint), and no sheet is pending (a sheet still in flight
+    /// simply is not in the snapshot — the final commit restyles
+    /// with it, or the late-sheet path does).
+    fn snapshot_document(&self) -> Document {
+        let dom = self.parser.borrow().shared_dom();
+        let dom = dom.lock().unwrap().clone();
+        let origin = Origin::from_url(&self.base_url);
+        let sources = collect_style_sources(&dom, Some((&self.csp, &origin)));
+        let effective_base_url = pluto_html::effective_base_url(&dom, &self.base_url);
+        let sheet = merge_sources(&sources, &self.sheet_cache, &effective_base_url);
+        Document::from_parts(dom, sheet, &self.base_url)
     }
 
     /// Feed one chunk and handle every event it surfaces, resuming
@@ -1571,6 +1858,12 @@ impl<'h> StreamingLoad<'h> {
                             let prefix = self.parser.borrow().buffered_prefix().to_vec();
                             *self.parser.borrow_mut() =
                                 Parser::with_document_url(&self.base_url);
+                            // Record 150: the new parser re-feeds
+                            // the prefix, so `<body>` is created
+                            // again — the first-paint snapshot
+                            // goes out for the new generation.
+                            self.body_created = false;
+                            self.parser_generation += 1;
                             if let Some(hooks) = self.hooks.as_mut() {
                                 hooks.parser_restarted(&self.parser);
                             }
@@ -1621,6 +1914,12 @@ impl<'h> StreamingLoad<'h> {
                                     }
                                 }
                             }
+                        }
+                        DomEvent::ElementCreated { tag, .. } if tag == "body" => {
+                            // Record 150: the head is parsed by
+                            // now — the load snapshots the
+                            // document-so-far for first paint.
+                            self.body_created = true;
                         }
                         _ => {}
                     }
@@ -3330,6 +3629,277 @@ mod tests {
         ));
     }
 
+    /// Record 150: the document-so-far, as plain text — the
+    /// partial snapshot and the final document both carry it.
+    fn doc_text(doc: &Document) -> String {
+        let dom = doc.dom();
+        dom.root().map(|r| dom.descendant_text(r)).unwrap_or_default()
+    }
+
+    /// Record 150: a server that dribbles the body in two chunks
+    /// with a real delay between them — the good.com shape (bytes
+    /// arriving, page not finished). The first chunk carries the
+    /// head + the start of the body and is deliberately larger
+    /// than the 1445-byte render/download decision prefix, so the
+    /// decision — and the first-paint snapshot — fire on it, while
+    /// the second chunk is still to come.
+    async fn serve_dribbled(listener: TcpListener) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(_) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let first = format!(
+                    "<html><head><title>slow</title></head><body><p>first{}",
+                    " filler".repeat(300)
+                );
+                let rest = " second</p></body></html>";
+                let total = first.len() + rest.len();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n{first}"
+                );
+                if stream.write_all(response.as_bytes()).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = stream.write_all(rest.as_bytes()).await;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn record150_partial_arrives_before_the_body_finishes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_dribbled(listener));
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let loader = ResourceLoader::new();
+        let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
+        let (partial_tx, mut partial_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sinks = LoadSinks {
+            partial_tx: Some(partial_tx),
+            ..LoadSinks::default()
+        };
+        let load = load_page_cancellable_with_hooks(
+            &fetch,
+            url,
+            CancellationToken::new(),
+            None,
+            sinks,
+            0,
+            0,
+            DEFAULT_VIEWPORT,
+            None,
+            "",
+            false,
+        );
+        tokio::pin!(load);
+        // The partial must arrive while the body is still
+        // streaming — if the load finished first, first paint
+        // waited for the last byte, which is the bug.
+        let partial = tokio::select! {
+            p = partial_rx.recv() => p.expect("channel stays open until the load ends"),
+            outcome = &mut load => {
+                let _ = outcome;
+                panic!("load finished before any partial arrived")
+            }
+        };
+        let LoadOutcome::Partial { document, .. } = partial else {
+            panic!("expected a Partial outcome, got a terminal one");
+        };
+        let partial_text = doc_text(&document);
+        assert!(
+            partial_text.contains("first"),
+            "partial carries the first chunk: {partial_text:?}"
+        );
+        assert!(
+            !partial_text.contains("second"),
+            "partial must not carry bytes that had not arrived: {partial_text:?}"
+        );
+        // The final document is still whole.
+        let (doc, _) = load
+            .await
+            .expect("page loads")
+            .expect_document();
+        let text = doc_text(&doc);
+        assert!(
+            text.contains("first") && text.contains("second"),
+            "final document is complete: {text:?}"
+        );
+    }
+
+    /// Record 150: a server that sends the head + the first body
+    /// chunk, then holds the connection open forever — the
+    /// good.com shape (bytes arrived, stream never ends). The load
+    /// must NOT hang: the 10 s idle timeout ends it with the
+    /// partial body, and the page paints what arrived.
+    async fn serve_stalled(listener: TcpListener) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(_) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let body = "<html><head><title>stalled</title></head><body><p>hello";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n{body}"
+                );
+                if stream.write_all(response.as_bytes()).await.is_err() {
+                    return;
+                }
+                // Hold the connection open with no more bytes.
+                std::future::pending::<()>().await;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn record150_idle_stall_finishes_with_partial_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_stalled(listener));
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let loader = ResourceLoader::new();
+        let fetch = crate::broker::FetchSource::Direct(std::sync::Arc::new(loader));
+        // Real time (tokio's `test-util` paused clock is not
+        // enabled in this workspace): the idle timeout is 10 s,
+        // so 25 s is a generous bound for the load to end — the
+        // net layer's 30 s total is still running, so the idle
+        // timeout is the only timer that can end this load.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(25),
+            load_page_cancellable_with_hooks(
+                &fetch,
+                url,
+                CancellationToken::new(),
+                None,
+                LoadSinks::none(),
+                0,
+                0,
+                DEFAULT_VIEWPORT,
+                None,
+                "",
+                false,
+            ),
+        )
+        .await
+        .expect("load finishes within 25 s (idle timeout is 10 s)");
+        let (doc, _) = outcome
+            .expect("stalled load finishes with the partial body")
+            .expect_document();
+        let text = doc_text(&doc);
+        assert!(
+            text.contains("hello"),
+            "partial body paints what arrived: {text:?}"
+        );
+    }
+
+    /// Record 150: a server with a hanging stream endpoint
+    /// (headers at once, body never) and a fast page. Six
+    /// `Stream` fetches (600 s net total) fill the per-origin cap
+    /// of 6, so the document fetch behind them never dequeues —
+    /// the net layer's own 30 s total never starts for it, and
+    /// only the load's 30 s request timeout can end it.
+    async fn serve_hang_and_fast(listener: TcpListener) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if request.contains("/hang") {
+                    // Headers at once (TTFB passes), body never.
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n")
+                        .await;
+                    std::future::pending::<()>().await;
+                } else {
+                    let body = "<html><body><p>fast</p></body></html>";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn record150_queued_fetch_fails_visibly_at_the_request_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_hang_and_fast(listener));
+        let loader = std::sync::Arc::new(ResourceLoader::new());
+        let fetch = crate::broker::FetchSource::Direct(loader.clone());
+        // Fill the per-origin cap (6) with hanging Stream fetches.
+        let mut holders = Vec::new();
+        for i in 0..6u64 {
+            let l = loader.clone();
+            let url = format!("http://127.0.0.1:{}/hang?id={i}", addr.port());
+            let mut req = ResourceRequest::navigate(i + 1, 0, 0, &url);
+            req.destination = Destination::Stream;
+            holders.push(tokio::spawn(async move {
+                l.fetch_with(req, CancellationToken::new()).await
+            }));
+        }
+        // Give the holders a moment to dequeue and start, so the
+        // cap is really full before the document fetch is
+        // submitted behind them.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        // Real time (tokio's `test-util` paused clock is not
+        // enabled in this workspace): the request timeout is 30 s,
+        // so 45 s is a generous bound — and the only timer that
+        // can end this load, since the fetch never dequeues.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(45),
+            load_page_cancellable_with_hooks(
+                &fetch,
+                url,
+                CancellationToken::new(),
+                None,
+                LoadSinks::none(),
+                0,
+                0,
+                DEFAULT_VIEWPORT,
+                None,
+                "",
+                false,
+            ),
+        )
+        .await
+        .expect("load ends within 45 s (request timeout is 30 s)");
+        let err = match outcome {
+            Ok(_) => panic!("queued fetch must fail visibly instead of hanging"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("timed out after 30 s"),
+            "error names the request timeout: {err}"
+        );
+        // The queue never drained: the holders are still hanging.
+        assert!(
+            holders.iter().all(|h| !h.is_finished()),
+            "a holder finished early — the cap was not full"
+        );
+        for h in holders {
+            h.abort();
+        }
+    }
+
     /// Stage 9 Rec 13 (downloads): a navigation whose response
     /// says "download" (`Content-Disposition: attachment`) is
     /// never parsed as a page — the load fails with the filename
@@ -3422,6 +3992,7 @@ mod tests {
             progress: Some(prog_tx),
             module_sources: None,
             events: None,
+            partial_tx: None,
         };
         let _ = load_page_cancellable_with_hooks(
             &fetch,

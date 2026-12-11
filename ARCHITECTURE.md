@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.17 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.18 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2026,7 +2026,21 @@ privacy controls, and extensibility.
   back on from an "HTTPS-only" checkbox in about:settings,
   persisted in `https-only.json`, taking effect on the next
   navigation with no restart; the per-site exception store
-  stays as the escape hatch when the mode is on).
+  stays as the escape hatch when the mode is on), streaming
+  document load (Record 150, inserted at Joel's request — not
+  part of the M10 research order: the blank-white hangs
+  (good.com, "Loading... 174313 bytes"). The document fetch is
+  an event stream (`FetchSource::fetch_stream`) instead of a
+  whole-body buffer: chunks feed the parser as they arrive, the
+  render/download decision runs on the first 1445 bytes, the
+  preload scan runs once over the first 64 KiB, and a snapshot
+  of the document-so-far commits for first paint when `<body>`
+  is created (`LoadOutcome::Partial` — layout + paint only, no
+  history / DidCommit / favicon). A stalled body finishes with
+  the bytes that arrived (10 s idle), and a fetch that never
+  answers — including one queued behind the per-origin cap of 6,
+  where the net layer's 30 s total never starts — fails visibly
+  at 30 s from the request (`DOCUMENT_REQUEST_TIMEOUT`)).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

@@ -2224,14 +2224,27 @@ fn watchdog_timeout() -> Option<Duration> {
 /// to: a load that was cancelled by a newer navigation can still
 /// have its outcome in flight (it sent it just before the abort
 /// landed), and the main loop discards any outcome whose epoch is
-/// not the current one — the old page never commits.
-enum LoadOutcome {
+/// not the current one — the old page never commits. `pub(crate)`
+/// so the page loader can send a first-paint partial (Record 150).
+pub(crate) enum LoadOutcome {
     Loaded {
         epoch: u64,
         // Boxed: a `Document` is far larger than the `Failed`
         // variant's payloads (clippy `large_enum_variant`).
         document: Box<Document>,
         final_url: String,
+    },
+    /// Record 150: a first-paint partial — the document-so-far,
+    /// snapshot mid-stream when `<body>` is created. The tab
+    /// commits it (layout + paint) but keeps the load running:
+    /// no history, no `DidCommit`, no favicon/fonts. The final
+    /// `Loaded` outcome replaces it. Boxed for the same
+    /// `large_enum_variant` reason as `Loaded`. No `final_url`:
+    /// the tab already shows the navigating URL, and the partial
+    /// must not move it.
+    Partial {
+        epoch: u64,
+        document: Box<Document>,
     },
     /// Record 138 (M10 Rec 4): the navigation's response said
     /// "save" — the prompt + whole body, for the shell's
@@ -5830,6 +5843,9 @@ fn start_navigation_with_body(
         // Record 124 (M10 Rec 2): the load reports a meta CSP
         // to the shell through this sender (broker mode).
         events: Some(state.events.clone()),
+        // Record 150: the load sends a first-paint partial
+        // document here when `<body>` is created, mid-stream.
+        partial_tx: Some(outcome_tx.clone()),
     };
     let tab_id = state.tab_id;
     let viewport = state.css_viewport();
@@ -5902,11 +5918,23 @@ async fn handle_nav_outcome(
 ) {
     let epoch = match &outcome {
         LoadOutcome::Loaded { epoch, .. }
+        | LoadOutcome::Partial { epoch, .. }
         | LoadOutcome::Download { epoch, .. }
         | LoadOutcome::Failed { epoch, .. } => *epoch,
     };
     if epoch != state.nav_epoch {
         eprintln!("[pluto] discarding stale navigation outcome (epoch {epoch})");
+        return;
+    }
+    // Record 150: a first-paint partial commits the document-so-far
+    // and lays it out, but the load is still running — the outcome
+    // does NOT clear the load handle or the nav cancel, touches no
+    // history, and emits no DidCommit. The final Loaded outcome
+    // replaces it.
+    if let LoadOutcome::Partial { document, .. } = outcome {
+        state.document = Some((*document).clone());
+        state.document_epoch = Some(epoch);
+        layout_and_submit(state, events, Some(*document), false, std::time::Instant::now()).await;
         return;
     }
     state.nav_cancel = None;
@@ -6064,6 +6092,11 @@ async fn handle_nav_outcome(
                 RendererToBrowser::LoadFailed { url, reason, epoch },
             )
             .await;
+        }
+        LoadOutcome::Partial { .. } => {
+            // Record 150: handled by the early return above — a
+            // partial never reaches this match.
+            unreachable!("partial outcomes return before the terminal match");
         }
     }
 }

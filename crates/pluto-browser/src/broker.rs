@@ -980,6 +980,28 @@ impl BrokerHandle {
 
 // ------------------------------------------------------------------ source
 
+/// The caller-side cancel for a [`FetchSource::fetch_stream`]
+/// (Record 150): in broker mode the stream's broker id must be
+/// cancelled explicitly (`CancelResource`); in direct mode
+/// dropping the receiver prunes the fetch, so there is nothing
+/// to send and the caller's `cancel` token is the stop.
+#[derive(Clone)]
+pub enum StreamCancel {
+    Broker {
+        handle: Arc<BrokerHandle>,
+        request_id: u64,
+    },
+    Direct,
+}
+
+impl StreamCancel {
+    pub async fn cancel(&self) {
+        if let StreamCancel::Broker { handle, request_id } = self {
+            handle.cancel_stream(*request_id).await;
+        }
+    }
+}
+
 /// Where a renderer-side fetch goes (Stage 13 Rec 11): straight
 /// at a `ResourceLoader` (`Direct`, in-process worker + tests)
 /// or through IPC to the browser-side broker (`Broker`,
@@ -1028,6 +1050,38 @@ impl FetchSource {
                 handle
                     .fetch_with_progress(request, cancel, on_progress)
                     .await
+            }
+        }
+    }
+
+    /// Stream one request as its events (Record 150): headers,
+    /// then `BodyChunk`s, then exactly one terminal event — the
+    /// caller reads bytes as they arrive instead of waiting for
+    /// the whole body to be buffered first (the document load
+    /// parses incrementally off this). The second value cancels
+    /// the fetch from the caller's side: in broker mode it sends
+    /// `CancelResource` for the broker id; in direct mode
+    /// dropping the receiver prunes the fetch, so it is a no-op
+    /// and the caller's `cancel` token is the stop.
+    pub async fn fetch_stream(
+        &self,
+        request: ResourceRequest,
+        cancel: CancellationToken,
+    ) -> (mpsc::Receiver<ResourceEvent>, StreamCancel) {
+        match self {
+            FetchSource::Direct(loader) => {
+                let rx = loader.fetch_stream(request, cancel).await;
+                (rx, StreamCancel::Direct)
+            }
+            FetchSource::Broker(handle) => {
+                let (rx, id) = handle.fetch_stream(request, cancel).await;
+                (
+                    rx,
+                    StreamCancel::Broker {
+                        handle: Arc::clone(handle),
+                        request_id: id,
+                    },
+                )
             }
         }
     }
