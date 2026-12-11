@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.21"
+version = "0.10.22"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -184,12 +184,12 @@ fontdb = "0.23"
 # without a GPU (Stage 8: every shader string parses + validates
 # under naga in `cargo test`).
 naga = "28"
-pluto-html = { path = "crates/pluto-html", version = "0.10.21" }
-pluto-css = { path = "crates/pluto-css", version = "0.10.21" }
-pluto-layout = { path = "crates/pluto-layout", version = "0.10.21" }
-pluto-net = { path = "crates/pluto-net", version = "0.10.21" }
-pluto-js = { path = "crates/pluto-js", version = "0.10.21" }
-pluto-cli-core = { path = "crates/pluto-cli-core", version = "0.10.21" }
+pluto-html = { path = "crates/pluto-html", version = "0.10.22" }
+pluto-css = { path = "crates/pluto-css", version = "0.10.22" }
+pluto-layout = { path = "crates/pluto-layout", version = "0.10.22" }
+pluto-net = { path = "crates/pluto-net", version = "0.10.22" }
+pluto-js = { path = "crates/pluto-js", version = "0.10.22" }
+pluto-cli-core = { path = "crates/pluto-cli-core", version = "0.10.22" }
 # Stage 21 (M9 stage 6): clap for the shared CLI parser
 # (`pluto-cli-core`) — default features off, so no colour deps
 # (anstream/anstyle) and no terminal-size probing; `derive` for
@@ -232,20 +232,20 @@ opt-level = 3
 
 [workspace.dependencies.pluto-paint]
 path = "crates/pluto-paint"
-version = "0.10.21"
+version = "0.10.22"
 
 [workspace.dependencies.pluto-ipc]
 path = "crates/pluto-ipc"
-version = "0.10.21"
+version = "0.10.22"
 
 [workspace.dependencies.pluto-media]
 path = "crates/pluto-media"
-version = "0.10.21"
+version = "0.10.22"
 
 [workspace.dependencies.pluto-ext]
 path = "crates/pluto-ext"
-version = "0.10.21"
+version = "0.10.22"
 
 [workspace.dependencies.pluto-ext-sdk]
 path = "crates/pluto-ext-sdk"
-version = "0.10.21"
+version = "0.10.22"

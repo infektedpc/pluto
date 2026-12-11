@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.21 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.22 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2134,7 +2134,23 @@ privacy controls, and extensibility.
   cold tripwire, which built a second full cold tree on
   every incremental pass in debug builds — what Joel runs
   on-box — now runs only in pluto-layout's tests, or in a
-  debug binary with `PLUTO_LAYOUT_TRIPWIRE=1`).
+  debug binary with `PLUTO_LAYOUT_TRIPWIRE=1`), and the
+  unstyled-page fix (Record 154: github.com painted as a plain
+  unstyled list on-box because a stylesheet that FAILED during
+  the load was dropped silently and never retried — only a
+  timed-out sheet got the late path, the late path silently
+  capped at 16 URLs, and a late failure logged no reason. Now
+  a failed sheet — network error, HTTP error status (an error
+  body is not CSS; it used to be cached as sheet text), or a
+  failed `@import` target — joins the pending list exactly
+  like a timed-out one and is re-fetched once after commit,
+  after a 1 s backoff so the retry does not meet the same
+  transient failure; the cap is 128 and anything past it is
+  named in the log as not retried; a sheet that fails its
+  retry too is logged with its URL, the reason, and that the
+  page remains unstyled for it, and leaves the pending list.
+  Late sheets still batch into one coalesced relayout,
+  Record 153).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

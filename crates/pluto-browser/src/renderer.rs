@@ -2783,17 +2783,27 @@ enum FontOutcome {
     Failed { url: String, epoch: u64 },
 }
 
-/// One late-stylesheet outcome (site-compat round): a stylesheet
-/// that timed out during the load, fetched after commit, with its
-/// `@import` chain — or the failure. A failed sheet is never fatal:
-/// the page stays unstyled for it, exactly as before this round.
+/// One late-stylesheet outcome (site-compat round; Record 154
+/// adds failed sheets and failure reasons): a stylesheet that
+/// timed out or failed during the load, re-fetched after commit,
+/// with its `@import` chain — or the failure, with why. A sheet
+/// that fails its retry is never fatal, but it is logged by URL
+/// and reason (the page stays unstyled for it, and the log says
+/// so) instead of vanishing silently.
 enum StylesheetOutcome {
     Loaded {
         url: String,
         epoch: u64,
         sheets: HashMap<String, String>,
+        /// `@import` targets that failed inside an otherwise
+        /// loaded chain: `(url, reason)` each (Record 154).
+        failures: Vec<(String, String)>,
     },
-    Failed { url: String, epoch: u64 },
+    Failed {
+        url: String,
+        epoch: u64,
+        reason: String,
+    },
 }
 
 impl TabState {
@@ -6165,9 +6175,10 @@ async fn handle_nav_outcome(
             // pipeline now (see `maybe_request_background_images`
             // — nothing ever requested them before).
             maybe_request_background_images(state);
-            // Site-compat round: stylesheets that timed out during
-            // the load fetch after commit and restyle the page on
-            // arrival, instead of never landing.
+            // Site-compat round + Record 154: stylesheets that
+            // timed out or failed during the load re-fetch after
+            // commit and restyle the page on arrival, instead of
+            // never landing / staying unstyled for the session.
             maybe_fetch_pending_stylesheets(state);
             if !emit_tab(events, RendererToBrowser::DidCommit {
                 // Stage 16 Phase 3, Rec 9 (finisher): the
@@ -6445,26 +6456,79 @@ fn handle_font_outcome(state: &mut TabState, outcome: FontOutcome) {
     }
 }
 
+/// Record 154: how many pending stylesheets one commit retries.
+/// The old cap was 16 and the rest were dropped silently — a
+/// heavy page (github.com) can carry more sheets than that, and
+/// every dropped one stayed unstyled with nothing in the log.
+/// 128 covers real pages; anything past it is named in the log
+/// as not retried (see `maybe_fetch_pending_stylesheets`).
+const MAX_LATE_STYLESHEETS: usize = 128;
+
+/// Record 154: backoff before re-fetching a stylesheet that
+/// FAILED during the load (timed-out sheets retry at once —
+/// they already waited out the render-blocking deadline, and
+/// the retry is usually a cache hit). An immediate re-fetch of
+/// a failed sheet usually meets the same transient failure (a
+/// 503, a reset connection under load); a second later it often
+/// clears, and the page restyles instead of staying unstyled.
+const FAILED_STYLESHEET_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Split one commit's pending stylesheets into the batch that
+/// gets retried and the rest past the cap (Record 154). The
+/// caller logs the rest by URL — the cap must never drop a
+/// sheet silently again.
+fn late_stylesheet_batch(pending: Vec<String>) -> (Vec<String>, Vec<String>) {
+    if pending.len() <= MAX_LATE_STYLESHEETS {
+        (pending, Vec::new())
+    } else {
+        let dropped = pending[MAX_LATE_STYLESHEETS..].to_vec();
+        (pending[..MAX_LATE_STYLESHEETS].to_vec(), dropped)
+    }
+}
+
+/// The permanent-failure log line (Record 154): which sheet,
+/// why it failed, and the consequence — so an unstyled page is
+/// explained by the log instead of leaving Joel guessing.
+fn late_stylesheet_failure_log(url: &str, reason: &str) -> String {
+    format!(
+        "[pluto] stylesheet failed after late retry — page remains unstyled for {url}: {reason}"
+    )
+}
+
 /// One late-stylesheet outcome: a loaded sheet (with its `@import`
 /// chain) is merged into the installed document and marked for a
 /// coalesced relayout (Record 153 — the tick lays the batch out
-/// once, instead of one immediate full layout per sheet); a failed
-/// sheet leaves the fallback (unstyled for it) in place, never
-/// fatal. Stale epochs are dropped (a navigation since the fetch
-/// started), and so is a sheet that is no longer pending (a second
-/// outcome for the same URL).
+/// once, instead of one immediate full layout per sheet); a sheet
+/// that failed its retry is logged by URL and reason and leaves
+/// the pending list (Record 154), never fatal. An `@import`
+/// target that failed inside a loaded chain gets its own retry
+/// spawn if it is still pending. Stale epochs are dropped (a
+/// navigation since the fetch started), and so is a sheet that
+/// is no longer pending (a second outcome for the same URL).
 async fn handle_stylesheet_outcome(
     state: &mut TabState,
     _events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
     outcome: StylesheetOutcome,
 ) {
-    let (url, epoch, sheets) = match outcome {
-        StylesheetOutcome::Loaded { url, epoch, sheets } => (url, epoch, Some(sheets)),
-        StylesheetOutcome::Failed { url, epoch } => {
+    let (url, epoch, sheets, failures) = match outcome {
+        StylesheetOutcome::Loaded {
+            url,
+            epoch,
+            sheets,
+            failures,
+        } => (url, epoch, sheets, failures),
+        StylesheetOutcome::Failed { url, epoch, reason } => {
             if epoch != state.nav_epoch {
                 return;
             }
-            eprintln!("[pluto] late stylesheet failed: {url}");
+            let was_pending = state
+                .document
+                .as_mut()
+                .map(|doc| doc.note_late_stylesheet_failed(&url))
+                .unwrap_or(false);
+            if was_pending {
+                eprintln!("{}", late_stylesheet_failure_log(&url, &reason));
+            }
             return;
         }
     };
@@ -6477,11 +6541,28 @@ async fn handle_stylesheet_outcome(
     if !doc.pending_stylesheets.iter().any(|p| p == &url) {
         return;
     }
-    let Some(sheets) = sheets else {
-        return;
-    };
     if !doc.apply_late_stylesheets(&sheets) {
         return;
+    }
+    // Record 154: `@import` targets that failed inside this
+    // chain. One still pending gets its own retry spawn below
+    // (it was recorded pending at load, or is discovered only
+    // now); one that is not pending is a permanent miss and is
+    // logged as such. Collected here, spawned after the
+    // document borrow ends.
+    let mut import_retries: Vec<String> = Vec::new();
+    for (failed_url, reason) in &failures {
+        if failed_url == &url {
+            continue;
+        }
+        if doc.pending_stylesheets.iter().any(|p| p == failed_url) {
+            eprintln!(
+                "[pluto] @import stylesheet failed, retrying: {failed_url}: {reason}"
+            );
+            import_retries.push(failed_url.clone());
+        } else {
+            eprintln!("{}", late_stylesheet_failure_log(failed_url, reason));
+        }
     }
     // The host's stored sheet is what the next tick re-lays out
     // from — update it or the late restyle reverts on the next
@@ -6494,25 +6575,72 @@ async fn handle_stylesheet_outcome(
     // request them now, like at commit (see
     // `maybe_request_background_images`).
     maybe_request_background_images(state);
-    // Record 153: no immediate layout here. Up to 16 late sheets
-    // land after one commit; laying out in full per sheet was 16
-    // cold builds for one restyle. The tick's coalesced
-    // resource relayout carries the whole batch (and the
-    // background images requested above) in one pass. A sheet
+    // Record 153: no immediate layout here. A burst of late
+    // sheets lands after one commit; laying out in full per sheet
+    // was a cold build per sheet for one restyle. The tick's
+    // coalesced resource relayout carries the whole batch (and
+    // the background images requested above) in one pass. A sheet
     // change marks no DOM nodes dirty, so the batch rebuilds in
     // full — once for the batch, not once per sheet.
     state.resource_layout_pending = true;
     state.resource_layout_force_full = true;
+    for failed_url in import_retries {
+        spawn_late_stylesheet(state, failed_url, FAILED_STYLESHEET_RETRY_DELAY);
+    }
 }
 
-/// Fetch the committed document's pending stylesheets (site-compat
-/// round): sheets that were still in flight when the
-/// render-blocking deadline fired. One detached task per URL (at
-/// most 16, like `@font-face`); each runs through the shared loader
-/// — usually a cache hit or a dedup waiter on the preload task's
-/// copy — and its outcome lands on `stylesheet_outcome_rx`. The
-/// navigation's cancellation token bounds them, and the epoch
-/// check in the outcome handler is the backstop.
+/// Spawn one late-stylesheet retry task (Record 154): after
+/// `delay` (the backoff for a sheet that failed during the load;
+/// zero for one that timed out), fetch the sheet with its
+/// `@import` chain through the shared loader and send the
+/// outcome to `stylesheet_outcome_rx`. The navigation's
+/// cancellation token bounds it, and the epoch check in the
+/// outcome handler is the backstop.
+fn spawn_late_stylesheet(state: &TabState, url: String, delay: Duration) {
+    let Some(doc) = state.document.as_ref() else {
+        return;
+    };
+    let base = doc.base_url().to_string();
+    let fetch = state.fetch_source.clone();
+    let cancel = state.nav_cancel.clone().unwrap_or_default();
+    let epoch = state.nav_epoch;
+    let tab_id = state.tab_id;
+    let tx = state.stylesheet_outcome_tx.clone();
+    tokio::task::spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let fetched =
+            page::fetch_sheet_with_imports(&fetch, &url, &base, tab_id, epoch, cancel).await;
+        let outcome = if fetched.sheets.contains_key(&url) {
+            StylesheetOutcome::Loaded {
+                url,
+                epoch,
+                sheets: fetched.sheets,
+                failures: fetched.failures,
+            }
+        } else {
+            let reason = fetched
+                .failures
+                .iter()
+                .find(|(failed_url, _)| failed_url == &url)
+                .map(|(_, reason)| reason.clone())
+                .unwrap_or_else(|| "fetch returned no stylesheet".to_string());
+            StylesheetOutcome::Failed { url, epoch, reason }
+        };
+        let _ = tx.send(outcome);
+    });
+}
+
+/// Fetch the committed document's pending stylesheets
+/// (site-compat round; Record 154 adds failed sheets): sheets
+/// that were still in flight when the render-blocking deadline
+/// fired, and sheets that failed outright during the load. One
+/// detached task per URL, capped at `MAX_LATE_STYLESHEETS` with
+/// anything past the cap named in the log; failed sheets wait
+/// the retry backoff, timed-out sheets retry at once. Each runs
+/// through the shared loader — usually a cache hit or a dedup
+/// waiter on the preload task's copy.
 fn maybe_fetch_pending_stylesheets(state: &mut TabState) {
     let Some(doc) = state.document.as_ref() else {
         return;
@@ -6521,24 +6649,23 @@ fn maybe_fetch_pending_stylesheets(state: &mut TabState) {
     if pending.is_empty() {
         return;
     }
-    let base_url = doc.base_url().to_string();
-    for url in pending.into_iter().take(16) {
-        let fetch = state.fetch_source.clone();
-        let cancel = state.nav_cancel.clone().unwrap_or_default();
-        let epoch = state.nav_epoch;
-        let tab_id = state.tab_id;
-        let tx = state.stylesheet_outcome_tx.clone();
-        let base = base_url.clone();
-        tokio::task::spawn(async move {
-            let sheets =
-                page::fetch_sheet_with_imports(&fetch, &url, &base, tab_id, epoch, cancel).await;
-            let outcome = if sheets.contains_key(&url) {
-                StylesheetOutcome::Loaded { url, epoch, sheets }
-            } else {
-                StylesheetOutcome::Failed { url, epoch }
-            };
-            let _ = tx.send(outcome);
-        });
+    let failed = doc.failed_stylesheets.clone();
+    let (batch, dropped) = late_stylesheet_batch(pending);
+    if !dropped.is_empty() {
+        eprintln!(
+            "[pluto] late stylesheet retry cap ({MAX_LATE_STYLESHEETS}) reached; \
+             {} stylesheet(s) will NOT be retried and the page may remain unstyled for: {}",
+            dropped.len(),
+            dropped.join(", ")
+        );
+    }
+    for url in batch {
+        let delay = if failed.contains(&url) {
+            FAILED_STYLESHEET_RETRY_DELAY
+        } else {
+            Duration::ZERO
+        };
+        spawn_late_stylesheet(state, url, delay);
     }
 }
 
@@ -12117,6 +12244,188 @@ mod tests {
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");
         handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 154: a stylesheet that FAILS during the load (here
+    /// a 503 for the first half-second — the preload and parser
+    /// attempts both meet it) is not dropped for the session:
+    /// the page commits unstyled, the late retry (after its
+    /// backoff, by which time the server has recovered) lands,
+    /// and the page restyles. Before this record only a timed-out
+    /// sheet got the late path; a failed one left the page a
+    /// plain unstyled list (github.com on Joel's box). End to
+    /// end through the real worker.
+    #[tokio::test]
+    async fn record154_failed_stylesheet_retries_after_commit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // First stylesheet hit starts the outage clock; the sheet
+        // 503s for 500 ms, then serves. The load's attempts land
+        // inside the outage; the retry's 1 s backoff lands after
+        // it, so the outcome does not depend on how many attempts
+        // the preload scanner and parser split between them.
+        let outage_start = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let outage_start = std::sync::Arc::clone(&outage_start);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let (status, content_type, body) = match path.as_str() {
+                        "/flaky" => (
+                            "HTTP/1.1 200 OK",
+                            "text/html",
+                            "<!doctype html><html><head><title>Flaky</title><link rel=\"stylesheet\" href=\"/flaky.css\"></head><body><p>Flaky sheet</p></body></html>".to_string(),
+                        ),
+                        "/flaky.css" => {
+                            let mut start = outage_start.lock().unwrap();
+                            let start = *start.get_or_insert_with(std::time::Instant::now);
+                            if start.elapsed() < Duration::from_millis(500) {
+                                ("HTTP/1.1 503 Service Unavailable", "text/plain", "down".to_string())
+                            } else {
+                                ("HTTP/1.1 200 OK", "text/css", "p { color: #00ff00; }".to_string())
+                            }
+                        }
+                        _ => ("HTTP/1.1 404 Not Found", "text/plain", "not found".to_string()),
+                    };
+                    let response = format!(
+                        "{status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/flaky", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(matches!(
+            next_event(&mut event_rx).await,
+            RendererToBrowser::DidCommit { .. }
+        ));
+        // The first submit is unstyled: the sheet failed during
+        // the load.
+        let first = match next_event(&mut event_rx).await {
+            RendererToBrowser::SubmitDisplayList { bytes, .. } => {
+                DisplayList::from_bytes(&bytes).expect("list bytes decode")
+            }
+            other => panic!("expected SubmitDisplayList, got {other:?}"),
+        };
+        assert!(
+            !glyph_colors(&first)
+                .iter()
+                .any(|(c, _, _)| *c == [0.0, 1.0, 0.0, 1.0]),
+            "first submit is unstyled (no green glyphs)"
+        );
+        // The late retry lands after its backoff and restyles.
+        assert!(
+            wait_for_glyph_color(&mut event_rx, [0.0, 1.0, 0.0, 1.0], Duration::from_secs(20))
+                .await
+                .is_some(),
+            "failed stylesheet did not retry and restyle the page"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 154: the late-retry cap no longer drops sheets
+    /// silently at 16. A heavy page's 200 pending sheets split
+    /// into 128 retried and 72 reported past the cap (the caller
+    /// logs those by URL); a normal page's sheets all retry.
+    #[test]
+    fn record154_late_stylesheet_batch_caps_and_reports_rest() {
+        let pending: Vec<String> = (0..200)
+            .map(|i| format!("http://example.com/sheet{i}.css"))
+            .collect();
+        let (batch, dropped) = late_stylesheet_batch(pending);
+        assert_eq!(batch.len(), MAX_LATE_STYLESHEETS);
+        assert_eq!(batch.len(), 128);
+        assert_eq!(dropped.len(), 72);
+        assert_eq!(dropped[0], "http://example.com/sheet128.css");
+        let (batch, dropped) =
+            late_stylesheet_batch(vec!["http://example.com/a.css".to_string()]);
+        assert_eq!(batch.len(), 1);
+        assert!(dropped.is_empty());
+    }
+
+    /// Record 154: a sheet that fails its late retry too is
+    /// logged with its URL and the reason (not silent), and it
+    /// leaves the pending lists so the state stays truthful.
+    #[tokio::test]
+    async fn record154_permanent_stylesheet_failure_is_logged_and_cleared() {
+        let line = late_stylesheet_failure_log(
+            "https://github.githubassets.com/assets/global.css",
+            "HTTP 503 Service Unavailable",
+        );
+        assert!(line.contains("global.css"), "log names the sheet: {line}");
+        assert!(line.contains("HTTP 503"), "log names the reason: {line}");
+        assert!(
+            line.contains("remains unstyled"),
+            "log names the consequence: {line}"
+        );
+        let _home = worker_home();
+        let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        std::thread::Builder::new()
+            .name("pluto-layout".to_string())
+            .spawn(move || layout_thread(layout_rx))
+            .expect("layout actor thread spawns");
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+        );
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        let mut doc = page::parse_document(
+            "<!doctype html><html><head><title>S</title></head><body><p>unstyled</p></body></html>",
+        );
+        let url = "http://example.com/gone.css".to_string();
+        doc.pending_stylesheets = vec![url.clone()];
+        doc.failed_stylesheets = vec![url.clone()];
+        state.document = Some(doc);
+        state.document_epoch = Some(0);
+        handle_stylesheet_outcome(
+            &mut state,
+            &events_tx,
+            StylesheetOutcome::Failed {
+                url: url.clone(),
+                epoch: 0,
+                reason: "HTTP 503 Service Unavailable".to_string(),
+            },
+        )
+        .await;
+        let doc = state.document.as_ref().expect("document stays installed");
+        assert!(
+            doc.pending_stylesheets.is_empty(),
+            "permanently failed sheet leaves the pending list"
+        );
+        assert!(doc.failed_stylesheets.is_empty());
     }
 
     /// Stage 8 Rec 9: a wheel scrolled up past a container's top
@@ -18640,6 +18949,7 @@ mod tests {
                     url: url.clone(),
                     epoch: 0,
                     sheets,
+                    failures: Vec::new(),
                 },
             )
             .await;
