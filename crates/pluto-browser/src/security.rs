@@ -24,15 +24,17 @@
 //! path) with a reason naming HTTPS-only and the per-site
 //! exception; subresource failures are quietly blocked and logged
 //! by the load path, as before. There is no interstitial
-//! "continue to HTTP" UI in this milestone — the escape hatch is
-//! the exception store below. The API for it is
+//! "continue to HTTP" UI — with the mode off by default (record
+//! 149) there is nothing to continue from, and the escape hatch
+//! when it is on is the exception store below. The API for it is
 //! [`add_https_only_exception`] / [`remove_https_only_exception`]
-//! (live loader + profile file, together); a settings UI that
-//! calls them is deferred work, not done here.
+//! (live loader + profile file, together); the mode itself is
+//! toggled from about:settings (record 149), via
+//! [`set_https_only_enabled`].
 //!
 //! A corrupt or missing profile file never blocks startup: the
-//! load falls back to defaults (empty HSTS store, HTTPS-only on,
-//! no exceptions) and logs to stderr.
+//! load falls back to defaults (empty HSTS store, HTTPS-only off
+//! since record 149, no exceptions) and logs to stderr.
 
 use std::path::{Path, PathBuf};
 
@@ -96,6 +98,19 @@ pub fn save_from(loader: &ResourceLoader) {
     if let Err(e) = write_file_atomic(&dir, HTTPS_ONLY_FILE, &https_only_json) {
         eprintln!("[pluto] could not save HTTPS-only state: {e}");
     }
+}
+
+/// Set the HTTPS-only mode (record 149: the about:settings
+/// toggle), live and persisted: the fetch pipeline reads the
+/// same shared preference, so the new value applies to the next
+/// navigation with no restart and no worker round-trip. Turning
+/// it off means plain `http://` loads over HTTP; turning it on
+/// restores the M5 upgrade behaviour (every `http://` rewritten
+/// to `https://`, except IP literals / localhost and the
+/// exception store).
+pub fn set_https_only_enabled(loader: &ResourceLoader, enabled: bool) {
+    loader.https_only().lock().unwrap().enabled = enabled;
+    save_from(loader);
 }
 
 /// Add a per-site HTTPS-only exception, live and persisted: the
@@ -174,6 +189,9 @@ mod tests {
         let home = temp_home("round-trip");
         let old = with_home(&home);
         let loader = ResourceLoader::new();
+        // Record 149: the mode is off by default, so the
+        // upgrade assertions below need it on explicitly.
+        loader.https_only().lock().unwrap().enabled = true;
         loader
             .hsts_store()
             .lock()
@@ -230,7 +248,8 @@ mod tests {
                 .entries
                 .is_empty()
         );
-        assert!(loader.https_only().lock().unwrap().enabled);
+        // Record 149: the default is HTTPS-only OFF.
+        assert!(!loader.https_only().lock().unwrap().enabled);
         let _ = std::fs::remove_dir_all(&home);
         restore_home(old);
     }
@@ -253,7 +272,8 @@ mod tests {
                 .entries
                 .is_empty()
         );
-        assert!(loader.https_only().lock().unwrap().enabled);
+        // Record 149: the default is HTTPS-only OFF.
+        assert!(!loader.https_only().lock().unwrap().enabled);
         let _ = std::fs::remove_dir_all(&home);
         restore_home(old);
     }
@@ -263,6 +283,10 @@ mod tests {
         let home = temp_home("exception-api");
         let old = with_home(&home);
         let loader = ResourceLoader::new();
+        // Record 149: the mode is off by default — the
+        // exception assertions below need it on, or nothing
+        // would upgrade with or without an exception.
+        loader.https_only().lock().unwrap().enabled = true;
         assert!(add_https_only_exception(&loader, "intranet.local"));
         assert!(!add_https_only_exception(&loader, "intranet.local"));
         assert!(!loader.https_only().lock().unwrap().should_upgrade("intranet.local"));
@@ -271,6 +295,34 @@ mod tests {
         assert!(!loader2.https_only().lock().unwrap().should_upgrade("intranet.local"));
         assert!(remove_https_only_exception(&loader, "intranet.local"));
         assert!(loader.https_only().lock().unwrap().should_upgrade("intranet.local"));
+        let _ = std::fs::remove_dir_all(&home);
+        restore_home(old);
+    }
+
+    #[test]
+    fn https_only_toggle_updates_loader_and_disk() {
+        // Record 149: the about:settings toggle — the mode
+        // flips live and the new value survives a profile
+        // round-trip, so the next launch starts with it.
+        let home = temp_home("https-only-toggle");
+        let old = with_home(&home);
+        let loader = ResourceLoader::new();
+        assert!(!loader.https_only().lock().unwrap().enabled);
+        set_https_only_enabled(&loader, true);
+        assert!(loader.https_only().lock().unwrap().enabled);
+        assert!(loader
+            .https_only()
+            .lock()
+            .unwrap()
+            .should_upgrade("example.com"));
+        let loader2 = ResourceLoader::new();
+        load_into(&loader2);
+        assert!(loader2.https_only().lock().unwrap().enabled);
+        set_https_only_enabled(&loader, false);
+        assert!(!loader.https_only().lock().unwrap().enabled);
+        let loader3 = ResourceLoader::new();
+        load_into(&loader3);
+        assert!(!loader3.https_only().lock().unwrap().enabled);
         let _ = std::fs::remove_dir_all(&home);
         restore_home(old);
     }

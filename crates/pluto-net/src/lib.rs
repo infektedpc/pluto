@@ -416,7 +416,8 @@ impl ResourceLoader {
     }
 
     /// The shared HTTPS-only preference + exception store
-    /// (Stage 9 Rec 5). Default-on; see [`HttpsOnly`].
+    /// (Stage 9 Rec 5). Default-off since record 149; see
+    /// [`HttpsOnly`].
     pub fn https_only(&self) -> Arc<std::sync::Mutex<HttpsOnly>> {
         self.scheduler.https_only()
     }

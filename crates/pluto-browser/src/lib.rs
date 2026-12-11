@@ -1343,6 +1343,13 @@ pub enum Message {
     /// (record 143, M10 Rec 8): flip the wheel direction
     /// (persisted, takes effect immediately).
     ToggleReverseScrolling,
+    /// The settings page's "HTTPS-only" checkbox (record 149):
+    /// when on, every `http://` address is rewritten to
+    /// `https://` (except IP literals / localhost and the
+    /// per-site exception store); when off — the default since
+    /// record 149 — plain `http://` loads over HTTP. Persisted
+    /// in `https-only.json`, takes effect immediately.
+    ToggleHttpsOnly,
     /// The bookmarks bar's pencil: enter/leave edit mode.
     ToggleBookmarksEditMode,
     /// Right-click on a bookmark chip in the bar: open its
@@ -4400,6 +4407,21 @@ impl PlutoBrowser {
         } else {
             "Reverse scrolling"
         };
+        // Record 149: the HTTPS-only toggle, same ✓ idiom.
+        // Off by default (Joel, 2026-12-10, reversing the M5
+        // default-on): plain http:// loads over HTTP.
+        let https_only = self
+            .broker
+            .loader()
+            .https_only()
+            .lock()
+            .unwrap()
+            .enabled;
+        let https_label = if https_only {
+            "HTTPS-only ✓"
+        } else {
+            "HTTPS-only"
+        };
         let mut children: Vec<Element<'_, Message>> = vec![
             widget::text("Settings").size(20).into(),
             widget::text("Theme").size(12).into(),
@@ -4432,6 +4454,17 @@ impl PlutoBrowser {
             ),
             widget::text(
                 "Wheel up scrolls down, like a touchscreen. Applies immediately, to pages and nested containers; horizontal scrolling and zoom are unaffected.",
+            )
+            .size(12)
+            .into(),
+            widget::text("Security").size(12).into(),
+            option(
+                https_label.to_string(),
+                https_only,
+                Message::ToggleHttpsOnly,
+            ),
+            widget::text(
+                "When on, every http:// address is rewritten to https:// before loading. Off by default: http:// loads over plain HTTP. HSTS sites still upgrade — that is the site's own instruction, not this setting. Applies immediately.",
             )
             .size(12)
             .into(),
@@ -10282,6 +10315,16 @@ impl Application for PlutoBrowser {
                 self.reverse_scrolling = !self.reverse_scrolling;
                 self.save_prefs();
             }
+            Message::ToggleHttpsOnly => {
+                // Record 149: flip the shared preference and
+                // persist it at once — the fetch pipeline reads
+                // the same lock, so the next navigation already
+                // uses the new value, with no restart and no
+                // worker round-trip.
+                let loader = self.broker.loader();
+                let enabled = !loader.https_only().lock().unwrap().enabled;
+                crate::security::set_https_only_enabled(loader, enabled);
+            }
             Message::ToggleBookmarksEditMode => {
                 self.bookmarks_edit_mode = !self.bookmarks_edit_mode;
                 self.close_bar_popups();
@@ -15610,6 +15653,35 @@ mod tests {
         restore_test_home(home);
     }
 
+    /// The settings page's HTTPS-only toggle, read off the
+    /// shell's broker loader (the same shared preference the
+    /// fetch pipeline consults).
+    fn https_only_enabled(app: &PlutoBrowser) -> bool {
+        app.broker
+            .loader()
+            .https_only()
+            .lock()
+            .unwrap()
+            .enabled
+    }
+
+    #[test]
+    fn https_only_toggle_persists() {
+        // Record 149: the toggle writes https-only.json and a
+        // fresh shell in the same temp HOME reads it back —
+        // off by default, on after one tap, off after two.
+        let (dir, home, mut app) = test_shell("https-only-toggle");
+        assert!(!https_only_enabled(&app));
+        let _ = app.update(Message::ToggleHttpsOnly);
+        assert!(https_only_enabled(&app));
+        let (app2, _) = PlutoBrowser::init(Core::default(), false);
+        assert!(https_only_enabled(&app2));
+        let _ = app.update(Message::ToggleHttpsOnly);
+        assert!(!https_only_enabled(&app));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
     #[test]
     fn record143_scrolled_forwards_flipped_dy_when_reversed() {
         // Record 143: the fake worker channel proves the
@@ -16356,7 +16428,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.16"));
+        assert!(response.output.contains("pluto 0.10.17"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -16751,7 +16823,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.16"));
+        assert!(version.output.contains("0.10.17"));
         // The IPC protocol version (Record 141 bumped it 27 ->
         // 28: the page-zoom handshake — `BrowserToRenderer`
         // gains `SetZoom`, appended last so existing postcard
@@ -16793,7 +16865,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.16"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.17"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

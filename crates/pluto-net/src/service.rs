@@ -2217,12 +2217,12 @@ async fn serve_redirect(
 /// (see `origin_header_for` in `cors.rs`): script never sets it —
 /// it is a forbidden request-header name.
 /// Record 95: the User-Agent for one request. Google serves
-/// Pluto's `Pluto/0.10.16` UA a legacy fallback homepage (89 KB, no
+/// Pluto's `Pluto/0.10.17` UA a legacy fallback homepage (89 KB, no
 /// textarea, no modern JS bundles) while the same URL with a
 /// Chrome UA returns the modern page (219 KB, textarea search
 /// box, xjs bundles) — proven by byte comparison against the
 /// live site (round95). Joel's call: use a Chrome UA on Google's
-/// own search pages only; every other host keeps `Pluto/0.10.16`.
+/// own search pages only; every other host keeps `Pluto/0.10.17`.
 /// Host-scoped, never global. The Chrome string is the exact one
 /// the probe used, so the modern payload it returns is the one
 /// proven, not assumed. (Record 101 closed the JS side too:
@@ -2231,7 +2231,7 @@ async fn serve_redirect(
 /// Record 101: the UA decision as a string function, so the JS
 /// side (`navigator.userAgent` in pluto-js) can ask the same
 /// question the wire asks — one decision, two readers, no drift.
-/// An unparseable URL is not Google: it gets `Pluto/0.10.16`.
+/// An unparseable URL is not Google: it gets `Pluto/0.10.17`.
 pub fn user_agent_for_url(url: &str) -> &'static str {
     let is_google = url::Url::parse(url)
         .ok()
@@ -2473,7 +2473,7 @@ mod tests {
 
     /// Record 95: the UA override is host-scoped to google.com.
     /// google.com and its subdomains get the Chrome UA; everything
-    /// else — including lookalike hosts — keeps `Pluto/0.10.16`.
+    /// else — including lookalike hosts — keeps `Pluto/0.10.17`.
     #[test]
     fn record95_user_agent_scoped_to_google_com() {
         let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -2491,7 +2491,7 @@ mod tests {
             "https://www.gstatic.com/",
         ] {
             let uri = other.parse::<Uri>().unwrap();
-            assert_eq!(user_agent_for(&uri), "Pluto/0.10.16", "{other}");
+            assert_eq!(user_agent_for(&uri), "Pluto/0.10.17", "{other}");
         }
     }
 
@@ -2512,7 +2512,7 @@ mod tests {
             "not a url",
             "",
         ] {
-            assert_eq!(user_agent_for_url(other), "Pluto/0.10.16", "{other}");
+            assert_eq!(user_agent_for_url(other), "Pluto/0.10.17", "{other}");
         }
     }
 
@@ -3847,8 +3847,10 @@ mod tests {
         // Without the HSTS entry the same ask is blocked.
         let plain = scheduler();
         let mut url2: Uri = "http://example.com/x.js".parse().unwrap();
-        // HTTPS-only is on by default, so a bare http host WOULD
-        // be rewritten by it too — disable it to isolate HSTS.
+        // HTTPS-only is off by default (record 149), so a bare
+        // http host would NOT be rewritten by it either — the
+        // explicit disable below only pins that down, to
+        // isolate the HSTS path from the preference.
         plain.https_only().lock().unwrap().enabled = false;
         assert!(!plain.apply_secure_upgrade(&mut url2));
         assert_eq!(
@@ -3867,6 +3869,13 @@ mod tests {
     #[test]
     fn https_only_rewrite_applies_where_hsts_does_not() {
         let sched = scheduler();
+        // Record 149: the mode is off by default, so a default
+        // scheduler must NOT rewrite — and turning it on must
+        // restore the old behaviour exactly.
+        let mut plain_url: Uri = "http://example.com/x".parse().unwrap();
+        assert!(!sched.apply_secure_upgrade(&mut plain_url));
+        assert_eq!(plain_url.to_string(), "http://example.com/x");
+        sched.https_only().lock().unwrap().enabled = true;
         let mut url: Uri = "http://example.com:80/x".parse().unwrap();
         assert!(sched.apply_secure_upgrade(&mut url));
         assert_eq!(url.to_string(), "https://example.com:443/x");

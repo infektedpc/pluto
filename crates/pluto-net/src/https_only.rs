@@ -9,12 +9,17 @@
 //! already covers a host, the HSTS rewrite (same URL shape) wins
 //! and this module is never consulted for it.
 //!
-//! Default ON at M5 (Joel's decision), with a per-site exception
-//! store as the escape hatch — do not silently break `http://`
-//! intranet/test sites: a host in the exception store is fetched
-//! over plain HTTP. The preference and the exceptions are
-//! persisted as JSON in the browser profile by `pluto-browser`
-//! (see `security.rs` there).
+//! Default OFF since record 149 (Joel's decision, 2026-12-10:
+//! "pluto shouldnt be https only"), reversing the M5 default-ON.
+//! Every `http://` navigation and subresource request loads over
+//! plain HTTP unless the site itself demands HTTPS via HSTS (a
+//! site signal, separate from this preference) or the user turns
+//! the mode back on in about:settings. The per-site exception
+//! store is the escape hatch in the other direction — a host in
+//! the exception store is fetched over plain HTTP even with the
+//! mode on. The preference and the exceptions are persisted as
+//! JSON in the browser profile by `pluto-browser` (see
+//! `security.rs` there).
 //!
 //! Exemptions that are NOT exceptions (never rewritten, even with
 //! the mode on): IP literals and `localhost` / `*.localhost`.
@@ -28,10 +33,13 @@
 //! the existing error page (the reason names HTTPS-only and the
 //! per-site exception); subresource failures are quietly blocked
 //! and logged by the existing load-path logging. There is no
-//! interstitial "continue to HTTP" UI in this milestone — the
-//! exception store is the escape hatch, managed through the
-//! profile API until a settings UI lands (deferred, noted in
-//! `pluto-browser/src/security.rs`).
+//! interstitial "continue to HTTP" UI — with the mode off by
+//! default there is nothing to continue from, and the escape
+//! hatch when it is on is the exception store below. The API for
+//! it is [`add_https_only_exception`] / [`remove_https_only_exception`]
+//! (live loader + profile file, together); the mode itself is
+//! toggled from about:settings (record 149), which calls the
+//! matching setter in `pluto-browser/src/security.rs`.
 
 use std::collections::HashSet;
 
@@ -40,10 +48,14 @@ use serde::{Deserialize, Serialize};
 use crate::hsts::{canonical_host, host_is_ip};
 
 /// The HTTPS-only preference + per-site exception store.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Default` is the record-149 default (off, no exceptions);
+/// serde keeps its own `default_enabled` for the `enabled`
+/// field so a profile file missing the key reads the same way.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HttpsOnly {
-    /// Whether the mode is on. Default `true` (Joel's decision:
-    /// default-on at M5).
+    /// Whether the mode is on. Default `false` since record 149
+    /// (Joel, 2026-12-10, reversing the M5 default-on).
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     /// Canonical hosts (see [`canonical_host`]) exempt from the
@@ -53,16 +65,7 @@ pub struct HttpsOnly {
 }
 
 fn default_enabled() -> bool {
-    true
-}
-
-impl Default for HttpsOnly {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            exceptions: HashSet::new(),
-        }
-    }
+    false
 }
 
 impl HttpsOnly {
@@ -137,7 +140,7 @@ impl HttpsOnly {
             "enabled": sorted.enabled,
             "exceptions": list,
         }))
-        .unwrap_or_else(|_| "{\"enabled\":true,\"exceptions\":[]}".to_string())
+        .unwrap_or_else(|_| "{\"enabled\":false,\"exceptions\":[]}".to_string())
     }
 
     /// Deserialise a profile file. A corrupt or empty file yields
@@ -152,15 +155,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_is_on_with_no_exceptions() {
+    fn default_is_off_with_no_exceptions() {
+        // Record 149: the M5 default-on is reversed (Joel,
+        // 2026-12-10) — a fresh profile loads plain http://.
         let mode = HttpsOnly::new();
-        assert!(mode.enabled);
+        assert!(!mode.enabled);
         assert!(mode.exceptions.is_empty());
+        assert_eq!(
+            mode.rewrite_http_uri(&"http://example.com/x".parse::<http::Uri>().unwrap()),
+            None,
+            "default-off rewrites nothing"
+        );
+    }
+
+    /// A mode with the preference on, for the rewrite tests
+    /// below — the default no longer provides one.
+    fn enabled_mode() -> HttpsOnly {
+        let mut mode = HttpsOnly::new();
+        mode.enabled = true;
+        mode
     }
 
     #[test]
     fn rewrites_http_and_applies_port_rules() {
-        let mode = HttpsOnly::new();
+        let mode = enabled_mode();
         let uri = |s: &str| s.parse::<http::Uri>().unwrap();
         assert_eq!(
             mode.rewrite_http_uri(&uri("http://example.com/x"))
@@ -182,7 +200,7 @@ mod tests {
 
     #[test]
     fn exception_bypasses_the_rewrite() {
-        let mut mode = HttpsOnly::new();
+        let mut mode = enabled_mode();
         let uri = |s: &str| s.parse::<http::Uri>().unwrap();
         assert!(mode.add_exception("example.com"));
         assert_eq!(mode.rewrite_http_uri(&uri("http://example.com/x")), None);
@@ -197,7 +215,9 @@ mod tests {
 
     #[test]
     fn loopback_and_ip_hosts_are_exempt() {
-        let mode = HttpsOnly::new();
+        // The mode is on here on purpose: with it off every
+        // host is exempt, and the test would pass vacuously.
+        let mode = enabled_mode();
         for host in [
             "127.0.0.1",
             "192.0.2.1",
@@ -230,14 +250,19 @@ mod tests {
 
     #[test]
     fn json_round_trip() {
-        let mut mode = HttpsOnly::new();
+        let mut mode = enabled_mode();
         mode.add_exception("example.com");
         mode.add_exception("intranet.local");
         let back = HttpsOnly::from_json(&mode.to_json());
         assert!(back.enabled);
         assert!(back.exceptions.contains("example.com"));
         assert!(back.exceptions.contains("intranet.local"));
-        assert!(HttpsOnly::from_json("garbage").enabled);
+        // Record 149: a corrupt or empty file yields the
+        // default — off, no exceptions.
+        assert!(!HttpsOnly::from_json("garbage").enabled);
         assert!(HttpsOnly::from_json("").exceptions.is_empty());
+        // And a persisted off-mode round-trips as off.
+        let off = HttpsOnly::from_json(&HttpsOnly::new().to_json());
+        assert!(!off.enabled);
     }
 }

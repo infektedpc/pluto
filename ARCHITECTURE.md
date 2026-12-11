@@ -78,7 +78,8 @@ Go pressed
   regardless. Deferred to their milestones: in-memory partitioned
   LRU cache (M2), HSTS + preconnect + DNS TTL cache (M3), cookie jar
   (M5 — evaluate `cookie_store` first pick vs rune-cookie/kekse),
-  disk cache + HTTPS-only (M5), CORS in pluto-net (M5), prefetch
+  disk cache + HTTPS-only (M5; default off since record 149),
+  CORS in pluto-net (M5), prefetch
   (M5-ish; prerender deferred entirely), CSP + native content
   blocker (M10), H3/DoH/0-RTT (post-M5, feature-gated, only after
   measurement).
@@ -504,8 +505,8 @@ are not yet threaded over IPC.
   build earlier). `Set-Cookie` is already stripped from the
   `ResourceEvent` headers stream, so the renderer never sees it.
 - **pluto-net at M5**: CORS in pluto-net, disk cache + HTTPS-only
-  mode, prefetch (prerender deferred entirely) — all deferred from
-  Stage 5.
+  mode (default off since record 149), prefetch (prerender
+  deferred entirely) — all deferred from Stage 5.
 - **Multi-process sandboxing**: split pluto-browser (UI, network,
   storage) from pluto-renderer worker processes over IPC, sharing
   display lists (and, later, rendered frames for video/canvas)
@@ -1021,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.16 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.17 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2015,7 +2016,17 @@ privacy controls, and extensibility.
   a time concurrently (`join_all` per level). Execution order
   is unchanged — parallel fetch, ordered execution; a module
   entry whose preload fetch landed first still gets its
-  import graph walked).
+  import graph walked), HTTPS-only off by default (Record 149,
+  inserted at Joel's request — not part of the M10 research
+  order: Joel, 2026-12-10, "pluto shouldnt be https only",
+  reversing the M5 default-on. Every `http://` navigation and
+  subresource loads over plain HTTP — no rewrite, no
+  interstitial, no block; HSTS still upgrades its own hosts,
+  a site signal, not this preference. The mode can be turned
+  back on from an "HTTPS-only" checkbox in about:settings,
+  persisted in `https-only.json`, taking effect on the next
+  navigation with no restart; the per-site exception store
+  stays as the escape hatch when the mode is on).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:
