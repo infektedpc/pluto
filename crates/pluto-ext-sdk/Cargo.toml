@@ -1,0 +1,12 @@
+[package]
+name = "pluto-ext-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Guest SDK for Pluto native-Wasm extensions: Extension trait, Widget builders, register_extension! (Record 148, M10 Rec 11)"
+
+[lib]
+name = "pluto_ext_sdk"
+path = "src/lib.rs"
+
+[dependencies]

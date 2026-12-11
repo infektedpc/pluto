@@ -1,6 +1,7 @@
 mod address_glow;
 mod atomic;
 mod bookmarks;
+mod extensions;
 /// The browser-side network broker (Stage 13 Rec 11) — public
 /// so integration tests can drive a real broker against a
 /// no-socket renderer child.
@@ -1181,6 +1182,20 @@ pub struct PlutoBrowser {
     /// Never persisted: the canvas restores closed, like the
     /// DevTools panel.
     canvas_open: bool,
+    /// The native-Wasm extension host (Record 148, M10 Rec 11):
+    /// lazily created on the first `ext` command, so starting
+    /// Pluto never pays for the wasmtime engine. `None` until
+    /// then.
+    ext_host: Option<pluto_ext::ExtensionHost>,
+    /// The tab provider the host calls: a snapshot of the real
+    /// tabs, refreshed by the shell before every host call
+    /// (see `extensions.rs`).
+    ext_tabs: std::sync::Arc<crate::extensions::BrowserTabProvider>,
+    /// The open extension popup, if any: (extension id, native
+    /// widget tree). Set by `ext popup` and by the overlay's
+    /// widget events; cleared by the popup's Close button and
+    /// by navigation.
+    open_extension_popup: Option<(String, pluto_ext::NativeWidget)>,
     /// The window's size in logical px (Stage 21, M9 stage 6):
     /// the DevTools dropdown anchors to the address bar, so it
     /// needs the window width — the `viewport` field is the page
@@ -1642,6 +1657,21 @@ pub enum Message {
     /// is saved to disk and its renderer is shut down; unfreezing
     /// restores it.
     ToggleFreezeTab,
+    /// Close the open extension popup (Record 148, M10 Rec 11):
+    /// the popup's own Close button.
+    ExtPopupClose,
+    /// A user event on a widget in the open extension popup
+    /// (Record 148): the extension id, widget id, event type
+    /// ("click" / "change"), and new value. The shell dispatches
+    /// it into the guest and re-renders the popup from the new
+    /// tree — the same path the `ext click` terminal command
+    /// runs.
+    ExtUiEvent {
+        ext_id: String,
+        widget_id: String,
+        event_type: String,
+        value: String,
+    },
     /// One frame of a tab's freeze animation (record 110): the
     /// 16 ms ticker while a tab is freezing or unfreezing.
     FreezeTick,
@@ -2440,6 +2470,69 @@ impl PlutoBrowser {
     /// query and its results. The hamburger menu closes, like
     /// every other menu action. Returns the focus task for the
     /// bar's input.
+    /// The extension host, created on first use (Record 148,
+    /// M10 Rec 11). The tab snapshot is refreshed from the real
+    /// tabs first, so a guest that asks for the active tab sees
+    /// the tab the user is actually on.
+    fn ext_host_or_create(&mut self) -> Result<&mut pluto_ext::ExtensionHost, String> {
+        if self.ext_host.is_none() {
+            self.ext_host = Some(
+                pluto_ext::ExtensionHost::new()
+                    .map_err(|e| format!("cannot start extension host: {e}"))?,
+            );
+        }
+        let snapshot: Vec<pluto_ext::TabInfo> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| pluto_ext::TabInfo {
+                id: tab.id,
+                url: tab.active_url.clone(),
+                title: tab.title.clone(),
+                active: index == self.active_tab,
+            })
+            .collect();
+        self.ext_tabs.refresh(snapshot, self.next_tab_id);
+        Ok(self.ext_host.as_mut().expect("host just created"))
+    }
+
+    /// Open a real tab for every URL a guest asked for with
+    /// `tabs.create` since the last drain (Record 148). The
+    /// provider promised each URL the shell's next tab id, and
+    /// the shell is single-threaded, so `new_tab` assigns
+    /// exactly that id.
+    fn drain_ext_creates(&mut self) {
+        for url in self.ext_tabs.take_pending_creates() {
+            self.new_tab(url);
+        }
+    }
+
+    /// Dispatch one widget event into a loaded extension and
+    /// re-render the open popup from the new tree (Record 148).
+    /// Returns the new tree's one-line summary, or an error.
+    /// A guest that does not re-render leaves the old tree up.
+    fn dispatch_ext_event(
+        &mut self,
+        ext_id: &str,
+        widget_id: &str,
+        event_type: &str,
+        value: &str,
+    ) -> Result<String, String> {
+        let host = self.ext_host_or_create()?;
+        let new_tree = host
+            .dispatch_ui_event(ext_id, widget_id, event_type, value)
+            .map_err(|e| e.to_string())?;
+        self.drain_ext_creates();
+        match new_tree {
+            Some(tree) => {
+                let summary = tree.summarize();
+                self.open_extension_popup = Some((ext_id.to_string(), tree));
+                Ok(summary)
+            }
+            None => Ok("(no re-render)".to_string()),
+        }
+    }
+
     /// Open the spatial canvas view (Record 144, M10 Rec 8):
     /// the header tab strip hides (the canvas is the tab
     /// view) and any hover preview is dropped with it — a
@@ -3441,6 +3534,56 @@ impl PlutoBrowser {
         )
     }
 
+    /// The open extension popup (Record 148, M10 Rec 11): the
+    /// loaded extension's last-rendered `NativeWidget` tree,
+    /// mapped to real libcosmic widgets — text, buttons,
+    /// sliders, toggles — in the same panel style as the
+    /// bookmarks-bar popups. Widget events route back through
+    /// `Message::ExtUiEvent` and re-render the tree; the Close
+    /// button clears it. A popup is chrome, not a page: it
+    /// never navigates, and it closes on navigation (the
+    /// `NavigateTo` arm clears it — see below).
+    fn extension_popup_overlay(&self) -> Option<Element<'_, Message>> {
+        let (ext_id, tree) = self.open_extension_popup.as_ref()?;
+        let name = self
+            .ext_host
+            .as_ref()
+            .and_then(|host| host.manifest(ext_id))
+            .map(|manifest| manifest.extension.name.clone())
+            .unwrap_or_else(|| ext_id.clone());
+        let items: Vec<Element<'_, Message>> = vec![
+            widget::row([
+                widget::text(name).size(14).width(Length::Fill).into(),
+                widget::button::text("Close")
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::ExtPopupClose)
+                    .into(),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            widget::divider::horizontal::default().into(),
+            crate::extensions::native_widget_element(tree, ext_id),
+        ];
+        let panel = widget::column(items).spacing(8).padding(8);
+        let boxed = widget::container(panel)
+            .width(Length::Fixed(BAR_POPUP_WIDTH))
+            .style(panel_container_style);
+        Some(
+            widget::column([
+                cosmic::iced::widget::space()
+                    .height(Length::Fixed(BAR_POPUP_TOP))
+                    .into(),
+                widget::row([
+                    boxed.into(),
+                    cosmic::iced::widget::space().width(Length::Fill).into(),
+                ])
+                .into(),
+            ])
+            .into(),
+        )
+    }
+
     /// The new-folder dialog (bookmarks round, 2026-11-28): a
     /// small centered overlay asking for the folder name,
     /// prefilled "New folder". Save creates the folder at the
@@ -3876,11 +4019,15 @@ impl PlutoBrowser {
     /// 2026-11-28): the context menu, any open folder dropdown,
     /// and the new-folder dialog. Navigation, menu opens, panel
     /// opens, and dialog opens all close them — a popup never
-    /// outlives the action that superseded it.
+    /// outlives the action that superseded it. The open
+    /// extension popup (Record 148) closes here too: a popup
+    /// is chrome for the page it was opened on, not a
+    /// navigation survivor.
     fn close_bar_popups(&mut self) {
         self.bar_context_menu = None;
         self.open_folder = None;
         self.folder_dialog = None;
+        self.open_extension_popup = None;
     }
 
     /// The active tab's site favicon as decoded pixels, if the
@@ -7481,6 +7628,11 @@ impl Application for PlutoBrowser {
             // closed — a spatial view greeting you on launch
             // is a surprise, same rule as the DevTools panel.
             canvas_open: false,
+            // Record 148 (M10 Rec 11): no extensions loaded
+            // until the first `ext` command creates the host.
+            ext_host: None,
+            ext_tabs: std::sync::Arc::new(crate::extensions::BrowserTabProvider::new()),
+            open_extension_popup: None,
             // Stage 21 (M9 stage 6): the window size starts at
             // the default and is corrected by `WindowResized`;
             // the DevTools height and view come from the
@@ -7807,6 +7959,25 @@ impl Application for PlutoBrowser {
             Message::ToggleFreezeTab => {
                 self.menu_open = false;
                 self.toggle_freeze_tab();
+            }
+            Message::ExtPopupClose => {
+                self.open_extension_popup = None;
+            }
+            Message::ExtUiEvent {
+                ext_id,
+                widget_id,
+                event_type,
+                value,
+            } => {
+                // Record 148 (M10 Rec 11): a widget event in the
+                // open popup — dispatch it into the guest and
+                // re-render from the new tree. A failed dispatch
+                // leaves the old tree up (and logs); the popup
+                // never goes blank on a guest error.
+                let outcome = self.dispatch_ext_event(&ext_id, &widget_id, &event_type, &value);
+                if let Err(e) = outcome {
+                    eprintln!("[pluto] extension {ext_id} event failed: {e}");
+                }
             }
             Message::FreezeTick => {
                 // Record 110: freezing tabs rise toward 1.0
@@ -11083,6 +11254,11 @@ impl Application for PlutoBrowser {
             layers.push(menu);
         }
         if let Some(popup) = self.folder_popup_overlay() {
+            layers.push(popup);
+        }
+        // Record 148 (M10 Rec 11): the open extension popup
+        // rides above the folder popup, below the tab preview.
+        if let Some(popup) = self.extension_popup_overlay() {
             layers.push(popup);
         }
         // Record 142: the tab preview popup rides on top of
@@ -15679,6 +15855,73 @@ mod tests {
     }
 
     #[test]
+    fn ext_load_popup_click_round_trip() {
+        // Record 148 (M10 Rec 11): the whole slice through the
+        // shell — `ext load` the signed Tab Counter fixture,
+        // `ext popup` opens the native-widget overlay, a button
+        // event through `Message::ExtUiEvent` (the same path the
+        // overlay button takes) increments the counter and
+        // re-renders, Close clears the popup.
+        let (dir, home, mut app) = test_shell("ext-round-trip");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pluto-ext/tests/fixtures/tab-counter");
+        assert!(
+            fixture.join("manifest.toml").exists(),
+            "sample fixture missing — run scripts/build-sample-ext.sh"
+        );
+        let loaded = app.execute_cli_command(pluto_cli_core::CliCommand::Ext {
+            action: pluto_cli_core::ExtAction::Load {
+                path: fixture.to_string_lossy().into_owned(),
+            },
+        });
+        assert!(loaded.ok, "ext load failed: {}", loaded.output);
+        assert!(loaded.output.contains("tab-counter"), "{}", loaded.output);
+        let listed = app.execute_cli_command(pluto_cli_core::CliCommand::Ext {
+            action: pluto_cli_core::ExtAction::List,
+        });
+        assert!(listed.ok && listed.output.contains("tab-counter"), "{}", listed.output);
+        let popup = app.execute_cli_command(pluto_cli_core::CliCommand::Ext {
+            action: pluto_cli_core::ExtAction::Popup {
+                id: "tab-counter".to_string(),
+            },
+        });
+        assert!(popup.ok, "ext popup failed: {}", popup.output);
+        assert!(popup.output.contains("Count: 0"), "{}", popup.output);
+        assert!(popup.output.contains("Example Domain"), "{}", popup.output);
+        assert!(app.extension_popup_overlay().is_some());
+        let _ = app.update(Message::ExtUiEvent {
+            ext_id: "tab-counter".to_string(),
+            widget_id: "inc".to_string(),
+            event_type: "click".to_string(),
+            value: String::new(),
+        });
+        let (_, tree) = app
+            .open_extension_popup
+            .as_ref()
+            .expect("popup still open after click");
+        assert!(
+            tree.summarize().contains("Count: 1"),
+            "click should increment: {}",
+            tree.summarize()
+        );
+        // The terminal click path is the same dispatch.
+        let clicked = app.execute_cli_command(pluto_cli_core::CliCommand::Ext {
+            action: pluto_cli_core::ExtAction::Click {
+                id: "tab-counter".to_string(),
+                widget: "reset".to_string(),
+                event: None,
+                value: None,
+            },
+        });
+        assert!(clicked.ok, "ext click failed: {}", clicked.output);
+        assert!(clicked.output.contains("Count: 0"), "{}", clicked.output);
+        let _ = app.update(Message::ExtPopupClose);
+        assert!(app.open_extension_popup.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
     fn dialog_save_persists_tags_and_keyword() {
         let (dir, home, mut app) = test_shell("dialog-tags");
         let url = app.active().active_url.clone();
@@ -16113,7 +16356,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.15"));
+        assert!(response.output.contains("pluto 0.10.16"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -16508,7 +16751,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.15"));
+        assert!(version.output.contains("0.10.16"));
         // The IPC protocol version (Record 141 bumped it 27 ->
         // 28: the page-zoom handshake — `BrowserToRenderer`
         // gains `SetZoom`, appended last so existing postcard
@@ -16550,7 +16793,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.15"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.16"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

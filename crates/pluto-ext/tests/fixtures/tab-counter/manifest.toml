@@ -1,0 +1,10 @@
+[extension]
+name = "Tab Counter"
+version = "0.1.0"
+id = "tab-counter"
+permissions = ["tabs", "ui"]
+entry = "extension.wasm"
+
+[signature]
+public-key = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+signature = "e8dc134ba930f48cb2b7e248743ecfbb4ab2bea35de45554e74c37a592c2fc29e5a692e8c6b0490a0894125eac5ab0e1bed0a371f682ce0c04c54c67a4503700"

@@ -1021,7 +1021,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.15 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.16 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2090,6 +2090,38 @@ privacy controls, and extensibility.
   serialization, no background service-worker lifecycles, no
   untrusted HTML/JS popup sandboxes. Extensions are Wasm components;
   the host is wasmtime.
+  - **Record 148 (M10 Rec 11, first slice — shipped)**: the design
+    below is now real code, not just a sketch. `crates/pluto-ext`
+    is the host (wasmtime 51, component model + async): one
+    `wasmtime::Store` per extension, locked-down `WasiCtx` (no
+    env/args/preopens, sockets denied), `ResourceLimiter` (16 MiB
+    memory, 10k table elements, 4 instances), fuel 5,000,000 per
+    call with epoch interruption, capability-gated linker — WASI
+    always linked, `tabs`/`ui` only when the manifest grants
+    them. `crates/pluto-ext/wit/browser.wit` is the contract
+    (package `pluto:browser@0.10.0`, world `browser-extension`,
+    imports `tabs` + `ui`, exports `on-load` / `on-ui-event`);
+    the sketch's recursive `widget` variant cannot be expressed
+    in WIT, so the first slice uses a flat node list (root index
+    + children indices, validated: empty tree, non-container
+    root, out-of-range child, cycle, and >512 nodes are all
+    rejected). Manifests are Ed25519-signed (`manifest.toml` +
+    `signature`, payload sha256(wasm) || name || version || id ||
+    permissions); unsigned, tampered, or unknown-permission
+    extensions are refused at load. `crates/pluto-ext-sdk` is the
+    guest SDK (`Widget` builders + `Extension` trait +
+    `register_extension!` macro; the macro expands at the guest
+    call site because `wit_bindgen::export!` is private to the
+    crate that ran `generate!`). The sample extension
+    (`crates/pluto-ext-sample`, TabCounter: active tab title+URL,
+    a counter, Increment/Reset buttons) loads end to end:
+    terminal `ext load <dir>`, `ext popup <id>` renders the tree
+    as native libcosmic widgets in a chrome popup, clicks
+    round-trip through `on-ui-event` with fuel refilled first and
+    re-render (`ext click <id> <widget>`). 11 host integration
+    tests + 1 browser round-trip test. Still out: background
+    workers, content scripts, DOM API, storage/http permissions,
+    distribution (no store, no auto-update).
   - **Why Wasm, not native libraries**: Rust has no stable ABI, so
     loading compiled .so/.dll plugins breaks across compiler
     versions. Wasm is the universal, sandboxed plugin target (the

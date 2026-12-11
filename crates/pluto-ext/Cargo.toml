@@ -1,0 +1,30 @@
+[package]
+name = "pluto-ext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pluto native-Wasm extension host: wasmtime component host, manifest/signature verification, popup mapping (Record 148, M10 Rec 11)"
+
+[lib]
+name = "pluto_ext"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pluto-ext"
+path = "src/bin/pluto-ext.rs"
+
+[dependencies]
+wasmtime = { version = "51.0", features = ["component-model", "async"] }
+wasmtime-wasi = "51.0"
+tokio = { version = "1", features = ["full"] }
+ed25519-dalek = "3"
+sha2 = "0.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.7"
+thiserror = "2"
+wit-component = "0.263"
+hex = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

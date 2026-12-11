@@ -27,7 +27,8 @@ use crate::bookmarks::save_bookmarks;
 use crate::history::load_history;
 use pluto_cli_core::{
     BlockerAction, BookmarkAction, CanvasAction, CliCommand, CliRequest, CliResponse,
-    ConsoleAction, DevToolsAction, NetworkAction, TabAction, ThemeMode, cli_socket_path,
+    ConsoleAction, DevToolsAction, ExtAction, NetworkAction, TabAction, ThemeMode,
+    cli_socket_path,
 };
 use cosmic::Application as _;
 use cosmic::app::Task;
@@ -605,6 +606,92 @@ impl PlutoBrowser {
                 env!("CARGO_PKG_VERSION"),
                 pluto_ipc::PROTOCOL_VERSION
             )),
+            CliCommand::Ext { action } => match action {
+                // Record 148 (M10 Rec 11): the extension
+                // terminal commands — the same load → popup →
+                // round-trip the `pluto-ext run` tool proves,
+                // against the shell's real tabs.
+                ExtAction::Load { path } => {
+                    // Clone the provider first: creating the host
+                    // borrows `self` mutably, and the load needs
+                    // the provider at the same time.
+                    let tabs = self.ext_tabs.clone();
+                    let host = match self.ext_host_or_create() {
+                        Ok(host) => host,
+                        Err(e) => return CliOutcome::err(e),
+                    };
+                    match host.load(std::path::Path::new(&path), tabs) {
+                        Ok(id) => {
+                            self.drain_ext_creates();
+                            let name = self
+                                .ext_host
+                                .as_ref()
+                                .and_then(|host| host.manifest(&id))
+                                .map(|m| m.extension.name.clone())
+                                .unwrap_or_default();
+                            CliOutcome::ok(format!("loaded extension {id} ({name})"))
+                        }
+                        Err(e) => CliOutcome::err(format!("extension load failed: {e}")),
+                    }
+                }
+                ExtAction::List => match self.ext_host.as_ref() {
+                    Some(host) => {
+                        let ids = host.loaded_ids();
+                        if ids.is_empty() {
+                            CliOutcome::ok("no extensions loaded".to_string())
+                        } else {
+                            CliOutcome::ok(
+                                ids.iter()
+                                    .map(|id| {
+                                        let name = host
+                                            .manifest(id)
+                                            .map(|m| m.extension.name.clone())
+                                            .unwrap_or_default();
+                                        format!("{id} — {name}")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            )
+                        }
+                    }
+                    None => CliOutcome::ok("no extensions loaded".to_string()),
+                },
+                ExtAction::Popup { id } => {
+                    let tree = {
+                        let host = match self.ext_host_or_create() {
+                            Ok(host) => host,
+                            Err(e) => return CliOutcome::err(e),
+                        };
+                        host.popup(&id)
+                    };
+                    match tree {
+                        Some(Ok(tree)) => {
+                            let summary = tree.summarize();
+                            self.open_extension_popup = Some((id, tree));
+                            CliOutcome::ok(format!("popup: {summary}"))
+                        }
+                        Some(Err(e)) => {
+                            CliOutcome::err(format!("popup malformed: {e}"))
+                        }
+                        None => CliOutcome::err(format!(
+                            "no extension loaded with id {id:?} (or it never rendered a popup)"
+                        )),
+                    }
+                }
+                ExtAction::Click {
+                    id,
+                    widget,
+                    event,
+                    value,
+                } => {
+                    let event = event.unwrap_or_else(|| "click".to_string());
+                    let value = value.unwrap_or_default();
+                    match self.dispatch_ext_event(&id, &widget, &event, &value) {
+                        Ok(summary) => CliOutcome::ok(format!("popup: {summary}")),
+                        Err(e) => CliOutcome::err(format!("extension event failed: {e}")),
+                    }
+                }
+            },
         }
     }
 

@@ -1,0 +1,17 @@
+[package]
+name = "pluto-ext-sample"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone crate: lives inside the pluto folder but is NOT part of the
+# main pluto workspace build (same shape as pluto-archiver). It is
+# built for wasm32-wasip2 by scripts/build-sample-ext.sh and the
+# resulting component is the test fixture the host's tests load.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pluto-ext-sdk = { path = "../pluto-ext-sdk" }
+wit-bindgen = "0.36"

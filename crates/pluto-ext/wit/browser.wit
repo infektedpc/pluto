@@ -1,0 +1,97 @@
+// Pluto extension contract — Record 148 (M10 Rec 11, first slice).
+//
+// Package `pluto:browser@0.10.0`. The top-level world is
+// `browser-extension`: it imports `tabs` and `ui`, and exports
+// `on-load` / `on-ui-event` for the browser to call into the
+// extension.
+//
+// Native Wasm only — no Chrome/Firefox WebExtension support, ever.
+// Extensions are Wasm components; the host is wasmtime.
+//
+// Deviation from the ARCHITECTURE.md design sketch, stated
+// honestly: the sketch's `ui` interface used a recursive `widget`
+// variant (`column(list<widget>)`). WIT variants cannot recurse
+// over themselves that way, so this first slice uses the flat
+// node-list shape proven by `pluto-archiver/wit/archiver.wit`:
+// index 0 is the root container, `children` are indices into the
+// same list. The host maps the flat list to native widgets
+// (`pluto_ext::NativeWidget`); a recursive widget type is a later
+// slice, not a silent change of meaning.
+
+package pluto:browser@0.10.0;
+
+interface tabs {
+    record tab-info {
+        id: u64,
+        url: string,
+        title: string,
+        active: bool,
+    }
+
+    /// The currently active tab, if any.
+    get-active: func() -> option<tab-info>;
+
+    /// Every open tab, active tab included.
+    list-tabs: func() -> list<tab-info>;
+
+    /// Open a new tab. The host decides what "open" means; the
+    /// browser shell opens a real tab, a headless host records
+    /// one. A bad URL is an error, never a silent no-op.
+    create: func(url: string) -> result<tab-info, string>;
+}
+
+interface ui {
+    record button-props {
+        id: string,
+        label: string,
+        active: bool,
+    }
+
+    record slider-props {
+        id: string,
+        label: string,
+        min: f32,
+        max: f32,
+        value: f32,
+    }
+
+    record toggle-props {
+        id: string,
+        label: string,
+        checked: bool,
+    }
+
+    variant widget-kind {
+        column,
+        row,
+        text(string),
+        button(button-props),
+        slider(slider-props),
+        toggle(toggle-props),
+    }
+
+    /// One node of the popup tree. Index 0 is the root
+    /// container; `children` are indices into the same list.
+    record ui-node {
+        kind: widget-kind,
+        children: list<u32>,
+    }
+
+    /// Push a whole new popup tree to the browser chrome. The
+    /// host maps it to native widgets; there is no web view.
+    render-popup: func(nodes: list<ui-node>);
+}
+
+/// The top-level world every extension targets.
+world browser-extension {
+    import tabs;
+    import ui;
+
+    /// Called once, right after the extension is instantiated.
+    export on-load: func();
+
+    /// A user event on a widget in the popup the extension last
+    /// rendered: the widget id, the event type ("click",
+    /// "change"), and the new value ("" for clicks).
+    export on-ui-event: func(id: string, event-type: string, value: string);
+}

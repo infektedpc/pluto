@@ -19,6 +19,8 @@ pluto-ipc.workspace = true
 pluto-js.workspace = true
 pluto-media.workspace = true
 pluto-cli-core.workspace = true
+# Record 148 (M10 Rec 11): the native-Wasm extension host.
+pluto-ext.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 slotmap.workspace = true

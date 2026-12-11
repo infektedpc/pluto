@@ -115,6 +115,12 @@ pub enum CliCommand {
     },
     /// Print the Pluto version and IPC protocol version.
     Version,
+    /// Load, list, and drive native-Wasm extensions
+    /// (Record 148, M10 Rec 11).
+    Ext {
+        #[command(subcommand)]
+        action: ExtAction,
+    },
 }
 
 /// The theme modes, spelled exactly like the persisted
@@ -125,6 +131,40 @@ pub enum ThemeMode {
     Light,
     Dark,
     System,
+}
+
+/// The `ext` subcommands (Record 148, M10 Rec 11): native-Wasm
+/// extensions. `load` verifies the manifest + Ed25519
+/// signature before anything runs; `popup` opens the
+/// extension's popup as native widgets; `click` dispatches one
+/// widget event and re-renders.
+#[derive(Subcommand, Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ExtAction {
+    /// Load an extension directory (manifest.toml + .wasm).
+    Load {
+        /// The extension directory.
+        path: String,
+    },
+    /// List loaded extensions: id + name.
+    List,
+    /// Open an extension's popup (native widgets).
+    Popup {
+        /// The extension id.
+        id: String,
+    },
+    /// Dispatch one widget event into the extension and
+    /// re-render its popup: `ext click <id> <widget> [event]
+    /// [value]` (event defaults to "click", value to "").
+    Click {
+        /// The extension id.
+        id: String,
+        /// The widget id.
+        widget: String,
+        /// The event type ("click" / "change").
+        event: Option<String>,
+        /// The new value ("" for clicks).
+        value: Option<String>,
+    },
 }
 
 /// The `tab` subcommands. A target is a 1-based rail index, or
