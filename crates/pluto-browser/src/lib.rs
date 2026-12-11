@@ -330,6 +330,11 @@ struct Tab {
     /// Rec 9): bytes received vs `Content-Length` (`None` =
     /// indeterminate). Cleared on commit.
     progress: Option<(u64, Option<u64>)>,
+    /// When the last `LoadProgress` event landed (record 158):
+    /// the glow's stale-progress settle reads it — progress
+    /// that stops moving without a commit clearing it settles
+    /// the glow instead of freezing the arc mid-animation.
+    progress_at: Option<std::time::Instant>,
     /// The tab's console lines (Stage 17, M9 stages 1–2): the
     /// `(level, message)` pairs the worker drains once per tick
     /// (`RendererToBrowser::ConsoleLines`), plus the DevTools
@@ -504,6 +509,7 @@ impl Tab {
             status: format!("Loading {url}…"),
             pending_url: Some(url),
             progress: None,
+            progress_at: None,
             console_lines: Vec::new(),
             settings_draft: None,
             inspector_epoch: 0,
@@ -2187,7 +2193,10 @@ impl PlutoBrowser {
     /// fading. The ticker subscription runs only while this is
     /// true.
     fn glow_animating(&self) -> bool {
-        self.address_glow_fade.is_some()
+        // Record 158: the ticker also runs while the active
+        // tab has load progress, so stale progress (events
+        // stopped, no commit cleared it) can settle itself.
+        self.address_glow_fade.is_some() || self.active().progress.is_some()
     }
 
     /// Start the address-bar glow's post-load fade (2026-11-30):
@@ -3725,7 +3734,10 @@ impl PlutoBrowser {
             children.push(self.tab_button(i, tab, width));
         }
         children.push(
-            widget::button::text("+")
+            // Record 158: an icon button with the bundled plus
+            // SVG, not a text "+": the text glyph rendered
+            // dark on-box instead of white (see PLUS_ICON_SVG).
+            widget::button::icon(bundled_icon(PLUS_ICON_SVG))
                 .class(plus_button_style())
                 .on_press(Message::NewTab)
                 .width(Length::Fixed(TAB_BAR_BUTTON))
@@ -3830,8 +3842,11 @@ impl PlutoBrowser {
         // colour is the chip's own background, so it is
         // invisible over empty space and only shows where
         // glyphs run under it.
+        // Record 158: the fade canvas computes its end colour
+        // at draw time from the widget tree's theme (see
+        // `TabTitleFade`) — no global-theme read here, so the
+        // fade always lands on this chip's actual background.
         let theme = cosmic::theme::active();
-        let fade_end = tab_chip_background(&theme, active, tab.frozen);
         let title_area = cosmic::iced::widget::stack(vec![
             widget::container(
                 widget::text(title)
@@ -3844,7 +3859,10 @@ impl PlutoBrowser {
             .align_y(Alignment::Center)
             .into(),
             widget::container(
-                cosmic::iced::widget::canvas(TabTitleFade { end: fade_end })
+                cosmic::iced::widget::canvas(TabTitleFade {
+                    active,
+                    frozen: tab.frozen,
+                })
                     .width(Length::Fixed(TAB_TITLE_FADE_WIDTH))
                     .height(Length::Fill),
             )
@@ -3867,6 +3885,16 @@ impl PlutoBrowser {
                 .align_y(Alignment::Center),
         )
         .class(cosmic::theme::Button::Transparent)
+        // Record 158: a stable widget id per tab, keyed by the
+        // tab's own id — without it iced reconciles the strip
+        // by position, so closing a tab shifts every later
+        // chip into its neighbour's widget state and the
+        // closed chip's rectangle lingered as a grey/black
+        // ghost in the strip (Joel's screenshots).
+        .id(cosmic::iced::core::widget::Id::from(format!(
+            "pluto-tab-{}",
+            tab.id
+        )))
         .on_press(Message::SelectTab(index))
         .width(Length::Fixed(width))
         .height(Length::Fixed(TAB_BAR_BUTTON));
@@ -5595,6 +5623,17 @@ pub const FOLDER_DIALOG_WIDTH: f32 = 320.0;
 /// have no favicon to load).
 pub const FOLDER_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M2 4.5V4a1 1 0 0 1 1-1h3l1.5 2H13a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4.5z" fill="currentColor"/></svg>"##;
 
+/// The tab strip's "+" new-tab glyph (record 158): a built-in
+/// 16×16 SVG, same treatment as the folder glyph. It was a
+/// text "+" in a text button, and on-box it rendered dark
+/// instead of Joel's white (2026-11-30 spec) — the label's
+/// colour does not reliably follow the button style's
+/// `text_color` through libcosmic's text-button builder. As
+/// an icon in an icon button it takes the style's
+/// `icon_color` exactly like the nav icons (white idle,
+/// accent on hover — see `plus_button_style`).
+pub const PLUS_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M7 2h2v5h5v2H9v5H7V9H2V7h5z" fill="currentColor"/></svg>"##;
+
 /// The bookmarks bar's pencil glyph (bookmarks round,
 /// 2026-11-28): a built-in 16×16 SVG, same treatment as the
 /// folder glyph — the edit-mode toggle at the bar's far right.
@@ -5719,6 +5758,32 @@ pub fn tab_width_for(tab_count: usize, strip_width: f32) -> f32 {
     width.clamp(TAB_MIN_WIDTH, TAB_WIDTH)
 }
 
+/// The tab strip's maximum scroll offset for `tab_count` tabs
+/// in a strip `strip_width` wide (record 158): content width
+/// (tabs at their shared width + gaps + the "+" button) minus
+/// the scrollable's viewport, floored at 0. Pure, so closing
+/// a tab can clamp the stored offset immediately instead of
+/// waiting for the scrollable's next viewport report — a
+/// stale offset past the new end left the strip scrolled
+/// into empty space where the closed tab's chip had been
+/// (the ghost rectangles). When the strip overflows, the
+/// arrows take their space out of the viewport first, the
+/// same reserve `tab_width_for` computes from.
+pub fn tab_strip_max_scroll(tab_count: usize, strip_width: f32) -> f32 {
+    if tab_count == 0 {
+        return 0.0;
+    }
+    let count = tab_count as f32;
+    let width = tab_width_for(tab_count, strip_width);
+    let content = count * width + count * TAB_GAP + TAB_BAR_BUTTON;
+    let viewport = if tab_strip_overflow(tab_count, strip_width) {
+        strip_width - 2.0 * (TAB_BAR_BUTTON + TAB_GAP)
+    } else {
+        strip_width
+    };
+    (content - viewport).max(0.0)
+}
+
 /// The scroll target for a strip arrow (record 142): one tab
 /// width in `direction` (-1 left, +1 right), clamped to
 /// `[0, max_offset]`. Pure, so the arrow behaviour is
@@ -5770,8 +5835,19 @@ pub fn tab_title_fade_gradient(
 /// empty space and only shows where glyphs run under it. The
 /// canvas itself captures no input — it rides inside the tab
 /// button, and clicks still reach the button.
+///
+/// Record 158: the end colour is computed in `draw` from the
+/// theme the widget tree hands the canvas — the same theme
+/// context the chip's container style closure receives. It
+/// used to be read in `tab_button` from the global active
+/// theme, whose `current_container` is not the header bar's
+/// container, so the fade's end colour could differ from the
+/// chip actually painted under it: on-box one tab faded and
+/// the rest hard-clipped. Every tab now fades to its own
+/// chip colour, active, inactive, and frozen alike.
 struct TabTitleFade {
-    end: cosmic::iced::core::Color,
+    active: bool,
+    frozen: bool,
 }
 
 impl
@@ -5787,13 +5863,17 @@ impl
         &self,
         _state: &Self::State,
         renderer: &cosmic::iced::Renderer,
-        _theme: &cosmic::Theme,
+        theme: &cosmic::Theme,
         bounds: cosmic::iced::core::Rectangle,
         _cursor: cosmic::iced::core::mouse::Cursor,
     ) -> Vec<cosmic::iced::widget::canvas::Geometry> {
         if bounds.width < 1.0 || bounds.height < 1.0 {
             return Vec::new();
         }
+        // Record 158: end colour from THIS theme (the widget
+        // tree's, matching the chip style closure), never the
+        // global active theme read at view-build time.
+        let end = tab_chip_background(theme, self.active, self.frozen);
         let mut frame = cosmic::iced::widget::canvas::Frame::new(
             renderer,
             cosmic::iced::core::Size::new(bounds.width, bounds.height),
@@ -5804,11 +5884,139 @@ impl
                 cosmic::iced::core::Size::new(bounds.width, bounds.height),
             ),
             cosmic::iced::widget::canvas::Fill::from(tab_title_fade_gradient(
-                self.end,
+                end,
                 bounds.width,
             )),
         );
         vec![frame.into_geometry()]
+    }
+}
+
+/// The page scrollbar's thumb for one axis (record 158):
+/// `(offset, length)` along a track of `track` px, or `None`
+/// when the page cannot scroll that way (`max_scroll` zero,
+/// negative, or non-finite — the compositor's unbounded
+/// pre-first-list maximum). `viewport` and `max_scroll` are
+/// CSS px (the compositor's units); the thumb's length is
+/// the visible fraction of the content, floored so a huge
+/// page still shows a grabbable-looking thumb, and its
+/// offset tracks `scroll / max_scroll` exactly — at the top
+/// it touches the track's start, at the bottom its end.
+/// Pure, so presence and geometry are unit-tested without
+/// rendering: a scrollable page shows a scrollbar, a page
+/// that fits shows none (stuff.com showed none either way —
+/// there was no page scrollbar at all).
+pub fn scrollbar_thumb(
+    track: f32,
+    viewport: f32,
+    max_scroll: f32,
+    scroll: f32,
+) -> Option<(f32, f32)> {
+    if track < 1.0 || viewport <= 0.0 || !max_scroll.is_finite() || max_scroll <= 0.0 {
+        return None;
+    }
+    let content = viewport + max_scroll;
+    let len = (track * viewport / content).clamp(24.0_f32.min(track), track);
+    let frac = (scroll / max_scroll).clamp(0.0, 1.0);
+    Some(((track - len) * frac, len))
+}
+
+/// The page scrollbar overlay (record 158): a canvas over
+/// the viewport's right (and, when the page scrolls
+/// sideways, bottom) edge. It captures no input — the
+/// canvas program never publishes or captures, so wheel and
+/// clicks still reach the page under it. Colours are
+/// Pluto's: accent `#3E88FF` thumb on a translucent base
+/// `#2E2E2E` track.
+struct PageScrollbar {
+    /// Compositor scroll offset, CSS px.
+    scroll: (f32, f32),
+    /// Compositor maximum scroll, CSS px (infinite until the
+    /// first display list lands — no bar then).
+    max_scroll: (f32, f32),
+    /// Page zoom: the CSS viewport is bounds / zoom.
+    zoom: f32,
+}
+
+impl
+    cosmic::iced::widget::canvas::Program<
+        Message,
+        cosmic::Theme,
+        cosmic::iced::Renderer,
+    > for PageScrollbar
+{
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &cosmic::iced::Renderer,
+        _theme: &cosmic::Theme,
+        bounds: cosmic::iced::core::Rectangle,
+        _cursor: cosmic::iced::core::mouse::Cursor,
+    ) -> Vec<cosmic::iced::widget::canvas::Geometry> {
+        use cosmic::iced::core::{Color, Point, Size};
+        use cosmic::iced::widget::canvas::{Fill, Frame, Path};
+        if bounds.width < 1.0 || bounds.height < 1.0 || self.zoom <= 0.0 {
+            return Vec::new();
+        }
+        const BAR: f32 = 8.0;
+        const INSET: f32 = 2.0;
+        let track_color = Color::from_rgba8(0x2e, 0x2e, 0x2e, 0.45);
+        let thumb_color = address_glow::GLOW_BLUE;
+        let mut frame = Frame::new(renderer, Size::new(bounds.width, bounds.height));
+        let mut drew = false;
+        if let Some((offset, len)) = scrollbar_thumb(
+            bounds.height,
+            bounds.height / self.zoom,
+            self.max_scroll.1,
+            self.scroll.1,
+        ) {
+            frame.fill(
+                &Path::rectangle(
+                    Point::new(bounds.width - BAR - INSET, 0.0),
+                    Size::new(BAR, bounds.height),
+                ),
+                Fill::from(track_color),
+            );
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(bounds.width - BAR - INSET, offset),
+                    Size::new(BAR, len),
+                    (BAR / 2.0).into(),
+                ),
+                Fill::from(thumb_color),
+            );
+            drew = true;
+        }
+        if let Some((offset, len)) = scrollbar_thumb(
+            bounds.width,
+            bounds.width / self.zoom,
+            self.max_scroll.0,
+            self.scroll.0,
+        ) {
+            frame.fill(
+                &Path::rectangle(
+                    Point::new(0.0, bounds.height - BAR - INSET),
+                    Size::new(bounds.width, BAR),
+                ),
+                Fill::from(track_color),
+            );
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(offset, bounds.height - BAR - INSET),
+                    Size::new(len, BAR),
+                    (BAR / 2.0).into(),
+                ),
+                Fill::from(thumb_color),
+            );
+            drew = true;
+        }
+        if drew {
+            vec![frame.into_geometry()]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -6144,9 +6352,10 @@ fn icon_button_style() -> cosmic::theme::Button {
     }
 }
 
-/// A `Button::Custom` style like `small_button_style(Text,
-/// false)` for the header tab strip's "+" new-tab button
-/// (record 110): the "+" glyph is white idle and the accent
+/// A `Button::Custom` style like the nav icons' `Button::Icon`
+/// for the header tab strip's "+" new-tab button
+/// (record 110; icon glyph since record 158): the plus is
+/// white idle and the accent
 /// `#3E88FF` while hovered (Joel, 2026-11-30: white plus icon,
 /// blue on hover), resolved through
 /// `shell_theme::plus_glyph_color` so the palette stays in one
@@ -6162,7 +6371,7 @@ fn plus_button_style() -> cosmic::theme::Button {
                     theme,
                     focused,
                     false,
-                    &cosmic::theme::Button::Text,
+                    &cosmic::theme::Button::Icon,
                 );
             style.border_radius = radius;
             let glyph = crate::shell_theme::plus_glyph_color(theme, false);
@@ -6174,7 +6383,7 @@ fn plus_button_style() -> cosmic::theme::Button {
             let mut style: ButtonStyle =
                 <cosmic::Theme as cosmic::widget::button::Catalog>::disabled(
                     theme,
-                    &cosmic::theme::Button::Text,
+                    &cosmic::theme::Button::Icon,
                 );
             style.border_radius = radius;
             style
@@ -6185,7 +6394,7 @@ fn plus_button_style() -> cosmic::theme::Button {
                     theme,
                     focused,
                     false,
-                    &cosmic::theme::Button::Text,
+                    &cosmic::theme::Button::Icon,
                 );
             style.border_radius = radius;
             let glyph = crate::shell_theme::plus_glyph_color(theme, true);
@@ -6199,7 +6408,7 @@ fn plus_button_style() -> cosmic::theme::Button {
                     theme,
                     focused,
                     false,
-                    &cosmic::theme::Button::Text,
+                    &cosmic::theme::Button::Icon,
                 );
             style.border_radius = radius;
             style
@@ -7963,6 +8172,27 @@ impl Application for PlutoBrowser {
                 // index, so the hover preview (if any) is stale.
                 self.tab_preview = None;
                 self.close_tab(index);
+                // Record 158: clamp the strip's scroll to the
+                // new content end NOW, and drive the
+                // scrollable there — the stored offset/max
+                // otherwise stay stale until the next viewport
+                // report, leaving the strip scrolled past the
+                // last tab into the closed chip's ghost.
+                let max = tab_strip_max_scroll(
+                    self.tabs.len(),
+                    tab_strip_width(self.window_size.0),
+                );
+                self.tab_scroll_max = max;
+                if self.tab_scroll_offset > max {
+                    self.tab_scroll_offset = max;
+                    return cosmic::iced::widget::scrollable::scroll_to(
+                        cosmic::iced::core::widget::Id::new(TAB_STRIP_SCROLL_ID),
+                        cosmic::iced::core::widget::operation::scrollable::AbsoluteOffset {
+                            x: Some(max),
+                            y: None,
+                        },
+                    );
+                }
             }
             Message::SelectTab(index) => {
                 // Record 142: selecting a tab moves the hover
@@ -8541,6 +8771,7 @@ impl Application for PlutoBrowser {
                         // glow fade from the previous page.
                         let tab = &mut self.tabs[tab_index];
                         tab.progress = Some((received, total));
+                        tab.progress_at = Some(std::time::Instant::now());
                         self.address_glow_fade = None;
                     }
                     RendererToBrowser::ConsoleLines { lines } => {
@@ -10320,6 +10551,26 @@ impl Application for PlutoBrowser {
                 self.close_bar_popups();
             }
             Message::GlowTick => {
+                // Record 158: stale progress settles — if the
+                // active tab's progress events stopped for
+                // GLOW_STALE_PROGRESS_SECS without a commit /
+                // failure / crash clearing them, the load has
+                // settled silently; clear the progress and run
+                // the normal flash + fade instead of leaving
+                // the arc frozen mid-animation (rocket.com).
+                if self.address_glow_fade.is_none() {
+                    let stale = self.active().progress.is_some()
+                        && self.active().progress_at.is_some_and(|at| {
+                            at.elapsed().as_secs_f32()
+                                >= address_glow::GLOW_STALE_PROGRESS_SECS
+                        });
+                    if stale {
+                        let index = self.active_tab;
+                        self.start_address_glow_fade(index);
+                        self.tabs[index].progress = None;
+                        self.tabs[index].progress_at = None;
+                    }
+                }
                 // Address-bar glow (2026-11-30): advance the
                 // post-load flash + fade; at the end of the fade
                 // the glow is gone (and the ticker with it — see
@@ -10630,6 +10881,14 @@ impl Application for PlutoBrowser {
                     // Record 135: a real size is new geometry —
                     // mark it dirty for the debounced save.
                     self.geometry_dirty = true;
+                    // Record 158: a resize (maximise /
+                    // un-maximise) ends any running glow fade —
+                    // the flash outline was traced for the old
+                    // bar geometry and must not linger detached
+                    // across the new one. A live load's glow
+                    // redraws from current bounds every frame
+                    // and is untouched.
+                    self.address_glow_fade = None;
                 }
                 // Corner fix (2026-11-30): a resize is exactly
                 // when libcosmic overwrites `sharp_corners` with
@@ -11213,7 +11472,14 @@ impl Application for PlutoBrowser {
                 None => widget::text("Settings").size(20).into(),
             }
         } else {
-            cosmic::iced::widget::Shader::new(WebViewport {
+            // Record 158: the page scrollbar rides over the
+            // viewport's edges (a canvas stack layer — it
+            // captures no input, so wheel/clicks still reach
+            // the page). It draws only when the compositor
+            // says the page can scroll; before the first list
+            // the maximum is unbounded and no bar shows.
+            cosmic::iced::widget::stack(vec![
+                cosmic::iced::widget::Shader::new(WebViewport {
                 clear_color: [1.0, 1.0, 1.0, 1.0],
                 display: active.compositor.display(),
                 resources: Arc::clone(&active.resources),
@@ -11235,7 +11501,19 @@ impl Application for PlutoBrowser {
                     pluto_ipc::CursorKind::Pointer => cosmic::iced::mouse::Interaction::Pointer,
                     pluto_ipc::CursorKind::Text => cosmic::iced::mouse::Interaction::Text,
                 },
-            })
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+                cosmic::iced::widget::canvas(PageScrollbar {
+                    scroll: active.compositor.scroll(),
+                    max_scroll: active.compositor.max_scroll(),
+                    zoom: active.zoom,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            ])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -12512,6 +12790,109 @@ mod tests {
                 "chip background must equal the fade end colour (active={active}, frozen={frozen})"
             );
         }
+    }
+
+    // Record 158: the page scrollbar shows exactly when the
+    // page can scroll — no bar for a page that fits, none
+    // before the first list (unbounded maximum), and the
+    // thumb tracks scroll from track start to track end.
+    #[test]
+    fn record158_scrollbar_thumb_presence_and_geometry() {
+        // Fits / unbounded / degenerate: no bar.
+        assert_eq!(scrollbar_thumb(800.0, 800.0, 0.0, 0.0), None);
+        assert_eq!(scrollbar_thumb(800.0, 800.0, f32::INFINITY, 0.0), None);
+        assert_eq!(scrollbar_thumb(0.0, 800.0, 400.0, 0.0), None);
+        // Content twice the viewport: half-track thumb.
+        let (off, len) = scrollbar_thumb(800.0, 800.0, 800.0, 0.0).unwrap();
+        assert_eq!((off, len), (0.0, 400.0));
+        // Halfway and bottom.
+        assert_eq!(scrollbar_thumb(800.0, 800.0, 800.0, 400.0), Some((200.0, 400.0)));
+        assert_eq!(scrollbar_thumb(800.0, 800.0, 800.0, 800.0), Some((400.0, 400.0)));
+        // Overscroll clamps to the end, never past it.
+        assert_eq!(scrollbar_thumb(800.0, 800.0, 800.0, 9999.0), Some((400.0, 400.0)));
+        // A huge page still shows the 24 px floor thumb.
+        let (_, len) = scrollbar_thumb(800.0, 800.0, 800_000.0, 0.0).unwrap();
+        assert_eq!(len, 24.0);
+    }
+
+    // Record 158: closing a tab clamps the strip scroll to
+    // the new content end immediately (no ghost space), and
+    // the max-scroll math agrees with the strip geometry.
+    #[test]
+    fn record158_close_tab_clamps_strip_scroll() {
+        // No overflow: no scroll room at any count that fits.
+        assert_eq!(tab_strip_max_scroll(3, 1776.0), 0.0);
+        assert_eq!(tab_strip_max_scroll(0, 1776.0), 0.0);
+        // Overflow at minimum width: content minus viewport.
+        let max = tab_strip_max_scroll(40, 656.0);
+        assert!(max > 0.0);
+        assert!(tab_strip_max_scroll(39, 656.0) < max);
+        let (dir, home, mut app) = test_shell("record158-ghost");
+        for i in 0..6 {
+            app.new_tab(format!("https://example.com/{i}"));
+        }
+        app.window_size = (800.0, 600.0);
+        app.tab_scroll_offset = 9999.0;
+        app.tab_scroll_max = 9999.0;
+        let _ = app.update(Message::CloseTab(1));
+        let expect = tab_strip_max_scroll(app.tabs.len(), tab_strip_width(800.0));
+        assert_eq!(app.tab_scroll_max, expect);
+        assert_eq!(app.tab_scroll_offset, expect);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // Record 158: the plus is an icon glyph now — its style
+    // paints the icon white idle and accent hovered, on the
+    // plain Icon button background (like the nav icons).
+    #[test]
+    fn record158_plus_style_is_white_idle_accent_hovered() {
+        let theme = cosmic::Theme::dark();
+        let (active, hovered) = match plus_button_style() {
+            cosmic::theme::Button::Custom {
+                active, hovered, ..
+            } => (active, hovered),
+            _ => panic!("plus_button_style must be Button::Custom"),
+        };
+        assert_eq!(
+            active(false, &theme).icon_color,
+            Some(crate::shell_theme::white(&theme))
+        );
+        assert_eq!(
+            hovered(false, &theme).icon_color,
+            Some(crate::shell_theme::accent(&theme))
+        );
+        // The glyph itself is a plus: two bars in the SVG.
+        let svg = std::str::from_utf8(PLUS_ICON_SVG).unwrap();
+        assert!(svg.contains("M7 2h2v5h5v2H9v5H7V9H2V7h5z"));
+    }
+
+    // Record 158: stale load progress settles the glow, and
+    // a resize ends a running fade (old-geometry outline).
+    #[test]
+    fn record158_glow_settles_stale_progress_and_resize_ends_fade() {
+        let (dir, home, mut app) = test_shell("record158-glow");
+        // Fresh progress does not settle.
+        app.active_mut().progress = Some((10, None));
+        app.active_mut().progress_at = Some(std::time::Instant::now());
+        let _ = app.update(Message::GlowTick);
+        assert!(app.active().progress.is_some());
+        // Stale progress settles: cleared, fade started.
+        app.active_mut().progress_at = Some(
+            std::time::Instant::now()
+                - std::time::Duration::from_secs_f32(
+                    address_glow::GLOW_STALE_PROGRESS_SECS + 1.0,
+                ),
+        );
+        let _ = app.update(Message::GlowTick);
+        assert!(app.active().progress.is_none());
+        assert!(app.address_glow_fade.is_some());
+        // A resize ends the fade at once.
+        let _ = app.update(Message::WindowResized(1600.0, 900.0));
+        assert!(app.address_glow_fade.is_none());
+        assert_eq!(app.window_size, (1600.0, 900.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
     }
 
     // Record 142: an arrow step is one tab width, clamped to
@@ -16513,7 +16894,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.25"));
+        assert!(response.output.contains("pluto 0.10.26"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -16908,7 +17289,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.25"));
+        assert!(version.output.contains("0.10.26"));
         // The IPC protocol version (Record 141 bumped it 27 ->
         // 28: the page-zoom handshake — `BrowserToRenderer`
         // gains `SetZoom`, appended last so existing postcard
@@ -16950,7 +17331,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.25"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.26"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

@@ -222,6 +222,32 @@ fn push_arc(pts: &mut Vec<Point>, center: Point, radius: f32, start_deg: f32, en
     }
 }
 
+/// The glow ring's outline for a canvas of `bounds` (record
+/// 158): recomputed from the CURRENT bounds on every draw, so
+/// a resize / maximise / un-maximise can never leave the ring
+/// tracing the address bar's old geometry — the detached,
+/// split glow Joel saw after un-maximising. The ring sits
+/// [`GLOW_OUTSET`] outside the bar on every side; the outline
+/// starts at the top-centre of the current width.
+pub fn glow_outline(bounds: Rectangle, radius: f32) -> Vec<Point> {
+    rounded_rect_outline(
+        -GLOW_OUTSET,
+        -GLOW_OUTSET,
+        bounds.width + 2.0 * GLOW_OUTSET,
+        bounds.height + 2.0 * GLOW_OUTSET,
+        radius + GLOW_OUTSET,
+    )
+}
+
+/// How long load progress may sit unchanged before the glow
+/// settles itself (record 158): a load whose progress events
+/// stop without a commit / failure / crash clearing them left
+/// the arc frozen mid-animation forever (rocket.com). Ten
+/// seconds of silence is a settled load, not a slow one — the
+/// document request timeout is 30 s and progress events ride
+/// every chunk, so a live load never goes this quiet.
+pub const GLOW_STALE_PROGRESS_SECS: f32 = 10.0;
+
 /// The frame's clip bounds for a canvas of `bounds`: the canvas
 /// itself, expanded by [`GLOW_CLIP_MARGIN`] on every side so the
 /// ring, halo, and comet dot (all drawn outside the bar's
@@ -389,13 +415,7 @@ impl<Message> canvas::Program<Message, cosmic::Theme, cosmic::iced::Renderer> fo
         // `with_bounds` with the clip expanded past the ring is
         // the documented escape hatch for exactly this.
         let mut frame = Frame::with_bounds(renderer, glow_frame_bounds(bounds));
-        let points = rounded_rect_outline(
-            -GLOW_OUTSET,
-            -GLOW_OUTSET,
-            bounds.width + 2.0 * GLOW_OUTSET,
-            bounds.height + 2.0 * GLOW_OUTSET,
-            self.radius + GLOW_OUTSET,
-        );
+        let points = glow_outline(bounds, self.radius);
         let total = polyline_length(&points);
         if total <= 0.0 {
             return Vec::new();
@@ -514,6 +534,30 @@ mod tests {
         assert!(clip.x < -GLOW_OUTSET - 3.5 && clip.y < -GLOW_OUTSET - 3.5);
         assert!(clip.x + clip.width > 800.0 + GLOW_OUTSET + 3.5);
         assert!(clip.y + clip.height > 40.0 + GLOW_OUTSET + 3.5);
+    }
+
+    #[test]
+    fn record158_glow_outline_tracks_current_bounds() {
+        // Record 158: the ring is recomputed from the current
+        // bounds every draw — after a maximise the outline's
+        // top-centre and right edge move with the bar, never
+        // tracing the old geometry (the detached/split glow).
+        let small = Rectangle::new(Point::new(200.0, 60.0), Size::new(600.0, 36.0));
+        let big = Rectangle::new(Point::new(200.0, 60.0), Size::new(1500.0, 36.0));
+        let a = glow_outline(small, 4.0);
+        let b = glow_outline(big, 4.0);
+        // Start: top-centre of the CURRENT width (ring outset
+        // included), at the ring's top edge.
+        assert!(approx(a[0].x, 300.0) && approx(a[0].y, -GLOW_OUTSET));
+        assert!(approx(b[0].x, 750.0) && approx(b[0].y, -GLOW_OUTSET));
+        // Right edge: current width + outset, both sizes.
+        let max_x = |pts: &[Point]| pts.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+        assert!(approx(max_x(&a), 600.0 + GLOW_OUTSET));
+        assert!(approx(max_x(&b), 1500.0 + GLOW_OUTSET));
+        // Bottom edge likewise; the two outlines differ.
+        let max_y = |pts: &[Point]| pts.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+        assert!(approx(max_y(&a), 36.0 + GLOW_OUTSET));
+        assert!(polyline_length(&b) > polyline_length(&a));
     }
 
     #[test]

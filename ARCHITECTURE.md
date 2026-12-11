@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.25 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.26 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2239,7 +2239,40 @@ privacy controls, and extensibility.
   completion without waiting for in-flight async scripts
   (the pre-existing v1 model), and an async module whose
   entry landed in the window still walks its import graph
-  before commit).
+  before commit). And the chrome UI bug round (Record 158:
+  Joel's 2026-12-10/11 screenshots, five still-broken chrome
+  bugs. (1) Glow bar: the ring outline is recomputed from
+  the canvas's current bounds on every draw
+  (`address_glow::glow_outline`), a window resize ends any
+  running post-load fade instead of leaving its
+  old-geometry outline detached across the new bar, and
+  load progress that stops moving for 10 s without a commit
+  clearing it settles itself into the normal flash + fade
+  instead of freezing the arc mid-animation (rocket.com).
+  (2) Page scrollbar: there was none at all — a canvas
+  overlay now rides the viewport's right (and bottom, when
+  the page scrolls sideways) edge, accent `#3E88FF` thumb
+  on a translucent base track, drawn exactly when the
+  compositor's maximum scroll says the page can scroll
+  that way, capturing no input. (3) Ghost tabs: each tab
+  chip carries a stable widget id keyed by the tab's own
+  id (position-based reconciliation shifted later chips
+  into the closed chip's widget state), and closing a tab
+  clamps the strip scroll to the new content end at once
+  (`tab_strip_max_scroll`) instead of leaving it scrolled
+  into the closed chip's space. (4) Plus icon: the "+"
+  was a text glyph in a text button and rendered dark
+  instead of Joel's white; it is now a bundled SVG in an
+  icon button, white idle / accent on hover through the
+  style's `icon_color`, like the nav icons. (5) Tab title
+  fade: the fade's end colour is computed at draw time
+  from the widget tree's theme — the same context the chip
+  style closure receives — instead of the global active
+  theme read at view-build time, whose container differed
+  from the header bar's, so one tab faded and the rest
+  hard-clipped; every tab now fades to its own chip
+  colour. Tab thumbnails and favicons are explicitly not
+  in this record).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:
