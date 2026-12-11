@@ -1848,6 +1848,16 @@ impl PlutoBrowser {
     /// a new blank tab shows the blank page at once (record 131:
     /// no splash, no slide — tab switches are instant).
     fn new_tab(&mut self, url: String) {
+        // Record 151: the tab being switched away from stops
+        // producing frames — its worker hears it before the new
+        // tab becomes active (a no-op when this is the first tab).
+        if !self.tabs.is_empty() {
+            let old_id = self.tabs[self.active_tab].id;
+            self.send_command_to(
+                old_id,
+                BrowserToRenderer::SetTabVisible { visible: false },
+            );
+        }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(Tab::new(id, url));
@@ -1930,6 +1940,15 @@ impl PlutoBrowser {
         } else if index < self.active_tab {
             self.active_tab -= 1;
         }
+        // Record 151: the tab that becomes active was
+        // backgrounded — tell its worker it draws again (a
+        // no-op duplicate when the closed tab was not the
+        // active one).
+        let active_id = self.tabs[self.active_tab].id;
+        self.send_command_to(
+            active_id,
+            BrowserToRenderer::SetTabVisible { visible: true },
+        );
         // Record 107: tell every remaining tab's worker a tab
         // closed, so a `WindowProxy` held by another tab reads
         // `closed === true` — user closes included, not just
@@ -1965,7 +1984,21 @@ impl PlutoBrowser {
         if self.tabs[index].frozen {
             self.unfreeze_tab(index);
         }
+        // Record 151: the switch is a visibility change — the
+        // old tab stops producing frames, the new one starts.
+        // (The unfreeze above already syncs a respawned worker
+        // at `RendererReady`; this is a harmless duplicate for it.)
+        let old_id = self.tabs[self.active_tab].id;
+        self.send_command_to(
+            old_id,
+            BrowserToRenderer::SetTabVisible { visible: false },
+        );
         self.active_tab = index;
+        let new_id = self.tabs[index].id;
+        self.send_command_to(
+            new_id,
+            BrowserToRenderer::SetTabVisible { visible: true },
+        );
         // The newly active tab's compositor is already holding
         // its last-good list — switching shows it at once, with
         // no re-fetch and no re-layout. Its worker already knows
@@ -8052,6 +8085,15 @@ impl Application for PlutoBrowser {
                 );
                 self.send_command_to(tab_id, BrowserToRenderer::SetVisible { visible });
                 self.send_command_to(tab_id, BrowserToRenderer::SetFocused { focused: visible });
+                // Record 151: sync per-tab visibility — a
+                // (re)started worker defaults to visible, so a
+                // background tab's worker would otherwise flood
+                // submits nobody draws (the stuck-epoch flood).
+                let tab_visible = self.tab_index(tab_id) == Some(self.active_tab);
+                self.send_command_to(
+                    tab_id,
+                    BrowserToRenderer::SetTabVisible { visible: tab_visible },
+                );
                 // M6 Phase 3 (Rec 12): a (re)started worker gets
                 // the current OS theme, so its first layout
                 // evaluates `prefers-color-scheme` correctly.
@@ -8446,10 +8488,29 @@ impl Application for PlutoBrowser {
                         // sending); the shell inserts what arrives.
                         // `Arc::make_mut` clones the table only
                         // when a submitted list still holds it.
+                        // Record 151: an update to an id the
+                        // table already holds is new pixels for
+                        // a texture the GPU may already have
+                        // uploaded (an animated GIF frame) — mark
+                        // it dirty so the next prepare re-uploads
+                        // just that texture (see
+                        // `PaintRenderer::advance_image_frame`).
+                        // A first insert needs no mark: the
+                        // submit that follows it uploads the
+                        // pixels fresh. Without this, the worker's
+                        // identical-submit dedup would freeze
+                        // GIFs — the list would never re-send,
+                        // and nothing would tell the GPU the
+                        // pixels changed.
                         let tab = &mut self.tabs[tab_index];
+                        let was_present =
+                            tab.resources.resources.contains_key(&resource_id);
                         Arc::make_mut(&mut tab.resources)
                             .resources
                             .insert(resource_id, resource);
+                        if was_present {
+                            tab.video_dirty.lock().unwrap().insert(resource_id);
+                        }
                     }
                     RendererToBrowser::VideoFrame { epoch: _, frame } => {
                         // One decoded video frame, out-of-band
@@ -16428,7 +16489,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.18"));
+        assert!(response.output.contains("pluto 0.10.19"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -16823,7 +16884,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.18"));
+        assert!(version.output.contains("0.10.19"));
         // The IPC protocol version (Record 141 bumped it 27 ->
         // 28: the page-zoom handshake — `BrowserToRenderer`
         // gains `SetZoom`, appended last so existing postcard
@@ -16865,7 +16926,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.18"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.19"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

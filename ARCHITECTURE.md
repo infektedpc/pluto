@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.18 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.19 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2040,7 +2040,56 @@ privacy controls, and extensibility.
   the bytes that arrived (10 s idle), and a fetch that never
   answers — including one queued behind the per-origin cap of 6,
   where the net layer's 30 s total never starts — fails visibly
-  at 30 s from the request (`DOCUMENT_REQUEST_TIMEOUT`)).
+  at 30 s from the request (`DOCUMENT_REQUEST_TIMEOUT`)), and
+  the display-list flood fix (Record 151, inserted at Joel's
+  request — not part of the M10 research order: the whole-
+  computer crawl (Joel's /tmp/pluto.log, 2026-12-10: 17,148
+  display-list lines, nearly half the log; one 60,290-byte list
+  submitted 8,133 times while the active epoch stayed stuck at
+  46, and on his terminal 150,092-byte lists with the active
+  epoch stuck at 11921 — closing tabs never restored
+  performance, only exiting Pluto did). Root cause: the worker
+  re-submitted its cached display list on every tick whenever
+  an animated image advanced or the caret blinked, with no
+  dedup and no visibility check, and the shell never told a
+  background tab it was hidden — `SetVisible` carried only
+  window visibility. Worse, every re-submit decoded fresh
+  postcard bytes into a fresh allocation, so the paint
+  renderer's pointer-identity clean skip never fired and each
+  re-submit forced a full vertex rebuild + texture re-upload.
+  The fix: (1) the tick's periodic re-submits — a GIF frame
+  advance, a caret blink — go through `submit_if_changed()`,
+  which skips a list identical to the last submitted one for
+  the same nav epoch (an `Arc::ptr_eq` fast path plus a
+  postcard-bytes hash backstop), and the epoch advances only
+  on a real send; layout, re-collect, scroll, and commit
+  submits go through `submit()` unconditionally, because they
+  are the acknowledgement that real work finished — a plain
+  click that changes nothing still re-submits, and the shell
+  learns the worker processed it from the submit itself — and
+  they are bounded by real work, not by the tick, so they
+  cannot flood. (Deduping inside `submit()` was tried first
+  and hung `worker_plain_click_on_text_leaves_no_selection`:
+  the click's re-submit was skipped as identical and the test
+  waited forever for a list that never came.) (2) per-tab
+  visibility
+  (`BrowserToRenderer::SetTabVisible`, sent by the shell on
+  tab switch / new tab / close / `RendererReady`) gates the
+  tick's relayout, GIF advance, caret blink, and CSS/WAAPI
+  animation — a hidden tab sends nothing, and a frozen
+  `next_due` resumes the animation at once when shown again;
+  (3) `ResourceReady` still streams every fresh GIF frame and
+  the shell marks a re-delivered texture `video_dirty`, so
+  the next `prepare` re-uploads just that texture — the GIF
+  keeps animating without a new display list. The stuck epoch
+  was never a stuck present: `view()` only ever draws the
+  active tab, so background tabs' pending lists never
+  activate; the fix is stopping their pointless submits, not
+  activating them. One accepted corner: a focused input plus
+  an animating GIF on the active tab still submits at GIF
+  rate, because the GIF path submits the caret-free base whose
+  bytes differ from the last caret version — no worse than
+  today).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

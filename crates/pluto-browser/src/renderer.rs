@@ -2300,6 +2300,37 @@ struct TabState {
     /// frame advance can re-submit it with fresh pixels and no
     /// layout at all (Stage 11 Rec 11).
     last_display: Option<Arc<DisplayList>>,
+    /// Record 151 (display-list flood): the last display list
+    /// actually SENT, with its navigation epoch — `submit`
+    /// skips a re-send when the new list is the same Arc, or
+    /// encodes to the same bytes, as this one for the same
+    /// navigation. An animated GIF used to re-submit this
+    /// identical list at its frame rate forever (8,133 submits
+    /// of one 60,290-byte list in Joel's /tmp/pluto.log, the
+    /// active epoch stuck while pending raced to 8135); the
+    /// shell only ever draws the newest, so the duplicates
+    /// were pure encode + IPC + view-rebuild burn. The epoch
+    /// key matters: a new navigation's first list always
+    /// sends, even if it happens to be byte-identical to the
+    /// previous page's (two blank pages must both paint).
+    last_submitted_display: Option<(u64, Arc<DisplayList>)>,
+    /// Record 151: hash of the last sent list's postcard
+    /// bytes, keyed by navigation epoch — the backstop when
+    /// the new list is a fresh Arc with identical content
+    /// (a re-collect that changed nothing).
+    last_submitted_hash: Option<(u64, u64)>,
+    /// Record 151: the last submit attempt was skipped as a
+    /// duplicate — the skip log line fires only on the
+    /// transition into this state, so a flood logs once per
+    /// episode instead of once per frame.
+    last_submit_skipped: bool,
+    /// Record 151: whether this tab is the shell's active tab
+    /// (`SetTabVisible`). A background tab produces no frames
+    /// and no display lists — its GIF / caret re-submits and
+    /// its dirty-tick relayouts are all gated on it. Defaults
+    /// to visible: a fresh worker has not heard from the shell
+    /// yet, and the shell syncs it at `RendererReady`.
+    tab_visible: bool,
     /// The DevTools highlight the tab thread last asked the
     /// layout actor to draw (Stage 18, M9 stage 3): a mirror of
     /// the actor's `LayoutTree.highlight`, so a repeat
@@ -2714,6 +2745,24 @@ impl TabState {
         (self.viewport.0 / self.zoom, self.viewport.1 / self.zoom)
     }
 
+    /// Record 151: whether this tab may produce frames right
+    /// now — its tab is the shell's active one AND the window
+    /// is visible. `tab_visible` is the per-tab signal
+    /// (`SetTabVisible`, sent on tab switch); the JS realm's
+    /// flag is the window signal (`SetVisible`, sent on window
+    /// focus change) and defaults to visible when no realm
+    /// exists yet. A background tab produces nothing until
+    /// active again — the tick gate, the GIF advance, and the
+    /// caret blink all read this one predicate.
+    fn is_visible(&self) -> bool {
+        self.tab_visible
+            && self
+                .tab_js
+                .as_ref()
+                .map(|js| js.is_visible())
+                .unwrap_or(true)
+    }
+
     fn new(
         layout_tx: std::sync::mpsc::Sender<LayoutJob>,
         fetch_handle: tokio::runtime::Handle,
@@ -2794,6 +2843,10 @@ impl TabState {
             fetch_handle,
             images: ImageStore::new(),
             last_display: None,
+            last_submitted_display: None,
+            last_submitted_hash: None,
+            last_submit_skipped: false,
+            tab_visible: true,
             devtools_highlight: None,
             text_selection: None,
             devtools_overrides: HashMap::new(),
@@ -3192,6 +3245,16 @@ async fn tab_main(
                 // Replies to pending visibility checks are polled
                 // first, so a just-measured node animates (or
                 // pauses) on this tick, not the next check.
+                // Record 151 (display-list flood): a background
+                // tab does none of this — its GIF frames advance
+                // nobody's pixels (the shell never draws it) and
+                // the re-submit is the flood itself (the cached
+                // list, byte-identical, at the GIF's frame rate).
+                // The frames resume on the first visible tick:
+                // `next_due` is left in the past, so the advance
+                // fires at once. The `submit_if_changed` below is
+                // the second line of defence — even a visible tab
+                // never re-sends an identical list.
                 poll_animation_geometry(&mut state);
                 if state.tick_count - state.last_animation_check_tick >= 30 {
                     state.last_animation_check_tick = state.tick_count;
@@ -3209,9 +3272,13 @@ async fn tab_main(
                     check_lazy_images(&mut state);
                 }
                 let now = std::time::Instant::now();
-                let advanced = state
-                    .images
-                    .advance_animations(now, &state.animation_visible);
+                let advanced = if state.is_visible() {
+                    state
+                        .images
+                        .advance_animations(now, &state.animation_visible)
+                } else {
+                    Vec::new()
+                };
                 if !advanced.is_empty()
                     && let Some(display) = state.last_display.clone()
                 {
@@ -3246,7 +3313,7 @@ async fn tab_main(
                         }
                     }
                     if sent {
-                        submit(&mut state, &events, display).await;
+                        submit_if_changed(&mut state, &events, display).await;
                     }
                 }
                 // M6 Phase 3 (Rec 11): advance the CSS/WAAPI
@@ -3260,13 +3327,16 @@ async fn tab_main(
                 // phase flips with a focused text control, re-submit
                 // the cached (caret-free) display list with fresh
                 // caret items: no layout, just a new submit.
-                if state.focused.is_some() {
+                // Record 151: only while this tab is visible — a
+                // background tab's caret blinks for nobody, and
+                // the re-submit is part of the flood.
+                if state.is_visible() && state.focused.is_some() {
                     let phase = caret_blink_on(&state);
                     if phase != state.caret_blink_on {
                         state.caret_blink_on = phase;
                         if let Some(display) = state.last_display.clone() {
                             let display = with_caret(&mut state, display).await;
-                            submit(&mut state, &events, display).await;
+                            submit_if_changed(&mut state, &events, display).await;
                         }
                     }
                 }
@@ -3289,11 +3359,7 @@ async fn tab_main(
                 // so the first visible tick re-lays out and
                 // submits. A tab with no JS realm yet counts as
                 // visible (the first layout must still happen).
-                let visible = state
-                    .tab_js
-                    .as_ref()
-                    .map(|js| js.is_visible())
-                    .unwrap_or(true);
+                let visible = state.is_visible();
                 let dirty = state.render_requested.get()
                     || state.host.lock().unwrap().dom_is_dirty()
                     // Stage 11 Rec 1/2: a decoded image is dirty
@@ -3500,6 +3566,20 @@ async fn handle_single_command(
             if let Some(js) = state.tab_js.as_mut() {
                 js.set_visible(visible);
             }
+        }
+        BrowserToRenderer::SetTabVisible { visible } => {
+            // Record 151 (display-list flood): the shell
+            // forwards per-tab visibility — this tab is or
+            // is not the active one. Distinct from
+            // `SetVisible` above, which is WINDOW
+            // visibility. Recorded on the worker state
+            // itself (never just the realm), so a tab
+            // backgrounded before its realm exists is
+            // still hidden when the realm arrives. The
+            // tick reads it through `is_visible` — a
+            // background tab produces no frames and no
+            // display lists until active again.
+            state.tab_visible = visible;
         }
         BrowserToRenderer::SetFocused { focused } => {
             // Stage 8 Rec 9: the shell forwards window focus
@@ -7095,7 +7175,6 @@ async fn submit(
     events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
     display: Arc<DisplayList>,
 ) -> bool {
-    state.epoch += 1;
     // Perf (Stage 8 Rec 5): the postcard encode is the IPC cost.
     let started = std::time::Instant::now();
     let bytes = display.to_bytes();
@@ -7104,6 +7183,13 @@ async fn submit(
         started.elapsed().as_secs_f32() * 1000.0,
     );
     let byte_len = bytes.len();
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        hasher.finish()
+    };
+    state.epoch += 1;
     let sent = emit_tab(
         events,
         RendererToBrowser::SubmitDisplayList {
@@ -7113,8 +7199,89 @@ async fn submit(
         },
     )
     .await;
+    if sent {
+        // Record 151: remember what the shell holds, so the
+        // tick's periodic re-submits can tell an identical list
+        // from a new one (`submit_if_changed` below).
+        state.last_submitted_display = Some((state.nav_epoch, Arc::clone(&display)));
+        state.last_submitted_hash = Some((state.nav_epoch, hash));
+        state.last_submit_skipped = false;
+    }
     eprintln!("[pluto-worker] submit display list epoch={} bytes={} sent={}", state.epoch, byte_len, sent);
     sent
+}
+
+/// Record 151 (display-list flood): the tick's periodic
+/// re-submits — a GIF frame advance, a caret blink — re-send the
+/// cached list with no new information, once per tick, forever
+/// (Joel's log: one 60,290-byte list submitted 8,133 times
+/// while the active epoch stayed stuck). Never re-send a list
+/// the shell already holds: fast path first — the GIF path
+/// re-submits the cached Arc itself, so pointer identity decides
+/// without an encode — otherwise encode, hash the bytes, and
+/// skip when the hash matches the last sent list for this
+/// navigation (a re-collect that changed nothing). The epoch
+/// advances only on a real send: a skipped submit is not a new
+/// frame, and the compositing-update path targets the last sent
+/// epoch. Returns true on a skip — the content is already
+/// displayed — so the caller treats it like a send. The skip
+/// logs once per episode: a flood that logged every frame would
+/// be the same spam in a shorter line.
+///
+/// This is ONLY for the tick's periodic paths. Layout,
+/// re-collect, scroll, and commit submits go through `submit()`
+/// unconditionally: they are the acknowledgement that real work
+/// finished — a plain click that changes nothing still
+/// re-submits, and the shell (and the
+/// `worker_plain_click_on_text_leaves_no_selection` test) learns
+/// the worker processed it from the submit itself — and they are
+/// bounded by real work, not by the tick, so they cannot flood.
+/// Deduping inside `submit()` was tried first and hung that
+/// test: the click's re-submit was skipped as identical and the
+/// test waited forever for a list that never came.
+async fn submit_if_changed(
+    state: &mut TabState,
+    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
+    display: Arc<DisplayList>,
+) -> bool {
+    let nav_epoch = state.nav_epoch;
+    if let Some((epoch, last)) = &state.last_submitted_display
+        && *epoch == nav_epoch
+        && Arc::ptr_eq(last, &display)
+    {
+        if !state.last_submit_skipped {
+            state.last_submit_skipped = true;
+            eprintln!(
+                "[pluto-worker] submit display list skipped identical (cached list, nav epoch {nav_epoch})"
+            );
+        }
+        return true;
+    }
+    // Perf (Stage 8 Rec 5): the postcard encode is the IPC cost.
+    let started = std::time::Instant::now();
+    let bytes = display.to_bytes();
+    perf::record_span(
+        perf::SpanKind::Ipc,
+        started.elapsed().as_secs_f32() * 1000.0,
+    );
+    let byte_len = bytes.len();
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        hasher.finish()
+    };
+    if state.last_submitted_hash == Some((nav_epoch, hash)) {
+        if !state.last_submit_skipped {
+            state.last_submit_skipped = true;
+            eprintln!(
+                "[pluto-worker] submit display list skipped identical epoch={} bytes={byte_len}",
+                state.epoch
+            );
+        }
+        return true;
+    }
+    submit(state, events, display).await
 }
 
 /// Re-collect the display list from the retained tree and submit
@@ -7287,11 +7454,11 @@ fn advance_animations(state: &mut TabState, now: std::time::Instant) {
     if state.animation_engine.is_empty() {
         return;
     }
-    let visible = state
-        .tab_js
-        .as_ref()
-        .map(|js| js.is_visible())
-        .unwrap_or(true);
+    // Record 151: the combined predicate — a background tab's
+    // animations pause, like a hidden window's (the old code
+    // read only the window flag, so a background tab kept
+    // FullLayout-ing every tick on an infinite animation).
+    let visible = state.is_visible();
     if !visible {
         state.animation_engine.pause(now);
         return;
@@ -17893,6 +18060,268 @@ mod tests {
             next_meta(&mut event_rx).await,
             None,
             "a page with no refresh meta reports none"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    // Record 151 (display-list flood): a 2-frame GIF, 10 ms per
+    // frame, looping forever — the exact shape of Joel's
+    // google.com flood (8,133 submits of one 60,290-byte list
+    // in /tmp/pluto.log, the active epoch stuck at 46 while
+    // pending raced to 8135). 4x4 red / blue frames, generated
+    // with PIL; the delay bytes are the two `1, 0` pairs in the
+    // graphic control extensions.
+    const ANIM_GIF_2FRAME: &[u8] = &[
+        71, 73, 70, 56, 57, 97, 4, 0, 4, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 255,
+        11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 33, 249, 4, 0, 1, 0, 0, 0, 44, 0,
+        0, 0, 0, 4, 0, 4, 0, 0, 8, 9, 0, 1, 8, 28, 72, 176, 32, 128, 128, 0, 33, 249, 4, 1, 1, 0, 1,
+        0, 44, 0, 0, 0, 0, 4, 0, 4, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 9, 0, 1,
+        8, 28, 72, 176, 32, 128, 128, 0, 59,
+    ];
+
+    /// Like [`serve_routes`], but bodies are raw bytes — the
+    /// animated-GIF fixture is not valid UTF-8, so it cannot
+    /// ride the `String` routes.
+    async fn serve_bytes(
+        listener: TcpListener,
+        routes: std::sync::Arc<Vec<(String, String, Vec<u8>)>>,
+    ) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let routes = std::sync::Arc::clone(&routes);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let (content_type, body) = routes
+                    .iter()
+                    .find(|(p, _, _)| *p == path)
+                    .map(|(_, ct, b)| (ct.clone(), b.clone()))
+                    .unwrap_or_else(|| ("text/plain".to_string(), b"not found".to_vec()));
+                let status = if body == b"not found" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    }
+
+    /// Drain raw worker events for `duration`, counting display
+    /// lists and `ResourceReady` frames (the GIF's fresh pixels).
+    /// Everything else (heartbeats, titles, progress) is ignored.
+    async fn count_frames(
+        rx: &mut mpsc::Receiver<crate::Message>,
+        duration: Duration,
+    ) -> (usize, usize) {
+        let deadline = tokio::time::Instant::now() + duration;
+        let mut submits = 0;
+        let mut resources = 0;
+        loop {
+            let remaining =
+                deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.next()).await {
+                Ok(Some(crate::Message::RendererEvent(_, event))) => match event {
+                    RendererToBrowser::SubmitDisplayList { .. } => submits += 1,
+                    RendererToBrowser::ResourceReady { .. } => resources += 1,
+                    _ => {}
+                },
+                _ => break,
+            }
+        }
+        (submits, resources)
+    }
+
+    /// Record 151: a looping GIF must not re-submit its display
+    /// list once per frame. At a 10 ms frame delay the old code
+    /// re-sent the identical list ~once per tick (~120 submits
+    /// in 2 s); the dedup holds it to the odd genuine re-layout
+    /// (the image arrival itself). The pixels must still flow —
+    /// the animation advances through `ResourceReady` frames,
+    /// and the shell re-uploads the texture from them.
+    #[tokio::test]
+    async fn record151_animated_gif_submits_once_not_per_frame() {
+        let page = "<!doctype html><html><body><img src=\"/anim.gif\"><p>hello</p></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
+            (
+                "/anim.gif".to_string(),
+                "image/gif".to_string(),
+                ANIM_GIF_2FRAME.to_vec(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        // First submit: the document commits and paints.
+        let _ = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        // Let the GIF arrive, decode, and enter the visible set
+        // (the visibility check runs every ~30 ticks).
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let (submits, resources) =
+            count_frames(&mut event_rx, Duration::from_secs(2)).await;
+        assert!(
+            submits <= 3,
+            "an unchanged display list must not re-submit per GIF frame: {submits} submits in 2 s"
+        );
+        assert!(
+            resources >= 10,
+            "the GIF must still advance (fresh pixels keep flowing): only {resources} ResourceReady frames in 2 s"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 151: a hidden tab sends nothing — no display
+    /// lists, no GIF pixels — and the animation resumes when
+    /// the tab becomes visible again.
+    #[tokio::test]
+    async fn record151_hidden_tab_sends_no_display_lists() {
+        let page = "<!doctype html><html><body><img src=\"/anim.gif\"><p>hello</p></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
+            (
+                "/anim.gif".to_string(),
+                "image/gif".to_string(),
+                ANIM_GIF_2FRAME.to_vec(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_bytes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let _ = load_and_count(&cmd_tx, &mut event_rx, url).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        // Sanity: the GIF's pixels are flowing while visible.
+        let (_, resources) =
+            count_frames(&mut event_rx, Duration::from_millis(500)).await;
+        assert!(
+            resources >= 5,
+            "GIF pixels must flow while visible: {resources}"
+        );
+        // Hide the tab; let one in-flight frame flush, then count.
+        cmd_tx
+            .send(BrowserToRenderer::SetTabVisible { visible: false })
+            .expect("worker takes SetTabVisible");
+        let _ = count_frames(&mut event_rx, Duration::from_millis(300)).await;
+        let (submits, resources) =
+            count_frames(&mut event_rx, Duration::from_millis(1200)).await;
+        assert_eq!(submits, 0, "a hidden tab must submit nothing: {submits}");
+        assert_eq!(
+            resources, 0,
+            "a hidden tab must not advance its GIF: {resources}"
+        );
+        // Show it again: the pixels resume (the frozen
+        // `next_due` is long past, so the advance fires at
+        // once).
+        cmd_tx
+            .send(BrowserToRenderer::SetTabVisible { visible: true })
+            .expect("worker takes SetTabVisible");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut resumed = false;
+        while tokio::time::Instant::now() < deadline {
+            let remaining =
+                deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, event_rx.next()).await {
+                Ok(Some(crate::Message::RendererEvent(
+                    _,
+                    RendererToBrowser::ResourceReady { .. },
+                ))) => {
+                    resumed = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            resumed,
+            "the GIF must resume when the tab becomes visible again"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 151: the dedup must not swallow a real change —
+    /// a script-driven DOM update still lays out and submits a
+    /// new display list. (A `setTimeout` in the page was tried
+    /// first and proved racy: the 300 ms timer fired before the
+    /// first layout, so the first submit already carried the
+    /// new text. The mutation is driven by DevToolsEval instead,
+    /// after the first submit is consumed, so the ordering is
+    /// deterministic.)
+    #[tokio::test]
+    async fn record151_real_change_still_submits() {
+        let page = "<!doctype html><html><body><p id=\"t\">before</p></body></html>";
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        // "before" is 6 glyphs; the first submit carries it.
+        assert_eq!(load_and_count(&cmd_tx, &mut event_rx, url).await, 6);
+        // Mutate the DOM from the console: "afterwards!" is 11
+        // glyphs, so the re-layout must re-submit with the new
+        // count — the dedup only skips byte-identical lists.
+        let mut console = Vec::new();
+        let result = record95_eval(
+            &cmd_tx,
+            &mut event_rx,
+            &mut console,
+            "document.getElementById('t').textContent = 'afterwards!';",
+        )
+        .await;
+        assert!(
+            result.contains("afterwards!"),
+            "the eval must run the mutation, got {result:?}"
+        );
+        assert!(
+            wait_for_glyphs(&mut event_rx, 11, Duration::from_secs(5)).await,
+            "a real DOM change must still submit a new display list"
         );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)

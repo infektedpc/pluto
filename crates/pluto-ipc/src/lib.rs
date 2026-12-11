@@ -480,6 +480,21 @@ pub enum BrowserToRenderer {
     /// Appended at the end so existing variants keep their
     /// postcard discriminants.
     SetZoom { factor: f32, epoch: u64 },
+    /// Whether THIS tab is the shell's active tab (Record 151,
+    /// display-list flood): the shell sends `false` to the tab
+    /// being switched away from and `true` to the tab being
+    /// switched to (plus a sync to a (re)started worker, and
+    /// `true` to the tab that becomes active when the active
+    /// tab closes). Distinct from `SetVisible`, which is
+    /// WINDOW visibility — a background tab's worker used to
+    /// believe it was visible and kept re-submitting its cached
+    /// display list at its GIF's frame rate while the shell
+    /// never drew it (the pending epoch raced ahead while the
+    /// active epoch stayed stuck). A tab that is not the active
+    /// one produces no frames and no display lists until
+    /// active again. Appended at the end so existing variants
+    /// keep their postcard discriminants.
+    SetTabVisible { visible: bool },
 }
 
 /// Messages from the renderer worker to the browser (shell).
