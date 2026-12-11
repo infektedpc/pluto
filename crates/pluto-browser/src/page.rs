@@ -58,7 +58,9 @@
 //!   scripts queue in document order (run after parse — Stage 7,
 //!   stored only); `async` scripts never stall the feed on their
 //!   fetch (Fix 1): if their bytes are not already here they are
-//!   fetched detached and drained at the end of the parse. This is
+//!   fetched detached, settled concurrently at the end of the
+//!   parse, and — Record 157 — executed on arrival after commit
+//!   if still in flight then, never dropped. This is
 //!   the documented M2 simplification: the parser resumes after
 //!   fetch, scripts are not executed — do NOT read it as spec
 //!   behaviour.
@@ -238,6 +240,32 @@ pub const PRELOAD_SCAN_BYTES: usize = 65536;
 /// decision reads (was a `1445` literal at the decision site).
 pub const DOWNLOAD_DECISION_PREFIX: usize = 1445;
 
+/// One `async` script whose fetch had not landed by the end of
+/// the parse (Record 157). Before this record the end-of-parse
+/// drain dropped such a script forever ("async script still
+/// missing at end of parse; skipping") even when its fetch
+/// completed a second later — on github.com, dozens of async
+/// chunks queued behind the per-origin cap of 6 were still in
+/// flight at end of parse and every one was dropped. Now the
+/// script is recorded here and the tab thread fetches it after
+/// commit (deduping onto the still-running detached fetch, or
+/// hitting the HTTP cache) and executes it on arrival, in
+/// arrival order — which is the whole point of `async`.
+#[derive(Debug, Clone)]
+pub struct PendingAsyncScript {
+    /// The `<script>` element in the document.
+    pub node: NodeId,
+    /// Resolved absolute `src`.
+    pub src: String,
+    /// `type="module"` with `async`: the late fetch also walks
+    /// the import graph into the module store before execution.
+    pub is_module: bool,
+    /// The element's `integrity` attribute (Stage 9 Rec 14 SRI),
+    /// carried so the late fetch is gated exactly like the
+    /// detached fetch it dedups onto.
+    pub integrity: Option<String>,
+}
+
 /// A parsed page: the DOM plus its merged author stylesheet, the base
 /// URL relative URLs resolve against, and the scripts the parse held
 /// (fetched, never executed — Stage 7 runs them). Retained across
@@ -292,6 +320,16 @@ pub struct Document {
     /// re-fetch usually meets the same transient failure (a 503,
     /// a reset connection) that killed the first attempt.
     pub failed_stylesheets: Vec<String>,
+    /// `async` scripts still in flight at the end of the parse
+    /// (Record 157): the tab thread fetches each after commit
+    /// and executes it on arrival; one whose fetch genuinely
+    /// fails is logged with the reason and removed. Loading is
+    /// settled (document + defer + `DOMContentLoaded`, commit
+    /// emitted) without waiting for these — a page whose async
+    /// chunks are still arriving must not sit at
+    /// "Loading… N bytes" while they queue behind the
+    /// per-origin cap.
+    pub pending_async_scripts: Vec<PendingAsyncScript>,
 }
 
 impl Document {
@@ -350,6 +388,7 @@ impl Document {
             sheet_cache: HashMap::new(),
             pending_stylesheets: Vec::new(),
             failed_stylesheets: Vec::new(),
+            pending_async_scripts: Vec::new(),
         }
     }
 
@@ -649,6 +688,275 @@ fn subresource_request(
         // Stage 13 Rec 6: subresources never carry a body.
         body: None,
     }
+}
+
+/// Why a script download produced no usable bytes (Record 157:
+/// the reason travels to the caller so a genuinely failed
+/// async/defer script is logged with why, not "skipping" as if
+/// that were normal).
+pub(crate) enum ScriptDownloadError {
+    /// Non-2xx response: the error body is not a script
+    /// (compat round 1 — a 404's `not found` used to execute).
+    Http(String),
+    /// Network / scheduler / gate failure, with its message.
+    Failed(String),
+}
+
+impl ScriptDownloadError {
+    /// The one-line reason for the log.
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            ScriptDownloadError::Http(status) => format!("HTTP {status}"),
+            ScriptDownloadError::Failed(message) => message.clone(),
+        }
+    }
+}
+
+/// Download one external script's bytes through the shared
+/// loader (Record 157 extraction of `fetch_script_download`'s
+/// network half, so the end-of-parse drain can settle many
+/// parked scripts concurrently and the tab thread can fetch a
+/// late async script after commit — one fetch path, never a
+/// second). Returns `(final_url, bytes)`; a non-2xx response
+/// and a network failure both return the reason. `data:`
+/// scripts never come here — they decode inline in
+/// `fetch_script_download` under the CSP gate, and settle
+/// instantly, so they are never late.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_script_bytes(
+    fetch: &crate::broker::FetchSource,
+    src: &str,
+    priority: Priority,
+    integrity: Option<String>,
+    base_url: &str,
+    tab_id: u64,
+    epoch: u64,
+    cancel: CancellationToken,
+) -> Result<(String, Vec<u8>), ScriptDownloadError> {
+    let request = subresource_request(
+        src,
+        Destination::Script,
+        priority,
+        base_url,
+        false,
+        integrity,
+        tab_id,
+        epoch,
+    );
+    match fetch.fetch_with(request, cancel).await {
+        Ok(response) => {
+            if !response.status.is_success() {
+                return Err(ScriptDownloadError::Http(response.status.to_string()));
+            }
+            Ok((response.final_url.to_string(), response.body))
+        }
+        Err(e) => Err(ScriptDownloadError::Failed(e.to_string())),
+    }
+}
+
+/// Fetch one module source as text through the shared loader
+/// (Record 157 extraction of `StreamingLoad::fetch_module_source`,
+/// shared with the late async module path). `None` on any
+/// failure. Returns the final URL (after redirects) with the
+/// source.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_module_source_from(
+    fetch: &crate::broker::FetchSource,
+    url: &str,
+    base_url: &str,
+    tab_id: u64,
+    epoch: u64,
+    cancel: CancellationToken,
+) -> Option<(String, String)> {
+    let request = subresource_request(
+        url,
+        Destination::Script,
+        Priority::Medium,
+        base_url,
+        false,
+        None,
+        tab_id,
+        epoch,
+    );
+    match fetch.fetch_with(request, cancel).await {
+        Ok(response) => {
+            // Compat round 1 (JS gaps, gap 3 — Apple): same rule
+            // as `download_script_bytes` — an HTTP error body is
+            // not a module source. A 404 import used to land in
+            // the module store as `not found` and fail to compile
+            // with `SyntaxError: expecting ';'`; now the import is
+            // simply missing, and the loader rejects it cleanly at
+            // link time.
+            if !response.status.is_success() {
+                eprintln!(
+                    "[pluto] module import fetch HTTP {} ({url})",
+                    response.status
+                );
+                return None;
+            }
+            let final_url = response.final_url.to_string();
+            let text = String::from_utf8_lossy(&response.body).into_owned();
+            Some((final_url, text))
+        }
+        Err(e) => {
+            eprintln!("[pluto] module import fetch failed ({url}): {e}");
+            None
+        }
+    }
+}
+
+/// Pre-fetch a module's import graph into the shared module
+/// sources (Stage 12 Rec 1; Record 157 extraction of
+/// `StreamingLoad::fetch_module_graph`, shared with the late
+/// async module path). `entry_url` / `entry_source` are the
+/// already-fetched entry module (absolute URL). Worklist,
+/// iterative: specifiers resolve against the importing module's
+/// URL, bare specifiers are skipped (no import maps in M4 — the
+/// loader rejects them at link time), and every fetched source
+/// is scanned for its own imports. A failed import fetch is
+/// logged and skipped — the importing module rejects at link
+/// time with a loader-miss error. `attempted` is the caller's
+/// dedup set (the load's, across entries; a fresh one for a
+/// late fetch, where the store's own contents dedup).
+#[allow(clippy::too_many_arguments)]
+async fn fetch_module_graph_into(
+    fetch: &crate::broker::FetchSource,
+    store: &ModuleSources,
+    attempted: &mut HashSet<String>,
+    entry_url: &str,
+    entry_source: &str,
+    base_url: &str,
+    tab_id: u64,
+    epoch: u64,
+    cancel: CancellationToken,
+) {
+    store.insert(entry_url, entry_source.to_string());
+    // The entry itself counts as attempted, so a circular
+    // import back to it terminates instead of refetching.
+    attempted.insert(entry_url.to_string());
+    // Fix 1 (perf, record 147): the graph used to be walked
+    // depth-first with one import awaited at a time — N imports
+    // at up to 20 s each, serially, before the entry could link.
+    // Now each depth level is scanned whole and its imports are
+    // fetched concurrently (`join_all` over the level; the
+    // scheduler's per-origin cap still bounds real parallelism),
+    // and the next level is scanned from the level that just
+    // landed. Execution order is untouched: this only pre-fetches
+    // sources into the store, and the realm links them in import
+    // order at link time. A failed import is still skipped and
+    // the importing module still rejects at link time with a
+    // loader-miss error, as before.
+    let mut level = vec![(entry_url.to_string(), entry_source.to_string())];
+    let mut depth = 0usize;
+    while !level.is_empty() {
+        if depth >= MAX_MODULE_IMPORT_DEPTH {
+            eprintln!("[pluto] module import depth exceeded, skipping deeper imports");
+            break;
+        }
+        // Scan the whole level first, so a failure / skip in one
+        // module never hides its siblings.
+        let mut wanted: Vec<String> = Vec::new();
+        for (url, source) in &level {
+            for spec in pluto_js::scan_module_imports(source) {
+                let Ok(resolved) = pluto_js::resolve_module_specifier(url, &spec) else {
+                    // Bare / data: specifier — the loader rejects it
+                    // at link time with the reason; nothing to fetch.
+                    continue;
+                };
+                if !attempted.insert(resolved.clone()) {
+                    continue;
+                }
+                if store.contains(&resolved) {
+                    continue;
+                }
+                wanted.push(resolved);
+            }
+        }
+        if wanted.is_empty() {
+            break;
+        }
+        let fetched: Vec<Option<(String, String)>> =
+            futures_util::future::join_all(wanted.iter().map(|url| {
+                fetch_module_source_from(
+                    fetch,
+                    url,
+                    base_url,
+                    tab_id,
+                    epoch,
+                    cancel.clone(),
+                )
+            }))
+            .await;
+        let mut next_level: Vec<(String, String)> = Vec::new();
+        for (resolved, result) in wanted.into_iter().zip(fetched) {
+            let Some((final_url, text)) = result else {
+                continue;
+            };
+            if final_url != resolved && store.contains(&final_url) {
+                // A redirect landed on a module already walked.
+                continue;
+            }
+            store.insert(&final_url, text.clone());
+            next_level.push((final_url, text));
+        }
+        level = next_level;
+        depth += 1;
+    }
+}
+
+/// Fetch one late async script after commit (Record 157): the
+/// tab thread spawns this per `Document::pending_async_scripts`
+/// entry and executes the bytes on arrival, in arrival order.
+/// The fetch dedups onto the detached fetch started during the
+/// parse (same URL + destination + credentials + top-level
+/// site) or hits the HTTP cache, so the bytes the parked fetch
+/// was warming actually reach the executor — before this record
+/// that fetch was fire-and-forget cache warming and the script
+/// was dropped at end of parse. A module entry's import graph
+/// is walked into the store before the bytes return, exactly
+/// like the load path. A genuine failure returns the reason for
+/// the log; it is never reported as a routine "skipping".
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_late_async_script(
+    fetch: &crate::broker::FetchSource,
+    script: &PendingAsyncScript,
+    base_url: &str,
+    tab_id: u64,
+    epoch: u64,
+    cancel: CancellationToken,
+    module_sources: Option<ModuleSources>,
+) -> Result<Vec<u8>, String> {
+    let (final_url, bytes) = download_script_bytes(
+        fetch,
+        &script.src,
+        Priority::Medium,
+        script.integrity.clone(),
+        base_url,
+        tab_id,
+        epoch,
+        cancel.clone(),
+    )
+    .await
+    .map_err(|e| e.reason())?;
+    if script.is_module
+        && let Some(store) = module_sources
+    {
+        let source = String::from_utf8_lossy(&bytes).into_owned();
+        let mut attempted = HashSet::new();
+        fetch_module_graph_into(
+            fetch,
+            &store,
+            &mut attempted,
+            &final_url,
+            &source,
+            base_url,
+            tab_id,
+            epoch,
+            cancel,
+        )
+        .await;
+    }
+    Ok(bytes)
 }
 
 /// A `@font-face` fetch request (M6 Phase 3, Rec 12): the same
@@ -1341,9 +1649,16 @@ pub async fn load_page_cancellable_with_hooks(
     eprintln!("[pluto-worker] parse fed url={} chunks={} bytes={} stalled={}", final_url, fed_chunks, received, stalled);
     // Fix 1 (perf, record 147): async / defer scripts parked
     // during the feed (their fetch had not landed when found)
-    // get their end-of-parse drain here — before the defer
+    // get their end-of-parse settle here — before the defer
     // drain executes them — so a script whose detached fetch
-    // completed during the parse still executes.
+    // completed during the parse still executes. Record 157:
+    // the settle is concurrent (one grace window total for
+    // async, defer awaited in full), and an async script still
+    // in flight is handed to the document for post-commit
+    // arrival execution instead of being dropped — loading
+    // settles at document + defer + `DOMContentLoaded` below,
+    // without waiting for async chunks queued behind the
+    // per-origin cap.
     load.drain_pending_async_scripts().await;
     // Compat round 1 (JS gaps): deferred/async inline modules
     // need their import graphs pre-fetched before the document
@@ -1561,12 +1876,21 @@ struct StreamingLoad<'h> {
     paused_scripts: Vec<NodeId>,
     /// Async / defer scripts discovered during the parse whose
     /// fetch had not landed when they were found (Fix 1, record
-    /// 147): `(resolved src, is_module)`. They are parked here
-    /// instead of stalling the feed on their fetch, and drained
-    /// at the end of the parse (`drain_pending_async_scripts`) —
-    /// by then their detached fetch has had the whole parse to
-    /// complete, so the drain usually hits the HTTP cache.
-    pending_async_scripts: Vec<(String, bool)>,
+    /// 147): `(resolved src, is_module, integrity)`. They are
+    /// parked here instead of stalling the feed on their fetch,
+    /// and settled at the end of the parse
+    /// (`drain_pending_async_scripts`) — by then their detached
+    /// fetch has had the whole parse to complete, so the drain
+    /// usually hits the HTTP cache. Record 157: an async script
+    /// still in flight after the drain's concurrent grace window
+    /// is NOT dropped — it moves to `late_async_scripts` and
+    /// executes on arrival after commit.
+    pending_async_scripts: Vec<(String, bool, Option<String>)>,
+    /// Async scripts still in flight after the end-of-parse
+    /// drain (Record 157), handed to the finished document as
+    /// `Document::pending_async_scripts` for post-commit
+    /// arrival execution.
+    late_async_scripts: Vec<PendingAsyncScript>,
     /// Render-blocking deadline (navigation start + timeout).
     blocking_deadline: tokio::time::Instant,
     /// Whether the one encoding restart has already happened.
@@ -1611,6 +1935,7 @@ impl<'h> StreamingLoad<'h> {
             sheet_failed: Vec::new(),
             script_bytes: HashMap::new(),
             pending_async_scripts: Vec::new(),
+            late_async_scripts: Vec::new(),
             csp,
             module_attempted: HashSet::new(),
             paused_scripts: Vec::new(),
@@ -1749,8 +2074,14 @@ impl<'h> StreamingLoad<'h> {
                                 // when there is one, and lands in the
                                 // HTTP cache when it completes) and the
                                 // src is parked for the end-of-parse
-                                // drain, which re-attempts it with the
-                                // grace and marks it ready then.
+                                // drain, which settles it concurrently
+                                // (Record 157): landed async scripts
+                                // execute in arrival order, defer
+                                // scripts are awaited in full, and an
+                                // async script still in flight is
+                                // handed to the tab thread to execute
+                                // on arrival after commit — never
+                                // dropped.
                                 // A cached classic script becomes
                                 // ready at once, as before. A module
                                 // entry is parked even when cached:
@@ -1797,10 +2128,13 @@ impl<'h> StreamingLoad<'h> {
                                     if !self
                                         .pending_async_scripts
                                         .iter()
-                                        .any(|(url, _)| url == &found.url)
+                                        .any(|(url, _, _)| url == &found.url)
                                     {
-                                        self.pending_async_scripts
-                                            .push((found.url.clone(), found.is_module));
+                                        self.pending_async_scripts.push((
+                                            found.url.clone(),
+                                            found.is_module,
+                                            found.integrity.clone(),
+                                        ));
                                     }
                                 }
                             }
@@ -2179,44 +2513,301 @@ impl<'h> StreamingLoad<'h> {
         });
     }
 
-    /// End-of-parse drain for async / defer scripts parked by
-    /// `drive` (Fix 1, record 147): each parked src gets one
-    /// more fetch attempt, bounded by the grace — by now its
-    /// detached fetch has had the whole parse to complete, so a
-    /// cache hit is the common case and the attempt is instant.
-    /// Scripts whose bytes land are marked ready in arrival
-    /// order, as if they had completed mid-parse; scripts still
-    /// missing are skipped with an empty miss (logged) — the
-    /// same outcome as a fetch timeout today. Called from
-    /// `load_document` after the feed loop, before the defer
-    /// drain.
+    /// End-of-parse settle for async / defer scripts parked by
+    /// `drive` (Fix 1, record 147; reworked Record 157).
+    ///
+    /// Before Record 157 this looped over the parked scripts
+    /// SERIALLY, giving each one grace-bounded fetch attempt,
+    /// and dropped any async script whose bytes had not landed
+    /// ("async script still missing at end of parse; skipping")
+    /// — forever, even if the fetch completed a second later.
+    /// On github.com dozens of async chunks queue behind the
+    /// per-origin cap of 6, so most were still in flight here:
+    /// each serial grace held the load (and the "Loading… N
+    /// bytes" status) for up to 2 s, minutes in total, and the
+    /// scripts never executed at all.
+    ///
+    /// Now the parked downloads settle CONCURRENTLY (the
+    /// scheduler's per-origin cap still bounds real
+    /// parallelism; the detached fetches started during the
+    /// parse are deduped onto, not restarted):
+    ///
+    /// * `defer` (and non-async module) scripts are awaited in
+    ///   full — document order before `DOMContentLoaded` is
+    ///   their contract, and a concurrent wait is bounded by
+    ///   the slowest fetch, not the sum of graces.
+    /// * `async` scripts get one concurrent grace window
+    ///   (`SCRIPT_FETCH_GRACE` total, not per script): those
+    ///   that land execute in arrival order before commit;
+    ///   those still in flight move to `late_async_scripts`
+    ///   and execute on arrival after commit (the tab thread
+    ///   fetches them via `fetch_late_async_script`). Loading
+    ///   settles at document + defer + `DOMContentLoaded`
+    ///   without waiting for them.
+    /// * A fetch that genuinely fails (network error, HTTP
+    ///   error status) is logged with its reason and settled —
+    ///   never "skipping" as if that were normal, and never
+    ///   retried late (a 404 will still be a 404).
+    /// * Parser-blocking discoveries parked here were already
+    ///   settled at their pause (record 147's 2 s grace); they
+    ///   are not re-fetched.
+    ///
+    /// Called from `load_document` after the feed loop, before
+    /// the defer drain.
     async fn drain_pending_async_scripts(&mut self) {
         if self.pending_async_scripts.is_empty() {
             return;
         }
         let parked = std::mem::take(&mut self.pending_async_scripts);
-        for (src, is_module) in parked {
-            if !self.script_bytes.contains_key(&src)
-                && !self
-                    .fetch_script_grace(&src, Priority::Medium, None, is_module)
-                    .await
-            {
-                eprintln!(
-                    "[pluto] async script still missing at end of parse ({src}); skipping"
-                );
+        // The parser queues are authoritative for kind/node:
+        // a parked src can be async, defer, both (two elements,
+        // one URL), or a parser-blocking discovery.
+        let (async_pending, defer_srcs): (
+            Vec<pluto_html::scripts::QueuedScript>,
+            HashSet<String>,
+        ) = {
+            let parser = self.parser.borrow();
+            (
+                parser.async_queue().pending().to_vec(),
+                parser
+                    .defer_queue()
+                    .scripts()
+                    .iter()
+                    .filter_map(|q| q.src.clone())
+                    .collect(),
+            )
+        };
+        let async_srcs: HashSet<String> = async_pending
+            .iter()
+            .filter_map(|q| q.src.clone())
+            .collect();
+        // `data:` scripts settle inline under the CSP gate
+        // (instant — they are never late); everything else
+        // downloads concurrently below.
+        let mut wanted: Vec<(String, bool, Option<String>)> = Vec::new();
+        for (src, is_module, integrity) in parked {
+            if self.script_bytes.contains_key(&src) {
+                continue;
             }
-            if let Some(hooks) = self.hooks.as_mut() {
-                let ready = self
-                    .parser
-                    .borrow_mut()
-                    .async_queue_mut()
-                    .mark_ready_by_src(&src);
-                if !ready.is_empty() {
-                    hooks
-                        .async_ready(&self.parser, ready, &self.script_bytes)
-                        .await;
+            if src.trim_start().starts_with("data:") {
+                self.fetch_script_download(&src, Priority::Medium, integrity)
+                    .await;
+                continue;
+            }
+            if defer_srcs.contains(&src) || async_srcs.contains(&src) {
+                wanted.push((src, is_module, integrity));
+            }
+            // A parked src in neither queue is a parser-blocking
+            // discovery: settled at its pause, not re-fetched.
+        }
+        // Settle the wanted downloads concurrently. Defer srcs
+        // (including one shared with an async element — the
+        // defer contract wins) are awaited in full at High
+        // priority; async-only srcs share one grace window.
+        // Each future reports its own elapsed time so landed
+        // async scripts execute in arrival order, not document
+        // order. A grace expiry does NOT record the empty miss
+        // a failure records: that miss poisoned every later
+        // attempt (the old "skipping" drop).
+        enum Settled {
+            Landed(String, bool, String, Vec<u8>, Duration),
+            Failed(String, bool, String),
+            StillInFlight(String, bool),
+        }
+        let fetch = self.fetch.clone();
+        let base_url = self.base_url.clone();
+        let cancel = self.cancel.clone();
+        let (tab_id, epoch) = (self.tab_id, self.epoch);
+        let settled: Vec<Settled> = futures_util::future::join_all(
+            wanted.into_iter().map(|(src, is_module, integrity)| {
+                let fetch = fetch.clone();
+                let base_url = base_url.clone();
+                let cancel = cancel.clone();
+                let is_defer = defer_srcs.contains(&src);
+                async move {
+                    let started = tokio::time::Instant::now();
+                    let download = download_script_bytes(
+                        &fetch,
+                        &src,
+                        if is_defer {
+                            Priority::High
+                        } else {
+                            Priority::Medium
+                        },
+                        integrity,
+                        &base_url,
+                        tab_id,
+                        epoch,
+                        cancel,
+                    );
+                    let outcome = if is_defer {
+                        Ok(download.await)
+                    } else {
+                        tokio::time::timeout(SCRIPT_FETCH_GRACE, download).await
+                    };
+                    match outcome {
+                        Ok(Ok((final_url, bytes))) => Settled::Landed(
+                            src,
+                            is_module,
+                            final_url,
+                            bytes,
+                            started.elapsed(),
+                        ),
+                        Ok(Err(e)) => Settled::Failed(src, is_module, e.reason()),
+                        Err(_) => Settled::StillInFlight(src, is_module),
+                    }
+                }
+            }),
+        )
+        .await;
+        let mut landed: Vec<(String, bool, String, Duration)> = Vec::new();
+        let mut still_in_flight: HashSet<String> = HashSet::new();
+        for outcome in settled {
+            match outcome {
+                Settled::Landed(src, is_module, final_url, bytes, elapsed) => {
+                    self.script_bytes.insert(src.clone(), bytes);
+                    landed.push((src, is_module, final_url, elapsed));
+                }
+                Settled::Failed(src, _is_module, reason) => {
+                    // Genuine failure: logged with the reason,
+                    // settled with the empty miss, never handed
+                    // to the late path.
+                    if defer_srcs.contains(&src) && !async_srcs.contains(&src) {
+                        eprintln!("[pluto] defer script failed ({src}): {reason}");
+                    } else {
+                        eprintln!("[pluto] async script failed ({src}): {reason}");
+                    }
+                    self.script_bytes.insert(src, Vec::new());
+                }
+                Settled::StillInFlight(src, _is_module) => {
+                    still_in_flight.insert(src);
                 }
             }
+        }
+        // Module entries that landed get their import graph
+        // walked before execution (record 147), including
+        // cached entries parked for exactly this.
+        for (src, is_module, final_url, _) in &landed {
+            if *is_module {
+                self.walk_module_graph(final_url, src).await;
+            }
+        }
+        // Cached module entries were parked for exactly this
+        // walk (their bytes landed during the parse, so no
+        // download settled above) — walk them too, as the old
+        // drain's `fetch_script_grace` did.
+        let cached_modules: Vec<String> = {
+            let parser = self.parser.borrow();
+            parser
+                .async_queue()
+                .pending()
+                .iter()
+                .chain(parser.defer_queue().scripts().iter())
+                .filter(|q| q.is_module)
+                .filter_map(|q| q.src.clone())
+                .filter(|src| {
+                    self.script_bytes
+                        .get(src)
+                        .is_some_and(|bytes| !bytes.is_empty())
+                        && !landed.iter().any(|(s, _, _, _)| s == src)
+                })
+                .collect()
+        };
+        for src in cached_modules {
+            self.walk_module_graph(&src.clone(), &src).await;
+        }
+        // Async scripts whose bytes are here (landed in the
+        // window, cached from the parse, or `data:`) execute
+        // now, in arrival order: landed srcs by elapsed time,
+        // already-cached srcs first (they arrived during the
+        // parse). A failed async script is settled above and
+        // does not execute; one still in flight is handed late
+        // below, not marked ready.
+        if self.hooks.is_some() {
+            let mut ready_srcs: Vec<(Duration, String)> = landed
+                .iter()
+                .filter(|(src, _, _, _)| async_srcs.contains(src))
+                .map(|(src, _, _, elapsed)| (*elapsed, src.clone()))
+                .collect();
+            for queued in &async_pending {
+                if let Some(src) = &queued.src
+                    && !still_in_flight.contains(src)
+                    && self
+                        .script_bytes
+                        .get(src)
+                        .is_some_and(|bytes| !bytes.is_empty())
+                    && !ready_srcs.iter().any(|(_, s)| s == src)
+                {
+                    ready_srcs.push((Duration::ZERO, src.clone()));
+                }
+            }
+            ready_srcs.sort_by_key(|(elapsed, _)| *elapsed);
+            for (_, src) in ready_srcs {
+                if let Some(hooks) = self.hooks.as_mut() {
+                    let ready = self
+                        .parser
+                        .borrow_mut()
+                        .async_queue_mut()
+                        .mark_ready_by_src(&src);
+                    if !ready.is_empty() {
+                        hooks
+                            .async_ready(&self.parser, ready, &self.script_bytes)
+                            .await;
+                    }
+                }
+            }
+        }
+        // Whatever async script is still pending and unsettled
+        // (in flight past the grace window, or never parked)
+        // is handed to the document for post-commit arrival
+        // execution — never dropped. A settled failure (empty
+        // miss recorded) and an executed script (no longer
+        // pending in the queue) are excluded; an inline async
+        // script has no fetch to arrive and stays as before.
+        let executed: HashSet<pluto_html::NodeId> = {
+            let parser = self.parser.borrow();
+            let still_pending: HashSet<pluto_html::NodeId> = parser
+                .async_queue()
+                .pending()
+                .iter()
+                .map(|q| q.script)
+                .collect();
+            async_pending
+                .iter()
+                .map(|q| q.script)
+                .filter(|node| !still_pending.contains(node))
+                .collect()
+        };
+        for queued in &async_pending {
+            let Some(src) = &queued.src else {
+                continue;
+            };
+            if executed.contains(&queued.script) {
+                continue;
+            }
+            if self.script_bytes.get(src).is_some_and(|b| b.is_empty())
+                && !still_in_flight.contains(src)
+            {
+                // Settled failure (or CSP-refused `data:`): the
+                // reason was logged; not retried late.
+                continue;
+            }
+            if self
+                .script_bytes
+                .get(src)
+                .is_some_and(|b| !b.is_empty())
+            {
+                // Bytes landed but no hooks executed it (a load
+                // without JS attached): held, not late.
+                continue;
+            }
+            self.late_async_scripts.push(PendingAsyncScript {
+                node: queued.script,
+                src: src.clone(),
+                is_module: queued.is_module,
+                // Filled from the element in `finish_document`.
+                integrity: None,
+            });
         }
     }
 
@@ -2291,42 +2882,42 @@ impl<'h> StreamingLoad<'h> {
                 }
             }
         }
-        let request = subresource_request(
+        // Record 157: the network half is the shared
+        // `download_script_bytes` (the drain settles parked
+        // scripts concurrently through it, and the tab thread
+        // fetches late async scripts through it after commit).
+        // The log lines and the empty-miss recording are this
+        // caller's, unchanged: compat round 1 (JS gaps, gap 3 —
+        // Apple) — an HTTP error is not a script. A 404's error
+        // body (`not found`, 9 bytes) used to be stored as the
+        // script source and executed, so the console filled with
+        // `SyntaxError: expecting ';'`. Per the fetch spec only a
+        // 2xx response is a usable script: anything else records
+        // the same empty miss as a failed fetch, and a module
+        // entry that errored never has its import graph walked.
+        match download_script_bytes(
+            &self.fetch,
             src,
-            Destination::Script,
             priority,
-            &self.base_url,
-            false,
             integrity,
+            &self.base_url,
             self.tab_id,
             self.epoch,
-        );
-        match self.fetch.fetch_with(request, self.cancel.clone()).await {
-            Ok(response) => {
-                // Compat round 1 (JS gaps, gap 3 — Apple): an
-                // HTTP error is not a script. A 404's error body
-                // (`not found`, 9 bytes) used to be stored as the
-                // script source and executed, so the console
-                // filled with `SyntaxError: expecting ';'`. Per
-                // the fetch spec only a 2xx response is a usable
-                // script: anything else records the same empty
-                // miss as a failed fetch, and a module entry that
-                // errored never has its import graph walked.
-                if !response.status.is_success() {
-                    eprintln!(
-                        "[pluto] script fetch HTTP {} ({src})",
-                        response.status
-                    );
-                    self.script_bytes.insert(src.to_string(), Vec::new());
-                    return None;
-                }
-                let final_url = response.final_url.to_string();
-                let bytes = response.body;
+            self.cancel.clone(),
+        )
+        .await
+        {
+            Ok((final_url, bytes)) => {
                 self.script_bytes.insert(src.to_string(), bytes);
                 Some(final_url)
             }
-            Err(e) => {
-                eprintln!("[pluto] script fetch failed ({src}): {e}");
+            Err(ScriptDownloadError::Http(status)) => {
+                eprintln!("[pluto] script fetch HTTP {status} ({src})");
+                self.script_bytes.insert(src.to_string(), Vec::new());
+                None
+            }
+            Err(ScriptDownloadError::Failed(message)) => {
+                eprintln!("[pluto] script fetch failed ({src}): {message}");
                 // Record the miss so a re-feed after an encoding
                 // restart does not retry a failing URL forever.
                 self.script_bytes.insert(src.to_string(), Vec::new());
@@ -2368,75 +2959,22 @@ impl<'h> StreamingLoad<'h> {
         let Some(store) = self.sinks.module_sources.clone() else {
             return;
         };
-        store.insert(entry_url, entry_source.to_string());
-        // The entry itself counts as attempted, so a circular
-        // import back to it terminates instead of refetching.
-        self.module_attempted.insert(entry_url.to_string());
-        // Fix 1 (perf, record 147): the graph used to be walked
-        // depth-first with one import awaited at a time — N
-        // imports at up to 20 s each, serially, before the entry
-        // could link. Now each depth level is scanned whole and
-        // its imports are fetched concurrently (`join_all` over
-        // the level; the scheduler's per-origin cap still bounds
-        // real parallelism), and the next level is scanned from
-        // the level that just landed. Execution order is
-        // untouched: this only pre-fetches sources into the
-        // store, and the realm links them in import order at
-        // link time. A failed import is still skipped and the
-        // importing module still rejects at link time with a
-        // loader-miss error, as before.
-        let mut level = vec![(entry_url.to_string(), entry_source.to_string())];
-        let mut depth = 0usize;
-        while !level.is_empty() {
-            if depth >= MAX_MODULE_IMPORT_DEPTH {
-                eprintln!(
-                    "[pluto] module import depth exceeded, skipping deeper imports"
-                );
-                break;
-            }
-            // Scan the whole level first, so a failure / skip in
-            // one module never hides its siblings.
-            let mut wanted: Vec<String> = Vec::new();
-            for (url, source) in &level {
-                for spec in pluto_js::scan_module_imports(source) {
-                    let Ok(resolved) = pluto_js::resolve_module_specifier(url, &spec) else {
-                        // Bare / data: specifier — the loader rejects
-                        // it at link time with the reason; nothing to
-                        // fetch.
-                        continue;
-                    };
-                    if !self.module_attempted.insert(resolved.clone()) {
-                        continue;
-                    }
-                    if store.contains(&resolved) {
-                        continue;
-                    }
-                    wanted.push(resolved);
-                }
-            }
-            if wanted.is_empty() {
-                break;
-            }
-            let fetched: Vec<Option<(String, String)>> =
-                futures_util::future::join_all(
-                    wanted.iter().map(|url| self.fetch_module_source(url)),
-                )
-                .await;
-            let mut next_level: Vec<(String, String)> = Vec::new();
-            for (resolved, result) in wanted.into_iter().zip(fetched) {
-                let Some((final_url, text)) = result else {
-                    continue;
-                };
-                if final_url != resolved && store.contains(&final_url) {
-                    // A redirect landed on a module already walked.
-                    continue;
-                }
-                store.insert(&final_url, text.clone());
-                next_level.push((final_url, text));
-            }
-            level = next_level;
-            depth += 1;
-        }
+        // Record 157: the walk itself is the shared
+        // `fetch_module_graph_into`, so a late async module
+        // fetched after commit gets its graph walked the same
+        // way (one walk, never a second implementation).
+        fetch_module_graph_into(
+            &self.fetch,
+            &store,
+            &mut self.module_attempted,
+            entry_url,
+            entry_source,
+            &self.base_url,
+            self.tab_id,
+            self.epoch,
+            self.cancel.clone(),
+        )
+        .await;
     }
 
     /// Pre-fetch the import graphs of deferred/async INLINE
@@ -2483,47 +3021,6 @@ impl<'h> StreamingLoad<'h> {
         let base_url = self.base_url.clone();
         for source in sources {
             self.fetch_module_graph(&base_url, &source).await;
-        }
-    }
-
-    /// Fetch one module source as text (same loader, same Stage 9
-    /// gates as every other subresource). `None` on any failure.
-    /// Returns the final URL (after redirects) with the source.
-    async fn fetch_module_source(&self, url: &str) -> Option<(String, String)> {
-        let request = subresource_request(
-            url,
-            Destination::Script,
-            Priority::Medium,
-            &self.base_url,
-            false,
-            None,
-            self.tab_id,
-            self.epoch,
-        );
-        match self.fetch.fetch_with(request, self.cancel.clone()).await {
-            Ok(response) => {
-                // Compat round 1 (JS gaps, gap 3 — Apple): same
-                // rule as `fetch_script_download` — an HTTP error body is
-                // not a module source. A 404 import used to land
-                // in the module store as `not found` and fail to
-                // compile with `SyntaxError: expecting ';'`; now
-                // the import is simply missing, and the loader
-                // rejects it cleanly at link time.
-                if !response.status.is_success() {
-                    eprintln!(
-                        "[pluto] module import fetch HTTP {} ({url})",
-                        response.status
-                    );
-                    return None;
-                }
-                let final_url = response.final_url.to_string();
-                let text = String::from_utf8_lossy(&response.body).into_owned();
-                Some((final_url, text))
-            }
-            Err(e) => {
-                eprintln!("[pluto] module import fetch failed ({url}): {e}");
-                None
-            }
         }
     }
 
@@ -2618,6 +3115,18 @@ impl<'h> StreamingLoad<'h> {
             &self.paused_scripts,
             &self.script_bytes,
         );
+        // Record 157: async scripts still in flight at end of
+        // parse ride the document to the tab thread, which
+        // fetches and executes each on arrival after commit.
+        // The element's `integrity` is read here so the late
+        // fetch carries the same SRI gate as the detached one.
+        let mut pending_async_scripts = self.late_async_scripts;
+        for script in &mut pending_async_scripts {
+            script.integrity = dom
+                .get(script.node)
+                .and_then(|element| element.attr("integrity"))
+                .map(str::to_string);
+        }
         Document {
             dom,
             sheet,
@@ -2630,6 +3139,7 @@ impl<'h> StreamingLoad<'h> {
             sheet_cache: self.sheet_cache,
             pending_stylesheets,
             failed_stylesheets,
+            pending_async_scripts,
         }
     }
 }
@@ -2805,6 +3315,7 @@ pub fn parse_document_with_base(html: &str, base_url: &str) -> Document {
         sheet_cache: HashMap::new(),
         pending_stylesheets: Vec::new(),
         failed_stylesheets: Vec::new(),
+        pending_async_scripts: Vec::new(),
     }
 }
 
@@ -4731,8 +5242,10 @@ mod tests {
     /// Fix 1 (perf, record 147): an async script taking 10 s.
     /// The old code awaited its fetch mid-feed (up to 20 s)
     /// before feeding the next chunk; now it is parked and
-    /// drained at the end of the parse, so the parse itself
-    /// finishes at the drain's grace and the script is skipped.
+    /// settled at the end of the parse, so the parse itself
+    /// finishes at the drain's grace. Record 157: the script
+    /// is NOT skipped — it rides the document as pending so
+    /// the tab thread executes it on arrival after commit.
     #[tokio::test]
     async fn load_page_slow_async_script_does_not_stall_parse() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4786,6 +5299,151 @@ mod tests {
         assert!(
             find_node(&doc, |dom, id| dom.tag(id) == Some("p")).is_some(),
             "paragraph after the slow async script parsed"
+        );
+        // Record 157: still in flight at end of parse means
+        // pending for post-commit arrival execution — the old
+        // drain dropped it here ("skipping") and it never ran.
+        assert_eq!(
+            doc.pending_async_scripts.len(),
+            1,
+            "slow async script is pending, not dropped: {:?}",
+            doc.pending_async_scripts
+        );
+        assert!(
+            doc.pending_async_scripts[0]
+                .src
+                .ends_with("/slow-async.js"),
+            "pending script is the slow one: {:?}",
+            doc.pending_async_scripts[0].src
+        );
+    }
+
+    /// Record 157: many async scripts queued behind the
+    /// per-origin cap of 6 (the github.com shape). Twelve
+    /// scripts at 1.5 s each land in two waves; the old serial
+    /// drain held the load for up to 2 s PER script and dropped
+    /// the second wave. Now the drain settles concurrently in
+    /// one grace window: the first wave lands, the second is
+    /// handed over pending, and the load returns in ~2 s.
+    #[tokio::test]
+    async fn load_page_many_queued_async_scripts_settle_concurrently() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut routes = HashMap::new();
+        let mut head = String::new();
+        for i in 0..12 {
+            head.push_str(&format!("<script async src=\"/chunk-{i}.js\"></script>"));
+            routes.insert(
+                format!("/chunk-{i}.js"),
+                (
+                    Duration::from_millis(1500),
+                    "text/javascript",
+                    format!("window.__chunk_{i} = 1;"),
+                ),
+            );
+        }
+        routes.insert(
+            "/".to_string(),
+            (
+                Duration::ZERO,
+                "text/html",
+                format!(
+                    "<!doctype html><html><head><meta charset=\"utf-8\">{head}</head>\
+                     <body><p>Hello</p></body></html>"
+                ),
+            ),
+        );
+        tokio::spawn(serve_delayed(listener, routes));
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let loader = ResourceLoader::new();
+        let fetch = crate::broker::FetchSource::Direct(Arc::new(loader));
+        let started = std::time::Instant::now();
+        let (doc, _) = load_page_cancellable_with_hooks(
+            &fetch,
+            url,
+            CancellationToken::new(),
+            None,
+            LoadSinks::none(),
+            0,
+            0,
+            DEFAULT_VIEWPORT,
+            None,
+            "",
+            false,
+        )
+        .await
+        .expect("page loads despite queued async scripts")
+        .expect_document();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "one concurrent grace window, not 12 serial ones: {:?}",
+            started.elapsed()
+        );
+        // First wave (cap 6) landed inside the window; second
+        // wave is pending for arrival execution — none dropped,
+        // none settled as failed.
+        assert_eq!(
+            doc.pending_async_scripts.len(),
+            6,
+            "second wave pending, first wave landed: {:?}",
+            doc.pending_async_scripts
+                .iter()
+                .map(|s| &s.src)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Record 157: an async script whose fetch genuinely fails
+    /// (404) settles at the drain — logged with the reason,
+    /// NOT handed to the late path to fail again after commit,
+    /// and the load does not wait on it.
+    #[tokio::test]
+    async fn load_page_failed_async_script_settles_not_pending() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/".to_string(),
+            (
+                Duration::ZERO,
+                "text/html",
+                "<!doctype html><html><head><meta charset=\"utf-8\">\
+                 <script async src=\"/missing.js\"></script></head>\
+                 <body><p>Hello</p></body></html>"
+                    .to_string(),
+            ),
+        );
+        // No /missing.js route: serve_delayed answers 404.
+        tokio::spawn(serve_delayed(listener, routes));
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let loader = ResourceLoader::new();
+        let fetch = crate::broker::FetchSource::Direct(Arc::new(loader));
+        let started = std::time::Instant::now();
+        let (doc, _) = load_page_cancellable_with_hooks(
+            &fetch,
+            url,
+            CancellationToken::new(),
+            None,
+            LoadSinks::none(),
+            0,
+            0,
+            DEFAULT_VIEWPORT,
+            None,
+            "",
+            false,
+        )
+        .await
+        .expect("page loads despite the failed async script")
+        .expect_document();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "failed async script does not stall the load: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            doc.pending_async_scripts.is_empty(),
+            "genuine failure settles, never pending: {:?}",
+            doc.pending_async_scripts
         );
     }
 

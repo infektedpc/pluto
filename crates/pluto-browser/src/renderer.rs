@@ -2769,6 +2769,19 @@ struct TabState {
     /// Late-stylesheet outcomes, received by the main loop (see
     /// `exec_rx`).
     stylesheet_outcome_rx: Option<tokio::sync::mpsc::UnboundedReceiver<StylesheetOutcome>>,
+    /// Late async-script outcomes, sent back by fetch tasks
+    /// (Record 157: an async script still in flight at end of
+    /// parse, fetched after commit and executed on arrival).
+    script_outcome_tx: tokio::sync::mpsc::UnboundedSender<ScriptOutcome>,
+    /// Late async-script outcomes, received by the main loop
+    /// (see `exec_rx`).
+    script_outcome_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ScriptOutcome>>,
+    /// Cancels the current document's late async-script fetches
+    /// (Record 157) when a new navigation starts — the epoch
+    /// check in the outcome handler is the backstop, this stops
+    /// the old page's chunks holding per-origin cap slots the
+    /// new page needs.
+    late_script_cancel: Option<CancellationToken>,
     /// The shell's theme for this tab (M6 Phase 3, Rec 12):
     /// forwarded to the actor on every layout; a change forces a
     /// full rebuild (restyle, never a refetch).
@@ -2802,6 +2815,27 @@ enum StylesheetOutcome {
     Failed {
         url: String,
         epoch: u64,
+        reason: String,
+    },
+}
+
+/// One late async-script outcome (Record 157): an `async`
+/// script whose fetch was still in flight at the end of the
+/// parse, fetched after commit. Outcomes arrive in fetch
+/// completion order, which is the arrival order async scripts
+/// execute in. A genuine failure carries its reason for the
+/// log — never a routine "skipping".
+enum ScriptOutcome {
+    Loaded {
+        epoch: u64,
+        node: NodeId,
+        src: String,
+        bytes: Vec<u8>,
+    },
+    Failed {
+        epoch: u64,
+        node: NodeId,
+        src: String,
         reason: String,
     },
 }
@@ -2863,6 +2897,8 @@ impl TabState {
         let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let (font_outcome_tx, font_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
         let (stylesheet_outcome_tx, stylesheet_outcome_rx) =
+            tokio::sync::mpsc::unbounded_channel();
+        let (script_outcome_tx, script_outcome_rx) =
             tokio::sync::mpsc::unbounded_channel();
         // Stage 9 Rec 5: the tab's loader starts with the
         // persisted HSTS store + HTTPS-only preference/exceptions
@@ -3015,6 +3051,9 @@ impl TabState {
             font_outcome_rx: Some(font_outcome_rx),
             stylesheet_outcome_tx,
             stylesheet_outcome_rx: Some(stylesheet_outcome_rx),
+            script_outcome_tx,
+            script_outcome_rx: Some(script_outcome_rx),
+            late_script_cancel: None,
             theme: Theme::Light,
         }
     }
@@ -3196,6 +3235,10 @@ async fn tab_main(
         .stylesheet_outcome_rx
         .take()
         .expect("stylesheet outcome receiver present");
+    let mut script_outcome_rx = state
+        .script_outcome_rx
+        .take()
+        .expect("script outcome receiver present");
     let mut tick = tokio::time::interval(TAB_TICK);
     // `finish_page` blocks this loop for up to a second driving
     // the JS loop after a parse; a Burst interval would then fire
@@ -3546,6 +3589,10 @@ async fn tab_main(
             outcome = stylesheet_outcome_rx.recv() => {
                 let Some(outcome) = outcome else { break };
                 handle_stylesheet_outcome(&mut state, &events, outcome).await;
+            }
+            outcome = script_outcome_rx.recv() => {
+                let Some(outcome) = outcome else { break };
+                handle_script_outcome(&mut state, outcome);
             }
             progress = progress_rx.recv() => {
                 let Some((received, total)) = progress else { break };
@@ -5877,6 +5924,12 @@ fn start_navigation_with_body(
     if let Some(token) = state.nav_cancel.take() {
         token.cancel();
     }
+    // Record 157: the old page's late async scripts die with
+    // the navigation — their fetches must not hold per-origin
+    // cap slots (or execute) under the new page.
+    if let Some(token) = state.late_script_cancel.take() {
+        token.cancel();
+    }
     if let Some(handle) = state.load_handle.take() {
         handle.abort();
     }
@@ -6183,6 +6236,16 @@ async fn handle_nav_outcome(
             // commit and restyle the page on arrival, instead of
             // never landing / staying unstyled for the session.
             maybe_fetch_pending_stylesheets(state);
+            // Record 157: async scripts still in flight at end
+            // of parse fetch after commit and execute on
+            // arrival, in arrival order. Loading settles HERE —
+            // document + defer + `DOMContentLoaded` are done
+            // (the load task ran them before this outcome), so
+            // `DidCommit` below clears the "Loading… N bytes"
+            // status without waiting for async chunks queued
+            // behind the per-origin cap; late execution never
+            // re-enters the load state.
+            maybe_fetch_pending_async_scripts(state);
             if !emit_tab(events, RendererToBrowser::DidCommit {
                 // Stage 16 Phase 3, Rec 9 (finisher): the
                 // committed URL is the realm's effective URL — a
@@ -6669,6 +6732,149 @@ fn maybe_fetch_pending_stylesheets(state: &mut TabState) {
             Duration::ZERO
         };
         spawn_late_stylesheet(state, url, delay);
+    }
+}
+
+/// The permanent-failure log line for a late async script
+/// (Record 157): which script and why it failed — a genuine
+/// fetch failure is an error with a reason, not the old
+/// routine "async script still missing at end of parse;
+/// skipping" drop.
+fn late_async_script_failure_log(src: &str, reason: &str) -> String {
+    format!("[pluto] async script failed ({src}): {reason}")
+}
+
+/// One late async-script outcome (Record 157): a loaded script
+/// executes now — arrival order is outcome order, and this
+/// handler is the only executor, so scripts run in the order
+/// their fetches completed. Execution goes through
+/// `handle_exec` as a queued script, so scriptlets (once per
+/// epoch, before the first page script — a late async script
+/// can be that first script), the CSP gate, realm-poison
+/// recovery, and host-request draining are exactly the load
+/// path's, never a second implementation. A failed script is
+/// logged with its reason. Either way the script leaves the
+/// document's pending list (a duplicate outcome stays quiet),
+/// and a stale epoch is dropped (a navigation since the fetch
+/// started — its cancel token also fired).
+fn handle_script_outcome(state: &mut TabState, outcome: ScriptOutcome) {
+    let (epoch, node, src, result) = match outcome {
+        ScriptOutcome::Loaded {
+            epoch,
+            node,
+            src,
+            bytes,
+        } => (epoch, node, src, Ok(bytes)),
+        ScriptOutcome::Failed {
+            epoch,
+            node,
+            src,
+            reason,
+        } => (epoch, node, src, Err(reason)),
+    };
+    if epoch != state.nav_epoch {
+        return;
+    }
+    let was_pending = state
+        .document
+        .as_mut()
+        .map(|doc| {
+            let before = doc.pending_async_scripts.len();
+            doc.pending_async_scripts.retain(|s| s.node != node);
+            doc.pending_async_scripts.len() != before
+        })
+        .unwrap_or(false);
+    if !was_pending {
+        return;
+    }
+    match result {
+        Ok(bytes) => {
+            let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+            handle_exec(
+                state,
+                crate::js_host::ExecMsg::Queued {
+                    epoch,
+                    node,
+                    src: Some(src),
+                    bytes,
+                    reply,
+                },
+            );
+        }
+        Err(reason) => {
+            eprintln!("{}", late_async_script_failure_log(&src, &reason));
+        }
+    }
+}
+
+/// Fetch the committed document's pending async scripts
+/// (Record 157): scripts still in flight at the end of the
+/// parse — on a heavy page, dozens queued behind the
+/// per-origin cap of 6. One detached task per script; the
+/// scheduler's cap bounds real parallelism and each fetch
+/// dedups onto the detached fetch started during the parse
+/// (or hits the HTTP cache), so the parked fetch's bytes reach
+/// the executor instead of warming the cache for a script that
+/// was already dropped. Outcomes execute on arrival in
+/// `handle_script_outcome`. No cap on the count: dropping the
+/// tail of the queue is the bug this record fixes, and the
+/// scheduler already bounds in-flight work.
+fn maybe_fetch_pending_async_scripts(state: &mut TabState) {
+    let Some(doc) = state.document.as_ref() else {
+        return;
+    };
+    let pending = doc.pending_async_scripts.clone();
+    if pending.is_empty() {
+        return;
+    }
+    let base = doc.base_url().to_string();
+    let fetch = state.fetch_source.clone();
+    let epoch = state.nav_epoch;
+    let tab_id = state.tab_id;
+    let tx = state.script_outcome_tx.clone();
+    let module_sources = state
+        .tab_js
+        .as_ref()
+        .map(|js| js.module_sources());
+    let cancel = CancellationToken::new();
+    state.late_script_cancel = Some(cancel.clone());
+    eprintln!(
+        "[pluto] {} async script(s) still in flight at commit; executing on arrival",
+        pending.len()
+    );
+    for script in pending {
+        let fetch = fetch.clone();
+        let base = base.clone();
+        let tx = tx.clone();
+        let cancel = cancel.clone();
+        let module_sources = module_sources.clone();
+        tokio::task::spawn(async move {
+            let outcome = match page::fetch_late_async_script(
+                &fetch,
+                &script,
+                &base,
+                tab_id,
+                epoch,
+                cancel,
+                module_sources,
+            )
+            .await
+            {
+                Ok(bytes) => ScriptOutcome::Loaded {
+                    epoch,
+                    node: script.node,
+                    src: script.src,
+                    bytes,
+                },
+                Err(reason) => ScriptOutcome::Failed {
+                    epoch,
+                    node: script.node,
+                    src: script.src,
+                    reason,
+                },
+            };
+            let _ = tx.send(outcome);
+        });
     }
 }
 
@@ -13266,6 +13472,52 @@ mod tests {
         }
     }
 
+    /// Record 157: like [`serve_routes`], but each route also
+    /// carries a response delay — a script fetch that completes
+    /// after the end of the parse. Routes are
+    /// `(path, delay, content_type, body)`. Unknown paths 404.
+    async fn serve_delayed_routes(
+        listener: TcpListener,
+        routes: std::sync::Arc<Vec<(String, Duration, String, String)>>,
+    ) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let routes = std::sync::Arc::clone(&routes);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let Some((_, delay, content_type, body)) =
+                    routes.iter().find(|(p, _, _, _)| *p == path)
+                else {
+                    let response = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    return;
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep(*delay).await;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    }
+
     /// Record 124 (M10 Rec 2): like [`serve_routes`], but each
     /// route also carries extra response headers (one string,
     /// already `\r\n`-terminated per header line) — the sandbox
@@ -18989,5 +19241,301 @@ mod tests {
         );
         assert!(!state.resource_layout_pending);
         assert!(!state.resource_layout_force_full);
+    }
+
+    /// Record 157: an async script whose fetch completes AFTER
+    /// the end of the parse still executes. The script takes
+    /// 2.6 s — past the drain's 2 s concurrent grace window —
+    /// so the page commits first (loading settles at document +
+    /// defer + DOMContentLoaded; the status line must not sit
+    /// at "Loading… N bytes" waiting for it), and the script
+    /// then executes on arrival. Before this record the drain
+    /// logged "async script still missing at end of parse;
+    /// skipping" and the script never ran.
+    #[tokio::test]
+    async fn record157_async_script_arriving_after_parse_still_executes() {
+        let page = "<!doctype html><html><head><title>Late</title>\
+                    <script async src=\"/late.js\"></script></head>\
+                    <body><p>late async</p></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                Duration::ZERO,
+                "text/html".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/late.js".to_string(),
+                Duration::from_millis(2600),
+                "text/javascript".to_string(),
+                "window.__late_async = 'arrived';".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_delayed_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let started = std::time::Instant::now();
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(matches!(
+            next_event(&mut event_rx).await,
+            RendererToBrowser::DidCommit { .. }
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(2600),
+            "commit settled before the async script arrived: {:?}",
+            started.elapsed()
+        );
+        // It executes on arrival, after commit. (No "missing at
+        // commit" eval assert: the commit-elapsed assert above
+        // proves commit preceded arrival, and an eval round-trip
+        // can legitimately be processed after the arrival it
+        // raced with.)
+        let mut console = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut arrived = false;
+        while std::time::Instant::now() < deadline {
+            let value = record95_eval(
+                &cmd_tx,
+                &mut event_rx,
+                &mut console,
+                "window.__late_async || 'missing'",
+            )
+            .await;
+            if value.contains("arrived") {
+                arrived = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(arrived, "late async script executed on arrival");
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 157: many async scripts queued behind the
+    /// per-origin cap of 6 all execute eventually (the
+    /// github.com shape). Twelve chunks at 1.5 s each land in
+    /// two waves; the first wave executes in the drain window,
+    /// the second after commit — none dropped, and commit does
+    /// not wait for the second wave.
+    #[tokio::test]
+    async fn record157_many_queued_async_scripts_all_execute() {
+        let mut head = String::from("<script>window.__chunks = [];</script>");
+        let mut routes = Vec::new();
+        for i in 0..12 {
+            head.push_str(&format!("<script async src=\"/chunk-{i}.js\"></script>"));
+            routes.push((
+                format!("/chunk-{i}.js"),
+                Duration::from_millis(1500),
+                "text/javascript".to_string(),
+                format!("window.__chunks.push({i});"),
+            ));
+        }
+        routes.push((
+            "/".to_string(),
+            Duration::ZERO,
+            "text/html".to_string(),
+            format!(
+                "<!doctype html><html><head><title>Chunks</title>{head}</head>\
+                 <body><p>chunks</p></body></html>"
+            ),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_delayed_routes(
+            listener,
+            std::sync::Arc::new(routes),
+        ));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let started = std::time::Instant::now();
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(matches!(
+            next_event(&mut event_rx).await,
+            RendererToBrowser::DidCommit { .. }
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(2900),
+            "commit did not wait for the second wave: {:?}",
+            started.elapsed()
+        );
+        let mut console = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut all = String::new();
+        while std::time::Instant::now() < deadline {
+            all = record95_eval(
+                &cmd_tx,
+                &mut event_rx,
+                &mut console,
+                "window.__chunks.slice().sort(function(a,b){return a-b;}).join(',')",
+            )
+            .await;
+            if all.contains("0,1,2,3,4,5,6,7,8,9,10,11") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            all.contains("0,1,2,3,4,5,6,7,8,9,10,11"),
+            "all 12 queued async scripts executed: {all:?}"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 157: defer scripts keep document order and run
+    /// before DOMContentLoaded, even when the first defer
+    /// script's fetch lands after the second's. The drain
+    /// awaits defer fetches in full (concurrently), so the
+    /// held bytes execute in document order at finish.
+    #[tokio::test]
+    async fn record157_defer_order_and_domcontentloaded() {
+        let page = "<!doctype html><html><head><title>Defer</title>\
+                    <script>window.__order = [];\
+                    document.addEventListener('DOMContentLoaded', function(){\
+                    window.__order.push('dcl'); });</script>\
+                    <script defer src=\"/first.js\"></script>\
+                    <script defer src=\"/second.js\"></script></head>\
+                    <body><p>defer</p></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                Duration::ZERO,
+                "text/html".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/first.js".to_string(),
+                Duration::from_millis(600),
+                "text/javascript".to_string(),
+                "window.__order.push('first');".to_string(),
+            ),
+            (
+                "/second.js".to_string(),
+                Duration::ZERO,
+                "text/javascript".to_string(),
+                "window.__order.push('second');".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_delayed_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(matches!(
+            next_event(&mut event_rx).await,
+            RendererToBrowser::DidCommit { .. }
+        ));
+        let mut console = Vec::new();
+        let order = record95_eval(
+            &cmd_tx,
+            &mut event_rx,
+            &mut console,
+            "window.__order.join(',')",
+        )
+        .await;
+        assert!(
+            order.contains("first,second,dcl"),
+            "defer document order, then DOMContentLoaded: {order:?}"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 157: a late async script whose fetch genuinely
+    /// fails is logged with its reason (never the old routine
+    /// "skipping") and leaves the pending list.
+    #[tokio::test]
+    async fn record157_late_async_failure_logged_with_reason_and_cleared() {
+        let line = late_async_script_failure_log(
+            "https://github.githubassets.com/assets/chunk.js",
+            "HTTP 404 Not Found",
+        );
+        assert!(line.contains("chunk.js"), "log names the script: {line}");
+        assert!(line.contains("HTTP 404"), "log names the reason: {line}");
+        assert!(
+            !line.contains("skipping"),
+            "failure is not routine skipping: {line}"
+        );
+        let _home = worker_home();
+        let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        std::thread::Builder::new()
+            .name("pluto-layout".to_string())
+            .spawn(move || layout_thread(layout_rx))
+            .expect("layout actor thread spawns");
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+        );
+        let mut doc = page::parse_document(
+            "<!doctype html><html><head><title>S</title>\
+             <script async src=\"/chunk.js\"></script></head>\
+             <body><p>x</p></body></html>",
+        );
+        let node = doc
+            .dom()
+            .all_node_ids()
+            .into_iter()
+            .find(|id| doc.dom().tag(*id) == Some("script"))
+            .expect("script node present");
+        doc.pending_async_scripts = vec![page::PendingAsyncScript {
+            node,
+            src: "http://example.com/chunk.js".to_string(),
+            is_module: false,
+            integrity: None,
+        }];
+        state.document = Some(doc);
+        state.document_epoch = Some(0);
+        handle_script_outcome(
+            &mut state,
+            ScriptOutcome::Failed {
+                epoch: 0,
+                node,
+                src: "http://example.com/chunk.js".to_string(),
+                reason: "HTTP 404 Not Found".to_string(),
+            },
+        );
+        let doc = state.document.as_ref().expect("document stays installed");
+        assert!(
+            doc.pending_async_scripts.is_empty(),
+            "failed late script leaves the pending list"
+        );
     }
 }

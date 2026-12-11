@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.24 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.25 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2204,6 +2204,42 @@ privacy controls, and extensibility.
   semantics beyond what exists, form-associated custom
   elements, customized built-in elements (`{ extends }`
   throws `NotSupportedError`), `ElementInternals`).
+  And async scripts execute on arrival (Record 157: Joel's
+  github.com load sat for minutes at "Loading... 539933
+  bytes", unstyled, under a wall of "async script still
+  missing at end of parse; skipping". Record 147 parked
+  async/defer fetches so they never stall the parse, but the
+  end-of-parse drain then looped over the parked scripts
+  serially, one 2 s grace each, and dropped any async script
+  whose bytes had not landed — forever, even when the fetch
+  completed a second later. Dozens of GitHub chunks queue
+  behind the per-origin cap of 6, so most were still in
+  flight at end of parse: minutes of serial graces holding
+  the load state, then every script dropped. Now the drain
+  settles parked downloads concurrently (deduping onto the
+  detached fetches started during the parse, cap still
+  bounding real parallelism): `defer` scripts are awaited in
+  full and keep document order before `DOMContentLoaded`;
+  `async` scripts share one concurrent grace window, landed
+  ones execute in arrival order before commit, and ones
+  still in flight ride the document as
+  `Document::pending_async_scripts` — the tab thread fetches
+  each after commit (module entries get their import graph
+  walked first) and executes it on arrival through the same
+  queued-script path as the load (scriptlets, CSP gate,
+  realm recovery), in arrival order. Loading settles at
+  document + defer + `DOMContentLoaded`: commit clears the
+  "Loading… N bytes" status without waiting for async
+  chunks, and late execution never re-enters the load state.
+  A fetch that genuinely fails (network error, HTTP error
+  status) is logged with its reason and settled, never
+  "skipping" as if normal and never retried late. A new
+  navigation cancels the old page's late fetches. Stated
+  limits: the window `load` event still fires at parse
+  completion without waiting for in-flight async scripts
+  (the pre-existing v1 model), and an async module whose
+  entry landed in the window still walks its import graph
+  before commit).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:
