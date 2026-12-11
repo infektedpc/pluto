@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.20 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.21 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2115,7 +2115,26 @@ privacy controls, and extensibility.
   themselves while visible, drain until the stream has been
   quiet for 500 ms after hiding (a tab that keeps sending
   never goes quiet and fails with its counts), then assert
-  1.2 s of nothing, and resume within a 15 s deadline).
+  1.2 s of nothing, and resume within a 15 s deadline), and
+  layout coalescing (Record 153, perf Fix 2: the 2026-12-10
+  log showed 88–95% of frames over the 16.67 ms budget with
+  layout p50 103–152 ms and FullLayout 100% — every dirty
+  tick paid a cold build. Three mechanisms: (1) resource-
+  triggered relayouts (decoded images, media metadata, landed
+  fonts, late stylesheets) coalesce to at most one per 64 ms
+  window via `LayoutCoalescer` — the first after idle is
+  immediate, urgent dirty (JS mutation, animation, input)
+  never waits and flushes pending resources with it, and a
+  deferred batch keeps its dirty flags so nothing is lost;
+  (2) a late stylesheet no longer lays out immediately in
+  full per sheet (up to 16 cold builds after one commit) —
+  it marks the batch pending and the tick rebuilds once for
+  the whole batch (a sheet change marks no DOM nodes dirty,
+  so that one rebuild is still full); (3) the incremental==
+  cold tripwire, which built a second full cold tree on
+  every incremental pass in debug builds — what Joel runs
+  on-box — now runs only in pluto-layout's tests, or in a
+  debug binary with `PLUTO_LAYOUT_TRIPWIRE=1`).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

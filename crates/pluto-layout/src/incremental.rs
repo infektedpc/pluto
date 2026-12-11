@@ -2204,12 +2204,19 @@ impl LayoutTree {
         }
     }
 
-    /// Debug-only invariant (Stage 8 Rec 6 §d.5): incremental layout
+    /// Test-only invariant (Stage 8 Rec 6 §d.5): incremental layout
     /// must produce exactly the same boxes as a cold full layout.
     /// Any divergence means the safe-root predicate let an unsafe
     /// root through — narrow the predicate, never patch the geometry.
-    /// Compiles to a no-op in release builds.
-    #[cfg(debug_assertions)]
+    ///
+    /// Record 153: this used to run in every debug build, so a
+    /// shipped debug binary (what Joel runs on-box) paid a second
+    /// full cold layout on every incremental pass — the cold
+    /// build per dirty tick the perf diagnosis measured. It now
+    /// runs in this crate's tests, and in a debug binary only
+    /// when `PLUTO_LAYOUT_TRIPWIRE=1` is set, so the check stays
+    /// one env var away on-box without taxing every frame.
+    #[cfg(any(test, debug_assertions))]
     fn debug_assert_matches_cold(
         &mut self,
         dom: &Dom,
@@ -2217,6 +2224,13 @@ impl LayoutTree {
         viewport: (f32, f32),
         state: &ElementState,
     ) {
+        #[cfg(not(test))]
+        {
+            static TRIPWIRE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*TRIPWIRE.get_or_init(|| std::env::var_os("PLUTO_LAYOUT_TRIPWIRE").is_some()) {
+                return;
+            }
+        }
         // M6 Phase 3 (Rec 11): the cold twin resolves underlying
         // styles only — it cannot reproduce in-flight animated
         // values, and must not be asked to. A geometry-changing
@@ -2363,7 +2377,7 @@ impl LayoutTree {
         }
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(any(test, debug_assertions)))]
     fn debug_assert_matches_cold(
         &mut self,
         _dom: &Dom,

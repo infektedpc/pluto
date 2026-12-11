@@ -2185,6 +2185,51 @@ impl FrameTimeHistogram {
 /// ~60 Hz; see the module docs — no shell vsync exists to drive it).
 const TAB_TICK: Duration = Duration::from_millis(16);
 
+/// Record 153 (perf Fix 2, layout coalescing): minimum spacing
+/// between resource-triggered relayouts. During a load, decoded
+/// images, landed fonts, late stylesheets and media metadata
+/// arrive in bursts; before this, every burst member that landed
+/// after a layout finished dirtied the very next 16 ms tick, so a
+/// page paid a full layout per arrival batch — with layout p50
+/// 103–152 ms on Joel's box (2026-12-10 log), layouts ran
+/// back-to-back for the whole load. Resource-only dirty now
+/// coalesces: at most one relayout per window, the first one
+/// after an idle spell immediate. Urgent dirty (JS mutation,
+/// animation, input-driven render requests) never waits — and an
+/// urgent layout also flushes every pending resource, so nothing
+/// resource-triggered can starve past the window either.
+const RESOURCE_LAYOUT_COALESCE: Duration = Duration::from_millis(64);
+
+/// Record 153: the coalescing state for resource-triggered
+/// relayouts (see [`RESOURCE_LAYOUT_COALESCE`]). Pure time
+/// bookkeeping, unit-tested with synthetic instants.
+#[derive(Default)]
+struct LayoutCoalescer {
+    /// When the last layout (any path) finished submitting.
+    last_layout_finished: Option<std::time::Instant>,
+    /// Ticks that found resource-only dirty inside the window
+    /// and deferred the relayout (diagnostics; the dirty flags
+    /// stay set, so the deferred work is never lost).
+    coalesced_ticks: u64,
+}
+
+impl LayoutCoalescer {
+    fn note_layout_finished(&mut self, now: std::time::Instant) {
+        self.last_layout_finished = Some(now);
+    }
+
+    /// Whether a resource-only dirty batch may lay out now: yes
+    /// when no layout has run yet or the last one finished at
+    /// least a window ago; inside the window the batch keeps
+    /// accumulating arrivals and lays out once when it ends.
+    fn resource_due(&self, now: std::time::Instant) -> bool {
+        match self.last_layout_finished {
+            None => true,
+            Some(last) => now.duration_since(last) >= RESOURCE_LAYOUT_COALESCE,
+        }
+    }
+}
+
 /// Heartbeat interval (Stage 13 Rec 12b): the tab thread sends
 /// one `RendererToBrowser::Heartbeat` this often while alive, so
 /// the bridge watchdog can tell a hung renderer from a slow one.
@@ -2427,6 +2472,23 @@ struct TabState {
     /// on every presented frame, so a playing video does not
     /// re-layout at 30 fps.
     media_dirty: bool,
+    /// Record 153: a landed font or late stylesheet is waiting
+    /// for a relayout. Resource-triggered like `images_dirty` /
+    /// `media_dirty`, so the tick coalesces it (see
+    /// [`LayoutCoalescer`]) instead of laying out per arrival —
+    /// the stylesheet handler used to lay out immediately, once
+    /// per sheet (up to 16 full layouts after one commit).
+    resource_layout_pending: bool,
+    /// Record 153: the pending resource batch includes a late
+    /// stylesheet. A sheet change marks no DOM nodes dirty, so
+    /// an incremental pass would find an empty dirty set and
+    /// no-op — the batch must rebuild in full (once, for the
+    /// whole coalesced batch, where the old code rebuilt once
+    /// per sheet).
+    resource_layout_force_full: bool,
+    /// Record 153: spacing state for resource-triggered
+    /// relayouts.
+    layout_coalescer: LayoutCoalescer,
     /// Last announced media intrinsic sizes, for the change
     /// check above: (width, height, has_frame) per element.
     last_media_sizes: HashMap<NodeId, (u32, u32, bool)>,
@@ -2870,6 +2932,9 @@ impl TabState {
             media_outcome_tx,
             media_outcome_rx: Some(media_outcome_rx),
             media_dirty: false,
+            resource_layout_pending: false,
+            resource_layout_force_full: false,
+            layout_coalescer: LayoutCoalescer::default(),
             last_media_sizes: HashMap::new(),
             progress_tx,
             progress_rx: Some(progress_rx),
@@ -3360,26 +3425,61 @@ async fn tab_main(
                 // submits. A tab with no JS realm yet counts as
                 // visible (the first layout must still happen).
                 let visible = state.is_visible();
-                let dirty = state.render_requested.get()
-                    || state.host.lock().unwrap().dom_is_dirty()
-                    // Stage 11 Rec 1/2: a decoded image is dirty
-                    // too — the next layout pass gives it its
-                    // intrinsic size (full rebuild, coalesced to
-                    // one per tick by `layout_and_submit`).
-                    || state.images.images_dirty
-                    // Stage 16 (M8 Phase 2, Rec 5): a media
-                    // size/liveness change re-lays out the same
-                    // way (a playing video's frames do not set
-                    // this — see `drive_media`).
-                    || state.media_dirty;
-                if visible && dirty {
+                // Record 153 (perf Fix 2): split dirty into
+                // urgent (JS mutation / animation / input — lays
+                // out this tick, never waits) and resource-only
+                // (decoded images, media metadata, landed fonts,
+                // late stylesheets — coalesced to at most one
+                // relayout per `RESOURCE_LAYOUT_COALESCE`
+                // window). An urgent layout flushes pending
+                // resources with it, so resource work never
+                // starves; a deferred resource batch keeps its
+                // dirty flags set and lays out once when the
+                // window ends, carrying every arrival since.
+                let urgent_dirty = state.render_requested.get()
+                    || state.host.lock().unwrap().dom_is_dirty();
+                let resource_dirty = state.images.images_dirty
+                    || state.media_dirty
+                    || state.resource_layout_pending;
+                let dirty = urgent_dirty || resource_dirty;
+                let layout_due = urgent_dirty
+                    || (resource_dirty
+                        && state
+                            .layout_coalescer
+                            .resource_due(std::time::Instant::now()));
+                if visible && dirty && layout_due {
                     state.render_requested.set(false);
-                    relayout_and_submit(&mut state, &events, tick_started).await;
+                    if state.resource_layout_force_full {
+                        // Record 153: a late-stylesheet batch is
+                        // in the pending work — rebuild in full
+                        // once for the whole batch (a sheet
+                        // change marks no DOM nodes dirty, so
+                        // the incremental path would no-op and
+                        // the restyle would never land).
+                        let document =
+                            state.host.lock().unwrap().current_document();
+                        state.document = Some(document.clone());
+                        layout_and_submit(
+                            &mut state,
+                            &events,
+                            Some(document),
+                            false,
+                            tick_started,
+                        )
+                        .await;
+                    } else {
+                        relayout_and_submit(&mut state, &events, tick_started).await;
+                    }
                     // Record 103: a fresh layout may have put a
                     // lazy image near the viewport (first paint,
                     // DOM mutation, resize) — check now, don't
                     // wait for the 30-tick backstop.
                     check_lazy_images(&mut state);
+                } else if visible && dirty {
+                    // Inside the coalesce window: the flags stay
+                    // set, the batch keeps accumulating, and a
+                    // later tick lays it out once.
+                    state.layout_coalescer.coalesced_ticks += 1;
                 } else if !visible && dirty {
                     // Perf (Stage 8 Rec 5): a hidden tab that
                     // would have re-laid out counts the skip.
@@ -6331,7 +6431,10 @@ fn handle_font_outcome(state: &mut TabState, outcome: FontOutcome) {
             }
             eprintln!("[pluto] font loaded: {url}");
             state.pending_fonts.push(bytes);
-            state.render_requested.set(true);
+            // Record 153: resource-triggered — the tick
+            // coalesces a burst of landed faces into one
+            // relayout instead of one full rebuild per face.
+            state.resource_layout_pending = true;
         }
         FontOutcome::Failed { url, epoch } => {
             if epoch != state.nav_epoch {
@@ -6343,14 +6446,16 @@ fn handle_font_outcome(state: &mut TabState, outcome: FontOutcome) {
 }
 
 /// One late-stylesheet outcome: a loaded sheet (with its `@import`
-/// chain) is merged into the installed document and the page is
-/// re-laid out in full; a failed sheet leaves the fallback (unstyled
-/// for it) in place, never fatal. Stale epochs are dropped (a
-/// navigation since the fetch started), and so is a sheet that is
-/// no longer pending (a second outcome for the same URL).
+/// chain) is merged into the installed document and marked for a
+/// coalesced relayout (Record 153 — the tick lays the batch out
+/// once, instead of one immediate full layout per sheet); a failed
+/// sheet leaves the fallback (unstyled for it) in place, never
+/// fatal. Stale epochs are dropped (a navigation since the fetch
+/// started), and so is a sheet that is no longer pending (a second
+/// outcome for the same URL).
 async fn handle_stylesheet_outcome(
     state: &mut TabState,
-    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
+    _events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
     outcome: StylesheetOutcome,
 ) {
     let (url, epoch, sheets) = match outcome {
@@ -6389,14 +6494,15 @@ async fn handle_stylesheet_outcome(
     // request them now, like at commit (see
     // `maybe_request_background_images`).
     maybe_request_background_images(state);
-    layout_and_submit(
-        state,
-        events,
-        Some(updated),
-        false,
-        std::time::Instant::now(),
-    )
-    .await;
+    // Record 153: no immediate layout here. Up to 16 late sheets
+    // land after one commit; laying out in full per sheet was 16
+    // cold builds for one restyle. The tick's coalesced
+    // resource relayout carries the whole batch (and the
+    // background images requested above) in one pass. A sheet
+    // change marks no DOM nodes dirty, so the batch rebuilds in
+    // full — once for the batch, not once per sheet.
+    state.resource_layout_pending = true;
+    state.resource_layout_force_full = true;
 }
 
 /// Fetch the committed document's pending stylesheets (site-compat
@@ -7521,6 +7627,15 @@ async fn layout_and_submit(
     incremental: bool,
     started: std::time::Instant,
 ) -> bool {
+    // Record 153: any layout flushes the pending resource batch
+    // (its image map / fonts / sheet ride this pass); a
+    // non-incremental pass also discharges a pending
+    // late-stylesheet batch. Arrivals during the layout set the
+    // flags again and coalesce into the next batch.
+    state.resource_layout_pending = false;
+    if !incremental {
+        state.resource_layout_force_full = false;
+    }
     // Stage 10 Rec 3: project the committed-URL set onto the
     // document's links before the state is cloned into the
     // layout job, so `:visited` is fresh for every pass.
@@ -7748,6 +7863,9 @@ async fn layout_and_submit(
             submit_ms: 0.0,
             layout_kind,
         });
+        state
+            .layout_coalescer
+            .note_layout_finished(std::time::Instant::now());
         return sent;
     }
     // Follow-up 2 (Stage 10): the viewport scroll mirror goes
@@ -7901,6 +8019,9 @@ async fn layout_and_submit(
                 submit_ms: submit_started.elapsed().as_secs_f32() * 1000.0,
                 layout_kind,
             });
+            state
+                .layout_coalescer
+                .note_layout_finished(std::time::Instant::now());
             submitted
         }
         Err(_) => emit_tab(
@@ -18430,5 +18551,128 @@ mod tests {
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");
         handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 153 (perf Fix 2): a burst of resource arrivals
+    /// coalesces to at most one relayout per window. Simulated
+    /// with synthetic instants: arrivals dirty every tick for
+    /// 320 ms (20 ticks at 16 ms) — the old behaviour laid out
+    /// on all 20; the coalescer allows the first (after idle)
+    /// plus one per 64 ms window.
+    #[test]
+    fn record153_resource_burst_coalesces_to_one_layout_per_window() {
+        let t0 = std::time::Instant::now();
+        let mut coalescer = LayoutCoalescer::default();
+        // First resource after idle: due at once.
+        assert!(coalescer.resource_due(t0));
+        coalescer.note_layout_finished(t0);
+        let mut layouts = 1;
+        for tick in 1..=20u64 {
+            let now = t0 + Duration::from_millis(tick * 16);
+            if coalescer.resource_due(now) {
+                layouts += 1;
+                coalescer.note_layout_finished(now);
+            }
+        }
+        // 320 ms of continuous arrivals: layouts at 0, 64, 128,
+        // 192, 256, 320 ms — 6, not 21.
+        assert_eq!(layouts, 6, "burst coalesces to one layout per window");
+        // Inside a window nothing is due; at its end it is.
+        let last = t0 + Duration::from_millis(320);
+        assert!(!coalescer.resource_due(last + Duration::from_millis(63)));
+        assert!(coalescer.resource_due(last + RESOURCE_LAYOUT_COALESCE));
+    }
+
+    /// Record 153: a burst of late stylesheets produces NO
+    /// layout per sheet. Eight outcomes land back-to-back; the
+    /// frame count does not move, the batch flags are set, and
+    /// one full flush (what the tick runs when the batch is
+    /// due) records exactly one more frame and clears them.
+    /// Before this record each outcome laid out immediately in
+    /// full — eight cold builds for one restyle.
+    #[tokio::test]
+    async fn record153_late_stylesheet_burst_lays_out_once() {
+        let _home = worker_home();
+        let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
+        std::thread::Builder::new()
+            .name("pluto-layout".to_string())
+            .spawn(move || layout_thread(layout_rx))
+            .expect("layout actor thread spawns");
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+        );
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        let mut doc = page::parse_document(
+            "<!doctype html><html><head><title>S</title></head><body><p>styled late</p></body></html>",
+        );
+        let urls: Vec<String> = (0..8)
+            .map(|i| format!("http://example.com/sheet{i}.css"))
+            .collect();
+        doc.pending_stylesheets = urls.clone();
+        state.host.lock().unwrap().set_dom(std::sync::Arc::new(
+            std::sync::Mutex::new(doc.dom().clone()),
+        ));
+        state.host.lock().unwrap().set_document(&doc);
+        state.document = Some(doc.clone());
+        state.document_epoch = Some(0);
+        let submitted = layout_and_submit(
+            &mut state,
+            &events_tx,
+            Some(doc),
+            false,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert!(submitted, "the committed document lays out");
+        assert_eq!(state.frame_times().total_recorded(), 1);
+        // Eight late sheets land in one burst.
+        for url in &urls {
+            let sheets = HashMap::from([(url.clone(), "p { color: green; }".to_string())]);
+            handle_stylesheet_outcome(
+                &mut state,
+                &events_tx,
+                StylesheetOutcome::Loaded {
+                    url: url.clone(),
+                    epoch: 0,
+                    sheets,
+                },
+            )
+            .await;
+        }
+        assert_eq!(
+            state.frame_times().total_recorded(),
+            1,
+            "no layout per late stylesheet"
+        );
+        assert!(state.resource_layout_pending, "the batch is pending");
+        assert!(
+            state.resource_layout_force_full,
+            "a sheet batch rebuilds in full once"
+        );
+        // The tick's flush for a due force-full batch: one
+        // layout for all eight sheets, flags discharged.
+        let document = state.host.lock().unwrap().current_document();
+        state.document = Some(document.clone());
+        let submitted = layout_and_submit(
+            &mut state,
+            &events_tx,
+            Some(document),
+            false,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert!(submitted, "the coalesced batch lays out");
+        assert_eq!(
+            state.frame_times().total_recorded(),
+            2,
+            "eight sheets, one layout"
+        );
+        assert!(!state.resource_layout_pending);
+        assert!(!state.resource_layout_force_full);
     }
 }
