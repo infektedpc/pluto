@@ -43,4 +43,13 @@ EOF
 ./target/debug/pluto-ext verify "$FIXTURE"
 ./target/debug/pluto-ext run "$FIXTURE" "inc:click:" "inc:click:" "reset:click:"
 
+# Record 152: emit the base64 form the tests actually load.
+# The snapshot push route is text-only and refuses binaries,
+# so only extension.wasm.b64 is committed; without this step
+# the .b64 went stale on every rebuild (and the browser
+# round-trip test passed locally on the leftover binary
+# while failing on CI, runs #118–#120). 76-column wrap,
+# matching the committed format.
+base64 -w 76 "$FIXTURE/extension.wasm" > "$FIXTURE/extension.wasm.b64"
+
 echo "fixture ready: $FIXTURE"

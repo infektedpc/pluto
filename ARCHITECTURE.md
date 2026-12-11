@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.19 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.20 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2089,7 +2089,33 @@ privacy controls, and extensibility.
   an animating GIF on the active tab still submits at GIF
   rate, because the GIF path submits the caret-free base whose
   bytes differ from the last caret version — no worse than
-  today).
+  today), and the CI-red extension fixture fix (Record 152:
+  CI runs #118–#120 were red on exactly one test,
+  `ext_load_popup_click_round_trip`, while it passed in every
+  local gate. Cause: the test loaded the Tab Counter fixture
+  directory directly, and the manifest's entry
+  `extension.wasm` only existed locally, left behind by
+  `scripts/build-sample-ext.sh` — the snapshot push route is
+  text-only, so a fresh checkout (CI) has only the committed
+  `extension.wasm.b64` and the manifest check failed on the
+  missing entry file. The pluto-ext host tests already
+  decoded the `.b64` into a temp dir at load time (Record
+  148); the browser round-trip test never got the same
+  treatment. Now it materializes the fixture in a temp dir
+  the same way, and `build-sample-ext.sh` emits the `.b64`
+  itself (76-column) after building and signing, so the
+  committed fixture cannot go stale on rebuild. Same record,
+  second CI-red test: `record151_hidden_tab_sends_no_display_lists`
+  failed on CI run #121 while passing locally. No bug in the
+  hide path — the test slept a fixed 300 ms after
+  `SetTabVisible{false}` and assumed the hide had landed;
+  the message has no acknowledgement, so on a slower machine
+  pre-hide frames arrived inside the counting window. The
+  test is now event-driven: wait for the GIF frames
+  themselves while visible, drain until the stream has been
+  quiet for 500 ms after hiding (a tab that keeps sending
+  never goes quiet and fails with its counts), then assert
+  1.2 s of nothing, and resume within a 15 s deadline).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

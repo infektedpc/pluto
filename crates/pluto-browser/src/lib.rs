@@ -15996,12 +15996,36 @@ mod tests {
         // overlay button takes) increments the counter and
         // re-renders, Close clears the popup.
         let (dir, home, mut app) = test_shell("ext-round-trip");
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        // Record 152: materialize the fixture in a temp dir,
+        // decoding the committed `extension.wasm.b64` — the
+        // snapshot push route is text-only, so no binary
+        // `extension.wasm` exists in a fresh checkout, and
+        // loading the fixture dir directly failed on CI
+        // (runs #118–#120) while passing locally wherever
+        // build-sample-ext.sh had left a built wasm behind.
+        // Same pattern as the pluto-ext host tests.
+        let fixture_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../pluto-ext/tests/fixtures/tab-counter");
         assert!(
-            fixture.join("manifest.toml").exists(),
+            fixture_src.join("manifest.toml").exists(),
             "sample fixture missing — run scripts/build-sample-ext.sh"
         );
+        let fixture = dir.join("tab-counter-fixture");
+        std::fs::create_dir_all(&fixture).expect("fixture temp dir");
+        std::fs::copy(
+            fixture_src.join("manifest.toml"),
+            fixture.join("manifest.toml"),
+        )
+        .expect("copy fixture manifest");
+        let encoded = std::fs::read_to_string(fixture_src.join("extension.wasm.b64"))
+            .expect("fixture .b64 present");
+        let clean: Vec<u8> = encoded
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let wasm = STANDARD.decode(clean).expect("fixture .b64 decodes");
+        std::fs::write(fixture.join("extension.wasm"), wasm).expect("write fixture wasm");
         let loaded = app.execute_cli_command(pluto_cli_core::CliCommand::Ext {
             action: pluto_cli_core::ExtAction::Load {
                 path: fixture.to_string_lossy().into_owned(),
@@ -16489,7 +16513,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.19"));
+        assert!(response.output.contains("pluto 0.10.20"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -16884,7 +16908,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.19"));
+        assert!(version.output.contains("0.10.20"));
         // The IPC protocol version (Record 141 bumped it 27 ->
         // 28: the page-zoom handshake — `BrowserToRenderer`
         // gains `SetZoom`, appended last so existing postcard
@@ -16926,7 +16950,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.19"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.20"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

@@ -18128,6 +18128,88 @@ mod tests {
         }
     }
 
+    /// Record 152: wait (event-driven, generous deadline) until
+    /// at least `want` `ResourceReady` frames have arrived.
+    /// Returns how many actually arrived. Replaces fixed sleeps
+    /// that assumed a fast machine: on CI the worker may take
+    /// far longer than 700 ms to start flowing, and a fixed
+    /// window then counts too few frames.
+    async fn wait_for_resources(
+        rx: &mut mpsc::Receiver<crate::Message>,
+        want: usize,
+        deadline: Duration,
+    ) -> usize {
+        let end = tokio::time::Instant::now() + deadline;
+        let mut resources = 0;
+        while resources < want {
+            let remaining = end.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.next()).await {
+                Ok(Some(crate::Message::RendererEvent(
+                    _,
+                    RendererToBrowser::ResourceReady { .. },
+                ))) => resources += 1,
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        resources
+    }
+
+    /// Record 152: drain until no display list and no
+    /// `ResourceReady` has arrived for `quiet` continuously,
+    /// bounded by `deadline` overall. Returns
+    /// `(submits, resources, went_quiet)`. This is the
+    /// event-driven replacement for "sleep 300 ms and assume
+    /// the hide landed": `SetTabVisible` has no acknowledgement,
+    /// so on a slow machine frames produced before the worker
+    /// processed the hide were still arriving when the old
+    /// fixed flush expired, and the counting window then
+    /// blamed the hidden tab for them (CI run #121). If the
+    /// tab never goes quiet, `went_quiet` is false and the
+    /// counts say how much it kept sending — a real bug
+    /// still fails, just with evidence.
+    async fn drain_until_quiet(
+        rx: &mut mpsc::Receiver<crate::Message>,
+        quiet: Duration,
+        deadline: Duration,
+    ) -> (usize, usize, bool) {
+        let end = tokio::time::Instant::now() + deadline;
+        let mut submits = 0;
+        let mut resources = 0;
+        // Only frame events reset the quiet clock — heartbeats
+        // and progress must not keep a stopped tab "loud".
+        let mut last_frame = tokio::time::Instant::now();
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= end {
+                return (submits, resources, false);
+            }
+            let quiet_left = quiet.saturating_sub(now.duration_since(last_frame));
+            if quiet_left.is_zero() {
+                return (submits, resources, true);
+            }
+            let wait = quiet_left.min(end.duration_since(now));
+            match tokio::time::timeout(wait, rx.next()).await {
+                Err(_) => continue,
+                Ok(Some(crate::Message::RendererEvent(_, event))) => match event {
+                    RendererToBrowser::SubmitDisplayList { .. } => {
+                        submits += 1;
+                        last_frame = tokio::time::Instant::now();
+                    }
+                    RendererToBrowser::ResourceReady { .. } => {
+                        resources += 1;
+                        last_frame = tokio::time::Instant::now();
+                    }
+                    _ => {}
+                },
+                Ok(_) => return (submits, resources, false),
+            }
+        }
+    }
+
     /// Drain raw worker events for `duration`, counting display
     /// lists and `ResourceReady` frames (the GIF's fresh pixels).
     /// Everything else (heartbeats, titles, progress) is ignored.
@@ -18228,19 +18310,40 @@ mod tests {
         let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
         let url = format!("http://127.0.0.1:{}/", addr.port());
         let _ = load_and_count(&cmd_tx, &mut event_rx, url).await;
-        tokio::time::sleep(Duration::from_millis(700)).await;
         // Sanity: the GIF's pixels are flowing while visible.
-        let (_, resources) =
-            count_frames(&mut event_rx, Duration::from_millis(500)).await;
+        // Event-driven (Record 152): wait for the frames
+        // themselves instead of sleeping a fixed 700 ms and
+        // counting a fixed 500 ms window — on CI that window
+        // could close before a slow worker got going.
+        let resources =
+            wait_for_resources(&mut event_rx, 5, Duration::from_secs(15)).await;
         assert!(
             resources >= 5,
             "GIF pixels must flow while visible: {resources}"
         );
-        // Hide the tab; let one in-flight frame flush, then count.
+        // Hide the tab. `SetTabVisible` has no acknowledgement,
+        // so wait for the stream to actually go quiet (500 ms
+        // with no frame) instead of assuming a fixed 300 ms
+        // flush was enough for the worker to process the hide
+        // — on CI it was not, and pre-hide frames landed in
+        // the counting window (run #121). A tab that keeps
+        // sending while hidden never goes quiet and fails
+        // here with its counts.
         cmd_tx
             .send(BrowserToRenderer::SetTabVisible { visible: false })
             .expect("worker takes SetTabVisible");
-        let _ = count_frames(&mut event_rx, Duration::from_millis(300)).await;
+        let (flushed_submits, flushed_resources, went_quiet) = drain_until_quiet(
+            &mut event_rx,
+            Duration::from_millis(500),
+            Duration::from_secs(15),
+        )
+        .await;
+        assert!(
+            went_quiet,
+            "a hidden tab must stop sending: still flowing after 15 s \
+             ({flushed_submits} submits, {flushed_resources} resources)"
+        );
+        // And it stays stopped: nothing at all for 1.2 s.
         let (submits, resources) =
             count_frames(&mut event_rx, Duration::from_millis(1200)).await;
         assert_eq!(submits, 0, "a hidden tab must submit nothing: {submits}");
@@ -18254,7 +18357,7 @@ mod tests {
         cmd_tx
             .send(BrowserToRenderer::SetTabVisible { visible: true })
             .expect("worker takes SetTabVisible");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let mut resumed = false;
         while tokio::time::Instant::now() < deadline {
             let remaining =
