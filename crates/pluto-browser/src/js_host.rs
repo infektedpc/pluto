@@ -38,7 +38,7 @@ use pluto_js::bindings::fetch::FetchStreamEvent;
 use pluto_js::bindings::websocket::{WebSocketBackend, WsConnectRequest, WsEvent};
 use pluto_js::host::{
     AnimateSpec, AnimationInfo, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
-    CanvasOutcome, CanvasPaintSpec, QueryCache, WaapiOp, WindowOpenRequest,
+    CanvasOutcome, CanvasPaintSpec, QueryCache, WaapiOp, WindowOpenRequest, build_html_document,
 };
 use pluto_js::{
     BoxMetrics, DomHost, DomHostError, DomKey, FetchBackend, FetchCompletion, FetchError,
@@ -1521,6 +1521,10 @@ impl DomHost for BrowserDomHost {
 
     fn create_document_fragment(&mut self) -> Option<DomKey> {
         Some(self.dom.lock().unwrap().create_document_fragment())
+    }
+
+    fn create_html_document(&mut self, title: Option<&str>) -> Option<DomKey> {
+        Some(build_html_document(&mut self.dom.lock().unwrap(), title))
     }
 
     fn eval_allowed(&self) -> bool {
@@ -3439,6 +3443,9 @@ impl DomHost for SharedHost {
     }
     fn create_document_fragment(&mut self) -> Option<DomKey> {
         self.0.lock().unwrap().create_document_fragment()
+    }
+    fn create_html_document(&mut self, title: Option<&str>) -> Option<DomKey> {
+        self.0.lock().unwrap().create_html_document(title)
     }
     fn eval_allowed(&self) -> bool {
         self.0.lock().unwrap().eval_allowed()

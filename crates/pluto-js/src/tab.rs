@@ -121,6 +121,12 @@ pub struct TabJs {
     /// `window.matchMedia` / `innerWidth` / `innerHeight` read
     /// it. Default is the worker's default viewport (1024×768).
     viewport: Rc<std::cell::Cell<(f32, f32)>>,
+    /// Device pixels per CSS px (record 155): the ONE handle,
+    /// shared with every fresh `BindingState` like `viewport`.
+    /// The worker writes the page-zoom factor via
+    /// [`Self::set_device_pixel_ratio`]; `window.devicePixelRatio`
+    /// reads it. Default 1.0 (100% zoom, no HiDPI plumbing yet).
+    device_pixel_ratio: Rc<std::cell::Cell<f32>>,
     /// The tab's autoplay policy (Stage 16 Phase 1, Rec 7):
     /// default policy, no autoplay with sound. Phase 2's media
     /// elements consult it via [`Self::autoplay_decision`].
@@ -184,6 +190,8 @@ impl TabJs {
         bindings.borrow_mut().user_activation = Rc::clone(&activation);
         let viewport = Rc::new(std::cell::Cell::new((1024.0, 768.0)));
         bindings.borrow_mut().viewport = Rc::clone(&viewport);
+        let device_pixel_ratio = Rc::new(std::cell::Cell::new(1.0));
+        bindings.borrow_mut().device_pixel_ratio = Rc::clone(&device_pixel_ratio);
         let (fetch_tx, fetch_rx) = std::sync::mpsc::channel();
         let (stream_tx, stream_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
@@ -206,6 +214,7 @@ impl TabJs {
             bindings,
             activation,
             viewport,
+            device_pixel_ratio,
             autoplay_policy: crate::activation::AutoplayPolicy::new(),
             host: None,
             fetch_backend: None,
@@ -989,6 +998,7 @@ impl TabJs {
         // a navigation, and the new realm's `matchMedia` /
         // `innerWidth` must read the current viewport.
         new_bindings.borrow_mut().viewport = Rc::clone(&self.viewport);
+        new_bindings.borrow_mut().device_pixel_ratio = Rc::clone(&self.device_pixel_ratio);
         // A new document starts with no transient activation.
         self.activation.borrow_mut().clear_transient();
         if let Some(host) = &self.host {
@@ -1101,6 +1111,24 @@ impl TabJs {
     /// worker's own bookkeeping).
     pub fn viewport(&self) -> (f32, f32) {
         self.viewport.get()
+    }
+
+    /// Record the device-pixel ratio (record 155): the worker
+    /// calls this from its zoom path with the page-zoom factor
+    /// (the shell's HiDPI scale factor never reaches the worker
+    /// yet, so this is zoom × 1.0). `window.devicePixelRatio`
+    /// reads it on the next script evaluation. Non-positive or
+    /// non-finite values are ignored — the ratio is always a
+    /// positive number.
+    pub fn set_device_pixel_ratio(&mut self, ratio: f32) {
+        if ratio.is_finite() && ratio > 0.0 {
+            self.device_pixel_ratio.set(ratio);
+        }
+    }
+
+    /// The current device-pixel ratio (for tests).
+    pub fn device_pixel_ratio(&self) -> f32 {
+        self.device_pixel_ratio.get()
     }
 
     /// Is transient activation alive right now?

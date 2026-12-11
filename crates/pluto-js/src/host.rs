@@ -30,6 +30,30 @@ use std::collections::HashMap;
 /// later reused by a different node.
 pub type DomKey = NodeId;
 
+/// Build a detached HTML document in `dom`'s arena (record 155,
+/// `document.implementation.createHTMLDocument`): a `Document`
+/// node holding `<html><head>[<title>text</title>]</head>
+/// <body></body></html>`. Shared by the production and test
+/// hosts so both build the identical shape. The tree is
+/// detached — layout/style walks from the tab's root never
+/// reach it.
+pub fn build_html_document(dom: &mut pluto_html::Dom, title: Option<&str>) -> DomKey {
+    let doc = dom.create_document();
+    let html = dom.create_element("html");
+    let head = dom.create_element("head");
+    let body = dom.create_element("body");
+    if let Some(title) = title {
+        let title_el = dom.create_element("title");
+        let text = dom.create_text(title);
+        dom.append_child(title_el, text);
+        dom.append_child(head, title_el);
+    }
+    dom.append_child(html, head);
+    dom.append_child(html, body);
+    dom.append_child(doc, html);
+    doc
+}
+
 /// Round 2 (record 87): a host-side memo for `querySelector(All)`
 /// results, keyed by `(scope, selector text)` and validated against
 /// the `Dom`'s revision ([`pluto_html::Dom::revision`]). Any
@@ -521,6 +545,20 @@ pub trait DomHost {
     /// never defined. The default impl is "not present" — hosts
     /// that own a `Dom` override it.
     fn create_document_fragment(&mut self) -> Option<DomKey> {
+        None
+    }
+
+    /// Create a detached HTML document
+    /// (`document.implementation.createHTMLDocument`, record
+    /// 155): a fresh `Document` node in the same arena holding
+    /// `<html><head>[<title>]</head><body></body></html>`, with
+    /// the title text set when `title` is `Some`. It is NOT the
+    /// tab's document and is never laid out; scripts use it as a
+    /// scratch tree (jQuery's support tests, HTML parsing into a
+    /// throwaway body). Returns the document node's key. The
+    /// default impl is "not present" — hosts that own a `Dom`
+    /// override it.
+    fn create_html_document(&mut self, _title: Option<&str>) -> Option<DomKey> {
         None
     }
 

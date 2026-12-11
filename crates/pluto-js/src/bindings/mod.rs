@@ -158,6 +158,20 @@ pub struct BindingState {
     /// default viewport (1024×768) so the first realm agrees
     /// with the layout viewport before any resize arrives.
     pub viewport: Rc<Cell<(f32, f32)>>,
+    /// Device pixels per CSS px (record 155):
+    /// `window.devicePixelRatio` reads it. The worker writes the
+    /// page-zoom factor here (the shell's HiDPI scale factor never
+    /// reaches the worker yet, so at 100% zoom this is 1.0 and at
+    /// 150% zoom 1.5, matching Chrome's zoom behaviour). Shared
+    /// with `TabJs` and survives navigation, like `viewport`.
+    pub device_pixel_ratio: Rc<Cell<f32>>,
+    /// Node → owner document for nodes created through a detached
+    /// document (`document.implementation.createHTMLDocument`,
+    /// record 155) before they are appended anywhere: the parent
+    /// chain cannot name their document yet, so
+    /// `Node.ownerDocument` consults this map. Nodes in the main
+    /// tree are not recorded (their owner is the main document).
+    pub owner_documents: HashMap<DomKey, DomKey>,
     /// The host document, set by the per-tab worker via
     /// [`crate::TabJs::set_dom_host`]. `None` until then: bindings
     /// that need a document throw `InvalidStateError` (M4: the
@@ -411,6 +425,8 @@ impl BindingState {
         Self {
             user_activation: Rc::new(RefCell::new(crate::activation::UserActivation::new())),
             viewport: Rc::new(Cell::new((1024.0, 768.0))),
+            device_pixel_ratio: Rc::new(Cell::new(1.0)),
+            owner_documents: HashMap::new(),
             host: None,
             fetch_backend: None,
             console_lines: Vec::new(),
@@ -601,6 +617,10 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         // (see `install_event_handler_property`).
         "standaloneTargets",
         "onhandlers",
+        // Record 155: live `DOMImplementation` objects, by the
+        // document's wrapper id (`document.implementation` is
+        // `===`-stable per document).
+        "implementations",
     ] {
         let map: Object = ctx.eval("new Map()")?;
         reg.set(name, map)?;

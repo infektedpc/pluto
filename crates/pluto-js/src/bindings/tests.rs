@@ -1422,7 +1422,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.22`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.23`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1433,7 +1433,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.22");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.23");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -5396,13 +5396,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.22` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.23` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.22");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.23");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5411,7 +5411,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.22");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.23");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -6239,4 +6239,99 @@ fn record129_text_and_comment_constructors() {
     ).unwrap();
     tab.run_until_idle().unwrap();
     assert!(read_bool(&mut tab, "__r"));
+}
+
+#[test]
+fn record155_crypto_get_random_values() {
+    // Record 155: `crypto.getRandomValues` fills integer typed
+    // arrays from the OS RNG, returns the same array, rejects
+    // float/DataView/plain arguments with TypeMismatchError and
+    // oversize arrays with QuotaExceededError. `randomUUID` is a
+    // well-formed v4 UUID. Two fills differ (32 random bytes
+    // colliding is not a plausible flake).
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const a = new Uint8Array(32); const r = crypto.getRandomValues(a); \
+         const b = new Uint8Array(32); crypto.getRandomValues(b); \
+         const i32 = new Int32Array(4); crypto.getRandomValues(i32); \
+         const sub = new Uint8Array(new ArrayBuffer(8), 2, 4); crypto.getRandomValues(sub); \
+         let typeErr = ''; try { crypto.getRandomValues(new Float64Array(2)); } catch (e) { typeErr = e.name; } \
+         let viewErr = ''; try { crypto.getRandomValues(new DataView(new ArrayBuffer(4))); } catch (e) { viewErr = e.name; } \
+         let quotaErr = ''; try { crypto.getRandomValues(new Uint8Array(65537)); } catch (e) { quotaErr = e.name; } \
+         const uuid = crypto.randomUUID(); \
+         globalThis.__r = [r === a, a.some((x) => x !== 0), a.join() !== b.join(), \
+           typeErr, viewErr, quotaErr, \
+           /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid), \
+           typeof crypto.subtle].join('|');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "true|true|true|TypeMismatchError|TypeMismatchError|QuotaExceededError|true|undefined"
+    );
+}
+
+#[test]
+fn record155_device_pixel_ratio() {
+    // Record 155: `window.devicePixelRatio` exists, defaults to
+    // 1, and tracks the ratio the worker writes (page zoom).
+    let mut tab = test_tab();
+    assert_eq!(read_num(&mut tab, "window.devicePixelRatio"), 1.0);
+    tab.set_device_pixel_ratio(1.5);
+    assert_eq!(read_num(&mut tab, "devicePixelRatio"), 1.5);
+    tab.set_device_pixel_ratio(0.0);
+    assert_eq!(read_num(&mut tab, "devicePixelRatio"), 1.5);
+}
+
+#[test]
+fn record155_create_html_document() {
+    // Record 155: `document.implementation.createHTMLDocument`
+    // returns a real detached document: its own
+    // html/head/body/title, usable as a scratch tree, and the
+    // tab's document is untouched by writes to it.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const doc = document.implementation.createHTMLDocument('Scratch'); \
+         const bare = document.implementation.createHTMLDocument(); \
+         doc.body.innerHTML = '<p id=\"x\">hi</p>'; \
+         const el = doc.createElement('span'); el.textContent = 'yo'; doc.body.appendChild(el); \
+         doc.title = 'Changed'; \
+         globalThis.__r = [doc.nodeType, doc.documentElement.tagName, doc.head.tagName, \
+           doc.body.tagName, bare.title, doc.title, document.title, \
+           doc.getElementById('x').textContent, doc.body.textContent, \
+           doc !== document, doc.body !== document.body, \
+           document.implementation === document.implementation, \
+           doc.implementation !== document.implementation, \
+           document.implementation.hasFeature('HTML', '2.0')].join('|');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "9|HTML|HEAD|BODY||Changed|Test Page|hi|hiyo|true|true|true|true|true"
+    );
+}
+
+#[test]
+fn record155_owner_document_and_log_sweep() {
+    // Record 155: `Node.ownerDocument` (was `undefined`), plus
+    // the log-named gaps verified already present:
+    // `location.protocol`, `String/Array.prototype.includes`
+    // (QuickJS ES2020) — asserted so the sweep is evidence, not
+    // assumption.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const doc = document.implementation.createHTMLDocument(); \
+         const inDoc = doc.createElement('div'); \
+         const loose = document.createElement('div'); \
+         globalThis.__r = [document.ownerDocument, \
+           document.body.ownerDocument === document, \
+           doc.ownerDocument, doc.body.ownerDocument === doc, \
+           inDoc.ownerDocument === doc, loose.ownerDocument === document, \
+           location.protocol, 'abc'.includes('b'), [1,2].includes(2)].join('|');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "|true||true|true|true|https:|true|true"
+    );
 }

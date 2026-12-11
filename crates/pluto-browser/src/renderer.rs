@@ -3039,6 +3039,9 @@ impl TabState {
             // shared cell over, so later navigations keep it).
             let css = self.css_viewport();
             js.set_viewport(css.0, css.1);
+            // Record 155: devicePixelRatio is the zoom factor
+            // (no HiDPI scale plumbing yet).
+            js.set_device_pixel_ratio(self.zoom);
             js.set_dom_host(Box::new(crate::js_host::SharedHost(Rc::clone(&self.host))));
             let backend = std::sync::Arc::new(crate::js_host::PlutoFetchBackend::new(
                 self.fetch_source.clone(),
@@ -9974,6 +9977,8 @@ async fn set_zoom(
     state.host.lock().unwrap().set_viewport(css);
     if let Some(js) = state.tab_js.as_mut() {
         js.set_viewport(css.0, css.1);
+        // Record 155: devicePixelRatio tracks zoom.
+        js.set_device_pixel_ratio(factor);
     }
     state.animation_engine.set_ctx(CalcCtx {
         font_size: 16.0,

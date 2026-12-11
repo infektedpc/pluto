@@ -1375,6 +1375,39 @@ fn install_node_methods<'js>(
         })
     })?;
 
+
+    // ownerDocument (record 155): null for a Document itself;
+    // otherwise the document at the root of the node's tree, or
+    // the recorded owner for a node created through a detached
+    // document and not yet appended, or the tab's document.
+    // (It did not exist at all — reads were `undefined`, which
+    // feature tests and jQuery treat as a broken DOM.)
+    let b = Rc::clone(bindings);
+    def_getter(ctx, node, "ownerDocument", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js_null(&ctx));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js_null(&ctx)),
+        };
+        if host.borrow().node_type(key) == Some(9) {
+            return Ok(js_null(&ctx));
+        }
+        // Walk to the tree root; a Document root is the owner.
+        let mut cur = key;
+        while let Some(parent) = host.borrow().parent(cur) {
+            cur = parent;
+        }
+        if host.borrow().node_type(cur) == Some(9) {
+            return wrap_or_null(&ctx, &b, Some(cur));
+        }
+        if let Some(doc) = b.borrow().owner_documents.get(&key).copied() {
+            return wrap_or_null(&ctx, &b, Some(doc));
+        }
+        wrap_or_null(&ctx, &b, host.borrow().document_node())
+    })?;
+
     // Tree surgery. The child argument must be a wrapper object;
     // anything else is a WebIDL `TypeError` ("not a Node").
     let b = Rc::clone(bindings);
@@ -5886,6 +5919,72 @@ fn install_fragment_methods<'js>(
     Ok(())
 }
 
+
+/// True when `key` is the tab's own document node (as opposed to a
+/// detached `createHTMLDocument` tree, record 155). The document
+/// getters below read the host's main-document answers for the
+/// former and walk the detached tree for the latter — a detached
+/// document must never report the tab's body/head/title.
+fn is_main_document(bindings: &Rc<RefCell<BindingState>>, key: DomKey) -> bool {
+    match host_of(bindings) {
+        Ok(h) => h.borrow().document_node() == Some(key),
+        Err(_) => true,
+    }
+}
+
+/// First child element of `parent` with tag `tag`, if any.
+fn child_element(host: &dyn DomHost, parent: DomKey, tag: &str) -> Option<DomKey> {
+    host.children(parent)
+        .into_iter()
+        .find(|&k| host.tag_name(k).as_deref() == Some(tag))
+}
+
+/// A part of a detached document tree: 0 = documentElement,
+/// 1 = body, 2 = head (the `install_document_methods` getter ids).
+fn detached_part(host: &dyn DomHost, doc: DomKey, which: u8) -> Option<DomKey> {
+    let html = child_element(host, doc, "html")?;
+    match which {
+        0 => Some(html),
+        1 => child_element(host, html, "body"),
+        _ => child_element(host, html, "head"),
+    }
+}
+
+/// First node in `root`'s subtree (inclusive, document order)
+/// whose `id` attribute is `id` — `getElementById` scoped to a
+/// detached document, whose nodes the host's id index (connected
+/// nodes only) deliberately does not contain.
+fn find_by_id_in(host: &dyn DomHost, root: DomKey, id: &str) -> Option<DomKey> {
+    let mut stack = vec![root];
+    while let Some(key) = stack.pop() {
+        if host.get_attribute(key, "id").as_deref() == Some(id) {
+            return Some(key);
+        }
+        let kids = host.children(key);
+        for kid in kids.iter().rev() {
+            stack.push(*kid);
+        }
+    }
+    None
+}
+
+/// Record `doc` as the owner document of every node in its tree
+/// (record 155), so `ownerDocument` answers correctly even for
+/// nodes later detached from the tree.
+fn record_owner_tree(bindings: &Rc<RefCell<BindingState>>, doc: DomKey) {
+    let Ok(host) = host_of(bindings) else { return };
+    let mut stack = vec![doc];
+    let mut keys = Vec::new();
+    while let Some(key) = stack.pop() {
+        keys.push(key);
+        stack.extend(host.borrow().children(key));
+    }
+    let mut state = bindings.borrow_mut();
+    for key in keys {
+        state.owner_documents.insert(key, doc);
+    }
+}
+
 fn install_document_methods<'js>(
     ctx: &Ctx<'js>,
     bindings: &Rc<RefCell<BindingState>>,
@@ -5900,16 +5999,22 @@ fn install_document_methods<'js>(
         let b = Rc::clone(bindings);
         def_getter(ctx, document, prop, move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
             // `this` is the document wrapper; validate it, then read
-            // the host's root element (the host knows the document).
-            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            // the part from THAT document (record 155: a detached
+            // `createHTMLDocument` tree reports its own
+            // html/body/head, never the tab's).
+            let this_key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
                 Err(_) => return Ok(js_null(&ctx)),
             };
-            let key = match getter {
-                0 => host.borrow().document_element(),
-                1 => host.borrow().body(),
-                _ => host.borrow().head(),
+            let key = if is_main_document(&b, this_key) {
+                match getter {
+                    0 => host.borrow().document_element(),
+                    1 => host.borrow().body(),
+                    _ => host.borrow().head(),
+                }
+            } else {
+                detached_part(&**host.borrow(), this_key, getter)
             };
             wrap_or_null(&ctx, &b, key)
         })?;
@@ -5918,21 +6023,51 @@ fn install_document_methods<'js>(
     // title.
     let b = Rc::clone(bindings);
     let get_title = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let _ = dom_key_of_this(&ctx, &b, &this)?;
+        let this_key = dom_key_of_this(&ctx, &b, &this)?;
         let host = match host_of(&b) {
             Ok(h) => h,
             Err(_) => return Ok(js(&ctx, "")),
         };
-        Ok(js(&ctx, host.borrow().title().unwrap_or_default()))
+        if is_main_document(&b, this_key) {
+            return Ok(js(&ctx, host.borrow().title().unwrap_or_default()));
+        }
+        // Detached document (record 155): its own head > title.
+        let host = host.borrow();
+        let title = detached_part(&**host, this_key, 2)
+            .and_then(|head| child_element(&**host, head, "title"))
+            .and_then(|t| host.text_content(t))
+            .unwrap_or_default();
+        Ok(js(&ctx, title))
     };
     let b = Rc::clone(bindings);
     let set_title = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
-        let _ = dom_key_of_this(&ctx, &b, &this)?;
+        let this_key = dom_key_of_this(&ctx, &b, &this)?;
         let text = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-        if !host.borrow_mut().set_title(&text) {
-            return Err(throw_type_error(&ctx, "the document has no head"));
+        if is_main_document(&b, this_key) {
+            if !host.borrow_mut().set_title(&text) {
+                return Err(throw_type_error(&ctx, "the document has no head"));
+            }
+            return Ok(());
         }
+        // Detached document (record 155): update (or create) its
+        // own head > title, leaving the tab's title untouched.
+        let mut host = host.borrow_mut();
+        let Some(head) = detached_part(&**host, this_key, 2) else {
+            return Err(throw_type_error(&ctx, "the document has no head"));
+        };
+        let title_el = match child_element(&**host, head, "title") {
+            Some(t) => t,
+            None => {
+                let Some(t) = host.create_element("title") else {
+                    return Err(throw_type_error(&ctx, "could not create title"));
+                };
+                host.append_child(head, t)
+                    .map_err(|e| throw_host_error(&ctx, e))?;
+                t
+            }
+        };
+        host.set_text_content(title_el, &text);
         Ok(())
     };
     def_accessor(ctx, document, "title", get_title, set_title)?;
@@ -5960,12 +6095,17 @@ fn install_document_methods<'js>(
     let by_id = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, id: Coerced<String>| -> rquickjs::Result<Value<'js>> {
-            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let this_key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
                 Err(_) => return Ok(js_null(&ctx)),
             };
-            wrap_or_null(&ctx, &b, host.borrow().get_element_by_id(&id))
+            if is_main_document(&b, this_key) {
+                return wrap_or_null(&ctx, &b, host.borrow().get_element_by_id(&id));
+            }
+            // Detached document (record 155): search its own tree.
+            let key = find_by_id_in(&**host.borrow(), this_key, &id);
+            wrap_or_null(&ctx, &b, key)
         },
     )
     .map_err(|e| format!("getElementById: {e}"))?;
@@ -6117,12 +6257,61 @@ fn install_document_methods<'js>(
     };
     def_accessor(ctx, document, "cookie", get_cookie, set_cookie)?;
 
+
+    // document.implementation (record 155): a DOMImplementation
+    // whose createHTMLDocument builds a real detached document
+    // (Joel's log: `createHTMLDocument` missing broke page
+    // scripts). Identity is per document, cached in the
+    // registry's `implementations` Map by wrapper id.
+    // `hasFeature` is the legacy always-true query. There is no
+    // `createDocument` / `createDocumentType` yet — XML documents
+    // are a separate round, and a half-built one would be a fake.
+    let b = Rc::clone(bindings);
+    def_getter(ctx, document, "implementation", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let _ = dom_key_of_this(&ctx, &b, &this)?;
+        let wid = wrapper_id_of(&ctx, &this).unwrap_or(0);
+        let map = registry_map(&ctx, "implementations")?;
+        let existing = map_get(&ctx, &map, wid)?;
+        if let Some(obj) = existing.as_object() {
+            return Ok(Value::from(obj.clone()));
+        }
+        let implementation = Object::new(ctx.clone())?;
+        let b2 = Rc::clone(&b);
+        let create_html = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, _this: This<Object<'js>>, title: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                let title = match title.0 {
+                    Some(v) if !v.is_undefined() => Some(to_dom_string(&ctx, &v)?),
+                    _ => None,
+                };
+                let host = host_of(&b2).map_err(|e| throw_type_error(&ctx, &e))?;
+                let Some(key) = host.borrow_mut().create_html_document(title.as_deref()) else {
+                    return Err(throw_type_error(&ctx, "could not create document"));
+                };
+                record_owner_tree(&b2, key);
+                wrap_node(&ctx, &b2, key).map(Value::from)
+            },
+        )
+        .map_err(|e| throw_type_error(&ctx, &format!("createHTMLDocument: {e}")))?;
+        implementation.set("createHTMLDocument", create_html)?;
+        let has_feature = Function::new(
+            ctx.clone(),
+            move |_ctx: Ctx<'js>, _this: This<Object<'js>>, _feature: Opt<Value<'js>>, _version: Opt<Value<'js>>| -> rquickjs::Result<bool> {
+                Ok(true)
+            },
+        )
+        .map_err(|e| throw_type_error(&ctx, &format!("hasFeature: {e}")))?;
+        implementation.set("hasFeature", has_feature)?;
+        map_set(&ctx, &map, wid, Value::from(implementation.clone()))?;
+        Ok(Value::from(implementation))
+    })?;
+
     // createElement / createTextNode.
     let b = Rc::clone(bindings);
     let create_el = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, tag: Coerced<String>| -> rquickjs::Result<Value<'js>> {
-            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let this_key = dom_key_of_this(&ctx, &b, &this)?;
             let tag = tag.to_ascii_lowercase();
             if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                 return Err(throw_dom(
@@ -6135,6 +6324,9 @@ fn install_document_methods<'js>(
             let Some(key) = host.borrow_mut().create_element(&tag) else {
                 return Err(throw_type_error(&ctx, "could not create element"));
             };
+            if !is_main_document(&b, this_key) {
+                b.borrow_mut().owner_documents.insert(key, this_key);
+            }
             wrap_node(&ctx, &b, key).map(Value::from)
         },
     )
@@ -7206,6 +7398,72 @@ pub fn install_window<'js>(
     globals
         .prop("innerHeight", Accessor::from(get_inner_height).enumerable())
         .map_err(|e| format!("install innerHeight: {e}"))?;
+
+    // `window.devicePixelRatio` (record 155: missing entirely —
+    // Joel's log). Reads the tab's shared ratio cell: the worker
+    // writes the page-zoom factor there (the shell's HiDPI scale
+    // factor never reaches the worker yet), so this is 1.0 at
+    // 100% zoom and tracks zoom like Chrome's.
+    let b = Rc::clone(bindings);
+    let get_dpr = move |_ctx: Ctx<'js>| -> rquickjs::Result<f64> {
+        Ok(b.borrow().device_pixel_ratio.get() as f64)
+    };
+    globals
+        .prop("devicePixelRatio", Accessor::from(get_dpr).enumerable())
+        .map_err(|e| format!("install devicePixelRatio: {e}"))?;
+
+    // `window.crypto` (record 155: `getRandomValues` missing —
+    // Joel's log). The entropy is the OS RNG (`/dev/urandom`,
+    // read fresh per call by the Rust factory in the registry);
+    // the JS half does the WebCrypto validation: integer typed
+    // arrays only (`TypeMismatchError` otherwise, including
+    // `DataView` and float arrays), 65,536-byte quota
+    // (`QuotaExceededError`), fills the view's underlying bytes
+    // in place and returns the same array. `randomUUID` is the
+    // same entropy formatted as a v4 UUID. There is no
+    // `crypto.subtle` yet — absent, not faked.
+    let random_bytes = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, n: f64| -> rquickjs::Result<Value<'js>> {
+            use std::io::Read as _;
+            let n = n.clamp(0.0, 65_536.0) as usize;
+            let mut buf = vec![0u8; n];
+            let mut file = std::fs::File::open("/dev/urandom")
+                .map_err(|e| throw_type_error(&ctx, &format!("crypto: OS RNG unavailable: {e}")))?;
+            file.read_exact(&mut buf)
+                .map_err(|e| throw_type_error(&ctx, &format!("crypto: OS RNG read failed: {e}")))?;
+            let arr = rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), buf.as_slice())?;
+            Ok(arr.into_value())
+        },
+    )
+    .map_err(|e| format!("install crypto factory: {e}"))?;
+    let reg = registry(ctx).map_err(|e| format!("registry: {e}"))?;
+    reg.set("randomBytes", random_bytes)
+        .map_err(|e| format!("install crypto factory: {e}"))?;
+    ctx.eval::<(), _>(
+        "globalThis.crypto = { \
+           getRandomValues(array) { \
+             const tag = Object.prototype.toString.call(array); \
+             const ok = ['[object Int8Array]','[object Uint8Array]','[object Uint8ClampedArray]', \
+                         '[object Int16Array]','[object Uint16Array]','[object Int32Array]', \
+                         '[object Uint32Array]','[object BigInt64Array]','[object BigUint64Array]']; \
+             if (!ok.includes(tag)) \
+               throw new DOMException('getRandomValues: argument must be an integer typed array', 'TypeMismatchError'); \
+             if (array.byteLength > 65536) \
+               throw new DOMException('getRandomValues: byte length exceeds 65536', 'QuotaExceededError'); \
+             const bytes = globalThis[Symbol.for('pluto.registry')].randomBytes(array.byteLength); \
+             new Uint8Array(array.buffer, array.byteOffset, array.byteLength).set(bytes); \
+             return array; \
+           }, \
+           randomUUID() { \
+             const b = globalThis[Symbol.for('pluto.registry')].randomBytes(16); \
+             b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; \
+             const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join(''); \
+             return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20); \
+           } \
+         };",
+    )
+    .map_err(|e| format!("install crypto: {e}"))?;
     let b = Rc::clone(bindings);
     let match_media = Function::new(
         ctx.clone(),

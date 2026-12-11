@@ -1109,6 +1109,10 @@ impl DomHost for TestHost {
         Some(self.dom.create_document_fragment())
     }
 
+    fn create_html_document(&mut self, title: Option<&str>) -> Option<DomKey> {
+        Some(crate::host::build_html_document(&mut self.dom, title))
+    }
+
     fn create_text_node(&mut self, data: &str) -> Option<DomKey> {
         Some(self.dom.create_text(data))
     }

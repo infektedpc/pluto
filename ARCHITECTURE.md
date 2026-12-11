@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.22 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.23 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2150,7 +2150,31 @@ privacy controls, and extensibility.
   retry too is logged with its URL, the reason, and that the
   page remains unstyled for it, and leaves the pending list.
   Late sheets still batch into one coalesced relayout,
-  Record 153).
+  Record 153), and the missing-Web-APIs round (Record 155:
+  Joel's 2026-12-10 log named `getRandomValues`,
+  `devicePixelRatio`, and `createHTMLDocument` missing, with
+  scripts failing downstream. `crypto.getRandomValues` fills
+  integer typed arrays from the OS RNG (`/dev/urandom`, fresh
+  per call) with the WebCrypto validation — `TypeMismatchError`
+  for float/DataView/plain arguments, `QuotaExceededError`
+  past 65,536 bytes — and `crypto.randomUUID` formats the same
+  entropy as a v4 UUID; there is no `crypto.subtle` yet, absent
+  rather than faked. `window.devicePixelRatio` reads a shared
+  cell the worker writes with the page-zoom factor (the shell's
+  HiDPI scale factor never reaches the worker yet), so it is
+  1.0 at 100% zoom and tracks zoom. `document.implementation`
+  (per-document identity) gains `createHTMLDocument(title?)`:
+  a real detached document tree in the same arena — its own
+  html/head/body/title, scoped `documentElement`/`body`/`head`/
+  `title`/`getElementById`, usable as a scratch tree, never
+  laid out — plus legacy `hasFeature`; `createDocument` /
+  `createDocumentType` (XML) are not built yet.
+  `Node.ownerDocument` landed with it (it read `undefined`).
+  The rest of the log sweep verified already present:
+  `location.protocol`, `String/Array.prototype.includes`.
+  Still missing for later rounds: `customElements` / Web
+  Components (the log's ×7 — its own subsystem), and whatever
+  `$`/`jQuery` failures remain downstream of that).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:
