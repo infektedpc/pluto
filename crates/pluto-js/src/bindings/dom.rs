@@ -34,6 +34,9 @@ use crate::bindings::events::{
     GLOBAL_EVENT_HANDLER_NAMES,
 };
 use crate::bindings::blob;
+use crate::bindings::custom_elements::{
+    ce_attribute, ce_created, ce_removed, ce_subtree, key_is_connected,
+};
 use crate::bindings::media;
 use crate::bindings::range;
 use crate::event_loop::{TaskKind, TaskSource};
@@ -1215,8 +1218,14 @@ fn install_node_methods<'js>(
             return Err(throw_type_error(&ctx, "the node is no longer in the document"));
         }
         let text = to_dom_string(&ctx, &value)?;
+        // Record 156: the old children are about to be removed;
+        // upgraded custom elements among them disconnect.
+        let old_children = host.borrow().children(key);
         if !host.borrow_mut().set_text_content(key, &text) {
             return Err(throw_type_error(&ctx, "the node is no longer in the document"));
+        }
+        for child in old_children {
+            ce_removed(&ctx, &b, child);
         }
         Ok(())
     };
@@ -1424,9 +1433,14 @@ fn install_node_methods<'js>(
             }
             let child_key = node_arg(&ctx, &b, &child)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            // Record 156: capture connectedness before the move
+            // (a move within the document fires disconnected +
+            // connected), notify after it lands.
+            let was_connected = key_is_connected(&b, child_key);
             host.borrow_mut()
                 .append_child(parent, child_key)
                 .map_err(|e| throw_host_error(&ctx, e))?;
+            ce_subtree(&ctx, &b, child_key, was_connected);
             Ok(child)
         },
     )
@@ -1443,6 +1457,7 @@ fn install_node_methods<'js>(
             host.borrow_mut()
                 .remove_child(parent, child_key)
                 .map_err(|e| throw_host_error(&ctx, e))?;
+            ce_removed(&ctx, &b, child_key);
             Ok(child)
         },
     )
@@ -1467,9 +1482,11 @@ fn install_node_methods<'js>(
                 _ => None,
             };
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let was_connected = key_is_connected(&b, child_key);
             host.borrow_mut()
                 .insert_before(parent, child_key, sibling_key)
                 .map_err(|e| throw_host_error(&ctx, e))?;
+            ce_subtree(&ctx, &b, child_key, was_connected);
             Ok(child)
         },
     )
@@ -1491,9 +1508,12 @@ fn install_node_methods<'js>(
             let new_key = node_arg(&ctx, &b, &new_node)?;
             let old_key = node_arg(&ctx, &b, &old_node)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let was_connected = key_is_connected(&b, new_key);
             host.borrow_mut()
                 .replace_child(parent, old_key, new_key)
                 .map_err(|e| throw_host_error(&ctx, e))?;
+            ce_removed(&ctx, &b, old_key);
+            ce_subtree(&ctx, &b, new_key, was_connected);
             Ok(old_node)
         },
     )
@@ -1516,6 +1536,11 @@ fn install_node_methods<'js>(
             // Bind the clone first: the `borrow_mut()` guard must be
             // dropped before `wrap_or_null` borrows the state again.
             let cloned = host.borrow_mut().clone_node(key, deep.0.unwrap_or(false));
+            // Record 156: a clone of a custom element upgrades
+            // (its constructor runs), detached.
+            if let Some(cloned_key) = cloned {
+                ce_subtree(&ctx, &b, cloned_key, false);
+            }
             wrap_or_null(&ctx, &b, cloned)
         },
     )
@@ -1539,6 +1564,7 @@ fn install_node_methods<'js>(
                 host.borrow_mut()
                     .remove_child(parent, key)
                     .map_err(|e| throw_host_error(&ctx, e))?;
+                ce_removed(&ctx, &b, key);
             }
             Ok(())
         },
@@ -2688,9 +2714,12 @@ fn install_element_methods<'js>(
             let key = dom_key_of_this(&ctx, &b, &this)?;
             validate_attr_name(&ctx, &name)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            if !host.borrow_mut().set_attribute(key, &name.to_ascii_lowercase(), &value) {
+            let name = name.to_ascii_lowercase();
+            let old = host.borrow().get_attribute(key, &name);
+            if !host.borrow_mut().set_attribute(key, &name, &value) {
                 return Err(throw_type_error(&ctx, "the element is no longer in the document"));
             }
+            ce_attribute(&ctx, &b, key, &name, old.as_deref(), Some(&value));
             Ok(())
         },
     )
@@ -2704,9 +2733,12 @@ fn install_element_methods<'js>(
             let key = dom_key_of_this(&ctx, &b, &this)?;
             validate_attr_name(&ctx, &name)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            if !host.borrow_mut().remove_attribute(key, &name.to_ascii_lowercase()) {
+            let name = name.to_ascii_lowercase();
+            let old = host.borrow().get_attribute(key, &name);
+            if !host.borrow_mut().remove_attribute(key, &name) {
                 return Err(throw_type_error(&ctx, "the element is no longer in the document"));
             }
+            ce_attribute(&ctx, &b, key, &name, old.as_deref(), None);
             Ok(())
         },
     )
@@ -2760,13 +2792,18 @@ fn install_element_methods<'js>(
             let name = name.0.to_ascii_lowercase();
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let present = host.borrow().has_attribute(key, &name);
+            let old = host.borrow().get_attribute(key, &name);
             let want = force.0.unwrap_or(!present);
             if want && !present {
                 if !host.borrow_mut().set_attribute(key, &name, "") {
                     return Err(throw_type_error(&ctx, "the element is no longer in the document"));
                 }
-            } else if !want && present && !host.borrow_mut().remove_attribute(key, &name) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                ce_attribute(&ctx, &b, key, &name, old.as_deref(), Some(""));
+            } else if !want && present {
+                if !host.borrow_mut().remove_attribute(key, &name) {
+                    return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                }
+                ce_attribute(&ctx, &b, key, &name, old.as_deref(), None);
             }
             Ok(want)
         },
@@ -2950,9 +2987,16 @@ fn install_element_methods<'js>(
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let html = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        // Record 156: old children disconnect, new children
+        // upgrade + connect.
+        let old_children = host.borrow().children(key);
         if !host.borrow_mut().set_inner_html(key, &html) {
             return Err(throw_type_error(&ctx, "the element is no longer in the document"));
         }
+        for child in old_children {
+            ce_removed(&ctx, &b, child);
+        }
+        ce_subtree(&ctx, &b, key, false);
         Ok(())
     };
     def_accessor(ctx, element, "innerHTML", get_html, set_html)?;
@@ -2985,6 +3029,11 @@ fn install_element_methods<'js>(
                     "the element is no longer in the document",
                 ));
             }
+            // Record 156: the new nodes may be siblings
+            // (beforebegin/afterend), so sync from the parent
+            // when there is one.
+            let scope = host.borrow().parent(key).unwrap_or(key);
+            ce_subtree(&ctx, &b, scope, false);
             Ok(())
         },
     )
@@ -3023,10 +3072,15 @@ fn install_element_methods<'js>(
                 }
             }
             let first = host.borrow().children(parent).into_iter().next();
+            let moved: Vec<(DomKey, bool)> =
+                nodes.iter().map(|n| (*n, key_is_connected(&b, *n))).collect();
             for node in nodes {
                 host.borrow_mut()
                     .insert_before(parent, node, first)
                     .map_err(|e| throw_host_error(&ctx, e))?;
+            }
+            for (node, was) in moved {
+                ce_subtree(&ctx, &b, node, was);
             }
             Ok(())
         },
@@ -3044,10 +3098,15 @@ fn install_element_methods<'js>(
             let parent = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let nodes = nodes_from_args(&ctx, &b, &host, &args)?;
+            let moved: Vec<(DomKey, bool)> =
+                nodes.iter().map(|n| (*n, key_is_connected(&b, *n))).collect();
             for node in nodes {
                 host.borrow_mut()
                     .append_child(parent, node)
                     .map_err(|e| throw_host_error(&ctx, e))?;
+            }
+            for (node, was) in moved {
+                ce_subtree(&ctx, &b, node, was);
             }
             Ok(())
         },
@@ -3069,6 +3128,11 @@ fn install_element_methods<'js>(
                 return Ok(());
             };
             let nodes = nodes_from_args(&ctx, &b, &host, &args)?;
+            let moved: Vec<(DomKey, bool)> = nodes
+                .iter()
+                .filter(|n| **n != key)
+                .map(|n| (*n, key_is_connected(&b, *n)))
+                .collect();
             for node in nodes {
                 if node == key {
                     continue;
@@ -3076,6 +3140,9 @@ fn install_element_methods<'js>(
                 host.borrow_mut()
                     .insert_before(parent, node, Some(key))
                     .map_err(|e| throw_host_error(&ctx, e))?;
+            }
+            for (node, was) in moved {
+                ce_subtree(&ctx, &b, node, was);
             }
             Ok(())
         },
@@ -3101,6 +3168,11 @@ fn install_element_methods<'js>(
                 .position(|k| *k == key)
                 .and_then(|i| kids.get(i + 1).copied());
             let nodes = nodes_from_args(&ctx, &b, &host, &args)?;
+            let moved: Vec<(DomKey, bool)> = nodes
+                .iter()
+                .filter(|n| **n != key)
+                .map(|n| (*n, key_is_connected(&b, *n)))
+                .collect();
             for node in nodes {
                 if node == key {
                     continue;
@@ -3108,6 +3180,9 @@ fn install_element_methods<'js>(
                 host.borrow_mut()
                     .insert_before(parent, node, anchor)
                     .map_err(|e| throw_host_error(&ctx, e))?;
+            }
+            for (node, was) in moved {
+                ce_subtree(&ctx, &b, node, was);
             }
             Ok(())
         },
@@ -3128,6 +3203,11 @@ fn install_element_methods<'js>(
                 return Ok(());
             };
             let nodes = nodes_from_args(&ctx, &b, &host, &args)?;
+            let moved: Vec<(DomKey, bool)> = nodes
+                .iter()
+                .filter(|n| **n != key)
+                .map(|n| (*n, key_is_connected(&b, *n)))
+                .collect();
             for node in nodes {
                 if node == key {
                     continue;
@@ -3139,6 +3219,10 @@ fn install_element_methods<'js>(
             host.borrow_mut()
                 .remove_child(parent, key)
                 .map_err(|e| throw_host_error(&ctx, e))?;
+            for (node, was) in moved {
+                ce_subtree(&ctx, &b, node, was);
+            }
+            ce_removed(&ctx, &b, key);
             Ok(())
         },
     )
@@ -3162,6 +3246,7 @@ fn install_element_methods<'js>(
                 return wrap_or_null(&ctx, &b, Some(el_key));
             }
             let pos = position.0.as_str();
+            let was_connected = key_is_connected(&b, el_key);
             match pos {
                 "beforebegin" | "afterend" => {
                     let Some(parent) = host.borrow().parent(key) else {
@@ -3198,6 +3283,7 @@ fn install_element_methods<'js>(
                     ));
                 }
             }
+            ce_subtree(&ctx, &b, el_key, was_connected);
             wrap_or_null(&ctx, &b, Some(el_key))
         },
     )
@@ -5196,7 +5282,7 @@ pub fn install_dataset_helpers<'js>(
     let b = Rc::clone(bindings);
     let set = Function::new(
         ctx.clone(),
-        move |_ctx: Ctx<'js>, id: f64, prop: Coerced<String>, value: Coerced<String>| -> rquickjs::Result<bool> {
+        move |ctx: Ctx<'js>, id: f64, prop: Coerced<String>, value: Coerced<String>| -> rquickjs::Result<bool> {
             let Some(key) = b.borrow().wrapper_keys.get(&(id as u64)).copied() else {
                 return Ok(false);
             };
@@ -5205,7 +5291,12 @@ pub fn install_dataset_helpers<'js>(
                 Err(_) => return Ok(false),
             };
             let attr = dataset_attr_from_key(&prop);
-            Ok(host.borrow_mut().set_attribute(key, &attr, &value))
+            let old = host.borrow().get_attribute(key, &attr);
+            let ok = host.borrow_mut().set_attribute(key, &attr, &value);
+            if ok {
+                ce_attribute(&ctx, &b, key, &attr, old.as_deref(), Some(&value));
+            }
+            Ok(ok)
         },
     )
     .map_err(|e| format!("datasetSet: {e}"))?;
@@ -5216,12 +5307,15 @@ pub fn install_dataset_helpers<'js>(
     let b = Rc::clone(bindings);
     let delete = Function::new(
         ctx.clone(),
-        move |_ctx: Ctx<'js>, id: f64, prop: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>, id: f64, prop: Coerced<String>| -> rquickjs::Result<()> {
             if let Some(key) = b.borrow().wrapper_keys.get(&(id as u64)).copied()
                 && let Ok(host) = host_of(&b)
             {
                 let attr = dataset_attr_from_key(&prop);
-                host.borrow_mut().remove_attribute(key, &attr);
+                let old = host.borrow().get_attribute(key, &attr);
+                if host.borrow_mut().remove_attribute(key, &attr) {
+                    ce_attribute(&ctx, &b, key, &attr, old.as_deref(), None);
+                }
             }
             Ok(())
         },
@@ -5550,9 +5644,11 @@ fn install_attr_accessor<'js>(
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let text = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        let old = host.borrow().get_attribute(key, &attr);
         if !host.borrow_mut().set_attribute(key, &attr, &text) {
             return Err(throw_type_error(&ctx, "the element is no longer in the document"));
         }
+        ce_attribute(&ctx, &b, key, &attr, old.as_deref(), Some(&text));
         Ok(())
     };
     def_accessor(ctx, element, prop, get, set)
@@ -5622,16 +5718,19 @@ fn install_token_list_methods<'js>(
                 validate_token(&ctx, t)?;
             }
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let class = host.borrow().get_attribute(key, "class").unwrap_or_default();
+            let old = host.borrow().get_attribute(key, "class");
+            let class = old.clone().unwrap_or_default();
             let mut list = class_tokens(&class);
             for t in &tokens.0 {
                 if !list.iter().any(|x| x == t.as_str()) {
                     list.push(t.to_string());
                 }
             }
-            if !host.borrow_mut().set_attribute(key, "class", &list.join(" ")) {
+            let new_class = list.join(" ");
+            if !host.borrow_mut().set_attribute(key, "class", &new_class) {
                 return Err(throw_type_error(&ctx, "the element is no longer in the document"));
             }
+            ce_attribute(&ctx, &b, key, "class", old.as_deref(), Some(&new_class));
             Ok(())
         },
     )
@@ -5647,14 +5746,17 @@ fn install_token_list_methods<'js>(
                 validate_token(&ctx, t)?;
             }
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let class = host.borrow().get_attribute(key, "class").unwrap_or_default();
+            let old = host.borrow().get_attribute(key, "class");
+            let class = old.clone().unwrap_or_default();
             let mut list = class_tokens(&class);
             for t in &tokens.0 {
                 list.retain(|x| x != t.as_str());
             }
-            if !host.borrow_mut().set_attribute(key, "class", &list.join(" ")) {
+            let new_class = list.join(" ");
+            if !host.borrow_mut().set_attribute(key, "class", &new_class) {
                 return Err(throw_type_error(&ctx, "the element is no longer in the document"));
             }
+            ce_attribute(&ctx, &b, key, "class", old.as_deref(), Some(&new_class));
             Ok(())
         },
     )
@@ -5668,7 +5770,8 @@ fn install_token_list_methods<'js>(
             let key = key_of(&ctx, &b, &this)?;
             validate_token(&ctx, &token)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let class = host.borrow().get_attribute(key, "class").unwrap_or_default();
+            let old = host.borrow().get_attribute(key, "class");
+            let class = old.clone().unwrap_or_default();
             let mut list = class_tokens(&class);
             let present = list.iter().any(|x| x == token.as_str());
             let want = force.0.unwrap_or(!present);
@@ -5677,9 +5780,11 @@ fn install_token_list_methods<'js>(
             } else if !want && present {
                 list.retain(|x| x != token.as_str());
             }
-            if !host.borrow_mut().set_attribute(key, "class", &list.join(" ")) {
+            let new_class = list.join(" ");
+            if !host.borrow_mut().set_attribute(key, "class", &new_class) {
                 return Err(throw_type_error(&ctx, "the element is no longer in the document"));
             }
+            ce_attribute(&ctx, &b, key, "class", old.as_deref(), Some(&new_class));
             Ok(want)
         },
     )
@@ -6327,6 +6432,9 @@ fn install_document_methods<'js>(
             if !is_main_document(&b, this_key) {
                 b.borrow_mut().owner_documents.insert(key, this_key);
             }
+            // Record 156: a defined name upgrades at creation
+            // (constructor runs, detached).
+            ce_created(&ctx, &b, key);
             wrap_node(&ctx, &b, key).map(Value::from)
         },
     )
@@ -6458,6 +6566,10 @@ fn install_document_methods<'js>(
             let Some(key) = host.borrow_mut().create_element_ns(&ns, &tag) else {
                 return Err(throw_type_error(&ctx, "could not create element"));
             };
+            // Record 156: only the HTML namespace upgrades.
+            if ns.is_empty() || ns == "http://www.w3.org/1999/xhtml" {
+                ce_created(&ctx, &b, key);
+            }
             wrap_node(&ctx, &b, key).map(Value::from)
         },
     )

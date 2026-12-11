@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.23 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.24 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2171,10 +2171,39 @@ privacy controls, and extensibility.
   `createDocumentType` (XML) are not built yet.
   `Node.ownerDocument` landed with it (it read `undefined`).
   The rest of the log sweep verified already present:
-  `location.protocol`, `String/Array.prototype.includes`.
-  Still missing for later rounds: `customElements` / Web
-  Components (the log's ×7 — its own subsystem), and whatever
-  `$`/`jQuery` failures remain downstream of that).
+  `location.protocol`, `String/Array.prototype.includes`).
+  And Web Components, first slice (Record 156: the log's
+  `customElements is not defined` ×7, the single most-hit
+  missing API. `customElements.define` / `get` /
+  `whenDefined` / `upgrade` / `getName` with spec name
+  validation (hyphen required, reserved names rejected,
+  `SyntaxError`; duplicate name or constructor
+  `NotSupportedError`), one registry per realm. Defining
+  upgrades the elements already in the document;
+  `document.createElement`, direct construction
+  (`new MyEl()`), clones, and `innerHTML` insertion upgrade
+  at creation/insertion; parser-inserted elements (defined in
+  a head script, inserted host-side afterwards) are caught by
+  a sweep the tab loop runs around script/host tasks once any
+  definition exists. `HTMLElement` became construction-aware:
+  `super()` returns the pending element during upgrade, or
+  creates it for direct construction; every other call is
+  still `Illegal constructor`. Lifecycle reactions
+  (`connectedCallback`, `disconnectedCallback`,
+  `attributeChangedCallback` for `observedAttributes`) are
+  queued and flushed at the end of the initiating operation,
+  never re-entrant mid-mutation; a move within the document
+  fires disconnected then connected; a throwing constructor
+  or callback is reported, never fatal, and a failed upgrade
+  is not retried. The registry is a JS shim (definitions hold
+  page constructors; Rust stores no JS values and hooks in
+  only after the first `define()`, so pages without custom
+  elements pay one bool check per mutation). Explicitly not
+  built, absent rather than faked: Shadow DOM
+  (`attachShadow` does not exist), `<template>` content
+  semantics beyond what exists, form-associated custom
+  elements, customized built-in elements (`{ extends }`
+  throws `NotSupportedError`), `ElementInternals`).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

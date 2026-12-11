@@ -52,6 +52,7 @@ use crate::bindings::{
 };
 use crate::bindings::fetch::FetchStreamEvent;
 use crate::bindings::websocket::{WebSocketBackend, WsEvent};
+use crate::bindings::custom_elements::ce_sweep_realm;
 use crate::bindings::dom::fire_image_event;
 use crate::bindings::events::TypedEventKind;
 use crate::bindings::permissions::PermissionsBackend;
@@ -1346,6 +1347,19 @@ impl TabJs {
     pub fn run_turn(&mut self) -> Result<TurnOutcome, JsError> {
         self.drain_backend_events();
         let task = self.state.borrow_mut().next_task();
+        // Record 156: parser-inserted custom elements have no
+        // mutation hook (the parser works host-side), so sweep
+        // for them around script/host tasks — before, so the
+        // script sees upgraded elements, and after, so anything
+        // the task inserted through an unhooked path settles
+        // before the next task. No-op until a definition exists.
+        let ce_sweep = matches!(
+            task.as_ref().map(|t| &t.kind),
+            Some(TaskKind::Script { .. } | TaskKind::Host(_))
+        );
+        if ce_sweep {
+            ce_sweep_realm(&mut self.realm, &self.bindings);
+        }
         let outcome = match task {
             Some(task) => {
                 if task.epoch != self.state.borrow().epoch {
@@ -1358,6 +1372,9 @@ impl TabJs {
             None => TurnOutcome::Idle,
         };
         self.microtask_checkpoint()?;
+        if ce_sweep {
+            ce_sweep_realm(&mut self.realm, &self.bindings);
+        }
         self.poll_modules()?;
         self.drain_rejections();
         self.maybe_render()?;

@@ -1422,7 +1422,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.23`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.24`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1433,7 +1433,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.23");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.24");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -1579,6 +1579,197 @@ fn dom_constructor_globals_and_instanceof() {
     assert!(read_bool(&mut tab, "__doc"));
     assert!(!read_bool(&mut tab, "__arrNotList"));
     assert!(read_bool(&mut tab, "__threw"));
+}
+
+/// Record 156 (Web Components first slice): `customElements`
+/// did not exist at all — Joel's 2026-12-10 log hit
+/// `customElements is not defined` ×7. Defining a name upgrades
+/// the elements already in the document (constructor, then
+/// `attributeChangedCallback` for observed attributes present,
+/// then `connectedCallback`), and the lifecycle keeps firing on
+/// attribute change (observed only), removal, re-insertion,
+/// and moves (disconnected + connected).
+#[test]
+fn record156_define_upgrades_existing_and_lifecycle() {
+    const CE_DOC: &str = r#"<!doctype html><html><body><my-el id="a" label="hi"></my-el><div id="host"></div></body></html>"#;
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html(CE_DOC)));
+    run(
+        &mut tab,
+        "globalThis.__log = []; \
+         class MyEl extends HTMLElement { \
+           static observedAttributes = ['label']; \
+           constructor() { super(); __log.push('ctor'); this.__made = true; } \
+           connectedCallback() { __log.push('connected'); } \
+           disconnectedCallback() { __log.push('disconnected'); } \
+           attributeChangedCallback(name, oldValue, newValue) { \
+             __log.push('attr:' + name + ':' + oldValue + '->' + newValue); } \
+         } \
+         globalThis.__MyEl = MyEl; \
+         customElements.whenDefined('my-el').then((ctor) => { \
+           __log.push('whenDefined:' + (ctor === MyEl)); }); \
+         customElements.define('my-el', MyEl); \
+         globalThis.__el = document.getElementById('a');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__log.join(',')"),
+        "ctor,attr:label:null->hi,connected,whenDefined:true"
+    );
+    assert!(read_bool(
+        &mut tab,
+        "__el instanceof __MyEl && __el instanceof HTMLElement && __el.__made === true"
+    ));
+    assert!(read_bool(
+        &mut tab,
+        "customElements.get('my-el') === __MyEl && customElements.getName(__MyEl) === 'my-el'"
+    ));
+    // Observed attribute changes fire; unobserved ones do not.
+    run(
+        &mut tab,
+        "__el.setAttribute('label', 'bye'); \
+         __el.setAttribute('other', 'x'); \
+         __el.className = 'fancy'; \
+         __el.removeAttribute('label');",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__log.join(',')"),
+        "ctor,attr:label:null->hi,connected,whenDefined:true,\
+         attr:label:hi->bye,attr:label:bye->null"
+    );
+    // Removal disconnects; re-insertion reconnects; a move
+    // within the document fires both, in that order.
+    run(&mut tab, "__el.remove();");
+    assert!(read_str(&mut tab, "__log.join(',')").ends_with(",disconnected"));
+    run(&mut tab, "document.body.appendChild(__el);");
+    assert!(read_str(&mut tab, "__log.join(',')").ends_with(",disconnected,connected"));
+    run(
+        &mut tab,
+        "document.getElementById('host').appendChild(__el);",
+    );
+    assert!(
+        read_str(&mut tab, "__log.join(',')").ends_with(",connected,disconnected,connected")
+    );
+}
+
+/// Record 156: elements created after `define` upgrade at
+/// creation (`document.createElement`, `new MyEl()`, clone,
+/// `innerHTML`), detached elements upgrade via
+/// `customElements.upgrade(root)`, and parser-style insertion
+/// (host-side, no mutation hook — simulated with
+/// `document.write`) is caught by the tab-loop sweep.
+#[test]
+fn record156_create_direct_clone_inner_html_and_sweep() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__log = []; \
+         class XFoo extends HTMLElement { \
+           constructor() { super(); __log.push('ctor'); } \
+           connectedCallback() { __log.push('connected'); } \
+         } \
+         globalThis.__XFoo = XFoo; \
+         customElements.define('x-foo', XFoo); \
+         globalThis.__made = document.createElement('x-foo');",
+    );
+    // Constructor ran at creation; not connected yet.
+    assert_eq!(read_str(&mut tab, "__log.join(',')"), "ctor");
+    assert!(read_bool(&mut tab, "__made instanceof __XFoo"));
+    run(&mut tab, "document.body.appendChild(__made);");
+    assert_eq!(read_str(&mut tab, "__log.join(',')"), "ctor,connected");
+    // Direct construction creates a real element of that name.
+    run(
+        &mut tab,
+        "globalThis.__direct = new __XFoo(); \
+         globalThis.__directTag = __direct.tagName;",
+    );
+    assert_eq!(read_str(&mut tab, "__log.join(',')"), "ctor,connected,ctor");
+    assert_eq!(read_str(&mut tab, "__directTag"), "X-FOO");
+    assert!(read_bool(&mut tab, "__direct instanceof __XFoo"));
+    // innerHTML insertion upgrades + connects; a clone upgrades
+    // detached.
+    run(
+        &mut tab,
+        "const host = document.createElement('div'); \
+         document.body.appendChild(host); \
+         host.innerHTML = '<x-foo id=\"inner\"></x-foo>'; \
+         globalThis.__clone = document.getElementById('inner').cloneNode(false);",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__log.join(',')"),
+        "ctor,connected,ctor,ctor,connected,ctor"
+    );
+    // A detached subtree upgrades on demand.
+    run(
+        &mut tab,
+        "const frag = document.createElement('div'); \
+         frag.innerHTML = '<x-foo></x-foo>'; \
+         globalThis.__frag = frag;",
+    );
+    // innerHTML on a detached host already upgraded it (ctor,
+    // no connected); upgrade() on an upgraded tree is a no-op.
+    assert_eq!(
+        read_str(&mut tab, "__log.join(',')"),
+        "ctor,connected,ctor,ctor,connected,ctor,ctor"
+    );
+    run(&mut tab, "customElements.upgrade(__frag);");
+    assert_eq!(
+        read_str(&mut tab, "__log.join(',')"),
+        "ctor,connected,ctor,ctor,connected,ctor,ctor"
+    );
+    // Parser-style insertion: document.write lands host-side
+    // with no mutation hook; the sweep after the script task
+    // upgrades + connects it.
+    run(&mut tab, "document.write('<x-foo id=\"late\"></x-foo>');");
+    assert_eq!(
+        read_str(&mut tab, "__log.join(',')"),
+        "ctor,connected,ctor,ctor,connected,ctor,ctor,ctor,connected"
+    );
+    assert!(read_bool(
+        &mut tab,
+        "document.getElementById('late') instanceof __XFoo"
+    ));
+}
+
+/// Record 156: name validation, duplicate definition, the
+/// honest `extends` refusal, `whenDefined` rejection for an
+/// invalid name, and the registry's own shape. Shadow DOM is
+/// absent, not faked: `attachShadow` does not exist.
+#[test]
+fn record156_define_validation_and_registry_shape() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__log = []; \
+         class AOne extends HTMLElement {} \
+         const attempt = (label, fn) => { \
+           try { fn(); __log.push(label + ':ok'); } \
+           catch (e) { __log.push(label + ':' + e.name); } }; \
+         attempt('nohyphen', () => customElements.define('foo', AOne)); \
+         attempt('upper', () => customElements.define('Foo-bar', AOne)); \
+         attempt('reserved', () => customElements.define('font-face', AOne)); \
+         attempt('leading', () => customElements.define('-x', AOne)); \
+         attempt('good', () => customElements.define('a-one', AOne)); \
+         attempt('dupname', () => customElements.define('a-one', class extends HTMLElement {})); \
+         attempt('dupctor', () => customElements.define('a-two', AOne)); \
+         attempt('extends', () => customElements.define('a-three', class extends HTMLElement {}, { extends: 'div' })); \
+         attempt('notctor', () => customElements.define('a-four', () => {})); \
+         __log.push('get:' + String(customElements.get('nope-nope'))); \
+         customElements.whenDefined('bad').then( \
+           () => __log.push('whenDefined:resolved'), \
+           (e) => __log.push('whenDefined:' + e.name)); \
+         __log.push('registry:' + (customElements instanceof CustomElementRegistry)); \
+         attempt('newregistry', () => new CustomElementRegistry()); \
+         const el = document.createElement('a-one'); \
+         __log.push('attachShadow:' + typeof el.attachShadow);",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__log.join(',')"),
+        "nohyphen:SyntaxError,upper:SyntaxError,reserved:SyntaxError,\
+         leading:SyntaxError,good:ok,dupname:NotSupportedError,\
+         dupctor:NotSupportedError,extends:NotSupportedError,\
+         notctor:TypeError,get:undefined,registry:true,\
+         newregistry:TypeError,attachShadow:undefined,whenDefined:SyntaxError"
+    );
 }
 
 /// Compat round 1 (Yahoo): the sibling/child getters plus
@@ -5396,13 +5587,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.23` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.24` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.23");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.24");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5411,7 +5602,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.23");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.24");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,

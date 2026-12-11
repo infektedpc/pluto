@@ -63,6 +63,7 @@
 //! the binding surface grows (forms, storage, workers).
 
 pub mod blob;
+pub mod custom_elements;
 pub mod dom;
 pub mod events;
 pub mod eventsource;
@@ -418,6 +419,11 @@ pub struct BindingState {
     /// timeouts schedule on it and cancel from it. Set by
     /// `install_xhr`; `None` until then.
     pub loop_state: Option<Rc<RefCell<LoopState>>>,
+    /// True once the page has defined a custom element
+    /// (Record 156). The DOM mutation hooks check this first,
+    /// so a page with no custom elements pays one bool read
+    /// per mutation and never enters the registry shim.
+    pub custom_elements_active: bool,
 }
 
 impl BindingState {
@@ -495,6 +501,7 @@ impl BindingState {
             xhr_states: HashMap::new(),
             xhr_fetches: HashMap::new(),
             loop_state: None,
+            custom_elements_active: false,
         }
     }
 }
@@ -961,6 +968,8 @@ fn install_bindings_in<'js>(
     dom::install_prototypes(&ctx, bindings).map_err(|e| format!("install prototypes: {e}"))?;
     dom::install_dom_constructors(&ctx, bindings).map_err(|e| format!("install DOM constructors: {e}"))?;
     dom::install_window(&ctx, bindings).map_err(|e| format!("install window: {e}"))?;
+    custom_elements::install_custom_elements(&ctx, bindings)
+        .map_err(|e| format!("install customElements: {e}"))?;
     dom::install_console(&ctx, bindings).map_err(|e| format!("install console: {e}"))?;
     dom::install_url(&ctx, bindings).map_err(|e| format!("install URL: {e}"))?;
     dom::install_clone_helpers(&ctx, bindings)
