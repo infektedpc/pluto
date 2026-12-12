@@ -3114,6 +3114,12 @@ impl TabState {
                         as std::sync::Arc<dyn pluto_js::FetchBackend>,
                 );
             }
+            // Record 169: IndexedDB profile backend, shared
+            // by page/worker/service-worker realms through
+            // the process-global slot.
+            pluto_js::bindings::indexed_db::set_global_backend(
+                std::sync::Arc::new(crate::indexed_db::ProfileIdbBackend::new()),
+            );
             self.sw_bypass_backend = Some(bypass);
             // Stage 16 Phase 3 (Rec 11): the `WebSocket` backend —
             // the realm's sockets open through the shell, never
@@ -11806,6 +11812,181 @@ mod tests {
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");
         handle.await.expect("worker task ends cleanly");
+    }
+
+
+    /// Record 169 functional proof over real HTTP: a page
+    /// opens a database (upgrade creates store + index),
+    /// writes records, queries by index and cursor; a reload
+    /// (fresh realm) reads the persisted data back from the
+    /// profile; a unique-index violation errors; a version
+    /// bump upgrades; deleteDatabase removes it. Titles carry
+    /// the results out, like the record-166 proof.
+    #[tokio::test]
+    async fn record169_indexeddb_round_trip_over_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_idb(listener));
+        let (home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let page = format!("http://127.0.0.1:{}/idb-page", addr.port());
+
+        // 1. First load: create + write + query.
+        navigate_to(&cmd_tx, page.clone());
+        wait_sw_title(&mut event_rx, "idb:written:alpha,beta:2").await;
+        // State persisted in the profile, per origin.
+        let idb_dir = home
+            .dir
+            .join(".config")
+            .join("pluto")
+            .join("indexeddb");
+        let files: Vec<String> = std::fs::read_dir(&idb_dir)
+            .expect("indexeddb profile dir exists")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            files.iter().any(|name| name.ends_with(".json")),
+            "origin state file persisted: {files:?}"
+        );
+
+        // 2. Reload: fresh realm reads persisted records,
+        // unique violation errors, version bump upgrades.
+        navigate_to(&cmd_tx, format!("{page}?phase=2"));
+        wait_sw_title(
+            &mut event_rx,
+            "idb:reloaded:alpha:ConstraintError:upgraded:3",
+        )
+        .await;
+
+        // 3. deleteDatabase removes it.
+        navigate_to(&cmd_tx, format!("{page}?phase=3"));
+        wait_sw_title(&mut event_rx, "idb:deleted:0").await;
+
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    async fn serve_idb(listener: TcpListener) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let phase = if path.contains("phase=3") {
+                    3
+                } else if path.contains("phase=2") {
+                    2
+                } else {
+                    1
+                };
+                let script = match phase {
+                    1 => {
+                        "(async () => { \
+                           const reqP = (r) => new Promise((res, rej) => { \
+                             r.onsuccess = () => res(r.result); \
+                             r.onerror = () => rej(r.error); }); \
+                           const txP = (tx) => new Promise((res, rej) => { \
+                             tx.oncomplete = res; \
+                             tx.onabort = () => rej(tx.error); }); \
+                           const req = indexedDB.open('proof', 1); \
+                           req.onupgradeneeded = () => { \
+                             const store = req.result.createObjectStore('items', \
+                               { keyPath: 'id', autoIncrement: true }); \
+                             store.createIndex('byName', 'name', { unique: true }); \
+                           }; \
+                           const db = await reqP(req); \
+                           const tx = db.transaction('items', 'readwrite'); \
+                           await reqP(tx.objectStore('items').add({ name: 'alpha' })); \
+                           await reqP(tx.objectStore('items').add({ name: 'beta' })); \
+                           await txP(tx); \
+                           const ro = db.transaction('items', 'readonly'); \
+                           const names = (await reqP(ro.objectStore('items') \
+                             .index('byName').getAll())).map((r) => r.name); \
+                           const count = await reqP(ro.objectStore('items').count()); \
+                           await txP(ro); \
+                           db.close(); \
+                           document.title = 'idb:written:' + names.join(',') + ':' + count; \
+                         })().catch((e) => { \
+                           document.title = 'idb:error:' + e.name + ':' + e.message; \
+                         });"
+                    }
+                    2 => {
+                        "(async () => { \
+                           const reqP = (r) => new Promise((res, rej) => { \
+                             r.onsuccess = () => res(r.result); \
+                             r.onerror = () => rej(r.error); }); \
+                           const txP = (tx) => new Promise((res, rej) => { \
+                             tx.oncomplete = res; \
+                             tx.onabort = () => rej(tx.error); }); \
+                           let db = await reqP(indexedDB.open('proof', 1)); \
+                           let tx = db.transaction('items', 'readonly'); \
+                           const first = await reqP(tx.objectStore('items') \
+                             .index('byName').get('alpha')); \
+                           await txP(tx); \
+                           tx = db.transaction('items', 'readwrite'); \
+                           const bad = tx.objectStore('items').add({ name: 'alpha' }); \
+                           const badName = await new Promise((res) => { \
+                             bad.onerror = (e) => { e.preventDefault(); res(bad.error.name); }; \
+                           }); \
+                           await txP(tx); \
+                           db.close(); \
+                           const req = indexedDB.open('proof', 2); \
+                           req.onupgradeneeded = () => \
+                             req.result.createObjectStore('extra', { keyPath: 'id' }); \
+                           db = await reqP(req); \
+                           tx = db.transaction(['items', 'extra'], 'readwrite'); \
+                           await reqP(tx.objectStore('extra').put({ id: 1 })); \
+                           const count = await reqP(tx.objectStore('items').count()) + \
+                             await reqP(tx.objectStore('extra').count()); \
+                           await txP(tx); \
+                           db.close(); \
+                           document.title = 'idb:reloaded:' + first.name + ':' + \
+                             badName + ':upgraded:' + count; \
+                         })().catch((e) => { \
+                           document.title = 'idb:error:' + e.name + ':' + e.message; \
+                         });"
+                    }
+                    _ => {
+                        "(async () => { \
+                           const reqP = (r) => new Promise((res, rej) => { \
+                             r.onsuccess = () => res(r.result); \
+                             r.onerror = () => rej(r.error); }); \
+                           await reqP(indexedDB.deleteDatabase('proof')); \
+                           const dbs = await indexedDB.databases(); \
+                           document.title = 'idb:deleted:' + dbs.length; \
+                         })().catch((e) => { \
+                           document.title = 'idb:error:' + e.name + ':' + e.message; \
+                         });"
+                    }
+                };
+                let body = format!(
+                    "<!doctype html><html><head><title>IDB Page</title></head>\
+                     <body><p>idb page</p><script>{script}</script></body></html>"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
     }
 
     /// Two-page server for the click test: `/` is a page with one

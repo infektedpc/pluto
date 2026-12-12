@@ -1422,7 +1422,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.35`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.36`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1433,7 +1433,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.35");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.36");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -2444,27 +2444,20 @@ fn record95_cancel_idle_callback_prevents_run() {
     assert_eq!(read_str(&mut tab, "window.__err"), "TypeError");
 }
 
-/// Record 95: the indexedDB stub. `open()` no longer throws
-/// synchronously — the script runs to completion — and the failure
-/// arrives through the spec'd async `onerror` path instead, with
-/// an `UnknownError` and `readyState` 'done'. Nothing is stored.
+/// Record 95 shipped an indexedDB stub; record 169 replaced
+/// it with the real API. Without a document origin (no fetch
+/// backend attached, the opaque-origin shape) `open()` throws
+/// `SecurityError` synchronously, per spec.
 #[test]
 fn record95_indexeddb_stub_fails_via_onerror_not_throw() {
     let mut tab = test_tab();
     assert_eq!(read_str(&mut tab, "typeof indexedDB"), "object");
     run(
         &mut tab,
-        "window.__ran = false; window.__errName = null; window.__state = null; \
-         var req = indexedDB.open('x'); \
-         req.onerror = function (e) { \
-           window.__errName = e.target.error ? e.target.error.name : 'no-error'; \
-           window.__state = e.target.readyState; \
-         }; \
-         window.__ran = true;",
+        "window.__errName = null; \
+         try { indexedDB.open('x'); } catch (e) { window.__errName = e.name; }",
     );
-    assert!(read_bool(&mut tab, "window.__ran"));
-    assert_eq!(read_str(&mut tab, "window.__errName"), "UnknownError");
-    assert_eq!(read_str(&mut tab, "window.__state"), "done");
+    assert_eq!(read_str(&mut tab, "window.__errName"), "SecurityError");
     assert!(tab.script_errors().is_empty(), "{:?}", tab.script_errors());
 }
 
@@ -5733,13 +5726,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.35` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.36` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.35");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.36");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5748,7 +5741,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.35");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.36");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -7863,4 +7856,309 @@ fn record166_install_failure_rejects_registration() {
     );
     wait_for(&mut tab, "__r !== 'pending'", "install failure");
     assert_eq!(read_str(&mut tab, "__r"), "TypeError|true");
+}
+
+// ---------------------------------------------------------- record 169
+
+/// A tab with a document origin and a fresh in-memory
+/// IndexedDB backend (shared with the caller so a second tab
+/// can model another realm over the same profile).
+fn idb_tab(
+    backend: &Arc<crate::bindings::indexed_db::MemoryIdbBackend>,
+) -> TabJs {
+    let mut tab = test_tab();
+    let (fetch, _requests) =
+        FakeBackend::ok_with_origin("{}", Some(Origin::from_url("https://example.com/")));
+    tab.set_fetch_backend(fetch);
+    tab.set_idb_backend(
+        Arc::clone(backend) as Arc<dyn crate::bindings::indexed_db::IdbBackend>
+    );
+    tab
+}
+
+const IDB_HELPERS: &str = "\
+  const reqP = (req) => new Promise((resolve, reject) => { \
+    req.onsuccess = () => resolve(req.result); \
+    req.onerror = () => reject(req.error); \
+  }); \
+  const txP = (tx) => new Promise((resolve, reject) => { \
+    tx.oncomplete = () => resolve(); \
+    tx.onerror = () => reject(tx.error); \
+    tx.onabort = () => reject(tx.error || new Error('abort')); \
+  }); ";
+
+#[test]
+fn record169_indexeddb_open_upgrade_put_get_cursor_index() {
+    let backend = Arc::new(crate::bindings::indexed_db::MemoryIdbBackend::new());
+    let mut tab = idb_tab(&backend);
+    run(
+        &mut tab,
+        &format!(
+            "globalThis.__r = 'pending'; globalThis.__err = ''; \
+             (async () => {{ {IDB_HELPERS} \
+               const out = []; \
+               const req = indexedDB.open('testdb', 1); \
+               req.onupgradeneeded = (e) => {{ \
+                 out.push('upgrade:' + e.oldVersion + '->' + e.newVersion); \
+                 const store = req.result.createObjectStore('items', \
+                   {{ keyPath: 'id', autoIncrement: true }}); \
+                 store.createIndex('byName', 'name', {{ unique: true }}); \
+                 store.createIndex('byTag', 'tags', {{ multiEntry: true }}); \
+                 req.result.createObjectStore('kv'); \
+               }}; \
+               const db = await reqP(req); \
+               out.push('opened:' + db.version + ':' + \
+                 [...db.objectStoreNames].join(',')); \
+               let tx = db.transaction(['items', 'kv'], 'readwrite'); \
+               const items = tx.objectStore('items'); \
+               const k1 = await reqP(items.add({{ name: 'alpha', tags: ['x', 'y'], \
+                 when: new Date(1000), buf: new Uint8Array([1, 2, 3]), \
+                 m: new Map([['a', 1]]) }})); \
+               const k2 = await reqP(items.add({{ name: 'beta', tags: ['y'] }})); \
+               await reqP(tx.objectStore('kv').put({{ nested: [1, 'two', null] }}, 'k')); \
+               await txP(tx); \
+               out.push('keys:' + k1 + ',' + k2); \
+               tx = db.transaction('items', 'readonly'); \
+               const ro = tx.objectStore('items'); \
+               const got = await reqP(ro.get(k1)); \
+               out.push('got:' + got.name + ':' + got.id + ':' + \
+                 got.when.getTime() + ':' + [...got.buf].join('-') + ':' + \
+                 got.m.get('a')); \
+               out.push('byName:' + (await reqP(ro.index('byName').get('beta'))).id); \
+               out.push('byTag:' + \
+                 (await reqP(ro.index('byTag').getAll('y'))).map(r => r.name).join(',')); \
+               out.push('range:' + \
+                 (await reqP(ro.getAllKeys(IDBKeyRange.bound(1, 2)))).join(',')); \
+               out.push('count:' + await reqP(ro.count())); \
+               const seen = []; \
+               await new Promise((resolve, reject) => {{ \
+                 const creq = ro.openCursor(null, 'prev'); \
+                 creq.onsuccess = () => {{ \
+                   const cursor = creq.result; \
+                   if (!cursor) return resolve(); \
+                   seen.push(cursor.key + '=' + cursor.value.name); \
+                   cursor.continue(); \
+                 }}; \
+                 creq.onerror = () => reject(creq.error); \
+               }}); \
+               out.push('cursor:' + seen.join(',')); \
+               await txP(tx); \
+               db.close(); \
+               globalThis.__r = out.join('|'); \
+             }})().catch(e => {{ globalThis.__err = e.name + ':' + e.message; \
+               globalThis.__r = 'error'; }});"
+        ),
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "indexeddb round trip");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "upgrade:0->1|opened:1:items,kv|keys:1,2|\
+         got:alpha:1:1000:1-2-3:1|byName:2|byTag:alpha,beta|\
+         range:1,2|count:2|cursor:2=beta,1=alpha"
+    );
+}
+
+#[test]
+fn record169_indexeddb_persists_across_realms_and_deletes() {
+    let backend = Arc::new(crate::bindings::indexed_db::MemoryIdbBackend::new());
+    let mut tab = idb_tab(&backend);
+    run(
+        &mut tab,
+        &format!(
+            "globalThis.__r = 'pending'; globalThis.__err = ''; \
+             (async () => {{ {IDB_HELPERS} \
+               const req = indexedDB.open('persist', 1); \
+               req.onupgradeneeded = () => \
+                 req.result.createObjectStore('s', {{ keyPath: 'id' }}); \
+               const db = await reqP(req); \
+               const tx = db.transaction('s', 'readwrite'); \
+               await reqP(tx.objectStore('s').put({{ id: 7, v: 'kept' }})); \
+               await txP(tx); \
+               db.close(); \
+               globalThis.__r = 'written'; \
+             }})().catch(e => {{ globalThis.__err = e.name; globalThis.__r = 'error'; }});"
+        ),
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "indexeddb write");
+    assert_eq!(read_str(&mut tab, "__r"), "written");
+
+    // A second realm over the same backend reads it back,
+    // bumps the version, then deletes the database.
+    let mut tab2 = idb_tab(&backend);
+    run(
+        &mut tab2,
+        &format!(
+            "globalThis.__r = 'pending'; globalThis.__err = ''; \
+             (async () => {{ {IDB_HELPERS} \
+               const out = []; \
+               out.push('dbs:' + JSON.stringify(await indexedDB.databases())); \
+               const req = indexedDB.open('persist', 2); \
+               req.onupgradeneeded = (e) => {{ \
+                 out.push('upgrade:' + e.oldVersion + '->' + e.newVersion); \
+                 req.result.createObjectStore('extra'); \
+               }}; \
+               const db = await reqP(req); \
+               const tx = db.transaction('s', 'readonly'); \
+               out.push('read:' + \
+                 (await reqP(tx.objectStore('s').get(7))).v); \
+               await txP(tx); \
+               db.close(); \
+               await reqP(indexedDB.deleteDatabase('persist')); \
+               out.push('after:' + JSON.stringify(await indexedDB.databases())); \
+               globalThis.__r = out.join('|'); \
+             }})().catch(e => {{ globalThis.__err = e.name + ':' + e.message; \
+               globalThis.__r = 'error'; }});"
+        ),
+    );
+    wait_for(&mut tab2, "__r !== 'pending'", "indexeddb reopen");
+    assert_eq!(read_str(&mut tab2, "__err"), "");
+    assert_eq!(
+        read_str(&mut tab2, "__r"),
+        "dbs:[{\"name\":\"persist\",\"version\":1}]|upgrade:1->2|read:kept|after:[]"
+    );
+}
+
+#[test]
+fn record169_indexeddb_error_names_and_abort() {
+    let backend = Arc::new(crate::bindings::indexed_db::MemoryIdbBackend::new());
+    let mut tab = idb_tab(&backend);
+    run(
+        &mut tab,
+        &format!(
+            "globalThis.__r = 'pending'; globalThis.__err = ''; \
+             (async () => {{ {IDB_HELPERS} \
+               const out = []; \
+               const req = indexedDB.open('errdb', 1); \
+               req.onupgradeneeded = () => {{ \
+                 const store = req.result.createObjectStore('s', {{ keyPath: 'id' }}); \
+                 store.createIndex('byName', 'name', {{ unique: true }}); \
+               }}; \
+               const db = await reqP(req); \
+               let tx = db.transaction('s', 'readwrite'); \
+               await reqP(tx.objectStore('s').add({{ id: 1, name: 'a' }})); \
+               await txP(tx); \
+               tx = db.transaction('s', 'readwrite'); \
+               const bad = tx.objectStore('s').add({{ id: 2, name: 'a' }}); \
+               out.push('unique:' + await new Promise((resolve) => {{ \
+                 bad.onerror = (e) => {{ e.preventDefault(); resolve(bad.error.name); }}; \
+               }})); \
+               await reqP(tx.objectStore('s').add({{ id: 2, name: 'b' }})); \
+               await txP(tx); \
+               tx = db.transaction('s', 'readwrite'); \
+               const txDone = txP(tx).catch(e => 'aborted:' + e.name); \
+               await reqP(tx.objectStore('s').add({{ id: 3, name: 'c' }})); \
+               const dup = tx.objectStore('s').add({{ id: 1, name: 'd' }}); \
+               out.push('dup:' + await new Promise((resolve) => {{ \
+                 dup.onerror = () => resolve(dup.error.name); \
+               }})); \
+               out.push(await txDone); \
+               tx = db.transaction('s', 'readonly'); \
+               out.push('rolled-back:' + \
+                 String(await reqP(tx.objectStore('s').get(3)))); \
+               await txP(tx); \
+               const sync = []; \
+               try {{ db.transaction('nope'); }} catch (e) {{ sync.push(e.name); }} \
+               try {{ db.createObjectStore('x'); }} catch (e) {{ sync.push(e.name); }} \
+               try {{ indexedDB.cmp(NaN, 1); }} catch (e) {{ sync.push(e.name); }} \
+               tx = db.transaction('s', 'readonly'); \
+               try {{ tx.objectStore('s').put({{ id: 9 }}); }} \
+               catch (e) {{ sync.push(e.name); }} \
+               await txP(tx); \
+               try {{ tx.objectStore('s').get(1); }} catch (e) {{ sync.push(e.name); }} \
+               out.push('sync:' + sync.join(',')); \
+               out.push('cmp:' + [indexedDB.cmp(1, 'a'), \
+                 indexedDB.cmp('a', new Date(0)), \
+                 indexedDB.cmp([1, 2], [1, 3])].join(',')); \
+               db.close(); \
+               try {{ indexedDB.open('errdb', 0); out.push('version:none'); }} \
+               catch (e) {{ out.push('version:' + e.name); }} \
+               globalThis.__r = out.join('|'); \
+             }})().catch(e => {{ globalThis.__err = e.name + ':' + e.message; \
+               globalThis.__r = 'error'; }});"
+        ),
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "indexeddb errors");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+    // Note: open(name, 0) is a TypeError per spec (version
+    // must be positive), checked before VersionError.
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "unique:ConstraintError|dup:ConstraintError|\
+         aborted:ConstraintError|rolled-back:undefined|\
+         sync:NotFoundError,InvalidStateError,DataError,ReadOnlyError,\
+         TransactionInactiveError|cmp:-1,1,-1|version:TypeError"
+    );
+}
+
+#[test]
+fn record169_indexeddb_blocked_until_other_connection_closes() {
+    let backend = Arc::new(crate::bindings::indexed_db::MemoryIdbBackend::new());
+    let mut tab = idb_tab(&backend);
+    run(
+        &mut tab,
+        &format!(
+            "globalThis.__r = 'pending'; globalThis.__err = ''; \
+             (async () => {{ {IDB_HELPERS} \
+               const out = []; \
+               const req1 = indexedDB.open('blockdb', 1); \
+               req1.onupgradeneeded = () => \
+                 req1.result.createObjectStore('s'); \
+               const db1 = await reqP(req1); \
+               db1.onversionchange = () => {{ \
+                 out.push('versionchange'); \
+                 setTimeout(() => db1.close(), 10); \
+               }}; \
+               const req2 = indexedDB.open('blockdb', 2); \
+               req2.onblocked = () => out.push('blocked'); \
+               req2.onupgradeneeded = () => out.push('upgraded'); \
+               const db2 = await reqP(req2); \
+               out.push('opened:' + db2.version); \
+               db2.close(); \
+               globalThis.__r = out.join('|'); \
+             }})().catch(e => {{ globalThis.__err = e.name + ':' + e.message; \
+               globalThis.__r = 'error'; }});"
+        ),
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "indexeddb blocked");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "versionchange|blocked|upgraded|opened:2"
+    );
+}
+
+#[test]
+fn record169_indexeddb_in_dedicated_worker() {
+    // The worker realm gets IndexedDB keyed by the creator
+    // origin, sharing the process-global backend with the page.
+    let (mut tab, _requests) = worker_tab(&[(
+        "https://example.com/idb-worker.js",
+        200,
+        "const reqP = (r) => new Promise((res, rej) => { \
+           r.onsuccess = () => res(r.result); \
+           r.onerror = () => rej(r.error); }); \
+         (async () => { \
+           const req = indexedDB.open('worker-db-169', 1); \
+           req.onupgradeneeded = () => \
+             req.result.createObjectStore('s', { keyPath: 'id' }); \
+           const db = await reqP(req); \
+           const tx = db.transaction('s', 'readwrite'); \
+           await reqP(tx.objectStore('s').put({ id: 1, v: 'from-worker' })); \
+           await new Promise((res) => { tx.oncomplete = res; }); \
+           db.close(); \
+           await reqP(indexedDB.deleteDatabase('worker-db-169')); \
+           postMessage('worker-idb-ok'); \
+         })().catch((e) => postMessage('worker-idb-error:' + e.name));",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; globalThis.__err = ''; \
+         const w = new Worker('/idb-worker.js'); \
+         w.onerror = (e) => { globalThis.__err = e.message; }; \
+         w.onmessage = (e) => { globalThis.__r = e.data; };",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "worker indexeddb");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+    assert_eq!(read_str(&mut tab, "__r"), "worker-idb-ok");
 }

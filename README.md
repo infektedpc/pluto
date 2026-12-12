@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.30** (record 162). Pluto is under active
+Current version: **0.10.36** (record 169). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -90,7 +90,11 @@ directory (`~/.config/pluto/`).
   encapsulation, event retargeting), `crypto.getRandomValues` /
   `randomUUID` / `crypto.subtle` (symmetric first slice), and
   dedicated Web Workers (classic + module, structured-clone
-  messaging, `importScripts`, worker `fetch`).
+  messaging, `importScripts`, worker `fetch`), service workers
+  (register/install/activate, fetch interception, persisted Cache
+  Storage), and IndexedDB (object stores, indexes, transactions,
+  cursors, per-origin profile persistence; page, worker, and
+  service-worker realms).
 - **DevTools**: console + REPL, DOM/style inspector with pick and
   highlight, matched rules with live CSS overrides, network waterfall,
   and a terminal (also reachable from the external `pluto` CLI).
@@ -194,8 +198,11 @@ Pluto loads many real sites, but plenty of the platform is missing or
 partial. Absent rather than faked:
 
 - No SharedWorker, nested workers, WebGL, WebRTC, or MediaSource
-  Extensions. IndexedDB is a minimal stub, not a real database.
-  Dedicated workers are a first slice: no `MessageChannel`,
+  Extensions. IndexedDB is a first slice (record 169): real
+  stores/indexes/transactions/cursors persisted per origin
+  (64 MiB bound), but no Blob/File values, blocked/versionchange
+  coordination is same-realm only, and readonly transactions
+  serialize with writers. Dedicated workers are a first slice: no `MessageChannel`,
   transferables are `ArrayBuffer`-only, and cyclic structured
   clone throws instead of cloning. Service workers are a first
   slice (record 166): real register/install/activate lifecycle,
@@ -223,8 +230,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2077 tests, all passing** (12 ignored), as of
-record 168. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2085 tests, all passing** (12 ignored), as of
+record 169. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

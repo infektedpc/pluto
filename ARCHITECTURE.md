@@ -2724,6 +2724,66 @@ privacy controls, and extensibility.
   shell prefs still write whole snapshots resolved from
   `HOME` at save time — same mechanism, not in this
   record's named scope).
+  And IndexedDB, first slice (Record 169: next in Joel's
+  API queue, replacing the Record 95 stub that failed every
+  open through `onerror`. The API semantics live in a JS
+  shim (`crates/pluto-js/src/bindings/indexed_db.js`):
+  `indexedDB.open`/`deleteDatabase`/`databases`/`cmp`,
+  upgradeneeded with old/new version, blocked +
+  versionchange within a realm, object stores with
+  keyPath (dotted and compound) and autoIncrement key
+  generators, indexes (unique, multiEntry), readonly /
+  readwrite / versionchange transactions with
+  complete/error/abort, `abort()` rollback and explicit
+  `commit()`, requests with real error names
+  (ConstraintError, VersionError, NotFoundError,
+  InvalidStateError, TransactionInactiveError,
+  ReadOnlyError, DataError, AbortError), cursors
+  (store/index, key/value, next/prev/unique directions,
+  continue/advance/update/delete), `IDBKeyRange`, and spec
+  key ordering (number < date < string < binary < array,
+  binary keys included). Values are structured-clone
+  encoded (plain objects, arrays, Date, RegExp, Map/Set,
+  ArrayBuffer, typed arrays, DataView, BigInt, Error;
+  Blob/File, functions, and cycles throw
+  `DataCloneError`; shared references duplicate, as with
+  worker clone). Persistence is the Rust host's job
+  (`bindings/indexed_db.rs` + `pluto-engine/src/indexed_db.rs`):
+  one JSON state file per origin under
+  `<profile>/indexeddb/`, bound to the profile dir at
+  construction, written atomically (temp + rename + fsync)
+  at transaction commit — durable before `complete` fires.
+  Every transaction runs between a non-blocking per-origin
+  lock (`flock` on a sibling `.lock` file; the shim retries
+  on a timer instead of blocking its thread) and commit,
+  against a fresh copy of the state on disk, so two tabs,
+  a tab and its worker, or two renderer processes
+  serialize at transaction grain and can never clobber
+  each other with a stale snapshot — the Record 167/168
+  discipline at transaction grain. Installed in page,
+  dedicated-worker, and service-worker realms, keyed by
+  document/creator/script origin derived Rust-side, never
+  from JS; opaque origins throw `SecurityError`. Quota:
+  64 MiB of serialized state per origin,
+  `QuotaExceededError` past it. Proven by five binding
+  tests (open/upgrade/put/get/index/cursor round trip,
+  persistence across realms + version bump + delete,
+  error names + abort rollback, blocked-until-close,
+  dedicated-worker realm), two profile-backend tests
+  (persist/lock/interleave, quota/abort), and an engine
+  test over real HTTP (create + write + index query,
+  reload reads persisted data, unique violation, version
+  bump, deleteDatabase). Limits, stated: transactions on
+  one database serialize within a realm and readonly
+  transactions hold the same exclusive lock; blocked /
+  versionchange coordination is same-realm only (a
+  cross-realm upgrade makes the stale connection's next
+  transaction fail `InvalidStateError` instead of
+  delivering versionchange); index entries are derived
+  from records per query, not stored; cursor walks
+  snapshot the key list at open (values read live, deleted
+  records skipped); durability options are accepted but
+  every commit is strict; no Blob/File values yet).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

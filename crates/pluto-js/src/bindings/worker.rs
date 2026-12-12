@@ -1697,6 +1697,14 @@ fn install_worker_globals_in<'js>(
             .map_err(|e| format!("install structuredClone: {e}"))?;
         crate::bindings::dom::install_crypto(&ctx)
             .map_err(|e| format!("install crypto: {e}"))?;
+        // Record 169: IndexedDB, keyed by the creator origin,
+        // sharing the process-global backend with the page.
+        crate::bindings::indexed_db::install_indexed_db(
+            &ctx,
+            &bindings,
+            crate::bindings::indexed_db::IdbOrigin::Fixed(creator_origin.clone()),
+        )
+        .map_err(|e| format!("install indexedDB: {e}"))?;
 
         // --- JS shim: scope shape, listeners, console, atob/btoa ---
         let parsed = url::Url::parse(&script_url).ok();

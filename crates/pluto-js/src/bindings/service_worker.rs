@@ -3259,6 +3259,16 @@ fn install_sw_globals_in<'js>(
         .map_err(|e| format!("install structuredClone: {e}"))?;
     crate::bindings::dom::install_crypto(&ctx)
         .map_err(|e| format!("install crypto: {e}"))?;
+    // Record 169: IndexedDB, keyed by the script origin,
+    // sharing the process-global backend with the page.
+    crate::bindings::indexed_db::install_indexed_db(
+        &ctx,
+        &bindings,
+        crate::bindings::indexed_db::IdbOrigin::Fixed(
+            Origin::from_url(&script_url).serialize(),
+        ),
+    )
+    .map_err(|e| format!("install indexedDB: {e}"))?;
 
     // --- scope shape shim (self/location/navigator/console) ---
     let parsed = url::Url::parse(&script_url).ok();

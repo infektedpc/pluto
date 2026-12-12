@@ -70,6 +70,7 @@ pub mod eventsource;
 pub mod fetch;
 pub mod forms;
 pub mod history;
+pub mod indexed_db;
 pub mod media;
 pub mod observers;
 pub mod permissions;
@@ -446,6 +447,11 @@ pub struct BindingState {
     /// `None` falls back to `fetch_backend` (tests).
     pub sw_bypass_backend: Option<std::sync::Arc<dyn FetchBackend>>,
     /// Next page-started service worker operation id.
+    /// The IndexedDB backend override (record 169). `None`
+    /// uses the process-global backend (in-memory until the
+    /// engine attaches the profile backend); tests attach a
+    /// fresh in-memory backend for isolation.
+    pub idb_backend: Option<std::sync::Arc<dyn indexed_db::IdbBackend>>,
     pub next_sw_op_id: u64,
     /// Outstanding page-started service worker operations
     /// (register/update/unregister/cache-add): the tab loop
@@ -534,6 +540,7 @@ impl BindingState {
             sw_manager: service_worker::SwManager::global(),
             sw_tab_id: None,
             sw_bypass_backend: None,
+            idb_backend: None,
             next_sw_op_id: 1,
             sw_ops_pending: 0,
         }
@@ -1048,6 +1055,8 @@ fn install_bindings_in<'js>(
         .map_err(|e| format!("install Worker: {e}"))?;
     service_worker::install_service_worker(&ctx, bindings, sw_tx)
         .map_err(|e| format!("install serviceWorker: {e}"))?;
+    indexed_db::install_indexed_db(&ctx, bindings, indexed_db::IdbOrigin::Document)
+        .map_err(|e| format!("install indexedDB: {e}"))?;
     Ok(())
 }
 

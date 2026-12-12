@@ -140,6 +140,9 @@ pub struct TabJs {
     /// The storage backend, re-attached the same way (Stage 9
     /// Rec 4: the shell attaches its profile-backed backend).
     storage_backend: Option<std::sync::Arc<dyn StorageBackend>>,
+    /// The IndexedDB backend override (record 169), carried
+    /// across navigation like the storage backend.
+    idb_backend: Option<std::sync::Arc<dyn crate::bindings::indexed_db::IdbBackend>>,
     /// The permissions backend, re-attached the same way
     /// (Stage 9 Rec 11: the shell attaches its profile-backed
     /// backend).
@@ -261,6 +264,7 @@ impl TabJs {
             host: None,
             fetch_backend: None,
             storage_backend: None,
+            idb_backend: None,
             permissions_backend: None,
             fetch_tx,
             fetch_rx,
@@ -467,6 +471,17 @@ impl TabJs {
     pub fn set_storage_backend(&mut self, backend: std::sync::Arc<dyn StorageBackend>) {
         self.storage_backend = Some(std::sync::Arc::clone(&backend));
         self.bindings.borrow_mut().storage_backend = backend;
+    }
+
+    /// Attach an IndexedDB backend override (record 169).
+    /// Until attached, IndexedDB uses the process-global
+    /// backend (the engine's profile backend in production).
+    pub fn set_idb_backend(
+        &mut self,
+        backend: std::sync::Arc<dyn crate::bindings::indexed_db::IdbBackend>,
+    ) {
+        self.idb_backend = Some(std::sync::Arc::clone(&backend));
+        self.bindings.borrow_mut().idb_backend = Some(backend);
     }
 
     /// Attach the permissions backend (Stage 9 Rec 11: the
@@ -1115,6 +1130,10 @@ impl TabJs {
         }
         if let Some(backend) = &self.storage_backend {
             new_bindings.borrow_mut().storage_backend = std::sync::Arc::clone(backend);
+        }
+        if let Some(backend) = &self.idb_backend {
+            new_bindings.borrow_mut().idb_backend =
+                Some(std::sync::Arc::clone(backend));
         }
         if let Some(backend) = &self.permissions_backend {
             new_bindings.borrow_mut().permissions_backend = std::sync::Arc::clone(backend);
@@ -2373,73 +2392,6 @@ fn install_globals_in<'js>(
     globals
         .set("cancelIdleCallback", cancel_idle)
         .map_err(|e| format!("install cancelIdleCallback: {e}"))?;
-
-    // indexedDB — minimal stub, NOT a real IndexedDB (Record 95).
-    // The feature is deferred pending Joel's scoping decision, but
-    // a missing global makes any script that touches it die with a
-    // ReferenceError (the record-91 jQuery mechanism). This stub
-    // stops that throw and routes the failure through the spec'd
-    // async error path instead: `open()` / `deleteDatabase()`
-    // return a request object whose `onerror` fires on the next
-    // microtask with an `UnknownError`. No data is ever stored,
-    // no transaction, cursor, or object store exists, and code
-    // that requires a successful open still fails — through its
-    // own error handling, not a script-killing throw.
-    ctx.eval::<(), _>(
-        r#"
-        globalThis.indexedDB = (function () {
-          function makeRequest() {
-            var listeners = {};
-            var req = {
-              result: undefined,
-              error: null,
-              readyState: 'pending',
-              transaction: null,
-              onsuccess: null,
-              onerror: null,
-              onupgradeneeded: null,
-              addEventListener: function (type, cb) {
-                if (typeof cb !== 'function') return;
-                (listeners[type] = listeners[type] || []).push(cb);
-              },
-              removeEventListener: function (type, cb) {
-                var list = listeners[type];
-                if (!list) return;
-                var i = list.indexOf(cb);
-                if (i >= 0) list.splice(i, 1);
-              },
-            };
-            return { req: req, listeners: listeners };
-          }
-          function fail(req, listeners) {
-            var err = new Error('IndexedDB is not available in Pluto');
-            err.name = 'UnknownError';
-            req.error = err;
-            req.readyState = 'done';
-            var event = { target: req, type: 'error' };
-            if (typeof req.onerror === 'function') {
-              try { req.onerror(event); } catch (e) {}
-            }
-            var list = listeners['error'] || [];
-            for (var i = 0; i < list.length; i++) {
-              try { list[i](event); } catch (e) {}
-            }
-          }
-          function open(name, version) {
-            var pair = makeRequest();
-            queueMicrotask(function () { fail(pair.req, pair.listeners); });
-            return pair.req;
-          }
-          function deleteDatabase(name) {
-            var pair = makeRequest();
-            queueMicrotask(function () { fail(pair.req, pair.listeners); });
-            return pair.req;
-          }
-          return { open: open, deleteDatabase: deleteDatabase };
-        })();
-        "#,
-    )
-    .map_err(|e| format!("install indexedDB stub: {e}"))?;
 
     // performance.now(): ms since this realm was created.
     let state_now = Rc::clone(state);

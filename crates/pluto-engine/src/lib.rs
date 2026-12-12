@@ -50,6 +50,7 @@ pub mod frozen;
 pub mod headless;
 pub mod history;
 pub mod images;
+pub mod indexed_db;
 pub mod js_host;
 pub mod page;
 pub mod renderer;
