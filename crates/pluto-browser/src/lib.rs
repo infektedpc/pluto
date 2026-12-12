@@ -1,58 +1,26 @@
 mod address_glow;
-mod atomic;
-mod bookmarks;
-mod extensions;
-/// The browser-side network broker (Stage 13 Rec 11) — public
-/// so integration tests can drive a real broker against a
-/// no-socket renderer child.
-pub mod broker;
-/// Headless tab driver (record 126, M10 Rec 13): the public way to
-/// drive one renderer worker without the GUI shell, for the
-/// `pluto-wpt` runner.
-pub mod headless;
-/// The browser command line (Stage 21, M9 stage 6): the Unix
-/// socket listener the external `pluto` binary talks to, and the
-/// one shared execution handler the in-app terminal and the
-/// socket both run.
 mod cli;
 mod compositor;
-mod cookies;
-/// The shell's `pluto_embed::EmbedView` adapter (record 161,
-/// embed split): each tab's page view behind the host-facing
-/// boundary.
 mod embed_host;
-mod history;
-mod images;
-mod js_host;
-mod page;
-mod renderer;
-/// The per-tab renderer process (Stage 9 Rec 9): public so
-/// integration tests can spawn real `--renderer` children.
-pub mod downloads;
-/// Tab freezing (record 110): a frozen tab's state on disk.
-mod frozen;
-pub mod renderer_process;
-mod security;
+mod extensions;
 mod shell_theme;
 mod viewport;
-mod zoom;
 
-/// Test-only lock serialising the tests that mutate the
-/// process-global `HOME` env var (the permissions / storage /
-/// security persistence round-trip tests) — and the tests that
-/// build a worker tab (`renderer.rs`, `WorkerHomeGuard`): a tab
-/// reads the profile at `TabState::new` and writes it back on
-/// shutdown, so it is a HOME-mutating test even though it never
-/// touches `HOME` itself. `HOME` is process-global, so two such
-/// tests running in parallel clobber each other — each `with_home`
-/// helper holds this lock from its `set_var` until its
-/// `restore_home` restores the old value.
-/// Poisoning is tolerated: a test that panics mid-span must not
-/// take the rest of the suite down with it. The headless tab
-/// (`headless.rs`, record 126) holds the same lock for its whole
-/// lifetime — it is a HOME-mutating consumer too, and it must
-/// serialize against the tests, so the lock is unconditional.
-pub(crate) static TEST_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Record 162 (worker extraction): the engine — renderer
+// worker, network broker, profile, headless factory — lives
+// in `pluto-engine` now, with no libcosmic dependency, so a
+// host app can embed Pluto without linking this shell. The
+// shell is a pure consumer: window, tabs, address bar,
+// menus, downloads/DevTools UI. These re-exports keep the
+// shell's internal `crate::<module>` paths working and keep
+// the public paths integration tests use (`broker`,
+// `downloads`, `headless`, `renderer_process`) stable.
+pub use pluto_engine::{broker, downloads, headless, renderer_process};
+pub(crate) use pluto_engine::{
+    bookmarks, cookies, frozen, history, images, js_host, page, renderer, security, zoom,
+};
+#[cfg(test)]
+pub(crate) use pluto_engine::{HISTORY_PANEL_LIMIT, TEST_HOME_LOCK};
 
 use bookmarks::{
     Bookmark, BookmarkEntry, BookmarkStore, bookmark_favicon_file_name,
@@ -5577,10 +5545,8 @@ pub enum Panel {
     Downloads,
 }
 
-/// Most history entries the History panel shows (most recent
-/// first): the session history is unbounded in memory, but the
-/// panel is a plain list, so it caps at the newest 50.
-pub const HISTORY_PANEL_LIMIT: usize = 50;
+// (HISTORY_PANEL_LIMIT — the History panel's cap — moved to
+// pluto-engine with history persistence in record 162.)
 
 /// The shell's corner radius (UI round, 2026-11-27): squared-off
 /// controls at 4.0px — way less rounded than the theme default,
@@ -7974,6 +7940,44 @@ fn to_modifiers(m: cosmic::iced::keyboard::Modifiers) -> pluto_ipc::Modifiers {
     }
 }
 
+/// The subscription that runs the worker for one tab (Stage 11
+/// Rec 4): each tab gets its own subscription, keyed by the
+/// shell-assigned tab id, so the shell can tell the tabs'
+/// renderer events apart. Record 162: the worker itself lives
+/// in `pluto-engine` (`renderer::run_tab`); this wrapper is
+/// the shell's half — an iced stream channel bridging engine
+/// messages onto the shell's `Message` type.
+fn renderer_subscription_for_tab(tab_id: u64) -> cosmic::iced::Subscription<Message> {
+    cosmic::iced::Subscription::run_with(tab_id, |tab_id| {
+        let tab_id = *tab_id;
+        cosmic::iced::stream::channel(100, async move |mut output| {
+            use cosmic::iced::futures::SinkExt;
+            let (engine_tx, mut engine_rx) = futures_channel::mpsc::channel(100);
+            use cosmic::iced::futures::StreamExt;
+            // Join, don't spawn: dropping the subscription
+            // (tab closed) must drop the worker with it, the
+            // same lifecycle the in-shell worker had.
+            let forward = async move {
+                while let Some(event) = engine_rx.next().await {
+                    let message = match event {
+                        pluto_engine::EngineMessage::RendererReady(id, tx) => {
+                            Message::RendererReady(id, tx)
+                        }
+                        pluto_engine::EngineMessage::RendererEvent(id, event) => {
+                            Message::RendererEvent(id, event)
+                        }
+                    };
+                    if output.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            cosmic::iced::futures::future::join(renderer::run_tab(tab_id, engine_tx), forward)
+                .await;
+        })
+    })
+}
+
 impl Application for PlutoBrowser {
     type Executor = executor::Default;
     type Flags = bool;
@@ -8287,7 +8291,7 @@ impl Application for PlutoBrowser {
             // When the tab converts to a web tab the
             // subscription re-evaluates and the worker starts.
             .filter(|tab| !tab.is_settings())
-            .map(|tab| renderer::renderer_subscription_for_tab(tab.id))
+            .map(|tab| renderer_subscription_for_tab(tab.id))
             .collect();
         subscriptions.push(cosmic::iced::event::listen_with(window_visibility));
         subscriptions.push(cosmic::iced::event::listen_with(keyboard_event));
@@ -11949,8 +11953,8 @@ pub fn run() -> cosmic::iced::Result {
     // window, no wgpu device, no libcosmic — so it is dispatched
     // before any GUI setup. The child only parses, lays out, runs
     // JS, and builds display lists over the inherited IPC socket.
-    if let Some((fd, tab_id)) = renderer_process::parse_renderer_args() {
-        std::process::exit(renderer_process::run_renderer_child(fd, tab_id));
+    if let Some(code) = pluto_engine::run_renderer_child_if_requested() {
+        std::process::exit(code);
     }
     // Record 131: client-side decorations, always — Pluto draws
     // its own frame with libcosmic and the tabs live in the
@@ -15874,7 +15878,7 @@ mod tests {
     async fn record94_bridge(
         mut browser: pluto_ipc::transport::ChannelTransport,
         mut cmd_rx: pluto_ipc::CommandReceiver,
-        mut event_tx: cosmic::iced::futures::channel::mpsc::Sender<Message>,
+        mut event_tx: cosmic::iced::futures::channel::mpsc::Sender<pluto_engine::EngineMessage>,
         tab_id: u64,
         routes: std::sync::Arc<Vec<(String, String, Vec<u8>)>>,
     ) {
@@ -15948,7 +15952,7 @@ mod tests {
                             }
                         }
                     } else if event_tx
-                        .send(Message::RendererEvent(tab_id, event))
+                        .send(pluto_engine::EngineMessage::RendererEvent(tab_id, event))
                         .await
                         .is_err()
                     {
@@ -15965,7 +15969,7 @@ mod tests {
     /// failure names the exact event in the sequence.
     async fn record94_pump_until_title(
         app: &mut PlutoBrowser,
-        event_rx: &mut cosmic::iced::futures::channel::mpsc::Receiver<Message>,
+        event_rx: &mut cosmic::iced::futures::channel::mpsc::Receiver<pluto_engine::EngineMessage>,
         want: &str,
         secs: u64,
     ) -> bool {
@@ -15975,7 +15979,7 @@ mod tests {
             if app.active().title == want {
                 return true;
             }
-            let Some(msg) = tokio::time::timeout(
+            let Some(engine_msg) = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 event_rx.next(),
             )
@@ -15984,6 +15988,17 @@ mod tests {
             .flatten()
             else {
                 continue;
+            };
+            // Record 162: the worker speaks EngineMessage now;
+            // map onto the shell Message exactly as the
+            // subscription bridge does.
+            let msg = match engine_msg {
+                pluto_engine::EngineMessage::RendererReady(id, tx) => {
+                    Message::RendererReady(id, tx)
+                }
+                pluto_engine::EngineMessage::RendererEvent(id, event) => {
+                    Message::RendererEvent(id, event)
+                }
             };
             if let Message::RendererEvent(id, ref event) = msg {
                 match event {
@@ -17200,7 +17215,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.29"));
+        assert!(response.output.contains("pluto 0.10.30"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17597,7 +17612,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.29"));
+        assert!(version.output.contains("0.10.30"));
         // The IPC protocol version (Record 161 bumped it 28 ->
         // 29: `BrowserToRenderer` gains `SetViewportScroll`
         // for scrollbar drags, appended last so existing
@@ -17639,7 +17654,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.29"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.30"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

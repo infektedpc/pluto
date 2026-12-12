@@ -2400,6 +2400,41 @@ privacy controls, and extensibility.
   echoes. The viewport is a custom wgpu canvas, so iced's
   `scrollable` widget itself still cannot wrap it — this is
   Pluto's overlay, styled to match).
+  And the worker extraction (Record 162: Joel — "pull out
+  the worker first", jumping ahead of crypto.subtle. The
+  engine spawn Record 161 left shell-side is out: new crate
+  `pluto-engine` holds the renderer worker (`renderer::run_tab`
+  plus the in-process `run_worker` and the transport worker),
+  the sandboxed per-tab renderer process
+  (`renderer_process`, `--renderer` child dispatch via
+  `run_renderer_child_if_requested`), the network broker,
+  the profile (bookmarks, history, cookies, security,
+  storage, permissions, zoom, frozen tabs, downloads core),
+  page loading, the JS host, images, and the headless
+  factory (`headless::HeadlessTab`, still implementing
+  `pluto_embed::EmbedView`). Worker events are
+  `pluto_engine::EngineMessage` over a futures-channel mpsc
+  — the same channel type iced re-exported, now named
+  directly so no toolkit rides along; IPC protocol is
+  unchanged (29). `pluto-browser` is a pure consumer:
+  window, tabs, address bar, menus, downloads/DevTools UI,
+  the CLI socket, extension popups, and a thin iced
+  subscription wrapping `run_tab` and mapping
+  `EngineMessage` onto the shell `Message`. Its dependency
+  list shrank accordingly (no more pluto-css/layout/js,
+  tokio-tungstenite, libc, ring, rayon, url, http in the
+  shell). A host app now depends on `pluto-embed` +
+  `pluto-engine` + wgpu only — `cargo tree -p pluto-engine`
+  shows no `pluto-browser`, no libcosmic, no iced
+  (cosmic-text remains: font shaping, not the toolkit) —
+  and the Record 161 non-shell host proof now runs inside
+  `pluto-engine`'s own test suite, linking no shell code.
+  `pluto-wpt` likewise drives `pluto-engine` directly. One
+  host obligation: the renderer child is the host binary
+  re-executed with `--renderer <fd>`, so `main` calls
+  `run_renderer_child_if_requested` first and exits with
+  its code when present; hosts using only the in-process
+  `HeadlessTab` may skip it, at the cost of the sandbox).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

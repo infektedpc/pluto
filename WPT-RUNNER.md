@@ -8,7 +8,7 @@ enumerate tests with `wpt manifest`, then execute them by driving Pluto.
 ## What it is
 
 - **Crate:** `crates/pluto-wpt` — library (`pluto_wpt`) + binary (`pluto-wpt`).
-- **Drive path:** the public headless tab API in `crates/pluto-browser/src/headless.rs`
+- **Drive path:** the public headless tab API in `crates/pluto-engine/src/headless.rs`
   (`HeadlessTab`: spawn a renderer worker without the GUI shell, navigate,
   evaluate JS, wait for commits). Same worker the e2e tests drive.
 - **Server:** the runner's own static HTTP server (`pluto_wpt::server`),

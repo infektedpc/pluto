@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use pluto_browser::headless::{EvalOutcome, HeadlessTab};
+use pluto_engine::headless::{EvalOutcome, HeadlessTab};
 
 use crate::collector::{parse_collected, DONE_EXPR, RESULTS_EXPR};
 use crate::report::{TestResult, WptReport};

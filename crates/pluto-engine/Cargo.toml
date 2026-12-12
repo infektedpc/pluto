@@ -1,0 +1,54 @@
+[package]
+name = "pluto-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Record 162 (worker extraction): the engine spawn — renderer
+# worker, network broker, profile — with NO libcosmic/iced
+# dependency. A host app depends on pluto-embed (view surface)
+# + pluto-engine (factory) + wgpu, and never links the shell.
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+pluto-paint.workspace = true
+pluto-net.workspace = true
+pluto-html.workspace = true
+pluto-css.workspace = true
+pluto-layout.workspace = true
+pluto-ipc.workspace = true
+pluto-js.workspace = true
+pluto-media.workspace = true
+pluto-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slotmap.workspace = true
+# The WebSocket pump — tokio-tungstenite for the socket,
+# futures-util for `SinkExt` / `StreamExt`.
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+# The worker event channel: futures-channel mpsc, the same
+# channel type iced re-exported when the worker lived in the
+# shell — now named directly so no toolkit rides along.
+futures-channel = { version = "0.3", features = ["sink"] }
+# `libc` for the renderer spawn path — clearing stray fds,
+# chroot, capabilities, seccomp (renderer_process.rs).
+libc.workspace = true
+# ring::digest for the download SHA-256 (downloads.rs).
+ring = "0.17"
+# `http` types (`Uri`, `HeaderMap`) for the mixed-download
+# check (downloads.rs).
+http.workspace = true
+# The shared rayon pool decodes images on the worker.
+rayon.workspace = true
+# `url` resolves relative `@font-face` URLs against the
+# document base (page.rs / images.rs).
+url.workspace = true
+
+[dev-dependencies]
+# The image-pipeline tests encode real GIF/PNG bytes instead
+# of hand-building them; the headless embed test draws into a
+# host wgpu texture.
+image.workspace = true
+wgpu.workspace = true

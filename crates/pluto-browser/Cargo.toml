@@ -8,55 +8,32 @@ license.workspace = true
 libcosmic.workspace = true
 wgpu.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 tracing.workspace = true
 pluto-paint.workspace = true
 pluto-net.workspace = true
 pluto-html.workspace = true
-pluto-css.workspace = true
-pluto-layout.workspace = true
 pluto-ipc.workspace = true
-pluto-js.workspace = true
 pluto-media.workspace = true
 pluto-cli-core.workspace = true
 # Record 161 (embed split): the host-facing engine boundary —
 # the shell drives each tab's page view through it.
 pluto-embed.workspace = true
+# Record 162 (worker extraction): the engine. The shell is a
+# pure consumer now — window/tabs/menus over pluto-engine.
+pluto-engine.workspace = true
+# The shell's subscription bridge to the engine worker
+# (futures-channel mpsc, the engine's event channel type).
+futures-channel = { version = "0.3", features = ["sink"] }
 # Record 148 (M10 Rec 11): the native-Wasm extension host.
 pluto-ext.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 slotmap.workspace = true
-# Stage 16 Phase 3 (Rec 11): the WebSocket pump — tokio-tungstenite
-# for the socket, futures-util for `SinkExt` / `StreamExt`.
-tokio-tungstenite.workspace = true
-futures-util.workspace = true
-# Stage 9 Rec 9: `libc` for the renderer spawn path — clearing
-# stray fds, chroot, capabilities, seccomp (renderer_process.rs).
-libc.workspace = true
-# Stage 9 Rec 13: ring::digest for the download SHA-256 (computed
-# as the temp file is written). ring 0.17 is already in the lock
-# via rustls; named directly here.
-ring = "0.17"
 # Record 96: `base64` decodes the bundled Pluto icon at startup —
 # the icon rides as `assets/pluto-icon.png.b64` because the
 # snapshot push route is text-only (the binary PNG never reaches
 # GitHub). 0.22 is already in the lock via pluto-net.
 base64 = "0.22"
-# Stage 9 Rec 13: `http` types (`Uri`, `HeaderMap`) for the mixed-
-# download check, which reuses `pluto_net::mixed::is_mixed_download`.
-http.workspace = true
-# Stage 11 Rec 1: the shared rayon pool decodes images on the
-# worker (never the tab thread, never the UI thread).
-rayon.workspace = true
 # Follow-up UI work (2026-11-27): `rfd` for the bookmark dialog's
 # favicon file chooser (async dialog, driven via `Task::perform`).
 rfd.workspace = true
-# M6 Phase 3 (Rec 12): `url` resolves relative `@font-face` URLs
-# against the document base (already in the workspace lock).
-url.workspace = true
-
-[dev-dependencies]
-# Stage 11 Rec 11/12: the image-pipeline tests encode real GIF/PNG
-# bytes instead of hand-building them.
-image.workspace = true

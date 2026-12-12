@@ -35,17 +35,18 @@
 //!   libcosmic-matching style shape, for hosts that draw
 //!   their own chrome over the view.
 //!
-//! What is NOT here yet, stated plainly: spawning the engine.
-//! The renderer worker (in-process or sandboxed child), the
-//! network broker, and the profile still live in
-//! `pluto-browser`; its `headless::HeadlessTab` is today's
-//! engine factory and implements [`EmbedView`], and the
-//! libcosmic shell drives each tab through the same trait
-//! (its `embed_host::RendererView` adapter). Extracting the
-//! worker itself behind this boundary is a later record —
-//! until then a host app links `pluto-browser` for the
-//! factory but writes all of its view code against this
-//! crate, and the shell is one consumer among equals.
+//! Spawning the engine is `pluto-engine` (record 162): its
+//! `headless::HeadlessTab` is the factory and implements
+//! [`EmbedView`], its `renderer::run_tab` runs the sandboxed
+//! per-tab renderer process, and its
+//! `run_renderer_child_if_requested` is the `--renderer`
+//! child dispatch a host calls first in `main`. A host app
+//! depends on this crate + `pluto-engine` + wgpu — no
+//! `pluto-browser`, no libcosmic/iced in the graph. The
+//! libcosmic shell is one consumer among equals: it drives
+//! each tab through the same trait (its
+//! `embed_host::RendererView` adapter) and wraps
+//! `pluto-engine`'s worker in an iced subscription.
 
 pub mod compositor;
 pub mod scrollbar;
@@ -101,8 +102,9 @@ pub struct NavigateOptions {
 }
 
 /// The host-facing control surface for one embedded page
-/// view. Implementations: the shell's per-tab adapter and
-/// the headless engine factory, both in `pluto-browser`.
+/// view. Implementations: the shell's per-tab adapter (in
+/// `pluto-browser`) and the headless engine factory (in
+/// `pluto-engine`).
 /// Every method is fire-and-forget — results arrive as
 /// [`EmbedEvent`]s — so a host's UI thread never blocks on
 /// the engine.
