@@ -223,8 +223,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2072 tests, all passing** (12 ignored), as of
-record 167. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2077 tests, all passing** (12 ignored), as of
+record 168. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

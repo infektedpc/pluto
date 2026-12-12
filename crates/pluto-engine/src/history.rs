@@ -33,6 +33,8 @@
 //! the worker seeds its `visited_urls` set from the loaded
 //! history in `TabState::new` (see `renderer.rs`).
 
+use std::path::{Path, PathBuf};
+
 use crate::HISTORY_PANEL_LIMIT;
 use crate::js_host::storage::{JsonValue, json_escape, parse_json, write_file_atomic};
 use crate::security::profile_dir;
@@ -104,12 +106,18 @@ pub fn history_from_json(text: &str) -> Vec<HistoryRecord> {
 }
 
 /// Load the persisted history. Missing or corrupt files fall
-/// back to an empty history (logged, not fatal).
+/// back to an empty history (logged, not fatal). Read-only
+/// callers (CLI list, `:visited` seeding) use this; writers go
+/// through [`HistoryStore`] so saves merge (record 168).
 pub fn load_history() -> Vec<HistoryRecord> {
     let Some(dir) = profile_dir() else {
         eprintln!("[pluto] no HOME: history persistence disabled");
         return Vec::new();
     };
+    load_history_from(&dir)
+}
+
+fn load_history_from(dir: &Path) -> Vec<HistoryRecord> {
     match std::fs::read_to_string(dir.join(HISTORY_FILE)) {
         Ok(text) => history_from_json(&text),
         Err(_) => {
@@ -119,15 +127,174 @@ pub fn load_history() -> Vec<HistoryRecord> {
     }
 }
 
-/// Save the history to the profile (newest
-/// [`HISTORY_PANEL_LIMIT`] entries — see [`history_to_json`]).
-/// Failures are logged, never fatal.
-pub fn save_history(history: &[HistoryRecord]) {
-    let Some(dir) = profile_dir() else {
-        return;
-    };
-    if let Err(e) = write_file_atomic(&dir, HISTORY_FILE, &history_to_json(history)) {
-        eprintln!("[pluto] could not save history: {e}");
+/// One pending history mutation, replayed over the file
+/// currently on disk at save time (record 168).
+#[derive(Debug, Clone)]
+enum HistoryOp {
+    Append(HistoryRecord),
+    SetTitle { url: String, title: Option<String> },
+    Replace { old_url: String, new_url: String },
+}
+
+impl HistoryOp {
+    fn apply(&self, records: &mut Vec<HistoryRecord>) {
+        match self {
+            HistoryOp::Append(record) => records.push(record.clone()),
+            HistoryOp::SetTitle { url, title } => {
+                match records.iter_mut().rev().find(|r| &r.url == url) {
+                    Some(record) => record.title = title.clone(),
+                    None => records.push(HistoryRecord {
+                        url: url.clone(),
+                        title: title.clone(),
+                    }),
+                }
+            }
+            HistoryOp::Replace { old_url, new_url } => {
+                match records.iter_mut().rev().find(|r| &r.url == old_url) {
+                    Some(record) => {
+                        record.url = new_url.clone();
+                        record.title = None;
+                    }
+                    None => records.push(HistoryRecord {
+                        url: new_url.clone(),
+                        title: None,
+                    }),
+                }
+            }
+        }
+    }
+}
+
+/// The profile-backed history store (record 168, the
+/// record-167 pattern): an append-merge visit log bound to
+/// the profile dir it loaded from.
+///
+/// Before this, the shell saved the *active tab's session
+/// list* whole on every navigation/title — switching tabs and
+/// navigating overwrote `history.json` with that tab's list,
+/// erasing everything the other tab (or another window) had
+/// visited, and the write went to whatever `HOME` resolved
+/// to at save time. Now the shell records visits/titles/
+/// replaces as ops; a save with no pending ops writes
+/// nothing, and a save with ops replays only those ops over
+/// the file currently on disk (newest
+/// [`HISTORY_PANEL_LIMIT`] kept), so interleaved writers
+/// merge. The merged log becomes this store's records.
+#[derive(Debug, Default)]
+pub struct HistoryStore {
+    records: Vec<HistoryRecord>,
+    profile_dir: Option<PathBuf>,
+    pending: Vec<HistoryOp>,
+}
+
+impl HistoryStore {
+    /// Load the persisted history, bound to its profile dir.
+    pub fn load() -> Self {
+        let Some(dir) = profile_dir() else {
+            eprintln!("[pluto] no HOME: history persistence disabled");
+            return Self::default();
+        };
+        Self {
+            records: load_history_from(&dir),
+            profile_dir: Some(dir),
+            pending: Vec::new(),
+        }
+    }
+
+    /// The visit log as this store knows it (newest last).
+    pub fn records(&self) -> &[HistoryRecord] {
+        &self.records
+    }
+
+    /// Record a committed visit and persist it.
+    pub fn record_visit(&mut self, url: &str) {
+        let record = HistoryRecord {
+            url: url.to_string(),
+            title: None,
+        };
+        self.records.push(record.clone());
+        self.pending.push(HistoryOp::Append(record));
+        self.save();
+    }
+
+    /// Record the title of the newest visit to `url` and
+    /// persist it. An unchanged title writes nothing.
+    pub fn record_title(&mut self, url: &str, title: Option<String>) {
+        let current = self
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.url == url)
+            .map(|r| r.title.clone());
+        if current == Some(title.clone()) {
+            return;
+        }
+        let op = HistoryOp::SetTitle {
+            url: url.to_string(),
+            title,
+        };
+        op.apply(&mut self.records);
+        self.pending.push(op);
+        self.save();
+    }
+
+    /// Record a `location.replace()` / `replaceState`: the
+    /// newest visit to `old_url` becomes `new_url`.
+    pub fn record_replace(&mut self, old_url: &str, new_url: &str) {
+        let op = HistoryOp::Replace {
+            old_url: old_url.to_string(),
+            new_url: new_url.to_string(),
+        };
+        op.apply(&mut self.records);
+        self.pending.push(op);
+        self.save();
+    }
+
+    /// Persist pending ops, merged over the current file. A
+    /// store with no pending ops writes nothing. Failures are
+    /// logged, never fatal, and keep the ops pending so a
+    /// later save retries. A missing or corrupt file falls
+    /// back to writing the in-memory log whole.
+    pub fn save(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let dir = match &self.profile_dir {
+            Some(dir) => dir.clone(),
+            None => match profile_dir() {
+                Some(dir) => {
+                    self.profile_dir = Some(dir.clone());
+                    dir
+                }
+                None => return,
+            },
+        };
+        // When the file is sound, `merged` starts as the disk
+        // log and only our ops replay over it. When it is not,
+        // `merged` is the in-memory log, which already includes
+        // our ops (applied when recorded) — replaying would
+        // double-append.
+        let (mut merged, file_sound) =
+            match std::fs::read_to_string(dir.join(HISTORY_FILE)) {
+                Ok(text) if parse_json(&text).is_ok() => {
+                    (history_from_json(&text), true)
+                }
+                _ => (self.records.clone(), false),
+            };
+        if file_sound {
+            for op in &self.pending {
+                op.apply(&mut merged);
+            }
+        }
+        if merged.len() > HISTORY_PANEL_LIMIT {
+            merged.drain(..merged.len() - HISTORY_PANEL_LIMIT);
+        }
+        if let Err(e) = write_file_atomic(&dir, HISTORY_FILE, &history_to_json(&merged)) {
+            eprintln!("[pluto] could not save history: {e}");
+            return;
+        }
+        self.records = merged;
+        self.pending.clear();
     }
 }
 
@@ -220,15 +387,15 @@ mod tests {
                 title: None,
             },
         ];
-        save_history(&history);
+        let mut store = HistoryStore::load();
+        for record in &history {
+            store.record_visit(&record.url);
+            if let Some(title) = &record.title {
+                store.record_title(&record.url, Some(title.clone()));
+            }
+        }
         let loaded = load_history();
         assert_eq!(loaded, history, "entries survive in order");
-        // A later save overwrites: removing an entry persists.
-        save_history(&history[..2]);
-        let loaded2 = load_history();
-        assert_eq!(loaded2.len(), 2);
-        assert_eq!(loaded2[1].url, "https://quoted.example/a?b=\"c\"");
-        assert_eq!(loaded2[1].title.as_deref(), Some("Quoted \"Page\""));
         let _ = std::fs::remove_dir_all(&home);
         restore_home(old);
     }
@@ -299,14 +466,16 @@ mod tests {
         let history: Vec<HistoryRecord> = (0..60)
             .map(|i| HistoryRecord { url: format!("https://example.com/{i}"), title: None })
             .collect();
-        save_history(&history);
+        let mut store = HistoryStore::load();
+        for record in &history {
+            store.record_visit(&record.url);
+        }
         let loaded = load_history();
         assert_eq!(loaded.len(), HISTORY_PANEL_LIMIT);
         assert_eq!(loaded[0].url, "https://example.com/10");
         assert_eq!(loaded[HISTORY_PANEL_LIMIT - 1].url, "https://example.com/59");
-        // The in-memory list stays uncapped — only the
-        // persisted copy is trimmed.
-        assert_eq!(history.len(), 60);
+        // The store's log is trimmed to the persisted cap too.
+        assert_eq!(store.records().len(), HISTORY_PANEL_LIMIT);
         let _ = std::fs::remove_dir_all(&home);
         restore_home(old);
     }
@@ -361,5 +530,35 @@ mod tests {
         // Whitespace-only is not empty — it matches nothing
         // (no URL or title contains a space here).
         assert!(search_history(&history, " ").is_empty());
+    }
+    /// Record 168 — two stores over one profile (two windows,
+    /// or the old active-tab session lists): interleaved visits
+    /// merge instead of the later save erasing the earlier, a
+    /// clean store writes nothing, and titles land on the
+    /// merged log. Pre-fix, each save wrote its whole list.
+    #[test]
+    fn interleaved_history_stores_merge_on_save() {
+        let home = temp_home("merge-168");
+        let old = with_home(&home);
+        let mut a = HistoryStore::load();
+        let mut b = HistoryStore::load();
+        a.record_visit("https://a.example/");
+        // b loaded before a's visit; its save must not erase it.
+        b.record_visit("https://b.example/");
+        b.record_title("https://b.example/", Some("Bee".to_string()));
+        let loaded = load_history();
+        assert_eq!(
+            loaded.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(),
+            vec!["https://a.example/", "https://b.example/"],
+            "both visits survive interleaved saves"
+        );
+        assert_eq!(loaded[1].title.as_deref(), Some("Bee"));
+        // Clean store writes nothing.
+        let mut c = HistoryStore::load();
+        c.record_visit("https://c.example/");
+        b.save();
+        assert_eq!(load_history().len(), 3, "clean save writes nothing");
+        let _ = std::fs::remove_dir_all(&home);
+        restore_home(old);
     }
 }

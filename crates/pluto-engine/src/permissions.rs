@@ -32,6 +32,7 @@
 //! attaches it is the follow-up hunk documented there.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -64,7 +65,7 @@ fn from_secs(secs: u64) -> SystemTime {
 }
 
 /// One recorded grant.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PermissionEntry {
     state: PermissionState,
     granted_at: Option<SystemTime>,
@@ -122,6 +123,14 @@ impl PermissionEntry {
 #[derive(Debug, Default)]
 pub struct PermissionStore {
     entries: HashMap<(String, PermissionName, bool), PermissionEntry>,
+    /// The profile dir this store loaded from (record 168);
+    /// saves write there, never to whatever `HOME` resolves
+    /// to at save time. `None` until first save binds it.
+    profile_dir: Option<PathBuf>,
+    /// Entries as loaded / last saved (record 168): a save
+    /// replays only the delta against this baseline over the
+    /// file currently on disk.
+    baseline: HashMap<(String, PermissionName, bool), PermissionEntry>,
 }
 
 impl PermissionStore {
@@ -291,18 +300,20 @@ impl PermissionStore {
                 .entries
                 .insert((origin.to_string(), name, sysex), entry);
         }
+        store.baseline = store.entries.clone();
         store
     }
 }
 
 /// Load the persisted permission store. Missing or corrupt files
-/// fall back to an empty store (logged, not fatal).
+/// fall back to an empty store (logged, not fatal). The store
+/// is bound to the profile dir it loaded from (record 168).
 pub fn load_permissions() -> PermissionStore {
     let Some(dir) = profile_dir() else {
         eprintln!("[pluto] no HOME: permissions persistence disabled");
         return PermissionStore::new();
     };
-    match std::fs::read_to_string(dir.join(PERMISSIONS_FILE)) {
+    let mut store = match std::fs::read_to_string(dir.join(PERMISSIONS_FILE)) {
         Ok(text) => PermissionStore::from_json(&text),
         Err(_) => {
             eprintln!(
@@ -311,18 +322,60 @@ pub fn load_permissions() -> PermissionStore {
             );
             PermissionStore::new()
         }
-    }
+    };
+    store.profile_dir = Some(dir);
+    store
 }
 
-/// Save the permission store to the profile. Failures are
-/// logged, never fatal.
-pub fn save_permissions(store: &PermissionStore) {
-    let Some(dir) = profile_dir() else {
+/// Save the permission store to its profile (record 168, the
+/// record-167 pattern). Failures are logged, never fatal, and
+/// leave the baseline untouched so a later save retries.
+///
+/// Every tab loads its own snapshot and `note_visit` saves on
+/// every navigation, so the old unconditional whole-snapshot
+/// write let any tab erase grants another tab had just saved.
+/// Now: a store unchanged since load/last save writes
+/// nothing; the write goes to the profile dir the store
+/// loaded from; and a changed store replays only its own
+/// per-key delta (set/prune) over the file currently on
+/// disk, so interleaved saves merge and pruned grants are
+/// not resurrected. The merged result becomes this store's
+/// entries. A missing or corrupt file falls back to writing
+/// the in-memory entries whole.
+pub fn save_permissions(store: &mut PermissionStore) {
+    if store.entries == store.baseline {
         return;
-    };
-    if let Err(e) = write_file_atomic(&dir, PERMISSIONS_FILE, &store.to_json()) {
-        eprintln!("[pluto] could not save permissions: {e}");
     }
+    let dir = match &store.profile_dir {
+        Some(dir) => dir.clone(),
+        None => match profile_dir() {
+            Some(dir) => {
+                store.profile_dir = Some(dir.clone());
+                dir
+            }
+            None => return,
+        },
+    };
+    let mut merged = match std::fs::read_to_string(dir.join(PERMISSIONS_FILE)) {
+        Ok(text) if parse_json(&text).is_ok() => PermissionStore::from_json(&text),
+        _ => PermissionStore::new(),
+    };
+    for key in store.baseline.keys() {
+        if !store.entries.contains_key(key) {
+            merged.entries.remove(key);
+        }
+    }
+    for (key, entry) in &store.entries {
+        if store.baseline.get(key) != Some(entry) {
+            merged.entries.insert(key.clone(), *entry);
+        }
+    }
+    if let Err(e) = write_file_atomic(&dir, PERMISSIONS_FILE, &merged.to_json()) {
+        eprintln!("[pluto] could not save permissions: {e}");
+        return;
+    }
+    store.entries = merged.entries;
+    store.baseline = store.entries.clone();
 }
 
 // ------------------------------------------------------------------ backend
@@ -350,7 +403,7 @@ impl PlutoPermissionsBackend {
 
     /// Persist the shared store to the profile now.
     pub fn save(&self) {
-        save_permissions(&self.store.lock().unwrap());
+        save_permissions(&mut self.store.lock().unwrap());
     }
 }
 
@@ -622,7 +675,7 @@ mod tests {
                 false,
                 PermissionState::Denied,
             );
-            save_permissions(&store);
+            save_permissions(&mut store);
         }
         let loaded = load_permissions();
         assert_eq!(
@@ -663,6 +716,11 @@ mod tests {
 
     #[test]
     fn backend_trait_delegates_to_store() {
+        // Bound to a temp profile (record 168): the backend's
+        // save used to resolve the real `HOME` and write this
+        // test's grant into the developer's profile.
+        let home = temp_home("backend");
+        let old = with_home(&home);
         // The `PermissionsBackend` impl the bindings call: query
         // reports, `grant_persistent_storage` grants, and an
         // opaque origin stays prompt.
@@ -685,5 +743,51 @@ mod tests {
             backend.query(&opaque, PermissionName::Geolocation, false),
             PermissionState::Prompt
         );
+        let _ = std::fs::remove_dir_all(&home);
+        restore_home(old);
+    }
+
+    /// Record 168 — every tab loads its own snapshot and
+    /// `note_visit` saves per navigation: a stale tab's save
+    /// must merge, not erase another tab's grant, and a clean
+    /// store writes nothing. Pre-fix the stale whole-snapshot
+    /// write clobbered the newer grant.
+    #[test]
+    fn interleaved_permission_stores_merge_on_save() {
+        let home = temp_home("merge-168");
+        let old = with_home(&home);
+        let a_origin = Origin::from_url("https://a.example/");
+        let b_origin = Origin::from_url("https://b.example/");
+        let mut a = load_permissions();
+        let mut b = load_permissions();
+        a.set_state(&a_origin, PermissionName::Camera, false, PermissionState::Granted);
+        save_permissions(&mut a);
+        // b is stale; its visit-note save is the clobber shape.
+        b.set_state(&b_origin, PermissionName::Microphone, false, PermissionState::Denied);
+        save_permissions(&mut b);
+        let loaded = load_permissions();
+        assert_eq!(
+            loaded.query(&a_origin, PermissionName::Camera, false),
+            PermissionState::Granted,
+            "a's grant survives b's stale save"
+        );
+        assert_eq!(
+            loaded.query(&b_origin, PermissionName::Microphone, false),
+            PermissionState::Denied
+        );
+        // Clean store writes nothing.
+        let mut c = load_permissions();
+        let c_origin = Origin::from_url("https://c.example/");
+        c.set_state(&c_origin, PermissionName::Geolocation, false, PermissionState::Granted);
+        save_permissions(&mut c);
+        save_permissions(&mut b);
+        let loaded = load_permissions();
+        assert_eq!(
+            loaded.query(&c_origin, PermissionName::Geolocation, false),
+            PermissionState::Granted,
+            "clean save writes nothing"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        restore_home(old);
     }
 }

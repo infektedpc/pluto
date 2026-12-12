@@ -27,7 +27,7 @@ use bookmarks::{
     delete_bookmark_favicon, load_bookmark_favicon, load_bookmarks, save_bookmark_favicon,
     save_bookmarks,
 };
-use history::{HistoryRecord, load_history, save_history};
+use history::{HistoryRecord, HistoryStore};
 use crate::js_host::storage::{JsonValue, json_escape, parse_json, write_file_atomic};
 use crate::security::profile_dir;
 use compositor::Compositor;
@@ -1078,6 +1078,12 @@ pub struct PlutoBrowser {
     /// star, shown on the bookmarks bar and in the add/edit
     /// dialog.
     bookmarks: BookmarkStore,
+    /// The persisted visit log (record 168): append-merge
+    /// store bound to the profile, fed by active-tab commits,
+    /// titles, and push/replaceState. Replaces saving the
+    /// active tab's session list whole, which erased other
+    /// tabs'/windows' visits.
+    history_store: HistoryStore,
     /// The persisted per-origin page zoom (record 141, M10 Rec
     /// 7): loaded once at startup, saved whenever a zoom
     /// changes. The tab owns its current factor; this is the
@@ -4078,7 +4084,7 @@ impl PlutoBrowser {
         if self.bookmarks.remove(url) {
             delete_bookmark_favicon(url);
             self.bookmark_favicons.remove(url);
-            save_bookmarks(&self.bookmarks);
+            save_bookmarks(&mut self.bookmarks);
         }
     }
 
@@ -4096,7 +4102,7 @@ impl PlutoBrowser {
             if self.open_folder.as_deref() == Some(id) {
                 self.open_folder = None;
             }
-            save_bookmarks(&self.bookmarks);
+            save_bookmarks(&mut self.bookmarks);
         }
     }
 
@@ -8067,7 +8073,8 @@ impl Application for PlutoBrowser {
         crate::security::load_into(&broker_loader);
         crate::cookies::load_into(&broker_loader);
         let broker = Arc::new(crate::broker::NetworkBroker::new(broker_loader));
-        let history = load_history();
+        let history_store = HistoryStore::load();
+        let history = history_store.records().to_vec();
         let history_index = history.len().saturating_sub(1);
         // Follow-up UI work (2026-11-27): decode each stored
         // custom favicon once, at startup. A file that no longer
@@ -8132,6 +8139,7 @@ impl Application for PlutoBrowser {
             // after.
             dark_theme: theme_pref_is_dark(prefs.theme),
             bookmarks,
+            history_store,
             // Record 141 (M10 Rec 7): the persisted per-origin
             // zoom, loaded once at startup.
             zoom_store: zoom::ZoomStore::load(),
@@ -8794,6 +8802,13 @@ impl Application for PlutoBrowser {
                         // A replace or push changes the length, so the
                         // worker is re-synced after either.
                         let mut history_changed = false;
+                        let replaced_url = if replace {
+                            tab.history
+                                .get(tab.history_index)
+                                .map(|entry| entry.url.clone())
+                        } else {
+                            None
+                        };
                         if tab.history_nav {
                             tab.history_nav = false;
                         } else if replace {
@@ -8818,15 +8833,20 @@ impl Application for PlutoBrowser {
                             history_changed = true;
                         }
                         if history_changed {
-                            // Stage 10 Rec 8: persist on every push
-                            // of the ACTIVE tab only (the profile
-                            // pattern: save on every mutation, like
-                            // bookmarks) — a background tab's history
-                            // does not overwrite the file.
-                            if is_active {
-                                save_history(&history_records(&tab.history));
-                            }
+                            // Record 168: record the visit/replace
+                            // in the append-merge history store
+                            // (active tab only, as before — a
+                            // background tab's session history is
+                            // not the visit log).
                             let tab_id = tab.id;
+                            if is_active {
+                                match &replaced_url {
+                                    Some(old) => {
+                                        self.history_store.record_replace(old, &url)
+                                    }
+                                    None => self.history_store.record_visit(&url),
+                                }
+                            }
                             self.send_history_sync(tab_id);
                         }
                         // Record 141 (M10 Rec 7): a commit is a
@@ -9202,7 +9222,23 @@ impl Application for PlutoBrowser {
                             };
                         }
                         if is_active {
-                            save_history(&history_records(&tab.history));
+                            // Record 168: title lands on the
+                            // visit log's newest entry for the
+                            // URL; an unchanged title writes
+                            // nothing.
+                            let entry_url = tab
+                                .history
+                                .get(tab.history_index)
+                                .filter(|entry| entry.url == tab.active_url)
+                                .map(|entry| entry.url.clone());
+                            if let Some(entry_url) = entry_url {
+                                let stored = if tab.title.is_empty() {
+                                    None
+                                } else {
+                                    Some(tab.title.clone())
+                                };
+                                self.history_store.record_title(&entry_url, stored);
+                            }
                             self.sync_window_title();
                         }
                     }
@@ -9745,15 +9781,10 @@ impl Application for PlutoBrowser {
                             tab.history_index = tab.history.len() - 1;
                             tab.active_url = url.clone();
                             tab.url_input = address_display(&url).to_string(); // Record 161: about:blank shows empty.
-                            let persist = if is_active {
-                                Some(history_records(&tab.history))
-                            } else {
-                                None
-                            };
-                            (tab.id, persist)
+                            (tab.id, is_active)
                         };
-                        if let Some(records) = persist {
-                            save_history(&records);
+                        if persist {
+                            self.history_store.record_visit(&url);
                         }
                         if is_active {
                             self.sync_window_title();
@@ -9767,6 +9798,10 @@ impl Application for PlutoBrowser {
                         // (a replace before the first commit) pushes.
                         let (tab_id, persist) = {
                             let tab = &mut self.tabs[tab_index];
+                            let old_url = tab
+                                .history
+                                .get(tab.history_index)
+                                .map(|entry| entry.url.clone());
                             if let Some(entry) = tab.history.get_mut(tab.history_index) {
                                 entry.url = url.clone();
                                 entry.state_json = state_json;
@@ -9784,15 +9819,10 @@ impl Application for PlutoBrowser {
                             }
                             tab.active_url = url.clone();
                             tab.url_input = address_display(&url).to_string(); // Record 161: about:blank shows empty.
-                            let persist = if is_active {
-                                Some(history_records(&tab.history))
-                            } else {
-                                None
-                            };
-                            (tab.id, persist)
+                            (tab.id, if is_active { old_url } else { None })
                         };
-                        if let Some(records) = persist {
-                            save_history(&records);
+                        if let Some(old_url) = persist {
+                            self.history_store.record_replace(&old_url, &url);
                         }
                         if is_active {
                             self.sync_window_title();
@@ -10652,7 +10682,7 @@ impl Application for PlutoBrowser {
                     self.bookmarks
                         .add_full(&target, &title, favicon, tags, keyword);
                 }
-                save_bookmarks(&self.bookmarks);
+                save_bookmarks(&mut self.bookmarks);
             }
             Message::BookmarkDialogCancel => {
                 self.bookmark_dialog = None;
@@ -10954,7 +10984,7 @@ impl Application for PlutoBrowser {
                 if !url.is_empty() {
                     let title = self.active().title.clone();
                     if self.bookmarks.add(&url, &title) {
-                        save_bookmarks(&self.bookmarks);
+                        save_bookmarks(&mut self.bookmarks);
                     }
                 }
             }
@@ -10970,7 +11000,7 @@ impl Application for PlutoBrowser {
                 if !url.is_empty() {
                     let title = self.active().title.clone();
                     if self.bookmarks.add_to_folder(&folder_id, &url, &title) {
-                        save_bookmarks(&self.bookmarks);
+                        save_bookmarks(&mut self.bookmarks);
                     }
                 }
             }
@@ -11021,7 +11051,7 @@ impl Application for PlutoBrowser {
             Message::FolderDialogSave => {
                 if let Some(dialog) = self.folder_dialog.take() {
                     self.bookmarks.add_folder(&dialog.name);
-                    save_bookmarks(&self.bookmarks);
+                    save_bookmarks(&mut self.bookmarks);
                 }
             }
             Message::FolderDialogCancel => {
@@ -17215,7 +17245,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.34"));
+        assert!(response.output.contains("pluto 0.10.35"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17612,7 +17642,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.34"));
+        assert!(version.output.contains("0.10.35"));
         // The IPC protocol version (Record 161 bumped it 28 ->
         // 29: `BrowserToRenderer` gains `SetViewportScroll`
         // for scrollbar drags, appended last so existing
@@ -17654,7 +17684,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.34"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.35"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

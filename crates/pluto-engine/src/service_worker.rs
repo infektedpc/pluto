@@ -10,19 +10,23 @@
 //!   [`pluto_js::bindings::service_worker::CACHE_QUOTA_BYTES`]
 //!   total body bytes per origin.
 //!
-//! One process-wide shared store (like the shared
+//! One shared store per profile dir (like the shared
 //! `localStorage` store): in-process tabs share it, a broker
 //! renderer child has its own process and reads/writes the
-//! same files (last-writer-wins across processes — the same
-//! posture as `local-storage.json` today). Every mutation
-//! saves atomically (temp + rename + fsync via
-//! [`crate::atomic`]). A missing/corrupt file loads as empty,
-//! logged, never fatal. When the profile directory changes
-//! (tests swapping `HOME`), the store reloads from the new
-//! directory instead of carrying the old profile across.
+//! same files. Record 168 (the record-167 pattern): the
+//! store is bound to the profile dir it loaded from — saves
+//! never resolve `HOME` at save time — a save with no changes
+//! since load/last save writes nothing, and a changed save
+//! replays only its own delta (registration upserts/removals
+//! by scope; cache/entry upserts/removals by origin/cache/
+//! URL) over the file currently on disk, so interleaved
+//! writers merge instead of clobbering and unregistrations/
+//! cache deletions are not resurrected. Every write is
+//! atomic (temp + rename + fsync via [`crate::atomic`]). A
+//! missing/corrupt file loads as empty, logged, never fatal.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
@@ -34,19 +38,43 @@ use pluto_js::bindings::service_worker::{
 const REGISTRATIONS_FILE: &str = "service-workers.json";
 const CACHES_FILE: &str = "cache-storage.json";
 
+type Caches = HashMap<String, Vec<(String, Vec<CachedResponseData>)>>;
+
 #[derive(Default)]
 struct ProfileStore {
-    /// The directory this store was loaded from; a change
-    /// triggers a reload (see module docs).
+    /// The directory this store loaded from (record 168):
+    /// saves write here regardless of later `HOME` changes.
     loaded_dir: Option<PathBuf>,
     registrations: Vec<PersistedRegistration>,
+    /// The registration list the manager last handed us (or
+    /// the loaded list): the delta against this baseline is
+    /// what a save replays over disk. Deliberately NOT the
+    /// merged result — the manager's next list is built from
+    /// its own snapshot, so baselining on merged would read
+    /// another writer's registration as our removal.
+    baseline_registrations: Vec<PersistedRegistration>,
     /// origin → caches in creation order.
-    caches: HashMap<String, Vec<(String, Vec<CachedResponseData>)>>,
+    caches: Caches,
+    /// Caches as loaded / last saved: delta baseline, as with
+    /// registrations. Here the merged result DOES become the
+    /// baseline, because this store owns the cache state.
+    baseline_caches: Caches,
 }
 
-fn shared_store() -> Arc<Mutex<ProfileStore>> {
-    static STORE: OnceLock<Arc<Mutex<ProfileStore>>> = OnceLock::new();
-    Arc::clone(STORE.get_or_init(|| Arc::new(Mutex::new(ProfileStore::default()))))
+/// Shared store per profile dir, so tests under distinct temp
+/// HOMEs get distinct stores and production tabs share one.
+fn shared_store(dir: Option<PathBuf>) -> Arc<Mutex<ProfileStore>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<ProfileStore>>>>> =
+        OnceLock::new();
+    let Some(dir) = dir else {
+        return Arc::new(Mutex::new(ProfileStore::default()));
+    };
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut registry = registry.lock().unwrap();
+    registry
+        .entry(dir.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(load_store(Some(dir)))))
+        .clone()
 }
 
 /// The profile-backed [`SwBackend`] (process-shared store).
@@ -57,74 +85,148 @@ pub struct ProfileSwBackend {
 impl ProfileSwBackend {
     pub fn new() -> Self {
         Self {
-            store: shared_store(),
+            store: shared_store(crate::security::profile_dir()),
         }
     }
 
-    /// Run `f` against the store, reloading first when the
-    /// profile directory changed since the last load.
+    /// Run `f` against the bound store.
     fn with_store<T>(&self, f: impl FnOnce(&mut ProfileStore) -> T) -> T {
-        let mut store = self.store.lock().unwrap();
-        let dir = crate::security::profile_dir();
-        if store.loaded_dir != dir {
-            *store = load_store(dir.clone());
-            store.loaded_dir = dir;
-        }
-        f(&mut store)
+        f(&mut self.store.lock().unwrap())
     }
 
-    fn save_registrations_locked(store: &ProfileStore) {
-        let Some(dir) = &store.loaded_dir else {
+    /// Persist caches, merging this store's delta over the
+    /// file currently on disk (record 168). Clean writes
+    /// nothing; failure keeps the baseline so the next
+    /// mutation retries the delta.
+    fn save_caches_locked(store: &mut ProfileStore) {
+        if store.caches == store.baseline_caches {
             return;
-        };
-        let json: Vec<serde_json::Value> = store
-            .registrations
-            .iter()
-            .map(|reg| {
-                serde_json::json!({
-                    "scope": reg.scope,
-                    "script_url": reg.script_url,
-                    "active_source": reg.active_source,
-                    "waiting_source": reg.waiting_source,
-                })
-            })
-            .collect();
-        let text = serde_json::Value::Array(json).to_string();
-        if let Err(e) = crate::atomic::write_file_atomic(dir, REGISTRATIONS_FILE, &text) {
-            eprintln!("[pluto] service worker registrations save failed: {e}");
         }
-    }
-
-    fn save_caches_locked(store: &ProfileStore) {
-        let Some(dir) = &store.loaded_dir else {
+        let Some(dir) = store.loaded_dir.clone() else {
+            store.baseline_caches = store.caches.clone();
             return;
         };
-        let mut root = serde_json::Map::new();
-        for (origin, caches) in &store.caches {
-            let mut origin_map = serde_json::Map::new();
-            for (name, entries) in caches {
-                let entries_json: Vec<serde_json::Value> = entries
-                    .iter()
-                    .map(|entry| {
-                        serde_json::json!({
-                            "url": entry.url,
-                            "status": entry.status,
-                            "status_text": entry.status_text,
-                            "headers": entry.headers,
-                            "body_b64": base64::engine::general_purpose::STANDARD
-                                .encode(&entry.body),
-                        })
-                    })
-                    .collect();
-                origin_map.insert(name.clone(), serde_json::Value::Array(entries_json));
+        let mut merged = load_caches_from(&dir);
+        // Removals: origins/caches/entries in baseline but not
+        // in current.
+        for (origin, caches) in &store.baseline_caches {
+            match store.caches.get(origin) {
+                None => {
+                    merged.remove(origin);
+                }
+                Some(current_caches) => {
+                    if let Some(merged_caches) = merged.get_mut(origin) {
+                        for (name, entries) in caches {
+                            match current_caches.iter().find(|(n, _)| n == name) {
+                                None => merged_caches.retain(|(n, _)| n != name),
+                                Some((_, current_entries)) => {
+                                    if let Some((_, merged_entries)) = merged_caches
+                                        .iter_mut()
+                                        .find(|(n, _)| n == name)
+                                    {
+                                        merged_entries.retain(|e| {
+                                            current_entries
+                                                .iter()
+                                                .any(|c| c.url == e.url)
+                                                || !entries.iter().any(|b| b.url == e.url)
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            root.insert(origin.clone(), serde_json::Value::Object(origin_map));
         }
-        let text = serde_json::Value::Object(root).to_string();
-        if let Err(e) = crate::atomic::write_file_atomic(dir, CACHES_FILE, &text) {
+        // Upserts: caches/entries added or changed vs baseline.
+        for (origin, caches) in &store.caches {
+            let merged_caches = merged.entry(origin.clone()).or_default();
+            for (name, entries) in caches {
+                let baseline_entries = store
+                    .baseline_caches
+                    .get(origin)
+                    .and_then(|c| c.iter().find(|(n, _)| n == name))
+                    .map(|(_, e)| e);
+                // Only touch merged for a cache we actually
+                // changed/created — ensuring an unchanged cache
+                // would resurrect one the other writer deleted.
+                let cache_changed = baseline_entries.is_none()
+                    || entries.iter().any(|entry| {
+                        !baseline_entries
+                            .is_some_and(|b| b.iter().any(|old| old == entry))
+                    });
+                if !cache_changed {
+                    continue;
+                }
+                if !merged_caches.iter().any(|(n, _)| n == name) {
+                    merged_caches.push((name.clone(), Vec::new()));
+                }
+                for entry in entries {
+                    let unchanged = baseline_entries
+                        .is_some_and(|b| b.iter().any(|old| old == entry));
+                    if unchanged {
+                        continue;
+                    }
+                    let merged_entries = &mut merged_caches
+                        .iter_mut()
+                        .find(|(n, _)| n == name)
+                        .expect("cache ensured above")
+                        .1;
+                    match merged_entries.iter_mut().find(|e| e.url == entry.url) {
+                        Some(old) => *old = entry.clone(),
+                        None => merged_entries.push(entry.clone()),
+                    }
+                }
+            }
+        }
+        let text = caches_to_text(&merged);
+        if let Err(e) = crate::atomic::write_file_atomic(&dir, CACHES_FILE, &text) {
             eprintln!("[pluto] cache storage save failed: {e}");
+            return;
         }
+        store.caches = merged;
+        store.baseline_caches = store.caches.clone();
     }
+}
+
+fn registrations_to_text(registrations: &[PersistedRegistration]) -> String {
+    let json: Vec<serde_json::Value> = registrations
+        .iter()
+        .map(|reg| {
+            serde_json::json!({
+                "scope": reg.scope,
+                "script_url": reg.script_url,
+                "active_source": reg.active_source,
+                "waiting_source": reg.waiting_source,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(json).to_string()
+}
+
+fn caches_to_text(caches: &Caches) -> String {
+    let mut root = serde_json::Map::new();
+    for (origin, origin_caches) in caches {
+        let mut origin_map = serde_json::Map::new();
+        for (name, entries) in origin_caches {
+            let entries_json: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "url": entry.url,
+                        "status": entry.status,
+                        "status_text": entry.status_text,
+                        "headers": entry.headers,
+                        "body_b64": base64::engine::general_purpose::STANDARD
+                            .encode(&entry.body),
+                    })
+                })
+                .collect();
+            origin_map.insert(name.clone(), serde_json::Value::Array(entries_json));
+        }
+        root.insert(origin.clone(), serde_json::Value::Object(origin_map));
+    }
+    serde_json::Value::Object(root).to_string()
 }
 
 impl Default for ProfileSwBackend {
@@ -138,6 +240,16 @@ fn load_store(dir: Option<PathBuf>) -> ProfileStore {
     let Some(dir) = dir else {
         return store;
     };
+    store.registrations = load_registrations_from(&dir);
+    store.baseline_registrations = store.registrations.clone();
+    store.caches = load_caches_from(&dir);
+    store.baseline_caches = store.caches.clone();
+    store.loaded_dir = Some(dir);
+    store
+}
+
+fn load_registrations_from(dir: &Path) -> Vec<PersistedRegistration> {
+    let mut registrations = Vec::new();
     if let Ok(text) = std::fs::read_to_string(dir.join(REGISTRATIONS_FILE)) {
         match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
             Ok(list) => {
@@ -148,7 +260,7 @@ fn load_store(dir: Option<PathBuf>) -> ProfileStore {
                     ) else {
                         continue;
                     };
-                    store.registrations.push(PersistedRegistration {
+                    registrations.push(PersistedRegistration {
                         scope: scope.to_string(),
                         script_url: script_url.to_string(),
                         active_source: item["active_source"]
@@ -165,6 +277,11 @@ fn load_store(dir: Option<PathBuf>) -> ProfileStore {
             }
         }
     }
+    registrations
+}
+
+fn load_caches_from(dir: &Path) -> Caches {
+    let mut all = Caches::new();
     if let Ok(text) = std::fs::read_to_string(dir.join(CACHES_FILE)) {
         match serde_json::from_str::<serde_json::Value>(&text) {
             Ok(serde_json::Value::Object(root)) => {
@@ -212,7 +329,7 @@ fn load_store(dir: Option<PathBuf>) -> ProfileStore {
                         }
                         caches.push((name, entries));
                     }
-                    store.caches.insert(origin, caches);
+                    all.insert(origin, caches);
                 }
             }
             Ok(_) => {}
@@ -221,7 +338,7 @@ fn load_store(dir: Option<PathBuf>) -> ProfileStore {
             }
         }
     }
-    store
+    all
 }
 
 impl SwBackend for ProfileSwBackend {
@@ -231,8 +348,47 @@ impl SwBackend for ProfileSwBackend {
 
     fn save_registrations(&self, registrations: &[PersistedRegistration]) {
         self.with_store(|store| {
-            store.registrations = registrations.to_vec();
-            Self::save_registrations_locked(store);
+            // Clean (same set as the manager last handed us):
+            // write nothing. The manager persists on attach
+            // too, and that flush used to erase registrations
+            // another process had just saved.
+            let clean = registrations.len() == store.baseline_registrations.len()
+                && registrations
+                    .iter()
+                    .all(|r| store.baseline_registrations.contains(r));
+            if clean {
+                return;
+            }
+            let Some(dir) = store.loaded_dir.clone() else {
+                store.registrations = registrations.to_vec();
+                store.baseline_registrations = registrations.to_vec();
+                return;
+            };
+            // Replay only our delta (by scope) over disk.
+            let mut merged = load_registrations_from(&dir);
+            for old in &store.baseline_registrations {
+                if !registrations.iter().any(|r| r.scope == old.scope) {
+                    merged.retain(|r| r.scope != old.scope);
+                }
+            }
+            for reg in registrations {
+                if store.baseline_registrations.contains(reg) {
+                    continue;
+                }
+                match merged.iter_mut().find(|r| r.scope == reg.scope) {
+                    Some(existing) => *existing = reg.clone(),
+                    None => merged.push(reg.clone()),
+                }
+            }
+            let text = registrations_to_text(&merged);
+            if let Err(e) =
+                crate::atomic::write_file_atomic(&dir, REGISTRATIONS_FILE, &text)
+            {
+                eprintln!("[pluto] service worker registrations save failed: {e}");
+                return;
+            }
+            store.registrations = merged;
+            store.baseline_registrations = registrations.to_vec();
         });
     }
 
@@ -402,5 +558,97 @@ impl SwBackend for ProfileSwBackend {
                 .map(|(_, entries)| entries.iter().map(|e| e.url.clone()).collect())
                 .unwrap_or_default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn backend(dir: &Path) -> ProfileSwBackend {
+        // A fresh store over `dir`, as a second process would
+        // load it — bypasses the shared registry on purpose.
+        ProfileSwBackend {
+            store: Arc::new(Mutex::new(load_store(Some(dir.to_path_buf())))),
+        }
+    }
+
+    fn reg(scope: &str) -> PersistedRegistration {
+        PersistedRegistration {
+            scope: scope.to_string(),
+            script_url: format!("{scope}sw.js"),
+            active_source: Some("self".to_string()),
+            waiting_source: None,
+        }
+    }
+
+    fn entry(url: &str, body: &str) -> CachedResponseData {
+        CachedResponseData {
+            url: url.to_string(),
+            status: 200,
+            status_text: "OK".to_string(),
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// Record 168 — two processes over one profile:
+    /// interleaved registration/cache saves merge instead of
+    /// the stale snapshot clobbering, unregistrations and
+    /// cache deletions are not resurrected, and a clean save
+    /// writes nothing. Pre-fix every save wrote its whole
+    /// snapshot (registrations) / whole cache file.
+    #[test]
+    fn interleaved_sw_stores_merge_on_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "pluto-sw-merge-168-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = backend(&dir);
+        let b = backend(&dir);
+        a.save_registrations(&[reg("https://a.example/")]);
+        // b is stale (empty baseline); its save must keep a's.
+        b.save_registrations(&[reg("https://b.example/")]);
+        let scopes: Vec<String> = backend(&dir)
+            .load_registrations()
+            .iter()
+            .map(|r| r.scope.clone())
+            .collect();
+        assert!(scopes.contains(&"https://a.example/".to_string()), "{scopes:?}");
+        assert!(scopes.contains(&"https://b.example/".to_string()), "{scopes:?}");
+        // Unregister a's, then b saves a change: no resurrection.
+        a.save_registrations(&[]);
+        let mut b_regs = vec![reg("https://b.example/")];
+        b_regs[0].active_source = Some("v2".to_string());
+        b.save_registrations(&b_regs);
+        let loaded = backend(&dir).load_registrations();
+        assert_eq!(loaded.len(), 1, "{loaded:?}");
+        assert_eq!(loaded[0].scope, "https://b.example/");
+        // Clean save writes nothing.
+        let c = backend(&dir);
+        c.save_registrations(&[reg("https://b.example/"), reg("https://c.example/")]);
+        b.save_registrations(&b_regs);
+        assert_eq!(backend(&dir).load_registrations().len(), 2);
+
+        // Caches: same shape.
+        let a = backend(&dir);
+        let b = backend(&dir);
+        a.cache_put("https://a.example", "v1", entry("https://a.example/", "A"))
+            .unwrap();
+        b.cache_put("https://b.example", "v1", entry("https://b.example/", "B"))
+            .unwrap();
+        let fresh = backend(&dir);
+        assert!(fresh.cache_match("https://a.example", None, "https://a.example/", false).is_some());
+        assert!(fresh.cache_match("https://b.example", None, "https://b.example/", false).is_some());
+        // Delete a's cache; b's next put must not resurrect it.
+        assert!(a.cache_delete("https://a.example", "v1"));
+        b.cache_put("https://b.example", "v1", entry("https://b.example/2", "B2"))
+            .unwrap();
+        let fresh = backend(&dir);
+        assert!(fresh.cache_match("https://a.example", None, "https://a.example/", false).is_none());
+        assert!(fresh.cache_match("https://b.example", None, "https://b.example/2", false).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

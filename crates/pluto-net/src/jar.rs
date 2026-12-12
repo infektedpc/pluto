@@ -144,17 +144,50 @@ impl StoredCookie {
 ///
 /// Keyed by partition (top-level site, see [`partition_key`]); each
 /// partition holds its own cookie list. `Default` is an empty jar.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct CookieJar {
     partitions: HashMap<String, Vec<StoredCookie>>,
     /// Monotonic sequence for creation-time / last-access-time ordering.
     seq: u64,
+    /// Profile dir this jar loaded from (record 168): saves
+    /// write there, never to whatever `HOME` resolves to at
+    /// save time. Not serialised.
+    #[serde(skip)]
+    persist_dir: Option<std::path::PathBuf>,
+    /// JSON of the persistent-cookie snapshot as loaded / last
+    /// saved (record 168): a save replays only the per-cookie
+    /// delta against this baseline over the file currently on
+    /// disk. Not serialised.
+    #[serde(skip)]
+    persist_baseline: Option<String>,
 }
 
 impl CookieJar {
     /// An empty jar.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind the jar to a profile dir + baseline snapshot
+    /// (record 168; see the field docs). The engine's cookie
+    /// persistence calls this on load and after each save.
+    pub fn bind_persistence(
+        &mut self,
+        dir: std::path::PathBuf,
+        baseline_json: String,
+    ) {
+        self.persist_dir = Some(dir);
+        self.persist_baseline = Some(baseline_json);
+    }
+
+    /// The profile dir this jar is bound to, if any.
+    pub fn persist_dir(&self) -> Option<&std::path::Path> {
+        self.persist_dir.as_deref()
+    }
+
+    /// The baseline snapshot JSON, if bound.
+    pub fn persist_baseline(&self) -> Option<&str> {
+        self.persist_baseline.as_deref()
     }
 
     /// Number of unexpired cookies in the jar (all partitions).

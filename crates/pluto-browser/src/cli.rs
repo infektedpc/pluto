@@ -364,7 +364,7 @@ impl PlutoBrowser {
                         }
                     };
                     if self.bookmarks.add(&url, &title) {
-                        save_bookmarks(&self.bookmarks);
+                        save_bookmarks(&mut self.bookmarks);
                         CliOutcome::ok(format!("bookmarked: {title} — {url}"))
                     } else {
                         CliOutcome::ok(format!("already bookmarked: {url}"))
@@ -372,7 +372,7 @@ impl PlutoBrowser {
                 }
                 BookmarkAction::Remove { url } => {
                     if self.bookmarks.remove(&url) {
-                        save_bookmarks(&self.bookmarks);
+                        save_bookmarks(&mut self.bookmarks);
                         CliOutcome::ok(format!("removed bookmark: {url}"))
                     } else {
                         CliOutcome::err(format!("no bookmark for {url}"))

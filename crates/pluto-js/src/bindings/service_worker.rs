@@ -116,7 +116,7 @@ const RESPOND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One persisted registration: everything needed to respawn
 /// the worker realm after a restart without the network.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedRegistration {
     pub scope: String,
     pub script_url: String,
@@ -129,7 +129,7 @@ pub struct PersistedRegistration {
 /// One Cache Storage entry: a stored request/response pair.
 /// The request is keyed by URL (method is always GET — `put`
 /// rejects non-GET, per spec).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedResponseData {
     pub url: String,
     pub status: u16,

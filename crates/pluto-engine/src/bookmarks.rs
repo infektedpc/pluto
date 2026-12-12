@@ -25,6 +25,8 @@
 //! without the key load as favicon-less bookmarks, so the format
 //! stays backward compatible at version 1.
 
+use std::path::PathBuf;
+
 use crate::atomic::write_file_atomic_bytes;
 use crate::js_host::storage::{JsonValue, json_escape, parse_json, write_file_atomic};
 use crate::security::profile_dir;
@@ -152,6 +154,15 @@ pub enum BookmarkEntry {
 pub struct BookmarkStore {
     entries: Vec<BookmarkEntry>,
     next_folder_id: u64,
+    /// The profile dir this store loaded from (record 168).
+    /// Saves write there, never to whatever `HOME` resolves to
+    /// at save time. `None` until first save binds it.
+    profile_dir: Option<PathBuf>,
+    /// Entries as loaded / last saved (record 168): the delta
+    /// against this baseline is what a save replays over the
+    /// file currently on disk, so interleaved writers merge
+    /// instead of the later snapshot clobbering the earlier.
+    baseline: Vec<BookmarkEntry>,
 }
 
 impl Default for BookmarkStore {
@@ -165,6 +176,8 @@ impl BookmarkStore {
         Self {
             entries: Vec::new(),
             next_folder_id: 1,
+            profile_dir: None,
+            baseline: Vec::new(),
         }
     }
 
@@ -547,6 +560,7 @@ impl BookmarkStore {
                 }
             }
             store.refresh_next_folder_id();
+            store.baseline = store.entries.clone();
             return store;
         }
         let Some(items) = parsed.get("bookmarks").and_then(|v| v.as_array()) else {
@@ -560,6 +574,7 @@ impl BookmarkStore {
                 store.entries.push(BookmarkEntry::Bookmark(bookmark));
             }
         }
+        store.baseline = store.entries.clone();
         store
     }
 
@@ -647,13 +662,14 @@ fn bookmark_from_json(item: &JsonValue) -> Option<Bookmark> {
 }
 
 /// Load the persisted bookmark store. Missing or corrupt files
-/// fall back to an empty store (logged, not fatal).
+/// fall back to an empty store (logged, not fatal). The store
+/// is bound to the profile dir it loaded from (record 168).
 pub fn load_bookmarks() -> BookmarkStore {
     let Some(dir) = profile_dir() else {
         eprintln!("[pluto] no HOME: bookmarks persistence disabled");
         return BookmarkStore::new();
     };
-    match std::fs::read_to_string(dir.join(BOOKMARKS_FILE)) {
+    let mut store = match std::fs::read_to_string(dir.join(BOOKMARKS_FILE)) {
         Ok(text) => BookmarkStore::from_json(&text),
         Err(_) => {
             eprintln!(
@@ -662,17 +678,170 @@ pub fn load_bookmarks() -> BookmarkStore {
             );
             BookmarkStore::new()
         }
-    }
+    };
+    store.profile_dir = Some(dir);
+    store
 }
 
-/// Save the bookmark store to the profile. Failures are logged,
-/// never fatal.
-pub fn save_bookmarks(store: &BookmarkStore) {
-    let Some(dir) = profile_dir() else {
+/// Save the bookmark store to its profile (record 168, the
+/// record-167 pattern). Failures are logged, never fatal, and
+/// leave the baseline untouched so a later save retries.
+///
+/// * A store unchanged since load/last save writes nothing —
+///   the old unconditional whole-snapshot write let a stale
+///   window erase bookmarks another window had just saved.
+/// * The write goes to the profile dir the store loaded from,
+///   not to whatever `HOME` resolves to now.
+/// * A changed store replays only its own delta against its
+///   baseline (added/edited/removed bookmarks and folders)
+///   over the file currently on disk, so interleaved saves
+///   merge and removals are not resurrected. The merged
+///   result becomes this store's entries. A missing or
+///   corrupt file falls back to writing the in-memory entries
+///   whole (nothing sound to merge onto).
+pub fn save_bookmarks(store: &mut BookmarkStore) {
+    if store.entries == store.baseline {
         return;
+    }
+    let dir = match &store.profile_dir {
+        Some(dir) => dir.clone(),
+        None => match profile_dir() {
+            Some(dir) => {
+                store.profile_dir = Some(dir.clone());
+                dir
+            }
+            None => return,
+        },
     };
-    if let Err(e) = write_file_atomic(&dir, BOOKMARKS_FILE, &store.to_json()) {
+    let mut merged = match std::fs::read_to_string(dir.join(BOOKMARKS_FILE)) {
+        Ok(text) if parse_json(&text).is_ok() => BookmarkStore::from_json(&text),
+        _ => BookmarkStore::new(),
+    };
+    apply_bookmark_delta(&mut merged, &store.baseline, &store.entries);
+    if let Err(e) = write_file_atomic(&dir, BOOKMARKS_FILE, &merged.to_json()) {
         eprintln!("[pluto] could not save bookmarks: {e}");
+        return;
+    }
+    store.entries = merged.entries;
+    store.refresh_next_folder_id();
+    store.baseline = store.entries.clone();
+}
+
+/// Replay the `baseline → current` delta over `merged` (the
+/// on-disk store): folder/bookmark removals first, then folder
+/// additions, then bookmark upserts. A bookmark the other
+/// writer also added is updated in place (last writer wins for
+/// that bookmark); one they removed and we did not touch stays
+/// removed.
+fn apply_bookmark_delta(
+    merged: &mut BookmarkStore,
+    baseline: &[BookmarkEntry],
+    current: &[BookmarkEntry],
+) {
+    fn folder_ids(entries: &[BookmarkEntry]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                BookmarkEntry::Folder(f) => Some(f.id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn placed(entries: &[BookmarkEntry]) -> Vec<(&Bookmark, Option<&str>)> {
+        let mut out = Vec::new();
+        for entry in entries {
+            match entry {
+                BookmarkEntry::Bookmark(b) => out.push((b, None)),
+                BookmarkEntry::Folder(f) => {
+                    for b in &f.bookmarks {
+                        out.push((b, Some(f.id.as_str())));
+                    }
+                }
+            }
+        }
+        out
+    }
+    let current_folders = folder_ids(current);
+    for id in folder_ids(baseline) {
+        if !current_folders.contains(&id) {
+            merged.remove_folder(id);
+        }
+    }
+    let current_urls: Vec<&str> = placed(current).iter().map(|(b, _)| b.url.as_str()).collect();
+    for (bookmark, _) in placed(baseline) {
+        if !current_urls.contains(&bookmark.url.as_str()) {
+            merged.remove(&bookmark.url);
+        }
+    }
+    // Folder additions. A same-id folder already on disk with a
+    // different name is the other writer's folder (both minted
+    // `folder-N` from the same baseline): ours gets a fresh id
+    // in the merged store, and its bookmarks follow the mapping.
+    let baseline_folders = folder_ids(baseline);
+    let mut folder_map: Vec<(String, String)> = Vec::new();
+    for entry in current {
+        let BookmarkEntry::Folder(folder) = entry else {
+            continue;
+        };
+        if baseline_folders.contains(&folder.id.as_str()) {
+            continue;
+        }
+        match merged.folder(&folder.id) {
+            None => merged.entries.push(BookmarkEntry::Folder(BookmarkFolder {
+                id: folder.id.clone(),
+                name: folder.name.clone(),
+                bookmarks: Vec::new(),
+            })),
+            Some(existing) if existing.name != folder.name => {
+                merged.refresh_next_folder_id();
+                let new_id = format!("folder-{}", merged.next_folder_id);
+                merged.next_folder_id += 1;
+                folder_map.push((folder.id.clone(), new_id.clone()));
+                merged.entries.push(BookmarkEntry::Folder(BookmarkFolder {
+                    id: new_id,
+                    name: folder.name.clone(),
+                    bookmarks: Vec::new(),
+                }));
+            }
+            Some(_) => {}
+        }
+    }
+    let baseline_placed = placed(baseline);
+    for (bookmark, placement) in placed(current) {
+        let unchanged = baseline_placed
+            .iter()
+            .any(|(b, p)| *b == bookmark && *p == placement);
+        if unchanged {
+            continue;
+        }
+        if let Some(existing) = merged.bookmark_mut(&bookmark.url) {
+            *existing = bookmark.clone();
+            continue;
+        }
+        let target = placement.map(|id| {
+            folder_map
+                .iter()
+                .find(|(old, _)| old == id)
+                .map(|(_, new)| new.as_str())
+                .unwrap_or(id)
+        });
+        let mut inserted = false;
+        if let Some(folder_id) = target {
+            for entry in &mut merged.entries {
+                if let BookmarkEntry::Folder(folder) = entry
+                    && folder.id == folder_id
+                {
+                    folder.bookmarks.push(bookmark.clone());
+                    inserted = true;
+                    break;
+                }
+            }
+        }
+        if !inserted {
+            merged
+                .entries
+                .push(BookmarkEntry::Bookmark(bookmark.clone()));
+        }
     }
 }
 
@@ -764,7 +933,7 @@ mod tests {
                 "https://quoted.example/a?b=\"c\"",
                 "https://quoted.example/a?b=\"c\"",
             );
-            save_bookmarks(&store);
+            save_bookmarks(&mut store);
         }
         let loaded = load_bookmarks();
         assert_eq!(loaded.bookmarks().len(), 2);
@@ -775,7 +944,7 @@ mod tests {
         // Removing one and saving persists the removal.
         let mut reloaded = loaded;
         assert!(reloaded.remove("https://example.com/"));
-        save_bookmarks(&reloaded);
+        save_bookmarks(&mut reloaded);
         let loaded2 = load_bookmarks();
         assert_eq!(loaded2.bookmarks().len(), 1);
         assert!(!loaded2.is_bookmarked("https://example.com/"));
@@ -1072,5 +1241,40 @@ mod tests {
         assert!(!store.set_url("https://a2.example/", ""));
         assert!(!store.set_url("https://missing.example/", "https://x.example/"));
         assert_eq!(store.bookmarks()[0].url, "https://a2.example/");
+    }
+    /// Record 168 — two windows over one profile: a stale
+    /// snapshot's save must merge, not clobber, and a clean
+    /// store writes nothing. Pre-fix, the stale save overwrote
+    /// the file whole and the newer bookmark vanished.
+    #[test]
+    fn interleaved_bookmark_stores_merge_on_save() {
+        let home = temp_home("merge-168");
+        let old = with_home(&home);
+        let mut seed = load_bookmarks();
+        seed.add("https://seed.example/", "Seed");
+        save_bookmarks(&mut seed);
+        // Two snapshots of the same profile.
+        let mut a = load_bookmarks();
+        let mut b = load_bookmarks();
+        a.add("https://a.example/", "A");
+        save_bookmarks(&mut a);
+        // b is stale (no a.example) and removes the seed.
+        assert!(b.remove("https://seed.example/"));
+        b.add("https://b.example/", "B");
+        save_bookmarks(&mut b);
+        let loaded = load_bookmarks();
+        assert!(loaded.is_bookmarked("https://a.example/"), "a's bookmark survives b's stale save");
+        assert!(loaded.is_bookmarked("https://b.example/"));
+        assert!(!loaded.is_bookmarked("https://seed.example/"), "removal not resurrected");
+        // A clean store writes nothing: b (now merged) saving
+        // again must not erase a newer entry.
+        let mut c = load_bookmarks();
+        c.add("https://c.example/", "C");
+        save_bookmarks(&mut c);
+        save_bookmarks(&mut b);
+        let loaded = load_bookmarks();
+        assert!(loaded.is_bookmarked("https://c.example/"), "clean save writes nothing");
+        let _ = std::fs::remove_dir_all(&home);
+        restore_home(old);
     }
 }

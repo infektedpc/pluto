@@ -16517,7 +16517,7 @@ mod tests {
                             &origin,
                             std::time::SystemTime::now(),
                         );
-                        crate::js_host::permissions::save_permissions(&store);
+                        crate::js_host::permissions::save_permissions(&mut store);
                         // Every published state must parse: a
                         // corrupt publication is the race.
                         let text = std::fs::read_to_string(
@@ -16736,13 +16736,15 @@ mod tests {
     #[tokio::test]
     async fn visited_urls_seeded_from_persisted_history() {
         let _home = worker_home();
-        crate::history::save_history(&[
-            crate::history::HistoryRecord { url: "https://example.com/a".to_string(), title: None },
-            crate::history::HistoryRecord {
-                url: "https://example.com/b#frag".to_string(),
-                title: Some("B Page".to_string()),
-            },
-        ]);
+        {
+            let mut store = crate::history::HistoryStore::load();
+            store.record_visit("https://example.com/a");
+            store.record_visit("https://example.com/b#frag");
+            store.record_title(
+                "https://example.com/b#frag",
+                Some("B Page".to_string()),
+            );
+        }
         let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
         let state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0);
         assert!(state.visited_urls.contains("https://example.com/a"));

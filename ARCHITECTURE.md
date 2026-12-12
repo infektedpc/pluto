@@ -2680,7 +2680,50 @@ privacy controls, and extensibility.
   stores (history, bookmarks, cookies, permissions,
   service workers) still resolve their dir from `HOME` at
   save time and write whole snapshots — same mechanism,
-  not yet fixed there).
+  fixed in Record 168).
+  And the remaining profile stores get the same treatment
+  (Record 168: every store Record 167 named was verified
+  unsafe in code, none was already safe. History was the
+  worst: the shell saved the *active tab's session list*
+  whole on every navigation/title, so switching tabs and
+  navigating erased the other tab's visits from
+  `history.json`. Bookmarks were single-writer per window
+  but whole-snapshot across windows. Permissions loaded a
+  fresh snapshot per tab and `note_visit` saved it whole
+  on every navigation. Cookies: every renderer process
+  and the broker held its own jar and saved it whole after
+  navigations/fetches (and stripped session cookies from
+  the live jar on every save). Service workers: the
+  process-shared store saved registrations and the whole
+  cache file from its load-time snapshot, last-writer-wins
+  across processes, reloading only when `HOME` changed.
+  The fix applies the Record 167 pattern per store shape:
+  each store is bound to the profile dir it loaded from, a
+  clean store writes nothing, and a changed store replays
+  only its own delta over the file currently on disk —
+  history as an append-merge visit log (`HistoryStore`
+  records visit/title/replace ops; the shell no longer
+  saves session lists), bookmarks as folder/bookmark
+  upserts+removals against a baseline, permissions as
+  per-key upserts+prunes, cookies as per-cookie
+  set/delete by RFC identity (session cookies stripped
+  from the snapshot only, kept live), service-worker
+  registrations by scope and Cache Storage by
+  origin/cache/URL. Merged results become the saver's
+  state, and removals are not resurrected by another
+  writer's save. Proven by five interleaved-writer
+  regression tests, one per store
+  (`interleaved_*_merge_on_save`), each covering merge,
+  removal non-resurrection where the store has removals,
+  and clean-save-writes-nothing. Limits, stated: same-key
+  concurrent writes still last-writer-win; a merged Cache
+  Storage can exceed the per-origin quota the individual
+  puts respected; stale in-memory views (another tab's
+  permission query, a manager's registration list) refresh
+  on reload/restart, not live; zoom, HSTS/HTTPS-only, and
+  shell prefs still write whole snapshots resolved from
+  `HOME` at save time — same mechanism, not in this
+  record's named scope).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:
