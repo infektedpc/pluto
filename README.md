@@ -1,92 +1,250 @@
 # Pluto
 
-Pluto is a web browser written from scratch in Rust. No Mozilla code, no Google code, no Apple code — no Servo, no Chromium, no WebKit. Every line of the engine is written originally for Pluto: its own HTML tokenizer and WHATWG tree builder, its own CSS parser and cascade, its own layout, paint, networking, JavaScript bindings, and IPC.
-Goals
-built in mind for the cosmic desktop.
- - **Fast.** Pages render through a wgpu display list with glyph and image atlases, style and layout run in parallel where the design allows, and the network layer pools connections per origin. The bar for "done" on real sites is 60+ FPS scrolling and clicking.
--   **Robust.** The parser recovers from malformed HTML the way the WHATWG spec says to (it passes 99.6% of the html5lib corpus); a failed fetch renders an error page, never a blank window; a renderer that dies must not take the browser with it.
--   **Rust, end to end.** Memory safety from the language, not from a sandbox bolted on afterwards — and then a sandbox anyway (see Security below).
--   **Independent.** Pluto shares no code with Google, Apple, or Mozilla projects. It builds on Rust libraries (hyper, rustls, rquickjs, wgpu, taffy, cosmic-text, libcosmic) and on web standards text — never on another browser's code.     
+Pluto is a web browser written from scratch in Rust. No Mozilla code, no
+Google code, no Apple code — no Servo, no Chromium, no WebKit. Every line
+of the engine is written originally for Pluto: its own HTML tokenizer and
+WHATWG tree builder, its own CSS parser and cascade, its own layout,
+paint, networking, JavaScript bindings, and IPC. It is built in mind
+for the cosmic desktop: the shell is libcosmic, pages render through
+wgpu, and the engine is embeddable in other Rust apps (see
+[Embedding](#embedding-pluto-in-another-app)).
+
+Current version: **0.10.30** (record 162). Pluto is under active
+development and is not yet a daily-driver browser — see
+[Honest limits](#honest-limits) before relying on it.
+
+## Goals
+
+- **Fast.** Pages render through a wgpu display list with glyph and
+  image atlases, style and layout run in parallel where the design
+  allows, and the network layer pools connections per origin. The bar
+  for "done" on real sites is 60+ FPS scrolling and clicking. (Not met
+  everywhere yet: layout on heavy pages is still 100 ms+ — see limits.)
+- **Robust.** The parser recovers from malformed HTML the way the
+  WHATWG spec says to (it passes 99.6% of the html5lib tree-construction
+  corpus); a failed fetch renders an error page, never a blank window;
+  a renderer that dies must not take the browser with it.
+- **Rust, end to end.** Memory safety from the language, not from a
+  sandbox bolted on afterwards — and then a sandbox anyway (see
+  Security below).
+- **Independent.** Pluto shares no code with Google, Apple, or Mozilla
+  projects. It builds on Rust libraries (hyper, rustls, rquickjs, wgpu,
+  taffy, cosmic-text, libcosmic) and on web standards text — never on
+  another browser's code.
+- **Embeddable.** The GUI is split from the engine. `pluto-embed` +
+  `pluto-engine` host a page view in any Rust app with no libcosmic or
+  iced in the dependency graph; the libcosmic shell is one consumer
+  among equals.
+
+## Build and run
+
 ```sh
 git clone https://github.com/infektedpc/pluto.git
 cd pluto
-cargo run -p pluto-browser
+cargo run --release -p pluto-browser
 ```
 
-The window opens with a tab strip (one tab per page, favicon +
-title, Ctrl+T / Ctrl+W / Ctrl+Tab), a nav bar (Back / Forward /
-Reload / URL / Go, bookmark star, menu), a thin progress bar under
-the nav bar, a status line, and a viewport that loads
-https://example.com on startup —
-grey page, white centered box, "Example Domain" heading, paragraph, and
-link. The status line reads `Loaded https://example.com` when the page
-is up. Type a URL and press Go to navigate (a bare host works:
-`example.com` becomes `https://example.com`). A failed fetch renders
-an error page instead of a blank window. The window title follows the
-active tab's page title. Bookmarks and history persist across
-restarts (`bookmarks.json`, `history.json` in the profile dir).
-
-The window frame follows the desktop: the window manager draws it
-where it provides one (KDE, Xfce, sway...), and libcosmic draws it
-where it doesn't (GNOME). Only one frame is ever drawn — with the
-window manager's frame, libcosmic's own header bar stays hidden.
-Override it from the command line —
-`--csd` forces the libcosmic frame, `--ssd` forces the window
-manager's (note the `--` separating cargo's args from Pluto's):
-
-```sh
-cargo run -p pluto-browser -- --csd
-```
-
-## Security
-
-Each tab runs its renderer in a separate process under a seccomp
-sandbox (best-effort; `--no-sandbox` escapes it), so a renderer
-that dies doesn't take the browser with it. Requests go through a
-real Origin type with CORS, a partitioned cookie jar (SameSite Lax
-by default, `__Secure-`/`__Host-` prefixes enforced), HSTS with
-HTTPS-only upgrades, CSP v1, subresource integrity checks, and a
-basic EasyList/EasyPrivacy blocker. Details in `ARCHITECTURE.md`.
-
-Build notes:
+Release is recommended for browsing real sites; a debug build works but
+is noticeably slower on heavy pages.
 
 - Toolchain: stable Rust 1.99+ (`cargo` on `PATH`; install via
-  https://rustup.rs if it's missing). First build downloads the
-  dependency tree including the libcosmic git pin, so allow a few
-  minutes and a network connection.
+  https://rustup.rs if it's missing). The workspace is edition 2024.
+  First build downloads the dependency tree including the libcosmic git
+  pin, so allow a few minutes and a network connection.
 - System libraries: the libcosmic/Wayland/X11 stack. If a build error
   names a missing system library, that's the one to install.
 - No libclang needed: `pluto-js` uses rquickjs with pre-generated
   bindings (the `bindgen` feature was dropped during bootstrap).
-- No gstreamer needed in M1: there is no media yet.
-- Clone is plain git — one repo, no submodules:
-  ```sh
-  git clone https://github.com/infektedpc/pluto.git
-  cd pluto
-  ```
+- Clone is plain git — one repo, no submodules.
+
+The window opens with tabs in the header bar (client-side decorations,
+always — Pluto draws its own frame, record 131), a nav bar (Back /
+Forward / Reload / address bar / bookmark star / menu), a loading glow
+on the address bar, and a status line. A new tab opens with an empty
+address bar, ready to type; a bare host works (`example.com` becomes
+`https://example.com`), plain `http://` loads normally, and text that
+isn't a URL goes to the default search engine, DuckDuckGo. A failed
+fetch renders an error page instead of a blank window. Bookmarks,
+history, cookies, and settings persist across restarts in the profile
+directory (`~/.config/pluto/`).
+
+## What's built
+
+- **Tabs**: one sandboxed renderer process per tab, shrinking tab strip
+  with scroll arrows, title fade, hover preview with a real page
+  thumbnail, site favicons, frozen-tab restore, per-tab zoom
+  (25%–500%, persisted per origin).
+- **Navigation & chrome**: Back/Forward, find-in-page (Ctrl+F, match
+  count, match-case / whole-word), bookmarks, history with substring
+  search, downloads panel, `about:settings`, reverse-scrolling toggle,
+  draggable page scrollbar styled to match libcosmic's.
+- **Engine**: streaming HTML parse (first paint before the document
+  finishes arriving), CSS with flex/grid, positioning, transforms,
+  transitions/animations, `@font-face`; inline SVG and 2D canvas;
+  images (PNG/JPEG/WebP/GIF, `srcset`/`<picture>`, animated GIF);
+  audio/video playback; forms with constraint validation.
+- **JavaScript**: QuickJS-NG via rquickjs, ES2020, one realm per tab,
+  modules, `fetch`, WebSocket, `EventSource`, Mutation/Resize/
+  Intersection observers, History API, Web Components
+  (`customElements`) and Shadow DOM (open/closed roots, slots, style
+  encapsulation, event retargeting), `crypto.getRandomValues` /
+  `randomUUID`.
+- **DevTools**: console + REPL, DOM/style inspector with pick and
+  highlight, matched rules with live CSS overrides, network waterfall,
+  and a terminal (also reachable from the external `pluto` CLI).
+- **Content blocking**: native EasyList/EasyPrivacy-compatible engine —
+  network rules, cosmetic element hiding, scriptlets, procedural
+  `:upward()`/`:remove()`, `:style()` rules, `$redirect` resources,
+  per-site toggles and stats.
+- **Extensions**: native Wasm only — no Chrome/Firefox WebExtension
+  support, ever. Extensions are wasmtime components with Ed25519-signed
+  manifests, capability-gated `tabs`/`ui` imports, fuel and memory
+  limits, and popups rendered as native widgets. First slice shipped
+  (host, guest SDK, TabCounter sample); background workers, content
+  scripts, and distribution are not built yet.
+- **Spatial canvas mode**: first slice — the mode switch only (menu
+  entry, `canvas open|close`, Escape to leave). Nodes and dragging are
+  not built yet.
+
+## Embedding Pluto in another app
+
+Two crates, plus wgpu, and your own windowing — no `pluto-browser`, no
+libcosmic, no iced:
+
+- **`pluto-embed`** — the host-facing boundary. `EmbedView` is the
+  control surface for one page view (`navigate`, `resize`, `input`,
+  `set_scroll`, `set_visible`, `set_focused`, `set_dark_theme`,
+  `shutdown` — all fire-and-forget). `EmbedEvent` is what the engine
+  tells the host: frame ready, navigation committed, load
+  progress/failure, title and favicon changes, window-open requests,
+  renderer crashed. `Frame` + `EmbedRenderer` draw a frame into a
+  wgpu texture view the host provides.
+- **`pluto-engine`** — the factory and everything engine-side:
+  `headless::HeadlessTab` spawns a worker and implements `EmbedView`
+  (with a `next_embed_event` stream); `renderer::run_tab` runs the
+  sandboxed per-tab renderer process for hosts that want the full
+  process model; the network broker and profile live here too.
+
+One host obligation comes with the process model: the renderer child
+is your own binary re-executed with `--renderer <fd>`, so `main` calls
+`run_renderer_child_if_requested` first and exits with its code when
+present. Hosts using only the in-process `HeadlessTab` may skip it, at
+the cost of the sandbox.
+
+```rust
+use pluto_embed::{EmbedEvent, EmbedView};
+
+fn main() {
+    // Renderer-child dispatch first, before any GUI setup.
+    if let Some(code) = pluto_engine::run_renderer_child_if_requested() {
+        std::process::exit(code);
+    }
+
+    let mut view = pluto_engine::headless::HeadlessTab::spawn();
+    view.resize(1024.0, 768.0);
+    view.navigate("https://example.com");
+    // Then poll `view.next_embed_event().await` in your async
+    // runtime: on `EmbedEvent::FrameReady(frame)`, draw it with
+    // `pluto_embed::EmbedRenderer` into your wgpu texture view.
+}
+```
+
+The libcosmic shell drives each tab through this same surface — the
+embedded engine is the browser's engine, not a fork of it.
+
+## Crate map
+
+| Crate | What it is |
+|---|---|
+| `pluto-browser` | The libcosmic shell: window, tabs, address bar, menus, downloads/DevTools UI. A pure consumer of the engine. |
+| `pluto-embed` | Host-facing embed boundary: `EmbedView`, `EmbedEvent`, `Frame`, `EmbedRenderer`, compositor, scrollbar geometry. No libcosmic/iced. |
+| `pluto-engine` | Engine spawn: renderer worker, sandbox, network broker, profile, page loading, JS host, headless factory. No libcosmic/iced. |
+| `pluto-net` | Networking: hyper + rustls (ring), connection pooling, scheduler, cache, blocker engine. |
+| `pluto-html` | WHATWG HTML tokenizer + tree construction over an arena DOM. |
+| `pluto-css` | CSS parser, selectors, cascade. |
+| `pluto-layout` | Layout and text: taffy (flex/grid) + cosmic-text shaping. |
+| `pluto-paint` | Display list + wgpu 2D/text renderer. |
+| `pluto-js` | JavaScript host: rquickjs/QuickJS-NG bindings, DOM, event loop. |
+| `pluto-ipc` | Browser ↔ renderer message protocol (version 29). |
+| `pluto-media` | Audio/video demux and decode. |
+| `pluto-ext` | Native-Wasm extension host (wasmtime, signed manifests). |
+| `pluto-ext-sdk` | Guest SDK extension authors build against. |
+| `pluto-ext-sample` | TabCounter sample extension (built separately, not a workspace member). |
+| `pluto-wpt` | Web Platform Tests runner over a checked-in subset (see `WPT-RUNNER.md`). |
+| `pluto-cli` / `pluto-cli-core` | External `pluto` command and the shared command parser. |
+
+## Security
+
+Each tab runs its renderer in a separate process under a seccomp
+sandbox (best-effort; `--no-sandbox` escapes it), so a renderer that
+dies doesn't take the browser with it. Renderers hold no sockets —
+requests go through a browser-side broker with a real Origin type,
+CORS, a partitioned cookie jar (SameSite Lax by default,
+`__Secure-`/`__Host-` prefixes enforced), HSTS, CSP, subresource
+integrity checks, and the content blocker. HTTPS-only mode exists but
+is **off by default** (record 149): plain `http://` loads normally,
+HSTS still upgrades its own hosts, and the mode can be turned on in
+`about:settings`. Details in `ARCHITECTURE.md`.
+
+## Honest limits
+
+Pluto loads many real sites, but plenty of the platform is missing or
+partial. Absent rather than faked:
+
+- No `crypto.subtle`, Workers, service workers, WebGL, WebRTC, or
+  MediaSource Extensions. IndexedDB is a minimal stub, not a real
+  database.
+- No declarative shadow DOM, `::slotted()` / `::part`, form-associated
+  custom elements, or `ElementInternals`; shadow `<link>` stylesheets
+  aren't fetched yet.
+- Layout is still 100 ms+ on heavy pages, and pages with shadow roots
+  pay full layout rebuilds. Scrolling heavy pages is not yet 60 FPS.
+- Google search submits, but Google answers Pluto with its bot-check
+  page instead of results. Some sites will still render wrong, hang,
+  or crash their renderer (the tab shows a crash state; the browser
+  survives).
+- The scrollbar drags and track-clicks page-jump, but holding the
+  track doesn't auto-repeat.
+- Milestone 11 (built-in WireGuard VPN) and Milestone 12 (porn mode,
+  replacing private mode) are designed in `ARCHITECTURE.md` but not
+  built. There is no private/incognito mode today.
+
+## Tests
+
+Full workspace suite: **2044 tests, all passing** (12 ignored), as of
+record 162. Run the gate the way that actually exercises the GPU code:
+
+```sh
+scripts/run-gate.sh
+```
+
+That points the Vulkan loader at a software ICD when one is available
+and sets `PLUTO_REQUIRE_GPU=1`, so pixel tests render for real instead
+of skipping silently. Extra args pass through to `cargo test`
+(e.g. `scripts/run-gate.sh -p pluto-paint --lib`).
+
+WPT: `pluto-wpt` runs a checked-in subset; the current 20-file check
+stands at 18 OK / 2 timeouts, 158 of 307 subtests passing. Numbers are
+only valid for the subset run — see `WPT-RUNNER.md`.
 
 ## Version notes (read before "upgrading" anything)
 
-The spec this started from named wgpu 24, cosmic-text 0.12, and taffy 0.7,
-and a bare `https://github.com` libcosmic URL. All three were corrected
-during bootstrap, verified against the actual sources:
+The spec this started from named wgpu 24, cosmic-text 0.12, and taffy
+0.7, and a bare `https://github.com` libcosmic URL. All three were
+corrected during bootstrap, verified against the actual sources:
 
 - **libcosmic** is pinned to `pop-os/libcosmic` rev
-  `ecc5fe4164e1c9024b932382d24ea41f24147e75` — the pin already cached
-  in this VM, so the first build does not re-fetch it. Unpinning to latest main is a one-line change in the root
-  `Cargo.toml`, but it moves wgpu/cosmic-text/taffy under you.
+  `ecc5fe4164e1c9024b932382d24ea41f24147e75`. Unpinning to latest main
+  is a one-line change in the root `Cargo.toml`, but it moves
+  wgpu/cosmic-text/taffy under you.
 - **wgpu 28, cosmic-text 0.19, taffy 0.15**: what that libcosmic pin's
   iced actually uses (verified against the pin's lockfile: 28.0.0 /
-  0.19.0 / 0.15.1). Older majors would pull second copies of each crate,
-  and the `wgpu::Device` from libcosmic would no longer be the same type
-  `pluto-paint` sees.
+  0.19.0 / 0.15.1). Older majors would pull second copies of each
+  crate, and the `wgpu::Device` from libcosmic would no longer be the
+  same type `pluto-paint` sees.
 - **Shader widget path**: `cosmic::widget::shader` and
-  `cosmic::iced_wgpu::wgpu` do not exist in this pin. The real paths are
-  `cosmic::iced::widget::Shader` and `cosmic::iced::wgpu` — fixed in
-  `crates/pluto-browser/src/viewport.rs` and `main.rs`.
-- **Window size**: this libcosmic pin has no `Settings::size()` builder
-  (field is `pub(crate)`), so the window opens at the default 1024x768
-  instead of 1280x800.
+  `cosmic::iced_wgpu::wgpu` do not exist in this pin. The real paths
+  are `cosmic::iced::widget::Shader` and `cosmic::iced::wgpu`.
 
 ## Milestones
 
@@ -102,11 +260,10 @@ during bootstrap, verified against the actual sources:
   selection, favicons, page titles, loading progress, preconnect +
   DNS cache, animated images, strict decode limits.
 - **M4 — done.** JavaScript leftovers finished: the module loader,
-  `-Os` for the QuickJS C build, layout-kind measurement with
-  safe-root widening, image map into the incremental path, subtree
-  restyle, the binding batch (`location`, `URL`, `dataset`,
-  `cloneNode`, typed events, fetch surface, `onerror`, console),
-  and the production shell wiring for all of it.
+  layout-kind measurement with safe-root widening, image map into the
+  incremental path, subtree restyle, the binding batch (`location`,
+  `URL`, `dataset`, `cloneNode`, typed events, fetch surface,
+  `onerror`, console), and the production shell wiring for all of it.
 - **M5 — done.** Forms, cookies + storage on disk, multi-process
   sandboxing: form state + real key/input dispatch, focus model,
   text editing with caret, the value/state JS APIs, submission +
@@ -117,23 +274,32 @@ during bootstrap, verified against the actual sources:
   `z-index` with Appendix E paint order, stacking contexts, opacity,
   2D transforms, transitions/`@keyframes` on a monotonic animation
   engine, `var()`/`calc()`/`clamp()`, `prefers-color-scheme`,
-  `@font-face`; IPC protocol 7 → 9; CI sandbox race fixed
-  (compromised-renderer poison flag).
+  `@font-face`.
 - **M7 — done.** Inline SVG & 2D canvas: SVG namespace threaded
-  downstream, replaced-element layout for `<svg>`/`<canvas>`,
-  path model + lyon tessellation with a 7th wgpu pipeline,
-  raster-first SVG slice, gradients in CSS and SVG, full
-  CanvasRenderingContext2D with tainting policy, `<use>`/`<image>`/
-  `<foreignObject>`, external `<img src=*.svg>` decode; IPC
-  protocol 9 → 10.
-- **M8 — done.** Audio/video + SPA/real-time APIs: video-frame
-  transport measured at 1080p60 before any decoder code, new
-  `pluto-media` crate (demux/decode, audio sink with the audio
-  clock as A/V master, autoplay policy), `Destination::Media`/
-  `WebSocket`, History API with per-entry `{url, state, scroll}`,
-  same-document navigation with `hashchange`/`popstate`, WebSocket
-  transport, `ReadableStream` + chunked fetch + `EventSource`,
-  IntersectionObserver fix; IPC protocol 10 → 13.
+  downstream, replaced-element layout for `<svg>`/`<canvas>`, path
+  model + lyon tessellation, raster-first SVG slice, gradients in CSS
+  and SVG, full CanvasRenderingContext2D with tainting policy,
+  `<use>`/`<image>`/`<foreignObject>`, external `<img src=*.svg>`
+  decode.
+- **M8 — done.** Audio/video + SPA/real-time APIs: `pluto-media`
+  demux/decode with the audio clock as A/V master, autoplay policy,
+  History API with same-document navigation, WebSocket transport,
+  `ReadableStream` + chunked fetch + `EventSource`,
+  IntersectionObserver.
+- **M9 — done.** Built-in DevTools: console + REPL, DOM/style
+  inspector with pick/highlight, matched rules with live CSS
+  overrides, network waterfall, terminal + external CLI. (Docking and
+  structured stack frames remain open.)
+- **M10 — in progress.** Security hardening, extensions, and polish:
+  blocker rounds 1–3, extensions first slice, find-in-page, zoom,
+  spatial canvas first slice, site-loading and chrome fixes, Web
+  Components + Shadow DOM, and the embed split (records 161–162).
+- **M11 — designed, not built.** Built-in WireGuard VPN.
+- **M12 — designed, not built.** Porn mode replacing private mode.
 
-Full workspace suite: 2044 tests, all passing. See `ARCHITECTURE.md`
-for the full M1–M12 roadmap.
+See `ARCHITECTURE.md` for the full record-by-record history.
+
+## License
+
+MIT OR Apache-2.0, as declared in the workspace `Cargo.toml`
+(`license.workspace = true` in every crate).

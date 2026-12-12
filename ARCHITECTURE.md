@@ -2435,6 +2435,18 @@ privacy controls, and extensibility.
   `run_renderer_child_if_requested` first and exits with
   its code when present; hosts using only the in-process
   `HeadlessTab` may skip it, at the cost of the sandbox).
+  And the README standings update (Record 163, docs only,
+  no version bump: Joel — update the GitHub README to
+  reflect current standings. The README had frozen at M8:
+  it still described window-manager frames with `--csd` /
+  `--ssd`, a progress bar, example.com on startup, "no
+  media yet", and milestones ending at M8. Rewritten
+  against the tree at Record 162 / v0.10.30: crate map
+  including `pluto-embed` / `pluto-engine`, an embedding
+  section with the real `EmbedView` surface and the
+  `run_renderer_child_if_requested` obligation, honest
+  built/missing lists, gate + WPT instructions, suite
+  count 2044 verified from the Record 162 gate log).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:
