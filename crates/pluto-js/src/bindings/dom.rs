@@ -7513,6 +7513,66 @@ fn parse_window_features(features: &str) -> (bool, bool) {
     (noopener, noreferrer)
 }
 
+/// Install `crypto` (`getRandomValues` / `randomUUID` /
+/// `subtle`) on the global object. Shared by the page realm
+/// (`install_window`) and worker realms (record 165).
+pub fn install_crypto<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
+    // `crypto` (record 155: `getRandomValues` missing —
+    // Joel's log). The entropy is the OS RNG (`/dev/urandom`,
+    // read fresh per call by the Rust factory in the registry);
+    // the JS half does the WebCrypto validation: integer typed
+    // arrays only (`TypeMismatchError` otherwise, including
+    // `DataView` and float arrays), 65,536-byte quota
+    // (`QuotaExceededError`), fills the view's underlying bytes
+    // in place and returns the same array. `randomUUID` is the
+    // same entropy formatted as a v4 UUID. `crypto.subtle`
+    // landed in record 164 — see `bindings::subtle`.
+    let random_bytes = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, n: f64| -> rquickjs::Result<Value<'js>> {
+            use std::io::Read as _;
+            let n = n.clamp(0.0, 65_536.0) as usize;
+            let mut buf = vec![0u8; n];
+            let mut file = std::fs::File::open("/dev/urandom")
+                .map_err(|e| throw_type_error(&ctx, &format!("crypto: OS RNG unavailable: {e}")))?;
+            file.read_exact(&mut buf)
+                .map_err(|e| throw_type_error(&ctx, &format!("crypto: OS RNG read failed: {e}")))?;
+            let arr = rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), buf.as_slice())?;
+            Ok(arr.into_value())
+        },
+    )
+    .map_err(|e| format!("install crypto factory: {e}"))?;
+    let reg = registry(ctx).map_err(|e| format!("registry: {e}"))?;
+    reg.set("randomBytes", random_bytes)
+        .map_err(|e| format!("install crypto factory: {e}"))?;
+    ctx.eval::<(), _>(
+        "globalThis.crypto = { \
+           getRandomValues(array) { \
+             const tag = Object.prototype.toString.call(array); \
+             const ok = ['[object Int8Array]','[object Uint8Array]','[object Uint8ClampedArray]', \
+                         '[object Int16Array]','[object Uint16Array]','[object Int32Array]', \
+                         '[object Uint32Array]','[object BigInt64Array]','[object BigUint64Array]']; \
+             if (!ok.includes(tag)) \
+               throw new DOMException('getRandomValues: argument must be an integer typed array', 'TypeMismatchError'); \
+             if (array.byteLength > 65536) \
+               throw new DOMException('getRandomValues: byte length exceeds 65536', 'QuotaExceededError'); \
+             const bytes = globalThis[Symbol.for('pluto.registry')].randomBytes(array.byteLength); \
+             new Uint8Array(array.buffer, array.byteOffset, array.byteLength).set(bytes); \
+             return array; \
+           }, \
+           randomUUID() { \
+             const b = globalThis[Symbol.for('pluto.registry')].randomBytes(16); \
+             b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; \
+             const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join(''); \
+             return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20); \
+           } \
+         };",
+    )
+    .map_err(|e| format!("install crypto: {e}"))?;
+    crate::bindings::subtle::install_subtle(ctx)?;
+    Ok(())
+}
+
 pub fn install_window<'js>(
     ctx: &Ctx<'js>,
     bindings: &Rc<RefCell<BindingState>>,
@@ -7885,59 +7945,7 @@ pub fn install_window<'js>(
         .prop("devicePixelRatio", Accessor::from(get_dpr).enumerable())
         .map_err(|e| format!("install devicePixelRatio: {e}"))?;
 
-    // `window.crypto` (record 155: `getRandomValues` missing —
-    // Joel's log). The entropy is the OS RNG (`/dev/urandom`,
-    // read fresh per call by the Rust factory in the registry);
-    // the JS half does the WebCrypto validation: integer typed
-    // arrays only (`TypeMismatchError` otherwise, including
-    // `DataView` and float arrays), 65,536-byte quota
-    // (`QuotaExceededError`), fills the view's underlying bytes
-    // in place and returns the same array. `randomUUID` is the
-    // same entropy formatted as a v4 UUID. `crypto.subtle`
-    // landed in record 164 — see `bindings::subtle`.
-    let random_bytes = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, n: f64| -> rquickjs::Result<Value<'js>> {
-            use std::io::Read as _;
-            let n = n.clamp(0.0, 65_536.0) as usize;
-            let mut buf = vec![0u8; n];
-            let mut file = std::fs::File::open("/dev/urandom")
-                .map_err(|e| throw_type_error(&ctx, &format!("crypto: OS RNG unavailable: {e}")))?;
-            file.read_exact(&mut buf)
-                .map_err(|e| throw_type_error(&ctx, &format!("crypto: OS RNG read failed: {e}")))?;
-            let arr = rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), buf.as_slice())?;
-            Ok(arr.into_value())
-        },
-    )
-    .map_err(|e| format!("install crypto factory: {e}"))?;
-    let reg = registry(ctx).map_err(|e| format!("registry: {e}"))?;
-    reg.set("randomBytes", random_bytes)
-        .map_err(|e| format!("install crypto factory: {e}"))?;
-    ctx.eval::<(), _>(
-        "globalThis.crypto = { \
-           getRandomValues(array) { \
-             const tag = Object.prototype.toString.call(array); \
-             const ok = ['[object Int8Array]','[object Uint8Array]','[object Uint8ClampedArray]', \
-                         '[object Int16Array]','[object Uint16Array]','[object Int32Array]', \
-                         '[object Uint32Array]','[object BigInt64Array]','[object BigUint64Array]']; \
-             if (!ok.includes(tag)) \
-               throw new DOMException('getRandomValues: argument must be an integer typed array', 'TypeMismatchError'); \
-             if (array.byteLength > 65536) \
-               throw new DOMException('getRandomValues: byte length exceeds 65536', 'QuotaExceededError'); \
-             const bytes = globalThis[Symbol.for('pluto.registry')].randomBytes(array.byteLength); \
-             new Uint8Array(array.buffer, array.byteOffset, array.byteLength).set(bytes); \
-             return array; \
-           }, \
-           randomUUID() { \
-             const b = globalThis[Symbol.for('pluto.registry')].randomBytes(16); \
-             b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; \
-             const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join(''); \
-             return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20); \
-           } \
-         };",
-    )
-    .map_err(|e| format!("install crypto: {e}"))?;
-    crate::bindings::subtle::install_subtle(ctx)?;
+    install_crypto(ctx)?;
     let b = Rc::clone(bindings);
     let match_media = Function::new(
         ctx.clone(),

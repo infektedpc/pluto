@@ -160,6 +160,15 @@ pub struct TabJs {
     ws_tx: std::sync::mpsc::Sender<WsEvent>,
     /// Receiving end of the WebSocket-event channel.
     ws_rx: std::sync::mpsc::Receiver<WsEvent>,
+    /// Dedicated-worker events (record 165) from worker
+    /// threads. Drained each turn into Networking-source tasks.
+    worker_tx: std::sync::mpsc::Sender<crate::bindings::worker::WorkerEvent>,
+    /// Receiving end of the worker-event channel.
+    worker_rx: std::sync::mpsc::Receiver<crate::bindings::worker::WorkerEvent>,
+    /// When the last worker event drained (record 165): the
+    /// idle check grants live workers a short grace window so
+    /// a reply in flight is not mistaken for idleness.
+    last_worker_event: Option<Instant>,
     /// The WebSocket backend, re-attached the same way as the
     /// fetch backend.
     ws_backend: Option<std::sync::Arc<dyn WebSocketBackend>>,
@@ -196,6 +205,7 @@ impl TabJs {
         let (fetch_tx, fetch_rx) = std::sync::mpsc::channel();
         let (stream_tx, stream_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
         let mut realm = TabRealm::new(&config)?;
         Self::install_globals(&mut realm, &state)?;
         install_bindings(
@@ -205,6 +215,7 @@ impl TabJs {
             fetch_tx.clone(),
             stream_tx.clone(),
             ws_tx.clone(),
+            worker_tx.clone(),
         )?;
         let mut tab = Self {
             state,
@@ -227,6 +238,9 @@ impl TabJs {
             stream_rx,
             ws_tx,
             ws_rx,
+            worker_tx,
+            worker_rx,
+            last_worker_event: None,
             ws_backend: None,
             pending_modules: Vec::new(),
             next_module_id: 1,
@@ -978,12 +992,30 @@ impl TabJs {
         self.realm.eval_formatted(source).map_err(|e| e.to_string())
     }
 
+    /// How many dedicated workers (record 165) are still
+    /// alive on this tab. Diagnostics + tests; the page
+    /// cannot see this.
+    pub fn live_worker_count(&self) -> usize {
+        self.bindings
+            .borrow()
+            .workers
+            .values()
+            .filter(|h| h.is_alive())
+            .count()
+    }
+
     /// Navigate: fresh realm, cleared queues, bumped epoch. Pending
     /// work for the old document is dropped, never run. The host
     /// document and fetch backend are re-attached to the fresh
     /// binding state; listeners, wrappers, and pending fetches die
     /// with the old realm.
     pub fn navigate(&mut self) -> Result<(), JsError> {
+        // Dedicated workers belong to the old document
+        // (record 165): terminate them all before the fresh
+        // realm replaces the old. Fire-and-forget — a busy
+        // worker aborts on its interrupt flag; the tab thread
+        // never joins it.
+        crate::bindings::worker::terminate_all_workers(&self.bindings);
         // Rejections for the old document are not carried over.
         while self.rejection_rx.try_recv().is_ok() {}
         let old_epoch = self.state.borrow().epoch;
@@ -1020,6 +1052,7 @@ impl TabJs {
         let (fetch_tx, fetch_rx) = std::sync::mpsc::channel();
         let (stream_tx, stream_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
         let mut new_realm = TabRealm::new(&self.config)?;
         Self::install_globals(&mut new_realm, &new_state)?;
         install_bindings(
@@ -1029,6 +1062,7 @@ impl TabJs {
             fetch_tx.clone(),
             stream_tx.clone(),
             ws_tx.clone(),
+            worker_tx.clone(),
         )?;
         // Drop the old realm after the new one is installed: its
         // host-function closures hold `Rc` clones of the old state
@@ -1045,6 +1079,9 @@ impl TabJs {
         self.stream_rx = stream_rx;
         self.ws_tx = ws_tx;
         self.ws_rx = ws_rx;
+        self.worker_tx = worker_tx;
+        self.worker_rx = worker_rx;
+        self.last_worker_event = None;
         self.bytecode = BytecodeCache::new(DEFAULT_BYTECODE_CAPACITY_BYTES);
         self.pending_modules.clear();
         self.module_sources = ModuleSources::new();
@@ -1397,6 +1434,39 @@ impl TabJs {
         self.drain_fetch_completions();
         self.drain_stream_events();
         self.drain_ws_events();
+        self.drain_worker_events();
+    }
+
+    /// Move dedicated-worker events (record 165) into
+    /// Networking-source tasks. Same bridge as
+    /// `drain_ws_events`; the worker thread never touches the
+    /// tab realm itself.
+    fn drain_worker_events(&mut self) {
+        let events: Vec<crate::bindings::worker::WorkerEvent> =
+            self.worker_rx.try_iter().collect();
+        if !events.is_empty() {
+            self.last_worker_event = Some(Instant::now());
+        }
+        for event in events {
+            self.enqueue_host_task(
+                TaskSource::Networking,
+                Box::new(move |tab| {
+                    let bindings = Rc::clone(&tab.bindings);
+                    let result = tab.realm.with_ctx(|ctx| {
+                        crate::bindings::worker::dispatch_worker_event(
+                            &ctx, &bindings, event,
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                    if let Err(e) = result {
+                        tab.bindings
+                            .borrow_mut()
+                            .errors
+                            .push(format!("worker event failed: {e}"));
+                    }
+                }),
+            );
+        }
     }
 
     /// Run turns until no work remains (no tasks, microtasks, pending
@@ -1493,6 +1563,22 @@ impl TabJs {
                 .values()
                 .any(|s| s.send_flag)
             || !self.pending_modules.is_empty()
+            // Record 165: a live worker may be about to post a
+            // reply the loop cannot see yet. Grant a short
+            // grace window after the last worker event (or
+            // after spawn, stamped by the constructor's first
+            // drain) so `run_until_idle` waits for the reply
+            // instead of declaring idle mid-round-trip — but
+            // a quiet long-lived worker must not pin the loop
+            // forever, so the window is bounded.
+            || (crate::bindings::worker::any_worker_alive(&self.bindings)
+                && (self
+                    .last_worker_event
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+                    || crate::bindings::worker::any_worker_recently_spawned(
+                        &self.bindings,
+                        Duration::from_millis(300),
+                    )))
     }
 
     /// Move fetch outcomes delivered by backends into Networking
@@ -1582,6 +1668,17 @@ impl TabJs {
     fn next_wake(&self) -> Option<Instant> {
         let state = self.state.borrow();
         let mut wake = state.next_timer_deadline();
+        // Record 165: a live worker's reply arrives on a
+        // channel the loop cannot see a deadline for; poll
+        // briefly so replies dispatch promptly instead of
+        // waiting out a far timer.
+        if crate::bindings::worker::any_worker_alive(&self.bindings) {
+            let poll = Instant::now() + Duration::from_millis(2);
+            wake = Some(match wake {
+                Some(t) => t.min(poll),
+                None => poll,
+            });
+        }
         if state.visible && (!state.raf.is_empty() || state.render_requested) {
             wake = Some(match wake {
                 Some(t) => t.min(state.next_frame_at),

@@ -78,6 +78,7 @@ pub mod storage;
 pub mod streams;
 pub mod subtle;
 pub mod websocket;
+pub mod worker;
 pub mod xhr;
 #[cfg(test)]
 pub mod test_host;
@@ -425,6 +426,13 @@ pub struct BindingState {
     /// so a page with no custom elements pays one bool read
     /// per mutation and never enters the registry shim.
     pub custom_elements_active: bool,
+    /// Next dedicated-worker id (record 165).
+    pub next_worker_id: u64,
+    /// Live dedicated workers, by id: the tab-side handles
+    /// (command channel + terminate flag). Dropping a handle
+    /// terminates its worker thread, so a fresh `BindingState`
+    /// on navigation tears every worker down.
+    pub workers: HashMap<u64, worker::WorkerHandle>,
 }
 
 impl BindingState {
@@ -503,6 +511,8 @@ impl BindingState {
             xhr_fetches: HashMap::new(),
             loop_state: None,
             custom_elements_active: false,
+            next_worker_id: 1,
+            workers: HashMap::new(),
         }
     }
 }
@@ -608,6 +618,10 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         // `resolve_xhr_stream_event` / `fire_xhr_timeout` look the
         // object up here (same shape as `webSockets` above).
         "xmlHttpRequests",
+        // Record 165: live dedicated `Worker` objects, by
+        // worker id — message/error dispatch looks the object
+        // up here (same shape as `webSockets` above).
+        "workers",
         // Record 108: live `Range` wrappers, by range id, so the
         // same Range reads `===` to itself (`getRangeAt` /
         // `cloneRange`); and the singleton `Selection` wrapper,
@@ -949,11 +963,12 @@ pub fn install_bindings(
     fetch_tx: std::sync::mpsc::Sender<fetch::FetchCompletion>,
     stream_tx: std::sync::mpsc::Sender<fetch::FetchStreamEvent>,
     ws_tx: std::sync::mpsc::Sender<websocket::WsEvent>,
+    worker_tx: std::sync::mpsc::Sender<worker::WorkerEvent>,
 ) -> Result<(), JsError> {
     let bindings = Rc::clone(bindings);
     let state = Rc::clone(state);
     realm
-        .with_ctx(|ctx| install_bindings_in(ctx, &state, &bindings, fetch_tx, stream_tx, ws_tx))
+        .with_ctx(|ctx| install_bindings_in(ctx, &state, &bindings, fetch_tx, stream_tx, ws_tx, worker_tx))
         .map_err(JsError::Internal)
 }
 
@@ -964,6 +979,7 @@ fn install_bindings_in<'js>(
     fetch_tx: std::sync::mpsc::Sender<fetch::FetchCompletion>,
     stream_tx: std::sync::mpsc::Sender<fetch::FetchStreamEvent>,
     ws_tx: std::sync::mpsc::Sender<websocket::WsEvent>,
+    worker_tx: std::sync::mpsc::Sender<worker::WorkerEvent>,
 ) -> Result<(), String> {
     // The registry first: everything else stores into it.
     let _ = registry(&ctx).map_err(|e| format!("install registry: {e}"))?;
@@ -998,6 +1014,8 @@ fn install_bindings_in<'js>(
     storage::install_storage(&ctx, bindings).map_err(|e| format!("install storage: {e}"))?;
     permissions::install_permissions(&ctx, bindings).map_err(|e| format!("install permissions: {e}"))?;
     observers::install_observers(&ctx, bindings).map_err(|e| format!("install observers: {e}"))?;
+    worker::install_worker(&ctx, bindings, worker_tx)
+        .map_err(|e| format!("install Worker: {e}"))?;
     Ok(())
 }
 

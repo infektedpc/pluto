@@ -2490,6 +2490,70 @@ privacy controls, and extensibility.
   ungated, `isSecureContext` does not exist), so `subtle`
   matches; both move together when secure contexts
   land).
+  And dedicated Web Workers, first slice (Record 165:
+  next in Joel's API queue after crypto.subtle 164;
+  service workers, IndexedDB, WebGL, then no-JS mode
+  follow. `new Worker(url, {type, name})` is real, in
+  `crates/pluto-js/src/bindings/worker.rs`: classic and
+  module workers, script fetched through the existing
+  fetch backend / broker path as a same-origin fetch
+  (cross-origin script URLs throw `SecurityError`
+  synchronously, per spec; `blob:` and `data:` workers
+  carry inline source under the creator origin). A worker
+  is a thread inside the renderer process — the sandbox /
+  process model is unchanged, workers inherit the tab
+  renderer's sandbox — running its own QuickJS realm
+  (`TabRealm`) fully isolated from the tab realm: no JS
+  value crosses in either direction, messages cross as a
+  plain-Rust `CloneValue` over mpsc channels, and the
+  `Worker` object holds only its integer id, like every
+  other binding. Messaging both ways
+  (`postMessage`/`onmessage`/`addEventListener('message')`,
+  `MessageEvent` with data/origin/source) with structured
+  clone for primitives, plain objects, arrays, `Date`,
+  `RegExp`, `Map`/`Set`, `ArrayBuffer`, typed arrays,
+  `DataView`, `BigInt`, and `Error`; `ArrayBuffer`
+  transferables detach the sender's buffer. Messages
+  posted before the worker sets a handler queue until it
+  does. `DedicatedWorkerGlobalScope`: `self`, `name`,
+  `location`, `navigator` (real userAgent), `console`,
+  timers, `queueMicrotask`, `performance.now`, `atob`/
+  `btoa`, `close()`, classic `importScripts` (same-origin,
+  through the backend), a minimal broker-backed `fetch`
+  (status/ok/headers.get/text/json/arrayBuffer), and the
+  reused `Event`/`Blob`/`URL`/`structuredClone`/`crypto`
+  (incl. `subtle`) installs; `document`/`window` are
+  `undefined`, as in a browser. Lifecycle: `terminate()`,
+  tab navigation, and tab close all set an atomic flag
+  the realm's interrupt handler checks on every VM tick
+  (the flag rides `RealmConfig`), so even a worker in
+  `while (true) {}` aborts promptly and its thread exits
+  without the tab ever joining it; a merely long worker
+  task is bounded by the realm's 5 s script budget, then
+  interrupted with an `error` event and the worker stays
+  alive. Script load failures (HTTP status, network),
+  top-level throws, handler/timer throws, and unhandled
+  rejections all surface as `error` events on the
+  `Worker` object. Worker fetch/import request ids live
+  in a high-bit namespace so they cannot collide with
+  tab fetch ids in the backend's token map. Proven by
+  eight binding tests (round-trip object + transferred
+  ArrayBuffer, queued message + scope globals, module
+  worker with import graph, cross-origin block + blob/
+  data workers, error events + recovery, terminate of a
+  busy loop with the tab responsive, fetch +
+  importScripts + `close()`, navigation teardown) and an
+  engine test over real HTTP (page spawns worker,
+  computed reply titles the page). Not built, absent
+  rather than faked: nested workers (`Worker` is
+  `undefined` inside a worker), `SharedWorker`, service
+  workers (a later record), `MessageChannel`/
+  `MessagePort`, transferables other than `ArrayBuffer`,
+  cyclic structured clone (throws `DataCloneError`;
+  shared references duplicate), `worker-src` CSP
+  enforcement (the script fetch is a same-origin fetch),
+  full `Response` in worker `fetch`, and
+  `TextEncoder`/`TextDecoder` (absent page-side too)).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

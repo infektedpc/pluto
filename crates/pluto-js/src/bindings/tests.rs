@@ -1422,7 +1422,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.31`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.32`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1433,7 +1433,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.31");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.32");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -5733,13 +5733,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.31` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.32` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.31");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.32");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5748,7 +5748,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.31");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.32");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -6887,4 +6887,360 @@ fn record155_owner_document_and_log_sweep() {
         read_str(&mut tab, "__r"),
         "|true||true|true|true|https:|true|true"
     );
+}
+
+// ---------------------------------------------------------- record 165
+
+/// A per-URL fake backend for worker tests: exact-URL routes
+/// answer `(status, body)`; anything else is a 404. Records
+/// every request (worker script/import/fetch traffic included).
+struct RouteBackend {
+    routes: HashMap<String, (u16, String)>,
+    requests: Arc<Mutex<Vec<FetchRequest>>>,
+}
+
+impl RouteBackend {
+    fn new(routes: &[(&str, u16, &str)]) -> (Arc<Self>, Arc<Mutex<Vec<FetchRequest>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(Self {
+            routes: routes
+                .iter()
+                .map(|(url, status, body)| (url.to_string(), (*status, body.to_string())))
+                .collect(),
+            requests: Arc::clone(&requests),
+        });
+        (backend, requests)
+    }
+}
+
+impl FetchBackend for RouteBackend {
+    fn document_origin(&self) -> Option<Origin> {
+        Some(Origin::from_url("https://example.com/"))
+    }
+
+    fn start_fetch(&self, request: FetchRequest, done: mpsc::Sender<FetchCompletion>) {
+        let id = request.id;
+        let (status, body) = self
+            .routes
+            .get(&request.url)
+            .cloned()
+            .unwrap_or((404, "not found".to_string()));
+        self.requests.lock().unwrap().push(request);
+        let _ = done.send(FetchCompletion {
+            id,
+            result: Ok(FetchResponse {
+                status,
+                status_text: if status == 200 { "OK" } else { "Not Found" }.to_string(),
+                headers: vec![("content-type".to_string(), "text/javascript".to_string())],
+                body: body.into_bytes(),
+                response_type: ResponseType::Basic,
+            }),
+        });
+    }
+}
+
+fn worker_tab(routes: &[(&str, u16, &str)]) -> (TabJs, Arc<Mutex<Vec<FetchRequest>>>) {
+    let mut tab = test_tab();
+    let (backend, requests) = RouteBackend::new(routes);
+    tab.set_fetch_backend(backend);
+    (tab, requests)
+}
+
+/// Drive the loop until `expr` (a JS boolean) holds, or panic
+/// with the page's `__r` / `__err` for diagnosis.
+fn wait_for(tab: &mut TabJs, expr: &str, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        tab.run_until_idle().unwrap();
+        if read_bool(tab, expr) {
+            return;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!(
+                "timed out waiting for {what}: __r={:?} __err={:?}",
+                tab.eval_value("String(globalThis.__r)").ok(),
+                tab.eval_value("String(globalThis.__err)").ok(),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn record165_worker_round_trip_object_and_arraybuffer() {
+    // The brief's core proof: spawn from a (fake) network
+    // script, round-trip structured data (object + ArrayBuffer,
+    // transferred), worker computes and replies.
+    let (mut tab, requests) = worker_tab(&[(
+        "https://example.com/worker.js",
+        200,
+        "onmessage = (e) => { \
+           const bytes = new Uint8Array(e.data.buf); \
+           postMessage({ sum: e.data.n * 2, bytes: Array.from(bytes), \
+                         tag: e.data.tag, origin: e.origin }); \
+         };",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; globalThis.__err = ''; \
+         const w = new Worker('/worker.js'); \
+         w.onerror = (e) => { globalThis.__err = e.message; }; \
+         w.onmessage = (e) => { \
+           globalThis.__r = [e.data.sum, e.data.bytes.join('-'), e.data.tag, \
+                             e.origin, e instanceof MessageEvent, e.type].join('|'); \
+         }; \
+         const buf = new Uint8Array([1, 2, 3]).buffer; \
+         w.postMessage({ n: 21, tag: 'hi', buf }, [buf]); \
+         globalThis.__detached = buf.byteLength;",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "worker reply");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "42|1-2-3|hi|https://example.com|true|message"
+    );
+    assert_eq!(read_num(&mut tab, "__detached"), 0.0, "transfer detaches");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+    // The script rode the fetch backend as a same-origin GET.
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].url, "https://example.com/worker.js");
+    assert_eq!(reqs[0].mode, RequestMode::SameOrigin);
+}
+
+#[test]
+fn record165_worker_queued_message_and_globals() {
+    // A message posted before the worker sets its handler
+    // queues and is delivered once the handler exists. The
+    // worker scope reports itself honestly: self/location/
+    // navigator/name, no document/window.
+    let (mut tab, _requests) = worker_tab(&[(
+        "https://example.com/slow.js",
+        200,
+        "setTimeout(() => { \
+           onmessage = (e) => postMessage([ \
+             e.data, name, location.href, location.origin, \
+             navigator.userAgent.includes('Pluto/'), \
+             typeof document, typeof window, self === globalThis, \
+             typeof DedicatedWorkerGlobalScope, typeof Worker, \
+             typeof crypto.subtle.digest, typeof structuredClone, \
+           ].join('|')); \
+         }, 50);",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         const w = new Worker('/slow.js', { name: 'greeter' }); \
+         w.onmessage = (e) => { globalThis.__r = e.data; }; \
+         w.postMessage('early');",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "queued message reply");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "early|greeter|https://example.com/slow.js|https://example.com|\
+         true|undefined|undefined|true|function|undefined|function|function"
+    );
+}
+
+#[test]
+fn record165_module_worker() {
+    let (mut tab, _requests) = worker_tab(&[
+        (
+            "https://example.com/mod.js",
+            200,
+            "import { triple } from './dep.js'; \
+             addEventListener('message', (e) => postMessage(triple(e.data)));",
+        ),
+        (
+            "https://example.com/dep.js",
+            200,
+            "export function triple(n) { return n * 3; }",
+        ),
+    ]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; globalThis.__err = ''; \
+         const w = new Worker('/mod.js', { type: 'module' }); \
+         w.onerror = (e) => { globalThis.__err = e.message; }; \
+         w.onmessage = (e) => { globalThis.__r = String(e.data); }; \
+         w.postMessage(14);",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "module worker reply");
+    assert_eq!(read_str(&mut tab, "__r"), "42");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+}
+
+#[test]
+fn record165_cross_origin_blocked_blob_and_data_workers() {
+    let (mut tab, _requests) = worker_tab(&[]);
+    run(
+        &mut tab,
+        "globalThis.__r = ''; \
+         try { new Worker('https://evil.example/w.js'); globalThis.__r += 'no-throw|'; } \
+         catch (e) { globalThis.__r += e.name + '|'; } \
+         try { new Worker('/w.js', { type: 'weird' }); globalThis.__r += 'no-throw|'; } \
+         catch (e) { globalThis.__r += e.name + '|'; } \
+         globalThis.__replies = []; \
+         const blobUrl = URL.createObjectURL(new Blob( \
+           ['onmessage = (e) => postMessage(e.data + 1);'], \
+           { type: 'text/javascript' })); \
+         const bw = new Worker(blobUrl); \
+         bw.onmessage = (e) => { __replies.push('blob:' + e.data); }; \
+         bw.postMessage(1); \
+         const dw = new Worker('data:text/javascript,' + \
+           encodeURIComponent('onmessage = (e) => postMessage(e.data + 2);')); \
+         dw.onmessage = (e) => { __replies.push('data:' + e.data); }; \
+         dw.postMessage(2);",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "SecurityError|TypeError|");
+    wait_for(&mut tab, "__replies.length === 2", "blob+data replies");
+    assert_eq!(
+        read_str(&mut tab, "__replies.sort().join(',')"),
+        "blob:2,data:4"
+    );
+}
+
+#[test]
+fn record165_worker_error_events() {
+    // Load failure, top-level throw, and handler throw all
+    // surface as `error` events; after a handler throw the
+    // worker stays alive and answers the next message.
+    let (mut tab, _requests) = worker_tab(&[
+        (
+            "https://example.com/boom.js",
+            200,
+            "throw new Error('top-level boom');",
+        ),
+        (
+            "https://example.com/flaky.js",
+            200,
+            "let first = true; \
+             onmessage = (e) => { \
+               if (first) { first = false; throw new Error('handler boom'); } \
+               postMessage('recovered:' + e.data); \
+             };",
+        ),
+    ]);
+    run(
+        &mut tab,
+        "globalThis.__errs = []; globalThis.__r = 'pending'; \
+         const missing = new Worker('/missing.js'); \
+         missing.onerror = (e) => { __errs.push('missing:' + e.message); }; \
+         const boom = new Worker('/boom.js'); \
+         boom.onerror = (e) => { __errs.push('boom:' + e.message); }; \
+         const flaky = new Worker('/flaky.js'); \
+         flaky.onerror = (e) => { __errs.push('flaky:' + e.message); }; \
+         flaky.onmessage = (e) => { globalThis.__r = e.data; }; \
+         flaky.postMessage('one'); \
+         setTimeout(() => flaky.postMessage('two'), 100);",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "flaky recovery reply");
+    assert_eq!(read_str(&mut tab, "__r"), "recovered:two");
+    wait_for(&mut tab, "__errs.length === 3", "three error events");
+    let errs = read_str(&mut tab, "__errs.sort().join(';;')");
+    assert!(errs.contains("HTTP 404"), "load failure named: {errs}");
+    assert!(errs.contains("top-level boom"), "top-level: {errs}");
+    assert!(errs.contains("handler boom"), "handler: {errs}");
+}
+
+#[test]
+fn record165_terminate_stops_busy_worker_tab_responsive() {
+    // A worker in an infinite loop must not wedge the tab,
+    // and terminate() must actually stop its thread (the
+    // interrupt flag aborts the VM mid-loop).
+    let (mut tab, _requests) = worker_tab(&[(
+        "https://example.com/busy.js",
+        200,
+        "onmessage = () => { postMessage('spinning'); while (true) {} };",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         globalThis.__w = new Worker('/busy.js'); \
+         __w.onmessage = (e) => { globalThis.__r = e.data; }; \
+         __w.postMessage('go');",
+    );
+    wait_for(&mut tab, "__r === 'spinning'", "busy worker started");
+    assert_eq!(tab.live_worker_count(), 1);
+    // The tab realm stays responsive while the worker spins.
+    assert_eq!(read_num(&mut tab, "6 * 7"), 42.0);
+    run(&mut tab, "__w.terminate();");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tab.live_worker_count() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "terminate did not stop the busy worker thread"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // And the tab still works afterwards.
+    assert_eq!(read_num(&mut tab, "1 + 1"), 2.0);
+}
+
+#[test]
+fn record165_worker_fetch_importscripts_and_close() {
+    let (mut tab, _requests) = worker_tab(&[
+        (
+            "https://example.com/main.js",
+            200,
+            "importScripts('/lib.js'); \
+             onmessage = async (e) => { \
+               const resp = await fetch('/data.json'); \
+               const data = await resp.json(); \
+               postMessage([libValue, resp.status, resp.ok, data.answer].join('|')); \
+               close(); \
+             };",
+        ),
+        (
+            "https://example.com/lib.js",
+            200,
+            "globalThis.libValue = 'from-lib';",
+        ),
+        ("https://example.com/data.json", 200, "{\"answer\": 42}"),
+    ]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; globalThis.__err = ''; \
+         const w = new Worker('/main.js'); \
+         w.onerror = (e) => { globalThis.__err = e.message; }; \
+         w.onmessage = (e) => { globalThis.__r = e.data; }; \
+         w.postMessage('go');",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "fetch+importScripts reply");
+    assert_eq!(read_str(&mut tab, "__r"), "from-lib|200|true|42");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+    // close() inside the worker ends its thread.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tab.live_worker_count() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "close() did not end the worker thread"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn record165_navigation_terminates_workers() {
+    let (mut tab, _requests) = worker_tab(&[(
+        "https://example.com/busy.js",
+        200,
+        "onmessage = () => { while (true) {} };",
+    )]);
+    run(
+        &mut tab,
+        "const w = new Worker('/busy.js'); w.postMessage('go');",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(tab.live_worker_count(), 1);
+    tab.navigate().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tab.live_worker_count() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "navigation did not terminate the worker"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // The fresh realm has Worker again.
+    assert_eq!(read_str(&mut tab, "typeof Worker"), "function");
 }

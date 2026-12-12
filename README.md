@@ -88,7 +88,9 @@ directory (`~/.config/pluto/`).
   Intersection observers, History API, Web Components
   (`customElements`) and Shadow DOM (open/closed roots, slots, style
   encapsulation, event retargeting), `crypto.getRandomValues` /
-  `randomUUID`.
+  `randomUUID` / `crypto.subtle` (symmetric first slice), and
+  dedicated Web Workers (classic + module, structured-clone
+  messaging, `importScripts`, worker `fetch`).
 - **DevTools**: console + REPL, DOM/style inspector with pick and
   highlight, matched rules with live CSS overrides, network waterfall,
   and a terminal (also reachable from the external `pluto` CLI).
@@ -191,9 +193,11 @@ HSTS still upgrades its own hosts, and the mode can be turned on in
 Pluto loads many real sites, but plenty of the platform is missing or
 partial. Absent rather than faked:
 
-- No `crypto.subtle`, Workers, service workers, WebGL, WebRTC, or
-  MediaSource Extensions. IndexedDB is a minimal stub, not a real
-  database.
+- No service workers, SharedWorker, nested workers, WebGL, WebRTC,
+  or MediaSource Extensions. IndexedDB is a minimal stub, not a
+  real database. Dedicated workers are a first slice: no
+  `MessageChannel`, transferables are `ArrayBuffer`-only, and
+  cyclic structured clone throws instead of cloning.
 - No declarative shadow DOM, `::slotted()` / `::part`, form-associated
   custom elements, or `ElementInternals`; shadow `<link>` stylesheets
   aren't fetched yet.
@@ -211,8 +215,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2049 tests, all passing** (12 ignored), as of
-record 164. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2058 tests, all passing** (12 ignored), as of
+record 165. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

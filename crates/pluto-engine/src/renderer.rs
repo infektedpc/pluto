@@ -10340,6 +10340,22 @@ mod tests {
                     // Pure green: an exact f32 colour, so the test's
                     // exact-equality check on the glyph colour holds.
                     ("text/css", "p { color: #00ff00; }".to_string())
+                } else if path == "/worker-page" {
+                    // Record 165: the page spawns a dedicated
+                    // worker, round-trips an object + a
+                    // transferred ArrayBuffer, and titles itself
+                    // with the computed reply.
+                    (
+                        "text/html",
+                        "<!doctype html><html><head><title>Worker Page</title></head><body>                         <p>worker page</p><script>                         const w = new Worker('/worker.js');                         w.onmessage = (e) => { document.title =                            'worker:' + e.data.sum + ':' + e.data.bytes.join('-'); };                         w.onerror = (e) => { document.title = 'worker-error:' + e.message; };                         const buf = new Uint8Array([4, 5, 6]).buffer;                         w.postMessage({ n: 21, buf }, [buf]);                         </script></body></html>"
+                            .to_string(),
+                    )
+                } else if path == "/worker.js" {
+                    (
+                        "text/javascript",
+                        "onmessage = (e) => {                            postMessage({ sum: e.data.n * 2,                                          bytes: Array.from(new Uint8Array(e.data.buf)) });                          };"
+                            .to_string(),
+                    )
                 } else {
                     ("text/html", EXAMPLE_COM.to_string())
                 };
@@ -11364,6 +11380,51 @@ mod tests {
             "the old title must not re-emit during the stall"
         );
         assert!(new_titled, "the slow page's own title still arrives");
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 165 functional proof: a page served over real
+    /// HTTP spawns a dedicated worker from the same origin;
+    /// the worker script is fetched through the broker path,
+    /// an object + transferred ArrayBuffer round-trips, and
+    /// the computed reply lands in the page title.
+    #[tokio::test]
+    async fn record165_worker_round_trip_over_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/worker-page", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut reply_title = None;
+        while std::time::Instant::now() < deadline {
+            let Some(event) = next_renderer_event(&mut event_rx).await else {
+                break;
+            };
+            if let RendererToBrowser::TitleChanged { title, .. } = event
+                && (title.starts_with("worker:") || title.starts_with("worker-error:"))
+            {
+                reply_title = Some(title);
+                break;
+            }
+        }
+        assert_eq!(
+            reply_title.as_deref(),
+            Some("worker:42:4-5-6"),
+            "the worker reply titles the page"
+        );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");

@@ -52,7 +52,7 @@
 
 use std::ffi::{CStr, CString};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -100,6 +100,11 @@ pub struct RealmConfig {
     /// Where unhandled promise rejections are reported. If `None`,
     /// rejections are dropped on the floor (tests that care pass one).
     pub rejection_sink: Option<mpsc::Sender<String>>,
+    /// External interrupt flag (record 165): when supplied, the
+    /// realm's interrupt handler checks this flag, so another
+    /// thread can abort running JS promptly. Worker realms
+    /// pass the tab-side terminate flag here.
+    pub interrupt_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for RealmConfig {
@@ -108,6 +113,7 @@ impl Default for RealmConfig {
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
             script_budget: DEFAULT_SCRIPT_BUDGET,
             rejection_sink: None,
+            interrupt_flag: None,
         }
     }
 }
@@ -133,6 +139,14 @@ pub struct TabRealm {
     /// when disarmed. Read by the interrupt handler (which runs on the
     /// VM thread — the owner thread — while JS executes).
     deadline_ms: Arc<AtomicU64>,
+    /// External interrupt (record 165): set from another thread
+    /// to abort whatever JS is running on the next VM tick,
+    /// regardless of the armed budget. This is how
+    /// `worker.terminate()` stops a busy worker without the
+    /// tab thread ever joining it. The handle is shared via
+    /// [`TabRealm::interrupt_handle`]; tab realms simply never
+    /// set it.
+    interrupt_flag: Arc<AtomicBool>,
     /// Set when the watchdog fires. A poisoned realm must not be
     /// entered again; the host drops it and creates a fresh one.
     poisoned: bool,
@@ -149,14 +163,21 @@ impl TabRealm {
             .map_err(|e| JsError::Internal(format!("AsyncRuntime::new: {e}")))?;
         let created = Instant::now();
         let deadline_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let interrupt_flag = config
+            .interrupt_flag
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
         // Wall-clock interrupt handler (Svix pattern): the VM calls this
         // regularly while executing; returning true raises an
         // uncatchable exception and returns control to the caller.
         let handler_deadline = Arc::clone(&deadline_ms);
+        let handler_interrupt = Arc::clone(&interrupt_flag);
         let handler_created = created;
         let handler = move || {
-            handler_created.elapsed().as_millis() as u64 > handler_deadline.load(Ordering::Relaxed)
+            handler_interrupt.load(Ordering::Relaxed)
+                || handler_created.elapsed().as_millis() as u64
+                    > handler_deadline.load(Ordering::Relaxed)
         };
 
         // Unhandled-rejection tracker (HTML `HostPromiseRejectionTracker`):
@@ -190,6 +211,7 @@ impl TabRealm {
             context,
             created,
             deadline_ms,
+            interrupt_flag,
             poisoned: false,
             script_budget,
         })
@@ -211,6 +233,14 @@ impl TabRealm {
         let loader = crate::module_loader::PlutoLoader::new(sources);
         block_on_sync(self.runtime.set_loader(resolver, loader));
         Ok(())
+    }
+
+    /// The external interrupt flag (record 165): setting it
+    /// from any thread aborts running JS on the next VM tick.
+    /// Worker realms hand this to the tab-side handle so
+    /// `terminate()` is prompt even mid-loop.
+    pub fn interrupt_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.interrupt_flag)
     }
 
     /// The budget applied to each evaluation.
@@ -247,14 +277,14 @@ impl TabRealm {
     }
 
     /// Arm the wall-clock deadline for one evaluation, `budget` from now.
-    fn arm_budget(&self, budget: Duration) {
+    pub(crate) fn arm_budget(&self, budget: Duration) {
         let deadline = self.created.elapsed().as_millis() as u64
             + budget.as_millis() as u64;
         self.deadline_ms.store(deadline, Ordering::Relaxed);
     }
 
     /// Disarm the deadline (no evaluation running).
-    fn disarm_budget(&self) {
+    pub(crate) fn disarm_budget(&self) {
         self.deadline_ms.store(u64::MAX, Ordering::Relaxed);
     }
 
