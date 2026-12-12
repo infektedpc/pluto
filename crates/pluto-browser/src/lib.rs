@@ -66,7 +66,7 @@ use pluto_ipc::{BrowserToRenderer, CommandSender, Destination, InputEvent, Rende
 use pluto_paint::{DisplayList, Resource, ResourceId, ResourceTable, decode_image, perf, resize_rgba};
 use std::collections::HashSet;
 use std::sync::Arc;
-use viewport::WebViewport;
+use viewport::{SharedThumbnail, ThumbnailSlot, WebViewport};
 
 /// One session-history entry (Stage 16 Phase 3, Rec 8 — finisher):
 /// the committed URL, the `history.state` JSON the page pushed for
@@ -310,13 +310,17 @@ struct Tab {
     favicon_id: Option<ResourceId>,
     /// Favicons this tab already knows, by serialized origin
     /// (Record 93): the site favicon's resource id when the
-    /// origin has one, `None` when it has none. The worker only
-    /// fetches an origin's favicon once per tab (its per-origin
-    /// attempt is spent after the first visit), so a Back/Forward
-    /// traversal or reload never re-reports the favicon — the
-    /// shell restores it from here on navigation instead of
-    /// leaving the default icon (or the previous site's) showing.
+    /// origin has one, `None` when the last attempt failed.
+    /// Record 159: the worker re-reports on every commit (adopt
+    /// a scanner-fetched icon, retry a failed one), so this map
+    /// is only the instant-restore cache for navigation start —
+    /// a remembered `None` is overwritten by the next commit's
+    /// retry, never a session blacklist.
     favicon_by_origin: std::collections::HashMap<String, Option<ResourceId>>,
+    /// Record 159: the tab's captured thumbnail for the hover
+    /// preview, shared with the viewport (capture runs in
+    /// `Primitive::prepare`; see `viewport::ThumbnailSlot`).
+    thumbnail: SharedThumbnail,
     /// The address bar's text for this tab.
     url_input: String,
     /// The committed URL for this tab.
@@ -504,6 +508,7 @@ impl Tab {
             title: url.clone(),
             favicon_id: None,
             favicon_by_origin: std::collections::HashMap::new(),
+            thumbnail: Arc::new(std::sync::Mutex::new(ThumbnailSlot::default())),
             url_input: url.clone(),
             active_url: url.clone(),
             status: format!("Loading {url}…"),
@@ -3012,16 +3017,17 @@ impl PlutoBrowser {
             }
             tab.status = format!("Loading {url}…");
             tab.progress = None;
-            // Record 93: the new page starts on the default
-            // (Pluto) icon — unless this tab already knows the
-            // new origin's favicon, in which case it is restored
-            // at once. The worker will not re-report it on a
-            // traversal or reload (its per-origin attempt is
-            // spent), so without this a Back/Forward would leave
-            // the default icon on a page whose favicon is already
-            // in this tab's table.
+            // Record 93 + 159: the new page starts on the
+            // default (Pluto) icon — unless this tab already
+            // knows the new origin's favicon, restored at once
+            // so a Back/Forward doesn't flash the default. The
+            // worker re-reports at commit either way (adopting
+            // the scanner's fetch or retrying a failure).
             let origin = pluto_ipc::origin_of(&url);
             tab.favicon_id = tab.favicon_by_origin.get(&origin).copied().flatten();
+            // Record 159: the old page's thumbnail must not
+            // preview for the new page.
+            tab.thumbnail.lock().unwrap().clear();
             tab.renderer_tx.is_some()
         };
         if has_renderer {
@@ -3441,17 +3447,16 @@ impl PlutoBrowser {
     }
 
     /// The tab preview popup (record 142, Firefox-style round):
-    /// the hovered tab's title + URL + a thumbnail placeholder,
-    /// under the header strip and anchored to the tab's strip
-    /// position (see `tab_preview_left`). The popup holds no
-    /// interactive widgets, so it never takes focus, and it
-    /// closes when the mouse leaves the tab chip
-    /// (`TabPreviewLeave`) or the tab list changes. There is
-    /// no thumbnail source in the shell — no page capture
-    /// exists — so the thumbnail area is an honestly labelled
-    /// placeholder, never a faked screenshot. A tab with no
-    /// title shows its URL as the heading (the URL is real,
-    /// not an invented title).
+    /// the hovered tab's title + URL + thumbnail, under the
+    /// header strip and anchored to the tab's strip position
+    /// (see `tab_preview_left`). The popup holds no interactive
+    /// widgets, so it never takes focus, and it closes when the
+    /// mouse leaves the tab chip (`TabPreviewLeave`) or the tab
+    /// list changes. Record 159: the thumbnail is a real
+    /// offscreen capture of the tab's display list (see
+    /// `viewport::ThumbnailSlot`); a tab that never painted
+    /// (opened in background, crashed, still loading) keeps the
+    /// honestly labelled placeholder, never a faked screenshot.
     fn tab_preview_overlay(&self) -> Option<Element<'_, Message>> {
         let index = self.tab_preview?;
         let tab = self.tabs.get(index)?;
@@ -3465,11 +3470,7 @@ impl PlutoBrowser {
             self.tab_scroll_offset,
             self.window_size.0,
         );
-        let title = if tab.title.is_empty() {
-            tab.active_url.clone()
-        } else {
-            tab.title.clone()
-        };
+        let title = tab_label(tab);
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         items.push(
             widget::row([
@@ -3489,29 +3490,52 @@ impl PlutoBrowser {
                 .width(Length::Fill)
                 .into(),
         );
-        items.push(
-            widget::container(
-                widget::text("Thumbnail not captured").size(11),
-            )
-            .width(Length::Fill)
-            .height(Length::Fixed(130.0))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(|theme: &cosmic::Theme| {
-                use cosmic::iced::core::{Background, Border, Color, border::Radius};
-                let component = &theme.current_container().component;
-                cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(Color::from(component.base))),
-                    border: Border {
-                        radius: Radius::from(4.0),
-                        width: 1.0,
-                        color: Color::from(component.divider),
-                    },
-                    ..Default::default()
-                }
-            })
-            .into(),
-        );
+        // Record 159: the captured thumbnail when there is one
+        // (a fresh handle per view build, like the favicon —
+        // 256x144 re-upload on hover frames only), else the
+        // honest placeholder.
+        let thumbnail = tab
+            .thumbnail
+            .lock()
+            .unwrap()
+            .image
+            .as_ref()
+            .map(|image| (image.width, image.height, image.rgba.clone()));
+        match thumbnail {
+            Some((width, height, rgba)) => {
+                let handle =
+                    cosmic::iced::widget::image::Handle::from_rgba(width, height, rgba);
+                items.push(
+                    cosmic::iced::widget::image(handle)
+                        .width(Length::Fill)
+                        .height(Length::Fixed(130.0))
+                        .into(),
+                );
+            }
+            None => items.push(
+                widget::container(
+                    widget::text("Thumbnail not captured").size(11),
+                )
+                .width(Length::Fill)
+                .height(Length::Fixed(130.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(|theme: &cosmic::Theme| {
+                    use cosmic::iced::core::{Background, Border, Color, border::Radius};
+                    let component = &theme.current_container().component;
+                    cosmic::iced::widget::container::Style {
+                        background: Some(Background::Color(Color::from(component.base))),
+                        border: Border {
+                            radius: Radius::from(4.0),
+                            width: 1.0,
+                            color: Color::from(component.divider),
+                        },
+                        ..Default::default()
+                    }
+                })
+                .into(),
+            ),
+        }
         let panel = widget::column(items).spacing(8).padding(8);
         let boxed = widget::container(panel)
             .width(Length::Fixed(TAB_PREVIEW_WIDTH))
@@ -3822,9 +3846,9 @@ impl PlutoBrowser {
         let active = index == self.active_tab;
         let mut row_children: Vec<Element<'_, Message>> = vec![self.favicon_element(tab)];
         let title = if tab.frozen {
-            format!("❄ {}", tab.title)
+            format!("❄ {}", tab_label(tab))
         } else {
-            tab.title.clone()
+            tab_label(tab)
         };
         // Record 134: the title is scheme white, not the
         // inherited theme text colour — the chip sits on the dark
@@ -6056,6 +6080,39 @@ pub const HOVER_TICK_STEP: f32 = 1.0 / 18.0;
 /// The initial letter for a URL: the host's first character
 /// ("example.com" → 'E'), else the title's first character,
 /// else '?'.
+/// Record 159: what a tab chip / preview heading shows. The
+/// page title when one has arrived; before that the tab's
+/// title field holds the full URL (set at navigation start),
+/// which clipped to a useless "https://" in the strip — Joel's
+/// tabs were indistinguishable, so he couldn't see he'd gone
+/// from slow.com to pastebin (2026-12-11). Show the host
+/// instead until the real title lands. Non-web URLs
+/// (`about:blank`, settings) keep their own text.
+fn tab_label(tab: &Tab) -> String {
+    if !tab.title.is_empty() && tab.title != tab.active_url {
+        return tab.title.clone();
+    }
+    host_label(&tab.active_url).unwrap_or_else(|| tab.active_url.clone())
+}
+
+/// The host part of an http(s) URL for `tab_label`: scheme,
+/// credentials, port, and path stripped, a leading `www.`
+/// dropped. `None` for non-web or hostless URLs.
+fn host_label(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = host.split(':').next()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
 fn initial_letter(url: &str, title: &str) -> char {
     let host = url
         .strip_prefix("https://")
@@ -8598,6 +8655,18 @@ impl Application for PlutoBrowser {
                         if is_active {
                             self.sync_window_title();
                         }
+                        // Record 159: capture the tab thumbnail
+                        // once the committed page's list presents
+                        // (the request names the list showing
+                        // now — the old page — so capture waits
+                        // for a different one). A background tab's
+                        // request stays pending until it is shown
+                        // and painted.
+                        {
+                            let tab = &self.tabs[tab_index];
+                            let current = Arc::as_ptr(&tab.compositor.display()) as usize;
+                            tab.thumbnail.lock().unwrap().request(current);
+                        }
                         // Record 100: the committed document asked
                         // for a meta refresh. Schedule it as a
                         // delayed task — the fire-time epoch guard
@@ -8937,14 +9006,12 @@ impl Application for PlutoBrowser {
                     RendererToBrowser::FaviconChanged { resource_id } => {
                         // Stage 11 Rec 7: the tab's favicon, shown
                         // in the tab strip (`None` = default icon).
-                        // Record 93: remember it by origin — the
-                        // worker fetches an origin's favicon once
-                        // per tab, so a traversal or reload never
-                        // re-reports it; `commit_tab` restores it
-                        // from here. `None` is remembered too: the
-                        // origin is known to have no favicon, so a
-                        // revisit restores the default icon at
-                        // once instead of flashing the old site's.
+                        // Record 93 + 159: remember it by origin
+                        // for instant restore at navigation start;
+                        // the worker re-reports at every commit, so
+                        // a remembered `None` (last attempt failed)
+                        // is retried and overwritten, not a
+                        // blacklist.
                         let tab = &mut self.tabs[tab_index];
                         let origin = pluto_ipc::origin_of(&tab.active_url);
                         tab.favicon_by_origin.insert(origin, resource_id);
@@ -11493,6 +11560,7 @@ impl Application for PlutoBrowser {
                     (sx * active.zoom, sy * active.zoom)
                 },
                 video_dirty: Arc::clone(&active.video_dirty),
+                thumbnail: Arc::clone(&active.thumbnail),
                 // Stage 25: the worker's cursor shape for the
                 // page under the pointer — the viewport mirrors
                 // it through `mouse_interaction`.
@@ -12756,6 +12824,28 @@ mod tests {
     // the chip background (right) across exactly the fade
     // width — the stops and the direction are asserted on the
     // gradient data, without rendering.
+        /// Record 159: before the page title arrives the tab
+    /// label is the host, never the full URL clipping to
+    /// "https://"; the real title wins once it lands.
+    #[test]
+    fn record159_tab_label_shows_host_until_title_arrives() {
+        let mut tab = Tab::new(1, "https://www.slow.com/".to_string());
+        assert_eq!(tab_label(&tab), "slow.com");
+        tab.active_url = "https://pastebin.com/raw/4bEbyYdE".to_string();
+        tab.title = tab.active_url.clone();
+        assert_eq!(tab_label(&tab), "pastebin.com");
+        tab.title = "Slow Loot".to_string();
+        assert_eq!(tab_label(&tab), "Slow Loot");
+        tab.active_url = "about:blank".to_string();
+        tab.title = tab.active_url.clone();
+        assert_eq!(tab_label(&tab), "about:blank");
+        assert_eq!(
+            host_label("http://user@127.0.0.1:8080/x?y").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(host_label("about:settings"), None);
+    }
+
     #[test]
     fn tab_title_fade_gradient_runs_transparent_to_chip() {
         let end = cosmic::iced::core::Color::from_rgb(0.2, 0.3, 0.4);
@@ -16894,7 +16984,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.26"));
+        assert!(response.output.contains("pluto 0.10.27"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17289,7 +17379,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.26"));
+        assert!(version.output.contains("0.10.27"));
         // The IPC protocol version (Record 141 bumped it 27 ->
         // 28: the page-zoom handshake — `BrowserToRenderer`
         // gains `SetZoom`, appended last so existing postcard
@@ -17331,7 +17421,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.26"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.27"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

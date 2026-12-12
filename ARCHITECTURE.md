@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.26 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.27 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2272,7 +2272,34 @@ privacy controls, and extensibility.
   from the header bar's, so one tab faded and the rest
   hard-clipped; every tab now fades to its own chip
   colour. Tab thumbnails and favicons are explicitly not
-  in this record).
+  in this record). And tab favicons + thumbnails (Record
+  159: Joel's tabs all showed Pluto's icon and read
+  "https://", and the hover preview always said "Thumbnail
+  not captured". Favicons: the preload scanner discovers
+  `<link rel=icon>` during the parse and reports it as an
+  ordinary image, so by commit the icon was already Ready
+  (or Broken, or in flight) in the store — the commit-time
+  `request()` then returned false and emitted nothing,
+  while per-origin attempted/missing sets made every later
+  visit a no-op too, so no `FaviconChanged` ever fired for
+  a site with a link icon. Now every commit adopts a Ready
+  icon (`ResourceReady` re-sent, then `FaviconChanged`),
+  adopts an in-flight one by name so its outcome reports,
+  and retries a Broken/absent one — a failure retries on
+  the next navigation/reload, never a session blacklist
+  (the sets are deleted). Tab label: before the page title
+  arrives the chip shows the host (`slow.com`,
+  `pastebin.com`), never the full URL clipping to
+  "https://". Thumbnails: the hover preview shows a real
+  capture — the viewport renders the active tab's display
+  list offscreen at 256x144 in `Primitive::prepare` (its
+  own `PaintRenderer`, async map readback into a per-tab
+  slot, no frame block), requested at `DidCommit` (waiting
+  for a list other than the old page's), refreshed when
+  the list changes at most every 2 s, cleared on
+  navigation. A background tab captures when next shown;
+  a tab that never painted keeps the honest "Thumbnail
+  not captured" placeholder).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

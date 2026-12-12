@@ -6218,11 +6218,12 @@ async fn handle_nav_outcome(
             if let Some(backend) = &state.fetch_backend {
                 backend.set_effective_base_url(document.effective_base_url());
             }
-            // Stage 11 Rec 7: determine the favicon now that the
-            // document is committed — link[rel=icon], else the
-            // origin's /favicon.ico, once per origin per session.
-            // A missing icon is remembered, never re-requested.
-            maybe_request_favicon(state, &final_url);
+            // Stage 11 Rec 7 + record 159: determine the favicon
+            // now that the document is committed — link[rel=icon],
+            // else the origin's /favicon.ico. Every commit: an
+            // icon the scanner already fetched is adopted, a
+            // failed one is retried — never blacklisted.
+            maybe_request_favicon(state, events, &final_url).await;
             // M6 Phase 3 (Rec 12): the committed document's
             // `@font-face` sources fetch through the loader now.
             maybe_request_font_faces(state);
@@ -6358,13 +6359,27 @@ async fn handle_nav_outcome(
     }
 }
 
-/// Stage 11 Rec 7: determine the favicon URL for the committed
-/// document and fetch it through the image pipeline — once per
-/// origin per session. A missing icon is remembered (in
-/// `favicon_missing`) and never re-requested; an attempt whose
-/// outcome went stale (a newer navigation superseded it) is
-/// un-marked in the outcome handler so a later visit retries.
-fn maybe_request_favicon(state: &mut TabState, final_url: &str) {
+/// Stage 11 Rec 7 + record 159: determine the favicon URL for
+/// the committed document and make sure the shell hears about
+/// it. The preload scanner discovers `<link rel=icon>` during
+/// the parse and reports it as an ordinary image, so by commit
+/// time the icon is usually already `Ready` (or `Broken`, or
+/// still in flight) in the store — the old code then called
+/// `request()`, got `false`, and emitted nothing, while its
+/// per-origin attempted/missing sets made every later visit a
+/// no-op too: every site with a link icon showed Pluto's icon
+/// forever (Joel's tabs, 2026-12-10/11). Now, per commit:
+/// `Ready` is adopted (`ResourceReady` re-sent, then
+/// `FaviconChanged`); in-flight is adopted by naming it
+/// `favicon_url`, so its outcome emits `FaviconChanged` when it
+/// lands; `Broken`/absent is (re)fetched — a failure on one
+/// visit retries on the next navigation/reload, never a
+/// session blacklist.
+async fn maybe_request_favicon(
+    state: &mut TabState,
+    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
+    final_url: &str,
+) {
     let Some(doc) = state.document.as_ref() else {
         return;
     };
@@ -6373,21 +6388,36 @@ fn maybe_request_favicon(state: &mut TabState, final_url: &str) {
     let Some(favicon_url) = ImageStore::favicon_url_for(doc.dom(), doc.effective_base_url()) else {
         return;
     };
-    let origin = origin_of(final_url);
-    if state.images.favicon_missing.contains(&origin) {
-        return;
-    }
-    if !state.images.favicon_attempted.insert(origin) {
-        return;
-    }
     state.favicon_url = Some(favicon_url.clone());
+    if let Some(id) = state.images.ready_id(&favicon_url) {
+        state.favicon_resource = Some(id);
+        if let Some(resource) = state.images.cache.get(id).cloned() {
+            let _ = emit_tab(
+                events,
+                RendererToBrowser::ResourceReady {
+                    epoch: state.nav_epoch,
+                    resource_id: id,
+                    resource,
+                },
+            )
+            .await;
+        }
+        let _ = emit_tab(
+            events,
+            RendererToBrowser::FaviconChanged {
+                resource_id: Some(id),
+            },
+        )
+        .await;
+        return;
+    }
     let req = ImageRequest {
         url: favicon_url,
         base_url: final_url.to_string(),
         is_imageset: false,
         integrity: None,
     };
-    if state.images.request(&req) {
+    if state.images.request_retry(&req) {
         ImageStore::spawn_fetch(
             state.fetch_source.clone(),
             req,
@@ -6397,6 +6427,9 @@ fn maybe_request_favicon(state: &mut TabState, final_url: &str) {
             state.image_outcome_tx.clone(),
         );
     }
+    // In flight from the scanner's report: `favicon_url` above
+    // names it, so `handle_image_outcome` emits `FaviconChanged`
+    // when it lands.
 }
 
 /// M6 Phase 3 (Rec 12): fetch the committed document's
@@ -7386,8 +7419,8 @@ fn notify_image_targets(state: &mut TabState, url: &str, outcome: Option<(u32, u
 /// One image fetch + decode outcome landed on the tab thread
 /// (Stage 11 Rec 1/7/11). Stale epochs are dropped before
 /// applying — a newer navigation superseded the page that wanted
-/// the image — and a stale favicon attempt is un-marked so a
-/// later visit retries it. A decoded image is inserted into the
+/// the image (its `note_navigation` already cleared the
+/// in-flight entry, so a later visit re-requests). A decoded image is inserted into the
 /// cache and sent to the shell out-of-band in its own
 /// `ResourceReady` frame, but only when the encoded frame fits
 /// the IPC cap (oversize → broken placeholder; the layout rebuild
@@ -7407,7 +7440,6 @@ async fn handle_image_outcome(
         ImageOutcome::Decoded { epoch, .. } | ImageOutcome::Failed { epoch, .. } => *epoch,
     };
     if epoch != state.nav_epoch {
-        state.images.favicon_attempted.remove(&origin_of(&url));
         return;
     }
     let is_favicon = state.favicon_url.as_deref() == Some(url.as_str());
@@ -7463,7 +7495,6 @@ async fn handle_image_outcome(
         }
         None => {
             if is_favicon {
-                state.images.favicon_missing.insert(origin_of(&url));
                 let _ = emit_tab(
                     events,
                     RendererToBrowser::FaviconChanged { resource_id: None },
@@ -12556,6 +12587,161 @@ mod tests {
                 .await
                 .is_some(),
             "failed stylesheet did not retry and restyle the page"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 159: a favicon whose pre-commit scanner fetch
+    /// fails (and whose commit-time retry fails too) is not
+    /// blacklisted: the next navigation/reload retries and the
+    /// tab gets the icon; a further reload re-reports the
+    /// already-decoded icon (adopted at commit). Before this
+    /// record the scanner fetch landing Ready/Broken made the
+    /// commit-time request a no-op and the per-origin
+    /// attempted/missing sets made every later visit a no-op —
+    /// no `FaviconChanged` ever fired for a site with a
+    /// `<link rel=icon>`, so every tab showed Pluto's icon.
+    /// End to end through the real worker.
+    #[tokio::test]
+    async fn record159_favicon_failure_retries_and_ready_icon_is_adopted() {
+        // 2x2 red PNG.
+        const PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0,
+            0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156,
+            99, 252, 207, 192, 240, 159, 129, 129, 129, 129, 137, 1, 10, 0, 31, 23, 2, 2,
+            79, 148, 206, 190, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let icon_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn({
+            let icon_hits = std::sync::Arc::clone(&icon_hits);
+            async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let icon_hits = std::sync::Arc::clone(&icon_hits);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        let request = String::from_utf8_lossy(&buf[..n]);
+                        let path = request
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        let (status, content_type, body): (&str, &str, Vec<u8>) =
+                            match path.as_str() {
+                                "/icon.png" => {
+                                    let hit = icon_hits
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    if hit < 2 {
+                                        (
+                                            "HTTP/1.1 503 Service Unavailable",
+                                            "text/plain",
+                                            b"down".to_vec(),
+                                        )
+                                    } else {
+                                        ("HTTP/1.1 200 OK", "image/png", PNG.to_vec())
+                                    }
+                                }
+                                _ => (
+                                    "HTTP/1.1 200 OK",
+                                    "text/html",
+                                    "<!doctype html><html><head><title>Icon</title><link rel=\"icon\" href=\"/icon.png\"></head><body><p>icon page</p></body></html>"
+                                        .as_bytes()
+                                        .to_vec(),
+                                ),
+                            };
+                        let head = format!(
+                            "{status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                }
+            }
+        });
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let navigate = |cmd_tx: &pluto_ipc::CommandSender| {
+            cmd_tx
+                .send(BrowserToRenderer::CommitNavigation {
+                    url: url.clone(),
+                    state_json: None,
+                    traversal: false,
+                    scroll: (0.0, 0.0),
+                    no_referrer: false,
+                })
+                .expect("worker takes the command");
+        };
+        // Wait for a `FaviconChanged` carrying `want_some`,
+        // draining everything else; false on timeout.
+        async fn wait_favicon(
+            event_rx: &mut mpsc::Receiver<crate::Message>,
+            want_some: bool,
+            secs: u64,
+        ) -> bool {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                match tokio::time::timeout(remaining, event_rx.next()).await {
+                    Ok(Some(crate::Message::RendererEvent(
+                        _,
+                        RendererToBrowser::FaviconChanged { resource_id },
+                    ))) if resource_id.is_some() == want_some => return true,
+                    Ok(Some(_)) => continue,
+                    _ => return false,
+                }
+            }
+        }
+        navigate(&cmd_tx);
+        // The first two icon hits 503: scanner fetch + commit
+        // retry (or the adopted in-flight fetch) fail, so the
+        // tab is told "no favicon" — but not blacklisted.
+        assert!(
+            wait_favicon(&mut event_rx, false, 15).await,
+            "failed favicon reported as None"
+        );
+        // Reload until the retry succeeds and the tab gets it.
+        // Each navigation consumes one icon hit while the
+        // scanner fetch is in flight at commit (adopted, then
+        // fails) or two when it lands Broken before commit
+        // (commit retries at once) — either way a failure never
+        // blacklists the origin, so a bounded number of reloads
+        // delivers the icon.
+        let mut delivered = false;
+        for _ in 0..3 {
+            navigate(&cmd_tx);
+            if wait_favicon(&mut event_rx, true, 15).await {
+                delivered = true;
+                break;
+            }
+        }
+        assert!(delivered, "favicon retry on reload did not deliver the icon");
+        assert!(
+            icon_hits.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "icon was actually re-fetched"
+        );
+        // Reload again: the decoded icon is adopted at commit
+        // and re-reported (the pre-159 no-op path).
+        navigate(&cmd_tx);
+        assert!(
+            wait_favicon(&mut event_rx, true, 15).await,
+            "ready favicon not adopted/reported on reload"
         );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)

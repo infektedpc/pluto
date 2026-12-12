@@ -178,20 +178,20 @@ pub fn image_resource_request(
     }
 }
 
-/// The tab thread's image store: decoded pixels + per-URL state
-/// + animation timers + per-origin favicon bookkeeping.
+/// The tab thread's image store: decoded pixels, per-URL
+/// state, and animation timers. Record 159 removed the
+/// per-origin favicon bookkeeping: the old attempted and
+/// missing sets blacklisted an origin for the whole
+/// session after one failure, and a pre-commit scanner
+/// fetch that landed Ready or Broken made the commit-time
+/// request a no-op, so no `FaviconChanged` ever fired for
+/// any site with a `<link rel=icon>`.
 pub struct ImageStore {
     /// Decoded pixels, LRU-capped at 64 MiB (Rec 12).
     pub cache: ImageCache,
     by_url: HashMap<String, ImageState>,
     /// Animated images, keyed by cache id.
     animated: HashMap<ResourceId, AnimatedState>,
-    /// Origins whose favicon was already attempted this session
-    /// (Rec 7: a missing icon is not re-requested every
-    /// navigation).
-    pub favicon_attempted: HashSet<String>,
-    /// Origins whose favicon fetch failed / decoded broken.
-    pub favicon_missing: HashSet<String>,
     /// Set when an outcome landed since the last layout pass:
     /// the tab thread rebuilds (full, coalesced to one per
     /// tick) so the new intrinsic sizes reach the tree.
@@ -204,8 +204,6 @@ impl ImageStore {
             cache: ImageCache::new(),
             by_url: HashMap::new(),
             animated: HashMap::new(),
-            favicon_attempted: HashSet::new(),
-            favicon_missing: HashSet::new(),
             images_dirty: false,
         }
     }
@@ -231,6 +229,34 @@ impl ImageStore {
                 true
             }
         }
+    }
+
+    /// Resource id of an already-decoded URL, if its pixels are
+    /// still cached (record 159): the commit-time favicon path
+    /// adopts an icon the preload scanner already fetched during
+    /// the parse instead of re-requesting it (which `request`
+    /// refuses for `Ready`, so the tab never heard about it).
+    pub fn ready_id(&self, url: &str) -> Option<ResourceId> {
+        match self.by_url.get(url) {
+            Some(ImageState::Ready { id, .. }) if self.cache.get(*id).is_some() => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Like [`request`](Self::request), but a `Broken` URL is
+    /// retried (record 159): the favicon path calls this at
+    /// commit, so an icon whose pre-commit scanner fetch failed
+    /// — or whose post-commit fetch failed on a previous visit —
+    /// is fetched again on this navigation/reload instead of
+    /// staying broken/blacklisted for the session. Page images
+    /// keep the plain `request` semantics (a broken `<img>` is
+    /// not re-fetched on every report).
+    pub fn request_retry(&mut self, req: &ImageRequest) -> bool {
+        if matches!(self.by_url.get(&req.url), Some(ImageState::Broken)) {
+            self.by_url.insert(req.url.clone(), ImageState::Loading);
+            return true;
+        }
+        self.request(req)
     }
 
     /// Intrinsic size of an already-decoded URL, if its pixels
@@ -443,8 +469,9 @@ impl ImageStore {
     /// and a previously-broken URL may succeed now (clear
     /// `Broken`). `Ready` entries whose pixels are still cached
     /// survive: a logo shared by two pages decodes once.
-    /// Favicon attempt/miss sets are per-origin per-session and
-    /// survive (Rec 7).
+    /// Record 159: nothing favicon-specific survives — a
+    /// `Broken` icon URL is cleared here like any other, and
+    /// the commit-time favicon path retries it.
     pub fn note_navigation(&mut self) {
         self.animated.clear();
         let stale: Vec<String> = self
@@ -1077,6 +1104,54 @@ mod tests {
         assert!(store2
             .advance_animations(Instant::now() + Duration::from_secs(10), &empty)
             .is_empty());
+    }
+
+    /// Record 159: the favicon path's store primitives — a
+    /// `Broken` icon retries via `request_retry` (plain
+    /// `request` still refuses), an in-flight icon is adopted
+    /// (no second fetch), and a decoded icon reports its id
+    /// for commit-time adoption.
+    #[test]
+    fn record159_request_retry_and_ready_id() {
+        let req = |url: &str| ImageRequest {
+            url: url.to_string(),
+            base_url: "https://example.com/page".to_string(),
+            is_imageset: false,
+            integrity: None,
+        };
+        let mut store = ImageStore::new();
+        // Broken: plain request refuses, retry accepts once.
+        store.apply_outcome(
+            ImageOutcome::Failed {
+                url: "https://example.com/icon.png".to_string(),
+                epoch: 1,
+            },
+            false,
+        );
+        assert!(!store.request(&req("https://example.com/icon.png")));
+        assert!(store.request_retry(&req("https://example.com/icon.png")));
+        assert!(
+            !store.request_retry(&req("https://example.com/icon.png")),
+            "in-flight retry is adopted, not re-fetched"
+        );
+        assert_eq!(store.ready_id("https://example.com/icon.png"), None);
+        // Decoded: ready_id names it, retry is a no-op.
+        let frames = decode_animated(&png_2x2_red()).expect("PNG decodes");
+        let applied = store
+            .apply_outcome(
+                ImageOutcome::Decoded {
+                    url: "https://example.com/icon.png".to_string(),
+                    epoch: 1,
+                    frames,
+                },
+                false,
+            )
+            .expect("applies");
+        assert_eq!(
+            store.ready_id("https://example.com/icon.png"),
+            Some(applied.id)
+        );
+        assert!(!store.request_retry(&req("https://example.com/icon.png")));
     }
 
     #[test]
