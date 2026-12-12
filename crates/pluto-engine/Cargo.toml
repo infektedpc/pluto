@@ -23,6 +23,8 @@ pluto-media.workspace = true
 pluto-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Record 166: Cache Storage bodies in the profile JSON.
+base64 = "0.22"
 slotmap.workspace = true
 # The WebSocket pump — tokio-tungstenite for the socket,
 # futures-util for `SinkExt` / `StreamExt`.

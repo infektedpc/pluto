@@ -1017,7 +1017,8 @@ fn resolve_body_waiters<'js>(
     bindings: &Rc<RefCell<BindingState>>,
     body_id: u64,
 ) -> rquickjs::Result<()> {
-    for (resolve, reject, kind) in take_body_waiters(ctx, body_id)? {
+    let waiters = take_body_waiters(ctx, body_id)?;
+    for (resolve, reject, kind) in waiters {
         match body_value(ctx, bindings, body_id, &kind) {
             Ok(value) => {
                 let _: Value = resolve.call((value,))?;

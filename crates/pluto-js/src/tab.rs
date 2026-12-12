@@ -169,6 +169,23 @@ pub struct TabJs {
     /// idle check grants live workers a short grace window so
     /// a reply in flight is not mistaken for idleness.
     last_worker_event: Option<Instant>,
+    /// Service worker manager events (record 166) for this
+    /// client tab. Drained each turn like worker events.
+    sw_tx: std::sync::mpsc::Sender<crate::bindings::service_worker::SwClientEvent>,
+    /// Receiving end of the service-worker-event channel.
+    sw_rx: std::sync::mpsc::Receiver<crate::bindings::service_worker::SwClientEvent>,
+    /// When the last service worker event drained: idle grace,
+    /// like `last_worker_event`.
+    last_sw_event: Option<Instant>,
+    /// The service worker manager (record 166), re-attached to
+    /// each fresh `BindingState` on navigation.
+    sw_manager: std::sync::Arc<crate::bindings::service_worker::SwManager>,
+    /// This tab's client id in the manager, once the engine
+    /// attaches it (`set_sw_client`).
+    sw_tab_id: Option<u64>,
+    /// The bypass fetch backend for service-worker-internal
+    /// fetches, re-attached on navigation.
+    sw_bypass_backend: Option<std::sync::Arc<dyn FetchBackend>>,
     /// The WebSocket backend, re-attached the same way as the
     /// fetch backend.
     ws_backend: Option<std::sync::Arc<dyn WebSocketBackend>>,
@@ -183,6 +200,17 @@ pub struct TabJs {
     /// loader reads it. Replaced on navigation, so a dying load
     /// task cannot leak old sources into the new document.
     module_sources: ModuleSources,
+}
+
+impl Drop for TabJs {
+    fn drop(&mut self) {
+        // Record 166: the tab leaves the service worker
+        // manager's client registry (registrations and caches
+        // persist in the profile; only the client goes away).
+        if let Some(tab_id) = self.sw_tab_id {
+            self.sw_manager.unregister_client(tab_id);
+        }
+    }
 }
 
 impl TabJs {
@@ -206,6 +234,7 @@ impl TabJs {
         let (stream_tx, stream_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
         let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        let (sw_tx, sw_rx) = std::sync::mpsc::channel();
         let mut realm = TabRealm::new(&config)?;
         Self::install_globals(&mut realm, &state)?;
         install_bindings(
@@ -216,6 +245,7 @@ impl TabJs {
             stream_tx.clone(),
             ws_tx.clone(),
             worker_tx.clone(),
+            sw_tx.clone(),
         )?;
         let mut tab = Self {
             state,
@@ -241,6 +271,12 @@ impl TabJs {
             worker_tx,
             worker_rx,
             last_worker_event: None,
+            sw_tx,
+            sw_rx,
+            last_sw_event: None,
+            sw_manager: crate::bindings::service_worker::SwManager::global(),
+            sw_tab_id: None,
+            sw_bypass_backend: None,
             ws_backend: None,
             pending_modules: Vec::new(),
             next_module_id: 1,
@@ -443,6 +479,40 @@ impl TabJs {
     ) {
         self.permissions_backend = Some(std::sync::Arc::clone(&backend));
         self.bindings.borrow_mut().permissions_backend = backend;
+    }
+
+    /// Attach the service worker manager (record 166). The
+    /// default is the process-wide manager; tests attach a
+    /// fresh one for isolation. Re-registers the client when
+    /// a tab id is already attached.
+    pub fn set_service_worker_manager(
+        &mut self,
+        manager: std::sync::Arc<crate::bindings::service_worker::SwManager>,
+    ) {
+        if let Some(tab_id) = self.sw_tab_id {
+            self.sw_manager.unregister_client(tab_id);
+            manager.register_client(tab_id, self.sw_tx.clone());
+        }
+        self.sw_manager = std::sync::Arc::clone(&manager);
+        self.bindings.borrow_mut().sw_manager = manager;
+    }
+
+    /// Attach this tab's client id in the service worker
+    /// manager (record 166): the shell tab id, so intercepted
+    /// fetches and `clients.matchAll()` name the right tab.
+    pub fn set_sw_client(&mut self, tab_id: u64) {
+        self.sw_tab_id = Some(tab_id);
+        self.bindings.borrow_mut().sw_tab_id = Some(tab_id);
+        self.sw_manager.register_client(tab_id, self.sw_tx.clone());
+    }
+
+    /// Attach the bypass fetch backend for
+    /// service-worker-internal fetches (record 166):
+    /// registration/update script fetches and Cache Storage
+    /// `add` ride it and are never intercepted.
+    pub fn set_sw_bypass_backend(&mut self, backend: std::sync::Arc<dyn FetchBackend>) {
+        self.sw_bypass_backend = Some(std::sync::Arc::clone(&backend));
+        self.bindings.borrow_mut().sw_bypass_backend = Some(backend);
     }
 
     /// Ask for a rendering opportunity at the next frame, even with
@@ -1049,10 +1119,19 @@ impl TabJs {
         if let Some(backend) = &self.permissions_backend {
             new_bindings.borrow_mut().permissions_backend = std::sync::Arc::clone(backend);
         }
+        // Record 166: the service worker manager + client id +
+        // bypass backend survive navigation (registrations are
+        // profile state, not document state).
+        new_bindings.borrow_mut().sw_manager = std::sync::Arc::clone(&self.sw_manager);
+        new_bindings.borrow_mut().sw_tab_id = self.sw_tab_id;
+        if let Some(backend) = &self.sw_bypass_backend {
+            new_bindings.borrow_mut().sw_bypass_backend = Some(std::sync::Arc::clone(backend));
+        }
         let (fetch_tx, fetch_rx) = std::sync::mpsc::channel();
         let (stream_tx, stream_rx) = std::sync::mpsc::channel();
         let (ws_tx, ws_rx) = std::sync::mpsc::channel();
         let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        let (sw_tx, sw_rx) = std::sync::mpsc::channel();
         let mut new_realm = TabRealm::new(&self.config)?;
         Self::install_globals(&mut new_realm, &new_state)?;
         install_bindings(
@@ -1063,6 +1142,7 @@ impl TabJs {
             stream_tx.clone(),
             ws_tx.clone(),
             worker_tx.clone(),
+            sw_tx.clone(),
         )?;
         // Drop the old realm after the new one is installed: its
         // host-function closures hold `Rc` clones of the old state
@@ -1082,6 +1162,14 @@ impl TabJs {
         self.worker_tx = worker_tx;
         self.worker_rx = worker_rx;
         self.last_worker_event = None;
+        self.sw_tx = sw_tx;
+        self.sw_rx = sw_rx;
+        self.last_sw_event = None;
+        // The manager's client event channel follows the fresh
+        // realm (pending ops for the old document die with it).
+        if let Some(tab_id) = self.sw_tab_id {
+            self.sw_manager.register_client(tab_id, self.sw_tx.clone());
+        }
         self.bytecode = BytecodeCache::new(DEFAULT_BYTECODE_CAPACITY_BYTES);
         self.pending_modules.clear();
         self.module_sources = ModuleSources::new();
@@ -1435,6 +1523,38 @@ impl TabJs {
         self.drain_stream_events();
         self.drain_ws_events();
         self.drain_worker_events();
+        self.drain_sw_events();
+    }
+
+    /// Move service worker manager events (record 166) into
+    /// Networking-source tasks. Same bridge as
+    /// `drain_worker_events`.
+    fn drain_sw_events(&mut self) {
+        let events: Vec<crate::bindings::service_worker::SwClientEvent> =
+            self.sw_rx.try_iter().collect();
+        if !events.is_empty() {
+            self.last_sw_event = Some(Instant::now());
+        }
+        for event in events {
+            self.enqueue_host_task(
+                TaskSource::Networking,
+                Box::new(move |tab| {
+                    let bindings = Rc::clone(&tab.bindings);
+                    let result = tab.realm.with_ctx(|ctx| {
+                        crate::bindings::service_worker::dispatch_sw_client_event(
+                            &ctx, &bindings, event,
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                    if let Err(e) = result {
+                        tab.bindings
+                            .borrow_mut()
+                            .errors
+                            .push(format!("service worker event failed: {e}"));
+                    }
+                }),
+            );
+        }
     }
 
     /// Move dedicated-worker events (record 165) into
@@ -1579,6 +1699,15 @@ impl TabJs {
                         &self.bindings,
                         Duration::from_millis(300),
                     )))
+            // Record 166: a page-started service worker
+            // operation (register/update/cache-add) resolves
+            // through the manager channel; stay awake while
+            // one is outstanding, plus a short grace after the
+            // last manager event.
+            || crate::bindings::service_worker::sw_ops_pending(&self.bindings)
+            || self
+                .last_sw_event
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
     }
 
     /// Move fetch outcomes delivered by backends into Networking
@@ -1672,7 +1801,9 @@ impl TabJs {
         // channel the loop cannot see a deadline for; poll
         // briefly so replies dispatch promptly instead of
         // waiting out a far timer.
-        if crate::bindings::worker::any_worker_alive(&self.bindings) {
+        if crate::bindings::worker::any_worker_alive(&self.bindings)
+            || crate::bindings::service_worker::sw_ops_pending(&self.bindings)
+        {
             let poll = Instant::now() + Duration::from_millis(2);
             wake = Some(match wake {
                 Some(t) => t.min(poll),

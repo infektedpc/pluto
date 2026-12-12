@@ -193,11 +193,19 @@ HSTS still upgrades its own hosts, and the mode can be turned on in
 Pluto loads many real sites, but plenty of the platform is missing or
 partial. Absent rather than faked:
 
-- No service workers, SharedWorker, nested workers, WebGL, WebRTC,
-  or MediaSource Extensions. IndexedDB is a minimal stub, not a
-  real database. Dedicated workers are a first slice: no
-  `MessageChannel`, transferables are `ArrayBuffer`-only, and
-  cyclic structured clone throws instead of cloning.
+- No SharedWorker, nested workers, WebGL, WebRTC, or MediaSource
+  Extensions. IndexedDB is a minimal stub, not a real database.
+  Dedicated workers are a first slice: no `MessageChannel`,
+  transferables are `ArrayBuffer`-only, and cyclic structured
+  clone throws instead of cloning. Service workers are a first
+  slice (record 166): real register/install/activate lifecycle,
+  fetch interception, and persisted Cache Storage (32 MiB per
+  origin), but no push notifications, background/periodic sync,
+  navigation preload, or idle stop — a worker realm lives in the
+  renderer process while it runs and respawns from the persisted
+  registration on the next navigation. There is no secure-context
+  gating anywhere in Pluto yet, so service workers register on
+  plain `http://` too.
 - No declarative shadow DOM, `::slotted()` / `::part`, form-associated
   custom elements, or `ElementInternals`; shadow `<link>` stylesheets
   aren't fetched yet.
@@ -215,8 +223,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2058 tests, all passing** (12 ignored), as of
-record 165. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2069 tests, all passing** (12 ignored), as of
+record 166. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

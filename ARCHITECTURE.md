@@ -2554,6 +2554,91 @@ privacy controls, and extensibility.
   enforcement (the script fetch is a same-origin fetch),
   full `Response` in worker `fetch`, and
   `TextEncoder`/`TextDecoder` (absent page-side too)).
+  And service workers, first slice (Record 166: next in
+  Joel's API queue after dedicated workers 165; IndexedDB,
+  WebGL, then no-JS mode follow. `navigator.serviceWorker`
+  is real, in
+  `crates/pluto-js/src/bindings/service_worker.rs` with the
+  profile persistence in
+  `crates/pluto-engine/src/service_worker.rs`:
+  `register(scriptURL, {scope})` resolves a
+  `ServiceWorkerRegistration` (installing/waiting/active,
+  scope, `update()`, `unregister()`, `updatefound`), plus
+  `getRegistration(s)`, `ready`, `controller`,
+  `controllerchange`, worker `statechange`, and client
+  `postMessage` both ways. Same-origin script only
+  (cross-origin rejects `SecurityError`); default scope is
+  the script's directory, a broader scope needs a
+  same-origin `Service-Worker-Allowed` header. Lifecycle is
+  the spec shape: install `waitUntil`, activate,
+  `skipWaiting()`, `clients.claim()`; update checks run on
+  navigation and on `register`/`update()` with a byte
+  compare (the script fetch sends `Cache-Control: no-cache`
+  so the compare never runs against a stale HTTP-cache
+  copy), and a changed script installs and waits while the
+  old worker controls clients unless it calls
+  `skipWaiting()`. Registrations persist in the profile
+  (`service-workers.json`: scope, script URL, active and
+  waiting script source), so they survive restarts and the
+  registering tab closing: the worker realm itself is a
+  thread inside a renderer process (same sandbox model as
+  dedicated workers, always alive while that process
+  lives — no idle stop yet), and after process death it
+  respawns from the persisted source on the first
+  navigation/fetch that needs it, without re-firing
+  install/activate. Two renderer processes with the same
+  scope each run their own realm; the profile files are
+  last-writer-wins. Fetch interception hooks the real load
+  path renderer-side in `FetchSource` (before the broker
+  IPC / direct loader, so both process models behave the
+  same): document navigations under an active scope and
+  every subresource/`fetch()` destination of a controlled
+  client (stylesheet, script, image, font, fetch, audio,
+  video, stream, other) dispatch a fetch event;
+  `respondWith` serves, no `respondWith` falls through to
+  the network, a rejected `respondWith` is a network
+  error. Not intercepted: WebSocket handshakes, the
+  worker's own `fetch`/`importScripts`, Cache Storage
+  `add`/`addAll` fills, registration/update script
+  fetches, shell favicon fetches, and non-http(s) URLs.
+  Cache Storage is real and persisted (`cache-storage.json`
+  in the profile): `caches.open/match/keys/delete/has`,
+  Cache `add/addAll/put/match/matchAll/delete/keys`,
+  usable from page and worker, bounded at 32 MiB of cached
+  body bytes per origin across all caches (`put` past the
+  bound rejects `QuotaExceededError` and stores nothing).
+  The worker global scope carries `self`, `registration`,
+  `clients` (`matchAll`/`claim`/`get`), `skipWaiting`,
+  fetch/install/activate/message events, `caches`,
+  console, timers, `importScripts`, and a shim
+  `Request`/`Response`/`Headers` pair. Pluto has no
+  secure-context gating anywhere yet (crypto.subtle
+  included), so registration works on plain `http://` —
+  stated, not hidden. Two adjacent fixes rode along: page
+  `fetch()` with a body silently sent no body
+  (`PlutoFetchBackend::build_request` dropped it), and a
+  `document.title` set while a layout was in flight lost
+  its dirty bits to that layout's `clear_dirty`, so the
+  new title never reached the shell until an unrelated
+  mutation forced a frame — the tick now emits title
+  changes directly. Proven by ten binding tests
+  (register/install/claim/ready/cache, synthetic + cache +
+  fallthrough interception, update-waits-then-skipWaiting,
+  unregister, cross-origin/scope rules, page Cache Storage,
+  quota bound, persistence + respawn, client postMessage
+  round trip, install failure) and an engine test over
+  real HTTP (register, install caches page + data, reload
+  with the server offline served controlled from cache,
+  synthetic `respondWith`, cross-origin rejection, update
+  to a changed script, unregister removes control). Not
+  built, absent rather than faked: push notifications,
+  background/periodic sync, navigation preload
+  (`event.preloadResponse` is a promise of `undefined`),
+  `client.navigate()`/`clients.openWindow()`, module
+  service workers, `updateViaCache`, idle stop/restart,
+  fetch-event `waitUntil` lifetime extension, redirect
+  following for `respondWith` 3xx, Cache `ignoreVary`, and
+  cross-process coordination).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

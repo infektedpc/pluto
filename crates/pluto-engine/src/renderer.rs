@@ -2536,6 +2536,9 @@ struct TabState {
     host: Rc<std::sync::Mutex<crate::js_host::BrowserDomHost>>,
     /// The `fetch()` backend, shared with the `TabJs`.
     fetch_backend: Option<std::sync::Arc<crate::js_host::PlutoFetchBackend>>,
+    /// The service-worker bypass fetch backend (record 166),
+    /// shared with the `TabJs` + manager.
+    sw_bypass_backend: Option<std::sync::Arc<crate::js_host::PlutoFetchBackend>>,
     /// The storage + permissions backends (Stage 9 Rec 4/11),
     /// created once per tab and shared with the `TabJs`;
     /// persisted when the tab thread ends.
@@ -2985,6 +2988,7 @@ impl TabState {
             tab_js: None,
             host,
             fetch_backend: None,
+            sw_bypass_backend: None,
             tab_backends: None,
             document: None,
             has_document: false,
@@ -3082,6 +3086,35 @@ impl TabState {
             js.set_fetch_backend(
                 std::sync::Arc::clone(&backend) as std::sync::Arc<dyn pluto_js::FetchBackend>,
             );
+            // Record 166: service workers. The bypass backend
+            // carries registration/update/cache-add/worker
+            // fetches past fetch-event interception; the
+            // manager gets the profile backend + this tab as a
+            // client.
+            let bypass = std::sync::Arc::new(
+                crate::js_host::PlutoFetchBackend::new_bypass_sw(
+                    self.fetch_source.clone(),
+                    self.fetch_handle.clone(),
+                    "",
+                    self.tab_id,
+                ),
+            );
+            js.set_sw_bypass_backend(
+                std::sync::Arc::clone(&bypass) as std::sync::Arc<dyn pluto_js::FetchBackend>,
+            );
+            js.set_sw_client(self.tab_id);
+            {
+                use pluto_js::bindings::service_worker::SwManager;
+                let manager = SwManager::global();
+                manager.set_backend(std::sync::Arc::new(
+                    crate::service_worker::ProfileSwBackend::new(),
+                ));
+                manager.set_fetch_backend(
+                    std::sync::Arc::clone(&bypass)
+                        as std::sync::Arc<dyn pluto_js::FetchBackend>,
+                );
+            }
+            self.sw_bypass_backend = Some(bypass);
             // Stage 16 Phase 3 (Rec 11): the `WebSocket` backend —
             // the realm's sockets open through the shell, never
             // from this process.
@@ -3277,6 +3310,38 @@ async fn tab_main(
                 // there when it opens (the shell caps its per-tab
                 // buffer).
                 drain_console_lines(&mut state, &events);
+                // Record 166: emit a title change even when no
+                // frame follows it. The submit path compares
+                // the title captured at layout start, and a
+                // `document.title` set while that layout was in
+                // flight had its dirty bits cleared by the
+                // layout's `clear_dirty` — the new title never
+                // reached the shell until some unrelated
+                // mutation forced another frame (service-worker
+                // offline pages setting their title from an
+                // async fetch hit this reliably; SPA title
+                // updates hit it too). The epoch guard matches
+                // the submit path's: never read the previous
+                // page's title during a navigation.
+                if state.document_epoch == Some(state.nav_epoch) {
+                    let title = state
+                        .host
+                        .lock()
+                        .unwrap()
+                        .title()
+                        .unwrap_or_default();
+                    if title != state.last_title {
+                        state.last_title = title.clone();
+                        let _ = emit_tab(
+                            &events,
+                            RendererToBrowser::TitleChanged {
+                                title,
+                                epoch: state.nav_epoch,
+                            },
+                        )
+                        .await;
+                    }
+                }
                 // Record 124 (M10 Rec 2): violations the tab
                 // thread recorded itself (a blocked inline
                 // script, a refused `data:` script) — forward
@@ -4896,6 +4961,9 @@ async fn navigate_same_document(
     if let Some(backend) = &state.fetch_backend {
         backend.set_base_url(&new_url);
     }
+    if let Some(backend) = &state.sw_bypass_backend {
+        backend.set_base_url(&new_url);
+    }
     // Scroll to the anchor: the element whose `id` is the
     // fragment, at the top of the viewport (clamped to the page's
     // max scroll). No anchor — or an empty fragment — scrolls to
@@ -5949,6 +6017,18 @@ fn start_navigation_with_body(
     state.pending_download = None;
     state.nav_epoch += 1;
     let epoch = state.nav_epoch;
+    // Record 166: the service worker manager learns the
+    // client URL + controller before the load starts (so
+    // subresources route correctly), and kicks the navigation
+    // update check for the controlling registration.
+    pluto_js::bindings::service_worker::SwManager::global().note_navigation(
+        state.tab_id,
+        &url,
+        state
+            .sw_bypass_backend
+            .clone()
+            .map(|b| b as std::sync::Arc<dyn pluto_js::FetchBackend>),
+    );
     // Stage 18 (M9 stage 3): a navigation drops the old page's
     // highlight — its node id dies with the document. Best
     // effort, like the other fire-and-forget job sends: a dead
@@ -6048,6 +6128,10 @@ fn start_navigation_with_body(
         backend.set_epoch(epoch);
         backend.set_base_url(&url);
     }
+    if let Some(backend) = &state.sw_bypass_backend {
+        backend.set_epoch(epoch);
+        backend.set_base_url(&url);
+    }
     // Fresh realm per navigation (fresh globals, fresh wrapper
     // cache, cleared queues, bumped epoch). A failed recreation
     // keeps the old realm — the load still runs, scripts just
@@ -6063,6 +6147,9 @@ fn start_navigation_with_body(
         state.tab_js().set_history_state(Some(state_json));
     }
     if let Some(backend) = &state.fetch_backend {
+        backend.set_base_url(&url);
+    }
+    if let Some(backend) = &state.sw_bypass_backend {
         backend.set_base_url(&url);
     }
     eprintln!("[pluto] worker fetching {url} (epoch {epoch})");
@@ -6224,6 +6311,10 @@ async fn handle_nav_outcome(
             if let Some(backend) = &state.fetch_backend {
                 backend.set_effective_base_url(document.effective_base_url());
             }
+            // Record 166: redirects landed — the service worker
+            // client's URL/controller follow the final URL.
+            pluto_js::bindings::service_worker::SwManager::global()
+                .set_client_url(state.tab_id, &final_url);
             // Stage 11 Rec 7 + record 159: determine the favicon
             // now that the document is committed — link[rel=icon],
             // else the origin's /favicon.ico. Every commit: an
@@ -11431,6 +11522,292 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+
+    /// Mutable server state for the record-166 service worker
+    /// proof: flip `offline` to simulate the server going
+    /// away, change `data` / `sw_version` for the update flow.
+    #[derive(Clone)]
+    struct SwServerState {
+        offline: bool,
+        data: String,
+        sw_version: u8,
+    }
+
+    async fn serve_sw(
+        listener: TcpListener,
+        state: std::sync::Arc<std::sync::Mutex<SwServerState>>,
+    ) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let state = std::sync::Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let snapshot = state.lock().unwrap().clone();
+                let (status, content_type, body): (u16, &str, String) =
+                    if snapshot.offline {
+                        (500, "text/plain", "server offline".to_string())
+                    } else if path == "/sw-page" {
+                        (
+                            200,
+                            "text/html",
+                            "<!doctype html><html><head><title>SW Page</title></head><body>\
+                             <p>sw page</p><script>\
+                             (async () => { \
+                               try { \
+                                 if (navigator.serviceWorker.controller) { \
+                                   const r = await fetch('/data.txt'); \
+                                   document.title = 'sw:controlled:' + (await r.text()); \
+                                   return; \
+                                 } \
+                                 await navigator.serviceWorker.register('/sw.js'); \
+                                 await navigator.serviceWorker.ready; \
+                                 document.title = 'sw:registered:' + \
+                                   (navigator.serviceWorker.controller ? 'controlled' : 'uncontrolled'); \
+                               } catch (e) { \
+                                 document.title = 'sw:error:' + e.name; \
+                               } \
+                             })();\
+                             </script></body></html>"
+                                .to_string(),
+                        )
+                    } else if path == "/sw.js" && snapshot.sw_version == 1 {
+                        (
+                            200,
+                            "text/javascript",
+                            "self.addEventListener('install', (e) => { \
+                               e.waitUntil(caches.open('v1').then((c) => \
+                                 c.addAll(['/sw-page', '/data.txt']))); \
+                             }); \
+                             self.addEventListener('activate', (e) => \
+                               e.waitUntil(clients.claim())); \
+                             self.addEventListener('fetch', (e) => { \
+                               const url = new URL(e.request.url); \
+                               if (url.pathname === '/api') { \
+                                 e.respondWith(new Response('synthetic-api')); \
+                               } else { \
+                                 e.respondWith(caches.match(e.request).then((hit) => \
+                                   hit || fetch(e.request))); \
+                               } \
+                             });"
+                                .to_string(),
+                        )
+                    } else if path == "/sw.js" && snapshot.sw_version == 2 {
+                        (
+                            200,
+                            "text/javascript",
+                            "self.addEventListener('install', (e) => { \
+                               self.skipWaiting(); \
+                               e.waitUntil(caches.open('v2').then((c) => \
+                                 c.addAll(['/sw-page', '/data.txt']))); \
+                             }); \
+                             self.addEventListener('activate', (e) => { \
+                               e.waitUntil((async () => { \
+                                 await caches.delete('v1'); \
+                                 await clients.claim(); \
+                               })()); \
+                             }); \
+                             self.addEventListener('fetch', (e) => { \
+                               const url = new URL(e.request.url); \
+                               if (url.pathname === '/api') { \
+                                 e.respondWith(new Response('synthetic-api-v2')); \
+                               } else { \
+                                 e.respondWith(caches.match(e.request).then((hit) => \
+                                   hit || fetch(e.request))); \
+                               } \
+                             });"
+                                .to_string(),
+                        )
+                    } else if path == "/data.txt" {
+                        (200, "text/plain", snapshot.data.clone())
+                    } else if path == "/api" {
+                        (200, "text/plain", "network-api".to_string())
+                    } else {
+                        (404, "text/plain", "not found".to_string())
+                    };
+                let reason = if status == 200 { "OK" } else { "Error" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    }
+
+    /// Wait for a `sw:` title, panicking with the last titles
+    /// seen on timeout.
+    async fn wait_sw_title(
+        event_rx: &mut mpsc::Receiver<crate::EngineMessage>,
+        want: &str,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut seen: Vec<String> = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let Some(event) = next_renderer_event(event_rx).await else {
+                continue;
+            };
+            match event {
+                RendererToBrowser::TitleChanged { title, .. } => {
+                    if title == want {
+                        return;
+                    }
+                    seen.push(title);
+                }
+                RendererToBrowser::ConsoleLines { lines } => {
+                    for (level, text) in lines {
+                        seen.push(format!("console[{level}]: {text}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("timed out waiting for title {want:?}; saw {seen:?}");
+    }
+
+    fn navigate_to(cmd_tx: &pluto_ipc::CommandSender, url: String) {
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+    }
+
+    /// Record 166 functional proof over real HTTP: register a
+    /// service worker, install caches the page + data, reload
+    /// with the server offline is controlled and served from
+    /// cache, `respondWith` serves a synthetic response, an
+    /// update installs the changed script, cross-origin
+    /// registration rejects, and unregister removes control.
+    #[tokio::test]
+    async fn record166_service_worker_offline_update_unregister() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = std::sync::Arc::new(std::sync::Mutex::new(SwServerState {
+            offline: false,
+            data: "data-v1".to_string(),
+            sw_version: 1,
+        }));
+        tokio::spawn(serve_sw(listener, std::sync::Arc::clone(&server_state)));
+        let (home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let page = format!("http://127.0.0.1:{}/sw-page", addr.port());
+
+        // 1. Register + install + claim.
+        navigate_to(&cmd_tx, page.clone());
+        wait_sw_title(&mut event_rx, "sw:registered:controlled").await;
+        // Registration + caches persisted in the profile.
+        let profile = home.dir.join(".config").join("pluto");
+        assert!(
+            profile.join("service-workers.json").exists(),
+            "registration persisted"
+        );
+        assert!(
+            profile.join("cache-storage.json").exists(),
+            "cache storage persisted"
+        );
+
+        // 2. Server offline + data changed: reload is served
+        // from cache (document and fetch both intercepted).
+        {
+            let mut state = server_state.lock().unwrap();
+            state.offline = true;
+            state.data = "data-changed".to_string();
+        }
+        navigate_to(&cmd_tx, page.clone());
+        wait_sw_title(&mut event_rx, "sw:controlled:data-v1").await;
+
+        // 3. Synthetic respondWith.
+        let mut console = Vec::new();
+        record95_eval(
+            &cmd_tx,
+            &mut event_rx,
+            &mut console,
+            "fetch('/api').then((r) => r.text())\
+             .then((t) => { document.title = 'sw:api:' + t; }); 'started'",
+        )
+        .await;
+        wait_sw_title(&mut event_rx, "sw:api:synthetic-api").await;
+
+        // 4. Cross-origin registration rejects.
+        record95_eval(
+            &cmd_tx,
+            &mut event_rx,
+            &mut console,
+            "navigator.serviceWorker.register('http://127.0.0.1:9/sw.js')\
+             .then(() => { document.title = 'sw:xorigin:registered'; })\
+             .catch((e) => { document.title = 'sw:xorigin:' + e.name; }); 'started'",
+        )
+        .await;
+        wait_sw_title(&mut event_rx, "sw:xorigin:SecurityError").await;
+
+        // 5. Update: v2 script + new data; skipWaiting
+        // activates it, reload serves v2 cache.
+        {
+            let mut state = server_state.lock().unwrap();
+            state.offline = false;
+            state.sw_version = 2;
+            state.data = "data-v2".to_string();
+        }
+        record95_eval(
+            &cmd_tx,
+            &mut event_rx,
+            &mut console,
+            "navigator.serviceWorker.getRegistration()\
+             .then((reg) => reg.update())\
+             .then(() => { document.title = 'sw:updated'; })\
+             .catch((e) => { document.title = 'sw:update-error:' + e.message; }); \
+             'started'",
+        )
+        .await;
+        wait_sw_title(&mut event_rx, "sw:updated").await;
+        navigate_to(&cmd_tx, page.clone());
+        wait_sw_title(&mut event_rx, "sw:controlled:data-v2").await;
+
+        // 6. Unregister removes control: with the script gone
+        // (404), a reload hits the network and registration
+        // fails instead of serving from cache.
+        record95_eval(
+            &cmd_tx,
+            &mut event_rx,
+            &mut console,
+            "navigator.serviceWorker.getRegistration()\
+             .then((reg) => reg.unregister())\
+             .then((removed) => { \
+               document.title = 'sw:unregistered:' + removed + ':' + \
+                 (navigator.serviceWorker.controller === null); \
+             }); 'started'",
+        )
+        .await;
+        wait_sw_title(&mut event_rx, "sw:unregistered:true:true").await;
+        server_state.lock().unwrap().sw_version = 0;
+        navigate_to(&cmd_tx, page.clone());
+        wait_sw_title(&mut event_rx, "sw:error:TypeError").await;
+
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
     /// Two-page server for the click test: `/` is a page with one
     /// big block link to `/page2`; `/page2` is a different page.
     async fn serve_two_pages(listener: TcpListener) {
@@ -12207,14 +12584,31 @@ mod tests {
             found.is_ok(),
             "timed out waiting for DidCommit + hashed title"
         );
-        // A full reload would commit again — nothing arrives
-        // within 200 ms (the established quiet-window idiom).
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), next_event(&mut event_rx))
-                .await
-                .is_err(),
-            "a hash change must not commit a second load"
-        );
+        // A full reload would commit again — no commit (or
+        // other navigation event) arrives within the quiet
+        // window. Frame submits are allowed through: record
+        // 166's tick title emit can surface the hashed title
+        // before the hash-scroll frame lands, so a
+        // `SubmitDisplayList` may legitimately follow it.
+        loop {
+            match tokio::time::timeout(
+                Duration::from_millis(200),
+                next_event(&mut event_rx),
+            )
+            .await
+            {
+                Err(_) => break,
+                Ok(
+                    RendererToBrowser::SubmitDisplayList { .. }
+                    | RendererToBrowser::CompositingUpdate { .. },
+                ) => continue,
+                Ok(other) => panic!(
+                    "a hash change must not commit a second load; \
+                     extra event discriminant: {:?}",
+                    std::mem::discriminant(&other)
+                ),
+            }
+        }
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");

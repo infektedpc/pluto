@@ -552,7 +552,7 @@ pub fn clone_to_js<'js>(ctx: &Ctx<'js>, value: &CloneValue) -> rquickjs::Result<
 /// `ArrayBuffer` in it. Called AFTER the payload cloned
 /// successfully, so a failed clone leaves buffers intact.
 /// Non-ArrayBuffer transferables throw `DataCloneError`.
-fn detach_transfers<'js>(
+pub(crate) fn detach_transfers<'js>(
     ctx: &Ctx<'js>,
     transfer: Option<&Value<'js>>,
 ) -> rquickjs::Result<()> {
@@ -1061,13 +1061,30 @@ struct WorkerTimer {
 /// backend fetch.
 type BlockingFetch = Result<(u16, String, Vec<(String, String)>, Vec<u8>), String>;
 
-fn fetch_blocking(
+pub(crate) fn fetch_blocking(
     backend: &Arc<dyn FetchBackend>,
     worker_id: u64,
     seq: u64,
     url: &str,
     mode: RequestMode,
     terminate: &AtomicBool,
+) -> BlockingFetch {
+    fetch_blocking_with_headers(backend, worker_id, seq, url, mode, terminate, Vec::new())
+}
+
+/// `fetch_blocking` with extra request headers (record 166:
+/// service worker script fetches send `Cache-Control:
+/// no-cache` so an update check never byte-compares against
+/// a stale HTTP-cache copy, matching the spec's script
+/// update fetch).
+pub(crate) fn fetch_blocking_with_headers(
+    backend: &Arc<dyn FetchBackend>,
+    worker_id: u64,
+    seq: u64,
+    url: &str,
+    mode: RequestMode,
+    terminate: &AtomicBool,
+    headers: Vec<(String, String)>,
 ) -> BlockingFetch {
     let (tx, rx) = mpsc::channel::<FetchCompletion>();
     let id = 0x8000_0000_0000_0000u64 | (worker_id << 32) | (seq & 0xffff_ffff);
@@ -1076,7 +1093,7 @@ fn fetch_blocking(
             id,
             url: url.to_string(),
             method: "GET".to_string(),
-            headers: Vec::new(),
+            headers,
             body: None,
             mode,
             credentials: CredentialsMode::SameOrigin,

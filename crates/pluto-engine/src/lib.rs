@@ -57,6 +57,9 @@ pub mod renderer;
 /// and the `--renderer` child entry point.
 pub mod renderer_process;
 pub mod security;
+/// Service worker + Cache Storage profile persistence
+/// (record 166).
+pub mod service_worker;
 pub mod zoom;
 
 use pluto_ipc::{CommandSender, RendererToBrowser};

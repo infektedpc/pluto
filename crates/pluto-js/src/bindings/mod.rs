@@ -74,6 +74,7 @@ pub mod media;
 pub mod observers;
 pub mod permissions;
 pub mod range;
+pub mod service_worker;
 pub mod storage;
 pub mod streams;
 pub mod subtle;
@@ -433,6 +434,23 @@ pub struct BindingState {
     /// terminates its worker thread, so a fresh `BindingState`
     /// on navigation tears every worker down.
     pub workers: HashMap<u64, worker::WorkerHandle>,
+    /// The service worker manager (record 166): process-wide
+    /// by default; tests attach a fresh one. Survives
+    /// navigation (re-attached by `TabJs::navigate`).
+    pub sw_manager: std::sync::Arc<service_worker::SwManager>,
+    /// This tab's client id in the manager (the shell tab id),
+    /// set by `TabJs::set_sw_client`.
+    pub sw_tab_id: Option<u64>,
+    /// The bypass fetch backend for service-worker-internal
+    /// fetches (registration, cache add): never intercepted.
+    /// `None` falls back to `fetch_backend` (tests).
+    pub sw_bypass_backend: Option<std::sync::Arc<dyn FetchBackend>>,
+    /// Next page-started service worker operation id.
+    pub next_sw_op_id: u64,
+    /// Outstanding page-started service worker operations
+    /// (register/update/unregister/cache-add): the tab loop
+    /// stays awake while any are in flight.
+    pub sw_ops_pending: usize,
 }
 
 impl BindingState {
@@ -513,6 +531,11 @@ impl BindingState {
             custom_elements_active: false,
             next_worker_id: 1,
             workers: HashMap::new(),
+            sw_manager: service_worker::SwManager::global(),
+            sw_tab_id: None,
+            sw_bypass_backend: None,
+            next_sw_op_id: 1,
+            sw_ops_pending: 0,
         }
     }
 }
@@ -622,6 +645,9 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         // worker id — message/error dispatch looks the object
         // up here (same shape as `webSockets` above).
         "workers",
+        // Record 166: pending service worker operations
+        // (register/update/unregister/cache-add promise halves).
+        "swPending",
         // Record 108: live `Range` wrappers, by range id, so the
         // same Range reads `===` to itself (`getRangeAt` /
         // `cloneRange`); and the singleton `Selection` wrapper,
@@ -956,6 +982,7 @@ pub fn format_console_arg<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> String {
 /// `navigator.permissions` + `navigator.storage` + the
 /// deferred-device stubs (Stage 9 Rec 11), `Event`/`CustomEvent`,
 /// and the `window.onerror` property.
+#[allow(clippy::too_many_arguments)]
 pub fn install_bindings(
     realm: &mut TabRealm,
     state: &Rc<RefCell<LoopState>>,
@@ -964,14 +991,16 @@ pub fn install_bindings(
     stream_tx: std::sync::mpsc::Sender<fetch::FetchStreamEvent>,
     ws_tx: std::sync::mpsc::Sender<websocket::WsEvent>,
     worker_tx: std::sync::mpsc::Sender<worker::WorkerEvent>,
+    sw_tx: std::sync::mpsc::Sender<service_worker::SwClientEvent>,
 ) -> Result<(), JsError> {
     let bindings = Rc::clone(bindings);
     let state = Rc::clone(state);
     realm
-        .with_ctx(|ctx| install_bindings_in(ctx, &state, &bindings, fetch_tx, stream_tx, ws_tx, worker_tx))
+        .with_ctx(|ctx| install_bindings_in(ctx, &state, &bindings, fetch_tx, stream_tx, ws_tx, worker_tx, sw_tx))
         .map_err(JsError::Internal)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_bindings_in<'js>(
     ctx: Ctx<'js>,
     state: &Rc<RefCell<LoopState>>,
@@ -980,6 +1009,7 @@ fn install_bindings_in<'js>(
     stream_tx: std::sync::mpsc::Sender<fetch::FetchStreamEvent>,
     ws_tx: std::sync::mpsc::Sender<websocket::WsEvent>,
     worker_tx: std::sync::mpsc::Sender<worker::WorkerEvent>,
+    sw_tx: std::sync::mpsc::Sender<service_worker::SwClientEvent>,
 ) -> Result<(), String> {
     // The registry first: everything else stores into it.
     let _ = registry(&ctx).map_err(|e| format!("install registry: {e}"))?;
@@ -1016,6 +1046,8 @@ fn install_bindings_in<'js>(
     observers::install_observers(&ctx, bindings).map_err(|e| format!("install observers: {e}"))?;
     worker::install_worker(&ctx, bindings, worker_tx)
         .map_err(|e| format!("install Worker: {e}"))?;
+    service_worker::install_service_worker(&ctx, bindings, sw_tx)
+        .map_err(|e| format!("install serviceWorker: {e}"))?;
     Ok(())
 }
 

@@ -4041,6 +4041,12 @@ pub struct PlutoFetchBackend {
     tokens: Arc<std::sync::Mutex<std::collections::HashMap<u64, CancellationToken>>>,
     /// The shell-assigned tab id (Stage 11 Rec 4).
     tab_id: u64,
+    /// Record 166: service-worker-internal fetches (script
+    /// registration/update, Cache Storage `add`, the worker's
+    /// own `fetch`) ride a bypass backend whose requests are
+    /// stamped with `SW_BYPASS_TAB_ID` so the fetch-event
+    /// interception in `FetchSource` never sees them.
+    bypass_sw: bool,
 }
 
 impl PlutoFetchBackend {
@@ -4063,7 +4069,22 @@ impl PlutoFetchBackend {
             // in every `fetch()` request instead of the old
             // hardcoded 0.
             tab_id,
+            bypass_sw: false,
         }
+    }
+
+    /// The bypass twin (record 166): same fetch source, but
+    /// requests are stamped so service worker fetch-event
+    /// interception skips them.
+    pub fn new_bypass_sw(
+        fetch: crate::broker::FetchSource,
+        handle: tokio::runtime::Handle,
+        base_url: &str,
+        tab_id: u64,
+    ) -> Self {
+        let mut backend = Self::new(fetch, handle, base_url, tab_id);
+        backend.bypass_sw = true;
+        backend
     }
 
     /// Re-point the gate at a new document (top-level navigation):
@@ -4231,27 +4252,23 @@ impl FetchBackend for PlutoFetchBackend {
         let doc_origin = self.origin.lock().unwrap().clone();
         let tokens = Arc::clone(&self.tokens);
         self.handle.spawn(async move {
-            match &fetch {
-                crate::broker::FetchSource::Direct(loader) => {
-                    let mut rx = loader.fetch_stream(resource, token.clone()).await;
-                    forward_stream_events(id, &mut rx, &token, &stream_tx, &doc_origin).await;
+            // Record 166: through `FetchSource::fetch_stream`
+            // (not the loader/broker directly) so service
+            // worker fetch-event interception sees streaming
+            // `fetch()` exactly like document/subresource loads.
+            let (mut rx, stream_cancel) =
+                fetch.fetch_stream(resource, token.clone()).await;
+            tokio::select! {
+                _ = token.cancelled() => {
+                    stream_cancel.cancel().await;
+                    let _ = stream_tx.send(FetchStreamEvent::Error {
+                        id,
+                        error: FetchError::Cancelled,
+                    });
                 }
-                crate::broker::FetchSource::Broker(handle) => {
-                    let (mut rx, broker_id) =
-                        handle.fetch_stream(resource, token.clone()).await;
-                    tokio::select! {
-                        _ = token.cancelled() => {
-                            handle.cancel_stream(broker_id).await;
-                            let _ = stream_tx.send(FetchStreamEvent::Error {
-                                id,
-                                error: FetchError::Cancelled,
-                            });
-                        }
-                        _ = forward_stream_events(id, &mut rx, &token, &stream_tx, &doc_origin) => {}
-                    }
-                    handle.finish_stream(broker_id).await;
-                }
+                _ = forward_stream_events(id, &mut rx, &token, &stream_tx, &doc_origin) => {}
             }
+            stream_cancel.finish().await;
             tokens.lock().unwrap().remove(&id);
         });
     }
@@ -4311,7 +4328,11 @@ impl PlutoFetchBackend {
         }
         Ok(ResourceRequest {
             request_id: self.next_request_id.fetch_add(1, Ordering::Relaxed),
-            tab_id: self.tab_id,
+            tab_id: if self.bypass_sw {
+                pluto_js::bindings::service_worker::SW_BYPASS_TAB_ID
+            } else {
+                self.tab_id
+            },
             epoch: self.epoch.load(Ordering::SeqCst),
             url: absolute,
             destination,
@@ -4334,7 +4355,11 @@ impl PlutoFetchBackend {
             upgrade_insecure_requests: false,
             integrity: None,
             no_referrer: false,
-            body: None,
+            // Record 166: the request body rides the wire too
+            // (it was dropped here, so `fetch(url, {method:
+            // 'POST', body})` silently sent no body; service
+            // worker fetch events also read it).
+            body: request.body.clone(),
         })
     }
 }

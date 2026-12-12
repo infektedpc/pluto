@@ -5117,7 +5117,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pluto-browser"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "base64 0.22.1",
  "futures-channel",
@@ -5142,7 +5142,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-cli"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "clap",
  "pluto-cli-core",
@@ -5151,7 +5151,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-cli-core"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "clap",
  "serde",
@@ -5160,7 +5160,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-css"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -5169,7 +5169,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-embed"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "pluto-css",
  "pluto-ipc",
@@ -5179,8 +5179,9 @@ dependencies = [
 
 [[package]]
 name = "pluto-engine"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
+ "base64 0.22.1",
  "futures-channel",
  "futures-util",
  "http",
@@ -5210,7 +5211,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-ext"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -5228,11 +5229,11 @@ dependencies = [
 
 [[package]]
 name = "pluto-ext-sdk"
-version = "0.10.32"
+version = "0.10.33"
 
 [[package]]
 name = "pluto-html"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "serde_json",
  "slotmap",
@@ -5242,7 +5243,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-ipc"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "http",
  "pluto-css",
@@ -5258,7 +5259,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-js"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5287,7 +5288,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-layout"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "cosmic-text",
  "pluto-css",
@@ -5300,7 +5301,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-media"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "cpal",
  "matroska-demuxer",
@@ -5313,7 +5314,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-net"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5345,7 +5346,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-paint"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -5367,7 +5368,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-wpt"
-version = "0.10.32"
+version = "0.10.33"
 dependencies = [
  "clap",
  "pluto-engine",

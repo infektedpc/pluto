@@ -1422,7 +1422,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.32`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.33`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1433,7 +1433,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.32");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.33");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -5733,13 +5733,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.32` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.33` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.32");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.33");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5748,7 +5748,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.32");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.33");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -7243,4 +7243,624 @@ fn record165_navigation_terminates_workers() {
     }
     // The fresh realm has Worker again.
     assert_eq!(read_str(&mut tab, "typeof Worker"), "function");
+}
+
+// ---------------------------------------------------------- record 166
+
+use crate::bindings::service_worker::{
+    MemorySwBackend, SwBackend, SwFetchOutcome, SwManager,
+};
+
+/// A mutable per-URL backend for service worker tests: routes
+/// carry headers (Service-Worker-Allowed) and can change
+/// mid-test (update flow, offline simulation).
+type SwRoute = (u16, Vec<(String, String)>, String);
+type SwRouteMap = Arc<Mutex<HashMap<String, SwRoute>>>;
+
+struct SwRouteBackend {
+    routes: SwRouteMap,
+}
+
+impl SwRouteBackend {
+    fn new(
+        routes: &[(&str, u16, &str)],
+    ) -> (Arc<Self>, SwRouteMap) {
+        let map: HashMap<String, SwRoute> = routes
+            .iter()
+            .map(|(url, status, body)| {
+                (
+                    url.to_string(),
+                    (
+                        *status,
+                        vec![(
+                            "content-type".to_string(),
+                            "text/javascript".to_string(),
+                        )],
+                        body.to_string(),
+                    ),
+                )
+            })
+            .collect();
+        let routes = Arc::new(Mutex::new(map));
+        (
+            Arc::new(Self {
+                routes: Arc::clone(&routes),
+            }),
+            routes,
+        )
+    }
+}
+
+impl FetchBackend for SwRouteBackend {
+    fn document_origin(&self) -> Option<Origin> {
+        Some(Origin::from_url("https://example.com/"))
+    }
+
+    fn start_fetch(&self, request: FetchRequest, done: mpsc::Sender<FetchCompletion>) {
+        let id = request.id;
+        let (status, headers, body) = self
+            .routes
+            .lock()
+            .unwrap()
+            .get(&request.url)
+            .cloned()
+            .unwrap_or((404, Vec::new(), "not found".to_string()));
+        let _ = done.send(FetchCompletion {
+            id,
+            result: Ok(FetchResponse {
+                status,
+                status_text: if status == 200 { "OK" } else { "Not Found" }.to_string(),
+                headers,
+                body: body.into_bytes(),
+                response_type: ResponseType::Basic,
+            }),
+        });
+    }
+}
+
+type SwRoutes = Arc<Mutex<HashMap<String, (u16, Vec<(String, String)>, String)>>>;
+
+/// A tab with a fresh service worker manager (memory backend)
+/// and client id 7 at https://example.com/.
+fn sw_tab(
+    routes: &[(&str, u16, &str)],
+) -> (TabJs, Arc<SwManager>, SwRoutes, Arc<MemorySwBackend>) {
+    let mut tab = test_tab();
+    let (backend, routes) = SwRouteBackend::new(routes);
+    tab.set_fetch_backend(backend);
+    let memory = Arc::new(MemorySwBackend::new());
+    let manager = SwManager::new(Arc::clone(&memory) as Arc<dyn SwBackend>);
+    tab.set_service_worker_manager(Arc::clone(&manager));
+    tab.set_sw_client(7);
+    manager.note_navigation(7, "https://example.com/", None);
+    (tab, manager, routes, memory)
+}
+
+fn set_route(routes: &SwRoutes, url: &str, status: u16, body: &str) {
+    routes.lock().unwrap().insert(
+        url.to_string(),
+        (
+            status,
+            vec![("content-type".to_string(), "text/javascript".to_string())],
+            body.to_string(),
+        ),
+    );
+}
+
+/// Drive one intercepted fetch through the manager directly
+/// (the engine's FetchSource does exactly this).
+fn sw_intercept(
+    manager: &Arc<SwManager>,
+    url: &str,
+    destination: pluto_ipc::Destination,
+) -> SwFetchOutcome {
+    let mut request = pluto_ipc::ResourceRequest::navigate(1, 7, 0, url);
+    request.destination = destination;
+    let (tx, rx) = mpsc::channel();
+    let dispatched = manager.intercept(
+        &request,
+        Box::new(move |outcome| {
+            let _ = tx.send(outcome);
+        }),
+    );
+    if !dispatched {
+        return SwFetchOutcome::Fallthrough;
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(15))
+        .expect("service worker replies")
+}
+
+#[test]
+fn record166_register_install_claim_ready_and_cache() {
+    let (mut tab, _manager, _routes, _memory) = sw_tab(&[
+        (
+            "https://example.com/sw.js",
+            200,
+            "self.addEventListener('install', (e) => { \
+               e.waitUntil(caches.open('v1').then((c) => \
+                 c.addAll(['/data.txt', '/page.html']))); \
+             }); \
+             self.addEventListener('activate', (e) => { \
+               e.waitUntil(clients.claim()); \
+             });",
+        ),
+        ("https://example.com/data.txt", 200, "cached-data"),
+        ("https://example.com/page.html", 200, "<p>cached page</p>"),
+    ]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; globalThis.__err = ''; \
+         globalThis.__states = []; \
+         navigator.serviceWorker.addEventListener('controllerchange', () => { \
+           globalThis.__states.push('controllerchange'); \
+         }); \
+         navigator.serviceWorker.register('/sw.js').then(async (reg) => { \
+           const ready = await navigator.serviceWorker.ready; \
+           const cache = await caches.open('v1'); \
+           const hit = await cache.match('/data.txt'); \
+           const text = hit ? await hit.text() : 'miss'; \
+           const found = await navigator.serviceWorker.getRegistration(); \
+           globalThis.__r = [reg.scope, reg.active && reg.active.state, \
+             reg.active && reg.active.scriptURL, \
+             navigator.serviceWorker.controller && \
+               navigator.serviceWorker.controller.state, \
+             ready.scope === reg.scope, text, \
+             found && found.scope === reg.scope, \
+             globalThis.__states.join(',')].join('|'); \
+         }).catch((e) => { globalThis.__err = e.name + ':' + e.message; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending' || __err !== ''", "register");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "https://example.com/|activated|https://example.com/sw.js|\
+         activated|true|cached-data|true|controllerchange"
+    );
+}
+
+#[test]
+fn record166_fetch_interception_synthetic_cache_fallthrough() {
+    let (mut tab, manager, routes, _memory) = sw_tab(&[
+        (
+            "https://example.com/sw.js",
+            200,
+            "self.addEventListener('install', (e) => { \
+               e.waitUntil(caches.open('v1').then((c) => c.add('/data.txt'))); \
+             }); \
+             self.addEventListener('activate', (e) => e.waitUntil(clients.claim())); \
+             self.addEventListener('fetch', (e) => { \
+               const url = new URL(e.request.url); \
+               if (url.pathname === '/api') { \
+                 e.respondWith(new Response('synthetic', { \
+                   status: 201, headers: { 'x-sw': 'yes' } })); \
+               } else if (url.pathname === '/data.txt') { \
+                 e.respondWith(caches.match(e.request).then((hit) => \
+                   hit || fetch(e.request))); \
+               } else if (url.pathname === '/boom') { \
+                 e.respondWith(Promise.reject(new Error('nope'))); \
+               } \
+             });",
+        ),
+        ("https://example.com/data.txt", 200, "cached-data"),
+    ]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         navigator.serviceWorker.register('/sw.js') \
+           .then(() => { globalThis.__r = 'registered'; }) \
+           .catch((e) => { globalThis.__r = 'err:' + e.message; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "register");
+    assert_eq!(read_str(&mut tab, "__r"), "registered");
+
+    // Synthetic respondWith.
+    match sw_intercept(&manager, "https://example.com/api", pluto_ipc::Destination::Fetch) {
+        SwFetchOutcome::Response {
+            status,
+            headers,
+            body,
+            ..
+        } => {
+            assert_eq!(status, 201);
+            assert_eq!(String::from_utf8_lossy(&body), "synthetic");
+            assert!(headers.iter().any(|(k, v)| k == "x-sw" && v == "yes"));
+        }
+        other => panic!("expected synthetic response, got {other:?}"),
+    }
+    // Offline: the network route changes, cache still serves.
+    set_route(&routes, "https://example.com/data.txt", 500, "server gone");
+    match sw_intercept(
+        &manager,
+        "https://example.com/data.txt",
+        pluto_ipc::Destination::Fetch,
+    ) {
+        SwFetchOutcome::Response { body, .. } => {
+            assert_eq!(String::from_utf8_lossy(&body), "cached-data");
+        }
+        other => panic!("expected cached response, got {other:?}"),
+    }
+    // No respondWith: fall through to the network.
+    assert!(matches!(
+        sw_intercept(&manager, "https://example.com/other", pluto_ipc::Destination::Fetch),
+        SwFetchOutcome::Fallthrough
+    ));
+    // Rejected respondWith: network error.
+    assert!(matches!(
+        sw_intercept(&manager, "https://example.com/boom", pluto_ipc::Destination::Fetch),
+        SwFetchOutcome::Error(_)
+    ));
+    // Navigation under scope is intercepted too.
+    assert!(matches!(
+        sw_intercept(&manager, "https://example.com/api", pluto_ipc::Destination::Document),
+        SwFetchOutcome::Response { .. }
+    ));
+}
+
+#[test]
+fn record166_update_waits_then_skip_waiting_activates() {
+    let v1 = "self.addEventListener('activate', (e) => e.waitUntil(clients.claim())); \
+              self.addEventListener('fetch', (e) => { \
+                if (new URL(e.request.url).pathname === '/version') \
+                  e.respondWith(new Response('v1')); \
+              });";
+    let v2 = "self.addEventListener('message', (e) => { \
+                if (e.data === 'skip') self.skipWaiting(); \
+              }); \
+              self.addEventListener('fetch', (e) => { \
+                if (new URL(e.request.url).pathname === '/version') \
+                  e.respondWith(new Response('v2')); \
+              });";
+    let (mut tab, manager, routes, _memory) =
+        sw_tab(&[("https://example.com/sw.js", 200, v1)]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; globalThis.__events = []; \
+         navigator.serviceWorker.register('/sw.js').then((reg) => { \
+           globalThis.__reg = reg; \
+           reg.addEventListener('updatefound', () => \
+             globalThis.__events.push('updatefound')); \
+           navigator.serviceWorker.addEventListener('controllerchange', () => \
+             globalThis.__events.push('controllerchange')); \
+           globalThis.__r = 'registered'; \
+         }).catch((e) => { globalThis.__r = 'err:' + e.message; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "register v1");
+    assert_eq!(read_str(&mut tab, "__r"), "registered");
+
+    // Publish v2 and update: it installs and WAITS (v1 still
+    // controls this client).
+    set_route(&routes, "https://example.com/sw.js", 200, v2);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         globalThis.__reg.update().then((reg) => { \
+           globalThis.__r = [reg.waiting && reg.waiting.state, \
+             reg.active && reg.active.state].join('|'); \
+         }).catch((e) => { globalThis.__r = 'err:' + e.message; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "update to v2");
+    assert_eq!(read_str(&mut tab, "__r"), "installed|activated");
+    match sw_intercept(
+        &manager,
+        "https://example.com/version",
+        pluto_ipc::Destination::Fetch,
+    ) {
+        SwFetchOutcome::Response { body, .. } => {
+            assert_eq!(String::from_utf8_lossy(&body), "v1", "v1 still controls");
+        }
+        other => panic!("expected v1, got {other:?}"),
+    }
+
+    // Tell the waiting worker to skipWaiting: it activates,
+    // controllerchange fires, v2 serves.
+    run(
+        &mut tab,
+        "globalThis.__reg.waiting.postMessage('skip');",
+    );
+    wait_for(
+        &mut tab,
+        "__events.includes('controllerchange')",
+        "v2 activation",
+    );
+    match sw_intercept(
+        &manager,
+        "https://example.com/version",
+        pluto_ipc::Destination::Fetch,
+    ) {
+        SwFetchOutcome::Response { body, .. } => {
+            assert_eq!(String::from_utf8_lossy(&body), "v2");
+        }
+        other => panic!("expected v2, got {other:?}"),
+    }
+    assert!(read_bool(&mut tab, "__events.includes('updatefound')"));
+}
+
+#[test]
+fn record166_unregister_removes_control() {
+    let (mut tab, manager, _routes, _memory) = sw_tab(&[(
+        "https://example.com/sw.js",
+        200,
+        "self.addEventListener('activate', (e) => e.waitUntil(clients.claim())); \
+         self.addEventListener('fetch', (e) => \
+           e.respondWith(new Response('sw')));",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         navigator.serviceWorker.register('/sw.js').then(async (reg) => { \
+           const before = !!navigator.serviceWorker.controller; \
+           const removed = await reg.unregister(); \
+           const found = await navigator.serviceWorker.getRegistration(); \
+           globalThis.__r = [before, removed, \
+             navigator.serviceWorker.controller === null, \
+             found === undefined].join('|'); \
+         }).catch((e) => { globalThis.__r = 'err:' + e.message; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "unregister");
+    assert_eq!(read_str(&mut tab, "__r"), "true|true|true|true");
+    // No interception after unregister, document included.
+    assert!(matches!(
+        sw_intercept(&manager, "https://example.com/", pluto_ipc::Destination::Document),
+        SwFetchOutcome::Fallthrough
+    ));
+}
+
+#[test]
+fn record166_cross_origin_and_scope_rules() {
+    let (mut tab, _manager, routes, _memory) = sw_tab(&[
+        ("https://example.com/app/sw.js", 200, "self.addEventListener('fetch', () => {});"),
+        ("https://example.com/wide/sw.js", 200, "self.addEventListener('fetch', () => {});"),
+    ]);
+    // Cross-origin script rejects with SecurityError.
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         navigator.serviceWorker.register('https://other.example/sw.js') \
+           .then(() => { globalThis.__r = 'registered?!'; }) \
+           .catch((e) => { globalThis.__r = e.name; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "cross-origin register");
+    assert_eq!(read_str(&mut tab, "__r"), "SecurityError");
+
+    // Default scope is the script's directory.
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         navigator.serviceWorker.register('/app/sw.js') \
+           .then((reg) => { globalThis.__r = reg.scope; }) \
+           .catch((e) => { globalThis.__r = 'err:' + e.name; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "default scope");
+    assert_eq!(read_str(&mut tab, "__r"), "https://example.com/app/");
+
+    // A scope broader than the script directory rejects...
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         navigator.serviceWorker.register('/wide/sw.js', { scope: '/' }) \
+           .then(() => { globalThis.__r = 'registered?!'; }) \
+           .catch((e) => { globalThis.__r = e.name; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "broad scope");
+    assert_eq!(read_str(&mut tab, "__r"), "SecurityError");
+
+    // ...unless Service-Worker-Allowed widens it.
+    routes.lock().unwrap().insert(
+        "https://example.com/wide/sw.js".to_string(),
+        (
+            200,
+            vec![
+                ("content-type".to_string(), "text/javascript".to_string()),
+                ("service-worker-allowed".to_string(), "/".to_string()),
+            ],
+            "self.addEventListener('fetch', () => {});".to_string(),
+        ),
+    );
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         navigator.serviceWorker.register('/wide/sw.js', { scope: '/' }) \
+           .then((reg) => { globalThis.__r = reg.scope; }) \
+           .catch((e) => { globalThis.__r = 'err:' + e.name + ':' + e.message; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "allowed broad scope");
+    assert_eq!(read_str(&mut tab, "__r"), "https://example.com/");
+}
+
+#[test]
+fn record166_cache_storage_page_api() {
+    let (mut tab, _manager, _routes, _memory) = sw_tab(&[(
+        "https://example.com/data.txt",
+        200,
+        "from-network",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; globalThis.__err = ''; \
+         (async () => { \
+           const cache = await caches.open('pages'); \
+           await cache.put('/a.txt', new Response('alpha')); \
+           await cache.put('/b.txt?x=1', new Response('beta')); \
+           await cache.add('/data.txt'); \
+           const a = await (await cache.match('/a.txt')).text(); \
+           const b = await (await cache.match('/b.txt', \
+             { ignoreSearch: true })).text(); \
+           const d = await (await caches.match('/data.txt')).text(); \
+           const keys = (await cache.keys()).map((r) => \
+             new URL(r.url).pathname).sort().join(','); \
+           const all = (await cache.matchAll()).length; \
+           const has = await caches.has('pages'); \
+           const names = (await caches.keys()).join(','); \
+           const deleted = await cache.delete('/a.txt'); \
+           const gone = await cache.match('/a.txt'); \
+           let putError = ''; \
+           try { \
+             await cache.put(new Request('/x', { method: 'POST' }), \
+               new Response('x')); \
+           } catch (e) { putError = e.name; } \
+           const dropped = await caches.delete('pages'); \
+           globalThis.__r = [a, b, d, keys, all, has, names, deleted, \
+             gone === undefined, putError, dropped, \
+             await caches.has('pages')].join('|'); \
+         })().catch((e) => { globalThis.__err = e.name + ':' + e.message; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending' || __err !== ''", "cache api");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "alpha|beta|from-network|/a.txt,/b.txt,/data.txt|3|true|pages|\
+         true|true|TypeError|true|false"
+    );
+}
+
+#[test]
+fn record166_cache_quota_bound() {
+    let backend = MemorySwBackend::new();
+    let big = vec![0u8; crate::bindings::service_worker::CACHE_QUOTA_BYTES];
+    backend
+        .cache_put(
+            "https://example.com",
+            "c",
+            crate::bindings::service_worker::CachedResponseData {
+                url: "https://example.com/big".to_string(),
+                status: 200,
+                status_text: "OK".to_string(),
+                headers: Vec::new(),
+                body: big,
+            },
+        )
+        .expect("exactly at quota fits");
+    let err = backend.cache_put(
+        "https://example.com",
+        "c",
+        crate::bindings::service_worker::CachedResponseData {
+            url: "https://example.com/one-more".to_string(),
+            status: 200,
+            status_text: "OK".to_string(),
+            headers: Vec::new(),
+            body: vec![1],
+        },
+    );
+    assert_eq!(
+        err,
+        Err(crate::bindings::service_worker::CacheError::QuotaExceeded)
+    );
+    // A different origin has its own bound.
+    backend
+        .cache_put(
+            "https://other.example",
+            "c",
+            crate::bindings::service_worker::CachedResponseData {
+                url: "https://other.example/x".to_string(),
+                status: 200,
+                status_text: "OK".to_string(),
+                headers: Vec::new(),
+                body: vec![1],
+            },
+        )
+        .expect("other origin unaffected");
+}
+
+#[test]
+fn record166_registration_persists_and_respawns() {
+    let (mut tab, _manager, _routes, memory) = sw_tab(&[(
+        "https://example.com/sw.js",
+        200,
+        "self.addEventListener('fetch', (e) => { \
+           if (new URL(e.request.url).pathname === '/offline') \
+             e.respondWith(new Response('from-persisted-sw')); \
+         });",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         navigator.serviceWorker.register('/sw.js') \
+           .then(() => { globalThis.__r = 'registered'; }) \
+           .catch((e) => { globalThis.__r = 'err:' + e.message; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "register");
+    assert_eq!(read_str(&mut tab, "__r"), "registered");
+    // The registration persisted with its script source.
+    let persisted = memory.load_registrations();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].scope, "https://example.com/");
+    assert!(persisted[0].active_source.is_some());
+
+    // A fresh manager over the same backend (browser restart)
+    // respawns the realm from the persisted source and serves
+    // the navigation fetch event.
+    let manager2 = SwManager::new(Arc::clone(&memory) as Arc<dyn SwBackend>);
+    manager2.note_navigation(9, "https://example.com/offline", None);
+    let mut request =
+        pluto_ipc::ResourceRequest::navigate(1, 9, 0, "https://example.com/offline");
+    request.destination = pluto_ipc::Destination::Document;
+    let (tx, rx) = mpsc::channel();
+    assert!(manager2.intercept(
+        &request,
+        Box::new(move |outcome| {
+            let _ = tx.send(outcome);
+        })
+    ));
+    match rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .expect("respawned worker replies")
+    {
+        SwFetchOutcome::Response { body, .. } => {
+            assert_eq!(String::from_utf8_lossy(&body), "from-persisted-sw");
+        }
+        other => panic!("expected persisted response, got {other:?}"),
+    }
+}
+
+#[test]
+fn record166_client_post_message_round_trip() {
+    let (mut tab, _manager, _routes, _memory) = sw_tab(&[(
+        "https://example.com/sw.js",
+        200,
+        "self.addEventListener('activate', (e) => e.waitUntil(clients.claim())); \
+         self.addEventListener('message', async (e) => { \
+           const all = await clients.matchAll(); \
+           e.source.postMessage({ echo: e.data, clients: all.length, \
+             url: all[0] && all[0].url }); \
+         });",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         navigator.serviceWorker.addEventListener('message', (e) => { \
+           globalThis.__r = [e.data.echo, e.data.clients, e.data.url, \
+             !!e.source].join('|'); \
+         }); \
+         navigator.serviceWorker.register('/sw.js').then((reg) => { \
+           reg.active.postMessage('hello-sw'); \
+         }).catch((e) => { globalThis.__r = 'err:' + e.message; });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "message round trip");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "hello-sw|1|https://example.com/|true"
+    );
+}
+
+#[test]
+fn record166_install_failure_rejects_registration() {
+    let (mut tab, _manager, _routes, _memory) = sw_tab(&[(
+        "https://example.com/sw.js",
+        200,
+        "self.addEventListener('install', (e) => { \
+           e.waitUntil(Promise.reject(new Error('cache fill failed'))); \
+         });",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         navigator.serviceWorker.register('/sw.js') \
+           .then(() => { globalThis.__r = 'registered?!'; }) \
+           .catch(async (e) => { \
+             const found = await navigator.serviceWorker.getRegistration(); \
+             globalThis.__r = e.name + '|' + (found === undefined); \
+           });",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "install failure");
+    assert_eq!(read_str(&mut tab, "__r"), "TypeError|true");
 }

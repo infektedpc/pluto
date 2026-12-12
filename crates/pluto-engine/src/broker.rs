@@ -994,6 +994,14 @@ pub enum StreamCancel {
 }
 
 impl StreamCancel {
+    /// Forget the stream's pending entry after it ended
+    /// normally (broker mode; direct mode is a no-op).
+    pub async fn finish(&self) {
+        if let StreamCancel::Broker { handle, request_id } = self {
+            handle.finish_stream(*request_id).await;
+        }
+    }
+
     pub async fn cancel(&self) {
         if let StreamCancel::Broker { handle, request_id } = self {
             handle.cancel_stream(*request_id).await;
@@ -1014,12 +1022,88 @@ pub enum FetchSource {
 }
 
 impl FetchSource {
+    /// Service worker fetch-event interception (record 166):
+    /// renderer-side, before the broker IPC / direct loader,
+    /// so controlled pages route document + subresource +
+    /// `fetch()` loads through the active worker in both
+    /// process models. `None` = not intercepted (or the
+    /// worker did not call `respondWith`): go to the network.
+    /// `Some(Err)` = `respondWith` rejected: a network error.
+    async fn sw_intercept(
+        &self,
+        request: &ResourceRequest,
+        cancel: &CancellationToken,
+    ) -> Option<Result<Response, NetError>> {
+        use pluto_js::bindings::service_worker::{SwFetchOutcome, SwManager};
+        let (tx, rx) = tokio::sync::oneshot::channel::<SwFetchOutcome>();
+        let manager = SwManager::global();
+        let dispatched = manager.intercept(
+            request,
+            Box::new(move |outcome| {
+                let _ = tx.send(outcome);
+            }),
+        );
+        if !dispatched {
+            return None;
+        }
+        // The worker replies from its own thread; awaiting
+        // here (not blocking) keeps the tab runtime free for
+        // the worker's own bypass fetches. The manager bounds
+        // respondWith at 30 s; this backstop is longer and
+        // falls through to the network rather than wedging a
+        // load on a hung worker.
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => return Some(Err(NetError::Cancelled)),
+            result = tokio::time::timeout(Duration::from_secs(40), rx) => {
+                match result {
+                    Ok(Ok(outcome)) => outcome,
+                    _ => return None,
+                }
+            }
+        };
+        match outcome {
+            SwFetchOutcome::Fallthrough => None,
+            SwFetchOutcome::Error(message) => Some(Err(NetError::Request(format!(
+                "service worker fetch failed: {message}"
+            )))),
+            SwFetchOutcome::Response {
+                status,
+                status_text: _,
+                headers,
+                body,
+            } => {
+                let mut header_map = http::HeaderMap::new();
+                for (name, value) in &headers {
+                    if let (Ok(name), Ok(value)) = (
+                        http::header::HeaderName::from_bytes(name.as_bytes()),
+                        http::header::HeaderValue::from_str(value),
+                    ) {
+                        header_map.append(name, value);
+                    }
+                }
+                Some(Ok(Response {
+                    status: http::StatusCode::from_u16(status)
+                        .unwrap_or(http::StatusCode::OK),
+                    headers: header_map,
+                    body,
+                    final_url: request
+                        .url
+                        .parse()
+                        .unwrap_or_else(|_| http::Uri::from_static("about:blank")),
+                }))
+            }
+        }
+    }
+
     /// Fetch a whole response (no progress reporting).
     pub async fn fetch_with(
         &self,
         request: ResourceRequest,
         cancel: CancellationToken,
     ) -> Result<Response, NetError> {
+        if let Some(outcome) = self.sw_intercept(&request, &cancel).await {
+            return outcome;
+        }
         match self {
             FetchSource::Direct(loader) => loader.fetch_with(request, cancel).await,
             FetchSource::Broker(handle) => handle.fetch(request, cancel).await,
@@ -1035,6 +1119,12 @@ impl FetchSource {
         cancel: CancellationToken,
         on_progress: impl Fn(u64, Option<u64>) + Send + 'static,
     ) -> Result<Response, NetError> {
+        if let Some(outcome) = self.sw_intercept(&request, &cancel).await {
+            if let Ok(response) = &outcome {
+                on_progress(response.body.len() as u64, Some(response.body.len() as u64));
+            }
+            return outcome;
+        }
         match self {
             FetchSource::Direct(loader) => {
                 loader
@@ -1067,6 +1157,58 @@ impl FetchSource {
         request: ResourceRequest,
         cancel: CancellationToken,
     ) -> (mpsc::Receiver<ResourceEvent>, StreamCancel) {
+        // Record 166: an intercepted stream synthesizes its
+        // events from the worker's buffered response (headers,
+        // one chunk, done) — the document load parses it
+        // exactly like a network stream.
+        if let Some(outcome) = self.sw_intercept(&request, &cancel).await {
+            let (tx, rx) = mpsc::channel(4);
+            let request_id = request.request_id;
+            tokio::spawn(async move {
+                match outcome {
+                    Ok(response) => {
+                        let headers: Vec<(String, String)> = response
+                            .headers
+                            .iter()
+                            .map(|(name, value)| {
+                                (
+                                    name.to_string(),
+                                    value.to_str().unwrap_or("").to_string(),
+                                )
+                            })
+                            .collect();
+                        let _ = tx
+                            .send(ResourceEvent::ResponseHeaders {
+                                request_id,
+                                status: response.status.as_u16(),
+                                url: response.final_url.to_string(),
+                                headers,
+                                content_length: Some(response.body.len() as u64),
+                            })
+                            .await;
+                        if !response.body.is_empty() {
+                            let _ = tx
+                                .send(ResourceEvent::BodyChunk {
+                                    request_id,
+                                    bytes: response.body,
+                                })
+                                .await;
+                        }
+                        let _ = tx.send(ResourceEvent::Done { request_id }).await;
+                    }
+                    Err(error) => {
+                        let _ = tx
+                            .send(ResourceEvent::Error {
+                                request_id,
+                                code: "request".to_string(),
+                                reason: error.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            });
+            return (rx, StreamCancel::Direct);
+        }
         match self {
             FetchSource::Direct(loader) => {
                 let rx = loader.fetch_stream(request, cancel).await;
