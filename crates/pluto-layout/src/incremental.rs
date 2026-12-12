@@ -1122,6 +1122,22 @@ impl LayoutTree {
                 "dirty set is empty",
             ));
         }
+        // Record 160: the incremental path (dirty LCA, subtree
+        // restyle, matched cache) walks the light tree only, so
+        // any change on a page with shadow roots takes a full
+        // rebuild — correct first, incremental shadow restyle is
+        // a later round. Hover/focus restyles on such pages pay
+        // the full layout too (named limit).
+        if dom.has_shadow_roots() {
+            return self.full_rebuild(
+                dom,
+                sheet,
+                viewport_width,
+                viewport_height,
+                state,
+                "shadow DOM present; incremental path is not shadow-aware yet",
+            );
+        }
         // Record 104: `:has()` anchors above the dirty LCA would
         // go stale — the cache invalidation below drops only dirty
         // subtrees and following siblings, never ancestors. Augment

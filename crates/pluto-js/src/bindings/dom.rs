@@ -591,6 +591,7 @@ pub fn wrap_node<'js>(
         // (DOM nodeType 11) gets the fragment prototype, not the
         // document one — it has `children` / `querySelector` but
         // no `documentElement` / `body` / `title`.
+        11 if host.borrow().is_shadow_root(key) => "shadowRoot",
         11 => "fragment",
         // `<img>` elements get the image prototype (HTMLImageElement:
         // `src` / `complete` / `naturalWidth` / `naturalHeight`);
@@ -603,6 +604,7 @@ pub fn wrap_node<'js>(
         1 if host.borrow().tag_name(key).as_deref() == Some("canvas") => "canvasElement",
         1 if host.borrow().tag_name(key).as_deref() == Some("video") => "videoElement",
         1 if host.borrow().tag_name(key).as_deref() == Some("audio") => "audioElement",
+        1 if host.borrow().tag_name(key).as_deref() == Some("slot") => "slotElement",
         1 => "element",
         3 => "text",
         // Comment nodes are CharacterData too: they get the text
@@ -758,6 +760,15 @@ pub fn install_prototypes<'js>(
         .set("audioElement", audio)
         .map_err(|e| format!("prototypes audioElement: {e}"))?;
 
+    // --- HTMLSlotElement.prototype (proto: Element.prototype) ---
+    // Record 160: only `<slot>` wrappers chain here.
+    let slot = Object::new_proto(ctx.clone(), Some(&element))
+        .map_err(|e| format!("HTMLSlotElement prototype: {e}"))?;
+    install_slot_methods(ctx, bindings, &slot)?;
+    protos
+        .set("slotElement", slot)
+        .map_err(|e| format!("prototypes slotElement: {e}"))?;
+
     // --- Text.prototype (proto: Node.prototype) ---
     let text = Object::new_proto(ctx.clone(), Some(&node))
         .map_err(|e| format!("Text prototype: {e}"))?;
@@ -798,8 +809,18 @@ pub fn install_prototypes<'js>(
         .map_err(|e| format!("DocumentFragment prototype: {e}"))?;
     install_fragment_methods(ctx, bindings, &fragment)?;
     protos
-        .set("fragment", fragment)
+        .set("fragment", fragment.clone())
         .map_err(|e| format!("prototypes fragment: {e}"))?;
+
+    // --- ShadowRoot.prototype (proto: DocumentFragment) ---
+    // Record 160: host / mode / innerHTML / getElementById; the
+    // ParentNode surface inherits from the fragment prototype.
+    let shadow_root = Object::new_proto(ctx.clone(), Some(&fragment))
+        .map_err(|e| format!("ShadowRoot prototype: {e}"))?;
+    install_shadow_root_methods(ctx, bindings, &shadow_root)?;
+    protos
+        .set("shadowRoot", shadow_root)
+        .map_err(|e| format!("prototypes shadowRoot: {e}"))?;
 
     // --- Range.prototype (plain object: Range is not an
     // EventTarget) ---
@@ -884,6 +905,8 @@ pub fn install_dom_constructors<'js>(
         ("attr", "Attr"),
         ("document", "Document"),
         ("fragment", "DocumentFragment"),
+        ("shadowRoot", "ShadowRoot"),
+        ("slotElement", "HTMLSlotElement"),
         ("range", "Range"),
         ("selection", "Selection"),
     ] {
@@ -1111,6 +1134,63 @@ pub(crate) fn ancestor_chain(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) 
         cur = p;
     }
     chain
+}
+
+/// Parent in the flattened tree (record 160): an assigned node's
+/// slot, a shadow root's host, otherwise the light parent.
+pub(crate) fn composed_parent(
+    host: &Rc<RefCell<Box<dyn DomHost>>>,
+    key: DomKey,
+) -> Option<DomKey> {
+    if let Some(h) = host.borrow().shadow_host(key) {
+        return Some(h);
+    }
+    if let Some(slot) = host.borrow().assigned_slot(key) {
+        return Some(slot);
+    }
+    host.borrow().parent(key)
+}
+
+/// Ancestor chain in the flattened tree, self first (record 160).
+pub(crate) fn composed_chain(
+    host: &Rc<RefCell<Box<dyn DomHost>>>,
+    key: DomKey,
+) -> Vec<DomKey> {
+    let mut chain = vec![key];
+    let mut cur = key;
+    while let Some(p) = composed_parent(host, cur) {
+        chain.push(p);
+        cur = p;
+    }
+    chain
+}
+
+/// Retarget `key` for a viewer in `current`'s tree (record 160,
+/// `elementFromPoint`): climb out of shadow trees until the
+/// key's tree is the viewer's tree.
+pub(crate) fn retarget_key(
+    host: &Rc<RefCell<Box<dyn DomHost>>>,
+    key: DomKey,
+    current: Option<DomKey>,
+) -> DomKey {
+    let tree_root = |mut k: DomKey| -> DomKey {
+        while let Some(parent) = host.borrow().parent(k) {
+            k = parent;
+        }
+        k
+    };
+    let current_root = current.map(tree_root);
+    let mut seen = key;
+    loop {
+        let root = tree_root(seen);
+        if Some(root) == current_root {
+            return seen;
+        }
+        match host.borrow().shadow_host(root) {
+            Some(h) => seen = h,
+            None => return seen,
+        }
+    }
 }
 
 /// Convert `ParentNode.append` / `ChildNode.before|after|replaceWith`
@@ -1403,9 +1483,11 @@ fn install_node_methods<'js>(
         if host.borrow().node_type(key) == Some(9) {
             return Ok(js_null(&ctx));
         }
-        // Walk to the tree root; a Document root is the owner.
+        // Walk to the composed root (record 160: shadow-internal
+        // nodes are owned by the host's document); a Document
+        // root is the owner.
         let mut cur = key;
-        while let Some(parent) = host.borrow().parent(cur) {
+        while let Some(parent) = composed_parent(&host, cur) {
             cur = parent;
         }
         if host.borrow().node_type(cur) == Some(9) {
@@ -1652,8 +1734,23 @@ fn install_node_methods<'js>(
     .map_err(|e| format!("compareDocumentPosition: {e}"))?;
     def_method(ctx, node, "compareDocumentPosition", cdp)?;
 
-    // Node.isConnected (Record 101): the root of this node's tree
-    // is a document (nodeType 9).
+    // Node.assignedSlot (record 160): the slot this node is
+    // assigned to, or null.
+    let b = Rc::clone(bindings);
+    def_getter(ctx, node, "assignedSlot", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js_null(&ctx));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js_null(&ctx)),
+        };
+        wrap_or_null(&ctx, &b, host.borrow().assigned_slot(key))
+    })?;
+
+    // Node.isConnected (Record 101; record 160: through shadow
+    // boundaries — a shadow-internal node is connected iff its
+    // host is).
     let b = Rc::clone(bindings);
     def_getter(ctx, node, "isConnected", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
         let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
@@ -1663,20 +1760,31 @@ fn install_node_methods<'js>(
             Ok(h) => h,
             Err(_) => return Ok(false),
         };
-        let root = ancestor_chain(&host, key).into_iter().last().unwrap();
+        let root = composed_chain(&host, key).into_iter().last().unwrap();
         Ok(host.borrow().node_type(root) == Some(9))
     })?;
 
-    // Node.getRootNode() (Record 101): the root of this node's
-    // tree. The `composed` option is accepted and ignored — Pluto
-    // has no shadow DOM, so the root is the same either way.
+    // Node.getRootNode(options?) (Record 101; record 160): the
+    // root of this node's tree — the shadow root for
+    // shadow-internal nodes; `{composed: true}` climbs through
+    // hosts to the document (or detached composed root).
     let b = Rc::clone(bindings);
     let root_node = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, _options: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, options: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let root = ancestor_chain(&host, key).into_iter().last().unwrap();
+            let composed = options
+                .0
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .and_then(|o| o.get::<_, bool>("composed").ok())
+                .unwrap_or(false);
+            let root = if composed {
+                composed_chain(&host, key).into_iter().last().unwrap()
+            } else {
+                ancestor_chain(&host, key).into_iter().last().unwrap()
+            };
             wrap_or_null(&ctx, &b, Some(root))
         },
     )
@@ -2685,6 +2793,77 @@ fn install_element_methods<'js>(
         } else {
             Ok(js_null(&ctx))
         }
+    })?;
+
+    // attachShadow / shadowRoot (record 160). Mode validation is
+    // WebIDL: a missing/invalid mode is a TypeError; a second
+    // attach (or an invalid host element) is NotSupportedError
+    // from the host. `delegatesFocus` is accepted and ignored
+    // (focus delegation is not built); `slotAssignment: "manual"`
+    // throws rather than faking manual assignment.
+    let b = Rc::clone(bindings);
+    let attach = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, options: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let Some(opts) = options.0.as_ref().and_then(|v| v.as_object()) else {
+                return Err(throw_type_error(
+                    &ctx,
+                    "attachShadow requires an options object with a mode",
+                ));
+            };
+            let mode = match opts.get::<_, Value>("mode") {
+                Ok(v) => match v.as_string() {
+                    Some(s) => s.to_string().ok(),
+                    None => None,
+                },
+                Err(_) => None,
+            };
+            let Some(mode) = mode.filter(|m| m == "open" || m == "closed") else {
+                return Err(throw_type_error(
+                    &ctx,
+                    "attachShadow mode must be \"open\" or \"closed\"",
+                ));
+            };
+            let manual = match opts.get::<_, Value>("slotAssignment") {
+                Ok(v) => match v.as_string() {
+                    Some(s) => s.to_string().is_ok_and(|sa| sa == "manual"),
+                    None => false,
+                },
+                Err(_) => false,
+            };
+            if manual {
+                return Err(throw_dom(
+                    &ctx,
+                    "NotSupportedError",
+                    "manual slot assignment is not supported",
+                ));
+            }
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let root = host
+                .borrow_mut()
+                .attach_shadow(key, &mode)
+                .map_err(|e| throw_host_error(&ctx, e))?;
+            wrap_node(&ctx, &b, root).map(Value::from)
+        },
+    )
+    .map_err(|e| format!("attachShadow: {e}"))?;
+    def_method(ctx, element, "attachShadow", attach)?;
+
+    // shadowRoot: the open root, or null (closed / none).
+    let b = Rc::clone(bindings);
+    def_getter(ctx, element, "shadowRoot", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js_null(&ctx));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js_null(&ctx)),
+        };
+        let root = host.borrow().shadow_root(key).filter(|root| {
+            host.borrow().shadow_mode(*root).as_deref() == Some("open")
+        });
+        wrap_or_null(&ctx, &b, root)
     })?;
 
     // Attributes. M4: `getAttribute` returns `String|null`, no
@@ -6025,6 +6204,174 @@ fn install_fragment_methods<'js>(
 }
 
 
+/// ShadowRoot methods (record 160): `host`, `mode`, `innerHTML`,
+/// `getElementById`. The ParentNode surface (`children`,
+/// `querySelector`, …) inherits from DocumentFragment.prototype;
+/// tree surgery from Node.prototype.
+fn install_shadow_root_methods<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    shadow_root: &Object<'js>,
+) -> Result<(), String> {
+    let b = Rc::clone(bindings);
+    def_getter(ctx, shadow_root, "host", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js_null(&ctx));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js_null(&ctx)),
+        };
+        wrap_or_null(&ctx, &b, host.borrow().shadow_host(key))
+    })?;
+    let b = Rc::clone(bindings);
+    def_getter(ctx, shadow_root, "mode", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js_null(&ctx));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js_null(&ctx)),
+        };
+        Ok(match host.borrow().shadow_mode(key) {
+            Some(m) => js(&ctx, m),
+            None => js_null(&ctx),
+        })
+    })?;
+    // innerHTML on the shadow tree (fragment parse, scripts
+    // inert — via the host, same path as Element.innerHTML).
+    let b = Rc::clone(bindings);
+    let get_html = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js(&ctx, ""));
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js(&ctx, "")),
+        };
+        Ok(match host.borrow().inner_html(key) {
+            Some(h) => js(&ctx, h),
+            None => js(&ctx, ""),
+        })
+    };
+    let b = Rc::clone(bindings);
+    let set_html = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let key = dom_key_of_this(&ctx, &b, &this)?;
+        let html = to_dom_string(&ctx, &value)?;
+        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        let old_children = host.borrow().children(key);
+        if !host.borrow_mut().set_inner_html(key, &html) {
+            return Err(throw_type_error(&ctx, "the shadow root is no longer in the document"));
+        }
+        for child in old_children {
+            ce_removed(&ctx, &b, child);
+        }
+        ce_subtree(&ctx, &b, key, false);
+        Ok(())
+    };
+    def_accessor(ctx, shadow_root, "innerHTML", get_html, set_html)?;
+    // getElementById scoped to the shadow tree.
+    let b = Rc::clone(bindings);
+    let by_id = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, id: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            let found = find_by_id_in(&**host.borrow(), key, &id);
+            wrap_or_null(&ctx, &b, found)
+        },
+    )
+    .map_err(|e| format!("shadowRoot.getElementById: {e}"))?;
+    def_method(ctx, shadow_root, "getElementById", by_id)?;
+    // elementFromPoint scoped to the shadow tree (record 160):
+    // internals report themselves; deeper shadow trees retarget
+    // to their host within this tree.
+    let b = Rc::clone(bindings);
+    let efp = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, x: Coerced<f64>, y: Coerced<f64>| -> rquickjs::Result<Value<'js>> {
+            let root_key = dom_key_of_this(&ctx, &b, &this)?;
+            if !x.is_finite() || !y.is_finite() {
+                return Ok(js_null(&ctx));
+            }
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let key = { host.borrow_mut().hit_test(*x as f32, *y as f32) }
+                .map(|k| retarget_key(&host, k, Some(root_key)));
+            match key {
+                Some(key) => wrap_node(&ctx, &b, key).map(Value::from),
+                None => Ok(js_null(&ctx)),
+            }
+        },
+    )
+    .map_err(|e| format!("shadowRoot.elementFromPoint: {e}"))?;
+    def_method(ctx, shadow_root, "elementFromPoint", efp)?;
+    let b = Rc::clone(bindings);
+    def_getter(ctx, shadow_root, "activeElement", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let root_key = dom_key_of_this(&ctx, &b, &this)?;
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(js_null(&ctx)),
+        };
+        let key = host.borrow().active_element().and_then(|k| {
+            let r = retarget_key(&host, k, Some(root_key));
+            // Only report focus inside this shadow tree.
+            let mut cur = r;
+            loop {
+                if cur == root_key {
+                    return Some(r);
+                }
+                match host.borrow().parent(cur) {
+                    Some(p) => cur = p,
+                    None => return None,
+                }
+            }
+        });
+        wrap_or_null(&ctx, &b, key)
+    })?;
+    Ok(())
+}
+
+/// HTMLSlotElement methods (record 160): `name`,
+/// `assignedNodes(options?)`, `assignedElements(options?)`.
+/// `assign()` (manual assignment) is absent, not faked.
+fn install_slot_methods<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    slot: &Object<'js>,
+) -> Result<(), String> {
+    install_attr_accessor(ctx, bindings, slot, "name", "name")?;
+    for (name, elements_only) in [("assignedNodes", false), ("assignedElements", true)] {
+        let b = Rc::clone(bindings);
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>, options: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                let key = dom_key_of_this(&ctx, &b, &this)?;
+                let host = match host_of(&b) {
+                    Ok(h) => h,
+                    Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
+                };
+                let flatten = options
+                    .0
+                    .as_ref()
+                    .and_then(|v| v.as_object())
+                    .and_then(|o| o.get::<_, bool>("flatten").ok())
+                    .unwrap_or(false);
+                let mut keys = host.borrow().assigned_nodes(key, flatten);
+                if elements_only {
+                    keys.retain(|k| host.borrow().node_type(*k) == Some(1));
+                }
+                elements_array(&ctx, &b, keys)
+            },
+        )
+        .map_err(|e| format!("slot.{name}: {e}"))?;
+        def_method(ctx, slot, name, f)?;
+    }
+    Ok(())
+}
+
 /// True when `key` is the tab's own document node (as opposed to a
 /// detached `createHTMLDocument` tree, record 155). The document
 /// getters below read the host's main-document answers for the
@@ -6328,13 +6675,19 @@ fn install_document_methods<'js>(
     // when nothing is focused (null when there is no body yet).
     let b = Rc::clone(bindings);
     def_getter(ctx, document, "activeElement", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let _ = dom_key_of_this(&ctx, &b, &this)?;
+        let doc_key = dom_key_of_this(&ctx, &b, &this)?;
         let host = match host_of(&b) {
             Ok(h) => h,
             Err(_) => return Ok(js_null(&ctx)),
         };
-        let host = host.borrow();
-        match host.active_element().or_else(|| host.body()) {
+        // Record 160: focus inside a shadow tree reports the host.
+        let key = {
+            let h = host.borrow();
+            h.active_element()
+                .map(|k| retarget_key(&host, k, Some(doc_key)))
+                .or_else(|| h.body())
+        };
+        match key {
             Some(key) => Ok(Value::from(wrap_node(&ctx, &b, key)?)),
             None => Ok(js_null(&ctx)),
         }
@@ -6704,7 +7057,7 @@ fn install_document_methods<'js>(
     let element_from_point = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, x: Coerced<f64>, y: Coerced<f64>| -> rquickjs::Result<Value<'js>> {
-            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let doc_key = dom_key_of_this(&ctx, &b, &this)?;
             if !x.is_finite() || !y.is_finite() {
                 return Ok(js_null(&ctx));
             }
@@ -6717,7 +7070,8 @@ fn install_document_methods<'js>(
             // borrows the host cell itself (`node_type` /
             // `tag_name`), and holding this `RefMut` across it
             // panics "RefCell already mutably borrowed".
-            let key = { host.borrow_mut().hit_test(*x as f32, *y as f32) };
+            let key = { host.borrow_mut().hit_test(*x as f32, *y as f32) }
+                .map(|k| retarget_key(&host, k, Some(doc_key)));
             match key {
                 Some(key) => wrap_node(&ctx, &b, key).map(Value::from),
                 None => Ok(js_null(&ctx)),
@@ -6731,7 +7085,7 @@ fn install_document_methods<'js>(
     let elements_from_point = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>, x: Coerced<f64>, y: Coerced<f64>| -> rquickjs::Result<Value<'js>> {
-            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let doc_key = dom_key_of_this(&ctx, &b, &this)?;
             if !x.is_finite() || !y.is_finite() {
                 return Ok(Value::from(Array::new(ctx.clone())?));
             }
@@ -6742,7 +7096,14 @@ fn install_document_methods<'js>(
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             // Drop the host borrow before wrapping (same hazard
             // as `elementFromPoint` above).
-            let keys = { host.borrow_mut().hit_test_all(*x as f32, *y as f32) };
+            let raw = { host.borrow_mut().hit_test_all(*x as f32, *y as f32) };
+            let mut keys: Vec<DomKey> = Vec::new();
+            for k in raw {
+                let r = retarget_key(&host, k, Some(doc_key));
+                if !keys.contains(&r) {
+                    keys.push(r);
+                }
+            }
             elements_array(&ctx, &b, keys)
         },
     )

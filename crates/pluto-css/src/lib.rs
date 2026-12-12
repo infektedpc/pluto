@@ -1902,6 +1902,10 @@ pub enum PseudoClass {
     Is(Vec<Selector>),
     Where(Vec<Selector>),
     Has(Vec<Selector>),
+    /// `:host` / `:host(<compound>)` (record 160). `None` = bare
+    /// `:host`; `Some` = argument selector list matched against
+    /// the host element itself.
+    Host(Option<Vec<Selector>>),
 }
 
 impl PseudoClass {
@@ -1916,6 +1920,14 @@ impl PseudoClass {
                 .map(|s| s.specificity())
                 .max()
                 .unwrap_or((0, 0, 0)),
+            // `:host()` = one pseudo-class plus its argument.
+            PseudoClass::Host(args) => {
+                let arg = args
+                    .as_ref()
+                    .and_then(|a| a.iter().map(|s| s.specificity()).max())
+                    .unwrap_or((0, 0, 0));
+                (arg.0, arg.1 + 1, arg.2)
+            }
             _ => (0, 1, 0),
         }
     }
@@ -1966,6 +1978,8 @@ impl PseudoClass {
             PseudoClass::Is(args) => format!(":is({})", list(args)),
             PseudoClass::Where(args) => format!(":where({})", list(args)),
             PseudoClass::Has(args) => format!(":has({})", list(args)),
+            PseudoClass::Host(None) => ":host".to_string(),
+            PseudoClass::Host(Some(args)) => format!(":host({})", list(args)),
         }
     }
 }
@@ -3738,6 +3752,7 @@ fn pseudo_class_name(pc: &PseudoClass) -> String {
         PseudoClass::Not(_) => "not",
         PseudoClass::Is(_) => "is",
         PseudoClass::Where(_) => "where",
+        PseudoClass::Host(_) => "host",
         PseudoClass::Has(_) => "has",
     }
     .to_string()
@@ -3848,6 +3863,9 @@ center { display: block; text-align: center; }
    text) sat at the left edge. Author rules still win over this
    UA rule, so an author-centered input keeps centering. */
 input, select, textarea { text-align: initial; }
+/* Record 160: a shadow-tree <slot> generates no box of its own;
+   assigned (or fallback) nodes lay out in its place. */
+slot { display: contents; }
 "#;
 
 // ---- top-level parsing ----
@@ -5152,6 +5170,21 @@ impl<'a> SelectorParser<'a> {
                     "is" => PseudoClass::Is(list),
                     "where" => PseudoClass::Where(list),
                     _ => PseudoClass::Has(list),
+                }
+            }
+            // Record 160: `:host` and `:host(<compound>)`.
+            // `:host-context()` is not built; it falls through to
+            // unknown and invalidates the selector.
+            "host" => {
+                if self.peek() == Some('(') {
+                    let arg = self.read_paren_arg()?;
+                    let list = parse_forgiving_selector_list(&arg);
+                    if list.is_empty() {
+                        return None;
+                    }
+                    PseudoClass::Host(Some(list))
+                } else {
+                    PseudoClass::Host(None)
                 }
             }
             _ => return None, // unknown pseudo-class invalidates the selector

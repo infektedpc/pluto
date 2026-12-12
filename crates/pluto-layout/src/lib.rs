@@ -6803,9 +6803,10 @@ impl<'a, 't> Builder<'a, 't> {
                 | DisplayKind::InlineFlex
                 | DisplayKind::InlineGrid
         );
-        let mut children: Vec<(i32, usize, DomId)> = self
-            .dom
-            .children(parent)
+        // Record 160: flattened-tree children — a host builds its
+        // shadow children, a slot its assigned/fallback nodes.
+        let composed = self.dom.composed_children(parent);
+        let mut children: Vec<(i32, usize, DomId)> = composed
             .iter()
             .enumerate()
             .map(|(i, &child)| {
@@ -7119,7 +7120,8 @@ impl<'a, 't> Builder<'a, 't> {
             }
             return;
         }
-        let kids: Vec<DomId> = self.dom.children(id).to_vec();
+        // Record 160: flattened-tree children (shadow/slot).
+        let kids: Vec<DomId> = self.dom.composed_children(id);
         for (idx, &child) in kids.iter().enumerate() {
             if let Some(text) = self.dom.text(child) {
                 if let Some(processed) = process_text(text, style.white_space) {
@@ -7201,6 +7203,14 @@ impl<'a, 't> Builder<'a, 't> {
             let child_style = self.style_for(child, style);
             match child_style.display {
                 DisplayKind::None => {}
+                // Record 160: `display: contents` (a <slot> by
+                // default) promotes its flattened children into
+                // this inline run.
+                DisplayKind::Contents => {
+                    self.append_inline(
+                        child, &child_style, parent_style, spans, atomics, out, in_block,
+                    );
+                }
                 DisplayKind::Inline => {
                     if tag == "img"
                         || is_svg_element(self.dom, child)
@@ -10835,6 +10845,10 @@ struct StyleCtx<'a> {
     /// entries are valid for this pass (invalidated before the
     /// restyle); `resolve_style` only reads.
     cache: Option<&'a MatchedCache>,
+    /// Record 160: the shadow root whose tree this pass styles,
+    /// or `None` for the document tree. Scopes `:host`, ancestor
+    /// walks, and which elements a sheet may match.
+    scope_root: Option<DomId>,
 }
 
 /// Phase 2: resolve one style per entry of `levels`, level by level.
@@ -10866,6 +10880,7 @@ fn resolve_styles(
     root_font_size_seed: f32,
     theme: Theme,
     cache: &mut MatchedCache,
+    scope_root: Option<DomId>,
 ) -> (
     HashMap<DomId, Arc<ComputedStyle>>,
     SparseSecondaryMap<DomId, NodeStyle>,
@@ -10913,7 +10928,14 @@ fn resolve_styles(
             overrides: &state.devtools_overrides,
             cosmetic_hidden: Some(&state.cosmetic_hidden),
             cosmetic_styles: Some(&state.cosmetic_styles),
-            cache: Some(cache_read),
+            // Shadow-scope matches never enter the document cache:
+            // the same element id means different rules per scope.
+            cache: if scope_root.is_none() {
+                Some(cache_read)
+            } else {
+                None
+            },
+            scope_root,
         };
         let resolve_one =
             |&(id, ref parent): &(DomId, Arc<ComputedStyle>)| {
@@ -10929,7 +10951,9 @@ fn resolve_styles(
             // A miss returns the entry to store — unless its flags
             // exclude it (a structural pseudo), in which case the
             // element always re-matches.
-            if let Some(entry) = store {
+            if scope_root.is_none()
+                && let Some(entry) = store
+            {
                 cache.entries.insert(id, Arc::new(entry));
             }
             node_styles.insert(
@@ -10997,6 +11021,223 @@ type ResolvedLevelEntry = (
     Option<MatchedCacheEntry>,
 );
 
+/// Record 160: the stylesheet for one shadow tree — the text of
+/// every `<style>` element in the tree, in tree order. External
+/// `<link>` sheets inside a shadow root are not fetched (named
+/// limit); document sheets never reach in, and these never leak
+/// out, because each scope resolves against its own sheet.
+fn shadow_stylesheet(dom: &Dom, root: DomId) -> Stylesheet {
+    let mut css = String::new();
+    let mut stack: Vec<DomId> = dom.children(root).to_vec();
+    stack.reverse();
+    while let Some(id) = stack.pop() {
+        if dom.tag(id) == Some("style") {
+            css.push_str(&dom.descendant_text(id));
+            css.push('\n');
+        }
+        let mut kids = dom.children(id).to_vec();
+        kids.reverse();
+        stack.extend(kids);
+    }
+    Stylesheet::parse(&css)
+}
+
+/// Record 160: apply a shadow sheet's `:host` / `:host(...)`
+/// declarations to the host's already-resolved outer style.
+/// Cascade approximation, stated plainly: an outer author/inline
+/// declaration beats a normal `:host` declaration for the same
+/// property; a `:host !important` beats an outer normal
+/// declaration; outer `!important`, cosmetic, and DevTools
+/// declarations always win; UA declarations lose to `:host`.
+/// Among `:host` declarations, importance, then specificity, then
+/// source order decides.
+#[allow(clippy::too_many_arguments)]
+fn apply_host_rules(
+    dom: &Dom,
+    host: DomId,
+    root: DomId,
+    sheet: &Stylesheet,
+    viewport: (f32, f32),
+    state: &ElementState,
+    theme: Theme,
+    root_font_size: f32,
+    parent_style: &ComputedStyle,
+    styles: &mut HashMap<DomId, Arc<ComputedStyle>>,
+    node_styles: &mut SparseSecondaryMap<DomId, NodeStyle>,
+) {
+    // Matching host-only rules: single compound mentioning :host.
+    struct HostDecl {
+        property: String,
+        value: Value,
+        important: bool,
+        specificity: (u32, u32, u32),
+        source_order: u32,
+        seq: usize,
+    }
+    let mut decls: Vec<HostDecl> = Vec::new();
+    let mut entries: Vec<MatchedRule> = Vec::new();
+    let mut seq = 0usize;
+    for rule in &sheet.rules {
+        if !rule_applies(rule, viewport, theme) {
+            continue;
+        }
+        for sel in &rule.selectors {
+            if sel.compounds.len() != 1 || sel.pseudo_element.is_some() {
+                continue;
+            }
+            if !sel.compounds[0].parts.iter().any(|part| {
+                matches!(part, SimpleSelector::PseudoClass(PseudoClass::Host(_)))
+            }) {
+                continue;
+            }
+            if !selector_matches_scoped(dom, host, sel, state, Some(root)) {
+                continue;
+            }
+            let mut entry_decls = Vec::new();
+            for decl in &rule.declarations {
+                decls.push(HostDecl {
+                    property: decl.property.clone(),
+                    value: decl.value.clone(),
+                    important: decl.important,
+                    specificity: sel.specificity(),
+                    source_order: rule.source_order,
+                    seq,
+                });
+                seq += 1;
+                entry_decls.push(MatchedDecl {
+                    property: decl.property.clone(),
+                    value: decl.value.to_string(),
+                    important: decl.important,
+                    winning: false,
+                });
+            }
+            entries.push(MatchedRule {
+                selector: sel.to_css(),
+                origin: MatchedOrigin::Author,
+                source_order: rule.source_order,
+                declarations: entry_decls,
+            });
+        }
+    }
+    if decls.is_empty() {
+        return;
+    }
+    // Winner per property among :host declarations.
+    let mut winners: HashMap<String, usize> = HashMap::new();
+    for (i, d) in decls.iter().enumerate() {
+        let better = match winners.get(&d.property) {
+            None => true,
+            Some(&j) => {
+                let o = &decls[j];
+                (d.important, d.specificity, d.source_order, d.seq)
+                    > (o.important, o.specificity, o.source_order, o.seq)
+            }
+        };
+        if better {
+            winners.insert(d.property.clone(), i);
+        }
+    }
+    // Outer winning declaration per property (origin, important).
+    let mut outer: HashMap<String, (MatchedOrigin, bool)> = HashMap::new();
+    if let Some(ns) = node_styles.get(host) {
+        for entry in &ns.matched {
+            for decl in &entry.declarations {
+                if decl.winning {
+                    outer.insert(decl.property.clone(), (entry.origin, decl.important));
+                }
+            }
+        }
+    }
+    let mut applied: Vec<&HostDecl> = winners
+        .values()
+        .map(|&i| &decls[i])
+        .filter(|d| match outer.get(&d.property) {
+            None => true,
+            Some((MatchedOrigin::Ua, _)) => true,
+            Some((MatchedOrigin::Author | MatchedOrigin::Inline, outer_important)) => {
+                d.important && !outer_important
+            }
+            Some(_) => false,
+        })
+        .collect();
+    if applied.is_empty() {
+        if let Some(ns) = node_styles.get_mut(host) {
+            ns.matched.extend(entries);
+        }
+        return;
+    }
+    applied.sort_by_key(|d| (d.important, d.specificity, d.source_order, d.seq));
+    let Some(current) = styles.get(&host).cloned() else {
+        return;
+    };
+    let mut style = (*current).clone();
+    let mut custom = style.custom_properties.clone();
+    for d in applied.iter().filter(|d| d.property.starts_with("--")) {
+        if let Value::Keyword(k) = &d.value
+            && matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert")
+        {
+            if k.as_str() == "initial" {
+                custom.remove(&d.property);
+            }
+            continue;
+        }
+        custom.insert(d.property.clone(), d.value.clone());
+    }
+    style.custom_properties = custom.clone();
+    for font_pass in [true, false] {
+        for d in &applied {
+            let is_font = matches!(
+                d.property.as_str(),
+                "font-size"
+                    | "font-family"
+                    | "font-weight"
+                    | "font-style"
+                    | "font-variant"
+                    | "line-height"
+            );
+            if is_font != font_pass || d.property.starts_with("--") {
+                continue;
+            }
+            let Some(resolved) = resolve_vars(&d.value, &custom, theme) else {
+                continue;
+            };
+            apply_decl(
+                &mut style,
+                parent_style,
+                &mut custom,
+                &d.property,
+                &resolved,
+                parent_style.font_size,
+                root_font_size,
+                viewport,
+            );
+        }
+    }
+    style.custom_properties = custom;
+    if style.fill == Paint::CurrentColor {
+        style.fill = Paint::Color(style.color);
+    }
+    if style.stroke == Paint::CurrentColor {
+        style.stroke = Paint::Color(style.color);
+    }
+    resolve_currentcolor_deferred(&mut style);
+    let applied_props: HashSet<&str> =
+        applied.iter().map(|d| d.property.as_str()).collect();
+    for entry in &mut entries {
+        for decl in &mut entry.declarations {
+            if applied_props.contains(decl.property.as_str()) {
+                decl.winning = true;
+            }
+        }
+    }
+    let style = Arc::new(style);
+    styles.insert(host, style.clone());
+    if let Some(ns) = node_styles.get_mut(host) {
+        ns.computed = style;
+        ns.matched.extend(entries);
+    }
+}
+
 /// Resolve styles for the whole document: phase 1 from the `<html>`
 /// element, or — for a fragment without one — from the document
 /// root's element children, then phase 2 over the UA sheet + the
@@ -11027,17 +11268,125 @@ fn resolve_document_styles(
     };
     let levels = collect_style_levels(dom, &roots);
     let index = RuleIndex::build(ua, sheet, viewport, theme);
-    let (styles, node_styles) = resolve_styles(
-        dom, &index, &levels, parallel, viewport, state, None, 16.0, theme, cache,
+    let (mut styles, mut node_styles) = resolve_styles(
+        dom, &index, &levels, parallel, viewport, state, None, 16.0, theme, cache, None,
     );
     cache.state_fp = MatchedCache::state_fingerprint(state);
-    // `::before` / `::after` generated content (Stage 26,
-    // compat round 2): resolved after the element styles, since a
-    // pseudo inherits from its originating element.
     let root_font_size = styles
         .iter()
         .find_map(|(id, s)| (dom.tag(*id) == Some("html")).then_some(s.font_size))
         .unwrap_or(16.0);
+    let document_ids: Vec<DomId> = styles.keys().copied().collect();
+    // Record 160: shadow scopes, outermost first (a nested host's
+    // outer style must be final before its own :host rules and
+    // shadow descendants resolve). Each scope resolves against
+    // UA + its own <style> sheet only — page styles do not reach
+    // in, shadow styles do not leak out. Inheritance crosses the
+    // boundary from the host's computed style (inherited
+    // properties and custom properties), as in browsers.
+    let mut pseudos: HashMap<(DomId, PseudoElement), Arc<ComputedStyle>> = HashMap::new();
+    if dom.has_shadow_roots() {
+        let mut parent_of: HashMap<DomId, Option<DomId>> = HashMap::new();
+        for level in &levels {
+            for &(id, parent) in level {
+                parent_of.insert(id, parent);
+            }
+        }
+        let mut scopes = dom.shadow_roots();
+        scopes.sort_by_key(|(host, _, _)| {
+            let mut depth = 0usize;
+            let mut cur = dom.composed_parent(*host);
+            while let Some(p) = cur {
+                depth += 1;
+                cur = dom.composed_parent(p);
+            }
+            depth
+        });
+        for (host, shadow_root, _mode) in scopes {
+            let Some(host_style) = styles.get(&host).cloned() else {
+                continue;
+            };
+            let shadow_sheet = shadow_stylesheet(dom, shadow_root);
+            let parent_style = parent_of
+                .get(&host)
+                .copied()
+                .flatten()
+                .and_then(|p| styles.get(&p).cloned())
+                .unwrap_or_else(|| Arc::new(ComputedStyle::initial()));
+            apply_host_rules(
+                dom,
+                host,
+                shadow_root,
+                &shadow_sheet,
+                viewport,
+                state,
+                theme,
+                root_font_size,
+                &parent_style,
+                &mut styles,
+                &mut node_styles,
+            );
+            let host_style = styles.get(&host).cloned().unwrap_or(host_style);
+            let shadow_roots: Vec<(DomId, Option<DomId>)> = dom
+                .children(shadow_root)
+                .iter()
+                .copied()
+                .filter(|&id| dom.tag(id).is_some())
+                .map(|id| (id, Some(host)))
+                .collect();
+            let shadow_levels = collect_style_levels(dom, &shadow_roots);
+            for level in &shadow_levels {
+                for &(id, parent) in level {
+                    parent_of.insert(id, parent);
+                }
+            }
+            let shadow_index = RuleIndex::build(ua, &shadow_sheet, viewport, theme);
+            let (sub_styles, sub_node_styles) = resolve_styles(
+                dom,
+                &shadow_index,
+                &shadow_levels,
+                parallel,
+                viewport,
+                state,
+                Some(host_style),
+                root_font_size,
+                theme,
+                cache,
+                Some(shadow_root),
+            );
+            let sub_ids: Vec<DomId> = sub_styles.keys().copied().collect();
+            styles.extend(sub_styles);
+            for (id, ns) in sub_node_styles.iter() {
+                node_styles.insert(id, ns.clone());
+            }
+            let ctx = StyleCtx {
+                index: &shadow_index,
+                state,
+                viewport,
+                theme,
+                root_font_size,
+                overrides: &[],
+                cosmetic_hidden: None,
+                cosmetic_styles: None,
+                cache: None,
+                scope_root: Some(shadow_root),
+            };
+            // Shadow pseudos, plus `:host::before/after` on the
+            // host itself (document pseudos below win ties).
+            for (key, style) in resolve_pseudo_styles(
+                dom,
+                &ctx,
+                &styles,
+                sub_ids.into_iter().chain(std::iter::once(host)),
+            ) {
+                pseudos.entry(key).or_insert(style);
+            }
+        }
+    }
+    // `::before` / `::after` generated content (Stage 26,
+    // compat round 2): resolved after the element styles, since a
+    // pseudo inherits from its originating element. Document
+    // scope only over document elements (record 160).
     let ctx = StyleCtx {
         index: &index,
         state,
@@ -11048,8 +11397,13 @@ fn resolve_document_styles(
         cosmetic_hidden: None,
         cosmetic_styles: None,
         cache: None,
+        scope_root: None,
     };
-    let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, styles.keys().copied());
+    for (key, style) in
+        resolve_pseudo_styles(dom, &ctx, &styles, document_ids.into_iter())
+    {
+        pseudos.insert(key, style);
+    }
     (styles, node_styles, pseudos)
 }
 
@@ -11137,6 +11491,7 @@ pub(crate) fn resolve_subtree_styles(
         root_font_size_seed,
         theme,
         cache,
+        None,
     );
     let sub_ids: Vec<DomId> = sub_styles.keys().copied().collect();
     let mut styles: HashMap<DomId, Arc<ComputedStyle>> =
@@ -11162,6 +11517,7 @@ pub(crate) fn resolve_subtree_styles(
         cosmetic_hidden: None,
         cosmetic_styles: None,
         cache: None,
+        scope_root: None,
     };
     let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, sub_ids.into_iter());
     (styles, node_styles, pseudos)
@@ -11177,6 +11533,28 @@ fn parent_element(dom: &Dom, id: DomId) -> Option<DomId> {
     } else {
         None
     }
+}
+
+/// Parent element within a style scope (record 160): in a shadow
+/// scope, a top-level shadow element's parent is the host (so
+/// `:host > .x` matches), and the host itself has no parent (the
+/// shadow sheet cannot reach outside). In the document scope this
+/// is plain [`parent_element`].
+fn parent_element_scoped(dom: &Dom, id: DomId, scope_root: Option<DomId>) -> Option<DomId> {
+    if let Some(root) = scope_root {
+        if dom.shadow_host(root) == Some(id) {
+            return None;
+        }
+        let parent = dom.get(id)?.parent?;
+        if parent == root {
+            return dom.shadow_host(root);
+        }
+        if dom.tag(parent).is_some() {
+            return Some(parent);
+        }
+        return None;
+    }
+    parent_element(dom, id)
 }
 
 /// Element siblings of `id` (elements only — text nodes are not
@@ -11251,10 +11629,23 @@ pub fn selector_matches(
     sel: &Selector,
     state: &ElementState,
 ) -> bool {
+    selector_matches_scoped(dom, id, sel, state, None)
+}
+
+/// [`selector_matches`] within a shadow-tree style scope
+/// (record 160): `:host` matches only the scope's host, and
+/// ancestor walks stop at the host.
+fn selector_matches_scoped(
+    dom: &Dom,
+    id: DomId,
+    sel: &Selector,
+    state: &ElementState,
+    scope_root: Option<DomId>,
+) -> bool {
     if sel.pseudo_element.is_some() || sel.compounds.is_empty() {
         return false;
     }
-    match_compound_from(dom, id, sel, sel.compounds.len() - 1, state)
+    match_compound_from(dom, id, sel, sel.compounds.len() - 1, state, scope_root)
 }
 
 /// Match a pseudo-element selector (`::before` / `::after`) against
@@ -11269,10 +11660,20 @@ pub fn selector_matches_pseudo(
     sel: &Selector,
     state: &ElementState,
 ) -> bool {
+    selector_matches_pseudo_scoped(dom, id, sel, state, None)
+}
+
+fn selector_matches_pseudo_scoped(
+    dom: &Dom,
+    id: DomId,
+    sel: &Selector,
+    state: &ElementState,
+    scope_root: Option<DomId>,
+) -> bool {
     if sel.pseudo_element.is_none() || sel.compounds.is_empty() {
         return false;
     }
-    match_compound_from(dom, id, sel, sel.compounds.len() - 1, state)
+    match_compound_from(dom, id, sel, sel.compounds.len() - 1, state, scope_root)
 }
 
 /// Evaluate one `:has()` argument against the anchor element
@@ -11290,7 +11691,7 @@ pub fn selector_matches_pseudo(
 /// selector with an implied DESCENDANT combinator before it, so
 /// the subject is prepended here and the anchored matcher stays
 /// uniform (the subject must be the anchor).
-fn match_has_arg(dom: &Dom, anchor: DomId, arg: &Selector, state: &ElementState) -> bool {
+fn match_has_arg(dom: &Dom, anchor: DomId, arg: &Selector, state: &ElementState, scope_root: Option<DomId>) -> bool {
     if arg.compounds.is_empty() {
         return false;
     }
@@ -11322,19 +11723,19 @@ fn match_has_arg(dom: &Dom, anchor: DomId, arg: &Selector, state: &ElementState)
     if sibling_arg {
         let mut cur = next_element_sibling(dom, anchor);
         while let Some(s) = cur {
-            if match_compound_from_anchored(dom, s, arg, arg.compounds.len() - 1, state, anchor) {
+            if match_compound_from_anchored(dom, s, arg, arg.compounds.len() - 1, state, anchor, scope_root) {
                 return true;
             }
             // A sibling's descendants are candidates too (the
             // argument may end in a descendant combinator).
-            if has_descendant_matching(dom, s, arg, state, anchor) {
+            if has_descendant_matching(dom, s, arg, state, anchor, scope_root) {
                 return true;
             }
             cur = next_element_sibling(dom, s);
         }
         false
     } else {
-        has_descendant_matching(dom, anchor, arg, state, anchor)
+        has_descendant_matching(dom, anchor, arg, state, anchor, scope_root)
     }
 }
 
@@ -11347,6 +11748,7 @@ fn has_descendant_matching(
     sel: &Selector,
     state: &ElementState,
     anchor: DomId,
+    scope_root: Option<DomId>,
 ) -> bool {
     let mut stack: Vec<DomId> = dom
         .children(root)
@@ -11355,7 +11757,7 @@ fn has_descendant_matching(
         .filter(|&c| dom.tag(c).is_some())
         .collect();
     while let Some(id) = stack.pop() {
-        if match_compound_from_anchored(dom, id, sel, sel.compounds.len() - 1, state, anchor) {
+        if match_compound_from_anchored(dom, id, sel, sel.compounds.len() - 1, state, anchor, scope_root) {
             return true;
         }
         for c in dom.children(id).iter().copied().filter(|&c| dom.tag(c).is_some()) {
@@ -11378,8 +11780,9 @@ fn match_compound_from_anchored(
     idx: usize,
     state: &ElementState,
     anchor: DomId,
+    scope_root: Option<DomId>,
 ) -> bool {
-    if !match_compound(dom, id, &sel.compounds[idx], state) {
+    if !match_compound(dom, id, &sel.compounds[idx], state, scope_root) {
         return false;
     }
     if idx == 0 {
@@ -11388,14 +11791,14 @@ fn match_compound_from_anchored(
         return id == anchor;
     }
     match sel.combinators[idx - 1] {
-        Combinator::Child => match parent_element(dom, id) {
-            Some(p) => match_compound_from_anchored(dom, p, sel, idx - 1, state, anchor),
+        Combinator::Child => match parent_element_scoped(dom, id, scope_root) {
+            Some(p) => match_compound_from_anchored(dom, p, sel, idx - 1, state, anchor, scope_root),
             None => false,
         },
         Combinator::Descendant => {
-            let mut cur = parent_element(dom, id);
+            let mut cur = parent_element_scoped(dom, id, scope_root);
             while let Some(p) = cur {
-                if match_compound_from_anchored(dom, p, sel, idx - 1, state, anchor) {
+                if match_compound_from_anchored(dom, p, sel, idx - 1, state, anchor, scope_root) {
                     return true;
                 }
                 // Never walk above the anchor: the remaining
@@ -11404,18 +11807,18 @@ fn match_compound_from_anchored(
                 if p == anchor {
                     break;
                 }
-                cur = parent_element(dom, p);
+                cur = parent_element_scoped(dom, p, scope_root);
             }
             false
         }
         Combinator::NextSibling => match prev_element_sibling(dom, id) {
-            Some(s) => match_compound_from_anchored(dom, s, sel, idx - 1, state, anchor),
+            Some(s) => match_compound_from_anchored(dom, s, sel, idx - 1, state, anchor, scope_root),
             None => false,
         },
         Combinator::SubsequentSibling => {
             let mut cur = prev_element_sibling(dom, id);
             while let Some(s) = cur {
-                if match_compound_from_anchored(dom, s, sel, idx - 1, state, anchor) {
+                if match_compound_from_anchored(dom, s, sel, idx - 1, state, anchor, scope_root) {
                     return true;
                 }
                 if s == anchor {
@@ -11470,7 +11873,7 @@ pub fn selector_static_anchor_matches(
             | PseudoClass::Visited
             | PseudoClass::AnyLink,
         ) => true,
-        _ => match_simple(dom, id, part, state),
+        _ => match_simple(dom, id, part, state, None),
     })
 }
 
@@ -11480,36 +11883,37 @@ fn match_compound_from(
     sel: &Selector,
     idx: usize,
     state: &ElementState,
+    scope_root: Option<DomId>,
 ) -> bool {
-    if !match_compound(dom, id, &sel.compounds[idx], state) {
+    if !match_compound(dom, id, &sel.compounds[idx], state, scope_root) {
         return false;
     }
     if idx == 0 {
         return true;
     }
     match sel.combinators[idx - 1] {
-        Combinator::Child => match parent_element(dom, id) {
-            Some(p) => match_compound_from(dom, p, sel, idx - 1, state),
+        Combinator::Child => match parent_element_scoped(dom, id, scope_root) {
+            Some(p) => match_compound_from(dom, p, sel, idx - 1, state, scope_root),
             None => false,
         },
         Combinator::Descendant => {
-            let mut cur = parent_element(dom, id);
+            let mut cur = parent_element_scoped(dom, id, scope_root);
             while let Some(p) = cur {
-                if match_compound_from(dom, p, sel, idx - 1, state) {
+                if match_compound_from(dom, p, sel, idx - 1, state, scope_root) {
                     return true;
                 }
-                cur = parent_element(dom, p);
+                cur = parent_element_scoped(dom, p, scope_root);
             }
             false
         }
         Combinator::NextSibling => match prev_element_sibling(dom, id) {
-            Some(s) => match_compound_from(dom, s, sel, idx - 1, state),
+            Some(s) => match_compound_from(dom, s, sel, idx - 1, state, scope_root),
             None => false,
         },
         Combinator::SubsequentSibling => {
             let mut cur = prev_element_sibling(dom, id);
             while let Some(s) = cur {
-                if match_compound_from(dom, s, sel, idx - 1, state) {
+                if match_compound_from(dom, s, sel, idx - 1, state, scope_root) {
                     return true;
                 }
                 cur = prev_element_sibling(dom, s);
@@ -11525,11 +11929,26 @@ fn match_compound(
     id: DomId,
     compound: &pluto_css::CompoundSelector,
     state: &ElementState,
+    scope_root: Option<DomId>,
 ) -> bool {
+    // Record 160: in a shadow scope, only a compound mentioning
+    // `:host` may match the host — a plain `div` rule in the
+    // shadow sheet must not restyle a `<div>` host.
+    if let Some(root) = scope_root
+        && dom.shadow_host(root) == Some(id)
+        && !compound.parts.iter().any(|part| {
+            matches!(
+                part,
+                SimpleSelector::PseudoClass(PseudoClass::Host(_))
+            )
+        })
+    {
+        return false;
+    }
     compound
         .parts
         .iter()
-        .all(|part| match_simple(dom, id, part, state))
+        .all(|part| match_simple(dom, id, part, state, scope_root))
 }
 
 fn match_simple(
@@ -11537,6 +11956,7 @@ fn match_simple(
     id: DomId,
     part: &SimpleSelector,
     state: &ElementState,
+    scope_root: Option<DomId>,
 ) -> bool {
     match part {
         SimpleSelector::Universal => true,
@@ -11608,7 +12028,7 @@ fn match_simple(
                 }),
             }
         }
-        SimpleSelector::PseudoClass(pc) => match_pseudo_class(dom, id, pc, state),
+        SimpleSelector::PseudoClass(pc) => match_pseudo_class(dom, id, pc, state, scope_root),
         // A pseudo-element inside a compound cannot match an element.
         SimpleSelector::PseudoElement(_) => false,
     }
@@ -11625,11 +12045,33 @@ fn match_pseudo_class(
     id: DomId,
     pc: &PseudoClass,
     state: &ElementState,
+    scope_root: Option<DomId>,
 ) -> bool {
     match pc {
         // `:root` is the document element (`<html>`).
         PseudoClass::Root => {
-            dom.tag(id) == Some("html") && parent_element(dom, id).is_none()
+            scope_root.is_none()
+                && dom.tag(id) == Some("html")
+                && parent_element(dom, id).is_none()
+        }
+        // Record 160: `:host` matches only the host of the shadow
+        // tree whose sheet is being applied; in a document sheet
+        // it never matches. `:host(<compound>)` additionally
+        // requires the compound to match the host itself.
+        PseudoClass::Host(args) => {
+            let Some(root) = scope_root else {
+                return false;
+            };
+            if dom.shadow_root(id) != Some(root) {
+                return false;
+            }
+            match args {
+                None => true,
+                Some(list) => list.iter().any(|sel| {
+                    sel.compounds.len() == 1
+                        && match_compound(dom, id, &sel.compounds[0], state, None)
+                }),
+            }
         }
         PseudoClass::FirstChild => {
             element_siblings(dom, id).first().copied() == Some(id)
@@ -11740,28 +12182,32 @@ fn match_pseudo_class(
             if state.focus.contains(&id) {
                 return true;
             }
-            let mut stack: Vec<DomId> = dom.children(id).to_vec();
+            // Record 160: focus inside a shadow tree is focus
+            // within the host — walk the composed tree.
+            let mut stack: Vec<DomId> = dom.composed_children(id);
             while let Some(child) = stack.pop() {
                 if state.focus.contains(&child) {
                     return true;
                 }
-                stack.extend(dom.children(child));
+                stack.extend(dom.composed_children(child));
             }
             false
         }
         PseudoClass::Not(args) => !args
             .iter()
-            .any(|s| selector_matches(dom, id, s, state)),
-        PseudoClass::Is(args) | PseudoClass::Where(args) => {
-            args.iter().any(|s| selector_matches(dom, id, s, state))
-        }
+            .any(|s| selector_matches_scoped(dom, id, s, state, scope_root)),
+        PseudoClass::Is(args) | PseudoClass::Where(args) => args
+            .iter()
+            .any(|s| selector_matches_scoped(dom, id, s, state, scope_root)),
         // Record 104: `:has(<relative selector>)` — true when
         // some element in the anchor's relative scope matches the
         // argument (descendant / child / sibling, per the
         // argument's leading combinator). The anchor is `id`
         // itself; the argument's leftmost compound is the implied
         // subject the parser inserts for a leading combinator.
-        PseudoClass::Has(args) => args.iter().any(|arg| match_has_arg(dom, id, arg, state)),
+        PseudoClass::Has(args) => args
+            .iter()
+            .any(|arg| match_has_arg(dom, id, arg, state, scope_root)),
     }
 }
 
@@ -12002,7 +12448,7 @@ fn match_rules_bundle(
     let mut matched_keys: Vec<(CascadeKey, usize, usize)> = Vec::new();
     for cand in ctx.index.candidates(dom, id) {
         let sel = &cand.rule.selectors[cand.selector_idx];
-        if !selector_matches(dom, id, sel, ctx.state) {
+        if !selector_matches_scoped(dom, id, sel, ctx.state, ctx.scope_root) {
             continue;
         }
         let f = flags_for_selector(sel);
@@ -12538,7 +12984,7 @@ fn resolve_pseudo_style(
         if sel.pseudo_element != Some(pseudo) {
             continue;
         }
-        if !selector_matches_pseudo(dom, id, sel, ctx.state) {
+        if !selector_matches_pseudo_scoped(dom, id, sel, ctx.state, ctx.scope_root) {
             continue;
         }
         for decl in &cand.rule.declarations {
@@ -26451,6 +26897,105 @@ mod tests {
         let (anchor, focus) = tree.selection_boundaries(a, b).expect("both ends resolve");
         assert_eq!(anchor, (n1, 3), "anchor after 'Hel'");
         assert_eq!(focus, (n2, 4), "focus after 'Seco'");
+    }
+
+    /// Record 160: shadow content lays out in place of light
+    /// children, slots project assigned nodes (fallback when
+    /// empty, unassigned light children absent), shadow styles
+    /// apply inside and do not leak, page styles do not reach
+    /// in, and `:host` styles the host.
+    #[test]
+    fn record160_shadow_layout_slots_and_style_encapsulation() {
+        let mut dom = parse_html(
+            r#"<x-card><span slot="title">Title</span><p>Body</p><span slot="nope">Unassigned</span></x-card><x-card></x-card><div class="secret">PageSecret</div>"#,
+        );
+        let root = dom.root().unwrap();
+        let hosts = find_all_by_tag(&dom, root, "x-card");
+        assert_eq!(hosts.len(), 2);
+        for &host in &hosts {
+            let shadow = dom
+                .attach_shadow(host, pluto_html::ShadowMode::Open)
+                .expect("attach");
+            let style = dom.create_element("style");
+            let css = dom.create_text(
+                ":host { display: block; background: rgb(255, 255, 0); } \
+                 .secret { color: rgb(255, 0, 0); }",
+            );
+            dom.append_child(style, css);
+            dom.append_child(shadow, style);
+            let secret = dom.create_element("div");
+            dom.set_attribute(secret, "class", "secret");
+            let t = dom.create_text("Inside");
+            dom.append_child(secret, t);
+            dom.append_child(shadow, secret);
+            let h2 = dom.create_element("h2");
+            let title_slot = dom.create_element("slot");
+            dom.set_attribute(title_slot, "name", "title");
+            let fb = dom.create_text("NoTitle");
+            dom.append_child(title_slot, fb);
+            dom.append_child(h2, title_slot);
+            dom.append_child(shadow, h2);
+            let div = dom.create_element("div");
+            let slot = dom.create_element("slot");
+            let fb2 = dom.create_text("Fallback");
+            dom.append_child(slot, fb2);
+            dom.append_child(div, slot);
+            dom.append_child(shadow, div);
+        }
+        // Page CSS tries to restyle the shadow `.secret` blue and
+        // the host green; shadow CSS must win inside, page CSS
+        // outside.
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .secret { color: rgb(0, 0, 255); } \
+             x-card { color: rgb(0, 128, 0); }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut texts: Vec<String> = Vec::new();
+        for b in &tree.boxes {
+            if let Some(text) = &b.text {
+                for span in &text.spans {
+                    texts.push(span.text.clone());
+                }
+            }
+        }
+        let joined = texts.join("|");
+        assert!(joined.contains("Inside"), "shadow text paints: {joined}");
+        assert!(joined.contains("Title"), "named slot projects: {joined}");
+        assert!(joined.contains("Body"), "default slot projects: {joined}");
+        assert!(joined.contains("Fallback"), "empty host fallback: {joined}");
+        assert!(joined.contains("NoTitle"), "empty named fallback: {joined}");
+        assert!(
+            !joined.contains("Unassigned"),
+            "unassigned light child absent: {joined}"
+        );
+        // Host box: :host display/background applied.
+        let host_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(hosts[0]))
+            .expect("host box");
+        assert_eq!(host_box.style.background, Some([255, 255, 0]));
+        assert!(host_box.height > 0.0, "host has height from shadow content");
+        // Shadow .secret is red (page blue did not reach in);
+        // page .secret is blue (shadow red did not leak out).
+        let secret_boxes: Vec<&LayoutBox> = tree
+            .boxes
+            .iter()
+            .filter(|b| {
+                b.dom.is_some_and(|id| dom.attr(id, "class") == Some("secret"))
+            })
+            .collect();
+        assert_eq!(secret_boxes.len(), 3, "two shadow + one page secret");
+        let reds = secret_boxes
+            .iter()
+            .filter(|b| b.style.color == [255, 0, 0])
+            .count();
+        let blues = secret_boxes
+            .iter()
+            .filter(|b| b.style.color == [0, 0, 255])
+            .count();
+        assert_eq!((reds, blues), (2, 1), "encapsulation both ways");
     }
 
     #[test]
