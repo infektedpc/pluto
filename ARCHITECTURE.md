@@ -2639,6 +2639,48 @@ privacy controls, and extensibility.
   fetch-event `waitUntil` lifetime extension, redirect
   following for `respondWith` 3xx, Cache `ignoreVary`, and
   cross-process coordination).
+  And the storage lost-update fix (Record 167: CI #155 on
+  Record 165 failed `local_storage_persists_across_loads`
+  with the persisted value simply gone, the same shape as
+  the Record 144 CI failure in
+  `debounced_save_coalesces_and_flush_writes`, which never
+  got a dedicated fix. Root cause, reproduced
+  deterministically before fixing: `save_local_storage`
+  wrote the whole in-memory snapshot unconditionally, to
+  whatever profile dir `HOME` resolved to at save time.
+  Every renderer process holds its own snapshot, so any tab
+  closing — even one that never touched storage — could
+  overwrite `local-storage.json` with its load-time state
+  and erase keys saved since; and with `HOME`
+  process-global (headless tab, test guards), a store could
+  write one profile's storage into another profile's file.
+  The fix, in `crates/pluto-engine/src/storage.rs`: a clean
+  store writes nothing; a store is bound to the profile dir
+  it loaded from; and a dirty store replays only its own
+  pending mutations (set/remove/clear/evict) over the file
+  currently on disk, so interleaved saves from two
+  snapshots merge instead of clobbering, and removals are
+  not resurrected by the other store's next save. The
+  merged result becomes the saver's buckets. A missing or
+  corrupt file falls back to writing the in-memory buckets
+  whole. Test harness hardened in the same module: unique
+  temp homes (the fixed `/tmp/pluto-storage-test-{tag}`
+  path was deleted/recreated before the HOME lock was
+  taken), `HOME` restored on guard drop so a panicking
+  test cannot poison the suite, and the storage-events
+  test bound to a temp profile instead of writing into the
+  developer's real one. Proven by three regression tests
+  that fail on the old mechanism
+  (`stale_store_flush_does_not_clobber_newer_writes`,
+  `save_writes_to_loaded_profile_not_current_home`,
+  `interleaved_stores_merge_on_save`) plus the two
+  originally failing tests looped under parallel load.
+  Limits, stated: two processes mutating the same key
+  still last-writer-win for that key; the other profile
+  stores (history, bookmarks, cookies, permissions,
+  service workers) still resolve their dir from `HOME` at
+  save time and write whole snapshots — same mechanism,
+  not yet fixed there).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

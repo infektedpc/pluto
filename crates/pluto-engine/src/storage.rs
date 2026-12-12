@@ -537,6 +537,56 @@ pub const GLOBAL_STORAGE_CAP_BYTES: usize = 50 * 1024 * 1024;
 /// file write; tab close / an explicit `flush()` always writes.
 pub const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// One not-yet-saved `localStorage` mutation (record 167).
+/// Saves replay these over the file currently on disk instead
+/// of writing the whole in-memory snapshot: every renderer
+/// process holds its own snapshot of the store, and a
+/// whole-snapshot write silently discards every key another
+/// process (or tab) saved since this snapshot loaded — the
+/// mechanism behind the CI #155 / record-144 storage failures,
+/// where a flushed store came back missing keys. Replaying
+/// only this store's own mutations merges instead of
+/// clobbering, and removals/clears replay too, so they are not
+/// resurrected by another store's next save.
+#[derive(Debug, Clone)]
+enum PendingOp {
+    Set(StorageKey, String, String),
+    Remove(StorageKey, String),
+    Clear(StorageKey),
+    /// Whole-bucket eviction under the global cap.
+    Evict(StorageKey),
+}
+
+impl PendingOp {
+    fn apply(&self, buckets: &mut HashMap<StorageKey, Bucket>) {
+        match self {
+            PendingOp::Set(key, name, value) => {
+                // Quota was checked against the in-memory bucket
+                // at mutation time; the merged bucket can differ,
+                // so write directly rather than re-checking.
+                let bucket = buckets.entry(key.clone()).or_default();
+                match bucket.entries.iter_mut().find(|(k, _)| k == name) {
+                    Some((_, v)) => *v = value.clone(),
+                    None => bucket.entries.push((name.clone(), value.clone())),
+                }
+            }
+            PendingOp::Remove(key, name) => {
+                if let Some(bucket) = buckets.get_mut(key) {
+                    bucket.remove(name);
+                }
+            }
+            PendingOp::Clear(key) => {
+                if let Some(bucket) = buckets.get_mut(key) {
+                    bucket.entries.clear();
+                }
+            }
+            PendingOp::Evict(key) => {
+                buckets.remove(key);
+            }
+        }
+    }
+}
+
 /// The profile-backed `localStorage` store: one bucket per
 /// partition key, shared across all tabs of that origin.
 #[derive(Debug, Default)]
@@ -550,6 +600,22 @@ pub struct LocalStorageStore {
     events: Vec<(u64, StorageEvent)>,
     /// Next event sequence number.
     next_event_seq: u64,
+    /// The profile dir this store loaded from (record 167).
+    /// Saves write here, never to whatever `HOME` resolves to
+    /// at save time: `HOME` is process-global and the headless
+    /// tab / test guards repoint it under live stores, which
+    /// wrote one profile's storage into another profile's file.
+    /// `None` until first save binds it (a store built with
+    /// [`LocalStorageStore::new`] has no profile yet).
+    profile_dir: Option<PathBuf>,
+    /// Mutations since the last successful save, replayed over
+    /// the on-disk file at save time (see [`PendingOp`]).
+    pending: Vec<PendingOp>,
+    /// True when `buckets` started life as the on-disk file
+    /// (loaded, or saved once), so `pending` is the complete
+    /// delta against disk and merging is sound. A store built
+    /// in memory and never saved writes whole instead.
+    base_is_disk: bool,
 }
 
 impl LocalStorageStore {
@@ -602,6 +668,8 @@ impl LocalStorageStore {
                     break;
                 }
                 self.buckets.remove(&other);
+                self.pending.push(PendingOp::Evict(other));
+                self.dirty = true;
                 freed += size;
             }
             if self.total_bytes() - self.bucket_bytes(key)
@@ -621,6 +689,11 @@ impl LocalStorageStore {
         }
         let result = self.buckets.entry(key.clone()).or_default().set(name, value);
         if result.is_ok() {
+            self.pending.push(PendingOp::Set(
+                key.clone(),
+                name.to_string(),
+                value.to_string(),
+            ));
             self.dirty = true;
         }
         result
@@ -645,6 +718,15 @@ impl LocalStorageStore {
     #[allow(dead_code)]
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Bind the store to a profile dir (record 167): saves
+    /// write `local-storage.json` there regardless of later
+    /// `HOME` changes. Loading binds automatically; this is
+    /// for stores built in memory that should persist to a
+    /// known profile (tests, embedders).
+    pub fn bind_profile_dir(&mut self, dir: PathBuf) {
+        self.profile_dir = Some(dir);
     }
 
     /// Record one mutation for the `storage` event fan-out
@@ -703,8 +785,14 @@ impl LocalStorageStore {
         }
         if let Some(bucket) = self.buckets.get_mut(key) {
             bucket.remove(name);
-            self.dirty = true;
         }
+        // Recorded even when the bucket is absent locally: the
+        // key may exist in the file (written by another store
+        // since this snapshot loaded), and the removal must
+        // replay over it at save time (record 167).
+        self.pending
+            .push(PendingOp::Remove(key.clone(), name.to_string()));
+        self.dirty = true;
     }
 
     pub fn clear(&mut self, key: &StorageKey) {
@@ -713,8 +801,10 @@ impl LocalStorageStore {
         }
         if let Some(bucket) = self.buckets.get_mut(key) {
             bucket.entries.clear();
-            self.dirty = true;
         }
+        // Same replay reasoning as `remove_item`.
+        self.pending.push(PendingOp::Clear(key.clone()));
+        self.dirty = true;
     }
 
     pub fn key(&self, key: &StorageKey, index: usize) -> Option<String> {
@@ -777,13 +867,15 @@ pub fn shared_local_storage() -> Arc<Mutex<LocalStorageStore>> {
 }
 
 /// Load the persisted `localStorage` store. Missing or corrupt
-/// files fall back to an empty store (logged, not fatal).
+/// files fall back to an empty store (logged, not fatal). The
+/// store is bound to the profile dir it loaded from: saves go
+/// back there even if `HOME` moves afterwards (record 167).
 pub fn load_local_storage() -> LocalStorageStore {
     let Some(dir) = profile_dir() else {
         eprintln!("[pluto] no HOME: localStorage persistence disabled");
         return LocalStorageStore::new();
     };
-    match std::fs::read_to_string(dir.join(LOCAL_STORAGE_FILE)) {
+    let mut store = match std::fs::read_to_string(dir.join(LOCAL_STORAGE_FILE)) {
         Ok(text) => LocalStorageStore::from_json(&text),
         Err(_) => {
             eprintln!(
@@ -792,20 +884,74 @@ pub fn load_local_storage() -> LocalStorageStore {
             );
             LocalStorageStore::new()
         }
-    }
+    };
+    store.profile_dir = Some(dir);
+    store.base_is_disk = true;
+    store
 }
 
-/// Save the `localStorage` store to the profile. Failures are
-/// logged, never fatal. Clears the dirty flag and stamps the save
-/// time (the debounce state lives on the store).
+/// Save the `localStorage` store to its profile (record 167).
+/// Failures are logged, never fatal, and leave the store dirty
+/// so a later flush retries.
+///
+/// Three rules close the lost-update race behind CI #155 and
+/// the record-144 failure:
+///
+/// * A clean store writes nothing. The old unconditional
+///   whole-snapshot write let any tab closing — even one that
+///   never touched storage — overwrite the file with its
+///   load-time snapshot, erasing keys saved since.
+/// * The write goes to the profile dir the store loaded from,
+///   not to whatever `HOME` resolves to now.
+/// * A dirty store replays only its own mutations
+///   ([`PendingOp`]) over the file currently on disk, so
+///   interleaved saves from two snapshots merge instead of
+///   the later one discarding the earlier one's keys. The
+///   merged result becomes this store's buckets, so other
+///   writers' keys are visible here after a save. A missing
+///   or corrupt file falls back to writing the in-memory
+///   buckets whole (there is nothing sound to merge onto).
 pub fn save_local_storage(store: &mut LocalStorageStore) {
-    let Some(dir) = profile_dir() else {
+    if !store.dirty {
         return;
+    }
+    let dir = match &store.profile_dir {
+        Some(dir) => dir.clone(),
+        None => match profile_dir() {
+            Some(dir) => {
+                store.profile_dir = Some(dir.clone());
+                dir
+            }
+            None => return,
+        },
     };
-    if let Err(e) = write_file_atomic(&dir, LOCAL_STORAGE_FILE, &store.to_json()) {
+    let merged = if store.base_is_disk {
+        match std::fs::read_to_string(dir.join(LOCAL_STORAGE_FILE)) {
+            Ok(text) if parse_json(&text).is_ok() => {
+                let mut buckets = buckets_from_json(&text);
+                for op in &store.pending {
+                    op.apply(&mut buckets);
+                }
+                Some(buckets)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let contents = match &merged {
+        Some(buckets) => buckets_to_json(buckets),
+        None => store.to_json(),
+    };
+    if let Err(e) = write_file_atomic(&dir, LOCAL_STORAGE_FILE, &contents) {
         eprintln!("[pluto] could not save localStorage: {e}");
         return;
     }
+    if let Some(buckets) = merged {
+        store.buckets = buckets;
+    }
+    store.pending.clear();
+    store.base_is_disk = true;
     store.dirty = false;
     store.last_saved = Some(std::time::Instant::now());
 }
@@ -919,10 +1065,12 @@ impl PlutoStorageBackend {
     }
 
     /// Persist the shared local store to the profile now
-    /// (flush: always writes when dirty, whatever the debounce
-    /// says — tab close calls this).
+    /// (flush: writes when dirty, whatever the debounce says —
+    /// tab close calls this). A store with no unsaved changes
+    /// writes nothing: flushing a stale snapshot whole was
+    /// the lost-update race of record 167.
     pub fn save_local(&self) {
-        save_local_storage(&mut self.local.lock().unwrap());
+        self.local.lock().unwrap().flush();
     }
 
     /// The tab id this backend's mutations are tagged with for
@@ -1084,7 +1232,19 @@ mod tests {
     use pluto_js::bindings::storage::top_level_site_of;
 
     fn temp_home(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pluto-storage-test-{tag}"));
+        // Unique per call (record 167): the old fixed
+        // `/tmp/pluto-storage-test-{tag}` path was deleted and
+        // recreated before the HOME lock was taken, so a
+        // parallel test process — or a lingering worker still
+        // flushing into it — could collide with this test's
+        // profile. Pid + counter, like the renderer/headless
+        // home guards.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "pluto-storage-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1092,9 +1252,25 @@ mod tests {
 
     /// Guard holding the shared HOME lock for the span between
     /// `with_home` and `restore_home` (see `TEST_HOME_LOCK`).
+    /// Restores `HOME` on drop, so a panicking test cannot
+    /// leave `HOME` pointing at its temp dir for the rest of
+    /// the suite (record 167).
     struct HomeGuard {
         old: Option<std::ffi::OsString>,
         _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.old.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+            // `self._lock` drops after this, so no other
+            // HOME-mutating test can interleave.
+        }
     }
 
     fn with_home(dir: &PathBuf) -> HomeGuard {
@@ -1114,13 +1290,8 @@ mod tests {
     }
 
     fn restore_home(guard: HomeGuard) {
-        unsafe {
-            match guard.old {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-        // `guard._lock` drops here, after HOME is restored.
+        // Drop restores HOME, then releases the lock.
+        drop(guard);
     }
 
     fn widget_key(site: &str) -> StorageKey {
@@ -1317,9 +1488,7 @@ mod tests {
         // a reader thread must only ever see whole documents, and
         // the final file must hold exactly one writer's document,
         // with no temp file left behind.
-        let dir = std::env::temp_dir().join("pluto-storage-test-atomic-race");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_home("atomic-race");
         // Distinct lengths per writer: a short write landing after
         // a longer one on a shared temp file leaves the longer
         // writer's tail behind — the exact trailing-bytes
@@ -1498,15 +1667,20 @@ mod tests {
         assert!(!store.is_dirty());
         let flushed = load_local_storage();
         // CI run 46031419304 (head 958b406c) failed here once
-        // with `None` instead of `Some("2")`, and the failure
-        // never reproduced locally (32 runs: 12 default threads,
-        // 20 with --test-threads=16, plus two full gates). The
-        // flush above is synchronous and fsync'd, and this test
-        // holds TEST_HOME_LOCK, so a bare `None` says nothing
-        // about why. If it ever fails again, print the on-disk
-        // file: a stale file (no "b") means another writer
-        // clobbered it between flush and reload; a missing or
-        // corrupt file means the write or the read path broke.
+        // with `None` instead of `Some("2")`, and CI #155
+        // (record 165) failed the round-trip test the same
+        // way. Record 167 root-caused it: saves wrote the
+        // whole in-memory snapshot to whatever `HOME`
+        // resolved to at save time, unconditionally — a stale
+        // store flushing after this one (a lingering worker
+        // past its HOME guard, another tab closing) overwrote
+        // the file and the flushed keys vanished. Saves are
+        // now dirty-only, bound to the loaded profile, and
+        // merge by replaying pending mutations over the file;
+        // the regression tests are
+        // `stale_store_flush_does_not_clobber_newer_writes`,
+        // `save_writes_to_loaded_profile_not_current_home`,
+        // and `interleaved_stores_merge_on_save`.
         assert_eq!(
             flushed.get_item(&key, "b").unwrap().as_deref(),
             Some("2"),
@@ -1519,11 +1693,134 @@ mod tests {
         restore_home(old);
     }
 
+    /// Record 167 — a store loaded before another writer saved
+    /// must not clobber the newer writes when it is flushed
+    /// without changes of its own. This is the CI #155 /
+    /// record-144 mechanism: `save_local` wrote the whole
+    /// snapshot unconditionally, so any tab closing (or test
+    /// worker lingering past its HOME guard) overwrote
+    /// `local-storage.json` with its load-time state and the
+    /// keys written since simply vanished.
+    #[test]
+    fn stale_store_flush_does_not_clobber_newer_writes() {
+        let home = temp_home("stale-flush");
+        let old = with_home(&home);
+        let key = StorageKey::for_document(&Origin::from_url("https://stale.example/"));
+        let mut writer = load_local_storage();
+        writer.set_item(&key, "a", "1").unwrap();
+        save_local_storage(&mut writer);
+        // A second tab loads its snapshot now…
+        let stale = PlutoStorageBackend::new(Arc::new(Mutex::new(load_local_storage())));
+        // …the first writer saves another key…
+        writer.set_item(&key, "b", "2").unwrap();
+        save_local_storage(&mut writer);
+        // …and the stale tab closes, flushing a store it never
+        // mutated. The newer key must survive.
+        stale.save_local();
+        let reloaded = load_local_storage();
+        assert_eq!(
+            reloaded.get_item(&key, "a").unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            reloaded.get_item(&key, "b").unwrap().as_deref(),
+            Some("2"),
+            "stale snapshot flush clobbered the newer write"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        restore_home(old);
+    }
+
+    /// Record 167 — a save goes to the profile the store was
+    /// loaded from, not to whatever `HOME` resolves to at save
+    /// time. `HOME` is process-global and the headless tab /
+    /// test guards repoint it; a store that re-resolved the
+    /// profile dir on every save wrote one profile's storage
+    /// into another profile's file.
+    #[test]
+    fn save_writes_to_loaded_profile_not_current_home() {
+        let home_a = temp_home("bound-a");
+        let home_b = temp_home("bound-b");
+        let old = with_home(&home_a);
+        let key = StorageKey::for_document(&Origin::from_url("https://bound.example/"));
+        let mut store = load_local_storage();
+        store.set_item(&key, "name", "from-a").unwrap();
+        // HOME moves under the live store (another tab/test).
+        unsafe {
+            std::env::set_var("HOME", &home_b);
+        }
+        save_local_storage(&mut store);
+        unsafe {
+            std::env::set_var("HOME", &home_a);
+        }
+        let reloaded = load_local_storage();
+        assert_eq!(
+            reloaded.get_item(&key, "name").unwrap().as_deref(),
+            Some("from-a"),
+            "save must land in the profile the store loaded from"
+        );
+        assert!(
+            !home_b.join(".config/pluto").join(LOCAL_STORAGE_FILE).exists(),
+            "nothing may be written into the other profile"
+        );
+        let _ = std::fs::remove_dir_all(&home_a);
+        let _ = std::fs::remove_dir_all(&home_b);
+        restore_home(old);
+    }
+
+    /// Record 167 — two stores over one profile (two renderer
+    /// processes, each with its own snapshot) merge on save:
+    /// interleaved writes to the same bucket both survive, and
+    /// removals/clears replay over the file instead of being
+    /// resurrected by the other store's next save.
+    #[test]
+    fn interleaved_stores_merge_on_save() {
+        let home = temp_home("merge");
+        let old = with_home(&home);
+        let key = StorageKey::for_document(&Origin::from_url("https://merge.example/"));
+        let mut one = load_local_storage();
+        let mut two = load_local_storage();
+        one.set_item(&key, "x", "1").unwrap();
+        save_local_storage(&mut one);
+        two.set_item(&key, "y", "2").unwrap();
+        save_local_storage(&mut two);
+        let reloaded = load_local_storage();
+        assert_eq!(reloaded.get_item(&key, "x").unwrap().as_deref(), Some("1"));
+        assert_eq!(reloaded.get_item(&key, "y").unwrap().as_deref(), Some("2"));
+        // Removal by one store is not resurrected by the other.
+        one.remove_item(&key, "x");
+        save_local_storage(&mut one);
+        two.set_item(&key, "z", "3").unwrap();
+        save_local_storage(&mut two);
+        let reloaded = load_local_storage();
+        assert_eq!(reloaded.get_item(&key, "x").unwrap(), None);
+        assert_eq!(reloaded.get_item(&key, "y").unwrap().as_deref(), Some("2"));
+        assert_eq!(reloaded.get_item(&key, "z").unwrap().as_deref(), Some("3"));
+        // Clear by one store, then a write by the other: only
+        // the new write remains.
+        one.clear(&key);
+        save_local_storage(&mut one);
+        two.set_item(&key, "w", "4").unwrap();
+        save_local_storage(&mut two);
+        let reloaded = load_local_storage();
+        assert_eq!(reloaded.get_item(&key, "y").unwrap(), None);
+        assert_eq!(reloaded.get_item(&key, "z").unwrap(), None);
+        assert_eq!(reloaded.get_item(&key, "w").unwrap().as_deref(), Some("4"));
+        let _ = std::fs::remove_dir_all(&home);
+        restore_home(old);
+    }
+
     /// Stage 13 Rec 10d — a tab drains the other tab's events
     /// but never its own.
     #[test]
     fn storage_events_fan_out_to_other_tabs_only() {
-        let shared = Arc::new(Mutex::new(LocalStorageStore::new()));
+        // Bound to a temp profile (record 167): the backend's
+        // debounced save used to resolve the real `HOME` and
+        // write this test's store into the developer's profile.
+        let home = temp_home("events");
+        let mut store = LocalStorageStore::new();
+        store.bind_profile_dir(home.join(".config").join("pluto"));
+        let shared = Arc::new(Mutex::new(store));
         let key = StorageKey::for_document(&Origin::from_url("https://ev.example/"));
         let a = PlutoStorageBackend::new(Arc::clone(&shared));
         let b = PlutoStorageBackend::new(Arc::clone(&shared));
@@ -1538,6 +1835,7 @@ mod tests {
         assert!(a.drain_storage_events_for_tab().is_empty());
         // Draining again delivers nothing (cursor advanced).
         assert!(b.drain_storage_events_for_tab().is_empty());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
 }
