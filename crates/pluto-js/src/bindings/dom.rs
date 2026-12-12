@@ -7893,8 +7893,8 @@ pub fn install_window<'js>(
     // `DataView` and float arrays), 65,536-byte quota
     // (`QuotaExceededError`), fills the view's underlying bytes
     // in place and returns the same array. `randomUUID` is the
-    // same entropy formatted as a v4 UUID. There is no
-    // `crypto.subtle` yet — absent, not faked.
+    // same entropy formatted as a v4 UUID. `crypto.subtle`
+    // landed in record 164 — see `bindings::subtle`.
     let random_bytes = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, n: f64| -> rquickjs::Result<Value<'js>> {
@@ -7937,6 +7937,7 @@ pub fn install_window<'js>(
          };",
     )
     .map_err(|e| format!("install crypto: {e}"))?;
+    crate::bindings::subtle::install_subtle(ctx)?;
     let b = Rc::clone(bindings);
     let match_media = Function::new(
         ctx.clone(),

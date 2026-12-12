@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.30"
+version = "0.10.31"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -136,6 +136,22 @@ flate2 = "1"
 # Stage 7 (pluto-js): SHA-256 for the bytecode cache key (URL + content
 # hash). Already in the lock as a transitive dep; named directly here.
 sha2 = "0.11"
+# Record 164 (crypto.subtle): RustCrypto stack. `ring` (TLS)
+# has no AES-CBC and no general SHA-1 digest, both required
+# by WebCrypto, so subtle uses RustCrypto throughout. All
+# verified present in the offline registry cache with their
+# closures (aes-gcm 0.11.1, cbc 0.2.1, aes 0.9.4, hmac
+# 0.13.0, hkdf 0.13.0, pbkdf2 0.13.0, sha1 0.11.0).
+# aes-gcm `hazmat` enables the 32/64-bit tag sizes the
+# WebCrypto spec allows in `tagLength`; `getrandom` stays
+# off — key material comes from Pluto's own OS-RNG read.
+sha1 = { version = "0.11", default-features = false }
+aes = "0.9"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "hazmat"] }
+cbc = { version = "0.2", features = ["alloc"] }
+hmac = "0.13"
+hkdf = "0.13"
+pbkdf2 = "0.13"
 tracing = "0.1"
 # Stage 9 Rec 9: `libc` for the renderer spawn path — clearing
 # CLOEXEC on the IPC socketpair end the `--renderer` child inherits
@@ -186,12 +202,12 @@ fontdb = "0.23"
 # without a GPU (Stage 8: every shader string parses + validates
 # under naga in `cargo test`).
 naga = "28"
-pluto-html = { path = "crates/pluto-html", version = "0.10.30" }
-pluto-css = { path = "crates/pluto-css", version = "0.10.30" }
-pluto-layout = { path = "crates/pluto-layout", version = "0.10.30" }
-pluto-net = { path = "crates/pluto-net", version = "0.10.30" }
-pluto-js = { path = "crates/pluto-js", version = "0.10.30" }
-pluto-cli-core = { path = "crates/pluto-cli-core", version = "0.10.30" }
+pluto-html = { path = "crates/pluto-html", version = "0.10.31" }
+pluto-css = { path = "crates/pluto-css", version = "0.10.31" }
+pluto-layout = { path = "crates/pluto-layout", version = "0.10.31" }
+pluto-net = { path = "crates/pluto-net", version = "0.10.31" }
+pluto-js = { path = "crates/pluto-js", version = "0.10.31" }
+pluto-cli-core = { path = "crates/pluto-cli-core", version = "0.10.31" }
 # Stage 21 (M9 stage 6): clap for the shared CLI parser
 # (`pluto-cli-core`) — default features off, so no colour deps
 # (anstream/anstyle) and no terminal-size probing; `derive` for
@@ -234,33 +250,33 @@ opt-level = 3
 
 [workspace.dependencies.pluto-paint]
 path = "crates/pluto-paint"
-version = "0.10.30"
+version = "0.10.31"
 
 [workspace.dependencies.pluto-ipc]
 path = "crates/pluto-ipc"
-version = "0.10.30"
+version = "0.10.31"
 
 [workspace.dependencies.pluto-media]
 path = "crates/pluto-media"
-version = "0.10.30"
+version = "0.10.31"
 
 [workspace.dependencies.pluto-ext]
 path = "crates/pluto-ext"
-version = "0.10.30"
+version = "0.10.31"
 
 [workspace.dependencies.pluto-ext-sdk]
 path = "crates/pluto-ext-sdk"
-version = "0.10.30"
+version = "0.10.31"
 
 # Record 161 (embed split): the host-facing engine boundary —
 # no libcosmic dependency, so another Rust app can host a Pluto
 # page view without the shell.
 [workspace.dependencies.pluto-embed]
 path = "crates/pluto-embed"
-version = "0.10.30"
+version = "0.10.31"
 
 # Record 162 (worker extraction): engine spawn — renderer
 # worker, network broker, profile — no libcosmic dependency.
 [workspace.dependencies.pluto-engine]
 path = "crates/pluto-engine"
-version = "0.10.30"
+version = "0.10.31"

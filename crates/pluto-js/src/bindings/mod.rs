@@ -76,6 +76,7 @@ pub mod permissions;
 pub mod range;
 pub mod storage;
 pub mod streams;
+pub mod subtle;
 pub mod websocket;
 pub mod xhr;
 #[cfg(test)]

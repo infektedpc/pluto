@@ -2447,6 +2447,49 @@ privacy controls, and extensibility.
   `run_renderer_child_if_requested` obligation, honest
   built/missing lists, gate + WPT instructions, suite
   count 2044 verified from the Record 162 gate log).
+  And crypto.subtle, first slice (Record 164: resuming
+  Joel's API queue after Shadow DOM 160, the embed split
+  161, the worker extraction 162, and the README update
+  163. `crypto.subtle` was absent, not faked, since Record
+  155's `getRandomValues`/`randomUUID`; sites checking for
+  it saw `undefined`. Now real, in
+  `crates/pluto-js/src/bindings/subtle.rs`: `digest`
+  (SHA-1/256/384/512), `generateKey`/`importKey`/
+  `exportKey` for AES-GCM, AES-CBC (128/192/256) and HMAC
+  (SHA-256/384/512) plus raw HKDF/PBKDF2 base keys, in
+  `raw` and `jwk` formats (`spki`/`pkcs8` are asymmetric
+  formats and reject `NotSupportedError` for symmetric
+  keys, per spec); `encrypt`/`decrypt` for AES-GCM (`iv`,
+  `additionalData`, `tagLength` 32–128) and AES-CBC
+  (PKCS#7); HMAC `sign`/`verify`; HKDF and PBKDF2
+  `deriveBits`/`deriveKey`. RustCrypto throughout (`sha1`,
+  `sha2`, `aes`, `aes-gcm`, `cbc`, `hmac`, `hkdf`,
+  `pbkdf2`) rather than `ring`, which has no AES-CBC and
+  no general SHA-1 — both WebCrypto-required; no
+  hand-rolled primitives, key material from the OS RNG.
+  The JS shim does WebIDL-shaped normalisation and owns
+  the `CryptoKey` objects; each maps through a `WeakMap`
+  to an integer id in the Rust-side key store, so Rust
+  holds ids and key bytes only, and every operation
+  re-validates usages and algorithm match Rust-side.
+  `CryptoKey` exposes `type`/`extractable`/`algorithm`/
+  `usages`; wrong-usage use rejects `InvalidAccessError`,
+  non-extractable export rejects, unknown algorithms
+  reject `NotSupportedError`, and all methods are `async`
+  so validation failures reject rather than throw. Proven
+  against published vectors: SHA-1/SHA-256 of "abc", the
+  NIST AES-GCM zero vector, SP 800-38A AES-CBC, RFC 4231
+  HMAC, RFC 5869 HKDF, and the PBKDF2-HMAC-SHA-256
+  vector; tampered GCM ciphertext rejects. Not built,
+  rejecting rather than faked: RSA/ECDSA/ECDH/Ed25519/
+  X25519, `wrapKey`/`unwrapKey`, AES-CTR/AES-KW, SHA-3.
+  Stated limits: AES-GCM IVs must be 12 bytes (the
+  `aes-gcm` crate's nonce size; browsers accept arbitrary
+  lengths), and there is no secure-context gating —
+  Pluto has none anywhere yet (`getRandomValues` is
+  ungated, `isSecureContext` does not exist), so `subtle`
+  matches; both move together when secure contexts
+  land).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

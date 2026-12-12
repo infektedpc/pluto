@@ -19,6 +19,15 @@ pluto-net.workspace = true
 pluto-css.workspace = true
 slotmap.workspace = true
 sha2.workspace = true
+# Record 164: crypto.subtle (see bindings::subtle).
+sha1.workspace = true
+aes.workspace = true
+aes-gcm.workspace = true
+cbc.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+pbkdf2.workspace = true
+serde_json.workspace = true
 url.workspace = true
 regex = "1"
 base64 = "0.22"

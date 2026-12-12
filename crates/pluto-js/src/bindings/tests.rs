@@ -1422,7 +1422,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.30`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.31`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1433,7 +1433,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.30");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.31");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -5733,13 +5733,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.30` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.31` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.30");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.31");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5748,7 +5748,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.30");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.31");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -6604,7 +6604,223 @@ fn record155_crypto_get_random_values() {
     );
     assert_eq!(
         read_str(&mut tab, "__r"),
-        "true|true|true|TypeMismatchError|TypeMismatchError|QuotaExceededError|true|undefined"
+        "true|true|true|TypeMismatchError|TypeMismatchError|QuotaExceededError|true|object"
+    );
+}
+
+/// Hex helper + async runner shared by the record 164 tests:
+/// the script is an async IIFE storing its result (or the
+/// rejection name) in `__r`.
+const SUBTLE_HELPERS: &str = "const hex = (buf) => [...new Uint8Array(buf)] \
+     .map((b) => b.toString(16).padStart(2, '0')).join(''); \
+   const unhex = (s) => new Uint8Array(s.match(/../g).map((h) => parseInt(h, 16))); \
+   const enc = { encode: (s) => new Uint8Array([...s].map((c) => c.charCodeAt(0))) }; ";
+
+#[test]
+fn record164_subtle_digest_vectors() {
+    // Record 164: `crypto.subtle.digest` matches the published
+    // SHA-1/SHA-256 digests of "abc"; an unknown algorithm
+    // rejects NotSupportedError (promise rejection, not a
+    // synchronous throw).
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        &format!(
+            "{SUBTLE_HELPERS} \
+             (async () => {{ \
+               const sha256 = await crypto.subtle.digest('SHA-256', enc.encode('abc')); \
+               const sha1 = await crypto.subtle.digest({{ name: 'sha-1' }}, enc.encode('abc')); \
+               let err = ''; \
+               try {{ await crypto.subtle.digest('MD5', enc.encode('abc')); }} \
+               catch (e) {{ err = e.name; }} \
+               globalThis.__r = [hex(sha256), hex(sha1), err, \
+                 sha256 instanceof ArrayBuffer].join('|'); \
+             }})().catch((e) => {{ globalThis.__r = 'ERR:' + e.name + ':' + e.message; }});"
+        ),
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|\
+         a9993e364706816aba3e25717850c26c9cd0d89d|NotSupportedError|true"
+    );
+}
+
+#[test]
+fn record164_subtle_aes_gcm_and_cbc() {
+    // Record 164: AES-GCM matches the NIST zero-key vector,
+    // decrypts back, and a tampered ciphertext rejects
+    // OperationError. AES-CBC matches SP 800-38A's first block
+    // (plus PKCS#7 padding block) and round-trips. A key
+    // without the decrypt usage rejects InvalidAccessError; a
+    // non-extractable key refuses export.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        &format!(
+            "{SUBTLE_HELPERS} \
+             (async () => {{ \
+               const zero = new Uint8Array(16); const iv12 = new Uint8Array(12); \
+               const gcm = await crypto.subtle.importKey('raw', zero, \
+                 {{ name: 'AES-GCM' }}, false, ['encrypt', 'decrypt']); \
+               const ct = await crypto.subtle.encrypt( \
+                 {{ name: 'AES-GCM', iv: iv12 }}, gcm, zero); \
+               const pt = await crypto.subtle.decrypt( \
+                 {{ name: 'AES-GCM', iv: iv12 }}, gcm, ct); \
+               const bad = new Uint8Array(ct.slice(0)); bad[0] ^= 1; \
+               let tamper = ''; \
+               try {{ await crypto.subtle.decrypt({{ name: 'AES-GCM', iv: iv12 }}, gcm, bad); }} \
+               catch (e) {{ tamper = e.name; }} \
+               const encOnly = await crypto.subtle.importKey('raw', zero, \
+                 {{ name: 'AES-GCM' }}, false, ['encrypt']); \
+               let usage = ''; \
+               try {{ await crypto.subtle.decrypt({{ name: 'AES-GCM', iv: iv12 }}, encOnly, ct); }} \
+               catch (e) {{ usage = e.name; }} \
+               let exportErr = ''; \
+               try {{ await crypto.subtle.exportKey('raw', gcm); }} \
+               catch (e) {{ exportErr = e.name; }} \
+               const cbcKey = await crypto.subtle.importKey('raw', \
+                 unhex('2b7e151628aed2a6abf7158809cf4f3c'), \
+                 {{ name: 'AES-CBC' }}, true, ['encrypt', 'decrypt']); \
+               const cbcIv = unhex('000102030405060708090a0b0c0d0e0f'); \
+               const cbcCt = await crypto.subtle.encrypt( \
+                 {{ name: 'AES-CBC', iv: cbcIv }}, cbcKey, \
+                 unhex('6bc1bee22e409f96e93d7e117393172a')); \
+               const cbcPt = await crypto.subtle.decrypt( \
+                 {{ name: 'AES-CBC', iv: cbcIv }}, cbcKey, cbcCt); \
+               globalThis.__r = [hex(ct), hex(pt), tamper, usage, exportErr, \
+                 hex(cbcCt).slice(0, 32), cbcCt.byteLength, hex(cbcPt), \
+                 gcm.type, gcm.extractable, gcm.algorithm.name, \
+                 gcm.algorithm.length, gcm.usages.join(',')].join('|'); \
+             }})().catch((e) => {{ globalThis.__r = 'ERR:' + e.name + ':' + e.message; }});"
+        ),
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf|\
+         00000000000000000000000000000000|OperationError|InvalidAccessError|\
+         InvalidAccessError|7649abac8119b246cee98e9b12e9197d|32|\
+         6bc1bee22e409f96e93d7e117393172a|secret|false|AES-GCM|128|encrypt,decrypt"
+    );
+}
+
+#[test]
+fn record164_subtle_hmac_and_jwk() {
+    // Record 164: HMAC-SHA-256 matches RFC 4231 test case 1,
+    // verify accepts the real signature and rejects a flipped
+    // one. generateKey + JWK export/import round-trips an
+    // AES-GCM key (same ciphertext from the re-imported key);
+    // spki export of a symmetric key rejects NotSupportedError.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        &format!(
+            "{SUBTLE_HELPERS} \
+             (async () => {{ \
+               const hmac = await crypto.subtle.importKey('raw', \
+                 new Uint8Array(20).fill(0x0b), \
+                 {{ name: 'HMAC', hash: 'SHA-256' }}, false, ['sign', 'verify']); \
+               const sig = await crypto.subtle.sign('HMAC', hmac, enc.encode('Hi There')); \
+               const good = await crypto.subtle.verify('HMAC', hmac, sig, enc.encode('Hi There')); \
+               const flipped = new Uint8Array(sig.slice(0)); flipped[0] ^= 1; \
+               const bad = await crypto.subtle.verify('HMAC', hmac, flipped, enc.encode('Hi There')); \
+               const gen = await crypto.subtle.generateKey( \
+                 {{ name: 'AES-GCM', length: 256 }}, true, ['encrypt', 'decrypt']); \
+               const jwk = await crypto.subtle.exportKey('jwk', gen); \
+               const re = await crypto.subtle.importKey('jwk', jwk, \
+                 {{ name: 'AES-GCM' }}, false, ['encrypt', 'decrypt']); \
+               const iv = new Uint8Array(12).fill(7); \
+               const a = await crypto.subtle.encrypt({{ name: 'AES-GCM', iv }}, gen, enc.encode('hello')); \
+               const b = await crypto.subtle.encrypt({{ name: 'AES-GCM', iv }}, re, enc.encode('hello')); \
+               let spki = ''; \
+               try {{ await crypto.subtle.exportKey('spki', gen); }} \
+               catch (e) {{ spki = e.name; }} \
+               globalThis.__r = [hex(sig), good, bad, jwk.kty, jwk.alg, \
+                 hex(a) === hex(b), spki, gen.algorithm.length].join('|'); \
+             }})().catch((e) => {{ globalThis.__r = 'ERR:' + e.name + ':' + e.message; }});"
+        ),
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7|\
+         true|false|oct|A256GCM|true|NotSupportedError|256"
+    );
+}
+
+#[test]
+fn record164_subtle_derive() {
+    // Record 164: HKDF matches RFC 5869 test case 1, PBKDF2
+    // matches the published HMAC-SHA-256 vector, and
+    // deriveKey produces a working AES-GCM key.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        &format!(
+            "{SUBTLE_HELPERS} \
+             (async () => {{ \
+               const ikm = await crypto.subtle.importKey('raw', \
+                 new Uint8Array(22).fill(0x0b), 'HKDF', false, ['deriveBits']); \
+               const okm = await crypto.subtle.deriveBits( \
+                 {{ name: 'HKDF', hash: 'SHA-256', \
+                    salt: unhex('000102030405060708090a0b0c'), \
+                    info: unhex('f0f1f2f3f4f5f6f7f8f9') }}, ikm, 336); \
+               const pw = await crypto.subtle.importKey('raw', \
+                 enc.encode('password'), 'PBKDF2', false, ['deriveBits', 'deriveKey']); \
+               const dk = await crypto.subtle.deriveBits( \
+                 {{ name: 'PBKDF2', hash: 'SHA-256', \
+                    salt: enc.encode('salt'), iterations: 1 }}, pw, 256); \
+               const aes = await crypto.subtle.deriveKey( \
+                 {{ name: 'PBKDF2', hash: 'SHA-256', \
+                    salt: enc.encode('salt'), iterations: 1000 }}, pw, \
+                 {{ name: 'AES-GCM', length: 128 }}, false, ['encrypt', 'decrypt']); \
+               const iv = new Uint8Array(12); \
+               const ct = await crypto.subtle.encrypt({{ name: 'AES-GCM', iv }}, aes, enc.encode('x')); \
+               const pt = await crypto.subtle.decrypt({{ name: 'AES-GCM', iv }}, aes, ct); \
+               globalThis.__r = [hex(okm), hex(dk), \
+                 String.fromCharCode(...new Uint8Array(pt)), aes.algorithm.name].join('|'); \
+             }})().catch((e) => {{ globalThis.__r = 'ERR:' + e.name + ':' + e.message; }});"
+        ),
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865|\
+         120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b|x|AES-GCM"
+    );
+}
+
+#[test]
+fn record164_subtle_errors() {
+    // Record 164: unbuilt surface rejects honestly —
+    // asymmetric generateKey and wrapKey reject
+    // NotSupportedError, empty usages reject SyntaxError, a
+    // fake CryptoKey rejects TypeError, and `new CryptoKey()`
+    // throws.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        &format!(
+            "{SUBTLE_HELPERS} \
+             (async () => {{ \
+               const names = []; \
+               const attempt = async (p) => {{ \
+                 try {{ await p; names.push('ok'); }} catch (e) {{ names.push(e.name); }} \
+               }}; \
+               await attempt(crypto.subtle.generateKey( \
+                 {{ name: 'ECDSA', namedCurve: 'P-256' }}, true, ['sign'])); \
+               await attempt(crypto.subtle.wrapKey('raw', {{}}, {{}}, 'AES-GCM')); \
+               await attempt(crypto.subtle.generateKey( \
+                 {{ name: 'AES-GCM', length: 128 }}, true, [])); \
+               await attempt(crypto.subtle.encrypt( \
+                 {{ name: 'AES-GCM', iv: new Uint8Array(12) }}, {{}}, enc.encode('x'))); \
+               let ctor = ''; \
+               try {{ new CryptoKey(); }} catch (e) {{ ctor = e.name; }} \
+               globalThis.__r = [...names, ctor, \
+                 typeof crypto.subtle.digest].join('|'); \
+             }})().catch((e) => {{ globalThis.__r = 'ERR:' + e.name + ':' + e.message; }});"
+        ),
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "NotSupportedError|NotSupportedError|SyntaxError|TypeError|TypeError|function"
     );
 }
 
