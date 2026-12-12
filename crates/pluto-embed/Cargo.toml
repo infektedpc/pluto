@@ -1,0 +1,19 @@
+[package]
+name = "pluto-embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Record 161 (embed split): the host-facing engine boundary.
+# Deliberately NO libcosmic/iced dependency — a host app brings
+# its own windowing/toolkit and hands Pluto a wgpu device +
+# texture view (or takes the display list). wgpu is the
+# workspace pin (28), the same version libcosmic hands the
+# shell, so the shell and an embedding host see one wgpu type.
+wgpu.workspace = true
+pluto-paint.workspace = true
+pluto-ipc.workspace = true
+# The compositor's compositing updates carry `pluto_css::Affine`
+# matrices (moved with it from the shell).
+pluto-css.workspace = true

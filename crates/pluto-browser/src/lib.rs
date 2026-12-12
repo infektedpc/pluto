@@ -17,6 +17,10 @@ pub mod headless;
 mod cli;
 mod compositor;
 mod cookies;
+/// The shell's `pluto_embed::EmbedView` adapter (record 161,
+/// embed split): each tab's page view behind the host-facing
+/// boundary.
+mod embed_host;
 mod history;
 mod images;
 mod js_host;
@@ -59,6 +63,8 @@ use history::{HistoryRecord, load_history, save_history};
 use crate::js_host::storage::{JsonValue, json_escape, parse_json, write_file_atomic};
 use crate::security::profile_dir;
 use compositor::Compositor;
+use embed_host::RendererView;
+use pluto_embed::{EmbedView, NavigateOptions, address_display, scrollbar};
 use cosmic::app::{Core, Task};
 use cosmic::iced::{Alignment, Length};
 use cosmic::{Application, Element, executor, widget};
@@ -509,7 +515,7 @@ impl Tab {
             favicon_id: None,
             favicon_by_origin: std::collections::HashMap::new(),
             thumbnail: Arc::new(std::sync::Mutex::new(ThumbnailSlot::default())),
-            url_input: url.clone(),
+            url_input: address_display(&url).to_string(), // Record 161: a new tab's about:blank shows as an empty bar.
             active_url: url.clone(),
             status: format!("Loading {url}…"),
             pending_url: Some(url),
@@ -671,7 +677,7 @@ impl Tab {
     fn new_frozen(id: u64, state: frozen::FrozenTabState) -> Self {
         let mut tab = Self::new(id, state.url.clone());
         tab.title = state.title.clone();
-        tab.url_input = state.url.clone();
+        tab.url_input = address_display(&state.url).to_string();
         tab.active_url = state.url.clone();
         tab.status = "Tab frozen — press Ctrl+Shift+F to unfreeze".to_string();
         tab.pending_url = None;
@@ -1735,6 +1741,15 @@ pub enum Message {
         dy: f32,
         delta_mode: pluto_ipc::DeltaMode,
     },
+    /// The page scrollbar was dragged or its track clicked
+    /// (record 161): set the active tab's viewport scroll on
+    /// `axis` to `scroll` CSS px. The shell moves its
+    /// compositor offset and tells the worker through the
+    /// embed view (`SetViewportScroll`) so its mirror agrees.
+    PageScrollbarSet {
+        axis: scrollbar::Axis,
+        scroll: f32,
+    },
     /// The window gained or lost focus (Stage 8 Rec 1): the
     /// shell's visibility signal, forwarded to the worker as
     /// `SetVisible` so a hidden tab stops producing frames. The
@@ -1864,10 +1879,7 @@ impl PlutoBrowser {
         // tab becomes active (a no-op when this is the first tab).
         if !self.tabs.is_empty() {
             let old_id = self.tabs[self.active_tab].id;
-            self.send_command_to(
-                old_id,
-                BrowserToRenderer::SetTabVisible { visible: false },
-            );
+            self.set_tab_visible(old_id, false);
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -1956,10 +1968,7 @@ impl PlutoBrowser {
         // no-op duplicate when the closed tab was not the
         // active one).
         let active_id = self.tabs[self.active_tab].id;
-        self.send_command_to(
-            active_id,
-            BrowserToRenderer::SetTabVisible { visible: true },
-        );
+        self.set_tab_visible(active_id, true);
         // Record 107: tell every remaining tab's worker a tab
         // closed, so a `WindowProxy` held by another tab reads
         // `closed === true` — user closes included, not just
@@ -2000,16 +2009,10 @@ impl PlutoBrowser {
         // (The unfreeze above already syncs a respawned worker
         // at `RendererReady`; this is a harmless duplicate for it.)
         let old_id = self.tabs[self.active_tab].id;
-        self.send_command_to(
-            old_id,
-            BrowserToRenderer::SetTabVisible { visible: false },
-        );
+        self.set_tab_visible(old_id, false);
         self.active_tab = index;
         let new_id = self.tabs[index].id;
-        self.send_command_to(
-            new_id,
-            BrowserToRenderer::SetTabVisible { visible: true },
-        );
+        self.set_tab_visible(new_id, true);
         // The newly active tab's compositor is already holding
         // its last-good list — switching shows it at once, with
         // no re-fetch and no re-layout. Its worker already knows
@@ -2393,6 +2396,28 @@ impl PlutoBrowser {
             {
                 tab.renderer_tx = None;
             }
+    }
+
+    /// Tell one tab's worker whether it is the active tab,
+    /// through the embed view (record 161).
+    fn set_tab_visible(&mut self, tab_id: u64, visible: bool) {
+        if let Some(tab) = self.tab_mut(tab_id) {
+            RendererView::new(&mut tab.renderer_tx).set_visible(visible);
+        }
+    }
+
+    /// Feed one input event to the active tab's page through
+    /// the embed view (record 161).
+    fn view_input(&mut self, event: InputEvent) {
+        let tab = self.active_mut();
+        RendererView::new(&mut tab.renderer_tx).input(event);
+    }
+
+    /// One tab's page view behind the embed boundary
+    /// (record 161), if the tab still exists.
+    fn tab_view(&mut self, tab_id: u64) -> Option<RendererView<'_>> {
+        self.tab_mut(tab_id)
+            .map(|tab| RendererView::new(&mut tab.renderer_tx))
     }
 
     /// Cancel a tab's still-queued (unanswered) downloads and
@@ -2998,7 +3023,7 @@ impl PlutoBrowser {
         let has_renderer = {
             let tab = &mut self.tabs[tab_index];
             tab.active_url = url.clone();
-            tab.url_input = url.clone();
+            tab.url_input = address_display(&url).to_string(); // Record 161: about:blank shows empty.
             tab.title = url.clone();
             match restore_scroll {
                 Some(scroll) => tab.pending_scroll_restore = Some(scroll),
@@ -3036,7 +3061,6 @@ impl PlutoBrowser {
             // own on `start_navigation`, so the shell's copy
             // must move here, at the send.
             self.tabs[tab_index].inspector_epoch += 1;
-            let tab_id = self.tabs[tab_index].id;
             // Record 116: a `noreferrer` open consumes the flag
             // here — this navigation's fetch sends no `Referer`,
             // and the flag clears so a later reload navigates
@@ -3045,10 +3069,11 @@ impl PlutoBrowser {
             // it instead.)
             let no_referrer = self.tabs[tab_index].pending_no_referrer;
             self.tabs[tab_index].pending_no_referrer = false;
-            self.send_command_to(
-                tab_id,
-                BrowserToRenderer::CommitNavigation {
-                    url,
+            // Record 161: navigation goes through the embed
+            // view, the same surface a host app drives.
+            RendererView::new(&mut self.tabs[tab_index].renderer_tx).navigate_with(
+                &url,
+                NavigateOptions {
                     state_json,
                     traversal,
                     // A traversal / reload restores the entry's
@@ -5916,42 +5941,63 @@ impl
     }
 }
 
-/// The page scrollbar's thumb for one axis (record 158):
-/// `(offset, length)` along a track of `track` px, or `None`
-/// when the page cannot scroll that way (`max_scroll` zero,
-/// negative, or non-finite — the compositor's unbounded
-/// pre-first-list maximum). `viewport` and `max_scroll` are
-/// CSS px (the compositor's units); the thumb's length is
-/// the visible fraction of the content, floored so a huge
-/// page still shows a grabbable-looking thumb, and its
-/// offset tracks `scroll / max_scroll` exactly — at the top
-/// it touches the track's start, at the bottom its end.
-/// Pure, so presence and geometry are unit-tested without
-/// rendering: a scrollable page shows a scrollbar, a page
-/// that fits shows none (stuff.com showed none either way —
-/// there was no page scrollbar at all).
+/// The page scrollbar's thumb for one axis (record 158;
+/// geometry moved to `pluto_embed::scrollbar` in record 161,
+/// this wrapper keeps the shell's name): `(offset, length)`
+/// along a track, or `None` when the page cannot scroll that
+/// way.
 pub fn scrollbar_thumb(
     track: f32,
     viewport: f32,
     max_scroll: f32,
     scroll: f32,
 ) -> Option<(f32, f32)> {
-    if track < 1.0 || viewport <= 0.0 || !max_scroll.is_finite() || max_scroll <= 0.0 {
-        return None;
-    }
-    let content = viewport + max_scroll;
-    let len = (track * viewport / content).clamp(24.0_f32.min(track), track);
-    let frac = (scroll / max_scroll).clamp(0.0, 1.0);
-    Some(((track - len) * frac, len))
+    scrollbar::thumb(track, viewport, max_scroll, scroll)
 }
 
-/// The page scrollbar overlay (record 158): a canvas over
-/// the viewport's right (and, when the page scrolls
-/// sideways, bottom) edge. It captures no input — the
-/// canvas program never publishes or captures, so wheel and
-/// clicks still reach the page under it. Colours are
-/// Pluto's: accent `#3E88FF` thumb on a translucent base
-/// `#2E2E2E` track.
+/// The libcosmic scrollable style for the page scrollbar
+/// (record 161): read from the live COSMIC theme exactly the
+/// way libcosmic's own scrollable catalog builds it — rail
+/// background the current container's `small_widget` at 0.7
+/// alpha (the `Permanent` class), scroller the palette's
+/// `neutral_6` (dark) / `neutral_5` (light) at 0.7 alpha,
+/// corners at the theme's `radius_s`. Hovered/dragged match
+/// active in libcosmic, so they match here too.
+fn page_scrollbar_style(theme: &cosmic::Theme) -> scrollbar::ScrollbarStyle {
+    use cosmic::iced::core::Color;
+    let cosmic_theme = theme.cosmic();
+    let scroller = if cosmic_theme.is_dark {
+        cosmic_theme.palette.neutral_6
+    } else {
+        cosmic_theme.palette.neutral_5
+    };
+    let rail = Color::from(theme.current_container().small_widget);
+    let scroller = Color::from(scroller);
+    scrollbar::ScrollbarStyle {
+        rail: [rail.r, rail.g, rail.b, 0.7],
+        scroller: [scroller.r, scroller.g, scroller.b, 0.7],
+        radius: cosmic_theme.corner_radii.radius_s[0],
+    }
+}
+
+/// Drag state the scrollbar canvas keeps across frames
+/// (record 161): which axis is being dragged and the grab
+/// offset inside its thumb.
+#[derive(Debug, Default)]
+struct PageScrollbarState {
+    drag: Option<(scrollbar::Axis, f32)>,
+}
+
+/// The page scrollbar overlay (record 158; draggable +
+/// libcosmic-styled in record 161): a canvas over the
+/// viewport's right (and, when the page scrolls sideways,
+/// bottom) edge, flush to the edge at libcosmic's 10 px rail
+/// width. A press on the thumb starts a drag, a press on the
+/// track page-jumps (and anchors a drag there); both publish
+/// `Message::PageScrollbarSet` and capture, so the page under
+/// the bar never sees the press. Presses anywhere else are
+/// ignored — wheel and clicks still reach the page. Geometry
+/// and drag math live in `pluto_embed::scrollbar`.
 struct PageScrollbar {
     /// Compositor scroll offset, CSS px.
     scroll: (f32, f32),
@@ -5962,6 +6008,67 @@ struct PageScrollbar {
     zoom: f32,
 }
 
+impl PageScrollbar {
+    /// One axis's `(track, viewport, max_scroll, scroll)` in
+    /// the units `pluto_embed::scrollbar` wants: track in
+    /// widget px, the rest CSS px.
+    fn axis(
+        &self,
+        axis: scrollbar::Axis,
+        bounds: cosmic::iced::core::Rectangle,
+    ) -> (f32, f32, f32, f32) {
+        match axis {
+            scrollbar::Axis::Vertical => (
+                bounds.height,
+                bounds.height / self.zoom,
+                self.max_scroll.1,
+                self.scroll.1,
+            ),
+            scrollbar::Axis::Horizontal => (
+                bounds.width,
+                bounds.width / self.zoom,
+                self.max_scroll.0,
+                self.scroll.0,
+            ),
+        }
+    }
+
+    /// Which bar (if any) a widget-space point presses, and
+    /// the position along its track. The vertical bar hugs
+    /// the right edge, the horizontal the bottom; the corner
+    /// belongs to the vertical bar.
+    fn hit(
+        &self,
+        bounds: cosmic::iced::core::Rectangle,
+        x: f32,
+        y: f32,
+    ) -> Option<(scrollbar::Axis, f32)> {
+        if scrollbar::in_bar(bounds.width - x)
+            && scrollbar::thumb(
+                bounds.height,
+                bounds.height / self.zoom,
+                self.max_scroll.1,
+                self.scroll.1,
+            )
+            .is_some()
+        {
+            return Some((scrollbar::Axis::Vertical, y));
+        }
+        if scrollbar::in_bar(bounds.height - y)
+            && scrollbar::thumb(
+                bounds.width,
+                bounds.width / self.zoom,
+                self.max_scroll.0,
+                self.scroll.0,
+            )
+            .is_some()
+        {
+            return Some((scrollbar::Axis::Horizontal, x));
+        }
+        None
+    }
+}
+
 impl
     cosmic::iced::widget::canvas::Program<
         Message,
@@ -5969,13 +6076,78 @@ impl
         cosmic::iced::Renderer,
     > for PageScrollbar
 {
-    type State = ();
+    type State = PageScrollbarState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &cosmic::iced::Event,
+        bounds: cosmic::iced::core::Rectangle,
+        cursor: cosmic::iced::core::mouse::Cursor,
+    ) -> Option<cosmic::iced::widget::canvas::Action<Message>> {
+        use cosmic::iced::core::mouse;
+        use cosmic::iced::widget::canvas::Action;
+        if bounds.width < 1.0 || bounds.height < 1.0 || self.zoom <= 0.0 {
+            return None;
+        }
+        match event {
+            cosmic::iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let pos = cursor.position()?;
+                let (x, y) = (pos.x - bounds.x, pos.y - bounds.y);
+                let (axis, along) = self.hit(bounds, x, y)?;
+                let (track, viewport, max_scroll, scroll) = self.axis(axis, bounds);
+                match scrollbar::press(track, viewport, max_scroll, scroll, along)? {
+                    scrollbar::Press::Drag { grab } => {
+                        state.drag = Some((axis, grab));
+                        Some(Action::capture())
+                    }
+                    scrollbar::Press::PageJump { scroll: jumped } => {
+                        // Anchor a drag at the thumb's new
+                        // position so holding and moving keeps
+                        // scrolling from there.
+                        let grab = scrollbar::thumb(track, viewport, max_scroll, jumped)
+                            .map(|(offset, _)| (along - offset).max(0.0))
+                            .unwrap_or(0.0);
+                        state.drag = Some((axis, grab));
+                        Some(
+                            Action::publish(Message::PageScrollbarSet {
+                                axis,
+                                scroll: jumped,
+                            })
+                            .and_capture(),
+                        )
+                    }
+                }
+            }
+            cosmic::iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let (axis, grab) = state.drag?;
+                let along = match axis {
+                    scrollbar::Axis::Vertical => position.y - bounds.y,
+                    scrollbar::Axis::Horizontal => position.x - bounds.x,
+                };
+                let (track, viewport, max_scroll, _) = self.axis(axis, bounds);
+                let scroll = scrollbar::drag_scroll(track, viewport, max_scroll, grab, along)?;
+                Some(
+                    Action::publish(Message::PageScrollbarSet { axis, scroll })
+                        .and_capture(),
+                )
+            }
+            cosmic::iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if state.drag.take().is_some() {
+                    Some(Action::capture())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
 
     fn draw(
         &self,
         _state: &Self::State,
         renderer: &cosmic::iced::Renderer,
-        _theme: &cosmic::Theme,
+        theme: &cosmic::Theme,
         bounds: cosmic::iced::core::Rectangle,
         _cursor: cosmic::iced::core::mouse::Cursor,
     ) -> Vec<cosmic::iced::widget::canvas::Geometry> {
@@ -5984,10 +6156,16 @@ impl
         if bounds.width < 1.0 || bounds.height < 1.0 || self.zoom <= 0.0 {
             return Vec::new();
         }
-        const BAR: f32 = 8.0;
-        const INSET: f32 = 2.0;
-        let track_color = Color::from_rgba8(0x2e, 0x2e, 0x2e, 0.45);
-        let thumb_color = address_glow::GLOW_BLUE;
+        let style = page_scrollbar_style(theme);
+        let rail_color = Color::from_rgba(style.rail[0], style.rail[1], style.rail[2], style.rail[3]);
+        let thumb_color = Color::from_rgba(
+            style.scroller[0],
+            style.scroller[1],
+            style.scroller[2],
+            style.scroller[3],
+        );
+        let bar = scrollbar::BAR_WIDTH;
+        let radius = style.radius.min(bar / 2.0);
         let mut frame = Frame::new(renderer, Size::new(bounds.width, bounds.height));
         let mut drew = false;
         if let Some((offset, len)) = scrollbar_thumb(
@@ -5997,17 +6175,18 @@ impl
             self.scroll.1,
         ) {
             frame.fill(
-                &Path::rectangle(
-                    Point::new(bounds.width - BAR - INSET, 0.0),
-                    Size::new(BAR, bounds.height),
+                &Path::rounded_rectangle(
+                    Point::new(bounds.width - bar, 0.0),
+                    Size::new(bar, bounds.height),
+                    radius.into(),
                 ),
-                Fill::from(track_color),
+                Fill::from(rail_color),
             );
             frame.fill(
                 &Path::rounded_rectangle(
-                    Point::new(bounds.width - BAR - INSET, offset),
-                    Size::new(BAR, len),
-                    (BAR / 2.0).into(),
+                    Point::new(bounds.width - bar, offset),
+                    Size::new(bar, len),
+                    radius.into(),
                 ),
                 Fill::from(thumb_color),
             );
@@ -6020,17 +6199,18 @@ impl
             self.scroll.0,
         ) {
             frame.fill(
-                &Path::rectangle(
-                    Point::new(0.0, bounds.height - BAR - INSET),
-                    Size::new(bounds.width, BAR),
+                &Path::rounded_rectangle(
+                    Point::new(0.0, bounds.height - bar),
+                    Size::new(bounds.width, bar),
+                    radius.into(),
                 ),
-                Fill::from(track_color),
+                Fill::from(rail_color),
             );
             frame.fill(
                 &Path::rounded_rectangle(
-                    Point::new(offset, bounds.height - BAR - INSET),
-                    Size::new(len, BAR),
-                    (BAR / 2.0).into(),
+                    Point::new(offset, bounds.height - bar),
+                    Size::new(len, bar),
+                    radius.into(),
                 ),
                 Fill::from(thumb_color),
             );
@@ -6041,6 +6221,26 @@ impl
         } else {
             Vec::new()
         }
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: cosmic::iced::core::Rectangle,
+        cursor: cosmic::iced::core::mouse::Cursor,
+    ) -> cosmic::iced::core::mouse::Interaction {
+        use cosmic::iced::core::mouse::Interaction;
+        if state.drag.is_some() {
+            return Interaction::Grabbing;
+        }
+        if let Some(pos) = cursor.position()
+            && self
+                .hit(bounds, pos.x - bounds.x, pos.y - bounds.y)
+                .is_some()
+        {
+            return Interaction::Pointer;
+        }
+        Interaction::default()
     }
 }
 
@@ -8363,29 +8563,29 @@ impl Application for PlutoBrowser {
                     tab.renderer_tx = Some(tx);
                     tab.pending_url.take()
                 };
-                self.send_command_to(
-                    tab_id,
-                    BrowserToRenderer::Resize {
-                        width: viewport.0,
-                        height: viewport.1,
-                    },
-                );
+                // Record 161: the ready sync goes through the
+                // embed view (window visibility stays a raw
+                // shell send — it is not per-view state).
+                if let Some(mut view) = self.tab_view(tab_id) {
+                    view.resize(viewport.0, viewport.1);
+                }
                 self.send_command_to(tab_id, BrowserToRenderer::SetVisible { visible });
-                self.send_command_to(tab_id, BrowserToRenderer::SetFocused { focused: visible });
+                if let Some(mut view) = self.tab_view(tab_id) {
+                    view.set_focused(visible);
+                }
                 // Record 151: sync per-tab visibility — a
                 // (re)started worker defaults to visible, so a
                 // background tab's worker would otherwise flood
                 // submits nobody draws (the stuck-epoch flood).
                 let tab_visible = self.tab_index(tab_id) == Some(self.active_tab);
-                self.send_command_to(
-                    tab_id,
-                    BrowserToRenderer::SetTabVisible { visible: tab_visible },
-                );
+                self.set_tab_visible(tab_id, tab_visible);
                 // M6 Phase 3 (Rec 12): a (re)started worker gets
                 // the current OS theme, so its first layout
                 // evaluates `prefers-color-scheme` correctly.
                 let dark = self.dark_theme;
-                self.send_command_to(tab_id, BrowserToRenderer::SetTheme { dark });
+                if let Some(mut view) = self.tab_view(tab_id) {
+                    view.set_dark_theme(dark);
+                }
                 // Record 141 (M10 Rec 7): a (re)started worker
                 // gets the tab's zoom — this covers fresh tabs,
                 // crash restarts, and unfreeze respawns (the
@@ -8435,16 +8635,15 @@ impl Application for PlutoBrowser {
                     } else {
                         false
                     };
-                    self.send_command_to(
-                        tab_id,
-                        BrowserToRenderer::CommitNavigation {
-                            url,
-                            state_json: None,
-                            traversal: false,
-                            scroll: (0.0, 0.0),
-                            no_referrer,
-                        },
-                    );
+                    if let Some(mut view) = self.tab_view(tab_id) {
+                        view.navigate_with(
+                            &url,
+                            NavigateOptions {
+                                no_referrer,
+                                ..NavigateOptions::default()
+                            },
+                        );
+                    }
                 }
             }
             Message::WindowFocused(visible) => {
@@ -8566,7 +8765,7 @@ impl Application for PlutoBrowser {
                         self.start_address_glow_fade(tab_index);
                         let tab = &mut self.tabs[tab_index];
                         tab.active_url = url.clone();
-                        tab.url_input = url.clone();
+                        tab.url_input = address_display(&url).to_string(); // Record 161: about:blank shows empty.
                         // Google hunt 2026-11-28: this commit
                         // belongs to `epoch`. Only clobber the
                         // title with the URL when no title for
@@ -9541,7 +9740,7 @@ impl Application for PlutoBrowser {
                             });
                             tab.history_index = tab.history.len() - 1;
                             tab.active_url = url.clone();
-                            tab.url_input = url.clone();
+                            tab.url_input = address_display(&url).to_string(); // Record 161: about:blank shows empty.
                             let persist = if is_active {
                                 Some(history_records(&tab.history))
                             } else {
@@ -9580,7 +9779,7 @@ impl Application for PlutoBrowser {
                                 tab.history_index = tab.history.len() - 1;
                             }
                             tab.active_url = url.clone();
-                            tab.url_input = url.clone();
+                            tab.url_input = address_display(&url).to_string(); // Record 161: about:blank shows empty.
                             let persist = if is_active {
                                 Some(history_records(&tab.history))
                             } else {
@@ -9944,10 +10143,25 @@ impl Application for PlutoBrowser {
                 // not keep a stale viewport for when it is selected.
                 self.active_mut().compositor.note_expected_list();
                 for tab in &mut self.tabs {
-                    if let Some(tx) = &tab.renderer_tx {
-                        let _ = tx.send(BrowserToRenderer::Resize { width, height });
-                    }
+                    // Record 161: resize through the embed view.
+                    RendererView::new(&mut tab.renderer_tx).resize(width, height);
                 }
+            }
+            Message::PageScrollbarSet { axis, scroll } => {
+                // Record 161: scrollbar drag / track jump. The
+                // shell owns the visible offset — move the
+                // compositor (it clamps) — and mirror it into
+                // the worker through the embed view so fixed /
+                // sticky layout and `window.scrollY` agree.
+                let tab = self.active_mut();
+                let (x, y) = tab.compositor.scroll();
+                let (x, y) = match axis {
+                    scrollbar::Axis::Vertical => (x, scroll),
+                    scrollbar::Axis::Horizontal => (scroll, y),
+                };
+                tab.compositor.set_scroll(x, y);
+                let (x, y) = tab.compositor.scroll();
+                RendererView::new(&mut tab.renderer_tx).set_scroll(x, y);
             }
             Message::Scrolled {
                 x,
@@ -9988,7 +10202,7 @@ impl Application for PlutoBrowser {
                 // Record 141 (M10 Rec 7): widget -> page coords
                 // divides by the tab's zoom (see `page_coords`).
                 let (px, py) = self.page_coords(x, y);
-                self.send_command(BrowserToRenderer::InputEvent(InputEvent::Wheel {
+                self.view_input(InputEvent::Wheel {
                     x: px,
                     y: py,
                     dx,
@@ -9997,7 +10211,7 @@ impl Application for PlutoBrowser {
                     phase,
                     modifiers: self.modifiers,
                     timestamp_ms: timestamp_ms(),
-                }));
+                });
             }
             Message::PointerMoved { x, y } => {
                 // Widget coords -> page coords; the worker hit-tests
@@ -10006,7 +10220,7 @@ impl Application for PlutoBrowser {
                 // (a move presses nothing); `buttons` is the mask
                 // of buttons currently held (for dragging).
                 let (px, py) = self.page_coords(x, y);
-                self.send_command(BrowserToRenderer::InputEvent(InputEvent::Pointer {
+                self.view_input(InputEvent::Pointer {
                     kind: pluto_ipc::PointerKind::Move,
                     x: px,
                     y: py,
@@ -10015,7 +10229,7 @@ impl Application for PlutoBrowser {
                     modifiers: self.modifiers,
                     timestamp_ms: timestamp_ms(),
                     pointer_id: 0,
-                }));
+                });
             }
             Message::PointerDown { x, y, button } => {
                 // Stage 18 (M9 stage 3): pick mode intercepts
@@ -10043,7 +10257,7 @@ impl Application for PlutoBrowser {
                 // event's own `buttons` mask includes it.
                 self.buttons_held |= 1 << button;
                 let (px, py) = self.page_coords(x, y);
-                self.send_command(BrowserToRenderer::InputEvent(InputEvent::Pointer {
+                self.view_input(InputEvent::Pointer {
                     kind: pluto_ipc::PointerKind::Down,
                     x: px,
                     y: py,
@@ -10052,14 +10266,14 @@ impl Application for PlutoBrowser {
                     modifiers: self.modifiers,
                     timestamp_ms: timestamp_ms(),
                     pointer_id: 0,
-                }));
+                });
             }
             Message::PointerUp { x, y, button } => {
                 // Clear the released button before forwarding, so
                 // the event's own `buttons` mask excludes it.
                 self.buttons_held &= !(1 << button);
                 let (px, py) = self.page_coords(x, y);
-                self.send_command(BrowserToRenderer::InputEvent(InputEvent::Pointer {
+                self.view_input(InputEvent::Pointer {
                     kind: pluto_ipc::PointerKind::Up,
                     x: px,
                     y: py,
@@ -10068,7 +10282,7 @@ impl Application for PlutoBrowser {
                     modifiers: self.modifiers,
                     timestamp_ms: timestamp_ms(),
                     pointer_id: 0,
-                }));
+                });
             }
             Message::KeyEvent {
                 key,
@@ -10227,14 +10441,14 @@ impl Application for PlutoBrowser {
                         _ => {}
                     }
                 }
-                self.send_command(BrowserToRenderer::InputEvent(InputEvent::Key {
+                self.view_input(InputEvent::Key {
                     key,
                     code,
                     pressed,
                     repeat,
                     modifiers,
                     timestamp_ms: timestamp_ms(),
-                }));
+                });
             }
             Message::Back => {
                 let index = self.active().history_index;
@@ -11540,11 +11754,13 @@ impl Application for PlutoBrowser {
             }
         } else {
             // Record 158: the page scrollbar rides over the
-            // viewport's edges (a canvas stack layer — it
-            // captures no input, so wheel/clicks still reach
-            // the page). It draws only when the compositor
-            // says the page can scroll; before the first list
-            // the maximum is unbounded and no bar shows.
+            // viewport's edges (a canvas stack layer). Record
+            // 161: it captures presses on the bar itself
+            // (thumb drag, track page-jump); everything else
+            // still reaches the page. It draws only when the
+            // compositor says the page can scroll; before the
+            // first list the maximum is unbounded and no bar
+            // shows.
             cosmic::iced::widget::stack(vec![
                 cosmic::iced::widget::Shader::new(WebViewport {
                 clear_color: [1.0, 1.0, 1.0, 1.0],
@@ -16984,7 +17200,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.28"));
+        assert!(response.output.contains("pluto 0.10.29"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17248,7 +17464,9 @@ mod tests {
         assert_eq!(app.tabs.len(), 2);
         let tab = app.active();
         assert_eq!(tab.active_url, "about:blank");
-        assert_eq!(tab.url_input, "about:blank");
+        // Record 161: the address bar shows empty for a fresh
+        // tab, ready to type — internal URL stays about:blank.
+        assert_eq!(tab.url_input, "");
         assert_eq!(tab.favicon_id, None);
         assert!(app.default_favicon.is_some());
         let _ = std::fs::remove_dir_all(&dir);
@@ -17379,12 +17597,12 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.28"));
-        // The IPC protocol version (Record 141 bumped it 27 ->
-        // 28: the page-zoom handshake — `BrowserToRenderer`
-        // gains `SetZoom`, appended last so existing postcard
-        // discriminants never move).
-        assert!(version.output.contains("28"));
+        assert!(version.output.contains("0.10.29"));
+        // The IPC protocol version (Record 161 bumped it 28 ->
+        // 29: `BrowserToRenderer` gains `SetViewportScroll`
+        // for scrollbar drags, appended last so existing
+        // postcard discriminants never move).
+        assert!(version.output.contains("29"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17421,7 +17639,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.28"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.29"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

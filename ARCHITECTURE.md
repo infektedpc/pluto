@@ -2354,6 +2354,52 @@ privacy controls, and extensibility.
   parent, and a custom element inside a shadow tree defined
   after insertion may upgrade on the tab sweep rather than
   synchronously inside `define()`).
+  And the embed split (Record 161: Joel — split the GUI from
+  Pluto, be able to embed. New crate `pluto-embed`, no
+  libcosmic/iced dependency, is the host-facing boundary:
+  `EmbedView` (navigate with `NavigateOptions`, resize,
+  pointer/wheel/key input, set scroll, visibility, focus,
+  dark theme, shutdown — all fire-and-forget), `EmbedEvent`
+  (frame ready, navigation committed, load progress/failure,
+  title, favicon, resource ready, viewport scroll ask,
+  window-open ask, crashed; translated from worker IPC by
+  `EmbedEvent::from_renderer`, shell-only traffic —
+  downloads, DevTools, broker asks — translates to `None`),
+  `Frame` (display list + resource table + epoch) and
+  `EmbedRenderer` (draws a frame into a host-provided wgpu
+  texture view; never more than 2 bind groups), the
+  `Compositor` holder (moved here from the shell; tabs and
+  hosts hold one each), `scrollbar` geometry/drag/style, and
+  `address_display`. The shell is one consumer: each tab's
+  page view is driven through `embed_host::RendererView`
+  (navigation, ready-sync resize/focus/theme, per-tab
+  visibility, input forwarding, scrollbar scroll), and
+  `headless::HeadlessTab` implements `EmbedView` with an
+  `next_embed_event` stream — the non-shell host proof
+  navigates a local page and renders its red background
+  through only this surface. What remains shell-side,
+  stated plainly: spawning the engine. The renderer worker
+  (in-process or sandboxed child), the network broker, and
+  the profile still live in `pluto-browser`, so a host app
+  links `pluto-browser` for the `HeadlessTab` factory while
+  writing its view code against `pluto-embed`; extracting
+  the worker itself is a later record. Two named small
+  fixes ride along: a new tab's address bar is empty
+  (`about:blank` internal, never displayed — Joel's order),
+  and the Record 158 page scrollbar is draggable (thumb
+  drag, track click page-jumps one viewport and anchors a
+  drag) and restyled to match libcosmic's scrollable —
+  10 px rail flush to the edge, rail background the theme's
+  `small_widget` at 0.7 alpha, scroller palette `neutral_6`
+  (dark) / `neutral_5` (light) at 0.7, `radius_s` corners,
+  hover/dragged identical to active because libcosmic's
+  are. Dragging moves the shell compositor and mirrors into
+  the worker via the new `SetViewportScroll` command (IPC
+  protocol 28 -> 29, appended last) so fixed/sticky layout
+  and `window.scrollY` agree; the worker clamps and never
+  echoes. The viewport is a custom wgpu canvas, so iced's
+  `scrollable` widget itself still cannot wrap it — this is
+  Pluto's overlay, styled to match).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

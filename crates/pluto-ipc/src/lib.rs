@@ -156,8 +156,11 @@ pub mod transport;
 /// `FindClear` / `FindResults`, appended last so existing
 /// postcard discriminants never move). 27 -> 28 (Record 141:
 /// `BrowserToRenderer` gains `SetZoom`, appended last so
-/// existing postcard discriminants never move).
-pub const PROTOCOL_VERSION: u32 = 28;
+/// existing postcard discriminants never move). 28 -> 29
+/// (Record 161: `BrowserToRenderer` gains `SetViewportScroll`,
+/// appended last so existing postcard discriminants never
+/// move).
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -495,6 +498,16 @@ pub enum BrowserToRenderer {
     /// active again. Appended at the end so existing variants
     /// keep their postcard discriminants.
     SetTabVisible { visible: bool },
+    /// The host set the viewport scroll directly (record 161,
+    /// scrollbar drag / track page-jump): CSS px, absolute.
+    /// The host owns the visible offset (its compositor); this
+    /// keeps the worker's mirror — fixed/sticky layout,
+    /// `window.scrollY`, scroll events — in agreement. The
+    /// worker clamps to the page maximum and does NOT echo a
+    /// `ScrollViewport` back (the host already moved).
+    /// Appended at the end so existing variants keep their
+    /// postcard discriminants.
+    SetViewportScroll { x: f32, y: f32 },
 }
 
 /// Messages from the renderer worker to the browser (shell).
@@ -1865,8 +1878,10 @@ mod tests {
         // discriminants never move), and 27 -> 28 (Record 141,
         // M10 Rec 7: `BrowserToRenderer` gains `SetZoom`,
         // appended last so existing postcard discriminants never
-        // move).
-        assert_eq!(PROTOCOL_VERSION, 28);
+        // move), and 28 -> 29 (Record 161: `BrowserToRenderer`
+        // gains `SetViewportScroll`, appended last so existing
+        // postcard discriminants never move).
+        assert_eq!(PROTOCOL_VERSION, 29);
     }
 
     #[test]
@@ -1879,6 +1894,15 @@ mod tests {
         };
         let bytes = encode_message(&zoom);
         assert_eq!(decode_message::<BrowserToRenderer>(&bytes), Ok(zoom));
+    }
+
+    #[test]
+    fn record161_set_viewport_scroll_round_trips() {
+        // Record 161: the host-set viewport scroll (scrollbar
+        // drag) survives the versioned envelope.
+        let scroll = BrowserToRenderer::SetViewportScroll { x: 12.5, y: 640.0 };
+        let bytes = encode_message(&scroll);
+        assert_eq!(decode_message::<BrowserToRenderer>(&bytes), Ok(scroll));
     }
 
     #[test]

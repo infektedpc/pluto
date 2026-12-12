@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use cosmic::iced::futures::channel::mpsc;
 use cosmic::iced::futures::StreamExt;
+use pluto_embed::{EmbedEvent, EmbedView, InputEvent, NavigateOptions};
 use pluto_ipc::{command_channel, BrowserToRenderer, CommandSender, RendererToBrowser};
 use tokio::task::JoinHandle;
 
@@ -159,6 +160,20 @@ impl HeadlessTab {
         }
     }
 
+    /// The next event on the embed surface (record 161):
+    /// worker messages translated by
+    /// [`EmbedEvent::from_renderer`], shell-only traffic
+    /// skipped. `None` when the worker is gone. This is what
+    /// a non-shell host polls.
+    pub async fn next_embed_event(&mut self) -> Option<EmbedEvent> {
+        loop {
+            let event = self.next_event().await?;
+            if let Some(embed) = EmbedEvent::from_renderer(event) {
+                return Some(embed);
+            }
+        }
+    }
+
     /// Evaluate JS in the page realm (DevTools privileges: exactly
     /// like a script the page itself ran). Returns the formatted
     /// value — a string result comes back as the string itself —
@@ -210,6 +225,64 @@ impl HeadlessTab {
     pub async fn shutdown(self) {
         let _ = self.cmd_tx.send(BrowserToRenderer::Shutdown);
         let _ = tokio::time::timeout(Duration::from_secs(10), self.handle).await;
+    }
+}
+
+/// Record 161 (embed split): the headless tab IS an embed
+/// view — a non-shell host drives it through exactly the
+/// `pluto-embed` surface the shell uses for its tabs. (The
+/// inherent `navigate`/`shutdown` above stay for the WPT
+/// runner; the trait's are the host-facing ones.)
+impl EmbedView for HeadlessTab {
+    fn navigate_with(&mut self, url: &str, options: NavigateOptions) {
+        let _ = self.cmd_tx.send(BrowserToRenderer::CommitNavigation {
+            url: url.to_string(),
+            state_json: options.state_json,
+            traversal: options.traversal,
+            scroll: options.scroll,
+            no_referrer: options.no_referrer,
+        });
+    }
+
+    fn resize(&mut self, width: f32, height: f32) {
+        let _ = self
+            .cmd_tx
+            .send(BrowserToRenderer::Resize { width, height });
+    }
+
+    fn input(&mut self, event: InputEvent) {
+        let _ = self.cmd_tx.send(BrowserToRenderer::InputEvent(event));
+    }
+
+    fn set_scroll(&mut self, x: f32, y: f32) {
+        let _ = self
+            .cmd_tx
+            .send(BrowserToRenderer::SetViewportScroll { x, y });
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        // A headless view is its host's only view: per-tab
+        // and window visibility move together.
+        let _ = self
+            .cmd_tx
+            .send(BrowserToRenderer::SetTabVisible { visible });
+        let _ = self
+            .cmd_tx
+            .send(BrowserToRenderer::SetVisible { visible });
+    }
+
+    fn set_focused(&mut self, focused: bool) {
+        let _ = self
+            .cmd_tx
+            .send(BrowserToRenderer::SetFocused { focused });
+    }
+
+    fn set_dark_theme(&mut self, dark: bool) {
+        let _ = self.cmd_tx.send(BrowserToRenderer::SetTheme { dark });
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(BrowserToRenderer::Shutdown);
     }
 }
 
@@ -298,5 +371,165 @@ mod tests {
             Some("hi")
         );
         tab.shutdown().await;
+    }
+
+    /// Record 161 (embed split): a non-shell host drives the
+    /// engine through ONLY the `pluto-embed` surface —
+    /// `EmbedView` to navigate/resize, `EmbedEvent` for
+    /// title/commit/frame, `EmbedRenderer` to draw the frame
+    /// into a texture the host provides — and the pixels are
+    /// the page's, not blank. Needs a wgpu adapter;
+    /// `PLUTO_REQUIRE_GPU=1` makes a missing adapter a
+    /// failure, not a skip (record 117 rule).
+    #[tokio::test]
+    async fn record161_embed_host_navigates_and_renders() {
+        use pluto_embed::EmbedRenderer;
+        let page = "<!doctype html><title>embed</title>\
+            <body style=\"margin:0;background:#ff0000\">\
+            <p style=\"color:#ffffff\">hello embed</p></body>";
+        let url = serve_once(page).await;
+        let mut view = HeadlessTab::spawn();
+        EmbedView::resize(&mut view, 800.0, 600.0);
+        EmbedView::navigate(&mut view, &url);
+        // Poll the embed surface until the commit, the title,
+        // and a non-empty frame have all arrived.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (mut committed, mut titled, mut frame) = (false, false, None);
+        while !(committed && titled && frame.is_some()) {
+            let event = tokio::time::timeout_at(deadline, view.next_embed_event())
+                .await
+                .expect("embed events arrive before the deadline")
+                .expect("worker alive");
+            match event {
+                EmbedEvent::NavigationCommitted { url: got, .. } => {
+                    assert_eq!(got, url);
+                    committed = true;
+                }
+                EmbedEvent::TitleChanged { title } => {
+                    assert_eq!(title, "embed");
+                    titled = true;
+                }
+                EmbedEvent::FrameReady(f) if !f.display.0.is_empty() => {
+                    frame = Some(f);
+                }
+                _ => {}
+            }
+        }
+        let frame = frame.expect("a frame arrived");
+        // Draw it into a host texture and read the pixels back.
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+            })
+            .await;
+        let adapter = match adapter {
+            Ok(adapter) => adapter,
+            Err(err) => {
+                assert!(
+                    std::env::var_os("PLUTO_REQUIRE_GPU").is_none(),
+                    "PLUTO_REQUIRE_GPU set but no adapter: {err:?}"
+                );
+                view.shutdown().await;
+                return;
+            }
+        };
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("pluto record161 embed host"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            })
+            .await
+            .expect("device");
+        const W: u32 = 256;
+        const H: u32 = 192;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pluto record161 embed target"),
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pluto record161 embed readback"),
+            size: (W * H * 4) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut renderer = EmbedRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pluto record161 embed encoder"),
+        });
+        renderer.render(
+            &device,
+            &queue,
+            &mut encoder,
+            &target,
+            &frame,
+            (800.0, 600.0),
+            (0.0, 0.0),
+            (0, 0, W, H),
+            W as f32 / 800.0,
+        );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(W * 4),
+                    rows_per_image: Some(H),
+                },
+            },
+            wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("device poll");
+        rx.await.expect("readback callback").expect("map readback");
+        let rgba = staging.slice(..).get_mapped_range().to_vec();
+        staging.unmap();
+        // Bottom-centre is page background: the page's red,
+        // not blank/white/black.
+        let center = (((H - 8) * W + W / 2) * 4) as usize;
+        assert_eq!(
+            &rgba[center..center + 4],
+            &[255, 0, 0, 255],
+            "embedded frame renders the page's red background"
+        );
+        view.shutdown().await;
     }
 }

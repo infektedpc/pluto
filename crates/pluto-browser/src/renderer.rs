@@ -3741,6 +3741,21 @@ async fn handle_single_command(
             // display lists until active again.
             state.tab_visible = visible;
         }
+        BrowserToRenderer::SetViewportScroll { x, y } => {
+            // Record 161 (scrollbar drag): the host moved the
+            // visible offset itself; mirror it here (clamped
+            // to the page maximum, like a JS-staged viewport
+            // scroll) so fixed/sticky layout, `window.scrollY`
+            // and scroll events agree. No `ScrollViewport`
+            // echo — the host already moved, an echo would
+            // scroll it twice.
+            let (max_x, max_y) = page_max_scroll(state).await;
+            let clamped = (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+            if clamped != state.viewport_scroll {
+                state.viewport_scroll = clamped;
+                let _ = apply_viewport_scroll(state, events).await;
+            }
+        }
         BrowserToRenderer::SetFocused { focused } => {
             // Stage 8 Rec 9: the shell forwards window focus
             // alongside visibility. The shell also filters keys
