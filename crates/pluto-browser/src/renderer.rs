@@ -9085,10 +9085,11 @@ fn hover_chain(state: &TabState, target: NodeId) -> Vec<NodeId> {
     let mut chain = vec![target];
     if let Some(doc) = state.document.as_ref() {
         let dom = doc.dom();
-        let mut cur = dom.get(target).and_then(|n| n.parent);
+        // Record 160: hover/active cross shadow boundaries.
+        let mut cur = dom.composed_parent(target);
         while let Some(parent) = cur {
             chain.push(parent);
-            cur = dom.get(parent).and_then(|n| n.parent);
+            cur = dom.composed_parent(parent);
         }
     }
     chain

@@ -1732,6 +1732,32 @@ impl TabJs {
             // round, so an observer loop that keeps mutating
             // starves loudly instead of forever). A throwing
             // callback is recorded, never fatal.
+            // Slotchange delivery (record 160): queued by the
+            // Dom when a slot's assigned nodes change; delivered
+            // at the microtask checkpoint like mutation records.
+            let slotchanges: Vec<crate::host::DomKey> = self
+                .bindings
+                .borrow()
+                .host
+                .as_ref()
+                .map(|h| h.borrow_mut().take_pending_slotchanges())
+                .unwrap_or_default();
+            if !slotchanges.is_empty() {
+                drained += 1;
+                let bindings = Rc::clone(&self.bindings);
+                for slot in slotchanges {
+                    let bindings = Rc::clone(&bindings);
+                    let result = self.realm.with_ctx(|ctx| {
+                        crate::bindings::events::dispatch_slotchange(
+                            &ctx, &bindings, slot,
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                    if let Err(e) = result {
+                        self.state.borrow_mut().script_errors.push(e);
+                    }
+                }
+            }
             let had_pending = self
                 .bindings
                 .borrow()

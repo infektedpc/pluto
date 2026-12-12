@@ -1422,7 +1422,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.27`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.28`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1433,7 +1433,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.27");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.28");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -1732,8 +1732,8 @@ fn record156_create_direct_clone_inner_html_and_sweep() {
 
 /// Record 156: name validation, duplicate definition, the
 /// honest `extends` refusal, `whenDefined` rejection for an
-/// invalid name, and the registry's own shape. Shadow DOM is
-/// absent, not faked: `attachShadow` does not exist.
+/// invalid name, and the registry's own shape. (`attachShadow`
+/// exists since record 160.)
 #[test]
 fn record156_define_validation_and_registry_shape() {
     let mut tab = test_tab();
@@ -1768,7 +1768,153 @@ fn record156_define_validation_and_registry_shape() {
          leading:SyntaxError,good:ok,dupname:NotSupportedError,\
          dupctor:NotSupportedError,extends:NotSupportedError,\
          notctor:TypeError,get:undefined,registry:true,\
-         newregistry:TypeError,attachShadow:undefined,whenDefined:SyntaxError"
+         newregistry:TypeError,attachShadow:function,whenDefined:SyntaxError"
+    );
+}
+
+/// Record 160 (Shadow DOM first slice): attachShadow open/closed,
+/// error cases, constructor attach (the common pattern), query
+/// encapsulation, slots (named/default/fallback/assignedNodes),
+/// slotchange, and event retargeting.
+#[test]
+fn record160_attach_shadow_open_closed_and_errors() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__log = []; \
+         const attempt = (label, fn) => { \
+           try { fn(); __log.push(label + ':ok'); } \
+           catch (e) { __log.push(label + ':' + e.name); } }; \
+         const host = document.createElement('div'); \
+         document.body.appendChild(host); \
+         globalThis.__host = host; \
+         attempt('badmode', () => host.attachShadow({ mode: 'ajar' })); \
+         attempt('nomode', () => host.attachShadow({})); \
+         attempt('noopts', () => host.attachShadow()); \
+         globalThis.__root = host.attachShadow({ mode: 'open' }); \
+         attempt('double', () => host.attachShadow({ mode: 'open' })); \
+         const input = document.createElement('input'); \
+         attempt('badhost', () => input.attachShadow({ mode: 'open' })); \
+         __log.push('open:' + (host.shadowRoot === __root)); \
+         __log.push('instanceof:' + (__root instanceof ShadowRoot) + '/' + \
+           (__root instanceof DocumentFragment)); \
+         __log.push('host:' + (__root.host === host) + ' mode:' + __root.mode); \
+         __root.innerHTML = '<span id=\"in\" class=\"secret\">inside</span>'; \
+         __log.push('shadowqs:' + __root.querySelector('.secret').textContent); \
+         __log.push('shadowbyid:' + __root.getElementById('in').textContent); \
+         __log.push('docqs:' + String(document.querySelector('.secret'))); \
+         __log.push('hostqs:' + String(host.querySelector('.secret'))); \
+         __log.push('docbyid:' + String(document.getElementById('in'))); \
+         __log.push('innerhtml:' + __root.innerHTML); \
+         const closedHost = document.createElement('div'); \
+         document.body.appendChild(closedHost); \
+         const closed = closedHost.attachShadow({ mode: 'closed' }); \
+         closed.innerHTML = '<b>hidden</b>'; \
+         __log.push('closed:' + String(closedHost.shadowRoot) + '/' + \
+           closed.querySelector('b').textContent + '/' + closed.mode); \
+         const clone = host.cloneNode(true); \
+         __log.push('clone:' + String(clone.shadowRoot));",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__log.join(',')"),
+        "badmode:TypeError,nomode:TypeError,noopts:TypeError,\
+         double:NotSupportedError,badhost:NotSupportedError,\
+         open:true,instanceof:true/true,host:true mode:open,\
+         shadowqs:inside,shadowbyid:inside,docqs:null,hostqs:null,\
+         docbyid:null,innerhtml:<span id=\"in\" class=\"secret\">inside</span>,\
+         closed:null/hidden/closed,clone:null"
+    );
+}
+
+#[test]
+fn record160_custom_element_constructor_slots_and_slotchange() {
+    const DOC160: &str = r#"<!doctype html><html><body><x-card id="card"><span slot="title">Title</span><p>Body text</p></x-card><x-card id="empty"></x-card></body></html>"#;
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html(DOC160)));
+    run(
+        &mut tab,
+        "globalThis.__log = []; \
+         class XInner extends HTMLElement { \
+           connectedCallback() { __log.push('inner-connected'); } \
+           disconnectedCallback() { __log.push('inner-disconnected'); } } \
+         customElements.define('x-inner', XInner); \
+         class XCard extends HTMLElement { \
+           constructor() { super(); \
+             const root = this.attachShadow({ mode: 'open' }); \
+             root.innerHTML = '<h2><slot name=\"title\">No title</slot></h2>' + \
+               '<div><slot>fallback</slot></div><x-inner></x-inner>'; \
+             root.querySelectorAll('slot').forEach((s) => { \
+               s.addEventListener('slotchange', () => { \
+                 __log.push('slotchange:' + s.getRootNode().host.id + ':' + (s.name || 'default') + ':' + \
+                   s.assignedNodes().length); }); }); \
+           } \
+           connectedCallback() { __log.push('card-connected'); } } \
+         customElements.define('x-card', XCard); \
+         globalThis.__card = document.getElementById('card');",
+    );
+    // Constructor attach worked during upgrade; the internal
+    // custom element connected with the host; slotchange fired
+    // at the checkpoint for both slots of both cards (the empty
+    // card's slots report 0 assigned — fallback shows).
+    let log = read_str(&mut tab, "__log.join(',')");
+    assert!(log.contains("card-connected"), "{log}");
+    assert!(log.contains("inner-connected"), "{log}");
+    assert!(log.contains("slotchange:card:title:1"), "{log}");
+    assert!(log.contains("slotchange:card:default:1"), "{log}");
+    assert!(log.contains("slotchange:empty:title:0"), "{log}");
+    assert!(read_bool(
+        &mut tab,
+        "__card.shadowRoot.querySelector('slot[name=title]') \
+           .assignedElements()[0].textContent === 'Title'"
+    ));
+    assert!(read_bool(
+        &mut tab,
+        "__card.querySelector('p').assignedSlot === \
+           __card.shadowRoot.querySelector('slot:not([name])')"
+    ));
+    assert!(read_bool(
+        &mut tab,
+        "(() => { const inner = __card.shadowRoot.querySelector('x-inner'); \
+           return inner.isConnected && \
+             inner.getRootNode() === __card.shadowRoot && \
+             inner.getRootNode({ composed: true }) === document && \
+             inner.ownerDocument === document && \
+             __card.contains(inner) === false; })()"
+    ));
+    // Removing the host disconnects the shadow-internal element.
+    run(&mut tab, "__card.remove();");
+    assert!(read_str(&mut tab, "__log.join(',')").contains("inner-disconnected"));
+}
+
+#[test]
+fn record160_event_retargeting_and_composed() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__log = []; \
+         const host = document.createElement('div'); \
+         host.id = 'evt-host'; \
+         document.body.appendChild(host); \
+         const root = host.attachShadow({ mode: 'open' }); \
+         root.innerHTML = '<button id=\"b\">go</button>'; \
+         const btn = root.querySelector('button'); \
+         btn.addEventListener('ping', (e) => \
+           __log.push('btn:' + e.target.id + ':' + e.currentTarget.id)); \
+         root.addEventListener('ping', (e) => \
+           __log.push('root:' + e.target.id)); \
+         host.addEventListener('ping', (e) => \
+           __log.push('host:' + e.target.id + ':' + \
+             e.composedPath().map((n) => n.id || n.nodeName || 'window').join('>'))); \
+         document.addEventListener('ping', (e) => \
+           __log.push('doc:' + e.target.id)); \
+         btn.dispatchEvent(new Event('ping', { bubbles: true, composed: true })); \
+         __log.push('--'); \
+         btn.dispatchEvent(new Event('ping', { bubbles: true, composed: false }));",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__log.join(',')"),
+        "btn:b:b,root:b,host:evt-host:b>#document-fragment>evt-host>BODY>HTML>#document>window,\
+         doc:evt-host,--,btn:b:b,root:b"
     );
 }
 
@@ -5587,13 +5733,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.27` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.28` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.27");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.28");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5602,7 +5748,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.27");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.28");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,

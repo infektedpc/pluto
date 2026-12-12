@@ -206,6 +206,7 @@ fn host_err(e: crate::host::DomHostError) -> String {
         }
         DomHostError::NotFound => "the node was not found".to_string(),
         DomHostError::InvalidState => "the document is in an invalid state".to_string(),
+        DomHostError::NotSupported => "the operation is not supported".to_string(),
     }
 }
 

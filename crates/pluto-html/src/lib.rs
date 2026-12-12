@@ -349,6 +349,29 @@ pub enum SeedKey {
     Tag(String),
 }
 
+/// Shadow-root mode (record 160).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowMode {
+    Open,
+    Closed,
+}
+
+impl ShadowMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShadowMode::Open => "open",
+            ShadowMode::Closed => "closed",
+        }
+    }
+}
+
+/// Why [`Dom::attach_shadow`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachShadowError {
+    AlreadyAttached,
+    InvalidHost,
+}
+
 /// The arena-allocated DOM tree for one document.
 #[derive(Debug, Clone, Default)]
 pub struct Dom {
@@ -383,6 +406,21 @@ pub struct Dom {
     /// never reach them: template contents are inert by
     /// construction.
     template_contents: HashMap<NodeId, NodeId>,
+    /// Shadow roots (record 160): host element → shadow-root
+    /// fragment, and the reverse map with the mode. Like template
+    /// contents, a shadow root is a detached `DocumentFragment`
+    /// in the same arena (parent `None`), so document walks,
+    /// query indexes, and `childNodes` never leak into it; the
+    /// composed-tree helpers below are the only paths across.
+    shadow_roots: HashMap<NodeId, NodeId>,
+    shadow_hosts: HashMap<NodeId, (NodeId, ShadowMode)>,
+    /// Hosts in attach order (deterministic iteration for style
+    /// scopes and slotchange delivery).
+    shadow_order: Vec<NodeId>,
+    /// Last assigned-node list per `<slot>`; a change queues a
+    /// `slotchange` event for the JS checkpoint.
+    slot_signatures: HashMap<NodeId, Vec<NodeId>>,
+    pending_slotchanges: Vec<NodeId>,
     /// Round 2 (record 87) lookup indexes: connected elements
     /// only (a detached node — `createElement` not yet appended,
     /// a removed subtree, template contents — is never indexed,
@@ -525,6 +563,291 @@ impl Dom {
     /// cloned template gets a cloned fragment).
     pub fn set_template_content(&mut self, template: NodeId, contents: NodeId) {
         self.template_contents.insert(template, contents);
+    }
+
+    // --- Shadow DOM (record 160) ---
+
+    /// Attach a shadow root to `host`. Valid hosts per HTML:
+    /// autonomous custom-element names (hyphenated) and the listed
+    /// built-in elements. The root is a detached fragment; the
+    /// host's light children stay where they are.
+    pub fn attach_shadow(
+        &mut self,
+        host: NodeId,
+        mode: ShadowMode,
+    ) -> Result<NodeId, AttachShadowError> {
+        if self.shadow_roots.contains_key(&host) {
+            return Err(AttachShadowError::AlreadyAttached);
+        }
+        let Some(tag) = self.tag(host) else {
+            return Err(AttachShadowError::InvalidHost);
+        };
+        let valid = tag.contains('-')
+            || matches!(
+                tag,
+                "article"
+                    | "aside"
+                    | "blockquote"
+                    | "body"
+                    | "div"
+                    | "footer"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "header"
+                    | "main"
+                    | "nav"
+                    | "p"
+                    | "section"
+                    | "span"
+            );
+        if !valid || self.namespace(host).is_some_and(|ns| !ns.is_empty()) {
+            return Err(AttachShadowError::InvalidHost);
+        }
+        let root = self.create_document_fragment();
+        self.shadow_roots.insert(host, root);
+        self.shadow_hosts.insert(root, (host, mode));
+        self.shadow_order.push(host);
+        self.revision += 1;
+        self.mark_dirty(host);
+        self.refresh_slotchanges();
+        Ok(root)
+    }
+
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        self.shadow_roots.get(&host).copied()
+    }
+
+    pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
+        self.shadow_hosts.get(&root).map(|(h, _)| *h)
+    }
+
+    pub fn shadow_mode(&self, root: NodeId) -> Option<ShadowMode> {
+        self.shadow_hosts.get(&root).map(|(_, m)| *m)
+    }
+
+    pub fn is_shadow_root(&self, id: NodeId) -> bool {
+        self.shadow_hosts.contains_key(&id)
+    }
+
+    pub fn has_shadow_roots(&self) -> bool {
+        !self.shadow_roots.is_empty()
+    }
+
+    /// `(host, root, mode)` for every shadow root, attach order.
+    pub fn shadow_roots(&self) -> Vec<(NodeId, NodeId, ShadowMode)> {
+        self.shadow_order
+            .iter()
+            .filter_map(|&host| {
+                let root = *self.shadow_roots.get(&host)?;
+                let mode = self.shadow_hosts.get(&root)?.1;
+                Some((host, root, mode))
+            })
+            .collect()
+    }
+
+    /// The root of `id`'s own tree (document, shadow root, or a
+    /// detached fragment/element) — parent pointers only.
+    pub fn tree_root(&self, id: NodeId) -> NodeId {
+        let mut cur = id;
+        while let Some(parent) = self.get(cur).and_then(|n| n.parent) {
+            cur = parent;
+        }
+        cur
+    }
+
+    /// The shadow root containing `id`, if its tree is a shadow
+    /// tree.
+    pub fn containing_shadow_root(&self, id: NodeId) -> Option<NodeId> {
+        let root = self.tree_root(id);
+        self.is_shadow_root(root).then_some(root)
+    }
+
+    /// Nodes assigned to `<slot>` `slot` (empty when `slot` is not
+    /// a slot in a shadow tree, or when an earlier slot with the
+    /// same name took the assignment). Light-DOM element/text
+    /// children of the host whose `slot` attribute matches the
+    /// slot's `name` (absent/empty name = the default slot).
+    pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
+        if self.tag(slot) != Some("slot") {
+            return Vec::new();
+        }
+        let Some(root) = self.containing_shadow_root(slot) else {
+            return Vec::new();
+        };
+        let Some(host) = self.shadow_host(root) else {
+            return Vec::new();
+        };
+        let name = self.attr(slot, "name").unwrap_or("");
+        // First slot in tree order with this name wins.
+        let mut stack: Vec<NodeId> = self.children(root).to_vec();
+        stack.reverse();
+        let mut first: Option<NodeId> = None;
+        while let Some(n) = stack.pop() {
+            if self.tag(n) == Some("slot") && self.attr(n, "name").unwrap_or("") == name {
+                first = Some(n);
+                break;
+            }
+            let mut kids = self.children(n).to_vec();
+            kids.reverse();
+            stack.extend(kids);
+        }
+        if first != Some(slot) {
+            return Vec::new();
+        }
+        self.children(host)
+            .iter()
+            .copied()
+            .filter(|&child| {
+                let is_text = self.text(child).is_some();
+                let is_element = self.tag(child).is_some();
+                if !is_text && !is_element {
+                    return false;
+                }
+                let wanted = if is_element {
+                    self.attr(child, "slot").unwrap_or("")
+                } else {
+                    ""
+                };
+                wanted == name
+            })
+            .collect()
+    }
+
+    /// `assignedNodes({flatten})`: assigned nodes, or fallback
+    /// children when none; with `flatten`, slot elements in the
+    /// result are replaced by their own flattened assigned nodes.
+    pub fn assigned_nodes_flattened(&self, slot: NodeId, flatten: bool) -> Vec<NodeId> {
+        let assigned = self.assigned_nodes(slot);
+        if !flatten {
+            return assigned;
+        }
+        let base = if assigned.is_empty() {
+            self.children(slot).to_vec()
+        } else {
+            assigned
+        };
+        let mut out = Vec::new();
+        for node in base {
+            if self.tag(node) == Some("slot")
+                && self.containing_shadow_root(node).is_some()
+            {
+                out.extend(self.assigned_nodes_flattened(node, true));
+            } else {
+                out.push(node);
+            }
+        }
+        out
+    }
+
+    /// The slot `node` is assigned to, if its parent is a shadow
+    /// host and a matching slot exists.
+    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        let parent = self.get(node).and_then(|n| n.parent)?;
+        let root = self.shadow_root(parent)?;
+        let mut stack: Vec<NodeId> = self.children(root).to_vec();
+        stack.reverse();
+        while let Some(n) = stack.pop() {
+            if self.tag(n) == Some("slot")
+                && self.assigned_nodes(n).contains(&node)
+            {
+                return Some(n);
+            }
+            let mut kids = self.children(n).to_vec();
+            kids.reverse();
+            stack.extend(kids);
+        }
+        None
+    }
+
+    /// Children in the flattened (composed) tree: a host's shadow
+    /// children, a slot's assigned (or fallback) nodes, otherwise
+    /// the light children. Layout and event paths use this;
+    /// `childNodes`/`children` keep using [`Dom::children`].
+    pub fn composed_children(&self, id: NodeId) -> Vec<NodeId> {
+        if let Some(root) = self.shadow_root(id) {
+            return self.children(root).to_vec();
+        }
+        if self.tag(id) == Some("slot") && self.containing_shadow_root(id).is_some() {
+            let assigned = self.assigned_nodes(id);
+            return if assigned.is_empty() {
+                self.children(id).to_vec()
+            } else {
+                assigned
+            };
+        }
+        self.children(id).to_vec()
+    }
+
+    /// Parent in the flattened tree: an assigned node's slot, a
+    /// shadow root's host, otherwise the light parent.
+    pub fn composed_parent(&self, id: NodeId) -> Option<NodeId> {
+        if let Some(host) = self.shadow_host(id) {
+            return Some(host);
+        }
+        if let Some(slot) = self.assigned_slot(id) {
+            return Some(slot);
+        }
+        self.get(id).and_then(|n| n.parent)
+    }
+
+    /// True when `id` is connected through shadow boundaries to
+    /// the document root.
+    pub fn is_composed_connected(&self, id: NodeId) -> bool {
+        let mut cur = Some(id);
+        while let Some(n) = cur {
+            if Some(n) == self.root {
+                return true;
+            }
+            cur = self.composed_parent(n);
+        }
+        false
+    }
+
+    /// Recompute every slot's assignment; queue `slotchange` for
+    /// slots whose assigned list changed. Runs on mutations while
+    /// shadow roots exist (O(shadow + light children) — a first
+    /// slice; pages without shadow roots pay one emptiness check).
+    fn refresh_slotchanges(&mut self) {
+        if self.shadow_roots.is_empty() {
+            return;
+        }
+        let mut slots: Vec<NodeId> = Vec::new();
+        for (_, root, _) in self.shadow_roots() {
+            let mut stack: Vec<NodeId> = self.children(root).to_vec();
+            stack.reverse();
+            while let Some(n) = stack.pop() {
+                if self.tag(n) == Some("slot") {
+                    slots.push(n);
+                }
+                let mut kids = self.children(n).to_vec();
+                kids.reverse();
+                stack.extend(kids);
+            }
+        }
+        self.slot_signatures.retain(|slot, _| slots.contains(slot));
+        for slot in slots {
+            let assigned = self.assigned_nodes(slot);
+            let changed = self
+                .slot_signatures
+                .get(&slot)
+                .is_none_or(|old| *old != assigned);
+            if changed {
+                self.slot_signatures.insert(slot, assigned);
+                if !self.pending_slotchanges.contains(&slot) {
+                    self.pending_slotchanges.push(slot);
+                }
+            }
+        }
+    }
+
+    /// Drain queued `slotchange` targets (JS checkpoint delivery).
+    pub fn take_pending_slotchanges(&mut self) -> Vec<NodeId> {
+        self.refresh_slotchanges();
+        std::mem::take(&mut self.pending_slotchanges)
     }
 
     /// The `Doctype` child of the document root, if the document had
@@ -701,13 +1024,15 @@ impl Dom {
         }
         self.dirty.style.insert(id);
         self.dirty.layout.insert(id);
-        let mut cur = self.arena.get(id).and_then(|n| n.parent);
+        // Record 160: dirty summary bits cross shadow boundaries
+        // (a shadow-internal change dirties the host's subtree).
+        let mut cur = self.composed_parent(id);
         while let Some(parent) = cur {
             if let Some(n) = self.arena.get_mut(parent) {
                 n.dirty.style_subtree = true;
                 n.dirty.layout_subtree = true;
             }
-            cur = self.arena.get(parent).and_then(|n| n.parent);
+            cur = self.composed_parent(parent);
         }
     }
 
@@ -1260,14 +1585,15 @@ impl Dom {
         }
         self.dirty.style.insert(node);
         self.dirty.layout.insert(node);
-        let mut cur = self.arena.get(node).and_then(|n| n.parent);
+        let mut cur = self.composed_parent(node);
         while let Some(id) = cur {
             if let Some(n) = self.arena.get_mut(id) {
                 n.dirty.style_subtree = true;
                 n.dirty.layout_subtree = true;
             }
-            cur = self.arena.get(id).and_then(|n| n.parent);
+            cur = self.composed_parent(id);
         }
+        self.refresh_slotchanges();
     }
 
     // --- public mutators (the same path the parser and JS both use) ---

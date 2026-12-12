@@ -61,8 +61,7 @@
 //!
 //! # Explicitly NOT built (absent, not faked)
 //!
-//! Shadow DOM (`attachShadow` does not exist), `<template>`
-//! content semantics beyond what already exists,
+//! `<template>` content semantics beyond what already exists,
 //! form-associated custom elements, customized built-in
 //! elements (`define(..., { extends })` throws
 //! `NotSupportedError`), and `ElementInternals`.
@@ -72,7 +71,7 @@ use std::rc::Rc;
 
 use rquickjs::{Ctx, Function, Value};
 
-use crate::bindings::dom::{ancestor_chain, host_of, wrap_node};
+use crate::bindings::dom::{composed_chain, host_of, wrap_node};
 use crate::bindings::{BindingState, registry};
 use crate::host::DomKey;
 use crate::realm::TabRealm;
@@ -91,7 +90,7 @@ pub(crate) fn key_is_connected(bindings: &Rc<RefCell<BindingState>>, key: DomKey
     let Ok(host) = host_of(bindings) else {
         return false;
     };
-    let root = ancestor_chain(&host, key).into_iter().last().unwrap_or(key);
+    let root = composed_chain(&host, key).into_iter().last().unwrap_or(key);
     host.borrow().node_type(root) == Some(9)
 }
 
@@ -133,6 +132,28 @@ fn hook_arg<'js>(
     wrap_node(ctx, bindings, key).ok().map(Value::from)
 }
 
+/// Shadow roots in `key`'s light subtree (record 160), including
+/// `key`'s own and nested ones. The JS shim's walk sees light
+/// children only (and cannot see closed roots at all), so the
+/// Rust hooks expand into shadow trees explicitly — custom
+/// elements inside a shadow tree upgrade and connect/disconnect
+/// with their host.
+fn shadow_roots_in(bindings: &Rc<RefCell<BindingState>>, key: DomKey) -> Vec<DomKey> {
+    let Ok(host) = host_of(bindings) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    let mut stack = vec![key];
+    while let Some(node) = stack.pop() {
+        if let Some(root) = host.borrow().shadow_root(node) {
+            roots.push(root);
+            stack.extend(host.borrow().children(root));
+        }
+        stack.extend(host.borrow().children(node));
+    }
+    roots
+}
+
 /// `document.createElement` / `createElementNS` (HTML
 /// namespace) created `key`: upgrade it now (constructor runs;
 /// detached, so no `connectedCallback` yet).
@@ -169,8 +190,18 @@ pub(crate) fn ce_subtree<'js>(
             ctx,
             bindings,
             "ceSubtree",
-            vec![el, crate::bindings::js(ctx, was_connected)],
+            vec![el.clone(), crate::bindings::js(ctx, was_connected)],
         );
+    }
+    for root in shadow_roots_in(bindings, key) {
+        if let Some(el) = hook_arg(ctx, bindings, root) {
+            call_hook(
+                ctx,
+                bindings,
+                "ceSubtree",
+                vec![el, crate::bindings::js(ctx, was_connected)],
+            );
+        }
     }
 }
 
@@ -187,6 +218,11 @@ pub(crate) fn ce_removed<'js>(
     }
     if let Some(el) = hook_arg(ctx, bindings, key) {
         call_hook(ctx, bindings, "ceRemoved", vec![el]);
+    }
+    for root in shadow_roots_in(bindings, key) {
+        if let Some(el) = hook_arg(ctx, bindings, root) {
+            call_hook(ctx, bindings, "ceRemoved", vec![el]);
+        }
     }
 }
 
@@ -233,6 +269,23 @@ pub fn ce_sweep_realm(realm: &mut TabRealm, bindings: &Rc<RefCell<BindingState>>
     let bindings = Rc::clone(bindings);
     realm.with_ctx(|ctx| {
         call_hook(&ctx, &bindings, "ceSweep", vec![]);
+        // Record 160: parser-inserted custom elements inside
+        // shadow trees (the shim's document walk cannot see
+        // them, closed roots especially).
+        if let Ok(host) = host_of(&bindings)
+            && let Some(doc) = host.borrow().document_node()
+        {
+            for root in shadow_roots_in(&bindings, doc) {
+                if let Some(el) = hook_arg(&ctx, &bindings, root) {
+                    call_hook(
+                        &ctx,
+                        &bindings,
+                        "ceSubtree",
+                        vec![el, crate::bindings::js(&ctx, false)],
+                    );
+                }
+            }
+        }
     });
 }
 

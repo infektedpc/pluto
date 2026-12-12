@@ -1022,7 +1022,7 @@ tab's network log, site flips per-site blocking for the host
 or the active tab's site), `js` (page-privilege,
 reuses the `DevToolsEval` path with the dead-tab guard —
 the result lands in the Console tab, as for the REPL),
-`version` (`pluto 0.10.27 (IPC protocol 28)`). The socket
+`version` (`pluto 0.10.28 (IPC protocol 28)`). The socket
 side is a std thread + tokio mpsc (no oneshot — `Message`
 must be `Clone`); each envelope carries its own
 `std::sync::mpsc::Sender<CliResponse>` back. `js` echoes
@@ -2300,6 +2300,60 @@ privacy controls, and extensibility.
   navigation. A background tab captures when next shown;
   a tab that never painted keeps the honest "Thumbnail
   not captured" placeholder).
+  And Shadow DOM, first slice (Record 160: Joel ordered the
+  missing platform APIs worked; Shadow DOM first because it
+  follows Record 156's Web Components. `Element.attachShadow`
+  returns a `ShadowRoot` (DocumentFragment subclass) for open
+  and closed modes, with `host`/`mode`/`innerHTML`,
+  `appendChild`, `querySelector(All)`, and `getElementById`
+  scoped to the shadow tree; `element.shadowRoot` is non-null
+  only for open. A second attach, or an invalid host element,
+  throws `NotSupportedError`; a missing/invalid mode throws
+  `TypeError`; custom elements attach in their constructor
+  during upgrade. The shadow root is a detached fragment in
+  the same DOM arena with host/root side maps, so document and
+  host queries, `innerHTML`, and `textContent` stay light-DOM
+  only and shadow internals do not leak into document indexes.
+  Rendering builds the composed tree: shadow content paints in
+  place of light children, default and named `<slot>`s project
+  assigned light children (first slot of a name wins), fallback
+  content shows when nothing is assigned, unassigned light
+  children do not render, and `slotchange` fires (bubbling,
+  non-composed) when assignments change. `HTMLSlotElement`
+  exposes `name`, `assignedNodes`, and `assignedElements`;
+  nodes expose `assignedSlot`. Style encapsulation is scoped
+  per tree: page styles do not reach shadow internals, shadow
+  `<style>` rules do not leak out, inherited properties and
+  custom properties cross from the host, and `:host` /
+  `:host(<compound>)` style the host from inside (outer author
+  and inline normal declarations win over normal `:host`;
+  `:host !important` beats outer normal; outer `!important`
+  still wins). Events propagate over the flattened tree:
+  composed events cross the shadow boundary, non-composed
+  events stop at the shadow root, listeners outside see the
+  host as `target`, nested shadow listeners see the inner host,
+  and `composedPath()` is available during dispatch;
+  `document.activeElement` and `elementFromPoint` retarget to
+  the host, while `ShadowRoot.activeElement` /
+  `elementFromPoint` stay inside that tree. Custom elements
+  inside shadow trees upgrade and connect/disconnect with the
+  host. Explicitly not built, absent rather than faked:
+  declarative shadow DOM (`<template shadowrootmode>`),
+  form-associated custom elements, `ElementInternals`,
+  `::slotted()`, `::part`, `:host-context()`,
+  `adoptedStyleSheets`, and manual slot assignment
+  (`slotAssignment: "manual"` throws `NotSupportedError`,
+  `slot.assign()` is absent); `delegatesFocus` is accepted and
+  ignored. Stated limits: shadow `<link rel=stylesheet>` is
+  not fetched (only shadow `<style>` text applies), shadow
+  image/background resource discovery may be incomplete,
+  incremental layout forces a full rebuild when shadow roots
+  exist and anything is dirty, closed-shadow internals are
+  exposed through `composedPath()` during dispatch, assigned
+  text inheritance is approximated through the slot/style
+  parent, and a custom element inside a shadow tree defined
+  after insertion may upgrade on the tab sweep rather than
+  synchronously inside `define()`).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

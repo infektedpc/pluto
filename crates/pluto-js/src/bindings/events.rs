@@ -856,6 +856,7 @@ pub fn dispatch_to_target<'js>(
 ) -> rquickjs::Result<bool> {
     let bubbles: bool = event_obj.get("bubbles").unwrap_or(false);
     let cancelable: bool = event_obj.get("cancelable").unwrap_or(false);
+    let composed: bool = event_obj.get("composed").unwrap_or(false);
     event_obj.set("target", target_object(ctx, state, target)?)?;
     event_obj.set("srcElement", target_object(ctx, state, target)?)?;
     event_obj.set("__pluto_dispatching", true)?;
@@ -882,7 +883,7 @@ pub fn dispatch_to_target<'js>(
     } else {
         None
     };
-    let path = propagation_path(ctx, state, target);
+    let path = propagation_path(ctx, state, target, composed);
     // `composedPath()` (record 129): the path, target-first, for
     // the duration of the dispatch; cleared to `[]` below so a
     // post-click handler sees an empty path.
@@ -934,6 +935,11 @@ pub fn dispatch_to_target<'js>(
             "currentTarget",
             target_object(ctx, state, node)?,
         )?;
+        // Record 160: retarget — a listener outside the target's
+        // shadow tree sees the host as `target`.
+        let seen = retargeted_target(state, target, node);
+        event_obj.set("target", target_object(ctx, state, seen)?)?;
+        event_obj.set("srcElement", target_object(ctx, state, seen)?)?;
         let capture_only = !at_target;
         invoke_listeners(ctx, state, node, event_obj, ty, capture_only, at_target)?;
         if event_obj
@@ -959,6 +965,9 @@ pub fn dispatch_to_target<'js>(
             }
             event_obj.set("eventPhase", 3)?;
             event_obj.set("currentTarget", target_object(ctx, state, node)?)?;
+            let seen = retargeted_target(state, target, node);
+            event_obj.set("target", target_object(ctx, state, seen)?)?;
+            event_obj.set("srcElement", target_object(ctx, state, seen)?)?;
             invoke_listeners(ctx, state, node, event_obj, ty, false, false)?;
             if event_obj
                 .get::<_, bool>("__pluto_stop_immediate")
@@ -972,6 +981,9 @@ pub fn dispatch_to_target<'js>(
         }
     }
     event_obj.set("currentTarget", rquickjs::Null)?;
+    let seen = retargeted_target(state, target, WINDOW_TARGET_ID);
+    event_obj.set("target", target_object(ctx, state, seen)?)?;
+    event_obj.set("srcElement", target_object(ctx, state, seen)?)?;
     event_obj.set("eventPhase", 0)?;
     event_obj.set("__pluto_dispatching", false)?;
     event_obj.set("__pluto_in_passive", false)?;
@@ -999,7 +1011,7 @@ pub fn dispatch_to_target<'js>(
         } else {
             for ev_ty in ["input", "change"] {
                 let event: Object = ctx.eval(format!(
-                    "new Event('{ev_ty}', {{ bubbles: true, cancelable: false }})"
+                    "new Event('{ev_ty}', {{ bubbles: true, cancelable: false, composed: true }})"
                 ))?;
                 let _ = dispatch_to_target(ctx, state, pre.target_id, &event, ev_ty);
             }
@@ -1272,6 +1284,7 @@ fn propagation_path(
     ctx: &Ctx<'_>,
     state: &Rc<RefCell<BindingState>>,
     target: u64,
+    composed: bool,
 ) -> Vec<u64> {
     if target == WINDOW_TARGET_ID {
         return vec![WINDOW_TARGET_ID];
@@ -1279,50 +1292,134 @@ fn propagation_path(
     if let Ok(Some(_)) = standalone_target(ctx, target) {
         return vec![target];
     }
-    let mut chain: Vec<u64> = vec![target];
-    if target != WINDOW_TARGET_ID {
-        let key = state.borrow().wrapper_keys.get(&target).copied();
-        if let Some(key) = key {
-            let host = state.borrow().host.clone();
-            if let Some(host) = host {
-                let mut cur = host.borrow().parent(key);
-                // Guard against a corrupt parent chain looping.
-                let mut guard = 0;
-                while let Some(parent) = cur {
-                    guard += 1;
-                    if guard > 10_000 {
-                        break;
-                    }
-                    // The lookup borrow must end before minting: a
-                    // borrow in an `if let` scrutinee lives for the
-                    // whole statement, so minting in the else branch
-                    // would panic on the still-held borrow.
-                    let existing = state.borrow().wrapper_ids.get(&parent).copied();
-                    if let Some(id) = existing {
-                        chain.push(id);
-                    } else {
-                        // Ancestor has no wrapper yet — give it one so
-                        // listeners registered on it can run. The id
-                        // is minted here (wrapping validates the key).
-                        let id = mint_wrapper_id(state);
-                        state.borrow_mut().wrapper_keys.insert(id, parent);
-                        state.borrow_mut().wrapper_ids.insert(parent, id);
-                        chain.push(id);
-                    }
-                    cur = host.borrow().parent(parent);
+    // Record 160: walk the flattened tree (assigned node -> slot
+    // -> shadow ancestors -> shadow root -> host -> ...). A
+    // non-composed event stops at the first shadow root it would
+    // cross; a composed event continues to the document/window.
+    let mut chain_keys: Vec<DomKey> = Vec::new();
+    let mut reaches_document = false;
+    let mut saw_shadow = false;
+    if let Some(key) = state.borrow().wrapper_keys.get(&target).copied() {
+        let host = state.borrow().host.clone();
+        if let Some(host) = host {
+            let mut cur = Some(key);
+            let mut guard = 0;
+            while let Some(node) = cur {
+                guard += 1;
+                if guard > 10_000 {
+                    break;
                 }
+                if host.borrow().is_shadow_root(node) {
+                    saw_shadow = true;
+                }
+                chain_keys.push(node);
+                if host.borrow().node_type(node) == Some(9) {
+                    reaches_document = true;
+                    break;
+                }
+                if !composed && host.borrow().is_shadow_root(node) {
+                    break;
+                }
+                cur = crate::bindings::dom::composed_parent(&host, node);
             }
         }
     }
-    // Chain is target → … → root; reverse to root → target, then put
-    // the window first.
+    if chain_keys.is_empty() {
+        return vec![WINDOW_TARGET_ID, target];
+    }
+    let mut chain: Vec<u64> = Vec::with_capacity(chain_keys.len());
+    for key in chain_keys {
+        let existing = state.borrow().wrapper_ids.get(&key).copied();
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let id = mint_wrapper_id(state);
+                state.borrow_mut().wrapper_keys.insert(id, key);
+                state.borrow_mut().wrapper_ids.insert(key, id);
+                id
+            }
+        };
+        chain.push(id);
+    }
     chain.reverse();
-    let mut path = vec![WINDOW_TARGET_ID];
-    path.extend(chain);
-    // The document node is the root's wrapper; the window sits above
-    // it. If the target IS the document, path is [window, document].
-    let _ = ctx;
-    path
+    if reaches_document {
+        let mut path = vec![WINDOW_TARGET_ID];
+        path.extend(chain);
+        path
+    } else if saw_shadow {
+        // Detached shadow tree (or a non-composed event stopped
+        // at its root): no window above it.
+        chain
+    } else {
+        // Plain detached element: keep the historical
+        // window-first path.
+        let mut path = vec![WINDOW_TARGET_ID];
+        path.extend(chain);
+        path
+    }
+}
+
+/// Record 160: the `target` a listener on `current` sees for an
+/// event dispatched to `target`: climb out of shadow trees until
+/// the target's tree is the listener's tree. A window/document
+/// listener sees the outermost host; a listener inside the same
+/// shadow tree sees the real target.
+fn retargeted_target(
+    state: &Rc<RefCell<BindingState>>,
+    target: u64,
+    current: u64,
+) -> u64 {
+    let Some(target_key) = state.borrow().wrapper_keys.get(&target).copied() else {
+        return target;
+    };
+    let Some(host) = state.borrow().host.clone() else {
+        return target;
+    };
+    let tree_root = |mut key: DomKey| -> DomKey {
+        let mut guard = 0;
+        while let Some(parent) = host.borrow().parent(key) {
+            guard += 1;
+            if guard > 10_000 {
+                break;
+            }
+            key = parent;
+        }
+        key
+    };
+    let current_root = if current == WINDOW_TARGET_ID {
+        None
+    } else {
+        state
+            .borrow()
+            .wrapper_keys
+            .get(&current)
+            .copied()
+            .map(tree_root)
+    };
+    let mut seen_key = target_key;
+    loop {
+        let root = tree_root(seen_key);
+        if Some(root) == current_root {
+            break;
+        }
+        match host.borrow().shadow_host(root) {
+            Some(h) => seen_key = h,
+            None => break,
+        }
+    }
+    if seen_key == target_key {
+        return target;
+    }
+    let existing = state.borrow().wrapper_ids.get(&seen_key).copied();
+    match existing {
+        Some(id) => id,
+        None => {
+            let id = mint_wrapper_id(state);
+            state.borrow_mut().wrapper_keys.insert(id, seen_key);
+            state.borrow_mut().wrapper_ids.insert(seen_key, id);
+            id
+        }
+    }
 }
 
 /// Mint a fresh wrapper id (and record nothing yet — the caller fills
@@ -1485,6 +1582,63 @@ fn invoke_listeners<'js>(
 /// Dispatch an external event (a shell click, a key press) to a node:
 /// builds an `Event` of `ty` and runs the dispatch walk. Called from
 /// a `UserInteraction`-source Host task via `TabJs::dispatch_event`.
+/// Whether a native event of this type crosses shadow
+/// boundaries (record 160). User-input and activation events are
+/// composed; load/error/media and `slotchange` are not.
+fn external_composed(ty: &str) -> bool {
+    !matches!(
+        ty,
+        "load"
+            | "error"
+            | "abort"
+            | "slotchange"
+            | "canplay"
+            | "canplaythrough"
+            | "durationchange"
+            | "emptied"
+            | "ended"
+            | "loadeddata"
+            | "loadedmetadata"
+            | "loadstart"
+            | "pause"
+            | "play"
+            | "playing"
+            | "progress"
+            | "ratechange"
+            | "seeked"
+            | "seeking"
+            | "stalled"
+            | "suspend"
+            | "timeupdate"
+            | "volumechange"
+            | "waiting"
+    )
+}
+
+/// Dispatch a `slotchange` event to a `<slot>` (record 160):
+/// bubbles, not cancelable, not composed.
+pub fn dispatch_slotchange<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<BindingState>>,
+    target: DomKey,
+) -> rquickjs::Result<()> {
+    let existing = state.borrow().wrapper_ids.get(&target).copied();
+    let id = match existing {
+        Some(id) => id,
+        None => {
+            let id = mint_wrapper_id(state);
+            state.borrow_mut().wrapper_keys.insert(id, target);
+            state.borrow_mut().wrapper_ids.insert(target, id);
+            id
+        }
+    };
+    let event: Object = ctx.eval::<Object, _>(
+        "new Event('slotchange', { bubbles: true, cancelable: false, composed: false })",
+    )?;
+    dispatch_to_target(ctx, state, id, &event, "slotchange")?;
+    Ok(())
+}
+
 pub fn dispatch_external<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<BindingState>>,
@@ -1506,7 +1660,7 @@ pub fn dispatch_external<'js>(
         }
     };
     let event: Object = ctx.eval::<Object, _>(format!(
-        "new Event({ty:?}, {{ bubbles: {bubbles}, cancelable: true }})"
+        "new Event({ty:?}, {{ bubbles: {bubbles}, cancelable: true, composed: {} }})", external_composed(ty)
     ))?;
     dispatch_to_target(ctx, state, id, &event, ty)?;
     Ok(())
@@ -1589,7 +1743,7 @@ pub fn dispatch_external_bool<'js>(
         }
     };
     let event: Object = ctx.eval::<Object, _>(format!(
-        "new Event({ty:?}, {{ bubbles: {bubbles}, cancelable: true }})"
+        "new Event({ty:?}, {{ bubbles: {bubbles}, cancelable: true, composed: {} }})", external_composed(ty)
     ))?;
     dispatch_to_target(ctx, state, id, &event, ty)
 }
@@ -1616,14 +1770,14 @@ pub fn dispatch_typed_external_bool<'js>(
     };
     let event: Object = match kind {
         TypedEventKind::Keyboard { key, code } => ctx.eval::<Object, _>(format!(
-            "new KeyboardEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: true, key: {key:?}, code: {code:?} }})"
+            "new KeyboardEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: true, composed: true, key: {key:?}, code: {code:?} }})"
         ))?,
         TypedEventKind::Mouse {
             client_x,
             client_y,
             button,
         } => ctx.eval::<Object, _>(format!(
-            "new MouseEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: true, clientX: {client_x}, clientY: {client_y}, button: {button} }})"
+            "new MouseEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: true, composed: true, clientX: {client_x}, clientY: {client_y}, button: {button} }})"
         ))?,
         TypedEventKind::Input { data } => {
             let data_js = match data {
@@ -1631,7 +1785,7 @@ pub fn dispatch_typed_external_bool<'js>(
                 None => "null".to_string(),
             };
             ctx.eval::<Object, _>(format!(
-                "new InputEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: false, data: {data_js} }})"
+                "new InputEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: false, composed: true, data: {data_js} }})"
             ))?
         }
     };
@@ -1981,14 +2135,14 @@ pub fn dispatch_typed_external<'js>(
     };
     let event: Object = match kind {
         TypedEventKind::Keyboard { key, code } => ctx.eval::<Object, _>(format!(
-            "new KeyboardEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: true, key: {key:?}, code: {code:?} }})"
+            "new KeyboardEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: true, composed: true, key: {key:?}, code: {code:?} }})"
         ))?,
         TypedEventKind::Mouse {
             client_x,
             client_y,
             button,
         } => ctx.eval::<Object, _>(format!(
-            "new MouseEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: true, clientX: {client_x}, clientY: {client_y}, button: {button} }})"
+            "new MouseEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: true, composed: true, clientX: {client_x}, clientY: {client_y}, button: {button} }})"
         ))?,
         TypedEventKind::Input { data } => {
             let data_js = match data {
@@ -1996,7 +2150,7 @@ pub fn dispatch_typed_external<'js>(
                 None => "null".to_string(),
             };
             ctx.eval::<Object, _>(format!(
-                "new InputEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: false, data: {data_js} }})"
+                "new InputEvent({ty:?}, {{ bubbles: {bubbles}, cancelable: false, composed: true, data: {data_js} }})"
             ))?
         }
     };

@@ -210,6 +210,10 @@ pub enum DomHostError {
     /// The document is in a state that forbids the call (e.g.
     /// `document.write` after the document was closed with no parser).
     InvalidState,
+    /// The operation is not supported for this node (record 160:
+    /// `attachShadow` on an invalid host or a host that already
+    /// has a shadow root).
+    NotSupported,
 }
 
 // --- M6 Phase 3 (Rec 11): Web Animations API surface ---
@@ -480,6 +484,50 @@ pub trait DomHost {
     /// template with contents, or the key is stale. Defaults to
     /// `None`; the production host and the test host override it.
     fn template_content(&self, _key: DomKey) -> Option<DomKey> {
+        None
+    }
+
+    // --- Record 160: Shadow DOM ---
+
+    /// Attach a shadow root (`mode` is `"open"` / `"closed"`,
+    /// validated by the binding). `Err(NotSupported)` for an
+    /// invalid host or a second attach.
+    fn attach_shadow(
+        &mut self,
+        _key: DomKey,
+        _mode: &str,
+    ) -> Result<DomKey, DomHostError> {
+        Err(DomHostError::NotSupported)
+    }
+
+    /// The shadow root attached to `key`, any mode (the binding
+    /// hides closed roots from `element.shadowRoot`).
+    fn shadow_root(&self, _key: DomKey) -> Option<DomKey> {
+        None
+    }
+
+    /// The host of shadow root `key`.
+    fn shadow_host(&self, _key: DomKey) -> Option<DomKey> {
+        None
+    }
+
+    /// `"open"` / `"closed"` for shadow root `key`.
+    fn shadow_mode(&self, _key: DomKey) -> Option<String> {
+        None
+    }
+
+    fn is_shadow_root(&self, _key: DomKey) -> bool {
+        false
+    }
+
+    /// Nodes assigned to `<slot>` `key` (flatten = assigned or
+    /// fallback, slots expanded).
+    fn assigned_nodes(&self, _key: DomKey, _flatten: bool) -> Vec<DomKey> {
+        Vec::new()
+    }
+
+    /// The slot `key` is assigned to, if any.
+    fn assigned_slot(&self, _key: DomKey) -> Option<DomKey> {
         None
     }
 
@@ -1283,6 +1331,11 @@ pub trait DomHost {
     /// first-record order. Drained by the loop's microtask
     /// checkpoint before delivery.
     fn take_pending_mutation_observers(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    /// Record 160: `<slot>` keys with a queued `slotchange`.
+    fn take_pending_slotchanges(&mut self) -> Vec<DomKey> {
         Vec::new()
     }
 

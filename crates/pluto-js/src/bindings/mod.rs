@@ -905,6 +905,9 @@ pub fn throw_host_error(ctx: &Ctx<'_>, err: crate::host::DomHostError) -> rquick
         DomHostError::InvalidState => {
             throw_dom(ctx, "InvalidStateError", "the document is in an invalid state")
         }
+        DomHostError::NotSupported => {
+            throw_dom(ctx, "NotSupportedError", "the operation is not supported")
+        }
     }
 }
 

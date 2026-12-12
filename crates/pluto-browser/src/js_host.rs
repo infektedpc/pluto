@@ -1310,6 +1310,51 @@ impl DomHost for BrowserDomHost {
         self.dom.lock().unwrap().template_content(key)
     }
 
+    fn attach_shadow(
+        &mut self,
+        key: DomKey,
+        mode: &str,
+    ) -> Result<DomKey, DomHostError> {
+        let mode = if mode == "closed" {
+            pluto_html::ShadowMode::Closed
+        } else {
+            pluto_html::ShadowMode::Open
+        };
+        let root = self
+            .dom
+            .lock()
+            .unwrap()
+            .attach_shadow(key, mode)
+            .map_err(|_| DomHostError::NotSupported)?;
+        self.render_requested.set(true);
+        Ok(root)
+    }
+    fn shadow_root(&self, key: DomKey) -> Option<DomKey> {
+        self.dom.lock().unwrap().shadow_root(key)
+    }
+    fn shadow_host(&self, key: DomKey) -> Option<DomKey> {
+        self.dom.lock().unwrap().shadow_host(key)
+    }
+    fn shadow_mode(&self, key: DomKey) -> Option<String> {
+        self.dom
+            .lock()
+            .unwrap()
+            .shadow_mode(key)
+            .map(|m| m.as_str().to_string())
+    }
+    fn is_shadow_root(&self, key: DomKey) -> bool {
+        self.dom.lock().unwrap().is_shadow_root(key)
+    }
+    fn assigned_nodes(&self, key: DomKey, flatten: bool) -> Vec<DomKey> {
+        self.dom
+            .lock()
+            .unwrap()
+            .assigned_nodes_flattened(key, flatten)
+    }
+    fn assigned_slot(&self, key: DomKey) -> Option<DomKey> {
+        self.dom.lock().unwrap().assigned_slot(key)
+    }
+
     fn tag_name(&self, key: DomKey) -> Option<String> {
         self.dom
             .lock()
@@ -2549,6 +2594,10 @@ impl DomHost for BrowserDomHost {
             .take_pending_mutation_observers()
     }
 
+    fn take_pending_slotchanges(&mut self) -> Vec<DomKey> {
+        self.dom.lock().unwrap().take_pending_slotchanges()
+    }
+
     // Stage 8 Rec 8: the host-path content size is the border box
     // (no padding data at this layer — the worker's rendering
     // step supplies real content sizes from the layout tree).
@@ -3417,6 +3466,32 @@ impl DomHost for SharedHost {
     fn template_content(&self, key: DomKey) -> Option<DomKey> {
         self.0.lock().unwrap().template_content(key)
     }
+
+    fn attach_shadow(
+        &mut self,
+        key: DomKey,
+        mode: &str,
+    ) -> Result<DomKey, DomHostError> {
+        self.0.lock().unwrap().attach_shadow(key, mode)
+    }
+    fn shadow_root(&self, key: DomKey) -> Option<DomKey> {
+        self.0.lock().unwrap().shadow_root(key)
+    }
+    fn shadow_host(&self, key: DomKey) -> Option<DomKey> {
+        self.0.lock().unwrap().shadow_host(key)
+    }
+    fn shadow_mode(&self, key: DomKey) -> Option<String> {
+        self.0.lock().unwrap().shadow_mode(key)
+    }
+    fn is_shadow_root(&self, key: DomKey) -> bool {
+        self.0.lock().unwrap().is_shadow_root(key)
+    }
+    fn assigned_nodes(&self, key: DomKey, flatten: bool) -> Vec<DomKey> {
+        self.0.lock().unwrap().assigned_nodes(key, flatten)
+    }
+    fn assigned_slot(&self, key: DomKey) -> Option<DomKey> {
+        self.0.lock().unwrap().assigned_slot(key)
+    }
     fn tag_name(&self, key: DomKey) -> Option<String> {
         self.0.lock().unwrap().tag_name(key)
     }
@@ -3694,6 +3769,10 @@ impl DomHost for SharedHost {
             .lock()
             .unwrap()
             .take_pending_mutation_observers()
+    }
+
+    fn take_pending_slotchanges(&mut self) -> Vec<DomKey> {
+        self.0.lock().unwrap().take_pending_slotchanges()
     }
     fn content_size(&mut self, key: DomKey) -> Option<(f64, f64)> {
         self.0.lock().unwrap().content_size(key)

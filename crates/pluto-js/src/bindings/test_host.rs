@@ -952,6 +952,39 @@ impl DomHost for TestHost {
         self.dom.template_content(key)
     }
 
+    fn attach_shadow(
+        &mut self,
+        key: DomKey,
+        mode: &str,
+    ) -> Result<DomKey, DomHostError> {
+        let mode = if mode == "closed" {
+            pluto_html::ShadowMode::Closed
+        } else {
+            pluto_html::ShadowMode::Open
+        };
+        self.dom
+            .attach_shadow(key, mode)
+            .map_err(|_| DomHostError::NotSupported)
+    }
+    fn shadow_root(&self, key: DomKey) -> Option<DomKey> {
+        self.dom.shadow_root(key)
+    }
+    fn shadow_host(&self, key: DomKey) -> Option<DomKey> {
+        self.dom.shadow_host(key)
+    }
+    fn shadow_mode(&self, key: DomKey) -> Option<String> {
+        self.dom.shadow_mode(key).map(|m| m.as_str().to_string())
+    }
+    fn is_shadow_root(&self, key: DomKey) -> bool {
+        self.dom.is_shadow_root(key)
+    }
+    fn assigned_nodes(&self, key: DomKey, flatten: bool) -> Vec<DomKey> {
+        self.dom.assigned_nodes_flattened(key, flatten)
+    }
+    fn assigned_slot(&self, key: DomKey) -> Option<DomKey> {
+        self.dom.assigned_slot(key)
+    }
+
     fn tag_name(&self, key: DomKey) -> Option<String> {
         self.dom.tag(key).map(|t| t.to_string())
     }
@@ -1416,6 +1449,10 @@ impl DomHost for TestHost {
 
     fn take_pending_mutation_observers(&mut self) -> Vec<u64> {
         self.dom.take_pending_mutation_observers()
+    }
+
+    fn take_pending_slotchanges(&mut self) -> Vec<DomKey> {
+        self.dom.take_pending_slotchanges()
     }
 
     fn forced_flush_count(&self) -> u64 {
