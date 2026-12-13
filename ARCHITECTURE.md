@@ -2784,6 +2784,61 @@ privacy controls, and extensibility.
   snapshot the key list at open (values read live, deleted
   records skipped); durability options are accepted but
   every commit is strict; no Blob/File values yet).
+  And WebGL, first slice (Record 170: next in Joel's API
+  queue, replacing the honest `null` from
+  `getContext('webgl')`. The renderer is real wgpu in
+  `pluto-paint` (`webgl.rs`): one process-global device
+  shared by every context, an offscreen `Rgba8Unorm`
+  drawing buffer (4x MSAA when antialiasing is requested
+  and supported, depth/stencil attachments per the context
+  attributes), and the same dirty-bitmap drain canvas 2D
+  uses, so WebGL composites into the page and respects
+  canvas resize. The drawing buffer is never auto-cleared,
+  so `preserveDrawingBuffer` honestly reads back `true`.
+  GLSL ES 1.00 is translated to desktop GLSL 450
+  (`webgl_glsl.rs` — Naga's GLSL frontend rejects ES 1.00
+  and `#version 300 es`, verified experimentally), parsed
+  and validated by Naga so compile/link errors surface as
+  real info logs, and handed to wgpu as Naga IR
+  (`naga-ir` feature; a WGSL round-trip cannot express
+  `gl_PointSize`). Uniforms merge into one std140 block
+  (group 0) and each sampler splits into a texture+sampler
+  pair (group 1) — exactly two bind groups, inside the
+  Haswell cap. The page API is a JS shim
+  (`bindings/webgl.js`, the IndexedDB pattern) forwarding
+  to one native dispatch; `pluto-js` carries mirror
+  plain-data types and never imports paint, and both hosts
+  (production `js_host.rs`, test host) own one context per
+  canvas with 2D/WebGL mode exclusivity, texture sources
+  from canvas/image/ImageData/raw views, and cross-origin
+  taint reaching `readPixels`/`toDataURL` as
+  `SecurityError`. Real extensions:
+  `OES_standard_derivatives`, `OES_element_index_uint`,
+  `WEBGL_lose_context` (lose/restore events, restore
+  invalidates objects), `WEBGL_debug_renderer_info`
+  (honest adapter strings); everything else returns
+  `null`. Proven by four paint tests (triangle +
+  `readPixels`, textured quad + flipY + depth ordering,
+  framebuffer render/readback/sample, shader error log),
+  seven binding tests through page JS (identity/attrs/
+  exclusivity, uniforms, texture sources, framebuffer +
+  renderbuffer, lose/restore, taint), and an engine test
+  over local HTTP (page draws a triangle, centre pixel
+  lands in `document.title`), all under SwiftShader with
+  `PLUTO_REQUIRE_GPU=1`. Limits, stated: no WebGL2
+  (`getContext('webgl2')` returns `null`), no instancing,
+  transform feedback, multiple render targets, compressed
+  or float textures (`OES_texture_float` /
+  `ANGLE_instanced_arrays` return `null`); no sampler
+  arrays indexed by a non-constant, sampler function
+  parameters, or `gl_FragData`; macro-generated
+  attribute/varying/uniform declarations are not collected
+  and fail in Naga with a real error; `CONSTANT_ALPHA`
+  blend factors approximate through wgpu's constant;
+  `lineWidth` reads back but lines render 1px
+  (`ALIASED_LINE_WIDTH_RANGE` is `[1, 1]`); video elements
+  are not texture sources yet; unpack colorspace
+  conversion is accepted but not performed).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

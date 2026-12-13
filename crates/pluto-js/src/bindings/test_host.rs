@@ -25,7 +25,7 @@ use pluto_html::{Dom, NodeId, NodeKind, SeedKey, parse, parse_fragment};
 use crate::host::{
     AnimateSpec, AnimationInfo, BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
     CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry, QueryCache,
-    WaapiOp, WindowOpenRequest,
+    WaapiOp, WebGlArg, WebGlRet, WindowOpenRequest,
 };
 
 /// Host-visible side effects the test host records (navigation +
@@ -135,6 +135,10 @@ pub struct TestHost {
     /// 3, Rec 8/9): the real `pluto-paint` rasteriser, so binding
     /// tests exercise the production drawing code.
     pub canvases: std::collections::HashMap<DomKey, pluto_paint::canvas::Canvas2d>,
+    /// WebGL contexts by element (record 170): the real
+    /// `pluto-paint` wgpu context, mutually exclusive with the
+    /// 2D backing store above.
+    pub webgl: std::collections::HashMap<DomKey, pluto_paint::webgl::WebGlContext>,
     /// Canvas gradients by host id (allocated by
     /// `CreateGradient`).
     pub canvas_gradients: std::collections::HashMap<u64, pluto_paint::canvas::CanvasGradient>,
@@ -224,6 +228,7 @@ impl TestHost {
             waapi_controls: Vec::new(),
             css_controls: Vec::new(),
             canvases: std::collections::HashMap::new(),
+            webgl: std::collections::HashMap::new(),
             canvas_gradients: std::collections::HashMap::new(),
             next_canvas_gradient_id: 1,
             canvas_image_pixels: std::collections::HashMap::new(),
@@ -703,6 +708,192 @@ impl TestHost {
             self.canvases.insert(key, canvas);
         }
         self.canvases.get_mut(&key).expect("just ensured")
+    }
+
+
+    /// Resolve pixels for a WebGL texture source or a canvas
+    /// `drawImage` source: a WebGL canvas, a 2D canvas, decoded
+    /// `<img>` pixels, or a blank canvas that has no context yet.
+    /// Returns `(width, height, rgba, origin_clean)`. Video and
+    /// other unsupported sources return `None`.
+    fn webgl_source_pixels(
+        &mut self,
+        src: DomKey,
+    ) -> Option<(u32, u32, Vec<u8>, bool)> {
+        if let Some(gl) = self.webgl.get_mut(&src) {
+            let img = gl.bitmap();
+            return Some((img.width, img.height, img.rgba, gl.origin_clean()));
+        }
+        if let Some(canvas) = self.canvases.get(&src) {
+            let img = canvas.bitmap();
+            return Some((img.width, img.height, img.rgba, canvas.origin_clean()));
+        }
+        if let Some(pixels) = self.canvas_image_pixels.get(&src) {
+            return Some(pixels.clone());
+        }
+        if self.dom.tag(src) == Some("canvas") {
+            let (mut w, mut h) = self.canvas_attr_size(src);
+            if (w as usize).saturating_mul(h as usize)
+                > pluto_paint::svg::MAX_RASTER_PIXELS
+            {
+                (w, h) = (300, 150);
+            }
+            let len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+            return Some((w, h, vec![0; len], true));
+        }
+        None
+    }
+
+    fn webgl_arg(arg: &WebGlArg) -> pluto_paint::webgl::GlArg {
+        use pluto_paint::webgl::GlArg;
+        match arg {
+            WebGlArg::Null => GlArg::Null,
+            WebGlArg::Bool(v) => GlArg::Bool(*v),
+            WebGlArg::Num(v) => GlArg::Num(*v),
+            WebGlArg::Str(v) => GlArg::Str(v.clone()),
+            WebGlArg::Bytes(v) => GlArg::Bytes(v.clone()),
+            WebGlArg::Nums(v) => GlArg::Nums(v.clone()),
+            WebGlArg::Ints(v) => GlArg::Ints(v.clone()),
+        }
+    }
+
+    fn webgl_ret(ret: pluto_paint::webgl::GlRet) -> WebGlRet {
+        use pluto_paint::webgl::GlRet;
+        match ret {
+            GlRet::Null => WebGlRet::Null,
+            GlRet::Bool(v) => WebGlRet::Bool(v),
+            GlRet::Num(v) => WebGlRet::Num(v),
+            GlRet::Str(v) => WebGlRet::Str(v),
+            GlRet::Bytes(v) => WebGlRet::Bytes(v),
+            GlRet::Nums(v) => WebGlRet::Nums(v),
+            GlRet::Ints(v) => WebGlRet::Ints(v),
+            GlRet::Strs(v) => WebGlRet::Strs(v),
+            GlRet::Obj(v) => WebGlRet::Obj(
+                v.into_iter()
+                    .map(|(name, value)| (name, Self::webgl_ret(value)))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Host side of `DomHost::webgl_call` (record 170): context
+    /// creation and texture-source resolution live here because
+    /// they need the canvas maps; every other op forwards to the
+    /// paint context.
+    fn webgl_dispatch(&mut self, key: DomKey, op: &str, args: &[WebGlArg]) -> WebGlRet {
+        use pluto_paint::webgl::{GlArg, GlContextAttrs, WebGlContext};
+
+        if op == "createContext" {
+            if self.webgl.contains_key(&key) {
+                return WebGlRet::Bool(true);
+            }
+            if self.canvases.contains_key(&key) {
+                return WebGlRet::Bool(false);
+            }
+            let bool_arg = |index: usize, default: bool| match args.get(index) {
+                Some(WebGlArg::Bool(v)) => *v,
+                Some(WebGlArg::Num(v)) => *v != 0.0,
+                _ => default,
+            };
+            let attrs = GlContextAttrs {
+                alpha: bool_arg(0, true),
+                depth: bool_arg(1, true),
+                stencil: bool_arg(2, false),
+                antialias: bool_arg(3, true),
+                premultiplied_alpha: bool_arg(4, true),
+                preserve_drawing_buffer: bool_arg(5, false),
+                power_preference: match args.get(6) {
+                    Some(WebGlArg::Str(v)) => v.clone(),
+                    _ => "default".to_string(),
+                },
+                fail_if_major_performance_caveat: bool_arg(7, false),
+            };
+            let (mut w, mut h) = self.canvas_attr_size(key);
+            if (w as usize).saturating_mul(h as usize)
+                > pluto_paint::svg::MAX_RASTER_PIXELS
+            {
+                (w, h) = (300, 150);
+            }
+            return match WebGlContext::new(w, h, attrs) {
+                Some(context) => {
+                    self.webgl.insert(key, context);
+                    WebGlRet::Bool(true)
+                }
+                None => WebGlRet::Bool(false),
+            };
+        }
+
+        if op == "texImage2DSource" || op == "texSubImage2DSource" {
+            let Some(WebGlArg::Num(source_value)) = args.last() else {
+                return WebGlRet::Null;
+            };
+            if !source_value.is_finite()
+                || *source_value < 0.0
+                || *source_value > u64::MAX as f64
+                || source_value.fract() != 0.0
+            {
+                return WebGlRet::Null;
+            }
+            let src = NodeId::from(slotmap::KeyData::from_ffi(*source_value as u64));
+            let Some((w, h, rgba, origin_clean)) = self.webgl_source_pixels(src)
+            else {
+                return WebGlRet::Null;
+            };
+            let Some(context) = self.webgl.get_mut(&key) else {
+                return WebGlRet::Null;
+            };
+            if !origin_clean {
+                context.taint();
+            }
+            let converted: Vec<GlArg> = args[..args.len() - 1]
+                .iter()
+                .map(Self::webgl_arg)
+                .collect();
+            let (paint_op, paint_args) = if op == "texImage2DSource" {
+                if converted.len() != 5 {
+                    return WebGlRet::Null;
+                }
+                (
+                    "texImage2D",
+                    vec![
+                        converted[0].clone(),
+                        converted[1].clone(),
+                        converted[2].clone(),
+                        GlArg::Num(w as f64),
+                        GlArg::Num(h as f64),
+                        GlArg::Num(0.0),
+                        converted[3].clone(),
+                        converted[4].clone(),
+                        GlArg::Bytes(rgba),
+                    ],
+                )
+            } else {
+                if converted.len() != 6 {
+                    return WebGlRet::Null;
+                }
+                (
+                    "texSubImage2D",
+                    vec![
+                        converted[0].clone(),
+                        converted[1].clone(),
+                        converted[2].clone(),
+                        converted[3].clone(),
+                        GlArg::Num(w as f64),
+                        GlArg::Num(h as f64),
+                        converted[4].clone(),
+                        converted[5].clone(),
+                        GlArg::Bytes(rgba),
+                    ],
+                )
+            };
+            return Self::webgl_ret(context.call(paint_op, &paint_args));
+        }
+
+        let Some(context) = self.webgl.get_mut(&key) else {
+            return WebGlRet::Null;
+        };
+        let converted: Vec<GlArg> = args.iter().map(Self::webgl_arg).collect();
+        Self::webgl_ret(context.call(op, &converted))
     }
 
     /// A [`CanvasPaintSpec`] as a paint (a gradient id resolves
@@ -1809,22 +2000,49 @@ impl DomHost for TestHost {
         use pluto_paint::DecodedImage;
         match call {
             CanvasCall::Ensure => {
-                let (w, h) = {
+                // A size query only: it must not establish 2D
+                // mode on a canvas that may still ask for WebGL
+                // (setting width/height before getContext is the
+                // common page pattern).
+                if self.webgl.contains_key(&key) {
+                    let attr = self.canvas_attr_size(key);
+                    let gl = self.webgl.get_mut(&key).expect("checked");
+                    if (gl.width(), gl.height()) != attr {
+                        gl.resize(attr.0, attr.1);
+                    }
+                    return CanvasOutcome::Size(gl.width(), gl.height());
+                }
+                if self.canvases.contains_key(&key) {
                     let c = self.canvas_ensure(key);
-                    (c.width(), c.height())
-                };
-                CanvasOutcome::Size(w, h)
+                    return CanvasOutcome::Size(c.width(), c.height());
+                }
+                let (w, h) = self.canvas_attr_size(key);
+                if (w as usize).saturating_mul(h as usize)
+                    > pluto_paint::svg::MAX_RASTER_PIXELS
+                {
+                    CanvasOutcome::Size(300, 150)
+                } else {
+                    CanvasOutcome::Size(w, h)
+                }
+            }
+            CanvasCall::Ensure2d => {
+                if self.webgl.contains_key(&key) {
+                    CanvasOutcome::Unsupported
+                } else {
+                    let c = self.canvas_ensure(key);
+                    CanvasOutcome::Size(c.width(), c.height())
+                }
             }
             CanvasCall::Resize(w, h) => {
-                let ok = match self.canvases.get_mut(&key) {
-                    Some(c) => c.resize(w, h),
-                    None => match Canvas2d::new(w, h) {
-                        Some(c) => {
-                            self.canvases.insert(key, c);
-                            true
-                        }
-                        None => false,
-                    },
+                // Resizing a canvas with no context yet records
+                // the size through the attributes (the binding
+                // sets them first) without establishing a mode.
+                let ok = if let Some(gl) = self.webgl.get_mut(&key) {
+                    gl.resize(w, h)
+                } else if let Some(c) = self.canvases.get_mut(&key) {
+                    c.resize(w, h)
+                } else {
+                    Canvas2d::new(w, h).is_some()
                 };
                 CanvasOutcome::Bool(ok)
             }
@@ -2104,13 +2322,20 @@ impl DomHost for TestHost {
                 dw,
                 dh,
             } => {
-                let Some(src_img) = self.canvases.get(&src).map(|c| c.bitmap()) else {
+                if self.webgl.contains_key(&key) {
+                    return CanvasOutcome::Bool(false);
+                }
+                let Some((src_w, src_h, src_rgba, src_clean)) =
+                    self.webgl_source_pixels(src)
+                else {
                     return CanvasOutcome::Bool(false);
                 };
-                let src_tainted = self
-                    .canvases
-                    .get(&src)
-                    .is_some_and(|c| !c.origin_clean());
+                let src_img = DecodedImage {
+                    width: src_w,
+                    height: src_h,
+                    rgba: src_rgba,
+                };
+                let src_tainted = !src_clean;
                 let drawn = self.canvas_ensure(key).draw_image(
                     &src_img,
                     (sx as f32, sy as f32, sw as f32, sh as f32),
@@ -2132,6 +2357,9 @@ impl DomHost for TestHost {
                 dw,
                 dh,
             } => {
+                if self.webgl.contains_key(&key) {
+                    return CanvasOutcome::Bool(false);
+                }
                 let Some((w, h, rgba, origin_clean)) =
                     self.canvas_image_pixels.get(&src).cloned()
                 else {
@@ -2191,23 +2419,53 @@ impl DomHost for TestHost {
                 );
                 CanvasOutcome::None
             }
-            CanvasCall::ToDataUrl => match self.canvas_ensure(key).to_data_url() {
-                Ok(url) => CanvasOutcome::Text(url),
-                Err(pluto_paint::canvas::CanvasError::Tainted) => CanvasOutcome::Tainted,
-                Err(_) => CanvasOutcome::Text("data:,".to_string()),
-            },
+            CanvasCall::ToDataUrl => {
+                if let Some(gl) = self.webgl.get_mut(&key) {
+                    return match gl.to_data_url() {
+                        Ok(url) => CanvasOutcome::Text(url),
+                        Err(_) => CanvasOutcome::Tainted,
+                    };
+                }
+                if self.canvases.contains_key(&key) {
+                    return match self.canvas_ensure(key).to_data_url() {
+                        Ok(url) => CanvasOutcome::Text(url),
+                        Err(pluto_paint::canvas::CanvasError::Tainted) => {
+                            CanvasOutcome::Tainted
+                        }
+                        Err(_) => CanvasOutcome::Text("data:,".to_string()),
+                    };
+                }
+                // No context yet: serialize a blank bitmap
+                // without establishing 2D mode.
+                let (w, h) = self.canvas_attr_size(key);
+                let blank = Canvas2d::new(w, h).unwrap_or_else(|| {
+                    Canvas2d::new(300, 150).expect("300x150 is under the raster cap")
+                });
+                match blank.to_data_url() {
+                    Ok(url) => CanvasOutcome::Text(url),
+                    Err(_) => CanvasOutcome::Text("data:,".to_string()),
+                }
+            }
             CanvasCall::OriginClean => {
-                let clean = self
-                    .canvases
-                    .get(&key)
-                    .is_some_and(|c| c.origin_clean());
+                let clean = if let Some(gl) = self.webgl.get(&key) {
+                    gl.origin_clean()
+                } else if let Some(c) = self.canvases.get(&key) {
+                    c.origin_clean()
+                } else {
+                    true
+                };
                 CanvasOutcome::Bool(clean)
             }
             CanvasCall::Bitmap => {
-                let bmp = self.canvases.get(&key).map(|c| {
-                    let img = c.bitmap();
-                    (img.width, img.height, img.rgba)
-                });
+                let bmp = if let Some(gl) = self.webgl.get_mut(&key) {
+                    let img = gl.bitmap();
+                    Some((img.width, img.height, img.rgba))
+                } else {
+                    self.canvases.get(&key).map(|c| {
+                        let img = c.bitmap();
+                        (img.width, img.height, img.rgba)
+                    })
+                };
                 CanvasOutcome::Bitmap(bmp)
             }
             CanvasCall::SetImagePixels {
@@ -2228,7 +2486,9 @@ impl DomHost for TestHost {
         self.dom
             .all_node_ids()
             .into_iter()
-            .filter(|id| self.canvases.contains_key(id))
+            .filter(|id| {
+                self.canvases.contains_key(id) || self.webgl.contains_key(id)
+            })
             .collect()
     }
 
@@ -2236,14 +2496,23 @@ impl DomHost for TestHost {
         let keys = self.canvas_live_keys();
         let mut out = Vec::new();
         for key in keys {
-            if let Some(c) = self.canvases.get_mut(&key)
-                && c.dirty()
+            if let Some(c) = self.canvases.get_mut(&key) {
+                if c.dirty() {
+                    let img = c.take_bitmap();
+                    out.push((key, img.width, img.height, img.rgba));
+                }
+            } else if let Some(gl) = self.webgl.get_mut(&key)
+                && gl.dirty()
             {
-                let img = c.take_bitmap();
+                let img = gl.take_bitmap();
                 out.push((key, img.width, img.height, img.rgba));
             }
         }
         out
+    }
+
+    fn webgl_call(&mut self, key: DomKey, op: &str, args: &[WebGlArg]) -> WebGlRet {
+        self.webgl_dispatch(key, op, args)
     }
 }
 

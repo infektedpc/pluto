@@ -79,6 +79,7 @@ pub mod service_worker;
 pub mod storage;
 pub mod streams;
 pub mod subtle;
+pub mod webgl;
 pub mod websocket;
 pub mod worker;
 pub mod xhr;
@@ -90,6 +91,8 @@ mod tests;
 mod tests_canvas;
 #[cfg(test)]
 mod tests_media;
+#[cfg(test)]
+mod tests_webgl;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -600,6 +603,9 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         // above — `getContext('2d')` is `===`-stable), and live
         // `CanvasGradient` objects, by host gradient id.
         "canvasContexts",
+        // Record 170: live WebGLRenderingContext objects, by
+        // canvas wrapper id (same identity rule as 2D above).
+        "webglContexts",
         "canvasGradients",
         // Stage 9 Rec 11: live `PermissionStatus` objects, by id,
         // so a state change can dispatch `onchange` to them.
@@ -1057,6 +1063,7 @@ fn install_bindings_in<'js>(
         .map_err(|e| format!("install serviceWorker: {e}"))?;
     indexed_db::install_indexed_db(&ctx, bindings, indexed_db::IdbOrigin::Document)
         .map_err(|e| format!("install indexedDB: {e}"))?;
+    webgl::install_webgl(&ctx, bindings).map_err(|e| format!("install WebGL: {e}"))?;
     Ok(())
 }
 

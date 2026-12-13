@@ -1258,7 +1258,7 @@ fn blend_masked(dst: &mut [u8], src: &[u8], mask: &[u8]) {
 /// Standard base64 (no line breaks) — the `data:` URL encoder
 /// for [`Canvas2d::to_data_url`]. No new dependency: the alphabet
 /// is 64 bytes and the padding rule is three lines.
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {

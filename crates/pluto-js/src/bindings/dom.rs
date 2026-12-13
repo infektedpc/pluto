@@ -4532,21 +4532,30 @@ fn install_canvas_methods<'js>(
         def_accessor(ctx, canvas, prop, get, set)?;
     }
 
-    // getContext('2d'): the cached context object, or `null`
-    // for any other kind / a host without canvas support.
+    // getContext(kind, attrs): '2d' (cached 2D context),
+    // 'webgl' / 'experimental-webgl' (record 170), or `null` for
+    // any other kind ('webgl2' included — not faked), a host
+    // without support, or a canvas already owned by the other
+    // context mode.
     let b = Rc::clone(bindings);
-    let get_context = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, kind: Value<'js>| -> rquickjs::Result<Value<'js>> {
+    let get_context = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, kind: Value<'js>, attrs: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
         let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
             return Ok(js_null(&ctx));
         };
         let kind = to_dom_string(&ctx, &kind).unwrap_or_default();
-        if kind != "2d" {
-            return Ok(js_null(&ctx));
-        }
-        match call_canvas(&ctx, &b, key, CanvasCall::Ensure) {
-            Ok(CanvasOutcome::Unsupported) => Ok(js_null(&ctx)),
-            Ok(_) => Ok(Value::from(get_or_create_context(&ctx, &b, key)?)),
-            Err(e) => Err(e),
+        match kind.as_str() {
+            "2d" => match call_canvas(&ctx, &b, key, CanvasCall::Ensure2d) {
+                Ok(CanvasOutcome::Unsupported) => Ok(js_null(&ctx)),
+                Ok(_) => Ok(Value::from(get_or_create_context(&ctx, &b, key)?)),
+                Err(e) => Err(e),
+            },
+            "webgl" | "experimental-webgl" => {
+                let attrs = attrs.0.unwrap_or_else(|| js_null(&ctx));
+                crate::bindings::webgl::get_or_create_webgl_context(
+                    &ctx, &b, key, &this, &attrs,
+                )
+            }
+            _ => Ok(js_null(&ctx)),
         }
     };
     def_method(

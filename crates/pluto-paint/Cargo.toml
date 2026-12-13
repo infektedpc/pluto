@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-wgpu.workspace = true
+# Record 170 (WebGL): `naga-ir` lets the WebGL context hand wgpu the
+# naga module its GLSL translator produced, instead of round-tripping
+# through WGSL text (which cannot express `gl_PointSize`).
+wgpu = { workspace = true, features = ["naga-ir"] }
+naga.workspace = true
 cosmic-text.workspace = true
 fontdb.workspace = true
 thiserror.workspace = true
@@ -24,7 +28,6 @@ slotmap.workspace = true
 [dev-dependencies]
 pluto-html.workspace = true
 pluto-css.workspace = true
-naga.workspace = true
 # Stage 8 Rec 13 spike test only: blocks on wgpu's async adapter /
 # device requests without a runtime.
 futures-executor = "0.3"

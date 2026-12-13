@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.36** (record 169). Pluto is under active
+Current version: **0.10.37** (record 170). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -94,7 +94,9 @@ directory (`~/.config/pluto/`).
   (register/install/activate, fetch interception, persisted Cache
   Storage), and IndexedDB (object stores, indexes, transactions,
   cursors, per-origin profile persistence; page, worker, and
-  service-worker realms).
+  service-worker realms), and WebGL 1.0 (record 170: real
+  GLSL ES 1.00 shaders, buffers/textures/framebuffers on wgpu,
+  compositing through the same canvas bitmap path as 2D).
 - **DevTools**: console + REPL, DOM/style inspector with pick and
   highlight, matched rules with live CSS overrides, network waterfall,
   and a terminal (also reachable from the external `pluto` CLI).
@@ -197,8 +199,14 @@ HSTS still upgrades its own hosts, and the mode can be turned on in
 Pluto loads many real sites, but plenty of the platform is missing or
 partial. Absent rather than faked:
 
-- No SharedWorker, nested workers, WebGL, WebRTC, or MediaSource
-  Extensions. IndexedDB is a first slice (record 169): real
+- No SharedWorker, nested workers, WebRTC, or MediaSource
+  Extensions. WebGL is a first slice (record 170): WebGL 1.0
+  core on wgpu with real shader compilation, but no WebGL2,
+  instancing, transform feedback, multiple render targets,
+  compressed or float textures; `preserveDrawingBuffer` always
+  reads back true (the buffer is never auto-cleared), and video
+  elements are not texture sources yet. IndexedDB is a first
+  slice (record 169): real
   stores/indexes/transactions/cursors persisted per origin
   (64 MiB bound), but no Blob/File values, blocked/versionchange
   coordination is same-realm only, and readonly transactions
@@ -230,8 +238,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2085 tests, all passing** (12 ignored), as of
-record 169. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2100 tests, all passing** (12 ignored), as of
+record 170. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

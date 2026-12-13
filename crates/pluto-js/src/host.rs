@@ -1435,6 +1435,54 @@ pub trait DomHost {
     fn canvas_take_dirty(&mut self) -> Vec<(DomKey, u32, u32, Vec<u8>)> {
         Vec::new()
     }
+
+    // --- Record 170: WebGL ---
+
+    /// One WebGL operation on the `<canvas>` element `key`, as
+    /// plain data across the host boundary (the host owns the
+    /// `WebGlContext` in `pluto-paint`; the JS shim in
+    /// `bindings/webgl.js` owns the page-visible API shape and
+    /// forwards through here). The special op `"createContext"`
+    /// carries the requested context attributes as
+    /// `[alpha, depth, stencil, antialias, premultipliedAlpha,
+    /// preserveDrawingBuffer, powerPreference,
+    /// failIfMajorPerformanceCaveat]` and answers `Bool` —
+    /// `false` makes `getContext('webgl')` return `null` (no GPU,
+    /// or the canvas already has a 2D context). `"texImage2DSource"`
+    /// / `"texSubImage2DSource"` carry a source element key in
+    /// place of pixels; the host resolves its bitmap.
+    /// Default: `Null` (no WebGL support).
+    fn webgl_call(&mut self, _key: DomKey, _op: &str, _args: &[WebGlArg]) -> WebGlRet {
+        WebGlRet::Null
+    }
+}
+
+/// One WebGL argument (see [`DomHost::webgl_call`]). Mirrors
+/// `pluto_paint::webgl::GlArg`; pluto-js never imports paint, so
+/// the host translates.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WebGlArg {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Bytes(Vec<u8>),
+    Nums(Vec<f64>),
+    Ints(Vec<i64>),
+}
+
+/// One WebGL return value. Mirrors `pluto_paint::webgl::GlRet`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WebGlRet {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Bytes(Vec<u8>),
+    Nums(Vec<f64>),
+    Ints(Vec<i64>),
+    Strs(Vec<String>),
+    Obj(Vec<(String, WebGlRet)>),
 }
 
 /// A canvas paint as plain data (Stage 15, M7 Phase 3, Rec 8):
@@ -1478,6 +1526,11 @@ pub enum CanvasCall {
     /// `width` / `height` attributes, 300×150 default).
     /// → [`CanvasOutcome::Size`].
     Ensure,
+    /// Like `Ensure`, but for `getContext('2d')`: answers
+    /// `Unsupported` when the canvas already has a WebGL context
+    /// (record 170 — one context mode per canvas).
+    /// → [`CanvasOutcome::Size`] / [`CanvasOutcome::Unsupported`].
+    Ensure2d,
     /// Resize + reset (spec: setting `width` / `height` clears
     /// the bitmap and the whole context state). → `Bool`
     /// (false = refused: zero or over the raster cap).

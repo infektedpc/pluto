@@ -532,4 +532,85 @@ mod tests {
         );
         view.shutdown().await;
     }
+
+    /// Record 170: WebGL end to end over local HTTP — a real
+    /// page creates a context, compiles shaders, draws a
+    /// triangle through the production host, and reads the
+    /// centre pixel back into `document.title`.
+    #[tokio::test]
+    async fn record170_webgl_triangle_over_http() {
+        let page = "<!doctype html><title>webgl-pending</title>\
+            <canvas id=\"c\" width=\"64\" height=\"64\"></canvas><script>\
+            try {\
+              const gl = document.getElementById('c').getContext('webgl');\
+              if (!gl) { document.title = 'webgl:null'; } else {\
+                const compile = (type, src) => {\
+                  const shader = gl.createShader(type);\
+                  gl.shaderSource(shader, src);\
+                  gl.compileShader(shader);\
+                  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))\
+                    throw new Error(gl.getShaderInfoLog(shader));\
+                  return shader;\
+                };\
+                const program = gl.createProgram();\
+                gl.attachShader(program, compile(gl.VERTEX_SHADER,\
+                  'attribute vec2 pos; void main() {'\
+                  + ' gl_Position = vec4(pos, 0.0, 1.0); }'));\
+                gl.attachShader(program, compile(gl.FRAGMENT_SHADER,\
+                  'precision mediump float; void main() {'\
+                  + ' gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }'));\
+                gl.linkProgram(program);\
+                if (!gl.getProgramParameter(program, gl.LINK_STATUS))\
+                  throw new Error(gl.getProgramInfoLog(program));\
+                gl.useProgram(program);\
+                const buffer = gl.createBuffer();\
+                gl.bindBuffer(gl.ARRAY_BUFFER, buffer);\
+                gl.bufferData(gl.ARRAY_BUFFER,\
+                  new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);\
+                const loc = gl.getAttribLocation(program, 'pos');\
+                gl.enableVertexAttribArray(loc);\
+                gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);\
+                gl.viewport(0, 0, 64, 64);\
+                gl.clearColor(0, 0, 1, 1);\
+                gl.clear(gl.COLOR_BUFFER_BIT);\
+                gl.drawArrays(gl.TRIANGLES, 0, 3);\
+                const px = new Uint8Array(4);\
+                gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);\
+                document.title = 'webgl:' + Array.from(px).join(',')\
+                  + ':' + gl.getError();\
+              }\
+            } catch (e) { document.title = 'webgl:err:' + e.message; }\
+            </script>";
+        let url = serve_once(page).await;
+        let mut tab = HeadlessTab::spawn();
+        tab.navigate(&url).await;
+        assert!(
+            tab.wait_commit(&url, Duration::from_secs(20)).await,
+            "local WebGL page commits"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let title = loop {
+            let title = tab
+                .eval("document.title", Duration::from_secs(5))
+                .await
+                .unwrap_or_default();
+            if title.starts_with("webgl:") {
+                break title;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "WebGL page never reported (title={title:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if title == "webgl:null" {
+            assert!(
+                std::env::var_os("PLUTO_REQUIRE_GPU").is_none(),
+                "PLUTO_REQUIRE_GPU set but the page got no WebGL context"
+            );
+        } else {
+            assert_eq!(title, "webgl:255,0,0,255:0");
+        }
+        tab.shutdown().await;
+    }
 }

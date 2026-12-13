@@ -146,7 +146,7 @@ fn canvas_get_context_unknown_kind_null_and_same_object() {
     run(
         &mut tab,
         "const c = document.createElement('canvas'); \
-         globalThis.__null = (c.getContext('webgl') === null); \
+         globalThis.__null = (c.getContext('webgl2') === null); \
          globalThis.__same = (c.getContext('2d') === c.getContext('2d')); \
          globalThis.__size = [c.width, c.height].join(','); \
          globalThis.__is_fn = (typeof c.getContext('2d').fillRect === 'function');",

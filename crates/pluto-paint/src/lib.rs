@@ -53,6 +53,8 @@ pub mod perf;
 pub mod raster;
 pub mod raster_spike;
 pub mod svg;
+pub mod webgl;
+pub mod webgl_glsl;
 pub mod renderer;
 
 pub use glyph_key::GlyphKey;

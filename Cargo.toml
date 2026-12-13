@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.36"
+version = "0.10.37"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -200,14 +200,17 @@ fontdb = "0.23"
 # naga 28 is wgpu 28's shader compiler; pluto-paint names it directly
 # as a dev-dependency so tests can validate the hand-written WGSL
 # without a GPU (Stage 8: every shader string parses + validates
-# under naga in `cargo test`).
-naga = "28"
-pluto-html = { path = "crates/pluto-html", version = "0.10.36" }
-pluto-css = { path = "crates/pluto-css", version = "0.10.36" }
-pluto-layout = { path = "crates/pluto-layout", version = "0.10.36" }
-pluto-net = { path = "crates/pluto-net", version = "0.10.36" }
-pluto-js = { path = "crates/pluto-js", version = "0.10.36" }
-pluto-cli-core = { path = "crates/pluto-cli-core", version = "0.10.36" }
+# under naga in `cargo test`). Record 170 (WebGL) also uses it at
+# runtime: `glsl-in` parses the GLSL 450 the WebGL translator emits
+# from GLSL ES 1.00 page shaders (pulls `pp-rs`, fetched from
+# crates.io — verified reachable 2026-12-12).
+naga = { version = "28", features = ["glsl-in"] }
+pluto-html = { path = "crates/pluto-html", version = "0.10.37" }
+pluto-css = { path = "crates/pluto-css", version = "0.10.37" }
+pluto-layout = { path = "crates/pluto-layout", version = "0.10.37" }
+pluto-net = { path = "crates/pluto-net", version = "0.10.37" }
+pluto-js = { path = "crates/pluto-js", version = "0.10.37" }
+pluto-cli-core = { path = "crates/pluto-cli-core", version = "0.10.37" }
 # Stage 21 (M9 stage 6): clap for the shared CLI parser
 # (`pluto-cli-core`) — default features off, so no colour deps
 # (anstream/anstyle) and no terminal-size probing; `derive` for
@@ -250,33 +253,33 @@ opt-level = 3
 
 [workspace.dependencies.pluto-paint]
 path = "crates/pluto-paint"
-version = "0.10.36"
+version = "0.10.37"
 
 [workspace.dependencies.pluto-ipc]
 path = "crates/pluto-ipc"
-version = "0.10.36"
+version = "0.10.37"
 
 [workspace.dependencies.pluto-media]
 path = "crates/pluto-media"
-version = "0.10.36"
+version = "0.10.37"
 
 [workspace.dependencies.pluto-ext]
 path = "crates/pluto-ext"
-version = "0.10.36"
+version = "0.10.37"
 
 [workspace.dependencies.pluto-ext-sdk]
 path = "crates/pluto-ext-sdk"
-version = "0.10.36"
+version = "0.10.37"
 
 # Record 161 (embed split): the host-facing engine boundary —
 # no libcosmic dependency, so another Rust app can host a Pluto
 # page view without the shell.
 [workspace.dependencies.pluto-embed]
 path = "crates/pluto-embed"
-version = "0.10.36"
+version = "0.10.37"
 
 # Record 162 (worker extraction): engine spawn — renderer
 # worker, network broker, profile — no libcosmic dependency.
 [workspace.dependencies.pluto-engine]
 path = "crates/pluto-engine"
-version = "0.10.36"
+version = "0.10.37"
