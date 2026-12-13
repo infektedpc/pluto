@@ -159,8 +159,11 @@ pub mod transport;
 /// existing postcard discriminants never move). 28 -> 29
 /// (Record 161: `BrowserToRenderer` gains `SetViewportScroll`,
 /// appended last so existing postcard discriminants never
-/// move).
-pub const PROTOCOL_VERSION: u32 = 29;
+/// move). 29 -> 30 (Record 172: the capture channel —
+/// `CaptureSnapshot` / `SnapshotCaptured` plus the
+/// `CapturedPage` payload, appended last so existing
+/// discriminants never move).
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -508,6 +511,38 @@ pub enum BrowserToRenderer {
     /// Appended at the end so existing variants keep their
     /// postcard discriminants.
     SetViewportScroll { x: f32, y: f32 },
+    /// Capture this tab's live page for the archiver extension
+    /// (Record 172, M10 Rec 12): the worker serialises the
+    /// post-JS DOM and answers with
+    /// [`RendererToBrowser::SnapshotCaptured`] carrying the
+    /// same `request_id`. Appended at the end so existing
+    /// variants keep their postcard discriminants.
+    CaptureSnapshot { request_id: u64 },
+}
+
+/// One subresource asset captured with a page (Record 172):
+/// bytes the renderer already held in memory (fetched
+/// stylesheet texts), never a refetch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedAsset {
+    pub url: String,
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+/// A captured live page (Record 172, M10 Rec 12): the
+/// serialised post-JS DOM plus the subresource assets the
+/// renderer held. Omits shadow-root contents, canvas
+/// bitmaps, iframe documents, and computed styles — see
+/// `pluto_html::serialize_document`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedPage {
+    pub url: String,
+    pub title: String,
+    pub html: String,
+    pub assets: Vec<CapturedAsset>,
+    /// Capture instant, Unix epoch milliseconds (worker clock).
+    pub captured_at_unix_ms: u64,
 }
 
 /// Messages from the renderer worker to the browser (shell).
@@ -976,6 +1011,15 @@ pub enum RendererToBrowser {
         epoch: u64,
         total: usize,
         current: Option<usize>,
+    },
+    /// The answer to `CaptureSnapshot` (Record 172): the
+    /// captured page, or why capture failed (no document
+    /// loaded). Always sent, so the requester never waits
+    /// forever. Appended at the end so existing variants keep
+    /// their postcard discriminants.
+    SnapshotCaptured {
+        request_id: u64,
+        result: Result<CapturedPage, String>,
     },
 }
 
@@ -1881,7 +1925,7 @@ mod tests {
         // move), and 28 -> 29 (Record 161: `BrowserToRenderer`
         // gains `SetViewportScroll`, appended last so existing
         // postcard discriminants never move).
-        assert_eq!(PROTOCOL_VERSION, 29);
+        assert_eq!(PROTOCOL_VERSION, 30);
     }
 
     #[test]

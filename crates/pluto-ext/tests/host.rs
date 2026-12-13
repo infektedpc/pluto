@@ -13,15 +13,18 @@
 
 use pluto_ext::host::ui::{UiNode, WidgetKind};
 use pluto_ext::manifest::ManifestError;
-use pluto_ext::{ExtensionHost, MemoryTabs, NativeWidget, TabProvider, map_popup};
+use pluto_ext::{
+    ArchiveProvider, CapturedAsset, ExtensionHost, MemoryTabs, NativeWidget, PageSnapshot,
+    TabProvider, map_popup, post_json_loopback,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-fn fixture_dir() -> PathBuf {
+fn fixture_named(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
-        .join("tab-counter")
+        .join(name)
 }
 
 /// Minimal standard-base64 decoder (test-only; avoids a new
@@ -63,21 +66,25 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 
 /// Decode the committed `extension.wasm.b64` into `dir` as
 /// `extension.wasm`, the entry name the manifest points at.
-fn decode_fixture_wasm(dir: &Path) {
-    let encoded = std::fs::read_to_string(fixture_dir().join("extension.wasm.b64"))
+fn decode_named_fixture_wasm(name: &str, dir: &Path) {
+    let encoded = std::fs::read_to_string(fixture_named(name).join("extension.wasm.b64"))
         .expect("fixture .b64 present");
     let bytes = decode_base64(&encoded).expect("fixture decodes");
     std::fs::write(dir.join("extension.wasm"), bytes).expect("write fixture wasm");
 }
 
 fn copy_fixture_to_temp() -> tempfile::TempDir {
+    copy_named_fixture_to_temp("tab-counter")
+}
+
+fn copy_named_fixture_to_temp(name: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::copy(
-        fixture_dir().join("manifest.toml"),
+        fixture_named(name).join("manifest.toml"),
         dir.path().join("manifest.toml"),
     )
     .expect("copy fixture");
-    decode_fixture_wasm(dir.path());
+    decode_named_fixture_wasm(name, dir.path());
     dir
 }
 
@@ -327,4 +334,152 @@ fn load_twice_is_an_error() {
         .expect("first load");
     assert!(host.load(dir.path(), tabs).is_err());
     assert_eq!(host.loaded_ids(), vec!["tab-counter".to_string()]);
+}
+
+/// Record 172: a fake capture provider + recording upload, so
+/// the archiver guest runs its real pipeline against the real
+/// host without a browser or a vault.
+#[derive(Default)]
+struct FakeArchive {
+    posted: std::sync::Mutex<Vec<(String, String, String)>>,
+}
+
+impl ArchiveProvider for FakeArchive {
+    fn capture_active_tab(&self) -> Result<PageSnapshot, String> {
+        Ok(PageSnapshot {
+            url: "http://127.0.0.1/page".to_string(),
+            title: "after".to_string(),
+            serialized_html: "<!DOCTYPE html><html><head><title>after</title></head>                <body><p>mutated-live</p><script>track()</script></body></html>"
+                .to_string(),
+            assets: vec![CapturedAsset {
+                url: "http://127.0.0.1/style.css".to_string(),
+                mime_type: "text/css".to_string(),
+                data: b"p { color: red; }".to_vec(),
+            }],
+            captured_at_unix_ms: 1_700_000_000_000,
+        })
+    }
+
+    fn post_json(
+        &self,
+        url: &str,
+        bearer_token: &str,
+        json_body: &str,
+    ) -> Result<String, String> {
+        self.posted.lock().unwrap().push((
+            url.to_string(),
+            bearer_token.to_string(),
+            json_body.to_string(),
+        ));
+        Ok("{\"id\":7}".to_string())
+    }
+}
+
+#[test]
+fn archiver_captures_and_posts_to_vault() {
+    let dir = copy_named_fixture_to_temp("archiver");
+    let mut host = ExtensionHost::new().expect("host");
+    let tabs = Arc::new(MemoryTabs::new("http://127.0.0.1/page", "after"));
+    let archive = Arc::new(FakeArchive::default());
+    let id = host
+        .load_with_archive(dir.path(), tabs, archive.clone())
+        .expect("load archiver");
+    assert_eq!(id, "pluto-archiver");
+    let popup = host.popup(&id).expect("popup").expect("popup maps");
+    let summary = popup.summarize();
+    assert!(summary.contains("Pluto Web Archiver"), "{summary}");
+    assert!(summary.contains("btn_save"), "{summary}");
+    assert!(summary.contains("quality_slider"), "{summary}");
+
+    let after = host
+        .dispatch_ui_event(&id, "btn_save", "click", "")
+        .expect("dispatch save")
+        .expect("re-rendered");
+    let summary = after.summarize();
+    assert!(summary.contains("Archived!"), "{summary}");
+
+    let posted = archive.posted.lock().unwrap();
+    assert_eq!(posted.len(), 1, "exactly one vault post");
+    let (url, token, body) = &posted[0];
+    assert_eq!(url, "http://127.0.0.1:8420/api/snapshots");
+    assert_eq!(token, "dev-secret-token");
+    // The real captured (live) DOM went up, scripts stripped
+    // by the guest's default preset, title/url carried.
+    assert!(body.contains("mutated-live"), "{body}");
+    assert!(body.contains("\"title\":\"after\""), "{body}");
+    assert!(!body.contains("track()"), "scripts stripped: {body}");
+    assert!(body.contains("style.css"), "asset carried: {body}");
+}
+
+#[test]
+fn archiver_without_archive_permission_cannot_instantiate() {
+    // Same component (it imports archive), manifest re-signed
+    // for ui only: the linker never links archive, so
+    // instantiation fails — capture is permission-gated at
+    // load, not at first use.
+    let dir = copy_named_fixture_to_temp("archiver");
+    let manifest_path = dir.path().join("manifest.toml");
+    let text = std::fs::read_to_string(&manifest_path).expect("read manifest");
+    let text = text.replace(
+        "permissions = [\"ui\", \"archive\"]",
+        "permissions = [\"ui\"]",
+    );
+    std::fs::write(&manifest_path, text).expect("write manifest");
+    let seed: [u8; 32] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+        24, 25, 26, 27, 28, 29, 30, 31, 32,
+    ];
+    pluto_ext::sign_extension(dir.path(), &seed).expect("re-sign ui-only");
+    let mut host = ExtensionHost::new().expect("host");
+    let tabs = Arc::new(MemoryTabs::new("http://127.0.0.1/page", "after"));
+    let archive = Arc::new(FakeArchive::default());
+    let err = host
+        .load_with_archive(dir.path(), tabs, archive)
+        .expect_err("archive-less load must fail");
+    let err = err.to_string();
+    assert!(
+        err.contains("archive") || err.contains("import"),
+        "instantiation should fail on the missing archive import: {err}"
+    );
+}
+
+#[test]
+fn post_json_loopback_refuses_non_loopback() {
+    let err = post_json_loopback("http://example.com/api", "t", "{}")
+        .expect_err("non-loopback must be refused");
+    assert!(err.contains("not loopback"), "{err}");
+    let err = post_json_loopback("https://127.0.0.1:8420/api", "t", "{}")
+        .expect_err("https must be refused (plain-HTTP vault)");
+    assert!(err.contains("loopback"), "{err}");
+}
+
+#[test]
+fn post_json_loopback_round_trip() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).expect("read request");
+        let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = "{\"id\":9}";
+        let response = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).expect("respond");
+        request
+    });
+    let url = format!("http://127.0.0.1:{}/api/snapshots", addr.port());
+    let body = post_json_loopback(&url, "dev-secret-token", "{\"x\":1}")
+        .expect("loopback post succeeds");
+    assert_eq!(body, "{\"id\":9}");
+    let request = server.join().expect("server thread");
+    assert!(request.starts_with("POST /api/snapshots"), "{request}");
+    assert!(
+        request.contains("Authorization: Bearer dev-secret-token"),
+        "{request}"
+    );
+    assert!(request.contains("{\"x\":1}"), "{request}");
 }

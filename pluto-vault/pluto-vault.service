@@ -1,0 +1,26 @@
+# Pluto Archive Vault — systemd --user unit (Record 172, M10 Rec 12).
+#
+# Install (from the pluto tree):
+#   cargo build --release --manifest-path pluto-vault/Cargo.toml
+#   install -Dm755 pluto-vault/target/release/pluto-vault ~/.local/bin/pluto-vault
+#   install -Dm644 pluto-vault/pluto-vault.service ~/.config/systemd/user/pluto-vault.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now pluto-vault.service
+#
+# The vault listens on 127.0.0.1:8420 only. Set VAULT_TOKEN to
+# match the archiver extension's token (default dev-secret-token;
+# change it — the dashboard and API share the token).
+[Unit]
+Description=Pluto Archive Vault (localhost page archive)
+After=network.target
+
+[Service]
+ExecStartPre=/usr/bin/mkdir -p %h/.local/share/pluto-vault
+ExecStart=%h/.local/bin/pluto-vault
+WorkingDirectory=%h/.local/share/pluto-vault
+Environment=VAULT_TOKEN=dev-secret-token
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,10 @@
+[extension]
+name = "Pluto Archiver"
+version = "0.2.0"
+id = "pluto-archiver"
+permissions = ["ui", "archive"]
+entry = "extension.wasm"
+
+[signature]
+public-key = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+signature = "1cbbea9d914c54e99b7ffdecf0e8a8da263047cf81eab5aab682bf1b8d5618ab83bf41d0359ad44b89959b5c7002f588a329c6d2742e4af01fc6f3d51b22ad05"

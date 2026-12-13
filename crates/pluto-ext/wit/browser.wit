@@ -82,10 +82,46 @@ interface ui {
     render-popup: func(nodes: list<ui-node>);
 }
 
+/// Page capture + vault upload (Record 172, M10 Rec 12).
+/// Linked only when the signed manifest asks for the
+/// `archive` permission. The snapshot is the LIVE page: the
+/// serialised post-JS DOM, title, URL, capture timestamp, and
+/// the subresource assets the renderer already held in memory
+/// (fetched stylesheet texts; no refetch). It omits
+/// shadow-root contents, canvas bitmaps, iframe documents,
+/// and computed styles. `post-json` is restricted by the host
+/// to plain-HTTP loopback endpoints (the vault is a localhost
+/// service; an extension gets no general network egress).
+interface archive {
+    record captured-asset {
+        url: string,
+        mime-type: string,
+        data: list<u8>,
+    }
+
+    record page-snapshot {
+        url: string,
+        title: string,
+        serialized-html: string,
+        assets: list<captured-asset>,
+        captured-at-unix-ms: u64,
+    }
+
+    /// Capture the currently active tab. An error (no page
+    /// loaded, capture over the size cap, no capture provider)
+    /// is an honest error, never a fabricated snapshot.
+    capture-active-tab: func() -> result<page-snapshot, string>;
+
+    /// POST a JSON body to a loopback HTTP endpoint with a
+    /// bearer token; returns the response body on 2xx.
+    post-json: func(url: string, bearer-token: string, json-body: string) -> result<string, string>;
+}
+
 /// The top-level world every extension targets.
 world browser-extension {
     import tabs;
     import ui;
+    import archive;
 
     /// Called once, right after the extension is instantiated.
     export on-load: func();

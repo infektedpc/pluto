@@ -68,6 +68,8 @@ pub mod builder;
 pub mod entities;
 pub mod observers;
 pub mod scanner;
+pub mod serialize;
+pub use serialize::serialize_document;
 pub mod scripts;
 pub mod streaming;
 pub mod tokenizer;
