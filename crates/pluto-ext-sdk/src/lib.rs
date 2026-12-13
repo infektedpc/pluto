@@ -4,7 +4,12 @@
 //! Extension authors never touch raw WIT bindings. They run
 //! `wit_bindgen::generate!` on the shared contract once, then
 //! implement `Extension` (`on_load`, `on_ui_event`, `view`) and
-//! call `register_extension!`; the SDK glue implements the raw
+//! call `register_extension!`; guests that need page capture
+//! call the generated `pluto::browser::archive` bindings
+//! directly (`capture_active_tab` / `post_json`, Record 172 —
+//! linked only with the `archive` manifest permission; the
+//! archiver in `pluto-extensions/pluto-archiver` is the
+//! reference consumer). The SDK glue implements the raw
 //! WIT `Guest` trait, keeps per-instance state in a
 //! thread-local `RefCell` (components are single-threaded per
 //! instance, so zero locking overhead), and pushes the updated

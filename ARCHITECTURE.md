@@ -2897,6 +2897,61 @@ privacy controls, and extensibility.
   stated without invented numbers: the realm, its event
   loop, and the media stack are never constructed — the
   test proves absence, not a measured delta).
+  And Vault wiring (Record 172, M10 Rec 12 — Joel's pick
+  2026-12-13; the last M10 recommendation). Current-state
+  check first: the archiver guest
+  (`pluto-extensions/pluto-archiver`) and the vault server
+  (`pluto-vault/`, axum + rusqlite FTS5 + BLAKE3/zstd blobs,
+  127.0.0.1:8420) both survived the 2026-12-12 cleanup; the
+  one-shot demo host with the mock capture (gradient PNG +
+  hardcoded example.com) is deleted, as is the standalone
+  `wit/archiver.wit` contract. The archiver is now the second
+  consumer of the real contract: `browser.wit` gains an
+  `archive` interface (`capture-active-tab` / `post-json`),
+  linked only when the signed manifest asks for the
+  `archive` permission — an archiver re-signed without it
+  cannot instantiate, proven in tests. Capture is the LIVE
+  page: IPC protocol 30 adds `CaptureSnapshot` /
+  `SnapshotCaptured`; the renderer serialises the host's
+  post-JS Dom (`pluto_html::serialize_document`, WHATWG
+  §13.3 rules, iterative) with title, URL, capture
+  timestamp, and the fetched stylesheet texts the document
+  already holds as assets — no refetch. It omits
+  shadow-root contents, canvas bitmaps, iframe documents,
+  computed styles, and image bytes (decoded pixels are held,
+  originals are not); html+assets are capped at 48 MiB with
+  an honest error past it. The shell requests a capture on
+  extension load, popup open, and after every popup event,
+  and the guest's synchronous call reads the stored snapshot
+  (blocking on the IPC reply would deadlock: the reply is
+  delivered by the shell's own update loop) — so Save
+  archives the page as of the last popup interaction,
+  timestamped in the snapshot; a capture for a different tab
+  is refused, never silently archived. `post-json` is
+  restricted host-side to plain-HTTP loopback endpoints
+  (127.0.0.1 / localhost / [::1]) — the vault is a localhost
+  service and an extension gets no general network egress;
+  the guest's endpoint stays configurable within that. The
+  archiver popup (presets, quality slider, strip/minify
+  toggles, Save) renders through the same native-widget
+  mapping as TabCounter and loads through the normal
+  `ext load` / popup path — no toolbar entry yet, CLI +
+  popup is the deliverable. Its HTML/CSS minifiers are now
+  small in-guest conservative passes (the minify-html +
+  lightningcss crates pushed the signed fixture past the
+  repo snapshot cap; image recompression stays). The signed
+  fixture travels as `.b64` like TabCounter's
+  (`scripts/build-archiver-ext.sh`, demo key). The vault
+  gains a systemd `--user` unit
+  (`pluto-vault/pluto-vault.service`, install steps in the
+  unit header; shipped, not installed). Proven: host tests
+  (archiver captures + posts through the real host, payload
+  carries the live DOM with scripts stripped; permission
+  gate; loopback refusal + round-trip), an engine test over
+  local HTTP (JS-mutated title/text captured, fetched bytes
+  do not win, stylesheet asset from memory), and a live
+  vault round-trip (POST snapshot → archived id → list +
+  FTS search find it).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

@@ -155,11 +155,161 @@ impl TabProvider for MemoryTabs {
     }
 }
 
+/// One subresource asset in a captured page (Record 172).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedAsset {
+    pub url: String,
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+/// A captured live page (Record 172, M10 Rec 12): serialised
+/// post-JS DOM, title, URL, capture timestamp, and the
+/// subresource assets the renderer held in memory. Omits
+/// shadow-root contents, canvas bitmaps, iframe documents,
+/// and computed styles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSnapshot {
+    pub url: String,
+    pub title: String,
+    pub serialized_html: String,
+    pub assets: Vec<CapturedAsset>,
+    pub captured_at_unix_ms: u64,
+}
+
+/// The browser side of the `archive` interface (Record 172).
+/// Linked only when the signed manifest asks for the
+/// `archive` permission — an extension without it cannot
+/// instantiate against the interface at all.
+pub trait ArchiveProvider: Send + Sync {
+    fn capture_active_tab(&self) -> Result<PageSnapshot, String>;
+    fn post_json(
+        &self,
+        url: &str,
+        bearer_token: &str,
+        json_body: &str,
+    ) -> Result<String, String>;
+}
+
+/// The default provider when the host was given none: every
+/// call is an honest error, never a fabricated snapshot.
+#[derive(Debug, Default)]
+pub struct DenyArchive;
+
+impl ArchiveProvider for DenyArchive {
+    fn capture_active_tab(&self) -> Result<PageSnapshot, String> {
+        Err("this host provides no tab capture".to_string())
+    }
+
+    fn post_json(
+        &self,
+        _url: &str,
+        _bearer_token: &str,
+        _json_body: &str,
+    ) -> Result<String, String> {
+        Err("this host provides no vault upload".to_string())
+    }
+}
+
+/// POST JSON to a loopback HTTP endpoint (Record 172): the
+/// vault is a localhost service, so `post-json` is restricted
+/// to plain HTTP on 127.0.0.1 / localhost / [::1] — an
+/// extension gets no general network egress. Returns the
+/// response body on 2xx; anything else is an error carrying
+/// the status and body.
+pub fn post_json_loopback(
+    url: &str,
+    bearer_token: &str,
+    json_body: &str,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("post-json: only http:// loopback URLs are allowed, got {url:?}"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = if let Some(stripped) = authority.strip_prefix("[::1]") {
+        ("::1", stripped.strip_prefix(':').unwrap_or("80"))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, p),
+            None => (authority, "80"),
+        }
+    };
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err(format!(
+            "post-json: host {host:?} is not loopback — extensions may only post to a local vault"
+        ));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("post-json: bad port in {url:?}"))?;
+    let mut stream = std::net::TcpStream::connect((host, port))
+        .map_err(|e| format!("post-json: cannot connect to {authority}: {e}"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {bearer_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+        json_body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("post-json: write failed: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("post-json: read failed: {e}"))?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "post-json: malformed HTTP response".to_string())?;
+    let status: u32 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "post-json: malformed HTTP status line".to_string())?;
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        decode_chunked(body)
+    } else {
+        body.to_string()
+    };
+    if (200..300).contains(&status) {
+        Ok(body)
+    } else {
+        Err(format!("post-json: vault answered HTTP {status}: {body}"))
+    }
+}
+
+/// Minimal chunked-transfer decoder for `post_json_loopback`.
+fn decode_chunked(body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some((size_line, after)) = rest.split_once("\r\n") {
+        let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let take = size.min(after.len());
+        out.push_str(&after[..take]);
+        rest = after[take..].strip_prefix("\r\n").unwrap_or(&after[take..]);
+    }
+    out
+}
+
 struct HostState {
     wasi: WasiCtx,
     table: ResourceTable,
     limiter: wasmtime::StoreLimits,
     tabs: Arc<dyn TabProvider>,
+    archive: Arc<dyn ArchiveProvider>,
     /// The last popup tree the guest pushed, raw nodes.
     popup: Arc<Mutex<Option<Vec<ui::UiNode>>>>,
 }
@@ -216,6 +366,39 @@ impl pluto::browser::ui::Host for HostState {
         if let Ok(mut popup) = self.popup.lock() {
             *popup = Some(nodes);
         }
+    }
+}
+
+impl pluto::browser::archive::Host for HostState {
+    async fn capture_active_tab(
+        &mut self,
+    ) -> Result<pluto::browser::archive::PageSnapshot, String> {
+        self.archive.capture_active_tab().map(|snap| {
+            pluto::browser::archive::PageSnapshot {
+                url: snap.url,
+                title: snap.title,
+                serialized_html: snap.serialized_html,
+                assets: snap
+                    .assets
+                    .into_iter()
+                    .map(|a| pluto::browser::archive::CapturedAsset {
+                        url: a.url,
+                        mime_type: a.mime_type,
+                        data: a.data,
+                    })
+                    .collect(),
+                captured_at_unix_ms: snap.captured_at_unix_ms,
+            }
+        })
+    }
+
+    async fn post_json(
+        &mut self,
+        url: String,
+        bearer_token: String,
+        json_body: String,
+    ) -> Result<String, String> {
+        self.archive.post_json(&url, &bearer_token, &json_body)
     }
 }
 
@@ -286,6 +469,18 @@ impl ExtensionHost {
         dir: &Path,
         tabs: Arc<dyn TabProvider>,
     ) -> Result<String, HostError> {
+        self.load_with_archive(dir, tabs, Arc::new(DenyArchive))
+    }
+
+    /// Like [`ExtensionHost::load`], with a real capture /
+    /// vault-upload provider for extensions whose signed
+    /// manifest asks for the `archive` permission (Record 172).
+    pub fn load_with_archive(
+        &mut self,
+        dir: &Path,
+        tabs: Arc<dyn TabProvider>,
+        archive: Arc<dyn ArchiveProvider>,
+    ) -> Result<String, HostError> {
         let verified = verify_extension(dir)?;
         let manifest = verified.manifest;
         let id = manifest.extension.id.clone();
@@ -313,6 +508,7 @@ impl ExtensionHost {
                 .memories(2)
                 .build(),
             tabs,
+            archive,
             popup: Arc::clone(&popup),
         };
         let mut store = Store::new(&self.engine, state);
@@ -449,6 +645,12 @@ impl ExtensionHost {
         }
         if caps.ui {
             pluto::browser::ui::add_to_linker::<
+                HostState,
+                wasmtime::component::HasSelf<HostState>,
+            >(&mut linker, |state| state)?;
+        }
+        if caps.archive {
+            pluto::browser::archive::add_to_linker::<
                 HostState,
                 wasmtime::component::HasSelf<HostState>,
             >(&mut linker, |state| state)?;

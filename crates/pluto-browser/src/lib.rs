@@ -2573,6 +2573,21 @@ impl PlutoBrowser {
     /// provider promised each URL the shell's next tab id, and
     /// the shell is single-threaded, so `new_tab` assigns
     /// exactly that id.
+    /// Record 172: ask the active tab's worker to capture its
+    /// live page for the archiver. Fire-and-forget: the answer
+    /// lands in `ext_tabs` via the `SnapshotCaptured` arm, and
+    /// the guest's synchronous capture call reads it from
+    /// there. Called on extension load, popup open, and after
+    /// every popup event, so the stored snapshot is never
+    /// older than the user's last interaction with the popup.
+    fn request_ext_capture(&mut self) {
+        let tab_id = self.active().id;
+        self.send_command_to(
+            tab_id,
+            BrowserToRenderer::CaptureSnapshot { request_id: tab_id },
+        );
+    }
+
     fn drain_ext_creates(&mut self) {
         for url in self.ext_tabs.take_pending_creates() {
             self.new_tab(url);
@@ -2595,6 +2610,10 @@ impl PlutoBrowser {
             .dispatch_ui_event(ext_id, widget_id, event_type, value)
             .map_err(|e| e.to_string())?;
         self.drain_ext_creates();
+        // Record 172: refresh the stored capture after every
+        // popup event, so a Save click archives the page as of
+        // the user's last interaction, not popup-open time.
+        self.request_ext_capture();
         match new_tree {
             Some(tree) => {
                 let summary = tree.summarize();
@@ -9421,6 +9440,19 @@ impl Application for PlutoBrowser {
                             bar.total = Some(total);
                             bar.current = current;
                             bar.tab_id = tab_id;
+                        }
+                    }
+                    RendererToBrowser::SnapshotCaptured { result, .. } => {
+                        // Record 172: a capture answer for the
+                        // archiver — store it keyed by tab; the
+                        // guest reads it synchronously on Save.
+                        // A failed capture is logged, never
+                        // stored over a good one.
+                        match result {
+                            Ok(page) => self.ext_tabs.store_capture(tab_id, page),
+                            Err(e) => {
+                                eprintln!("[pluto] tab capture failed: {e}");
+                            }
                         }
                     }
                     RendererToBrowser::DownloadChunk { download_id, bytes } => {
@@ -17307,7 +17339,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.38"));
+        assert!(response.output.contains("pluto 0.10.39"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17704,12 +17736,11 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.38"));
-        // The IPC protocol version (Record 161 bumped it 28 ->
-        // 29: `BrowserToRenderer` gains `SetViewportScroll`
-        // for scrollbar drags, appended last so existing
+        assert!(version.output.contains("0.10.39"));
+        // The IPC protocol version (Record 172 bumped it 29 ->
+        // 30: the capture channel, appended last so existing
         // postcard discriminants never move).
-        assert!(version.output.contains("29"));
+        assert!(version.output.contains("30"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17746,7 +17777,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.38"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.39"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

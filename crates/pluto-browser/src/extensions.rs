@@ -18,7 +18,9 @@
 use crate::Message;
 use cosmic::iced::Length;
 use cosmic::{Element, widget};
-use pluto_ext::{NativeWidget, TabInfo, TabProvider};
+use pluto_ext::{
+    ArchiveProvider, CapturedAsset, NativeWidget, PageSnapshot, TabInfo, TabProvider,
+};
 use std::sync::Mutex;
 
 /// The shell's tab provider: a snapshot of the real tabs,
@@ -27,6 +29,16 @@ pub struct BrowserTabProvider {
     tabs: Mutex<Vec<TabInfo>>,
     next_id: Mutex<u64>,
     pending_creates: Mutex<Vec<String>>,
+    /// Record 172: the freshest captured page, keyed by the
+    /// tab it came from. The shell requests a capture when an
+    /// extension loads, when its popup opens, and after every
+    /// popup event — the guest's `capture-active-tab` call is
+    /// synchronous on the shell thread, so it cannot block
+    /// waiting for the renderer's IPC reply (the reply is
+    /// delivered by the shell's own update loop; waiting would
+    /// deadlock). The snapshot is the live page as of the last
+    /// refresh, timestamped in the snapshot itself.
+    capture: Mutex<Option<(u64, pluto_ipc::CapturedPage)>>,
 }
 
 impl BrowserTabProvider {
@@ -35,6 +47,7 @@ impl BrowserTabProvider {
             tabs: Mutex::new(Vec::new()),
             next_id: Mutex::new(1),
             pending_creates: Mutex::new(Vec::new()),
+            capture: Mutex::new(None),
         }
     }
 
@@ -51,6 +64,13 @@ impl BrowserTabProvider {
 
     /// URLs the guest asked to open since the last drain, in
     /// order. The shell opens a real tab for each.
+    /// Record 172: store a capture answer from a tab's worker.
+    pub fn store_capture(&self, tab_id: u64, page: pluto_ipc::CapturedPage) {
+        if let Ok(mut capture) = self.capture.lock() {
+            *capture = Some((tab_id, page));
+        }
+    }
+
     pub fn take_pending_creates(&self) -> Vec<String> {
         self.pending_creates
             .lock()
@@ -97,6 +117,54 @@ impl TabProvider for BrowserTabProvider {
             pending.push(url.to_string());
         }
         Ok(tab)
+    }
+}
+
+impl ArchiveProvider for BrowserTabProvider {
+    fn capture_active_tab(&self) -> Result<PageSnapshot, String> {
+        let active = self
+            .active_tab()
+            .ok_or_else(|| "no active tab to capture".to_string())?;
+        let capture = self
+            .capture
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or_else(|| {
+                "no capture yet — open the extension popup so the shell                  can capture the active tab first"
+                    .to_string()
+            })?;
+        if capture.0 != active.id {
+            return Err(
+                "the stored capture is for a different tab — reopen the                  extension popup on this tab"
+                    .to_string(),
+            );
+        }
+        let page = capture.1;
+        Ok(PageSnapshot {
+            url: page.url,
+            title: page.title,
+            serialized_html: page.html,
+            assets: page
+                .assets
+                .into_iter()
+                .map(|a| CapturedAsset {
+                    url: a.url,
+                    mime_type: a.mime_type,
+                    data: a.data,
+                })
+                .collect(),
+            captured_at_unix_ms: page.captured_at_unix_ms,
+        })
+    }
+
+    fn post_json(
+        &self,
+        url: &str,
+        bearer_token: &str,
+        json_body: &str,
+    ) -> Result<String, String> {
+        pluto_ext::post_json_loopback(url, bearer_token, json_body)
     }
 }
 

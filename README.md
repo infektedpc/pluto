@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.38** (record 171). Pluto is under active
+Current version: **0.10.39** (record 172). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -106,10 +106,15 @@ directory (`~/.config/pluto/`).
   per-site toggles and stats.
 - **Extensions**: native Wasm only — no Chrome/Firefox WebExtension
   support, ever. Extensions are wasmtime components with Ed25519-signed
-  manifests, capability-gated `tabs`/`ui` imports, fuel and memory
-  limits, and popups rendered as native widgets. First slice shipped
-  (host, guest SDK, TabCounter sample); background workers, content
-  scripts, and distribution are not built yet.
+  manifests, capability-gated `tabs`/`ui`/`archive` imports, fuel
+  and memory limits, and popups rendered as native widgets. The
+  TabCounter sample and the Pluto Archiver ship as signed fixtures:
+  the archiver captures the live (post-JS) DOM of the active tab —
+  permission-gated, stylesheet assets from memory, no refetch —
+  and posts it to the local vault (`pluto-vault/`, 127.0.0.1:8420,
+  systemd `--user` unit included; `post-json` is loopback-only).
+  Background workers, content scripts, and distribution are not
+  built yet.
 - **Spatial canvas mode**: first slice — the mode switch only (menu
   entry, `canvas open|close`, Escape to leave). Nodes and dragging are
   not built yet.
@@ -239,6 +244,10 @@ partial. Absent rather than faked:
   registration on the next navigation. There is no secure-context
   gating anywhere in Pluto yet, so service workers register on
   plain `http://` too.
+- Archiver captures omit shadow-root contents, canvas bitmaps,
+  iframe documents, computed styles, and image bytes (stylesheet
+  assets only); the shell captures on popup open / popup events,
+  so Save archives the page as of the last popup interaction.
 - No declarative shadow DOM, `::slotted()` / `::part`, form-associated
   custom elements, or `ElementInternals`; shadow `<link>` stylesheets
   aren't fetched yet.
@@ -256,8 +265,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2104 tests, all passing** (12 ignored), as of
-record 171. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2110 tests, all passing** (12 ignored), as of
+record 172. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

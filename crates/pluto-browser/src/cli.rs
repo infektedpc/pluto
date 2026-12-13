@@ -620,9 +620,14 @@ impl PlutoBrowser {
                         Ok(host) => host,
                         Err(e) => return CliOutcome::err(e),
                     };
-                    match host.load(std::path::Path::new(&path), tabs) {
+                    match host.load_with_archive(
+                        std::path::Path::new(&path),
+                        tabs.clone(),
+                        tabs,
+                    ) {
                         Ok(id) => {
                             self.drain_ext_creates();
+                            self.request_ext_capture();
                             let name = self
                                 .ext_host
                                 .as_ref()
@@ -668,6 +673,7 @@ impl PlutoBrowser {
                         Some(Ok(tree)) => {
                             let summary = tree.summarize();
                             self.open_extension_popup = Some((id, tree));
+                            self.request_ext_capture();
                             CliOutcome::ok(format!("popup: {summary}"))
                         }
                         Some(Err(e)) => {

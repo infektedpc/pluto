@@ -3609,8 +3609,11 @@ async fn tab_main(
                         // change marks no DOM nodes dirty, so
                         // the incremental path would no-op and
                         // the restyle would never land).
-                        let document =
+                        let mut document =
                             state.host.lock().unwrap().current_document();
+                        if let Some(old) = &state.document {
+                            document.inherit_sheet_cache(old);
+                        }
                         state.document = Some(document.clone());
                         layout_and_submit(
                             &mut state,
@@ -4022,6 +4025,54 @@ async fn handle_single_command(
                 None => "No page loaded yet.".to_string(),
             };
             let _ = events.try_send(RendererToBrowser::DevToolsEvalResult { result });
+        }
+        BrowserToRenderer::CaptureSnapshot { request_id } => {
+            // Record 172 (M10 Rec 12): serialise the LIVE Dom
+            // from the host (post-JS state — the Document copy
+            // is only re-synced on re-layout), with the fetched
+            // stylesheet texts the document already holds as
+            // assets. No refetch, no canvas/shadow/iframe
+            // contents (see pluto_html::serialize_document).
+            // Always answer, so the requester never hangs.
+            let result = match &state.document {
+                None => Err("no page loaded in this tab".to_string()),
+                Some(document) => {
+                    let dom = state.host.lock().unwrap().dom_snapshot();
+                    let html = pluto_html::serialize_document(&dom);
+                    let mut assets: Vec<pluto_ipc::CapturedAsset> = document
+                        .sheet_cache()
+                        .iter()
+                        .map(|(url, text)| pluto_ipc::CapturedAsset {
+                            url: url.clone(),
+                            mime_type: "text/css".to_string(),
+                            data: text.clone().into_bytes(),
+                        })
+                        .collect();
+                    assets.sort_by(|a, b| a.url.cmp(&b.url));
+                    let total = html.len()
+                        + assets.iter().map(|a| a.data.len()).sum::<usize>();
+                    if total > 48 * 1024 * 1024 {
+                        Err(format!(
+                            "captured page is {total} bytes, over the 48 MiB capture cap"
+                        ))
+                    } else {
+                        Ok(pluto_ipc::CapturedPage {
+                            url: document.base_url().to_string(),
+                            title: state.last_title.clone(),
+                            html,
+                            assets,
+                            captured_at_unix_ms: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0),
+                        })
+                    }
+                }
+            };
+            let _ = events.try_send(RendererToBrowser::SnapshotCaptured {
+                request_id,
+                result,
+            });
         }
         BrowserToRenderer::SetOpener {
             opener_tab_id,
@@ -8885,7 +8936,10 @@ async fn relayout_and_submit(
     if !state.has_document {
         return;
     }
-    let document = state.host.lock().unwrap().current_document();
+    let mut document = state.host.lock().unwrap().current_document();
+    if let Some(old) = &state.document {
+        document.inherit_sheet_cache(old);
+    }
     state.document = Some(document.clone());
     // Record 128: the incremental path is only valid against the
     // retained tree built from the SAME document. During a

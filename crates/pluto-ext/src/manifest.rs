@@ -33,12 +33,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// Permissions an extension may ask for. This first slice knows
-/// exactly two: the two interfaces in `wit/browser.wit`. An
+/// Permissions an extension may ask for: the interfaces in
+/// `wit/browser.wit` (`tabs`/`ui` from Record 148, `archive`
+/// from Record 172). An
 /// unknown permission is a verification error, never silently
 /// dropped — a manifest asking for something the host cannot
 /// grant must fail loudly at load, not at first use.
-pub const KNOWN_PERMISSIONS: &[&str] = &["tabs", "ui"];
+pub const KNOWN_PERMISSIONS: &[&str] = &["tabs", "ui", "archive"];
 
 /// Hard cap on the component size the host will load: 64 MiB,
 /// the same cap as the IPC frames. A bigger file is rejected at
@@ -55,7 +56,7 @@ pub enum ManifestError {
     MissingExtension,
     #[error("manifest is missing the [signature] table — unsigned extensions do not load")]
     MissingSignature,
-    #[error("unknown permission {0:?} — known permissions are tabs, ui")]
+    #[error("unknown permission {0:?} — known permissions are tabs, ui, archive")]
     UnknownPermission(String),
     #[error("extension id {0:?} is not a valid id (lowercase letters, digits, dashes)")]
     BadId(String),
@@ -110,6 +111,7 @@ impl ExtensionManifest {
             match perm.as_str() {
                 "tabs" => caps.tabs = true,
                 "ui" => caps.ui = true,
+                "archive" => caps.archive = true,
                 other => return Err(ManifestError::UnknownPermission(other.to_string())),
             }
         }
@@ -138,6 +140,8 @@ impl ExtensionManifest {
 pub struct Capabilities {
     pub tabs: bool,
     pub ui: bool,
+    /// Record 172: capture-active-tab + loopback post-json.
+    pub archive: bool,
 }
 
 /// A verified extension directory: manifest + component bytes.
@@ -272,6 +276,9 @@ impl fmt::Display for Capabilities {
         }
         if self.ui {
             parts.push("ui");
+        }
+        if self.archive {
+            parts.push("archive");
         }
         write!(f, "{}", parts.join(","))
     }

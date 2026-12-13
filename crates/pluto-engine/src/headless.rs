@@ -252,6 +252,43 @@ impl HeadlessTab {
         }
     }
 
+    /// Capture the live page (Record 172, M10 Rec 12): the
+    /// serialised post-JS DOM plus in-memory stylesheet
+    /// assets, via the worker's `CaptureSnapshot` channel.
+    /// `Err` on timeout, a dead worker, or the worker's own
+    /// refusal (no page loaded, over the capture cap).
+    pub async fn capture_snapshot(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<pluto_ipc::CapturedPage, String> {
+        static NEXT_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let request_id =
+            NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self
+            .cmd_tx
+            .send(BrowserToRenderer::CaptureSnapshot { request_id })
+            .is_err()
+        {
+            return Err("renderer worker is gone".to_string());
+        }
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => return Err("capture timed out".to_string()),
+                event = self.next_event() => match event {
+                    Some(RendererToBrowser::SnapshotCaptured {
+                        request_id: got,
+                        result,
+                    }) if got == request_id => return result,
+                    Some(_) => continue,
+                    None => return Err("renderer worker is gone".to_string()),
+                },
+            }
+        }
+    }
+
     /// Shut the worker down and wait (bounded) for it to end.
     pub async fn shutdown(self) {
         let _ = self.cmd_tx.send(BrowserToRenderer::Shutdown);
@@ -379,6 +416,83 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        tab.shutdown().await;
+    }
+
+    /// Record 172 (M10 Rec 12): capture serialises the LIVE
+    /// DOM — the script-mutated title/text, not the fetched
+    /// bytes — and carries the fetched stylesheet as an asset
+    /// from memory.
+    #[tokio::test]
+    async fn record172_capture_snapshot_live_dom_over_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let (ctype, body) = if req.contains("/style.css") {
+                        ("text/css", "p { color: rgb(1, 2, 3); }")
+                    } else {
+                        (
+                            "text/html",
+                            "<!doctype html><title>before</title>                             <link rel=stylesheet href=/style.css>                             <p id=x>static</p>                             <script>document.title='after';                             document.getElementById('x').textContent='mutated-live';</script>",
+                        )
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/page", addr.port());
+        let mut tab = HeadlessTab::spawn();
+        tab.navigate(&url).await;
+        assert!(
+            tab.wait_commit(&url, Duration::from_secs(20)).await,
+            "local page commits"
+        );
+        // Wait for the script mutation to land.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let title = tab.eval("document.title", Duration::from_secs(5)).await;
+            if title.as_deref() == Some("after") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "script never ran");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let page = tab
+            .capture_snapshot(Duration::from_secs(10))
+            .await
+            .expect("capture succeeds");
+        assert_eq!(page.url, url);
+        assert_eq!(page.title, "after");
+        assert!(
+            page.html.contains("mutated-live"),
+            "live DOM text captured: {}",
+            page.html
+        );
+        assert!(
+            !page.html.contains(">static<"),
+            "fetched bytes must not win over live DOM: {}",
+            page.html
+        );
+        assert!(page.captured_at_unix_ms > 0);
+        let css = page
+            .assets
+            .iter()
+            .find(|a| a.url.ends_with("/style.css"))
+            .expect("stylesheet asset captured from memory");
+        assert_eq!(css.mime_type, "text/css");
+        assert!(String::from_utf8_lossy(&css.data).contains("rgb(1, 2, 3)"));
         tab.shutdown().await;
     }
 

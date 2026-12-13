@@ -367,6 +367,32 @@ impl Document {
         &self.base_url
     }
 
+    /// Fetched stylesheet texts by resolved URL (Record 172):
+    /// the subresource assets a capture can include from
+    /// memory, without refetching. Includes `@import` targets.
+    pub fn sheet_cache(&self) -> &HashMap<String, String> {
+        &self.sheet_cache
+    }
+
+    /// Carry another document's fetched stylesheet texts into
+    /// this one (Record 172): the host's `current_document`
+    /// re-sync builds from parts with an empty cache, and the
+    /// tab thread replaces its retained document with it on
+    /// every re-layout — without this, the sheet texts the
+    /// load fetched (the capture assets, and the late-sheet
+    /// merge input) were silently dropped at the first
+    /// re-layout. Only same-URL documents inherit; a new
+    /// navigation starts clean.
+    pub fn inherit_sheet_cache(&mut self, old: &Document) {
+        if self.base_url == old.base_url {
+            for (url, text) in &old.sheet_cache {
+                self.sheet_cache
+                    .entry(url.clone())
+                    .or_insert_with(|| text.clone());
+            }
+        }
+    }
+
     /// The effective base URL relative URLs resolve against: the
     /// first `<base href>` in tree order, resolved against
     /// [`Document::base_url`] — or the document URL itself when
