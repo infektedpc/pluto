@@ -20,11 +20,11 @@ use std::time::Duration;
 
 use futures_channel::mpsc;
 use futures_util::StreamExt;
-use pluto_embed::{EmbedEvent, EmbedView, InputEvent, NavigateOptions};
+use pluto_embed::{EmbedConfig, EmbedEvent, EmbedView, InputEvent, NavigateOptions};
 use pluto_ipc::{command_channel, BrowserToRenderer, CommandSender, RendererToBrowser};
 use tokio::task::JoinHandle;
 
-use crate::renderer::run_worker;
+use crate::renderer::run_worker_with_scripting;
 use crate::EngineMessage;
 
 /// What one [`HeadlessTab::eval_outcome`] call observed.
@@ -102,18 +102,49 @@ pub struct HeadlessTab {
 }
 
 impl HeadlessTab {
-    /// Spawn a worker tab. Must be called from inside a tokio runtime.
+    /// Spawn a worker tab with the default config (JavaScript
+    /// on). Must be called from inside a tokio runtime.
     pub fn spawn() -> Self {
+        // Exactly the pre-171 spawn: no initial resize/theme/
+        // visibility commands, so existing hosts (the WPT
+        // runner) see byte-identical behaviour.
+        Self::spawn_inner(EmbedConfig::default(), false)
+    }
+
+    /// Spawn a worker tab from an [`EmbedConfig`] (record
+    /// 171): geometry, visibility, and theme are applied as
+    /// the host's initial state, and `javascript: false`
+    /// spawns the no-JS static widget mode — no QuickJS realm
+    /// or media stack is ever created for the tab, page
+    /// scripts never execute or fetch, and `<noscript>`
+    /// content renders. Must be called from inside a tokio
+    /// runtime.
+    pub fn spawn_with_config(config: EmbedConfig) -> Self {
+        Self::spawn_inner(config, true)
+    }
+
+    fn spawn_inner(config: EmbedConfig, apply_initial: bool) -> Self {
         let home = HomeGuard::temp();
         let (cmd_tx, cmd_rx) = command_channel();
         let (event_tx, event_rx) = mpsc::channel(100);
-        let handle = tokio::spawn(run_worker(0, cmd_rx, event_tx));
-        Self {
+        let handle = tokio::spawn(run_worker_with_scripting(
+            0,
+            cmd_rx,
+            event_tx,
+            config.javascript,
+        ));
+        let mut tab = Self {
             cmd_tx,
             event_rx,
             handle,
             _home: home,
+        };
+        if apply_initial {
+            tab.resize(config.width, config.height);
+            tab.set_dark_theme(config.dark_theme);
+            tab.set_visible(config.visible);
         }
+        tab
     }
 
     /// Navigate the tab to `url`.
@@ -611,6 +642,184 @@ mod tests {
         } else {
             assert_eq!(title, "webgl:255,0,0,255:0");
         }
+        tab.shutdown().await;
+    }
+
+    /// Record 171 (no-JS static widget mode), end to end over
+    /// local HTTP through ONLY the embed surface: a page whose
+    /// inline + external scripts mutate the title, with a
+    /// `<noscript>` block and a link. With `javascript: false`
+    /// the title never mutates, the external script is never
+    /// even fetched, the noscript text paints (glyph count),
+    /// eval answers honestly that JS is disabled (no realm
+    /// exists to eval in), and the link still navigates. The
+    /// same page with JS on mutates and fetches, as today.
+    #[tokio::test]
+    async fn record171_no_js_mode_static_page() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Routes server with a hit counter for the script.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let script_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits = std::sync::Arc::clone(&script_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let hits = std::sync::Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let (content_type, body): (&str, String) = match path.as_str() {
+                        "/x.js" => {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "text/javascript",
+                                "document.title = 'mutated-external';".to_string(),
+                            )
+                        }
+                        "/two" => (
+                            "text/html",
+                            "<!doctype html><title>two</title><p>second page</p>".to_string(),
+                        ),
+                        _ => (
+                            "text/html",
+                            "<!doctype html><title>static</title>                             <style>body{margin:0} a{display:block;width:200px;height:40px}</style>                             <a href=\"/two\">go-two</a>                             <noscript><p>noscript-visible-text</p></noscript>                             <script>document.title = 'mutated-inline';</script>                             <script src=\"/x.js\"></script>"
+                                .to_string(),
+                        ),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let two_url = format!("http://127.0.0.1:{}/two", addr.port());
+
+        fn glyph_count(frame: &pluto_embed::Frame) -> usize {
+            frame
+                .display
+                .0
+                .iter()
+                .map(|item| match item {
+                    pluto_paint::DisplayItem::Glyphs { glyphs, .. } => glyphs.len(),
+                    _ => 0,
+                })
+                .sum()
+        }
+
+        // --- No-JS view ---
+        let mut view = HeadlessTab::spawn_with_config(EmbedConfig {
+            javascript: false,
+            ..EmbedConfig::default()
+        });
+        EmbedView::navigate(&mut view, &url);
+        // Collect until commit + a painted frame, then settle
+        // briefly so a (buggy) late script would have landed.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (mut committed, mut titles, mut glyphs) = (false, Vec::new(), 0usize);
+        while !committed || glyphs == 0 {
+            let event = tokio::time::timeout_at(deadline, view.next_embed_event())
+                .await
+                .expect("embed events arrive before the deadline")
+                .expect("worker alive");
+            match event {
+                EmbedEvent::NavigationCommitted { url: got, .. } => {
+                    assert_eq!(got, url);
+                    committed = true;
+                }
+                EmbedEvent::TitleChanged { title } => titles.push(title),
+                EmbedEvent::FrameReady(frame) => {
+                    glyphs = glyphs.max(glyph_count(&frame));
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            script_hits.load(Ordering::SeqCst),
+            0,
+            "external script must not even be fetched in no-JS mode"
+        );
+        assert!(
+            titles.iter().all(|t| t == "static"),
+            "title must never mutate without JS: {titles:?}"
+        );
+        // "go-two" (6) + "noscript-visible-text" (21) glyphs.
+        assert!(
+            glyphs >= 27,
+            "noscript text paints in no-JS mode (glyphs={glyphs})"
+        );
+        // No realm exists: eval says so honestly.
+        assert_eq!(
+            view.eval("1 + 2", Duration::from_secs(5)).await.as_deref(),
+            Some("JavaScript is disabled in this view (no-JS mode).")
+        );
+        // The link still navigates: click at (20, 20), inside
+        // the 200x40 block link at the top-left.
+        for kind in [pluto_embed::PointerKind::Down, pluto_embed::PointerKind::Up] {
+            EmbedView::input(
+                &mut view,
+                InputEvent::Pointer {
+                    kind,
+                    x: 20.0,
+                    y: 20.0,
+                    button: Some(0),
+                    buttons: 1,
+                    modifiers: pluto_embed::Modifiers::default(),
+                    timestamp_ms: 0,
+                    pointer_id: 0,
+                },
+            );
+        }
+        assert!(
+            view.wait_commit(&two_url, Duration::from_secs(20)).await,
+            "link click navigates in no-JS mode"
+        );
+        view.shutdown().await;
+
+        // --- Same page, JS on (today's behaviour) ---
+        let mut tab = HeadlessTab::spawn();
+        tab.navigate(&url).await;
+        assert!(
+            tab.wait_commit(&url, Duration::from_secs(20)).await,
+            "local page commits with JS on"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let title = tab
+                .eval("document.title", Duration::from_secs(5))
+                .await
+                .unwrap_or_default();
+            if title == "mutated-external" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scripts must run with JS on (title={title:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            script_hits.load(Ordering::SeqCst) >= 1,
+            "external script fetched with JS on"
+        );
         tab.shutdown().await;
     }
 }

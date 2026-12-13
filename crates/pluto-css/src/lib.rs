@@ -3042,7 +3042,27 @@ impl Stylesheet {
     /// [`Origin::Ua`] and `source_order` starting at 0. This replaces
     /// the hardcoded defaults previously kept in `pluto-layout`.
     pub fn ua() -> Stylesheet {
-        Self::parse_with_origin(UA_CSS, Origin::Ua)
+        Self::ua_with_scripting(true)
+    }
+
+    /// The UA stylesheet for a view with scripting on or off
+    /// (record 171, no-JS mode). Identical to [`Stylesheet::ua`]
+    /// except the hidden-elements rule: with scripting off,
+    /// `<noscript>` contents parse as real elements and must
+    /// render, so `noscript` leaves the `display: none` list
+    /// (the HTML rendering rules apply that rule only when
+    /// scripting is enabled). Everything else — including
+    /// `script` staying hidden — is unchanged.
+    pub fn ua_with_scripting(scripting_enabled: bool) -> Stylesheet {
+        if scripting_enabled {
+            return Self::parse_with_origin(UA_CSS, Origin::Ua);
+        }
+        let css = UA_CSS.replace(
+            "head, title, style, script, meta, link, base, noscript { display: none; }",
+            "head, title, style, script, meta, link, base { display: none; }",
+        );
+        debug_assert_ne!(css, UA_CSS, "UA hidden-elements rule drifted from ua_with_scripting");
+        Self::parse_with_origin(&css, Origin::Ua)
     }
 
     fn parse_with_origin(css: &str, origin: Origin) -> Self {
@@ -3776,12 +3796,15 @@ struct RuleCtx {
 /// table/form defaults.
 pub const UA_CSS: &str = r#"
 html { display: block; }
-/* Google search on-box 2026-11-29: with scripting on (always, in
-   Pluto) a <noscript> block's contents are one raw-text node, and
+/* Google search on-box 2026-11-29: with scripting on a
+   <noscript> block's contents are one raw-text node, and
    every real browser hides the element — without this its ~265
-   fallback chars painted as the page's only visible content. If a
-   JS-off mode ever lands, this rule must go with it: scripting-off
-   noscript contents are real elements and must render. */
+   fallback chars painted as the page's only visible content.
+   Record 171 (no-JS mode): the scripting-off UA sheet
+   (`Stylesheet::ua_with_scripting(false)`) drops `noscript`
+   from this rule — scripting-off noscript contents are real
+   elements and must render. The rule text below is matched
+   exactly by that variant; keep them in sync. */
 head, title, style, script, meta, link, base, noscript { display: none; }
 body { display: block; margin: 8px; }
 div, section, article, header, footer, nav, main, aside, figure, figcaption, blockquote, pre, hr, form, fieldset, address, dl, dt, dd, details, summary { display: block; }
@@ -9980,6 +10003,36 @@ mod tests {
     }
 
     // ---- R7: UA stylesheet ----
+
+    #[test]
+    fn ua_stylesheet_no_js_keeps_noscript_visible() {
+        // Record 171: scripting off drops `noscript` from the
+        // UA display:none list (its contents are real elements
+        // then); scripting on keeps today's sheet byte-for-byte
+        // in rule count, and `script` stays hidden either way.
+        let on = Stylesheet::ua_with_scripting(true);
+        let off = Stylesheet::ua_with_scripting(false);
+        assert!(on.errors.is_empty(), "errors: {:?}", on.errors);
+        assert!(off.errors.is_empty(), "errors: {:?}", off.errors);
+        assert_eq!(on.rules.len(), off.rules.len());
+        let hidden = |sheet: &Stylesheet| -> Vec<String> {
+            sheet
+                .rules
+                .iter()
+                .filter(|r| {
+                    r.declarations
+                        .iter()
+                        .any(|d| d.property == "display" && d.value == Value::Keyword("none".to_string()))
+                })
+                .flat_map(|r| r.selectors.iter().map(|sel| format!("{sel:?}")).collect::<Vec<_>>())
+                .collect()
+        };
+        let on_hidden = hidden(&on).join(" ");
+        let off_hidden = hidden(&off).join(" ");
+        assert!(on_hidden.contains("noscript"), "scripting on hides noscript: {on_hidden}");
+        assert!(!off_hidden.contains("noscript"), "scripting off shows noscript: {off_hidden}");
+        assert!(off_hidden.contains("script"), "script stays hidden: {off_hidden}");
+    }
 
     #[test]
     fn ua_stylesheet_parses_cleanly() {

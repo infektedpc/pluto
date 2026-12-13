@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.37** (record 170). Pluto is under active
+Current version: **0.10.38** (record 171). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -160,6 +160,24 @@ fn main() {
 The libcosmic shell drives each tab through this same surface — the
 embedded engine is the browser's engine, not a fork of it.
 
+**No-JS static mode** (record 171) is for lightweight surfaces — a
+desktop widget, a docs viewer, a kiosk page. Spawn with
+`HeadlessTab::spawn_with_config(EmbedConfig { javascript: false, ..Default::default() })`
+(or `renderer::run_tab_with_scripting(id, tx, false)` for the process
+model): no QuickJS runtime or realm is created, no media stack
+starts, and page scripts — inline, external, module, event-handler
+attributes, `javascript:` links — never execute; external scripts are
+not even fetched. The page still loads, styles, lays out, paints,
+scrolls, and follows links; `<noscript>` content renders, images and
+stylesheets load, and CSS animations/transitions still run (they are
+engine-driven, not script-driven). What degrades, honestly: canvas
+paints blank, `<video>` shows its poster but never plays, forms submit
+by Enter but a submit-button click does nothing, and
+`<details>`/`<summary>` shows its content expanded (no native toggle
+yet, in either mode). The mode is fixed when the view spawns — there
+is no realm to switch on later. The shell exposes the same switch as
+Settings → JavaScript, applying to new tabs.
+
 ## Crate map
 
 | Crate | What it is |
@@ -238,8 +256,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2100 tests, all passing** (12 ignored), as of
-record 170. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2104 tests, all passing** (12 ignored), as of
+record 171. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

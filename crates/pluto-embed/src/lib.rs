@@ -70,6 +70,20 @@ pub struct EmbedConfig {
     pub visible: bool,
     /// Whether the host prefers a dark page theme.
     pub dark_theme: bool,
+    /// Whether JavaScript runs in this view (record 171).
+    /// `true` (the default) is the full browser: a QuickJS
+    /// realm per navigation, page scripts, workers, media.
+    /// `false` is the no-JS static widget mode: no JS realm
+    /// is ever created, no media stack initialises, page
+    /// scripts (inline, external, module, event-handler
+    /// attributes, `javascript:` URLs) never execute and
+    /// external scripts are not even fetched — the page
+    /// parses with scripting off, so `<noscript>` content
+    /// renders, and it still styles, lays out, paints,
+    /// scrolls, and follows links. For lightweight surfaces:
+    /// desktop widgets, docs viewers, kiosk pages. Fixed at
+    /// spawn: a view does not switch modes mid-life.
+    pub javascript: bool,
 }
 
 impl Default for EmbedConfig {
@@ -79,6 +93,7 @@ impl Default for EmbedConfig {
             height: 768.0,
             visible: true,
             dark_theme: true,
+            javascript: true,
         }
     }
 }

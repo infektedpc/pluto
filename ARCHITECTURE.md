@@ -2839,6 +2839,64 @@ privacy controls, and extensibility.
   (`ALIASED_LINE_WIDTH_RANGE` is `[1, 1]`); video elements
   are not texture sources yet; unpack colorspace
   conversion is accepted but not performed).
+  And the no-JS static widget mode (Record 171: last in
+  Joel's API queue — "no-JS mode, skip the rest"; capability
+  manifests, shared buffers, and freeze/replay were
+  explicitly skipped and are not built. The switch is
+  `EmbedConfig::javascript` (default `true`, byte-identical
+  behaviour), fixed when a view spawns:
+  `HeadlessTab::spawn_with_config` for in-process hosts,
+  `renderer::run_tab_with_scripting` for the process model,
+  where the flag rides the child command line as `--no-js`
+  beside `--renderer <fd> --tab-id <n>`. The shell exposes
+  it as Settings → JavaScript, persisted in
+  `preferences.json`, captured per tab at creation, so
+  toggling affects new tabs and never restarts a live
+  renderer. With scripting off, the tab thread never
+  constructs a `TabJs`: no QuickJS runtime, realm, or event
+  loop exists, and because media sessions are only ever
+  requested through the JS host, no pluto-media init happens
+  either. The load path carries the flag end to end
+  (`LoadSinks::scripting`): the HTML parser runs with
+  scripting disabled, so `<noscript>` contents parse as real
+  elements; script discoveries (inline, external, module)
+  are skipped before any fetch — external scripts are not
+  even requested, and the preload scanner skips script
+  destinations too; parser-paused scripts resume without
+  executing; the end-of-parse defer drain and
+  `DOMContentLoaded` dispatch (both JS-realm work) are
+  skipped, while the document still commits to the host for
+  layout. Layout selects the UA stylesheet variant
+  (`Stylesheet::ua_with_scripting`) that drops `noscript`
+  from the `display: none` list, so noscript content
+  paints; `script` stays hidden. Link clicks navigate
+  natively as before, except `javascript:` links, which are
+  ignored instead of erroring; event-handler attributes
+  never fire because there is no realm to dispatch into;
+  DevTools eval answers "JavaScript is disabled in this
+  view (no-JS mode)." A no-JS tab never registers as a
+  service-worker client, so SW fetch interception never
+  applies to it. What still works, verified: stylesheets,
+  images, fonts, find-in-page, zoom, scroll, hover restyle,
+  form typing/focus and Enter-to-submit, meta refresh, and
+  CSS animations/transitions (the animation engine ticks in
+  the tab thread independent of JS). What degrades,
+  honestly: canvas paints blank (fallback children do not
+  render as such), `<video>` paints its poster but never
+  plays, a submit-button click does nothing (only Enter
+  submits natively), and `<details>`/`<summary>` content
+  shows expanded — there is no native toggle in either
+  mode yet. Proven by an engine test over local HTTP
+  through only the embed surface (title never mutates,
+  external script hit-count stays zero, noscript glyphs
+  paint, eval names the mode, link click navigates; the
+  same page with JS on mutates and fetches), a layout test
+  (noscript paints with scripting off, mirroring the
+  scripting-on raw-text test), a CSS test (UA sheet variant
+  rule-for-rule), and a renderer-args parse test. Lighter,
+  stated without invented numbers: the realm, its event
+  loop, and the media stack are never constructed — the
+  test proves absence, not a measured delta).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

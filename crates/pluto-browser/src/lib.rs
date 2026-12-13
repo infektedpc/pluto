@@ -201,6 +201,11 @@ enum SandboxEvent {
 struct Tab {
     /// Shell-assigned id, echoed by the worker (never hardcoded 0).
     id: u64,
+    /// Record 171 (no-JS mode): whether this tab's renderer
+    /// runs JavaScript, captured from the setting when the tab
+    /// was created. Fixed for the tab's life — toggling the
+    /// setting affects new tabs, never a live renderer.
+    javascript: bool,
     /// Web or chrome tab (see `TabKind`).
     kind: TabKind,
     /// The tab's compositor holder (Stage 4 #3): the last-good
@@ -468,6 +473,7 @@ impl Tab {
     fn new(id: u64, url: String) -> Self {
         Self {
             id,
+            javascript: true,
             kind: TabKind::Web,
             compositor: Compositor::new(),
             renderer_tx: None,
@@ -1124,6 +1130,12 @@ pub struct PlutoBrowser {
     /// scrolling" checkbox, persisted in `preferences.json`.
     /// Off by default.
     reverse_scrolling: bool,
+    /// Record 171 (no-JS mode): whether NEW tabs run
+    /// JavaScript, toggled by the settings page's
+    /// "JavaScript" checkbox, persisted in
+    /// `preferences.json`. On by default; existing tabs keep
+    /// the mode they were created with.
+    javascript: bool,
     /// Whether the bookmarks bar is in edit mode (bookmarks
     /// round, 2026-11-28): toggled by the pencil at the bar's
     /// far right; chips show a × to remove them, and chip clicks
@@ -1334,6 +1346,8 @@ pub enum Message {
     /// (record 143, M10 Rec 8): flip the wheel direction
     /// (persisted, takes effect immediately).
     ToggleReverseScrolling,
+    /// Record 171: flip the JavaScript setting for new tabs.
+    ToggleJavaScript,
     /// The settings page's "HTTPS-only" checkbox (record 149):
     /// when on, every `http://` address is rewritten to
     /// `https://` (except IP literals / localhost and the
@@ -1857,7 +1871,9 @@ impl PlutoBrowser {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(Tab::new(id, url));
+        let mut tab = Tab::new(id, url);
+        tab.javascript = self.javascript;
+        self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.sync_window_title();
     }
@@ -1874,8 +1890,9 @@ impl PlutoBrowser {
     ) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs
-            .push(Tab::new_script_opened(id, url, name, opener));
+        let mut tab = Tab::new_script_opened(id, url, name, opener);
+        tab.javascript = self.javascript;
+        self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.sync_window_title();
         id
@@ -2162,7 +2179,9 @@ impl PlutoBrowser {
             if new_id >= self.next_tab_id {
                 self.next_tab_id = new_id.saturating_add(1);
             }
-            self.tabs.push(Tab::new_frozen(new_id, state));
+            let mut tab = Tab::new_frozen(new_id, state);
+            tab.javascript = self.javascript;
+            self.tabs.push(tab);
             restored += 1;
         }
         if restored > 0 {
@@ -2855,6 +2874,7 @@ impl PlutoBrowser {
         save_shell_prefs(&ShellPrefs {
             show_bookmarks_bar: self.show_bookmarks_bar,
             reverse_scrolling: self.reverse_scrolling,
+            javascript: self.javascript,
             theme: self.theme_pref,
             homepage: self.homepage.clone(),
             search_provider: self.search_provider,
@@ -4549,6 +4569,21 @@ impl PlutoBrowser {
             ),
             widget::text(
                 "When on, every http:// address is rewritten to https:// before loading. Off by default: http:// loads over plain HTTP. HSTS sites still upgrade — that is the site's own instruction, not this setting. Applies immediately.",
+            )
+            .size(12)
+            .into(),
+            widget::text("JavaScript").size(12).into(),
+            option(
+                if self.javascript {
+                    "JavaScript ✓".to_string()
+                } else {
+                    "JavaScript".to_string()
+                },
+                self.javascript,
+                Message::ToggleJavaScript,
+            ),
+            widget::text(
+                "Off is the no-JS static mode: new tabs parse, style, and paint without a JavaScript engine — scripts never run or load, <noscript> content shows, links and scrolling still work. Applies to new tabs; open tabs keep their mode.",
             )
             .size(12)
             .into(),
@@ -7376,6 +7411,10 @@ struct ShellPrefs {
     /// the key loads as off, so existing behaviour is
     /// unchanged unless Joel turns it on.
     reverse_scrolling: bool,
+    /// Record 171 (no-JS mode): whether new tabs run
+    /// JavaScript. On by default — an old prefs file without
+    /// the key loads as on.
+    javascript: bool,
 }
 
 impl Default for ShellPrefs {
@@ -7389,6 +7428,7 @@ impl Default for ShellPrefs {
             devtools_view: DevToolsView::default(),
             window_geometry: None,
             reverse_scrolling: false,
+            javascript: true,
         }
     }
 }
@@ -7462,6 +7502,11 @@ fn load_shell_prefs() -> ShellPrefs {
     if let Some(JsonValue::Bool(reverse)) = parsed.get("reverse_scrolling") {
         prefs.reverse_scrolling = *reverse;
     }
+    // Record 171: JavaScript for new tabs — a missing key
+    // (an old prefs file) loads as on.
+    if let Some(JsonValue::Bool(javascript)) = parsed.get("javascript") {
+        prefs.javascript = *javascript;
+    }
     prefs
 }
 
@@ -7472,7 +7517,7 @@ fn save_shell_prefs(prefs: &ShellPrefs) {
         return;
     };
     let mut text = format!(
-        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{},\"reverse_scrolling\":{}}}",
+        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{},\"reverse_scrolling\":{},\"javascript\":{}}}",
         prefs.show_bookmarks_bar,
         json_escape(prefs.theme.key()),
         json_escape(&prefs.homepage),
@@ -7480,6 +7525,7 @@ fn save_shell_prefs(prefs: &ShellPrefs) {
         prefs.devtools_height_frac,
         json_escape(prefs.devtools_view.key()),
         prefs.reverse_scrolling,
+        prefs.javascript,
     );
     // Record 135: the saved geometry rides in the same file,
     // as an optional key — an old file without it loads as
@@ -7953,9 +7999,13 @@ fn to_modifiers(m: cosmic::iced::keyboard::Modifiers) -> pluto_ipc::Modifiers {
 /// in `pluto-engine` (`renderer::run_tab`); this wrapper is
 /// the shell's half — an iced stream channel bridging engine
 /// messages onto the shell's `Message` type.
-fn renderer_subscription_for_tab(tab_id: u64) -> cosmic::iced::Subscription<Message> {
-    cosmic::iced::Subscription::run_with(tab_id, |tab_id| {
+fn renderer_subscription_for_tab(
+    tab_id: u64,
+    javascript: bool,
+) -> cosmic::iced::Subscription<Message> {
+    cosmic::iced::Subscription::run_with((tab_id, javascript), |(tab_id, javascript)| {
         let tab_id = *tab_id;
+        let javascript = *javascript;
         cosmic::iced::stream::channel(100, async move |mut output| {
             use cosmic::iced::futures::SinkExt;
             let (engine_tx, mut engine_rx) = futures_channel::mpsc::channel(100);
@@ -7978,7 +8028,10 @@ fn renderer_subscription_for_tab(tab_id: u64) -> cosmic::iced::Subscription<Mess
                     }
                 }
             };
-            cosmic::iced::futures::future::join(renderer::run_tab(tab_id, engine_tx), forward)
+            cosmic::iced::futures::future::join(
+                renderer::run_tab_with_scripting(tab_id, engine_tx, javascript),
+                forward,
+            )
                 .await;
         })
     })
@@ -8116,6 +8169,7 @@ impl Application for PlutoBrowser {
             eprintln!("[pluto] bundled Pluto icon undecodable; tabs show letters");
         }
         let mut first_tab = Tab::new(0, url.clone());
+        first_tab.javascript = prefs.javascript;
         // Persisted history stores URL + title (Record 139, M10
         // Rec 5; a version-1 file loads with no titles) —
         // restored entries have no state and no scroll.
@@ -8157,6 +8211,7 @@ impl Application for PlutoBrowser {
             // persisted preferences; off on a first run or an
             // old prefs file without the key.
             reverse_scrolling: prefs.reverse_scrolling,
+            javascript: prefs.javascript,
             bookmarks_edit_mode: false,
             bar_context_menu: None,
             bar_context_chip: false,
@@ -8299,7 +8354,7 @@ impl Application for PlutoBrowser {
             // When the tab converts to a web tab the
             // subscription re-evaluates and the worker starts.
             .filter(|tab| !tab.is_settings())
-            .map(|tab| renderer_subscription_for_tab(tab.id))
+            .map(|tab| renderer_subscription_for_tab(tab.id, tab.javascript))
             .collect();
         subscriptions.push(cosmic::iced::event::listen_with(window_visibility));
         subscriptions.push(cosmic::iced::event::listen_with(keyboard_event));
@@ -10940,6 +10995,13 @@ impl Application for PlutoBrowser {
                 // so the toggle takes effect immediately, with
                 // no restart and no worker round-trip.
                 self.reverse_scrolling = !self.reverse_scrolling;
+                self.save_prefs();
+            }
+            Message::ToggleJavaScript => {
+                // Record 171: flip + persist at once. Only new
+                // tabs read it (each tab captures the flag at
+                // creation), so no live renderer restarts.
+                self.javascript = !self.javascript;
                 self.save_prefs();
             }
             Message::ToggleHttpsOnly => {
@@ -17245,7 +17307,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.37"));
+        assert!(response.output.contains("pluto 0.10.38"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17642,7 +17704,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.37"));
+        assert!(version.output.contains("0.10.38"));
         // The IPC protocol version (Record 161 bumped it 28 ->
         // 29: `BrowserToRenderer` gains `SetViewportScroll`
         // for scrollbar drags, appended last so existing
@@ -17684,7 +17746,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.37"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.38"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

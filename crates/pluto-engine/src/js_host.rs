@@ -4872,6 +4872,14 @@ pub struct LoadHooks {
     epoch: u64,
     exec_tx: UnboundedSender<ExecMsg>,
     host: Rc<std::sync::Mutex<BrowserDomHost>>,
+    /// Record 171 (no-JS mode): when false, the execution seams
+    /// (`paused_script` / `async_ready` / the defer drain inside
+    /// `parse_finished`) are no-ops — no `ExecMsg` is ever sent,
+    /// so no realm is created to receive one. The parser-facing
+    /// duties stay: the host still follows the parser's shared
+    /// `Dom`, so relayouts, hit-tests, and form editing read the
+    /// live document exactly as they do with JS on.
+    scripting: bool,
 }
 
 impl LoadHooks {
@@ -4880,10 +4888,22 @@ impl LoadHooks {
         exec_tx: UnboundedSender<ExecMsg>,
         host: Rc<std::sync::Mutex<BrowserDomHost>>,
     ) -> Self {
+        Self::with_scripting(epoch, exec_tx, host, true)
+    }
+
+    /// Like [`LoadHooks::new`], with the view's scripting flag
+    /// (record 171).
+    pub fn with_scripting(
+        epoch: u64,
+        exec_tx: UnboundedSender<ExecMsg>,
+        host: Rc<std::sync::Mutex<BrowserDomHost>>,
+        scripting: bool,
+    ) -> Self {
         Self {
             epoch,
             exec_tx,
             host,
+            scripting,
         }
     }
 
@@ -4990,6 +5010,11 @@ impl LoadHooks {
         paused: &ScriptPaused,
         bytes: &[u8],
     ) {
+        // Record 171: no-JS mode never executes (the load does
+        // not even fetch the bytes; this is the belt).
+        if !self.scripting {
+            return;
+        }
         // Parser-blocking scripts are always classic (the parser
         // never pauses for defer / async / module scripts). The
         // `DocumentWriter` nesting level is raised around the
@@ -5021,6 +5046,10 @@ impl LoadHooks {
         ready: Vec<QueuedScript>,
         bytes_by_src: &std::collections::HashMap<String, Vec<u8>>,
     ) {
+        // Record 171: no-JS mode never executes.
+        if !self.scripting {
+            return;
+        }
         // Arrival order only — the queue already ordered them. Each
         // async script also runs under the nesting guard (it
         // executes during the parse, so `document.write` from it
@@ -5047,6 +5076,16 @@ impl LoadHooks {
     }
 
     async fn parse_finished_inner(&mut self, document: Document) -> Document {
+        // Record 171 (no-JS mode): no defer drain, no
+        // `DOMContentLoaded`, no realm round trip. The host
+        // still takes the finished document's sheet/base (the
+        // `finish_page` preamble), so relayouts re-sync from
+        // the live `Dom` with the right styles.
+        if !self.scripting {
+            self.host.lock().unwrap().set_parser(None);
+            self.host.lock().unwrap().set_document(&document);
+            return document;
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .exec_tx
