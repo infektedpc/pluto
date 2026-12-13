@@ -144,6 +144,12 @@ pub const NO_SANDBOX_ENV: &str = "PLUTO_NO_SANDBOX";
 /// The CLI form of the escape hatch; see [`NO_SANDBOX_ENV`].
 pub const NO_SANDBOX_ARG: &str = "--no-sandbox";
 
+/// Record 171 (no-JS mode): `--renderer <fd> --no-js` runs the
+/// child with scripting disabled — no QuickJS realm, no media
+/// stack, `<noscript>` renders. Set by the spawning host from
+/// the view's config, never by a page.
+pub const NO_JS_ARG: &str = "--no-js";
+
 /// Dev-only diagnostic (child only, never set in production):
 /// install the seccomp filter with `SECCOMP_RET_TRAP` instead of
 /// `KILL_PROCESS`, plus a `SIGSYS` handler that prints the blocked
@@ -162,26 +168,38 @@ pub const SANDBOX_NETNS_ENV: &str = "PLUTO_SANDBOX_NET_NS";
 /// Set to `"0"` (child only) to skip the chroot layer.
 pub const SANDBOX_CHROOT_ENV: &str = "PLUTO_SANDBOX_CHROOT";
 
-/// Parse the `--renderer <fd> [--tab-id <n>]` arguments, if
-/// present. Returns the inherited IPC socket fd and the shell-
-/// assigned tab id (Stage 11 Rec 4: the id is assigned by the
-/// shell and echoed by the worker — nothing hardcodes 0
-/// anymore), or `None` for a normal browser launch. `--tab-id`
-/// defaults to 0 when absent, for children spawned before the
-/// flag existed. Any other flag is ignored here (record 131:
-/// there is no decorations parser anymore — CSD is unconditional).
-pub fn parse_renderer_args() -> Option<(RawFd, u64)> {
-    let mut args = std::env::args().skip(1);
+/// Parse the `--renderer <fd> [--tab-id <n>] [--no-js]`
+/// arguments, if present. Returns the inherited IPC socket fd,
+/// the shell-assigned tab id (Stage 11 Rec 4: the id is
+/// assigned by the shell and echoed by the worker — nothing
+/// hardcodes 0 anymore), and whether scripting is enabled
+/// (record 171: `--no-js` disables it), or `None` for a normal
+/// browser launch. `--tab-id` defaults to 0 when absent, for
+/// children spawned before the flag existed. Any other flag is
+/// ignored here (record 131: there is no decorations parser
+/// anymore — CSD is unconditional).
+pub fn parse_renderer_args() -> Option<(RawFd, u64, bool)> {
+    parse_renderer_args_from(std::env::args().skip(1))
+}
+
+/// Pure half of [`parse_renderer_args`], for tests.
+fn parse_renderer_args_from(
+    args: impl IntoIterator<Item = String>,
+) -> Option<(RawFd, u64, bool)> {
+    let mut args = args.into_iter();
     let mut fd: Option<RawFd> = None;
     let mut tab_id: u64 = 0;
+    let mut scripting = true;
     while let Some(arg) = args.next() {
         if arg == RENDERER_ARG {
             fd = args.next().and_then(|fd| fd.parse().ok());
         } else if arg == TAB_ID_ARG {
             tab_id = args.next().and_then(|id| id.parse().ok()).unwrap_or(0);
+        } else if arg == NO_JS_ARG {
+            scripting = false;
         }
     }
-    fd.map(|fd| (fd, tab_id))
+    fd.map(|fd| (fd, tab_id, scripting))
 }
 
 /// Whether the sandbox escape hatch is set: `PLUTO_NO_SANDBOX`
@@ -1775,7 +1793,20 @@ impl RendererProcess {
         envs: &[(&str, &str)],
         tab_id: u64,
     ) -> io::Result<Self> {
-        Self::spawn_inner(exe, envs, &[], tab_id).await
+        Self::spawn_with_options(exe, envs, tab_id, true).await
+    }
+
+    /// [`RendererProcess::spawn_with_env`] with the view's
+    /// scripting flag (record 171): `false` appends `--no-js`
+    /// to the child command line.
+    pub async fn spawn_with_options(
+        exe: &Path,
+        envs: &[(&str, &str)],
+        tab_id: u64,
+        scripting: bool,
+    ) -> io::Result<Self> {
+        let extra: &[&str] = if scripting { &[] } else { &[NO_JS_ARG] };
+        Self::spawn_inner(exe, envs, extra, tab_id).await
     }
 
     /// Spawn with the `--no-sandbox` escape hatch: the child
@@ -1989,7 +2020,7 @@ fn clear_cloexec(fd: RawFd) -> io::Result<()> {
 /// touches libcosmic. It only parses, lays out, runs JS, and builds
 /// display lists, exactly like the in-process worker thread, with
 /// the socket transport in place of the iced command channel.
-pub fn run_renderer_child(fd: RawFd, tab_id: u64) -> i32 {
+pub fn run_renderer_child(fd: RawFd, tab_id: u64, scripting: bool) -> i32 {
     let stream = unsafe { StdUnixStream::from_raw_fd(fd) };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2058,7 +2089,7 @@ pub fn run_renderer_child(fd: RawFd, tab_id: u64) -> i32 {
         {
             return 1;
         }
-        crate::renderer::run_worker_transport(transport, tab_id).await
+        crate::renderer::run_worker_transport_with_scripting(transport, tab_id, scripting).await
     })
 }
 
@@ -2198,6 +2229,26 @@ mod tests {
                 "allow-list is missing syscall {needed}"
             );
         }
+    }
+
+    #[test]
+    fn renderer_args_parse_no_js() {
+        // Record 171: --no-js rides the child command line.
+        assert_eq!(
+            parse_renderer_args_from(["--renderer".to_string(), "3".to_string()]),
+            Some((3, 0, true))
+        );
+        assert_eq!(
+            parse_renderer_args_from([
+                "--renderer".to_string(),
+                "3".to_string(),
+                "--tab-id".to_string(),
+                "7".to_string(),
+                "--no-js".to_string(),
+            ]),
+            Some((3, 7, false))
+        );
+        assert_eq!(parse_renderer_args_from(["--no-js".to_string()]), None);
     }
 
     #[test]

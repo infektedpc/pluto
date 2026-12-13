@@ -88,8 +88,8 @@ pub enum EngineMessage {
 /// `main`, before any GUI setup — the child is headless by
 /// design (no window, no GPU, no toolkit).
 pub fn run_renderer_child_if_requested() -> Option<i32> {
-    let (fd, tab_id) = renderer_process::parse_renderer_args()?;
-    Some(renderer_process::run_renderer_child(fd, tab_id))
+    let (fd, tab_id, scripting) = renderer_process::parse_renderer_args()?;
+    Some(renderer_process::run_renderer_child(fd, tab_id, scripting))
 }
 
 /// How many history entries the panel shows / persistence

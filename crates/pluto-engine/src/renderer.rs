@@ -113,7 +113,20 @@ pub(crate) mod observers;
 /// the host binds the command sender to the right tab.
 ///
 /// [`EngineMessage::RendererReady`]: crate::EngineMessage::RendererReady
-pub async fn run_tab(tab_id: u64, mut output: mpsc::Sender<crate::EngineMessage>) {
+pub async fn run_tab(tab_id: u64, output: mpsc::Sender<crate::EngineMessage>) {
+    run_tab_with_scripting(tab_id, output, true).await
+}
+
+/// Like [`run_tab`], with the view's scripting flag (record
+/// 171): `false` spawns the renderer child with `--no-js`
+/// (and the in-process fallback likewise), so the tab never
+/// creates a JS realm or media stack — the no-JS static
+/// widget mode. Fixed for the tab's life.
+pub async fn run_tab_with_scripting(
+    tab_id: u64,
+    mut output: mpsc::Sender<crate::EngineMessage>,
+    scripting: bool,
+) {
     let (cmd_tx, cmd_rx) = pluto_ipc::command_channel();
     let _ = output
         .send(crate::EngineMessage::RendererReady(tab_id, cmd_tx))
@@ -128,6 +141,7 @@ pub async fn run_tab(tab_id: u64, mut output: mpsc::Sender<crate::EngineMessage>
                 inprocess_fallback_allowed(),
                 watchdog_timeout(),
                 &[],
+                scripting,
             )
             .await
         }
@@ -156,7 +170,7 @@ pub async fn run_tab(tab_id: u64, mut output: mpsc::Sender<crate::EngineMessage>
                         RendererToBrowser::RendererMode { in_process: true },
                     ))
                     .await;
-                run_worker(tab_id, cmd_rx, output).await;
+                run_worker_with_scripting(tab_id, cmd_rx, output, scripting).await;
             } else {
                 run_renderer_bridge(
                     tab_id,
@@ -166,6 +180,7 @@ pub async fn run_tab(tab_id: u64, mut output: mpsc::Sender<crate::EngineMessage>
                     allow,
                     watchdog_timeout(),
                     &[],
+                    scripting,
                 )
                 .await;
             }
@@ -206,6 +221,7 @@ pub async fn run_tab(tab_id: u64, mut output: mpsc::Sender<crate::EngineMessage>
 /// spawned child only (via `spawn_with_env`): the hang hook
 /// used to ride process env too, so a parallel test's child
 /// could inherit it and hang. Production passes `&[]`.
+#[allow(clippy::too_many_arguments)]
 async fn run_renderer_bridge(
     tab_id: u64,
     exe: &std::path::Path,
@@ -214,6 +230,7 @@ async fn run_renderer_bridge(
     allow_inprocess_fallback: bool,
     watchdog: Option<Duration>,
     child_env: &[(&str, &str)],
+    scripting: bool,
 ) {
     // Stage 13 Rec 12b: the watchdog — the last instant any
     // event (heartbeat or otherwise) arrived from the renderer.
@@ -224,8 +241,10 @@ async fn run_renderer_bridge(
     // one second in.
     watchdog_tick.tick().await;
     let mut renderer =
-        match crate::renderer_process::RendererProcess::spawn_with_env(exe, child_env, tab_id)
-            .await
+        match crate::renderer_process::RendererProcess::spawn_with_options(
+            exe, child_env, tab_id, scripting,
+        )
+        .await
         {
             Ok(renderer) => Some(renderer),
             Err(e) => {
@@ -244,7 +263,7 @@ async fn run_renderer_bridge(
                             RendererToBrowser::RendererMode { in_process: true },
                         ))
                         .await;
-                    run_worker(tab_id, commands, output).await;
+                    run_worker_with_scripting(tab_id, commands, output, scripting).await;
                     return;
                 }
                 // Fail closed (Stage 13 Rec 12d): report the crash
@@ -300,8 +319,8 @@ async fn run_renderer_bridge(
                 } else if matches!(cmd, BrowserToRenderer::CommitNavigation { .. }) {
                     // No renderer alive: a navigation revives it —
                     // a fresh child for a fresh page.
-                    match crate::renderer_process::RendererProcess::spawn_with_env(
-                        exe, child_env, tab_id,
+                    match crate::renderer_process::RendererProcess::spawn_with_options(
+                        exe, child_env, tab_id, scripting,
                     )
                     .await
                     {
@@ -2320,6 +2339,12 @@ struct TabState {
     /// every fetch request and child-process arg, never
     /// hardcoded 0.
     tab_id: u64,
+    /// Record 171 (no-JS mode): whether scripting is enabled
+    /// for this tab, fixed at spawn. `false` means `tab_js`
+    /// stays `None` for the tab's whole life — no QuickJS
+    /// realm, no media sessions, no service-worker client —
+    /// and loads parse with scripting off.
+    scripting: bool,
     layout_tx: std::sync::mpsc::Sender<LayoutJob>,
     loader: ResourceLoader,
     /// Where this tab's fetches go (Stage 13 Rec 11): direct
@@ -2870,6 +2895,7 @@ impl TabState {
         shared: &SharedLoader,
         broker: Option<Arc<crate::broker::BrokerHandle>>,
         events: tokio::sync::mpsc::Sender<RendererToBrowser>,
+        scripting: bool,
     ) -> Self {
         let errors = Rc::new(std::sync::Mutex::new(Vec::new()));
         let render_requested = Rc::new(Cell::new(false));
@@ -2938,6 +2964,7 @@ impl TabState {
             .collect();
         Self {
             tab_id,
+            scripting,
             layout_tx,
             loader,
             fetch_source,
@@ -2992,7 +3019,10 @@ impl TabState {
             tab_backends: None,
             document: None,
             has_document: false,
-            element_state: ElementState::default(),
+            element_state: ElementState {
+                scripting_enabled: scripting,
+                ..ElementState::default()
+            },
             visited_urls,
             scroll_offsets: HashMap::new(),
             hovered: Vec::new(),
@@ -3171,6 +3201,7 @@ fn tab_thread_main(
     tab_id: u64,
     shared: SharedLoader,
     broker: bool,
+    scripting: bool,
 ) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3178,7 +3209,9 @@ fn tab_thread_main(
         .expect("tab thread runtime builds");
     runtime.block_on(async {
         tokio::task::LocalSet::new()
-            .run_until(tab_main(commands, events, layout_tx, tab_id, shared, broker))
+            .run_until(tab_main(
+                commands, events, layout_tx, tab_id, shared, broker, scripting,
+            ))
             .await;
     });
 }
@@ -3195,6 +3228,7 @@ async fn tab_main(
     tab_id: u64,
     shared: SharedLoader,
     broker: bool,
+    scripting: bool,
 ) {
     // Stage 13 Rec 11: the out-of-process child fetches through
     // the browser-side broker (no sockets in this process); the
@@ -3211,6 +3245,7 @@ async fn tab_main(
         &shared,
         broker_handle,
         events.clone(),
+        scripting,
     );
     // Stage 9 Rec 12: refresh the tracker lists in the
     // background (EasyList + EasyPrivacy, fetched by default).
@@ -3979,6 +4014,11 @@ async fn handle_single_command(
             // an answer, so the panel never waits forever.
             let result = match state.tab_js.as_mut() {
                 Some(js) => js.eval_to_string(&source).unwrap_or_else(|e| e),
+                // Record 171: a no-JS view has no realm to eval
+                // in, ever — say so, don't claim no page loaded.
+                None if !state.scripting => {
+                    "JavaScript is disabled in this view (no-JS mode).".to_string()
+                }
                 None => "No page loaded yet.".to_string(),
             };
             let _ = events.try_send(RendererToBrowser::DevToolsEvalResult { result });
@@ -5083,10 +5123,22 @@ fn drain_storage_events(state: &mut TabState) {
 /// tab thread ends, or `Shutdown` arrives.
 pub async fn run_worker(
     tab_id: u64,
+    commands: CommandReceiver,
+    events: mpsc::Sender<crate::EngineMessage>,
+) {
+    run_worker_with_scripting(tab_id, commands, events, true).await
+}
+
+/// Like [`run_worker`], with the view's scripting flag
+/// (record 171): `false` is the no-JS static widget mode —
+/// the tab thread never creates a JS realm or media stack.
+pub async fn run_worker_with_scripting(
+    tab_id: u64,
     mut commands: CommandReceiver,
     mut events: mpsc::Sender<crate::EngineMessage>,
+    scripting: bool,
 ) {
-    let threads = spawn_tab_threads(tab_id, false);
+    let threads = spawn_tab_threads(tab_id, false, scripting);
     let tab_cmd_tx = threads.tab_cmd_tx;
     let mut tab_event_rx = threads.tab_event_rx;
     loop {
@@ -5168,7 +5220,7 @@ struct TabThreads {
 /// process — one tab per process today, so one handle covers the
 /// tab — and handed to the tab thread, which builds its
 /// `ResourceLoader` from it instead of a fresh private one.
-fn spawn_tab_threads(tab_id: u64, broker: bool) -> TabThreads {
+fn spawn_tab_threads(tab_id: u64, broker: bool, scripting: bool) -> TabThreads {
     let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
     std::thread::Builder::new()
         .name("pluto-layout".to_string())
@@ -5180,7 +5232,11 @@ fn spawn_tab_threads(tab_id: u64, broker: bool) -> TabThreads {
     let shared = SharedLoader::new();
     std::thread::Builder::new()
         .name("pluto-tab".to_string())
-        .spawn(move || tab_thread_main(tab_cmd_rx, tab_event_tx, layout_tx2, tab_id, shared, broker))
+        .spawn(move || {
+            tab_thread_main(
+                tab_cmd_rx, tab_event_tx, layout_tx2, tab_id, shared, broker, scripting,
+            )
+        })
         .expect("tab thread spawns");
     TabThreads {
         tab_cmd_tx,
@@ -5206,8 +5262,19 @@ fn spawn_tab_threads(tab_id: u64, broker: bool) -> TabThreads {
 /// The child never creates a window or a wgpu device: the tab thread
 /// only parses, lays out, runs JS, and builds display lists — the
 /// same work the in-process worker does, over a different carrier.
-pub async fn run_worker_transport<T: Transport>(mut transport: T, tab_id: u64) -> i32 {
-    let threads = spawn_tab_threads(tab_id, true);
+pub async fn run_worker_transport<T: Transport>(transport: T, tab_id: u64) -> i32 {
+    run_worker_transport_with_scripting(transport, tab_id, true).await
+}
+
+/// Like [`run_worker_transport`], with the view's scripting
+/// flag (record 171) — the `--renderer --no-js` child runs
+/// this.
+pub async fn run_worker_transport_with_scripting<T: Transport>(
+    mut transport: T,
+    tab_id: u64,
+    scripting: bool,
+) -> i32 {
+    let threads = spawn_tab_threads(tab_id, true, scripting);
     let tab_cmd_tx = threads.tab_cmd_tx;
     let mut tab_event_rx = threads.tab_event_rx;
     loop {
@@ -6027,14 +6094,18 @@ fn start_navigation_with_body(
     // client URL + controller before the load starts (so
     // subresources route correctly), and kicks the navigation
     // update check for the controlling registration.
-    pluto_js::bindings::service_worker::SwManager::global().note_navigation(
+    // Record 171: a no-JS view is never a service-worker
+    // client — no registration, no fetch interception.
+    if state.scripting {
+        pluto_js::bindings::service_worker::SwManager::global().note_navigation(
         state.tab_id,
         &url,
-        state
-            .sw_bypass_backend
-            .clone()
-            .map(|b| b as std::sync::Arc<dyn pluto_js::FetchBackend>),
-    );
+            state
+                .sw_bypass_backend
+                .clone()
+                .map(|b| b as std::sync::Arc<dyn pluto_js::FetchBackend>),
+        );
+    }
     // Stage 18 (M9 stage 3): a navigation drops the old page's
     // highlight — its node id dies with the document. Best
     // effort, like the other fire-and-forget job sends: a dead
@@ -6142,15 +6213,21 @@ fn start_navigation_with_body(
     // cache, cleared queues, bumped epoch). A failed recreation
     // keeps the old realm — the load still runs, scripts just
     // execute in the old realm; logged, not fatal.
-    let js = state.tab_js();
-    if js.navigate().is_err() {
-        eprintln!("[pluto] realm recreation failed for navigation to {url}");
-    }
-    // A traversal / stateful reload restores the entry's state
-    // into the fresh realm before any script runs, so the new
-    // document's scripts read the right `history.state`.
-    if let Some(state_json) = state_json {
-        state.tab_js().set_history_state(Some(state_json));
+    // Record 171: a no-JS tab never creates the realm at all —
+    // `tab_js` stays `None` for the tab's whole life, which is
+    // what keeps QuickJS (and the media stack behind it) out
+    // of the view entirely.
+    if state.scripting {
+        let js = state.tab_js();
+        if js.navigate().is_err() {
+            eprintln!("[pluto] realm recreation failed for navigation to {url}");
+        }
+        // A traversal / stateful reload restores the entry's state
+        // into the fresh realm before any script runs, so the new
+        // document's scripts read the right `history.state`.
+        if let Some(state_json) = state_json {
+            state.tab_js().set_history_state(Some(state_json));
+        }
     }
     if let Some(backend) = &state.fetch_backend {
         backend.set_base_url(&url);
@@ -6180,11 +6257,16 @@ fn start_navigation_with_body(
     // Stage 12 Rec 1: the load also pre-fetches module import
     // graphs into the fresh realm's store (`navigate()` above
     // replaced it — grab it after, not before).
-    let module_sources = state.tab_js().module_sources();
+    let module_sources = if state.scripting {
+        Some(state.tab_js().module_sources())
+    } else {
+        None
+    };
     let sinks = page::LoadSinks {
         images: Some(state.image_request_tx.clone()),
         progress: Some(state.progress_tx.clone()),
-        module_sources: Some(module_sources),
+        module_sources,
+        scripting: state.scripting,
         // Record 124 (M10 Rec 2): the load reports a meta CSP
         // to the shell through this sender (broker mode).
         events: Some(state.events.clone()),
@@ -6193,6 +6275,7 @@ fn start_navigation_with_body(
         partial_tx: Some(outcome_tx.clone()),
     };
     let tab_id = state.tab_id;
+    let scripting = state.scripting;
     let viewport = state.css_viewport();
     // Stage 13 Rec 11: the previous document's URL is the
     // referrer for the mixed-download check (the broker owns the
@@ -6203,7 +6286,8 @@ fn start_navigation_with_body(
         .map(|doc| doc.base_url().to_string())
         .unwrap_or_default();
     let handle = tokio::task::spawn_local(async move {
-        let hooks = crate::js_host::LoadHooks::new(epoch, exec_tx, host);
+        let hooks =
+            crate::js_host::LoadHooks::with_scripting(epoch, exec_tx, host, scripting);
         let outcome = page::load_page_cancellable_with_hooks(
             &fetch_source,
             url.clone(),
@@ -9574,7 +9658,12 @@ async fn handle_pointer_up(
     // loop. The tick drives the dispatch and the re-layout that
     // follows it.
     if let Some(url) = click_target(state, x, y).await {
-        start_navigation(state, url);
+        // Record 171: a `javascript:` link in a no-JS view does
+        // nothing — no execution (there is no realm) and no
+        // error-page navigation either.
+        if state.scripting || !url.trim_start().to_ascii_lowercase().starts_with("javascript:") {
+            start_navigation(state, url);
+        }
     } else if let Some(js) = state.tab_js.as_mut() {
         // Stage 12 Rec 7: a typed mouse event, so the click
         // listener reads `clientX` / `clientY` / `button`
@@ -10646,6 +10735,7 @@ mod tests {
             false,
             Some(Duration::from_secs(WATCHDOG_SECS_DEFAULT)),
             &[],
+            true,
         ));
         let event = tokio::time::timeout(Duration::from_secs(20), next_event(&mut output_rx))
             .await
@@ -10705,6 +10795,7 @@ mod tests {
             true,
             Some(Duration::from_secs(WATCHDOG_SECS_DEFAULT)),
             &[],
+            true,
         ));
         cmd_tx
             .send(BrowserToRenderer::CommitNavigation {
@@ -13440,6 +13531,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             tokio::sync::mpsc::channel(100).0,
+            true,
         );
         let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         let mut doc = page::parse_document(
@@ -16675,7 +16767,7 @@ mod tests {
         // A real tab: `TabState::new` reads the security profile,
         // `tab_js()` builds the tab backends, loading permissions.
         let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
-        let mut state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0);
+        let mut state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0, true);
         state.tab_js();
         let backends = std::sync::Arc::new(
             state.tab_backends.take().expect("tab backends built"),
@@ -16746,6 +16838,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             events_tx,
+            true,
         );
         let js = state.tab_js();
         js.eval_script(
@@ -16799,6 +16892,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             events_tx,
+            true,
         );
         let events = state.events.clone();
         assert_eq!(state.host.lock().unwrap().opener_tab_id(), None);
@@ -16853,6 +16947,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             events_tx,
+            true,
         );
         let events = state.events.clone();
         let js = state.tab_js();
@@ -16927,7 +17022,7 @@ mod tests {
             );
         }
         let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
-        let state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0);
+        let state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0, true);
         assert!(state.visited_urls.contains("https://example.com/a"));
         // The fragment is stripped on seed, as on commit.
         assert!(state.visited_urls.contains("https://example.com/b"));
@@ -16940,7 +17035,7 @@ mod tests {
                 .join(crate::history::HISTORY_FILE),
         );
         let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
-        let fresh = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0);
+        let fresh = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0, true);
         assert!(fresh.visited_urls.is_empty());
     }
 
@@ -17202,7 +17297,7 @@ mod tests {
             .name("pluto-layout".to_string())
             .spawn(move || layout_thread(layout_rx))
             .expect("layout actor thread spawns");
-        let mut state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0);
+        let mut state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0, true);
         let (events_tx, mut events_rx) =
             tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         let doc = page::parse_document(EXAMPLE_COM);
@@ -17325,6 +17420,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             tokio::sync::mpsc::channel(100).0,
+            true,
         );
         let (events_tx, mut events_rx) =
             tokio::sync::mpsc::channel::<RendererToBrowser>(100);
@@ -17467,6 +17563,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             tokio::sync::mpsc::channel(100).0,
+            true,
         );
         let (events_tx, mut events_rx) =
             tokio::sync::mpsc::channel::<RendererToBrowser>(100);
@@ -17557,6 +17654,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             tokio::sync::mpsc::channel(100).0,
+            true,
         );
         let (events_tx, mut events_rx) =
             tokio::sync::mpsc::channel::<RendererToBrowser>(100);
@@ -17653,6 +17751,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             tokio::sync::mpsc::channel(100).0,
+            true,
         );
         let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         // Page A: committed, three text divs in the body.
@@ -17751,6 +17850,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             tokio::sync::mpsc::channel(100).0,
+            true,
         );
         let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         let doc = page::parse_document(
@@ -18085,6 +18185,7 @@ mod tests {
                 false,
                 Some(Duration::from_secs(2)),
                 &[(crate::renderer_process::TEST_HANG_ENV, "1")],
+                true,
             )
             .await
         });
@@ -18173,6 +18274,7 @@ mod tests {
                 false,
                 Some(Duration::from_secs(WATCHDOG_SECS_DEFAULT)),
                 &[],
+                true,
             )
             .await
         });
@@ -20002,6 +20104,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             tokio::sync::mpsc::channel(100).0,
+            true,
         );
         let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         let mut doc = page::parse_document(
@@ -20334,6 +20437,7 @@ mod tests {
             &SharedLoader::new(),
             None,
             tokio::sync::mpsc::channel(100).0,
+            true,
         );
         let mut doc = page::parse_document(
             "<!doctype html><html><head><title>S</title>\

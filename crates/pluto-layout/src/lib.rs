@@ -2370,7 +2370,7 @@ impl From<pluto_css::Origin> for MatchedOrigin {
 /// The overrides are never written into the `Dom` or the
 /// author sheet, so they reset by dropping the tab thread's
 /// map on navigation and never leak to page JS.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ElementState {
     /// DevTools live-CSS overrides for this pass (Stage 19,
     /// M9 stage 4): `(node, [(property, raw value string)])`.
@@ -2415,6 +2415,34 @@ pub struct ElementState {
     pub disabled: HashSet<DomId>,
     pub checked: HashSet<DomId>,
     pub read_only: HashSet<DomId>,
+    /// Whether scripting is enabled for this view (record
+    /// 171, no-JS mode). The one style consequence: the UA
+    /// sheet variant — with scripting off, `<noscript>`
+    /// contents are real elements and render instead of
+    /// resolving `display: none` (see
+    /// `Stylesheet::ua_with_scripting`). Defaults to `true`:
+    /// every existing caller keeps today's behaviour.
+    pub scripting_enabled: bool,
+}
+
+impl Default for ElementState {
+    fn default() -> Self {
+        Self {
+            devtools_overrides: Vec::new(),
+            cosmetic_hidden: HashSet::new(),
+            cosmetic_styles: HashMap::new(),
+            hover: HashSet::new(),
+            active: HashSet::new(),
+            focus: HashSet::new(),
+            visited: HashSet::new(),
+            invalid: HashSet::new(),
+            required: HashSet::new(),
+            disabled: HashSet::new(),
+            checked: HashSet::new(),
+            read_only: HashSet::new(),
+            scripting_enabled: true,
+        }
+    }
 }
 
 impl ElementState {
@@ -3221,7 +3249,9 @@ impl LayoutTree {
         theme: Theme,
         zoom: f32,
     ) -> Result<Self, LayoutError> {
-        let ua = Stylesheet::ua();
+        // Record 171: the UA variant follows the view's
+        // scripting flag (noscript renders with JS off).
+        let ua = Stylesheet::ua_with_scripting(state.scripting_enabled);
         // Two-phase style resolution (Stage 4 #5): every element's
         // style is resolved up front, in parallel, before any taffy
         // node is built. The builder looks styles up from this map.
@@ -19392,6 +19422,45 @@ mod tests {
             "noscript markup painted as text: {all:?}"
         );
         assert!(all.contains("real results"), "real content missing: {all:?}");
+    }
+
+    #[test]
+    fn noscript_content_paints_with_scripting_off() {
+        // Record 171 (no-JS mode): parsed with scripting off,
+        // <noscript> contents are real elements, and the UA
+        // sheet variant for the pass lets them paint — the
+        // mirror of `noscript_raw_text_never_paints_with_scripting_on`.
+        let dom = pluto_html::parse_detailed_with_opts(
+            "<!doctype html><body><noscript><p>enable-js fallback</p></noscript><p>real content</p></body>",
+            false,
+        )
+        .dom;
+        let sheet = Stylesheet::parse("");
+        let state = ElementState {
+            scripting_enabled: false,
+            ..ElementState::default()
+        };
+        let tree = LayoutTree::build_with_state(
+            &dom,
+            &sheet,
+            800.0,
+            600.0,
+            &state,
+            Theme::Light,
+        )
+        .expect("layout builds");
+        let texts: Vec<String> = tree
+            .boxes
+            .iter()
+            .filter_map(|b| b.text.as_ref())
+            .flat_map(|t| t.spans.iter().map(|s| s.text.clone()))
+            .collect();
+        let all = texts.join("");
+        assert!(
+            all.contains("enable-js fallback"),
+            "noscript content must paint with scripting off: {all:?}"
+        );
+        assert!(all.contains("real content"), "real content missing: {all:?}");
     }
 
     fn id_of_class(tree: &LayoutTree, dom: &Dom, class: &str) -> DomId {

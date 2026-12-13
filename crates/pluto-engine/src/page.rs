@@ -122,7 +122,6 @@ use tokio_util::sync::CancellationToken;
 /// `None` keeps the old behaviour (images never fetched,
 /// no progress reported). The senders are `UnboundedSender`s so
 /// a slow tab thread never blocks the load.
-#[derive(Default)]
 pub struct LoadSinks {
     pub images: Option<UnboundedSender<ImageRequest>>,
     pub progress: Option<UnboundedSender<(u64, Option<u64>)>>,
@@ -143,6 +142,26 @@ pub struct LoadSinks {
     /// paints before the body finishes arriving. `None` in tests /
     /// loads with no shell (the load just never sends one).
     pub partial_tx: Option<tokio::sync::mpsc::UnboundedSender<LoadOutcome>>,
+    /// Record 171 (no-JS mode): whether scripting is enabled
+    /// for this load. `false` parses with scripting off
+    /// (`<noscript>` contents become real elements), never
+    /// fetches an external script (parser-blocking, async,
+    /// defer, module, preload — none of them), and never
+    /// hands a script to the hooks. Defaults to `true`.
+    pub scripting: bool,
+}
+
+impl Default for LoadSinks {
+    fn default() -> Self {
+        Self {
+            images: None,
+            progress: None,
+            module_sources: None,
+            events: None,
+            partial_tx: None,
+            scripting: true,
+        }
+    }
 }
 
 impl LoadSinks {
@@ -1506,9 +1525,11 @@ pub async fn load_page_cancellable_with_hooks(
                     DownloadDecision::RenderInline => {
                         // Wave 2b: the parser lives in an `Rc<RefCell>` so the script
                         // runner (via the host) can reach its `DocumentWriter` while
-                        // the load drives it.
+                        // the load drives it. Record 171: a no-JS load parses with
+                        // scripting off, so `<noscript>` contents are real
+                        // elements, not one raw-text node.
                         let parser = std::rc::Rc::new(std::cell::RefCell::new(
-                            Parser::with_document_url(&final_url),
+                            Parser::with_opts(&final_url, sinks.scripting),
                         ));
                         // Stage 11 Rec 10: the parser selects srcset / <picture>
                         // candidates against the real viewport, so its viewport must
@@ -1718,13 +1739,18 @@ fn fire_preloads(
     body: &[u8],
     base_url: &str,
     cancel: CancellationToken,
-    _sinks: &LoadSinks,
+    sinks: &LoadSinks,
     tab_id: u64,
     epoch: u64,
     viewport: (f32, f32),
 ) {
     for found in scan_with_viewport(body, base_url, viewport.0, 1.0) {
         if found.url.trim_start().starts_with("data:") {
+            continue;
+        }
+        // Record 171 (no-JS mode): the preload scanner does not
+        // warm script fetches that will never run.
+        if !sinks.scripting && found.destination == HtmlDestination::Script {
             continue;
         }
         // Stage 11 Rec 1/10: images are NOT fired here. The
@@ -2055,6 +2081,14 @@ impl<'h> StreamingLoad<'h> {
                             // `data:` script becomes ready like any
                             // other.
                             if found.destination == HtmlDestination::Script {
+                                // Record 171 (no-JS mode): scripts are
+                                // not fetched at all — not async, not
+                                // defer, not module. The element stays
+                                // in the DOM (hidden by the UA sheet);
+                                // nothing parks, nothing executes.
+                                if !self.sinks.scripting {
+                                    continue;
+                                }
                                 // Fix 1 (perf, record 147): an async /
                                 // defer script must never stall the feed
                                 // on its fetch. The old code awaited
@@ -2141,6 +2175,16 @@ impl<'h> StreamingLoad<'h> {
                         }
                         DomEvent::ScriptPaused(paused) => {
                             self.paused_scripts.push(paused.script);
+                            // Record 171 (no-JS mode): a parser-blocking
+                            // script neither fetches nor executes — the
+                            // parse simply resumes past it. (The parser
+                            // still pauses: script elements are inert
+                            // DOM, exactly as in a scripting-off
+                            // browser.)
+                            if !self.sinks.scripting {
+                                resume = true;
+                                continue;
+                            }
                             let mut bytes = Vec::new();
                             if let Some(src) = &paused.src {
                                 // Stage 9 Rec 14 (SRI): `ScriptPaused`
@@ -2231,7 +2275,7 @@ impl<'h> StreamingLoad<'h> {
                         {
                             let prefix = self.parser.borrow().buffered_prefix().to_vec();
                             *self.parser.borrow_mut() =
-                                Parser::with_document_url(&self.base_url);
+                                Parser::with_opts(&self.base_url, self.sinks.scripting);
                             // Record 150: the new parser re-feeds
                             // the prefix, so `<body>` is created
                             // again — the first-paint snapshot
@@ -2990,6 +3034,11 @@ impl<'h> StreamingLoad<'h> {
     /// matters if a page ever imported its own document URL as
     /// a module — not a real case.
     async fn prefetch_inline_module_graphs(&mut self) {
+        // Record 171 (no-JS mode): no module graph is fetched
+        // for scripts that will never run.
+        if !self.sinks.scripting {
+            return;
+        }
         let mut sources: Vec<String> = Vec::new();
         {
             let parser = self.parser.borrow();
@@ -4615,6 +4664,7 @@ mod tests {
             module_sources: None,
             events: None,
             partial_tx: None,
+            scripting: true,
         };
         let _ = load_page_cancellable_with_hooks(
             &fetch,

@@ -1167,7 +1167,8 @@ impl LayoutTree {
         // The returned maps are the full merged ones, so the damage
         // diff below and the subtree rebuild read them exactly as
         // they read the whole-document maps before.
-        let ua = Stylesheet::ua();
+        // Record 171: UA variant follows the scripting flag.
+        let ua = Stylesheet::ua_with_scripting(state.scripting_enabled);
         let (mut styles, node_styles, pseudos) = resolve_subtree_styles(
             dom,
             &ua,
