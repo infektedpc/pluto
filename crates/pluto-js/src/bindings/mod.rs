@@ -79,6 +79,7 @@ pub mod service_worker;
 pub mod storage;
 pub mod streams;
 pub mod subtle;
+pub mod text_encoding;
 pub mod webgl;
 pub mod websocket;
 pub mod worker;
@@ -1064,6 +1065,8 @@ fn install_bindings_in<'js>(
     indexed_db::install_indexed_db(&ctx, bindings, indexed_db::IdbOrigin::Document)
         .map_err(|e| format!("install indexedDB: {e}"))?;
     webgl::install_webgl(&ctx, bindings).map_err(|e| format!("install WebGL: {e}"))?;
+    text_encoding::install_text_encoding(&ctx)
+        .map_err(|e| format!("install TextEncoder/TextDecoder: {e}"))?;
     Ok(())
 }
 

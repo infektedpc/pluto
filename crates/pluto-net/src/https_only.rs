@@ -62,6 +62,20 @@ pub struct HttpsOnly {
     /// rewrite. Serialised sorted for stable profile files.
     #[serde(default)]
     pub exceptions: HashSet<String>,
+    /// The profile dir this store loaded from (record 173);
+    /// saves write there, never to whatever `HOME` resolves
+    /// to at save time. `None` until first save binds it.
+    /// Persistence itself lives in pluto-engine's
+    /// `security.rs`; this is only the binding it needs.
+    #[serde(skip)]
+    persist_dir: Option<std::path::PathBuf>,
+    /// `(enabled, exceptions)` as loaded / last saved
+    /// (record 173): a save replays only the delta against
+    /// this baseline over the file currently on disk. The
+    /// `enabled` half is `Option` so a never-bound store
+    /// (baseline `None`) treats its value as an upsert.
+    #[serde(skip)]
+    persist_baseline: Option<(bool, HashSet<String>)>,
 }
 
 fn default_enabled() -> bool {
@@ -71,6 +85,26 @@ fn default_enabled() -> bool {
 impl HttpsOnly {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind the store to the profile dir it loaded from,
+    /// with the loaded value as the merge baseline
+    /// (record 173). The persistence layer calls this on
+    /// load and after each save.
+    pub fn bind_persistence(&mut self, dir: std::path::PathBuf) {
+        self.persist_dir = Some(dir);
+        self.persist_baseline = Some((self.enabled, self.exceptions.clone()));
+    }
+
+    /// The bound profile dir, if any.
+    pub fn persist_dir(&self) -> Option<&std::path::Path> {
+        self.persist_dir.as_deref()
+    }
+
+    /// `(enabled, exceptions)` as loaded / last saved (the
+    /// merge baseline); `None` when never bound.
+    pub fn persist_baseline(&self) -> Option<&(bool, HashSet<String>)> {
+        self.persist_baseline.as_ref()
     }
 
     /// Is `host` exempt from HTTPS-only for a reason other than

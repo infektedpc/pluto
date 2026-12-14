@@ -2760,20 +2760,9 @@ fn install_caches<'js>(
 const SW_SCOPE_SHIM_JS: &str = r#"
 (() => {
   const host = () => globalThis[Symbol.for('pluto.registry')].swHost;
-  const utf8Encode = (s) => {
-    const bin = unescape(encodeURIComponent(String(s)));
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  };
-  const utf8Decode = (bytes) => {
-    let bin = '';
-    const CHUNK = 8192;
-    for (let i = 0; i < bytes.length; i += CHUNK) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-    }
-    try { return decodeURIComponent(escape(bin)); } catch (e) { return bin; }
-  };
+  // Record 173: the real TextEncoder/TextDecoder.
+  const utf8Encode = (s) => new globalThis.TextEncoder().encode(String(s));
+  const utf8Decode = (bytes) => new globalThis.TextDecoder().decode(bytes);
   const bodyBytes = (body) => {
     if (body === null || body === undefined) return new Uint8Array(0);
     if (typeof body === 'string') return utf8Encode(body);
@@ -3259,6 +3248,8 @@ fn install_sw_globals_in<'js>(
         .map_err(|e| format!("install structuredClone: {e}"))?;
     crate::bindings::dom::install_crypto(&ctx)
         .map_err(|e| format!("install crypto: {e}"))?;
+    crate::bindings::text_encoding::install_text_encoding(&ctx)
+        .map_err(|e| format!("install TextEncoder/TextDecoder: {e}"))?;
     // Record 169: IndexedDB, keyed by the script origin,
     // sharing the process-global backend with the page.
     crate::bindings::indexed_db::install_indexed_db(

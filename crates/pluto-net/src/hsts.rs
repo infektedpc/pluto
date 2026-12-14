@@ -184,11 +184,42 @@ pub struct HstsStore {
     /// Keyed by canonical domain (see [`canonical_host`]).
     #[serde(default)]
     pub entries: HashMap<String, HstsEntry>,
+    /// The profile dir this store loaded from (record 173);
+    /// saves write there, never to whatever `HOME` resolves
+    /// to at save time. `None` until first save binds it.
+    /// Persistence itself lives in pluto-engine's
+    /// `security.rs`; this is only the binding it needs.
+    #[serde(skip)]
+    persist_dir: Option<std::path::PathBuf>,
+    /// Entries as loaded / last saved (record 173): a save
+    /// replays only the delta against this baseline over the
+    /// file currently on disk.
+    #[serde(skip)]
+    persist_baseline: HashMap<String, HstsEntry>,
 }
 
 impl HstsStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind the store to the profile dir it loaded from,
+    /// with the loaded entries as the merge baseline
+    /// (record 173). The persistence layer calls this on
+    /// load and after each save.
+    pub fn bind_persistence(&mut self, dir: std::path::PathBuf) {
+        self.persist_dir = Some(dir);
+        self.persist_baseline = self.entries.clone();
+    }
+
+    /// The bound profile dir, if any.
+    pub fn persist_dir(&self) -> Option<&std::path::Path> {
+        self.persist_dir.as_deref()
+    }
+
+    /// Entries as loaded / last saved (the merge baseline).
+    pub fn persist_baseline(&self) -> &HashMap<String, HstsEntry> {
+        &self.persist_baseline
     }
 
     /// Drop expired entries as of `now`.

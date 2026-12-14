@@ -1422,7 +1422,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.39`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.40`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1433,7 +1433,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.39");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.40");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -5726,13 +5726,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.39` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.40` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.39");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.40");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5741,7 +5741,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.39");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.40");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -8161,4 +8161,157 @@ fn record169_indexeddb_in_dedicated_worker() {
     wait_for(&mut tab, "__r !== 'pending'", "worker indexeddb");
     assert_eq!(read_str(&mut tab, "__err"), "");
     assert_eq!(read_str(&mut tab, "__r"), "worker-idb-ok");
+}
+
+// ---------------------------------------------------------------- Record 173: TextEncoder / TextDecoder
+
+#[test]
+fn record173_text_encoder_decoder_round_trip_and_labels() {
+    let mut tab = test_tab();
+    // Round-trip incl. astral + lone surrogate → U+FFFD.
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(() => { const e = new TextEncoder(); const d = new TextDecoder(); \
+             return d.decode(e.encode('héllo \\u{1F600}')) + '|' + e.encoding + '|' + d.encoding; })()",
+        ),
+        "héllo \u{1F600}|utf-8|utf-8"
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "Array.from(new TextEncoder().encode('\\uD800x')).join(',')",
+        ),
+        "239,191,189,120"
+    );
+    assert_eq!(read_num(&mut tab, "new TextEncoder().encode().length"), 0.0);
+    // encodeInto: partial fit never splits a code point.
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(() => { const dest = new Uint8Array(4); \
+             const r = new TextEncoder().encodeInto('a\\u{1F600}b', dest); \
+             return r.read + '/' + r.written + '/' + Array.from(dest).join(','); })()",
+        ),
+        "1/1/97,0,0,0"
+    );
+    // Labels: utf-16le/be, windows-1252, canonical names.
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "new TextDecoder('utf-16le').decode(new Uint8Array([0x68,0,0x69,0]))",
+        ),
+        "hi"
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "new TextDecoder('utf-16be').decode(new Uint8Array([0,0x68,0,0x69])) + '|' + \
+             new TextDecoder('latin1').encoding",
+        ),
+        "hi|windows-1252"
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "new TextDecoder('windows-1252').decode(new Uint8Array([0x93,0x94]))",
+        ),
+        "\u{201C}\u{201D}"
+    );
+    // Unknown + replacement labels throw RangeError.
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(() => { try { new TextDecoder('bogus-xyz'); return 'no-throw'; } \
+             catch (e) { return e.name; } })()",
+        ),
+        "RangeError"
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(() => { try { new TextDecoder('iso-2022-cn'); return 'no-throw'; } \
+             catch (e) { return e.name; } })()",
+        ),
+        "RangeError"
+    );
+}
+
+#[test]
+fn record173_text_decoder_fatal_bom_and_streaming() {
+    let mut tab = test_tab();
+    // Non-fatal: invalid bytes become U+FFFD.
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "new TextDecoder().decode(new Uint8Array([0x61, 0xFF, 0x62]))",
+        ),
+        "a\u{FFFD}b"
+    );
+    // Fatal: throws TypeError.
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(() => { try { new TextDecoder('utf-8', {fatal: true}) \
+             .decode(new Uint8Array([0xFF])); return 'no-throw'; } \
+             catch (e) { return e.name; } })()",
+        ),
+        "TypeError"
+    );
+    // BOM removed by default, kept with ignoreBOM.
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "new TextDecoder().decode(new Uint8Array([0xEF,0xBB,0xBF,0x61]))",
+        ),
+        "a"
+    );
+    assert_eq!(
+        read_num(
+            &mut tab,
+            "new TextDecoder('utf-8', {ignoreBOM: true}) \
+             .decode(new Uint8Array([0xEF,0xBB,0xBF,0x61])).charCodeAt(0)",
+        ),
+        65279.0
+    );
+    // Streaming: a split multi-byte sequence reassembles.
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(() => { const d = new TextDecoder(); \
+             const a = d.decode(new Uint8Array([0xE2, 0x82]), {stream: true}); \
+             const b = d.decode(new Uint8Array([0xAC])); \
+             return a + '|' + b; })()",
+        ),
+        "|\u{20AC}"
+    );
+    // Views with offsets decode only their window.
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "new TextDecoder().decode(new Uint8Array([0x61,0x62,0x63]).subarray(1))",
+        ),
+        "bc"
+    );
+}
+
+#[test]
+fn record173_text_encoding_in_worker_realm() {
+    let (mut tab, _requests) = worker_tab(&[(
+        "https://example.com/enc-worker.js",
+        200,
+        "const e = new TextEncoder(); const d = new TextDecoder('utf-16le'); \
+         postMessage(d.decode(new Uint8Array([0x6F,0,0x6B,0])) + ':' + \
+           Array.from(e.encode('é')).join(','));",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; globalThis.__err = ''; \
+         const w = new Worker('/enc-worker.js'); \
+         w.onerror = (e) => { globalThis.__err = e.message; }; \
+         w.onmessage = (e) => { globalThis.__r = e.data; };",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "worker text encoding");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+    assert_eq!(read_str(&mut tab, "__r"), "ok:195,169");
 }

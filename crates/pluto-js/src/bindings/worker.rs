@@ -38,8 +38,7 @@
 //! `ArrayBuffer`, cyclic/shared-reference structured clone
 //! (a cycle throws `DataCloneError`; a shared reference is
 //! duplicated), `worker-src` CSP enforcement (the script
-//! fetch rides the fetch backend as a same-origin fetch), and
-//! `TextEncoder`/`TextDecoder` (absent in the page realm too).
+//! fetch rides the fetch backend as a same-origin fetch).
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -1589,8 +1588,7 @@ fn caught_text(ctx: &Ctx<'_>, err: rquickjs::Error) -> String {
 /// `atob`/`btoa`, plus the reused installs (`Event`, `Blob`,
 /// `URL`, `structuredClone`, `crypto` incl. `subtle`).
 /// Deliberately absent: `document`/`window` (a worker touching
-/// them gets `undefined`, like a browser), nested `Worker`,
-/// `TextEncoder` (absent page-side too).
+/// them gets `undefined`, like a browser), nested `Worker`.
 fn install_worker_globals(
     realm: &mut TabRealm,
     start: &WorkerStart,
@@ -1697,6 +1695,8 @@ fn install_worker_globals_in<'js>(
             .map_err(|e| format!("install structuredClone: {e}"))?;
         crate::bindings::dom::install_crypto(&ctx)
             .map_err(|e| format!("install crypto: {e}"))?;
+        crate::bindings::text_encoding::install_text_encoding(&ctx)
+            .map_err(|e| format!("install TextEncoder/TextDecoder: {e}"))?;
         // Record 169: IndexedDB, keyed by the creator origin,
         // sharing the process-global backend with the page.
         crate::bindings::indexed_db::install_indexed_db(
@@ -1814,20 +1814,10 @@ globalThis.__pluto_worker_response = function (status, statusText, headersJson, 
       }},
       has(name) {{ return this.get(name) !== null; }},
     }},
-    async text() {{ return new TextDecoderShim().decode(bytes); }},
+    async text() {{ return new globalThis.TextDecoder().decode(bytes); }},
     async json() {{ return JSON.parse(await this.text()); }},
     async arrayBuffer() {{ return bytes.slice().buffer; }},
   }};
-  function TextDecoderShim() {{
-    this.decode = function (u8) {{
-      let out = '';
-      const CHUNK = 8192;
-      for (let i = 0; i < u8.length; i += CHUNK) {{
-        out += String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK));
-      }}
-      try {{ return decodeURIComponent(escape(out)); }} catch (e) {{ return out; }}
-    }};
-  }}
 }};
 globalThis.console = (() => {{
   const fmt = (args) => args.map((a) => {{
