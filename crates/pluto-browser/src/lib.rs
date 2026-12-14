@@ -1095,6 +1095,12 @@ pub struct PlutoBrowser {
     /// changes. The tab owns its current factor; this is the
     /// durable copy `DidCommit` consults on navigation.
     zoom_store: zoom::ZoomStore,
+    /// The shell preferences as loaded / last saved (record
+    /// 173): the merge baseline `save_prefs` diffs against,
+    /// so this window only replays fields it actually
+    /// changed over `preferences.json` instead of clobbering
+    /// another window's changes with its whole snapshot.
+    prefs_baseline: ShellPrefs,
     /// Decoded custom favicons, by bookmark URL (follow-up UI
     /// work, 2026-11-27): loaded once at startup from the
     /// profile dir, so the bookmarks bar and the dialog render
@@ -2889,8 +2895,8 @@ impl PlutoBrowser {
     /// preference calls this instead of building a
     /// `ShellPrefs` by hand — a hand-built literal would
     /// silently reset the fields it does not mention.
-    fn save_prefs(&self) {
-        save_shell_prefs(&ShellPrefs {
+    fn save_prefs(&mut self) {
+        let mut prefs = ShellPrefs {
             show_bookmarks_bar: self.show_bookmarks_bar,
             reverse_scrolling: self.reverse_scrolling,
             javascript: self.javascript,
@@ -2903,7 +2909,16 @@ impl PlutoBrowser {
             // with every prefs write — a preference change must
             // never clobber it.
             window_geometry: self.window_geometry,
-        });
+            // Record 173: diff against the loaded/last-saved
+            // baseline so only fields this window changed
+            // replay over the file on disk.
+            profile_dir: self.prefs_baseline.profile_dir.clone(),
+            baseline: Some(Box::new(self.prefs_baseline.clone())),
+        };
+        save_shell_prefs(&mut prefs);
+        if let Some(baseline) = prefs.baseline {
+            self.prefs_baseline = *baseline;
+        }
     }
 
     /// Schedule a debounced window-geometry save (record 135):
@@ -7408,7 +7423,7 @@ fn theme_pref_is_dark(pref: ThemePref) -> bool {
 /// changes; a missing or corrupt file means defaults, and a
 /// file from an older version (fewer keys) loads with defaults
 /// for the missing ones — never a failed launch.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct ShellPrefs {
     show_bookmarks_bar: bool,
     theme: ThemePref,
@@ -7434,6 +7449,34 @@ struct ShellPrefs {
     /// JavaScript. On by default — an old prefs file without
     /// the key loads as on.
     javascript: bool,
+    /// The profile dir these prefs loaded from (record
+    /// 173); saves write there, never to whatever `HOME`
+    /// resolves to at save time. `None` until first save
+    /// binds it. Not persisted, not compared.
+    profile_dir: Option<std::path::PathBuf>,
+    /// The prefs as loaded / last saved (record 173): a
+    /// save replays only fields changed against this
+    /// baseline over the file currently on disk. `None`
+    /// for a hand-built value — every field is an upsert.
+    /// Not persisted, not compared.
+    baseline: Option<Box<ShellPrefs>>,
+}
+
+/// Preference equality is field equality; the record-173
+/// persistence binding (`profile_dir` / `baseline`) is not
+/// part of the value.
+impl PartialEq for ShellPrefs {
+    fn eq(&self, other: &Self) -> bool {
+        self.show_bookmarks_bar == other.show_bookmarks_bar
+            && self.theme == other.theme
+            && self.homepage == other.homepage
+            && self.search_provider == other.search_provider
+            && self.devtools_height_frac == other.devtools_height_frac
+            && self.devtools_view == other.devtools_view
+            && self.window_geometry == other.window_geometry
+            && self.reverse_scrolling == other.reverse_scrolling
+            && self.javascript == other.javascript
+    }
 }
 
 impl Default for ShellPrefs {
@@ -7448,13 +7491,17 @@ impl Default for ShellPrefs {
             window_geometry: None,
             reverse_scrolling: false,
             javascript: true,
+            profile_dir: None,
+            baseline: None,
         }
     }
 }
 
 /// The profile dir's `preferences.json` (same profile dir the
 /// bookmark store and history live in). `None` when there is no
-/// profile dir (no HOME) — the caller falls back to defaults.
+/// profile dir (no HOME). Test seam since record 173 —
+/// production load/save bind the dir on `ShellPrefs` itself.
+#[cfg(test)]
 fn shell_prefs_file() -> Option<std::path::PathBuf> {
     profile_dir().map(|dir| dir.join(PREFS_FILE))
 }
@@ -7462,15 +7509,32 @@ fn shell_prefs_file() -> Option<std::path::PathBuf> {
 /// The preferences file's name in the profile dir.
 const PREFS_FILE: &str = "preferences.json";
 
-/// Load the shell preferences (missing/corrupt → defaults).
+/// Load the shell preferences (missing/corrupt → defaults),
+/// bound to the profile dir they loaded from with the loaded
+/// value as merge baseline (record 173).
 fn load_shell_prefs() -> ShellPrefs {
-    let Some(path) = shell_prefs_file() else {
+    let Some(dir) = profile_dir() else {
         return ShellPrefs::default();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return ShellPrefs::default();
+    load_shell_prefs_from(&dir)
+}
+
+/// Load the shell preferences from `dir`, bound to it.
+fn load_shell_prefs_from(dir: &std::path::Path) -> ShellPrefs {
+    let mut prefs = match std::fs::read_to_string(dir.join(PREFS_FILE)) {
+        Ok(text) => parse_shell_prefs(&text),
+        Err(_) => ShellPrefs::default(),
     };
-    let Ok(parsed) = parse_json(&text) else {
+    prefs.profile_dir = Some(dir.to_path_buf());
+    let mut baseline = prefs.clone();
+    baseline.baseline = None;
+    prefs.baseline = Some(Box::new(baseline));
+    prefs
+}
+
+/// Parse a preferences file (corrupt → defaults, logged).
+fn parse_shell_prefs(text: &str) -> ShellPrefs {
+    let Ok(parsed) = parse_json(text) else {
         eprintln!("[pluto] corrupt preferences; using defaults");
         return ShellPrefs::default();
     };
@@ -7529,12 +7593,8 @@ fn load_shell_prefs() -> ShellPrefs {
     prefs
 }
 
-/// Save the shell preferences (a failure is logged, not fatal —
-/// the in-memory value still applies for this run).
-fn save_shell_prefs(prefs: &ShellPrefs) {
-    let Some(dir) = profile_dir() else {
-        return;
-    };
+/// Serialise the shell preferences for the profile file.
+fn shell_prefs_json(prefs: &ShellPrefs) -> String {
     let mut text = format!(
         "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{},\"reverse_scrolling\":{},\"javascript\":{}}}",
         prefs.show_bookmarks_bar,
@@ -7557,9 +7617,75 @@ fn save_shell_prefs(prefs: &ShellPrefs) {
             window_geometry_json(geometry)
         ));
     }
-    if let Err(e) = write_file_atomic(&dir, PREFS_FILE, &text) {
-        eprintln!("[pluto] failed to save preferences ({e})");
+    text
+}
+
+/// Save the shell preferences (record 173, the record-167
+/// pattern; a failure is logged, not fatal — the in-memory
+/// value still applies for this run, and the baseline is
+/// left untouched so a later save retries).
+///
+/// Every window holds its own snapshot, so the old
+/// unconditional whole-snapshot write let one window's
+/// preference change (or debounced geometry save) erase a
+/// change another window had just saved, and resolved the
+/// profile from `HOME` at save time. Now: prefs unchanged
+/// since load/last save write nothing; the write goes to
+/// the bound profile dir; and changed fields replay over
+/// the file currently on disk, so interleaved saves merge
+/// per field. The baseline becomes this saver's snapshot
+/// (not the merged value — the live shell keeps its own
+/// fields, and stale fields must not read as changes on
+/// the next save). A missing or corrupt file falls back
+/// to writing the in-memory prefs whole.
+fn save_shell_prefs(prefs: &mut ShellPrefs) {
+    if let Some(baseline) = &prefs.baseline
+        && **baseline == *prefs
+    {
+        return;
     }
+    let dir = match &prefs.profile_dir {
+        Some(dir) => dir.clone(),
+        None => match profile_dir() {
+            Some(dir) => {
+                prefs.profile_dir = Some(dir.clone());
+                dir
+            }
+            None => return,
+        },
+    };
+    let mut merged = match std::fs::read_to_string(dir.join(PREFS_FILE)) {
+        Ok(text) => parse_shell_prefs(&text),
+        Err(_) => ShellPrefs::default(),
+    };
+    macro_rules! replay {
+        ($field:ident) => {
+            if prefs
+                .baseline
+                .as_ref()
+                .map(|baseline| &baseline.$field)
+                != Some(&prefs.$field)
+            {
+                merged.$field = prefs.$field.clone();
+            }
+        };
+    }
+    replay!(show_bookmarks_bar);
+    replay!(theme);
+    replay!(homepage);
+    replay!(search_provider);
+    replay!(devtools_height_frac);
+    replay!(devtools_view);
+    replay!(window_geometry);
+    replay!(reverse_scrolling);
+    replay!(javascript);
+    if let Err(e) = write_file_atomic(&dir, PREFS_FILE, &shell_prefs_json(&merged)) {
+        eprintln!("[pluto] failed to save preferences ({e})");
+        return;
+    }
+    let mut baseline = prefs.clone();
+    baseline.baseline = None;
+    prefs.baseline = Some(Box::new(baseline));
 }
 
 /// Record 143 (M10 Rec 8): the vertical wheel delta after
@@ -8216,6 +8342,7 @@ impl Application for PlutoBrowser {
             // Record 141 (M10 Rec 7): the persisted per-origin
             // zoom, loaded once at startup.
             zoom_store: zoom::ZoomStore::load(),
+            prefs_baseline: prefs.clone(),
             bookmark_favicons,
             default_favicon,
             bookmark_dialog: None,
@@ -14821,12 +14948,12 @@ mod tests {
         // visible.
         assert_eq!(load_shell_prefs(), ShellPrefs::default());
         assert!(ShellPrefs::default().show_bookmarks_bar);
-        save_shell_prefs(&ShellPrefs {
+        save_shell_prefs(&mut ShellPrefs {
             show_bookmarks_bar: false,
             ..ShellPrefs::default()
         });
         assert!(!load_shell_prefs().show_bookmarks_bar);
-        save_shell_prefs(&ShellPrefs {
+        save_shell_prefs(&mut ShellPrefs {
             show_bookmarks_bar: true,
             ..ShellPrefs::default()
         });
@@ -14838,6 +14965,29 @@ mod tests {
         )
         .unwrap();
         assert!(load_shell_prefs().show_bookmarks_bar);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn interleaved_shell_prefs_merge_on_save() {
+        // Record 173: two windows load the same snapshot;
+        // each changes a different field and saves. The
+        // second save must merge per field over the first,
+        // not erase it with its stale snapshot — and a
+        // clean save writes nothing.
+        let (dir, home, _app) = test_shell("prefs-interleaved");
+        let mut a = load_shell_prefs();
+        let mut b = load_shell_prefs();
+        a.show_bookmarks_bar = false;
+        save_shell_prefs(&mut a);
+        b.reverse_scrolling = true;
+        save_shell_prefs(&mut b);
+        let mut stale = load_shell_prefs();
+        save_shell_prefs(&mut stale);
+        let loaded = load_shell_prefs();
+        assert!(!loaded.show_bookmarks_bar);
+        assert!(loaded.reverse_scrolling);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17339,7 +17489,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.39"));
+        assert!(response.output.contains("pluto 0.10.40"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17736,7 +17886,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.39"));
+        assert!(version.output.contains("0.10.40"));
         // The IPC protocol version (Record 172 bumped it 29 ->
         // 30: the capture channel, appended last so existing
         // postcard discriminants never move).
@@ -17777,7 +17927,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.39"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.40"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app
@@ -17962,7 +18112,7 @@ mod tests {
             DEVTOOLS_HEIGHT_DEFAULT_FRAC
         );
         assert_eq!(ShellPrefs::default().devtools_view, DevToolsView::Elements);
-        save_shell_prefs(&ShellPrefs {
+        save_shell_prefs(&mut ShellPrefs {
             devtools_height_frac: 0.6,
             devtools_view: DevToolsView::Terminal,
             ..ShellPrefs::default()
@@ -18127,13 +18277,13 @@ mod tests {
             position: Some((100.0, 120.0)),
             maximized: false,
         };
-        save_shell_prefs(&ShellPrefs {
+        save_shell_prefs(&mut ShellPrefs {
             window_geometry: Some(geometry),
             ..ShellPrefs::default()
         });
         assert_eq!(load_shell_prefs().window_geometry, Some(geometry));
         // A maximised window round-trips as maximised.
-        save_shell_prefs(&ShellPrefs {
+        save_shell_prefs(&mut ShellPrefs {
             window_geometry: Some(WindowGeometry {
                 maximized: true,
                 ..geometry

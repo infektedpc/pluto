@@ -2952,6 +2952,50 @@ privacy controls, and extensibility.
   do not win, stylesheet asset from memory), and a live
   vault round-trip (POST snapshot → archived id → list +
   FTS search find it).
+  And a small-leftovers round (Record 173 — Joel's pick
+  2026-12-13). Four previously named items, each verified in
+  code first. (1) The remaining whole-snapshot profile
+  stores from Record 168 — per-origin zoom (`zoom.json`),
+  HSTS (`hsts.json`), HTTPS-only mode + exceptions
+  (`https-only.json`), and shell preferences
+  (`preferences.json`) — now follow the Record-167 pattern:
+  bound to the profile dir loaded from, a clean store
+  writes nothing, and a changed store replays only its
+  delta (per-origin zoom factors, per-host HSTS entries,
+  exception set + mode-only-when-changed, per-field prefs)
+  over the file currently on disk, so interleaved windows /
+  renderer processes merge instead of clobbering and
+  deletions are not resurrected. The prefs baseline is the
+  saver's snapshot, not the merged value — the live shell
+  keeps its own fields and stale fields never read as
+  changes. One interleaved-writer regression test per
+  store. Same-key concurrent writes remain
+  last-writer-win. (2) The renderer shutdown-boundary race
+  (named Record 167): the parent's close grace and the
+  child's shutdown drain were both 5 s, so a child that
+  used its full drain exited right at the parent's
+  deadline and was reported `Killed` instead of `Clean`
+  under load; the parent also never read the IPC socket
+  while waiting, so the child's final events could fill
+  the socket buffer and block it mid-drain. Grace is now
+  15 s (`SHUTDOWN_GRACE`, pinned ≥ 2× the child's
+  `CHILD_SHUTDOWN_DRAIN` by test) and `close` drains and
+  discards final events while waiting; a clean exit still
+  returns as soon as the child dies. (3) The `serde_json`
+  bump owed since Audit #16 was already done — the
+  lockfile is at 1.0.157; verified, nothing changed.
+  (4) `TextEncoder`/`TextDecoder` (side finding Record
+  164) are real in the page, dedicated-worker, and
+  service-worker realms: UTF-8 encode/`encodeInto` in the
+  JS shim (lone surrogates → U+FFFD, partial fits never
+  split a code point), decode in Rust over `encoding_rs`
+  (full WHATWG label table — `utf-16le`/`be`,
+  `windows-1252`, legacy CJK, `x-user-defined`;
+  replacement labels throw `RangeError`), with `fatal`,
+  `ignoreBOM`, and streaming decode state held Rust-side
+  by integer id. The worker fetch `text()` shim and the
+  service-worker scope's utf8 helpers now use the real
+  classes.
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

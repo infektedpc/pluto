@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.39** (record 172). Pluto is under active
+Current version: **0.10.40** (record 173). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -94,9 +94,12 @@ directory (`~/.config/pluto/`).
   (register/install/activate, fetch interception, persisted Cache
   Storage), and IndexedDB (object stores, indexes, transactions,
   cursors, per-origin profile persistence; page, worker, and
-  service-worker realms), and WebGL 1.0 (record 170: real
+  service-worker realms), WebGL 1.0 (record 170: real
   GLSL ES 1.00 shaders, buffers/textures/framebuffers on wgpu,
-  compositing through the same canvas bitmap path as 2D).
+  compositing through the same canvas bitmap path as 2D), and
+  `TextEncoder`/`TextDecoder` (record 173: full WHATWG label
+  table via `encoding_rs`, `fatal`/`ignoreBOM`/streaming decode;
+  page, worker, and service-worker realms).
 - **DevTools**: console + REPL, DOM/style inspector with pick and
   highlight, matched rules with live CSS overrides, network waterfall,
   and a terminal (also reachable from the external `pluto` CLI).
@@ -265,8 +268,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2110 tests, all passing** (12 ignored), as of
-record 172. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2117 tests, all passing** (12 ignored), as of
+record 173. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

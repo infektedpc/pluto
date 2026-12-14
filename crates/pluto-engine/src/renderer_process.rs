@@ -108,8 +108,15 @@ pub const TAB_ID_ARG: &str = "--tab-id";
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long [`RendererProcess::close`] waits for a clean exit after
-/// `Shutdown` before SIGKILLing a hung renderer.
-pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// `Shutdown` before SIGKILLing a hung renderer. Record 173:
+/// comfortably exceeds the child's own shutdown drain bound
+/// ([`crate::renderer::CHILD_SHUTDOWN_DRAIN`], 5 s) — the two
+/// used to both be 5 s, so a child whose tab thread took the
+/// full drain to die exited right at the parent's deadline
+/// and was reported `Killed` instead of `Clean` whenever the
+/// machine was loaded. A clean exit still returns as soon as
+/// the child dies; the grace only bounds a truly hung tab.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
 /// Test hook: when the `--renderer` child sees this env var, it
 /// sends one deliberately malformed IPC frame after the handshake
@@ -1976,7 +1983,20 @@ impl RendererProcess {
                     if tokio::time::Instant::now() >= deadline {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    // Record 173: drain the child's final
+                    // events while waiting. The child forwards
+                    // them during its shutdown drain; a parent
+                    // that never reads lets the socket buffer
+                    // fill and blocks the child mid-drain
+                    // until its drain timeout — clean exit
+                    // lands on the grace boundary and the tab
+                    // is reported `Killed`. The tab is closing,
+                    // so the events themselves are discarded.
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(25),
+                        recv_renderer_message(&mut self.transport),
+                    )
+                    .await;
                 }
                 Err(_) => break,
             }
@@ -2096,6 +2116,19 @@ pub fn run_renderer_child(fd: RawFd, tab_id: u64, scripting: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_grace_comfortably_exceeds_child_drain() {
+        // Record 173: both bounds were 5 s, so a child that
+        // used its full shutdown drain exited right at the
+        // parent's deadline and was reported `Killed`
+        // instead of `Clean` under load. Pin the relation.
+        assert!(
+            SHUTDOWN_GRACE >= crate::renderer::CHILD_SHUTDOWN_DRAIN * 2,
+            "grace {SHUTDOWN_GRACE:?} must comfortably exceed child drain {:?}",
+            crate::renderer::CHILD_SHUTDOWN_DRAIN
+        );
+    }
 
     #[tokio::test]
     async fn spawn_with_missing_binary_errors() {

@@ -65,6 +65,8 @@ fn write_file_atomic(dir: &Path, name: &str, contents: &str) -> std::io::Result<
 
 /// Load the persisted security state into `loader`. Missing or
 /// corrupt files fall back to defaults (logged, not fatal).
+/// Both stores are bound to the profile dir they loaded from,
+/// with the loaded value as merge baseline (record 173).
 pub fn load_into(loader: &ResourceLoader) {
     let Some(dir) = profile_dir() else {
         eprintln!("[pluto] no HOME: security profile persistence disabled");
@@ -74,30 +76,132 @@ pub fn load_into(loader: &ResourceLoader) {
         Some(text) => loader.set_hsts_store(HstsStore::from_json(&text)),
         None => eprintln!("[pluto] no persisted HSTS store yet ({})", dir.display()),
     }
+    loader
+        .hsts_store()
+        .lock()
+        .unwrap()
+        .bind_persistence(dir.clone());
     match read_file(&dir, HTTPS_ONLY_FILE) {
         Some(text) => loader.set_https_only(HttpsOnly::from_json(&text)),
         None => eprintln!("[pluto] no persisted HTTPS-only state yet ({})", dir.display()),
     }
-}
-
-/// Save the loader's current security state to the profile.
-/// Failures are logged, never fatal.
-pub fn save_from(loader: &ResourceLoader) {
-    let Some(dir) = profile_dir() else {
-        return;
-    };
-    let hsts_json = loader
-        .hsts_store()
+    loader
+        .https_only()
         .lock()
         .unwrap()
-        .to_json(std::time::SystemTime::now());
-    if let Err(e) = write_file_atomic(&dir, HSTS_FILE, &hsts_json) {
+        .bind_persistence(dir);
+}
+
+/// Save the loader's security state to its profile (record
+/// 173, the record-167 pattern). Failures are logged, never
+/// fatal, and leave the baseline untouched so a later save
+/// retries.
+///
+/// Every renderer process and the broker hold their own
+/// snapshots and this runs after navigations, so the old
+/// unconditional whole-snapshot writes let a stale process
+/// erase HSTS entries / HTTPS-only exceptions another
+/// process had just saved, and resolved the profile from
+/// `HOME` at save time. Now, per store: unchanged since
+/// load/last save writes nothing; the write goes to the
+/// bound profile dir; and a changed store replays only its
+/// own delta over the file currently on disk, so
+/// interleaved saves merge and deletions (max-age=0,
+/// removed exceptions) are not resurrected. The merged
+/// result becomes the live store. A missing or corrupt
+/// file falls back to writing the in-memory value whole.
+pub fn save_from(loader: &ResourceLoader) {
+    save_hsts(loader);
+    save_https_only(loader);
+}
+
+fn save_hsts(loader: &ResourceLoader) {
+    let arc = loader.hsts_store();
+    let mut store = arc.lock().unwrap();
+    if store.entries == *store.persist_baseline() && store.persist_dir().is_some() {
+        return;
+    }
+    let dir = match store.persist_dir() {
+        Some(dir) => dir.to_path_buf(),
+        None => match profile_dir() {
+            Some(dir) => dir,
+            None => return,
+        },
+    };
+    let baseline = store.persist_baseline().clone();
+    let mut merged = match read_file(&dir, HSTS_FILE) {
+        Some(text) => HstsStore::from_json(&text),
+        None => HstsStore::new(),
+    };
+    for host in baseline.keys() {
+        if !store.entries.contains_key(host) {
+            merged.entries.remove(host);
+        }
+    }
+    for (host, entry) in &store.entries {
+        if baseline.get(host) != Some(entry) {
+            merged.entries.insert(host.clone(), entry.clone());
+        }
+    }
+    let json = merged.to_json(std::time::SystemTime::now());
+    if let Err(e) = write_file_atomic(&dir, HSTS_FILE, &json) {
         eprintln!("[pluto] could not save HSTS store: {e}");
+        return;
     }
-    let https_only_json = loader.https_only().lock().unwrap().to_json();
-    if let Err(e) = write_file_atomic(&dir, HTTPS_ONLY_FILE, &https_only_json) {
+    store.entries = merged.entries;
+    store.bind_persistence(dir);
+}
+
+fn save_https_only(loader: &ResourceLoader) {
+    let arc = loader.https_only();
+    let mut store = arc.lock().unwrap();
+    if let Some((enabled, exceptions)) = store.persist_baseline()
+        && *enabled == store.enabled
+        && *exceptions == store.exceptions
+    {
+        return;
+    }
+    let dir = match store.persist_dir() {
+        Some(dir) => dir.to_path_buf(),
+        None => match profile_dir() {
+            Some(dir) => dir,
+            None => return,
+        },
+    };
+    let baseline = store.persist_baseline().cloned();
+    let mut merged = match read_file(&dir, HTTPS_ONLY_FILE) {
+        Some(text) => HttpsOnly::from_json(&text),
+        None => HttpsOnly::new(),
+    };
+    // The mode is a single value: replay it only when this
+    // store changed it since load (or was never bound), so
+    // a stale process saving an exception cannot flip a
+    // toggle another process just set. Same-value concurrent
+    // toggles are last-writer-win.
+    if baseline.as_ref().map(|(enabled, _)| *enabled) != Some(store.enabled) {
+        merged.enabled = store.enabled;
+    }
+    if let Some((_, baseline_exceptions)) = &baseline {
+        for host in baseline_exceptions {
+            if !store.exceptions.contains(host) {
+                merged.exceptions.remove(host);
+            }
+        }
+        for host in &store.exceptions {
+            if !baseline_exceptions.contains(host) {
+                merged.exceptions.insert(host.clone());
+            }
+        }
+    } else {
+        merged.exceptions.extend(store.exceptions.iter().cloned());
+    }
+    if let Err(e) = write_file_atomic(&dir, HTTPS_ONLY_FILE, &merged.to_json()) {
         eprintln!("[pluto] could not save HTTPS-only state: {e}");
+        return;
     }
+    store.enabled = merged.enabled;
+    store.exceptions = merged.exceptions;
+    store.bind_persistence(dir);
 }
 
 /// Set the HTTPS-only mode (record 149: the about:settings
@@ -323,6 +427,58 @@ mod tests {
         let loader3 = ResourceLoader::new();
         load_into(&loader3);
         assert!(!loader3.https_only().lock().unwrap().enabled);
+        let _ = std::fs::remove_dir_all(&home);
+        restore_home(old);
+    }
+
+    #[test]
+    fn interleaved_security_stores_merge_on_save() {
+        // Record 173: two processes load the same snapshot;
+        // each records a different HSTS host / HTTPS-only
+        // exception and saves. The second save must merge
+        // over the first, not erase it with its stale
+        // snapshot — and a clean save writes nothing.
+        let home = temp_home("interleaved");
+        let old = with_home(&home);
+        let a = ResourceLoader::new();
+        let b = ResourceLoader::new();
+        load_into(&a);
+        load_into(&b);
+        let now = std::time::SystemTime::now();
+        a.hsts_store().lock().unwrap().record(
+            "a.example",
+            true,
+            Some("max-age=31536000"),
+            now,
+        );
+        a.https_only().lock().unwrap().add_exception("a.local");
+        save_from(&a);
+        b.hsts_store().lock().unwrap().record(
+            "b.example",
+            true,
+            Some("max-age=31536000"),
+            now,
+        );
+        b.https_only().lock().unwrap().add_exception("b.local");
+        save_from(&b);
+        // b's merged view holds both; a clean save from a
+        // third stale snapshot must not touch the files.
+        assert!(b.hsts_store().lock().unwrap().entries.contains_key("a.example"));
+        let stale = ResourceLoader::new();
+        load_into(&stale);
+        save_from(&stale);
+        let check = ResourceLoader::new();
+        load_into(&check);
+        let hsts = check.hsts_store();
+        let hsts = hsts.lock().unwrap();
+        assert!(hsts.entries.contains_key("a.example"));
+        assert!(hsts.entries.contains_key("b.example"));
+        drop(hsts);
+        let https_only = check.https_only();
+        let https_only = https_only.lock().unwrap();
+        assert!(https_only.exceptions.contains("a.local"));
+        assert!(https_only.exceptions.contains("b.local"));
+        drop(https_only);
         let _ = std::fs::remove_dir_all(&home);
         restore_home(old);
     }

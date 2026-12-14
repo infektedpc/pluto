@@ -5169,6 +5169,16 @@ fn drain_storage_events(state: &mut TabState) {
     }
 }
 
+/// How long the `--renderer` child drains the tab thread's
+/// final events after `Shutdown` before exiting anyway
+/// (record 173). The parent's close grace
+/// ([`crate::renderer_process::SHUTDOWN_GRACE`]) must stay
+/// comfortably above this: when both were 5 s, a child that
+/// used the full drain exited right at the parent's
+/// deadline and was SIGKILLed / reported `Killed` instead
+/// of `Clean` under load.
+pub const CHILD_SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
+
 /// Run the worker: forward shell commands to the tab thread and tab
 /// events to the shell. Ends when the command channel closes, the
 /// tab thread ends, or `Shutdown` arrives.
@@ -5339,7 +5349,7 @@ pub async fn run_worker_transport_with_scripting<T: Transport>(
                         // process open) before exiting cleanly.
                         let _ = tab_cmd_tx.send(BrowserToRenderer::Shutdown).await;
                         let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
+                            CHILD_SHUTDOWN_DRAIN,
                             async {
                                 while let Some(event) = tab_event_rx.recv().await {
                                     if transport.send_message(&event).await.is_err() {
