@@ -3039,6 +3039,52 @@ privacy controls, and extensibility.
   serves a JS-challenge shell that never submits (still
   open, unchanged under a Chrome UA); bing throws
   `PerformanceObserver is not defined` (still open).
+  And a discrete-transitions round (Record 175 — Joel's
+  pick 2026-12-14, from the WPT subset breakdown: borders
+  80 of 168 subtests failing, nearly all
+  `discrete-no-interpolation.html`). The discrete engine
+  core (Record 130: `transition-behavior: allow-discrete`,
+  flip at 50%, visibility rule) was sound; every failure
+  was integration. (1) No synchronous style flush:
+  `getComputedStyle` read a stale cache, so a same-task
+  mutation + read (the WPT harness's whole shape) saw the
+  target value before the flip and nothing at all for CSS
+  / WAAPI animations. The animation engine moved into the
+  JS host; a read flushes pending style changes through a
+  style-only actor pass (`LayoutTree::flush_styles` —
+  dirty-subtree resolve, transition/animation start
+  detection, no layout; the tick relayouts in full after)
+  and samples the read element synchronously. WAAPI
+  starts/controls/seeks (`currentTime = t`) apply
+  immediately in the host instead of queueing for the tick.
+  (2) `transition-behavior` was missing from the
+  known-property list, so the CSSOM setter silently
+  dropped it. (3) Negative times parsed as `Raw`, so every
+  negative `transition-delay`/`animation-delay` (the
+  harness parks progress at −50 s of 100 s) silently
+  zeroed. (4) JS-inserted/edited `<style>` never reached
+  the merged sheet, so harness `@keyframes` did not exist;
+  the host refreshes style sources from the live `Dom`
+  (CSP-gated, external sheets re-merge from cache; a
+  JS-inserted `<link>` is still not fetched by the
+  refresh). (5) CSS animations never started on freshly
+  inserted elements. (6) `SharedHost` never forwarded
+  `request_animate`/controls/`get_animations`, so WAAPI
+  hit the trait defaults and never reached the engine in
+  the real browser at all. (7) Keyframe steps for border
+  longhands dropped (`Value::BorderSide` had no
+  `AnimatedValue` arm — the `to` step vanished), CSS-wide
+  keyword keyframe values (`initial`) sampled unresolved,
+  and `transition-property: all` reported its samples
+  under the property name `"all"`. WPT borders file
+  88/168 → 168/168; the 20-file subset 158/307 → 289/307
+  (18 OK / 2 TIMEOUT, the same two CSS2 float files).
+  Limits: easing overshoot clamps to 0..1 (discrete flips
+  unaffected); a style flush's sibling-selector restyles
+  land at the tick's relayout, so a same-task read of an
+  unaffected sibling can be stale; CSS animation seek is
+  not plumbed; border styles share one uniform style
+  across sides.
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

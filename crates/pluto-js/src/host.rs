@@ -252,7 +252,7 @@ pub struct AnimateSpec {
 /// A play-state control for a running WAAPI animation (or, with a
 /// name instead of an id, a CSS animation — see
 /// [`DomHost::css_animation_control`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WaapiOp {
     /// Freeze at the current progress.
     Pause,
@@ -264,6 +264,10 @@ pub enum WaapiOp {
     /// Jump to the end of the active interval; the next tick emits
     /// the final values and the finish event.
     Finish,
+    /// Seek to a local time in milliseconds (`currentTime = t`,
+    /// record 175). WAAPI only — CSS animations have no seek
+    /// surface in the bindings.
+    Seek(f32),
 }
 
 /// One running animation as `getAnimations()` reports it.
@@ -1360,19 +1364,20 @@ pub trait DomHost {
     // --- M6 Phase 3 (Rec 11): computed style + WAAPI ---
 
     /// The computed value of one property for `key`, reflecting
-    /// in-flight animated values (the tab thread's style cache,
-    /// which the animation engine updates every tick). `None`
-    /// when the key is stale or the property is not cached —
-    /// `getComputedStyle` then has no value for it (only
-    /// animatable properties the engine has sampled are in the
-    /// cache; non-animatable properties are not yet covered).
-    fn computed_style(&self, _key: DomKey, _property: &str) -> Option<String> {
+    /// in-flight animated values. Record 175: `&mut self` —
+    /// the production host flushes pending style changes and
+    /// samples the animation engine synchronously on read, so
+    /// a same-task mutation + `getComputedStyle` sees the
+    /// transition/animation value, not the stale cache.
+    /// `None` when the key is stale or the property is not
+    /// cached.
+    fn computed_style(&mut self, _key: DomKey, _property: &str) -> Option<String> {
         None
     }
 
     /// All cached computed (property, value) pairs for `key`
-    /// (the animatable properties the engine has sampled).
-    fn computed_styles(&self, _key: DomKey) -> Vec<(String, String)> {
+    /// (after the same flush as [`Self::computed_style`]).
+    fn computed_styles(&mut self, _key: DomKey) -> Vec<(String, String)> {
         Vec::new()
     }
 

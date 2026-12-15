@@ -84,6 +84,34 @@ impl AnimatedValue {
             Value::Color(r, g, b) => Some(AnimatedValue::Colour(*r, *g, *b, 1.0)),
             Value::ColorA(r, g, b, a) => Some(AnimatedValue::Colour(*r, *g, *b, *a)),
             Value::Transform(list) => Some(AnimatedValue::Transform(list.clone())),
+            // Record 175: a border longhand declaration carries
+            // its one component as `BorderSide` (`border-top-style:
+            // dotted` → style only). Without this arm keyframe
+            // steps for border styles dropped silently — the
+            // `to` step vanished and the animation held `from`.
+            Value::BorderSide { width, style, color, .. } => {
+                if let Some(style) = style {
+                    Some(AnimatedValue::Keyword(style.to_string()))
+                } else if let Some(width) = width {
+                    AnimatedValue::from_value(
+                        &Value::Length(match width {
+                            pluto_css::CssLength::Px(v) => *v,
+                            pluto_css::CssLength::Em(v) => v * ctx.font_size,
+                            pluto_css::CssLength::Rem(v) => v * ctx.root_font_size,
+                            pluto_css::CssLength::Vh(v) => v / 100.0 * ctx.viewport.1,
+                            pluto_css::CssLength::Vw(v) => v / 100.0 * ctx.viewport.0,
+                            pluto_css::CssLength::Percentage(v) => {
+                                ctx.pct_basis.map(|b| v / 100.0 * b)?
+                            }
+                        }),
+                        ctx,
+                    )
+                } else if let Some(Some((r, g, b, a))) = color {
+                    Some(AnimatedValue::Colour(*r, *g, *b, *a))
+                } else {
+                    None
+                }
+            }
             // Record 130: keywords are discrete values. A bare
             // number in `Raw` form still resolves to `Number`
             // (the `Raw` arm below); anything else becomes a
@@ -737,7 +765,7 @@ impl AnimationEngine {
         ctx: &CalcCtx,
         now: Instant,
     ) {
-        let steps = normalise_steps(keyframes, ctx);
+        let steps = resolve_css_wide_steps(normalise_steps(keyframes, ctx), &base);
         if steps.is_empty() {
             return;
         }
@@ -770,6 +798,7 @@ impl AnimationEngine {
         base: HashMap<String, AnimatedValue>,
         now: Instant,
     ) {
+        let steps = resolve_css_wide_steps(steps, &base);
         if steps.is_empty() {
             return;
         }
@@ -875,6 +904,50 @@ impl AnimationEngine {
         a.paused_at = None;
         a.finish_emitted = false;
         true
+    }
+
+    /// Seek a WAAPI animation to `current_time_ms` (record 175:
+    /// `animation.currentTime = t` — the WPT interpolation
+    /// harness samples midpoints exactly this way, and the seek
+    /// previously never reached the engine). The seek sets the
+    /// entry's local time (delay phase included, per WAAPI), so
+    /// the next `advance` samples at that point. A paused entry
+    /// stays paused at the sought time; a finished entry
+    /// re-arms so seeking back before the end samples again.
+    pub fn seek_waapi(
+        &mut self,
+        id: DomId,
+        anim_id: u64,
+        current_time_ms: f32,
+        now: Instant,
+    ) -> bool {
+        let eff = self.effective_now(now);
+        let Some(a) = self.find_entry_mut(id, |a| a.waapi_id == Some(anim_id)) else {
+            return false;
+        };
+        let want = (current_time_ms / 1000.0).max(0.0);
+        let end = a.paused_at.unwrap_or(eff);
+        a.started = end - a.accumulated_pause - Duration::from_secs_f32(want);
+        a.finish_emitted = false;
+        true
+    }
+
+    /// True while a transition on `property` is running on `id`
+    /// (record 175: the host dedupes transition starts the
+    /// style flush and the frame tick both report).
+    pub fn has_transition(&self, id: DomId, property: &str) -> bool {
+        self.transitions
+            .get(&id)
+            .is_some_and(|list| list.iter().any(|t| t.property == property))
+    }
+
+    /// True while a CSS animation named `name` is running on
+    /// `id` (record 175, same dedupe as [`Self::has_transition`]).
+    pub fn has_css_animation(&self, id: DomId, name: &str) -> bool {
+        self.animations.get(&id).is_some_and(|list| {
+            list.iter()
+                .any(|a| a.waapi_id.is_none() && a.name.as_deref() == Some(name))
+        })
     }
 
     /// Cancel a WAAPI animation by id; returns its underlying base
@@ -1009,12 +1082,31 @@ impl AnimationEngine {
     /// animation from the monotonic clock. Finished entries are
     /// removed; their final values and events are reported once.
     pub fn advance(&mut self, now: Instant) -> EngineOutcome {
+        self.advance_filtered(now, None)
+    }
+
+    /// Advance only one element's entries (record 175: a
+    /// `getComputedStyle` read samples the element it reads,
+    /// not every running transition/animation in the document
+    /// — the WPT harness parks 168 and reads each in turn).
+    pub fn advance_element(&mut self, id: DomId, now: Instant) -> EngineOutcome {
+        self.advance_filtered(now, Some(id))
+    }
+
+    fn advance_filtered(
+        &mut self,
+        now: Instant,
+        only: Option<DomId>,
+    ) -> EngineOutcome {
         let now = self.effective_now(now);
         let mut out = EngineOutcome::default();
 
         // Transitions.
         let mut empty_t = Vec::new();
         for (id, list) in self.transitions.iter_mut() {
+            if only.is_some_and(|only| only != *id) {
+                continue;
+            }
             let mut i = 0;
             while i < list.len() {
                 let tr = &list[i];
@@ -1055,6 +1147,9 @@ impl AnimationEngine {
         // Keyframe animations (CSS + WAAPI share the machine).
         let mut empty_a = Vec::new();
         for (id, list) in self.animations.iter_mut() {
+            if only.is_some_and(|only| only != *id) {
+                continue;
+            }
             let mut i = 0;
             while i < list.len() {
                 let a = &mut list[i];
@@ -1179,6 +1274,70 @@ fn push_changed_many(
 ) {
     for (prop, value) in values {
         push_changed(changed, id, prop, value);
+    }
+}
+
+/// Resolve CSS-wide keywords in keyframe values (record 175):
+/// `from { border-left-style: initial }` and the WAAPI
+/// equivalent carry the bare keyword through parsing, and
+/// sampling it verbatim would report `"initial"` as the
+/// computed value. `initial` resolves to the property's
+/// initial value (the discrete set plus `opacity` /
+/// `font-size` / `transform` are modelled; anything else
+/// falls back to the underlying base value), and
+/// `inherit` / `unset` / `revert` resolve to the base value
+/// (the underlying style is the best available approximation
+/// of the inherited one here). A keyword with no base and no
+/// modelled initial is left as-is.
+fn resolve_css_wide_steps(
+    steps: Vec<(f32, Vec<(String, AnimatedValue)>)>,
+    base: &HashMap<String, AnimatedValue>,
+) -> Vec<(f32, Vec<(String, AnimatedValue)>)> {
+    steps
+        .into_iter()
+        .map(|(offset, vals)| {
+            let vals = vals
+                .into_iter()
+                .map(|(prop, val)| {
+                    let resolved = match &val {
+                        AnimatedValue::Keyword(k) if k == "initial" => {
+                            initial_animated_value(&prop)
+                                .or_else(|| base.get(&prop).cloned())
+                                .unwrap_or(val)
+                        }
+                        AnimatedValue::Keyword(k)
+                            if matches!(k.as_str(), "inherit" | "unset" | "revert") =>
+                        {
+                            base.get(&prop).cloned().unwrap_or(val)
+                        }
+                        _ => val,
+                    };
+                    (prop, resolved)
+                })
+                .collect();
+            (offset, vals)
+        })
+        .collect()
+}
+
+/// The initial value of an animatable property, for
+/// [`resolve_css_wide_steps`]. `None` when the initial value
+/// is not modelled as an [`AnimatedValue`] (the `auto`
+/// lengths, colours).
+fn initial_animated_value(property: &str) -> Option<AnimatedValue> {
+    let keyword = |k: &str| Some(AnimatedValue::Keyword(k.to_string()));
+    match property {
+        "opacity" => Some(AnimatedValue::Number(1.0)),
+        "font-size" => Some(AnimatedValue::Number(16.0)),
+        "transform" => Some(AnimatedValue::Transform(Vec::new())),
+        "visibility" => keyword("visible"),
+        "float" | "clear" => keyword("none"),
+        "border-collapse" => keyword("separate"),
+        "empty-cells" => keyword("show"),
+        "isolation" => keyword("auto"),
+        "border-top-style" | "border-right-style" | "border-bottom-style"
+        | "border-left-style" => keyword("none"),
+        _ => None,
     }
 }
 
@@ -1887,5 +2046,102 @@ mod tests {
             &AnimatedValue::Keyword("solid".to_string()),
         );
         assert_eq!(style.border.style, crate::BorderStyle::Solid);
+    }
+
+    /// Record 175: a WAAPI seek moves the sampled point, and
+    /// discrete keyframes flip at the sought progress. This is
+    /// the WPT interpolation harness's sampling shape:
+    /// `animate(...)`, `pause()`, `currentTime = half`.
+    #[test]
+    fn waapi_seek_samples_discrete_flip() {
+        let mut engine = AnimationEngine::new();
+        let start = Instant::now();
+        let id = test_dom_id();
+        engine.start_waapi(
+            id,
+            7,
+            AnimTiming {
+                duration: 100.0,
+                delay: 0.0,
+                timing: Easing::Linear,
+                iteration_count: IterationCount::Finite(1.0),
+                direction: AnimationDirection::Normal,
+                fill_mode: FillMode::Forwards,
+            },
+            vec![
+                (
+                    0.0,
+                    vec![(
+                        "border-left-style".to_string(),
+                        AnimatedValue::Keyword("initial".to_string()),
+                    )],
+                ),
+                (
+                    1.0,
+                    vec![(
+                        "border-left-style".to_string(),
+                        AnimatedValue::Keyword("dotted".to_string()),
+                    )],
+                ),
+            ],
+            HashMap::new(),
+            start,
+        );
+        assert!(engine.pause_waapi(id, 7, start));
+        // Seek to 30%: still the from value — and `initial`
+        // resolved to the property's initial `none`, never the
+        // bare keyword.
+        assert!(engine.seek_waapi(id, 7, 30_000.0, start));
+        let out = engine.advance(start);
+        assert_eq!(
+            kw(&sampled_prop(&out, id, "border-left-style").unwrap()),
+            "none"
+        );
+        // Seek to 50%: the discrete flip has happened.
+        assert!(engine.seek_waapi(id, 7, 50_000.0, start));
+        let out = engine.advance(start);
+        assert_eq!(
+            kw(&sampled_prop(&out, id, "border-left-style").unwrap()),
+            "dotted"
+        );
+        // Seeking an unknown id is a no-op, not a panic.
+        assert!(!engine.seek_waapi(id, 99, 0.0, start));
+    }
+
+    /// Record 175: CSS keyframes carrying `initial` resolve
+    /// against the property's initial value at start.
+    #[test]
+    fn css_keyframes_initial_keyword_resolves() {
+        let mut sheet = Stylesheet::parse(
+            "@keyframes bs { from { border-top-style: initial; } \
+             to { border-top-style: dotted; } }",
+        );
+        let kf = sheet.keyframes.drain(..).next().expect("one rule");
+        let mut engine = AnimationEngine::new();
+        let start = Instant::now();
+        let id = test_dom_id();
+        engine.start_animation(
+            id,
+            Animation {
+                name: "bs".to_string(),
+                duration: 100.0,
+                timing: Easing::Linear,
+                delay: -30.0,
+                iteration_count: IterationCount::Finite(1.0),
+                direction: AnimationDirection::Normal,
+                fill_mode: FillMode::None,
+                play_state: pluto_css::PlayState::Running,
+            },
+            &kf,
+            HashMap::new(),
+            &ctx(),
+            start,
+        );
+        assert!(engine.has_css_animation(id, "bs"));
+        let out = engine.advance(start);
+        assert_eq!(
+            kw(&sampled_prop(&out, id, "border-top-style").unwrap()),
+            "none"
+        );
     }
 }

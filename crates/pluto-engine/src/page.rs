@@ -437,6 +437,55 @@ impl Document {
         }
     }
 
+    /// Re-collect the style sources from the live DOM and
+    /// re-merge the author sheet when they changed (record
+    /// 175): a `<style>` element JS inserted or edited after
+    /// the parse (the WPT harness's shared `@keyframes` sheet,
+    /// SPA style injection) never reached the merged sheet
+    /// before — the host re-synced the document from the live
+    /// `Dom` but kept the finished parse's sheet, so dynamic
+    /// rules and keyframes silently did not exist. External
+    /// sources re-merge from the fetched-text cache, so a
+    /// refresh never drops a loaded external sheet; a
+    /// JS-inserted `<link>` whose text was never fetched
+    /// contributes nothing (fetching it is the loader's job,
+    /// not this re-merge's). The CSP inline-style gate runs
+    /// at collection, like the parse path. Returns true when
+    /// the sheet changed.
+    pub fn refresh_style_sources(
+        &mut self,
+        csp: Option<(&PolicySet, &Origin)>,
+    ) -> bool {
+        let sources = collect_style_sources(&self.dom, csp);
+        self.apply_style_sources(sources)
+    }
+
+    /// [`Self::refresh_style_sources`] against a live `Dom`
+    /// other than this document's snapshot (record 175: the
+    /// style flush refreshes the template's sheet from the
+    /// live tree without cloning the whole document per read).
+    pub fn refresh_style_sources_from(
+        &mut self,
+        dom: &Dom,
+        csp: Option<(&PolicySet, &Origin)>,
+    ) -> bool {
+        let sources = collect_style_sources(dom, csp);
+        self.apply_style_sources(sources)
+    }
+
+    fn apply_style_sources(&mut self, sources: Vec<StyleSource>) -> bool {
+        if sources == self.style_sources {
+            return false;
+        }
+        self.style_sources = sources;
+        self.sheet = merge_sources(
+            &self.style_sources,
+            &self.sheet_cache,
+            &self.effective_base_url,
+        );
+        true
+    }
+
     /// Merge late-arriving stylesheet texts into the author sheet
     /// (site-compat round): a sheet that timed out during the load
     /// lands after commit, and the page restyles — like a real
@@ -494,7 +543,7 @@ pub struct HeldScript {
 
 /// One style source in document order: an inline `<style>` block, or
 /// an external `<link rel="stylesheet">` whose CSS arrives later.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum StyleSource {
     Inline {
         css: String,
