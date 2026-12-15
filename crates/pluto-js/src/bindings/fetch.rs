@@ -566,6 +566,10 @@ fn fetch_impl<'js>(
         credentials,
     };
     bindings.borrow_mut().pending_fetches.insert(id, request.clone());
+    bindings
+        .borrow_mut()
+        .fetch_started
+        .insert(id, std::time::Instant::now());
     // Stash resolve/reject in the registry until the outcome arrives.
     let fetches = registry_map(ctx, "fetches")?;
     let entry = Object::new(ctx.clone())?;
@@ -646,6 +650,48 @@ fn parse_headers_init<'js>(
     Ok(out)
 }
 
+/// Record 177: report a settled fetch as a resource timing
+/// entry through the performance timeline shim. Start time is
+/// derived from the elapsed duration against the realm clock,
+/// so no second clock origin has to agree with `now()`.
+pub(crate) fn report_resource_entry<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    id: u64,
+    url: &str,
+    initiator: &str,
+    status: u16,
+    transfer_size: usize,
+) {
+    let Some(started) = bindings.borrow_mut().fetch_started.remove(&id) else {
+        return;
+    };
+    if url.is_empty() {
+        return;
+    }
+    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let globals = ctx.globals();
+    let Ok(perf) = globals.get::<_, Object>("performance") else {
+        return;
+    };
+    let Ok(now_fn) = perf.get::<_, Function>("now") else {
+        return;
+    };
+    let Ok(now) = now_fn.call::<_, f64>((Value::from(perf.clone()),)) else {
+        return;
+    };
+    if let Ok(hook) = perf.get::<_, Function>("__plutoAddResourceEntry") {
+        let _ = hook.call::<_, ()>((
+            url,
+            initiator,
+            (now - duration_ms).max(0.0),
+            duration_ms,
+            transfer_size as f64,
+            status as f64,
+        ));
+    }
+}
+
 /// Resolve (or reject) a pending fetch from a Networking-source Host
 /// task. Called by `TabJs` with the loop's `Ctx`; builds the
 /// `Response` object and calls the stashed resolve/reject. A throwing
@@ -684,6 +730,15 @@ pub fn resolve_fetch<'js>(
     };
     match completion.result {
         Ok(response) => {
+            report_resource_entry(
+                ctx,
+                bindings,
+                id,
+                &url,
+                "fetch",
+                response.status,
+                response.body.len(),
+            );
             let response_obj = make_response(ctx, bindings, &response, &url, false)?;
             let resolve: Function = entry_obj.get("resolve")?;
             let result: rquickjs::Result<Value> =
@@ -882,6 +937,13 @@ fn finish_stream_fetch<'js>(
             bindings.borrow_mut().body_tees.remove(&bid);
         }
     }
+    let url = bindings
+        .borrow()
+        .pending_fetches
+        .get(&fetch_id)
+        .map(|r| r.url.clone())
+        .unwrap_or_default();
+    report_resource_entry(ctx, bindings, fetch_id, &url, "fetch", 0, 0);
     bindings.borrow_mut().pending_fetches.remove(&fetch_id);
     bindings.borrow_mut().fetch_bodies.remove(&fetch_id);
     let signal_id = bindings.borrow_mut().fetch_signals.remove(&fetch_id);

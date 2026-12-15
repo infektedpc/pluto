@@ -1100,6 +1100,10 @@ pub enum CalcExpr {
     Sub(Box<CalcExpr>, Box<CalcExpr>),
     Mul(Box<CalcExpr>, f32),
     Div(Box<CalcExpr>, f32),
+    /// `min(a, b, ...)` (record 177).
+    Min(Vec<CalcExpr>),
+    /// `max(a, b, ...)` (record 177).
+    Max(Vec<CalcExpr>),
 }
 
 /// The context a `calc()` evaluates against.
@@ -1174,6 +1178,8 @@ impl CalcExpr {
                     CalcNumber::Pct(p) => Some(CalcNumber::Pct(p / n)),
                 }
             }
+            CalcExpr::Min(args) => eval_min_max(args, ctx, true),
+            CalcExpr::Max(args) => eval_min_max(args, ctx, false),
         }
     }
 
@@ -1192,6 +1198,10 @@ impl CalcExpr {
             Value::Vh(v) => CalcExpr::Len(CssLength::Vh(*v)),
             Value::Vw(v) => CalcExpr::Len(CssLength::Vw(*v)),
             Value::Calc(e) => e.clone(),
+            Value::Clamp { min, val, max } => CalcExpr::Max(vec![
+                (**min).clone(),
+                CalcExpr::Min(vec![(**val).clone(), (**max).clone()]),
+            ]),
             Value::Var { name, fallback } => CalcExpr::Var(
                 name.clone(),
                 fallback
@@ -1202,6 +1212,27 @@ impl CalcExpr {
             _ => return None,
         })
     }
+}
+
+/// `min()` / `max()` evaluation (record 177): every argument
+/// must resolve to the same kind (all px, or all % with no
+/// basis); mixed kinds are unresolvable like mixed `+`.
+fn eval_min_max(args: &[CalcExpr], ctx: &CalcCtx, is_min: bool) -> Option<CalcNumber> {
+    let mut best: Option<CalcNumber> = None;
+    for arg in args {
+        let value = arg.eval(ctx)?;
+        best = Some(match (best, value) {
+            (None, v) => v,
+            (Some(CalcNumber::Px(a)), CalcNumber::Px(b)) => {
+                CalcNumber::Px(if is_min { a.min(b) } else { a.max(b) })
+            }
+            (Some(CalcNumber::Pct(a)), CalcNumber::Pct(b)) => {
+                CalcNumber::Pct(if is_min { a.min(b) } else { a.max(b) })
+            }
+            _ => return None,
+        });
+    }
+    best
 }
 
 impl fmt::Display for CalcExpr {
@@ -1216,6 +1247,26 @@ impl fmt::Display for CalcExpr {
             CalcExpr::Sub(a, b) => write!(f, "({a} - {b})"),
             CalcExpr::Mul(e, n) => write!(f, "({e} * {n})"),
             CalcExpr::Div(e, n) => write!(f, "({e} / {n})"),
+            CalcExpr::Min(args) => {
+                write!(f, "min(")?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{a}")?;
+                }
+                write!(f, ")")
+            }
+            CalcExpr::Max(args) => {
+                write!(f, "max(")?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{a}")?;
+                }
+                write!(f, ")")
+            }
         }
     }
 }
@@ -6638,6 +6689,23 @@ pub fn parse_value(raw: &str) -> Value {
     {
         return Value::Em(v);
     }
+    // Record 177: small/large/dynamic viewport units map to
+    // the plain viewport units (Pluto has no collapsing
+    // browser chrome, so svh == lvh == dvh == vh here).
+    for unit in ["svh", "lvh", "dvh"] {
+        if let Some(num) = lower.strip_suffix(unit)
+            && let Ok(v) = num.trim().parse::<f32>()
+        {
+            return Value::Vh(v);
+        }
+    }
+    for unit in ["svw", "lvw", "dvw"] {
+        if let Some(num) = lower.strip_suffix(unit)
+            && let Ok(v) = num.trim().parse::<f32>()
+        {
+            return Value::Vw(v);
+        }
+    }
     if let Some(num) = lower.strip_suffix("vh")
         && let Ok(v) = num.trim().parse::<f32>()
     {
@@ -6836,6 +6904,25 @@ pub fn parse_value(raw: &str) -> Value {
                     max: Box::new(max),
                 };
             }
+    }
+    // `min(...)` / `max(...)` (record 177): math functions
+    // over calc expressions, stored as a Calc value.
+    for (prefix, is_min) in [("min(", true), ("max(", false)] {
+        if lower.starts_with(prefix) && lower.ends_with(')') {
+            let inner = &s[prefix.len()..s.len() - 1];
+            let parts = split_top_level(inner, ',');
+            let args: Option<Vec<CalcExpr>> =
+                parts.iter().map(|part| parse_calc_str(part)).collect();
+            if let Some(args) = args
+                && !args.is_empty()
+            {
+                return Value::Calc(if is_min {
+                    CalcExpr::Min(args)
+                } else {
+                    CalcExpr::Max(args)
+                });
+            }
+        }
     }
     // CSS gradients (Stage 15, M7 Phase 2, Rec 7): parse before
     // the generic function branch below — `linear-gradient(`
@@ -7644,6 +7731,59 @@ impl<'a> CalcParser<'a> {
                 self.pos += 1;
                 Some(e)
             }
+            b'c' | b'C' | b'm' | b'M' => {
+                // Nested math functions (record 177):
+                // `calc(...)`, `min(...)`, `max(...)`,
+                // `clamp(a, b, c)` inside a calc expression.
+                let rest = &self.bytes[self.pos..];
+                let lower: String = rest
+                    .iter()
+                    .take(6)
+                    .map(|b| (*b as char).to_ascii_lowercase())
+                    .collect();
+                let (name_len, kind) = if lower.starts_with("calc(") {
+                    (5, 0)
+                } else if lower.starts_with("min(") {
+                    (4, 1)
+                } else if lower.starts_with("max(") {
+                    (4, 2)
+                } else if lower.starts_with("clamp(") {
+                    (6, 3)
+                } else {
+                    return None;
+                };
+                self.pos += name_len;
+                let mut args = vec![self.parse_expr()?];
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b',') {
+                        self.pos += 1;
+                        args.push(self.parse_expr()?);
+                    } else {
+                        break;
+                    }
+                }
+                self.skip_ws();
+                if self.peek() != Some(b')') {
+                    return None;
+                }
+                self.pos += 1;
+                match kind {
+                    0 if args.len() == 1 => Some(args.pop().unwrap()),
+                    1 => Some(CalcExpr::Min(args)),
+                    2 => Some(CalcExpr::Max(args)),
+                    3 if args.len() == 3 => {
+                        let max = args.pop().unwrap();
+                        let val = args.pop().unwrap();
+                        let min = args.pop().unwrap();
+                        Some(CalcExpr::Max(vec![
+                            min,
+                            CalcExpr::Min(vec![val, max]),
+                        ]))
+                    }
+                    _ => None,
+                }
+            }
             b'v' | b'V' => {
                 // `var(--name)` / `var(--name, <fallback expr>)`.
                 let rest = &self.bytes[self.pos..];
@@ -7736,8 +7876,8 @@ impl<'a> CalcParser<'a> {
             "%" => CalcExpr::Pct(v),
             "em" => CalcExpr::Len(CssLength::Em(v)),
             "rem" => CalcExpr::Len(CssLength::Rem(v)),
-            "vh" => CalcExpr::Len(CssLength::Vh(v)),
-            "vw" => CalcExpr::Len(CssLength::Vw(v)),
+            "vh" | "svh" | "lvh" | "dvh" => CalcExpr::Len(CssLength::Vh(v)),
+            "vw" | "svw" | "lvw" | "dvw" => CalcExpr::Len(CssLength::Vw(v)),
             _ => return None,
         })
     }

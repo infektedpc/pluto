@@ -1783,6 +1783,22 @@ impl Dom {
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
         let before = BeforeSnapshot::capture(self, id);
         let old_value = self.attr(id, name).map(|v| v.to_string());
+        // Record 177: writing the value already present is a
+        // rendering no-op — MutationObserver still fires (the
+        // spec queues a record either way), but style/layout
+        // dirty bits, the query revision, and form-default
+        // sync are skipped. Pages that re-assert the same
+        // class/style on a timer otherwise force a full
+        // relayout + identical display-list submit every tick
+        // (microsoft.com / worldwideweb.com churn on-box).
+        if old_value.as_deref() == Some(value) {
+            self.notify_observers(ObserverMutationRecord::attribute(
+                id,
+                name,
+                old_value,
+            ));
+            return;
+        }
         if let Some(node) = self.arena.get_mut(id) {
             match node.attrs.iter_mut().find(|(n, _)| n == name) {
                 Some((_, v)) => *v = value.to_string(),
@@ -1865,15 +1881,21 @@ impl Dom {
     /// (`CharacterData.data` covers both; React's flight loader
     /// flips Suspense markers by writing to comment nodes).
     pub fn set_text(&mut self, id: NodeId, data: &str) {
-        // Round 2 (record 87): character data can change `:empty`
-        // matching — invalidate cached queries.
-        self.revision += 1;
         let before = BeforeSnapshot::capture(self, id);
         let old_value = self
             .arena
             .get(id)
             .and_then(|n| n.text().or_else(|| n.comment()))
             .map(|v| v.to_string());
+        // Record 177: same-data write — observer record only,
+        // no dirty bits (see `set_attribute`).
+        if old_value.as_deref() == Some(data) {
+            self.notify_observers(ObserverMutationRecord::character_data(id, old_value));
+            return;
+        }
+        // Round 2 (record 87): character data can change `:empty`
+        // matching — invalidate cached queries.
+        self.revision += 1;
         if let Some(Node {
             kind: NodeKind::Text(contents) | NodeKind::Comment(contents),
             ..

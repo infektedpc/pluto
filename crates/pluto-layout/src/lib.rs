@@ -6900,9 +6900,18 @@ impl<'a, 't> Builder<'a, 't> {
         // flex-row wrapper so they size to their content and honor
         // the parent's `text-align`. Only block containers wrap —
         // a flex/grid parent's children must stay direct items.
+        // Record 177: an inline-block / list-item is a block
+        // container inside, so its inline-level children form
+        // line boxes too. Without wrapping, bing.com's
+        // `ul.scopes` (inline-block) stacked its inline-block
+        // `li` children vertically at the widest child's width
+        // (94x273) instead of one row.
         if matches!(
             parent_style.display,
-            DisplayKind::Block | DisplayKind::FlowRoot
+            DisplayKind::Block
+                | DisplayKind::FlowRoot
+                | DisplayKind::InlineBlock
+                | DisplayKind::ListItem
         ) {
             self.wrap_inline_runs(&mut out, parent_style);
         }
@@ -13640,6 +13649,16 @@ fn resolve_calc_vars(
         CalcExpr::Div(e, n) => Some(CalcExpr::Div(
             Box::new(resolve_calc_vars(e, custom, depth)?),
             *n,
+        )),
+        CalcExpr::Min(args) => Some(CalcExpr::Min(
+            args.iter()
+                .map(|a| resolve_calc_vars(a, custom, depth))
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        CalcExpr::Max(args) => Some(CalcExpr::Max(
+            args.iter()
+                .map(|a| resolve_calc_vars(a, custom, depth))
+                .collect::<Option<Vec<_>>>()?,
         )),
         _ => Some(expr.clone()),
     }
@@ -25964,6 +25983,62 @@ mod tests {
         );
         assert!((b.x - 50.0).abs() < 0.5, "b right of a: b x {}", b.x);
         assert!((b.y - a.y).abs() < 0.5, "b same row as a: b y {}", b.y);
+    }
+
+    #[test]
+    fn record177_inline_block_children_form_one_row() {
+        // bing.com nav: `ul.scopes` is inline-block, its `li`
+        // children are inline-block — they must sit in one
+        // row (line box), not stack at the widest child's
+        // width. The inline-run wrap only ran for Block /
+        // FlowRoot parents before record 177.
+        let dom = parse_html(
+            r#"<ul class="scopes"><li class="a">Images</li><li class="b">Videos</li><li class="c">Shopping</li></ul>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .scopes { display: inline-block; margin: 0; padding: 0; } \
+             .scopes li { display: inline-block; padding: 0 10px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let (a, b, c) = (
+            record98_at(&tree, &dom, root, "a"),
+            record98_at(&tree, &dom, root, "b"),
+            record98_at(&tree, &dom, root, "c"),
+        );
+        assert!((b.y - a.y).abs() < 0.5, "b same row: a y {} b y {}", a.y, b.y);
+        assert!((c.y - a.y).abs() < 0.5, "c same row: a y {} c y {}", a.y, c.y);
+        assert!(b.x >= a.x + a.width - 0.5, "b right of a: a {}+{} b {}", a.x, a.width, b.x);
+        assert!(c.x >= b.x + b.width - 0.5, "c right of b: b {}+{} c {}", b.x, b.width, c.x);
+        let ul = record98_at(&tree, &dom, root, "scopes");
+        assert!(
+            ul.width >= c.x + c.width - ul.x - 0.5,
+            "ul shrink-to-fit covers row: ul w {} c end {}",
+            ul.width,
+            c.x + c.width - ul.x
+        );
+    }
+
+    #[test]
+    fn record177_min_max_and_svh_width() {
+        // shittyshittybangbang.com hero: width: min(900px,
+        // calc(100vw - 32px), calc(100svh - 32px)) rendered at
+        // natural 1254px — min() and svh were unparseable.
+        let dom = parse_html(r#"<div class="t"></div><div class="u"></div>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } \
+             .t { width: min(900px, calc(100vw - 32px), calc(100svh - 32px)); height: 10px; } \
+             .u { width: max(100px, 50vw); height: 10px; }",
+        );
+        // Viewport 800x600: min(900, 768, 568) = 568; max(100, 400) = 400.
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let t = record98_at(&tree, &dom, root, "t");
+        assert!((t.width - 568.0).abs() < 0.5, "min width {}", t.width);
+        let u = record98_at(&tree, &dom, root, "u");
+        assert!((u.width - 400.0).abs() < 0.5, "max width {}", u.width);
     }
 
     #[test]

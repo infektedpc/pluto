@@ -2368,7 +2368,7 @@ fn error_text(err: &JsError) -> String {
 fn caught_text(ctx: &Ctx<'_>, err: rquickjs::Error) -> String {
     let caught = ctx.catch();
     if !caught.is_undefined() && !caught.is_null() {
-        let text = crate::bindings::format_console_arg(ctx, &caught);
+        let text = crate::bindings::format_error_value(ctx, &caught);
         return text.lines().next().unwrap_or_default().to_string();
     }
     err.to_string()
@@ -3237,6 +3237,8 @@ fn install_sw_globals_in<'js>(
         .set("performance", performance)
         .map_err(|e| format!("install performance: {e}"))?;
 
+    crate::bindings::performance::install_performance(&ctx)
+        .map_err(|e| format!("install performance timeline: {e}"))?;
     crate::bindings::events::install_events(&ctx, &bindings)
         .map_err(|e| format!("install events: {e}"))?;
     install_message_event_globals(&ctx)?;

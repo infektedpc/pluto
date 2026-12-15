@@ -5903,7 +5903,10 @@ impl ScriptExecutor {
             eprintln!("[pluto] CSP blocked inline script ({url})");
             return;
         }
-        if let Err(e) = tab.eval_script(source, url) {
+        tab.set_current_script(Some(node));
+        let result = tab.eval_script(source, url);
+        tab.set_current_script(None);
+        if let Err(e) = result {
             eprintln!("[pluto] script killed the realm ({url}): {e}");
         }
     }

@@ -74,6 +74,7 @@ pub mod history;
 pub mod indexed_db;
 pub mod media;
 pub mod observers;
+pub mod performance;
 pub mod permissions;
 pub mod range;
 pub mod service_worker;
@@ -227,6 +228,15 @@ pub struct BindingState {
     /// In-flight fetch requests, by id (the backend outcome arrives
     /// later, on the Networking task queue).
     pub pending_fetches: HashMap<u64, FetchRequest>,
+    /// Record 177: fetch start instants, for the resource
+    /// timing entry reported when the fetch settles.
+    pub fetch_started: HashMap<u64, std::time::Instant>,
+    /// `document.currentScript` (record 177): the classic
+    /// script element currently executing, set by the host
+    /// around script execution, `None` at all other times
+    /// (modules, callbacks, eval). Webpack's automatic
+    /// publicPath reads it.
+    pub current_script: Option<crate::host::DomKey>,
     /// Response bodies, by body id (bytes are Rust data, not JS).
     pub response_bodies: HashMap<u64, Vec<u8>>,
     /// Response headers, by body id.
@@ -500,6 +510,8 @@ impl BindingState {
             next_fetch_id: 1,
             next_body_id: 1,
             pending_fetches: HashMap::new(),
+            fetch_started: HashMap::new(),
+            current_script: None,
             response_bodies: HashMap::new(),
             response_headers: HashMap::new(),
             next_mutation_observer_id: 1,
@@ -1006,6 +1018,24 @@ pub fn format_console_arg<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> String {
     to_dom_string(ctx, value).unwrap_or_else(|_| format!("{value:?}"))
 }
 
+/// Format a thrown/rejected value for error reporting (record
+/// 177): like [`format_console_arg`], but an `Error` keeps its
+/// stack. Module rejections used to report a bare
+/// `TypeError: not a function` with no frame — github.com
+/// threw five of those and there was no way to tell which API
+/// was missing. QuickJS stacks are frames only, so the error
+/// text is prepended.
+pub fn format_error_value<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> String {
+    let text = format_console_arg(ctx, value);
+    if let Some(obj) = value.as_object()
+        && let Ok(stack) = obj.get::<_, String>("stack")
+        && stack.contains('\n')
+    {
+        return format!("{text}\n{stack}");
+    }
+    text
+}
+
 /// Install all wave-2a bindings into a fresh realm. Called from
 /// `TabJs::install_globals` (after the wave-1 loop globals) and on
 /// every navigation, with a fresh [`BindingState`].
@@ -1080,6 +1110,7 @@ fn install_bindings_in<'js>(
     storage::install_storage(&ctx, bindings).map_err(|e| format!("install storage: {e}"))?;
     permissions::install_permissions(&ctx, bindings).map_err(|e| format!("install permissions: {e}"))?;
     observers::install_observers(&ctx, bindings).map_err(|e| format!("install observers: {e}"))?;
+    performance::install_performance(&ctx).map_err(|e| format!("install performance timeline: {e}"))?;
     worker::install_worker(&ctx, bindings, worker_tx)
         .map_err(|e| format!("install Worker: {e}"))?;
     service_worker::install_service_worker(&ctx, bindings, sw_tx)

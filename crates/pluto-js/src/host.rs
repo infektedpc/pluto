@@ -665,6 +665,18 @@ pub trait DomHost {
         if kind == "children" {
             return self.children(scope);
         }
+        // Record 177: form collections are live HTMLCollections
+        // like the rest — `form.elements` used to be a snapshot
+        // Array with no `namedItem`/`item`, which broke
+        // reddit.com's challenge shell
+        // (`form.elements.namedItem("solution")` threw
+        // "not a function", so the form never submitted).
+        if kind == "form-controls" {
+            return self.form_controls(scope);
+        }
+        if kind == "form-options" {
+            return self.form_options(scope);
+        }
         let mut out = Vec::new();
         // Pre-order DFS in document order: the stack holds
         // siblings in reverse, so each pop is the next node in

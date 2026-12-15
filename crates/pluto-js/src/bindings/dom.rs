@@ -600,12 +600,7 @@ pub fn wrap_node<'js>(
         // `toDataURL`); `<video>` / `<audio>` get the media
         // prototypes (HTMLMediaElement + video/audio extras);
         // every other element gets the plain element prototype.
-        1 if host.borrow().tag_name(key).as_deref() == Some("img") => "imageElement",
-        1 if host.borrow().tag_name(key).as_deref() == Some("canvas") => "canvasElement",
-        1 if host.borrow().tag_name(key).as_deref() == Some("video") => "videoElement",
-        1 if host.borrow().tag_name(key).as_deref() == Some("audio") => "audioElement",
-        1 if host.borrow().tag_name(key).as_deref() == Some("slot") => "slotElement",
-        1 => "element",
+        1 => element_proto_key(host.borrow().tag_name(key).as_deref().unwrap_or("")),
         3 => "text",
         // Comment nodes are CharacterData too: they get the text
         // prototype so `data` reads/writes the comment (React's
@@ -813,6 +808,96 @@ pub fn sync_named_properties(ctx: &Ctx<'_>, state: &Rc<RefCell<BindingState>>) {
     s.named_revision = Some(revision);
 }
 
+/// Per-tag element interfaces (record 177): tag -> constructor
+/// name. Each gets its own prototype object chained to
+/// Element.prototype, so `instanceof HTMLButtonElement` is
+/// true only for `<button>` — github.com modules threw
+/// `HTMLButtonElement is not defined` before these existed.
+/// Tags with dedicated method installs (img/canvas/video/
+/// audio/slot) keep their existing prototypes; their
+/// constructors are added in `install_dom_constructors`.
+const TAG_ELEMENT_INTERFACES: &[(&str, &str)] = &[
+    ("a", "HTMLAnchorElement"),
+    ("area", "HTMLAreaElement"),
+    ("base", "HTMLBaseElement"),
+    ("blockquote", "HTMLQuoteElement"),
+    ("body", "HTMLBodyElement"),
+    ("br", "HTMLBRElement"),
+    ("button", "HTMLButtonElement"),
+    ("data", "HTMLDataElement"),
+    ("datalist", "HTMLDataListElement"),
+    ("details", "HTMLDetailsElement"),
+    ("dialog", "HTMLDialogElement"),
+    ("div", "HTMLDivElement"),
+    ("dl", "HTMLDListElement"),
+    ("embed", "HTMLEmbedElement"),
+    ("fieldset", "HTMLFieldSetElement"),
+    ("form", "HTMLFormElement"),
+    ("h1", "HTMLHeadingElement"),
+    ("h2", "HTMLHeadingElement"),
+    ("h3", "HTMLHeadingElement"),
+    ("h4", "HTMLHeadingElement"),
+    ("h5", "HTMLHeadingElement"),
+    ("h6", "HTMLHeadingElement"),
+    ("head", "HTMLHeadElement"),
+    ("hr", "HTMLHRElement"),
+    ("html", "HTMLHtmlElement"),
+    ("iframe", "HTMLIFrameElement"),
+    ("input", "HTMLInputElement"),
+    ("label", "HTMLLabelElement"),
+    ("legend", "HTMLLegendElement"),
+    ("li", "HTMLLIElement"),
+    ("link", "HTMLLinkElement"),
+    ("map", "HTMLMapElement"),
+    ("menu", "HTMLMenuElement"),
+    ("meta", "HTMLMetaElement"),
+    ("meter", "HTMLMeterElement"),
+    ("object", "HTMLObjectElement"),
+    ("ol", "HTMLOListElement"),
+    ("optgroup", "HTMLOptGroupElement"),
+    ("option", "HTMLOptionElement"),
+    ("output", "HTMLOutputElement"),
+    ("p", "HTMLParagraphElement"),
+    ("picture", "HTMLPictureElement"),
+    ("pre", "HTMLPreElement"),
+    ("progress", "HTMLProgressElement"),
+    ("q", "HTMLQuoteElement"),
+    ("script", "HTMLScriptElement"),
+    ("select", "HTMLSelectElement"),
+    ("source", "HTMLSourceElement"),
+    ("span", "HTMLSpanElement"),
+    ("style", "HTMLStyleElement"),
+    ("table", "HTMLTableElement"),
+    ("tbody", "HTMLTableSectionElement"),
+    ("td", "HTMLTableCellElement"),
+    ("template", "HTMLTemplateElement"),
+    ("textarea", "HTMLTextAreaElement"),
+    ("tfoot", "HTMLTableSectionElement"),
+    ("th", "HTMLTableCellElement"),
+    ("thead", "HTMLTableSectionElement"),
+    ("time", "HTMLTimeElement"),
+    ("title", "HTMLTitleElement"),
+    ("tr", "HTMLTableRowElement"),
+    ("track", "HTMLTrackElement"),
+    ("ul", "HTMLUListElement"),
+];
+
+/// The prototype-registry key for an element tag (record 177).
+fn element_proto_key(tag: &str) -> &'static str {
+    match tag {
+        "img" => "imageElement",
+        "canvas" => "canvasElement",
+        "video" => "videoElement",
+        "audio" => "audioElement",
+        "slot" => "slotElement",
+        _ => TAG_ELEMENT_INTERFACES
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, name)| *name)
+            .unwrap_or("element"),
+    }
+}
+
 /// Install the prototype objects into the registry. Requires
 /// `EventTarget.prototype` (installed by `events::install_events`).
 pub fn install_prototypes<'js>(
@@ -903,6 +988,22 @@ pub fn install_prototypes<'js>(
     protos
         .set("slotElement", slot)
         .map_err(|e| format!("prototypes slotElement: {e}"))?;
+
+    // --- Per-tag element prototypes (record 177) ---
+    // Plain child objects of Element.prototype, one per
+    // interface in TAG_ELEMENT_INTERFACES; wrappers chain
+    // here via `element_proto_key`, constructors are
+    // installed in `install_dom_constructors`.
+    for (_, name) in TAG_ELEMENT_INTERFACES {
+        if protos.get::<_, Object>(*name).is_ok() {
+            continue;
+        }
+        let proto = Object::new_proto(ctx.clone(), Some(&element))
+            .map_err(|e| format!("{name} prototype: {e}"))?;
+        protos
+            .set(*name, proto)
+            .map_err(|e| format!("prototypes {name}: {e}"))?;
+    }
 
     // --- Text.prototype (proto: Node.prototype) ---
     let text = Object::new_proto(ctx.clone(), Some(&node))
@@ -1042,6 +1143,11 @@ pub fn install_dom_constructors<'js>(
         ("fragment", "DocumentFragment"),
         ("shadowRoot", "ShadowRoot"),
         ("slotElement", "HTMLSlotElement"),
+        ("imageElement", "HTMLImageElement"),
+        ("canvasElement", "HTMLCanvasElement"),
+        ("mediaElement", "HTMLMediaElement"),
+        ("videoElement", "HTMLVideoElement"),
+        ("audioElement", "HTMLAudioElement"),
         ("range", "Range"),
         ("selection", "Selection"),
     ] {
@@ -1054,6 +1160,21 @@ pub fn install_dom_constructors<'js>(
         globals
             .set(global_name, ctor)
             .map_err(|e| format!("install {global_name}: {e}"))?;
+    }
+    // Per-tag element constructors (record 177).
+    for (_, name) in TAG_ELEMENT_INTERFACES {
+        if globals.get::<_, Object>(*name).is_ok() {
+            continue;
+        }
+        let proto: Object = protos
+            .get(*name)
+            .map_err(|e| format!("prototype {name}: {e}"))?;
+        let ctor: Object = make
+            .call((proto, *name))
+            .map_err(|e| format!("constructor {name}: {e}"))?;
+        globals
+            .set(*name, ctor)
+            .map_err(|e| format!("install {name}: {e}"))?;
     }
     // `Text` / `Comment` are real constructors (record 129):
     // `new Text(data)` / `new Comment(data)` create a detached
@@ -2112,7 +2233,7 @@ fn collection_names(
 /// (record 129). Falls back to an empty array when the factory
 /// is missing (it is installed by
 /// `install_collection_helpers`).
-fn make_collection<'js>(
+pub(crate) fn make_collection<'js>(
     ctx: &Ctx<'js>,
     bindings: &Rc<RefCell<BindingState>>,
     kind: &str,
@@ -2203,6 +2324,47 @@ pub fn install_collection_helpers<'js>(
         .set("__pluto_collection_named", named)
         .map_err(|e| format!("install collection named: {e}"))?;
 
+    // Record 177: every element matching a name, for
+    // `HTMLFormControlsCollection.namedItem` — more than one
+    // match is a `RadioNodeList`, not the first element.
+    let b = Rc::clone(bindings);
+    let named_all = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              kind: Coerced<String>,
+              scope: f64,
+              arg: Coerced<String>,
+              arg2: Coerced<String>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
+            let items = collection_items_for(&b, &kind, scope, &arg, &arg2);
+            let arr = Array::new(ctx.clone())?;
+            if !name.is_empty() {
+                let mut i = 0;
+                if let Ok(host) = host_of(&b) {
+                    let host = host.borrow();
+                    for &key in &items {
+                        if !matches!(host.namespace_uri(key), Some(ref ns) if ns.is_empty()) {
+                            continue;
+                        }
+                        if (host.get_attribute(key, "id").as_deref() == Some(name.as_str())
+                            || host.get_attribute(key, "name").as_deref() == Some(name.as_str()))
+                            && let Ok(w) = wrap_node(&ctx, &b, key)
+                        {
+                            arr.set(i, Value::from(w))?;
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            Ok(Value::from(arr))
+        },
+    )
+    .map_err(|e| format!("collection named_all: {e}"))?;
+    globals
+        .set("__pluto_collection_named_all", named_all)
+        .map_err(|e| format!("install collection named_all: {e}"))?;
+
     let b = Rc::clone(bindings);
     let names = Function::new(
         ctx.clone(),
@@ -2227,11 +2389,32 @@ pub fn install_collection_helpers<'js>(
         .map_err(|e| format!("install collection names: {e}"))?;
 
     ctx.eval::<(), _>(
-        "globalThis.__pluto_make_collection = function (kind, scopeKey, arg, arg2) { \
+        "globalThis.RadioNodeList = function RadioNodeList() { throw new TypeError('Illegal constructor'); }; \
+         globalThis.__pluto_make_radio_node_list = function (items) { \
+           const list = Object.create(globalThis.RadioNodeList.prototype); \
+           items.forEach((el, i) => { Object.defineProperty(list, i, { value: el, enumerable: true }); }); \
+           Object.defineProperty(list, 'length', { value: items.length }); \
+           list.item = function (index) { const i = Number(index) >>> 0; return i < items.length ? items[i] : null; }; \
+           Object.defineProperty(list, 'value', { \
+             get() { const checked = items.find((el) => el.checked); return checked ? String(checked.value) : ''; }, \
+             set(v) { const want = String(v); for (const el of items) { if (String(el.value) === want) { el.checked = true; return; } } } \
+           }); \
+           list[Symbol.iterator] = function* () { yield* items; }; \
+           return list; \
+         }; \
+         globalThis.__pluto_make_collection = function (kind, scopeKey, arg, arg2) { \
            const target = {}; \
            const len = () => globalThis.__pluto_collection_length(kind, scopeKey, arg, arg2); \
            const itemAt = (i) => globalThis.__pluto_collection_item(kind, scopeKey, arg, arg2, i); \
-           const namedAt = (name) => globalThis.__pluto_collection_named(kind, scopeKey, arg, arg2, name); \
+           const namedAt = (name) => { \
+             if (kind === 'form-controls') { \
+               const all = globalThis.__pluto_collection_named_all(kind, scopeKey, arg, arg2, name); \
+               if (all.length === 0) return null; \
+               if (all.length === 1) return all[0]; \
+               return globalThis.__pluto_make_radio_node_list(all); \
+             } \
+             return globalThis.__pluto_collection_named(kind, scopeKey, arg, arg2, name); \
+           }; \
            const namesOf = () => globalThis.__pluto_collection_names(kind, scopeKey, arg, arg2); \
            const isIndex = (prop) => { \
              if (typeof prop !== 'string' || prop === '') return false; \
@@ -6693,6 +6876,21 @@ fn install_document_methods<'js>(
         Ok(())
     };
     def_accessor(ctx, document, "title", get_title, set_title)?;
+
+    // currentScript (record 177): the classic script element
+    // whose code is executing right now, null otherwise.
+    let b = Rc::clone(bindings);
+    def_getter(ctx, document, "currentScript", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        if host_of(&b).is_err() {
+            return Ok(js_null(&ctx));
+        }
+        let this_key = dom_key_of_this(&ctx, &b, &this)?;
+        if !is_main_document(&b, this_key) {
+            return Ok(js_null(&ctx));
+        }
+        let key = b.borrow().current_script;
+        wrap_or_null(&ctx, &b, key)
+    })?;
 
     // baseURI (record 106): the document's effective base URL —
     // the `<base href>` URL when one is present, else the
