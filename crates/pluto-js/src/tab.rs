@@ -301,6 +301,13 @@ impl TabJs {
     /// Attach the host document (the per-tab worker's `Dom`). The
     /// bindings validate every `DomKey` against it; until it is
     /// attached, document bindings throw `InvalidStateError`.
+    /// `document.currentScript` (record 177): the host sets
+    /// this around classic-script execution and clears it
+    /// after; modules and callbacks see `null`.
+    pub fn set_current_script(&mut self, key: Option<crate::host::DomKey>) {
+        self.bindings.borrow_mut().current_script = key;
+    }
+
     pub fn set_dom_host(&mut self, host: Box<dyn DomHost>) {
         let shared = Rc::new(RefCell::new(host));
         self.host = Some(Rc::clone(&shared));
@@ -3083,6 +3090,27 @@ mod tests {
         assert_eq!(read_num(&mut tab, "__mod_done"), 42.0);
         assert!(!tab.realm.is_poisoned(), "realm must not be poisoned");
         assert!(tab.script_errors().is_empty(), "{:?}", tab.script_errors());
+    }
+
+    /// Record 177: `import.meta.url` is populated (webpack's
+    /// automatic publicPath — github.com modules threw
+    /// without it) and `document.currentScript` is null
+    /// outside classic-script execution.
+    #[test]
+    fn record177_import_meta_url_and_current_script() {
+        let mut tab = test_tab();
+        tab.start_module_async(
+            "https://example.com/assets/chunk.js",
+            "globalThis.__meta_url = import.meta.url;",
+        )
+        .unwrap();
+        tab.run_until_idle().unwrap();
+        assert!(tab.script_errors().is_empty(), "{:?}", tab.script_errors());
+        assert_eq!(
+            read_str(&mut tab, "__meta_url"),
+            "https://example.com/assets/chunk.js"
+        );
+
     }
 
     /// A module that rejects after awaiting a host event is

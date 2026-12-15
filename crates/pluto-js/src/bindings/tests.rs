@@ -1170,6 +1170,73 @@ fn record129_event_target_constructor_and_performance() {
 }
 
 #[test]
+fn record177_performance_timeline_mark_measure_observer() {
+    // Record 177: Performance Timeline — bing.com threw
+    // "PerformanceObserver is not defined" and github.com
+    // modules died on `performance.mark(...)` at line 1.
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__seen = [];          const po = new PerformanceObserver((list) => {            for (const e of list.getEntries()) __seen.push(e.entryType + ':' + e.name);          });          po.observe({ entryTypes: ['mark', 'measure'] });          performance.mark('start');          performance.mark('mid', { detail: 7 });          performance.measure('span', 'start', 'mid');          performance.measure('dur', { start: 'start', duration: 5 });",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__seen.join(',')"),
+        "mark:start,mark:mid,measure:span,measure:dur"
+    );
+    assert_eq!(
+        read_str(&mut tab, "[performance.getEntriesByType('mark').length, performance.getEntriesByName('mid')[0].detail, performance.getEntriesByName('span')[0] instanceof PerformanceMeasure, performance.getEntriesByName('dur')[0].duration, typeof performance.timeOrigin, performance.timeOrigin > 0].join(',')"),
+        "2,7,true,5,number,true"
+    );
+    // Buffered observer sees past entries; takeRecords drains.
+    run(
+        &mut tab,
+        "globalThis.__buffered = [];          const po2 = new PerformanceObserver((list) => {            for (const e of list.getEntries()) __buffered.push(e.name);          });          po2.observe({ type: 'mark', buffered: true });          globalThis.__taken = po2.takeRecords().length;",
+    );
+    // takeRecords drained the buffered queue synchronously,
+    // so the callback does not also fire for those records.
+    assert_eq!(read_num(&mut tab, "__taken"), 2.0);
+    assert_eq!(read_str(&mut tab, "__buffered.join(',')"), "");
+    run(&mut tab, "performance.mark('late');");
+    assert_eq!(read_str(&mut tab, "__buffered.join(',')"), "late");
+    assert!(read_bool(
+        &mut tab,
+        "PerformanceObserver.supportedEntryTypes.includes('resource') &&          PerformanceObserver.supportedEntryTypes.includes('navigation') &&          !PerformanceObserver.supportedEntryTypes.includes('paint')"
+    ));
+    // Unknown mark in measure throws SyntaxError; clearMarks works.
+    assert!(read_bool(
+        &mut tab,
+        "(() => { try { performance.measure('x', 'nope'); return false; }            catch (e) { return e.name === 'SyntaxError'; } })()"
+    ));
+    run(&mut tab, "performance.clearMarks('start');");
+    assert_eq!(
+        read_num(&mut tab, "performance.getEntriesByType('mark').length"),
+        2.0
+    );
+    // Resource entry hook (fetch/XHR completions report here)
+    // and the navigation entry exist with real shapes.
+    run(
+        &mut tab,
+        "performance.__plutoAddResourceEntry('https://example.com/a.js', 'fetch', 1, 2, 100, 200);",
+    );
+    assert!(read_bool(
+        &mut tab,
+        "(() => { const r = performance.getEntriesByType('resource')[0];            return r instanceof PerformanceResourceTiming && r.initiatorType === 'fetch'              && r.responseStatus === 200 && r.duration === 2; })()"
+    ));
+    assert!(read_bool(
+        &mut tab,
+        "performance.getEntriesByType('navigation').length === 1"
+    ));
+    assert!(read_bool(&mut tab, "typeof reportError === 'function'"));
+    // currentScript is null outside classic-script execution.
+    assert!(read_bool(&mut tab, "document.currentScript === null"));
+    // Per-tag element interfaces (github: HTMLButtonElement).
+    assert!(read_bool(
+        &mut tab,
+        "document.createElement('button') instanceof HTMLButtonElement &&          !(document.createElement('div') instanceof HTMLButtonElement) &&          document.createElement('div') instanceof HTMLDivElement &&          document.createElement('a') instanceof HTMLAnchorElement &&          document.createElement('input') instanceof HTMLInputElement &&          document.createElement('h2') instanceof HTMLHeadingElement &&          document.createElement('button') instanceof HTMLElement &&          document.createElement('button') instanceof Element"
+    ));
+}
+
+#[test]
 fn record129_init_keyboard_event_dispatch_guard() {
     // Record 129: the WPT `Event-init-while-dispatching` file
     // (0/5 before): `initKeyboardEvent` works outside a
@@ -1422,7 +1489,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.43`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.44`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1433,7 +1500,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.43");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.44");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -4583,6 +4650,55 @@ fn form_data_reads_entry_list() {
 }
 
 #[test]
+fn record177_form_elements_live_collection_named_item() {
+    // Record 177: `form.elements` is a live
+    // HTMLFormControlsCollection — `namedItem`/`item`/named
+    // access work (reddit.com's challenge shell died on
+    // `elements.namedItem(...)` being undefined), a name shared
+    // by several controls is a RadioNodeList, and the
+    // collection is live across DOM mutation.
+    let mut tab = form_tab();
+    run(&mut tab, FORM_SETUP);
+    assert!(read_bool(
+        &mut tab,
+        "f.elements.namedItem('q') === q && f.elements.q === q && f.elements.item(0) === q"
+    ));
+    assert!(read_bool(
+        &mut tab,
+        "f.elements.namedItem('nope') === null && f.elements.item(99) === null"
+    ));
+    assert_eq!(read_num(&mut tab, "f.elements.length"), 7.0);
+    // Live: a control added after the collection was read
+    // appears in it.
+    run(
+        &mut tab,
+        "window.__els = f.elements;          const extra = document.createElement('input');          extra.name = 'extra'; extra.value = 'x'; f.appendChild(extra);",
+    );
+    assert_eq!(read_num(&mut tab, "window.__els.length"), 8.0);
+    assert_eq!(
+        read_str(&mut tab, "window.__els.namedItem('extra').value"),
+        "x"
+    );
+    // Radio group: same name twice -> RadioNodeList with value.
+    run(
+        &mut tab,
+        "for (const v of ['r1', 'r2']) {            const r = document.createElement('input');            r.type = 'radio'; r.name = 'grp'; r.value = v; f.appendChild(r); }          window.__grp = f.elements.namedItem('grp');",
+    );
+    assert!(read_bool(
+        &mut tab,
+        "window.__grp instanceof RadioNodeList && window.__grp.length === 2"
+    ));
+    assert_eq!(read_str(&mut tab, "window.__grp.value"), "");
+    run(&mut tab, "window.__grp.value = 'r2';");
+    assert_eq!(read_str(&mut tab, "window.__grp.value"), "r2");
+    assert!(read_bool(&mut tab, "window.__grp[1].checked === true"));
+    // select.options is a live HTMLOptionsCollection too.
+    assert_eq!(read_str(&mut tab, "typeof sel.options.namedItem"), "function");
+    assert_eq!(read_num(&mut tab, "sel.options.length"), 3.0);
+    assert_eq!(read_str(&mut tab, "sel.options.item(2).value"), "c");
+}
+
+#[test]
 fn form_validation_required_and_email() {
     let mut tab = form_tab();
     run(&mut tab, FORM_SETUP);
@@ -5726,13 +5842,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.43` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.44` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.43");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.44");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5741,7 +5857,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.43");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.44");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,

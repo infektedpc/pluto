@@ -3136,6 +3136,71 @@ privacy controls, and extensibility.
   `[workspace.dependencies.pluto-ext-sdk]` entry is gone
   (nothing inherited it; the sample path-deps it), so the
   workspace builds warning-free.
+  And a site-loading round (Record 177 — Joel's direction
+  2026-12-15: WPT subset 97.3% yet real pages still don't
+  load right; diagnosis-first headless loads of his named
+  sites plus his on-box screenshots). Root causes pinned
+  by experiment, not guessed: (1) HTTP/2 flow control —
+  hyper's RFC-minimum 64 KiB windows exhausted against a
+  slow body consumer and stalled every stream on the
+  connection, headers included (microsoft.com commit 89 s
+  / 47 TTFB timeouts, bing.com 65 s / 38; curl fetched the
+  same URLs in ~1 s, HTTP/1-only bing committed in
+  10.9 s). The client now advertises browser-scale
+  windows (1 MiB stream / 4 MiB connection, adaptive):
+  bing 10.8 s / 0 timeouts, microsoft full document /
+  0 timeouts (Akamai intermittently serves its bot-block
+  page to the sandbox egress — server-side, and on-box
+  microsoft.com loads and paints). (2) Performance
+  Timeline did not exist: bing threw `PerformanceObserver
+  is not defined`, every github.com module died at line 1
+  on `performance.mark(...)`. Real now — mark/measure/
+  clearMarks/getEntries*, PerformanceObserver with
+  buffered delivery, entry constructors, one navigation
+  entry, resource entries for fetch/XHR completions;
+  `supportedEntryTypes` lists only what is generated
+  (mark/measure/navigation/resource — no paint/longtask,
+  subresource entries not yet). (3) Webpack publicPath:
+  `import.meta.url` was empty and `document.currentScript`
+  missing; both populated now, plus `reportError` and
+  per-tag element constructors (`HTMLButtonElement` et
+  al., own prototypes so `instanceof` is tag-accurate).
+  Module/unhandled errors keep their stacks. (4) Reddit's
+  JS challenge never submitted: `form.elements` was a
+  snapshot Array with no `namedItem`. Form controls and
+  select options are live collections now (namedItem/
+  item/named access, RadioNodeList), `input.name` and
+  `option.value` reflect; the challenge submits (the
+  sandbox then hits Reddit's server wall). (5) Compound
+  layout: inline-run wrapping only ran for Block/FlowRoot
+  parents, so bing's inline-block nav stacked vertically
+  — inline-block/list-item parents wrap too, nav is one
+  row. `min()`/`max()` math and svh/svw/dvh units were
+  unparseable, so a responsive hero image rendered at
+  natural size; both parse and evaluate now. (6) Churn:
+  no-op `setAttribute`/`set_text` writes no longer dirty
+  style/layout (MutationObserver still fires), and a run
+  of byte-identical layout submits sends only the first
+  (the click-ack) — microsoft/worldwideweb/break
+  re-submitted identical lists at consecutive epochs
+  after Loaded (microsoft solo: epochs 43..313, same
+  184,183 bytes, FullLayout every frame). The dirty-LCA
+  mechanism behind it: dirty nodes spread across the
+  document made the LCA the document root, and the
+  incremental path full-rebuilt before ever classifying
+  the damage. Non-rendered dirty (head/script/title)
+  no longer drags the LCA to the root, and when every
+  dirty element is covered by a safe subtree root below
+  the document with no style change outside those roots,
+  each dirty subtree rebuilds separately instead of the
+  whole page. Server blocks unchanged and not Pluto's
+  fault: monster 403/captcha, amazon captcha, reddit
+  post-challenge wall. Limits: layout cost on heavy
+  pages (p50 hundreds of ms on-box, fallback ~100%)
+  remains its own problem; github header still renders
+  expanded/unstyled in places; `document.styleSheets`
+  absent; yahoo black-with-glyphs and good.com
+  title-but-no-paint not pinned this round.
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.43** (record 176). Pluto is under active
+Current version: **0.10.44** (record 177). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -265,6 +265,10 @@ partial. Absent rather than faked:
   aren't fetched yet.
 - Layout is still 100 ms+ on heavy pages, and pages with shadow roots
   pay full layout rebuilds. Scrolling heavy pages is not yet 60 FPS.
+- Performance Timeline (record 177) covers marks, measures,
+  navigation, and fetch/XHR resource entries; subresource
+  (script/css/img) resource entries and paint/longtask entries
+  are not generated, and `document.styleSheets` is absent.
 - Google search submits, but Google answers Pluto with its bot-check
   page instead of results. Some sites will still render wrong, hang,
   or crash their renderer (the tab shows a crash state; the browser
@@ -283,8 +287,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2138 tests** (12 ignored), as of
-record 176. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2145 tests** (12 ignored), as of
+record 177. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

@@ -2523,6 +2523,14 @@ struct TabState {
     /// transition into this state, so a flood logs once per
     /// episode instead of once per frame.
     last_submit_skipped: bool,
+    /// Record 177: one byte-identical layout submit has been
+    /// sent as the acknowledgement that work finished (the
+    /// record-151 click-ack lesson); further identical layout
+    /// submits are skipped until the list actually changes.
+    /// On-box churn: microsoft.com / worldwideweb.com
+    /// re-submitted identical 198 KB / 713 KB lists at
+    /// consecutive epochs after Loaded.
+    identical_layout_acked: bool,
     /// Record 151: whether this tab is the shell's active tab
     /// (`SetTabVisible`). A background tab produces no frames
     /// and no display lists — its GIF / caret re-submits and
@@ -3113,6 +3121,7 @@ impl TabState {
             last_submitted_display: None,
             last_submitted_hash: None,
             last_submit_skipped: false,
+            identical_layout_acked: false,
             tab_visible: true,
             devtools_highlight: None,
             text_selection: None,
@@ -7957,13 +7966,30 @@ async fn submit(
         perf::SpanKind::Ipc,
         started.elapsed().as_secs_f32() * 1000.0,
     );
+    let hash = display_bytes_hash(&bytes);
+    submit_encoded(state, events, display, bytes, hash).await
+}
+
+/// Hash of a display list's postcard bytes (records 151/177
+/// identical-list dedup).
+fn display_bytes_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// `submit` with the encode already done (record 177: the
+/// layout path hashes first for dedup, so it must not pay
+/// the encode twice).
+async fn submit_encoded(
+    state: &mut TabState,
+    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
+    display: Arc<DisplayList>,
+    bytes: Vec<u8>,
+    hash: u64,
+) -> bool {
     let byte_len = bytes.len();
-    let hash = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut hasher);
-        hasher.finish()
-    };
     state.epoch += 1;
     let sent = emit_tab(
         events,
@@ -7984,6 +8010,37 @@ async fn submit(
     }
     eprintln!("[pluto-worker] submit display list epoch={} bytes={} sent={}", state.epoch, byte_len, sent);
     sent
+}
+
+/// Record 177: layout-path submit with identical-list
+/// dedup. The first byte-identical re-submit still sends —
+/// it is the acknowledgement that real work finished
+/// (record 151's click-ack lesson) — but a run of identical
+/// layout submits (a page mutating on a timer without
+/// changing pixels) sends only that one; the rest are
+/// skipped until the list changes. Returns true on a skip:
+/// the shell already displays exactly this list.
+async fn submit_layout(
+    state: &mut TabState,
+    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
+    display: Arc<DisplayList>,
+) -> bool {
+    let bytes = display.to_bytes();
+    let hash = display_bytes_hash(&bytes);
+    let identical = state.last_submitted_hash == Some((state.nav_epoch, hash));
+    if identical && state.identical_layout_acked {
+        if !state.last_submit_skipped {
+            state.last_submit_skipped = true;
+            eprintln!(
+                "[pluto-worker] layout submit skipped identical epoch={} bytes={}",
+                state.epoch,
+                bytes.len()
+            );
+        }
+        return true;
+    }
+    state.identical_layout_acked = identical;
+    submit_encoded(state, events, display, bytes, hash).await
 }
 
 /// Record 151 (display-list flood): the tick's periodic
@@ -8554,7 +8611,7 @@ async fn layout_and_submit(
                 return false;
             }
             let submit_started = std::time::Instant::now();
-            let submitted = submit(state, events, display).await;
+            let submitted = submit_layout(state, events, display).await;
             // Stage 11 Rec 8: the title is emitted here, after
             // the submit, coalesced to one event per frame at
             // most — only when it changed since the last submit.

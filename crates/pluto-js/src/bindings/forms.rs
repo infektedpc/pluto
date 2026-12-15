@@ -29,7 +29,8 @@ use crate::bindings::{
     registry, throw_type_error, to_dom_string,
 };
 use crate::bindings::dom::{
-    def_accessor, def_getter, def_method, elements_array, host_of, resolve_url, wrap_node,
+    def_accessor, def_getter, def_method, elements_array, host_of, make_collection,
+    resolve_url, wrap_node,
 };
 use crate::host::{DomHost, DomKey};
 
@@ -316,6 +317,12 @@ pub fn install_form_methods<'js>(
             Err(_) => return Ok(js_null(&ctx)),
         };
         let host = host.borrow();
+        // Record 177: `option.value` is the value attribute or
+        // the option's text — `form_value` only covers listed
+        // controls, so options read `null`.
+        if host.tag_name(key).as_deref() == Some("option") {
+            return Ok(js(&ctx, option_value_of((*host).as_ref(), key)));
+        }
         Ok(match host.form_value(key) {
             Some(v) => js(&ctx, v),
             None => js_null(&ctx),
@@ -326,6 +333,11 @@ pub fn install_form_methods<'js>(
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let text = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        // Record 177: `option.value = x` reflects the attribute.
+        if host.borrow().tag_name(key).as_deref() == Some("option") {
+            host.borrow_mut().set_attribute(key, "value", &text);
+            return Ok(());
+        }
         if !host.borrow().is_form_control(key) {
             return Ok(());
         }
@@ -512,11 +524,12 @@ pub fn install_form_methods<'js>(
         let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
             return Ok(Value::from(Array::new(ctx.clone())?));
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-        };
-        elements_array(&ctx, &b, host.borrow().form_options(key))
+        if host_of(&b).is_err() {
+            return Ok(Value::from(Array::new(ctx.clone())?));
+        }
+        // Record 177: live HTMLOptionsCollection (namedItem /
+        // item / named access), not a snapshot Array.
+        make_collection(&ctx, &b, "form-options", key, "", "")
     })?;
 
     let b = Rc::clone(bindings);
@@ -568,7 +581,10 @@ pub fn install_form_methods<'js>(
         if host.borrow().tag_name(key).as_deref() != Some("form") {
             return Ok(Value::from(Array::new(ctx.clone())?));
         }
-        elements_array(&ctx, &b, host.borrow().form_controls(key))
+        // Record 177: live HTMLFormControlsCollection — the
+        // snapshot Array had no `namedItem`, which broke
+        // reddit.com's challenge form submission.
+        make_collection(&ctx, &b, "form-controls", key, "", "")
     })?;
 
     // .action (Record 95 — the probe found `form.action` returned
@@ -597,8 +613,13 @@ pub fn install_form_methods<'js>(
     })?;
 
     // .name / .type / .disabled / .placeholder / .maxLength.
+    // `name` is a reflecting accessor (record 177): it was
+    // getter-only, so `input.name = "x"` on a created control
+    // set a plain JS property and the attribute — the thing
+    // form submission and `elements.namedItem` read — never
+    // changed.
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "name", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+    let get_name = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
         let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
             return Ok(js(&ctx, ""));
         };
@@ -607,7 +628,21 @@ pub fn install_form_methods<'js>(
             Err(_) => return Ok(js(&ctx, "")),
         };
         Ok(js(&ctx, host.borrow().get_attribute(key, "name").unwrap_or_default()))
-    })?;
+    };
+    let b = Rc::clone(bindings);
+    let set_name = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(());
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(()),
+        };
+        let v = to_dom_string(&ctx, &value)?;
+        host.borrow_mut().set_attribute(key, "name", &v);
+        Ok(())
+    };
+    def_accessor(ctx, element, "name", get_name, set_name)?;
 
     // `type` (record 129): the getter reflects the content
     // attribute (`input` sanitizes to `text` when absent /

@@ -497,7 +497,8 @@ impl TabRealm {
         self.check_usable()?;
         self.arm_budget(self.script_budget);
         let result = self.with_ctx(|ctx| {
-            let promise = match Module::evaluate(ctx.clone(), url, source) {
+            let promise = match declare_module_with_meta(ctx.clone(), url, source)
+                .and_then(|module| module.eval().map(|(_, promise)| promise)) {
                 Ok(promise) => promise,
                 Err(e) => return Err(map_plain_error(&ctx, e)),
             };
@@ -548,7 +549,7 @@ impl TabRealm {
                 }
                 Some(Err(_)) => {
                     let reason_value = ctx.catch();
-                    let reason = crate::bindings::format_console_arg(&ctx, &reason_value);
+                    let reason = crate::bindings::format_error_value(&ctx, &reason_value);
                     crate::bindings::map_delete(&ctx, &modules, id);
                     Some(Err(reason))
                 }
@@ -740,14 +741,17 @@ impl JsEngine for TabRealm {
     }
 
     fn eval_module(&mut self, url: &str, source: &str) -> Result<JsValue, JsError> {
-        self.await_promise(|ctx| Module::evaluate(ctx, url, source))
+        self.await_promise(|ctx| {
+            declare_module_with_meta(ctx, url, source)
+                .and_then(|module| module.eval().map(|(_, promise)| promise))
+        })
     }
 
     fn compile_module(&mut self, url: &str, source: &str) -> Result<Vec<u8>, JsError> {
         self.check_usable()?;
         self.arm_budget(self.script_budget);
         let result = self.with_ctx(|ctx| {
-            let module = match Module::declare(ctx.clone(), url, source) {
+            let module = match declare_module_with_meta(ctx.clone(), url, source) {
                 Ok(module) => module,
                 Err(e) => return Err(map_plain_error(&ctx, e)),
             };
@@ -762,7 +766,7 @@ impl JsEngine for TabRealm {
         classified
     }
 
-    fn eval_module_bytecode(&mut self, _url: &str, bytecode: &[u8]) -> Result<JsValue, JsError> {
+    fn eval_module_bytecode(&mut self, url: &str, bytecode: &[u8]) -> Result<JsValue, JsError> {
         // SAFETY: `Module::load` requires valid QuickJS bytecode. The
         // only caller is the bytecode cache, which stores exactly the
         // bytes `compile_module` produced in this process for this
@@ -770,7 +774,10 @@ impl JsEngine for TabRealm {
         self.await_promise(|ctx| {
             let module = unsafe { Module::load(ctx.clone(), bytecode) };
             match module {
-                Ok(module) => module.eval().map(|(_module, promise)| promise),
+                Ok(module) => {
+                    set_import_meta_url(&module, url)?;
+                    module.eval().map(|(_module, promise)| promise)
+                }
                 Err(e) => Err(e),
             }
         })
@@ -984,7 +991,7 @@ fn block_on_sync<F: Future>(mut fut: F) -> F::Output {
 fn exception_message(ctx: &Ctx<'_>) -> String {
     let caught = ctx.catch();
     if !caught.is_undefined() && !caught.is_null() {
-        return crate::bindings::format_console_arg(ctx, &caught);
+        return crate::bindings::format_error_value(ctx, &caught);
     }
     "QuickJS exception (no value)".to_string()
 }
@@ -1095,9 +1102,33 @@ fn map_plain_error(ctx: &Ctx<'_>, err: rquickjs::Error) -> String {
     // when none is (OOM / allocation failures).
     let caught = ctx.catch();
     if !caught.is_undefined() && !caught.is_null() {
-        return crate::bindings::format_console_arg(ctx, &caught);
+        return crate::bindings::format_error_value(ctx, &caught);
     }
     err.to_string()
+}
+
+/// Declare a module and populate `import.meta.url` (record
+/// 177). QuickJS leaves `import.meta` empty unless the host
+/// fills it; webpack's automatic publicPath reads
+/// `import.meta.url` (github.com modules threw "Automatic
+/// publicPath is not supported in this browser" without it).
+pub(crate) fn declare_module_with_meta<'js>(
+    ctx: Ctx<'js>,
+    url: &str,
+    source: &str,
+) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+    let module = Module::declare(ctx, url, source)?;
+    set_import_meta_url(&module, url)?;
+    Ok(module)
+}
+
+/// Set `import.meta.url` on a declared module. `resolve` is
+/// deliberately not provided (absent, not faked).
+pub(crate) fn set_import_meta_url<'js>(
+    module: &Module<'js, rquickjs::module::Declared>,
+    url: &str,
+) -> rquickjs::Result<()> {
+    module.meta()?.set("url", url)
 }
 
 #[cfg(test)]
@@ -1308,3 +1339,4 @@ mod tests {
         );
     }
 }
+

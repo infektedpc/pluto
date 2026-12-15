@@ -647,7 +647,7 @@ impl Loader for PlutoLoader {
                 "module was not pre-fetched (its import was never seen by the loader, or its fetch failed)",
             ));
         };
-        Module::declare(ctx.clone(), name, source.as_str())
+        crate::realm::declare_module_with_meta(ctx.clone(), name, source.as_str())
     }
 }
 

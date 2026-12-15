@@ -182,11 +182,32 @@ pub fn build_connector() -> HttpsConnector<ProxyConnector> {
         .wrap_connector(ProxyConnector::new(http))
 }
 
+/// HTTP/2 flow-control windows (record 177). Hyper's defaults
+/// are the RFC minimums (64 KiB stream / 64 KiB connection).
+/// With a slow body consumer — the tab thread parses and lays
+/// out between chunk drains — the connection window exhausts
+/// and the server stalls every stream on the connection,
+/// headers included: microsoft.com committed at 89 s with 47
+/// TTFB timeouts, bing.com at 65 s with 38, while curl fetched
+/// the same URLs in ~1 s. Browsers advertise megabyte-scale
+/// windows with adaptive growth; these match that shape
+/// (1 MiB stream / 4 MiB connection, adaptive on). Measured
+/// after: bing commit 10.8 s / 0 TTFB timeouts, microsoft
+/// full 201 KB document / 0 timeouts.
+pub const HTTP2_INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
+/// See [`HTTP2_INITIAL_STREAM_WINDOW`].
+pub const HTTP2_INITIAL_CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
+
 /// Build the shared client with explicit pool caps. Cheap to clone;
 /// clones share the pool.
 pub fn build_client() -> HttpsClient {
     let connector = build_connector();
-    Client::builder(TokioExecutor::new())
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW)
+        .http2_initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW);
+    builder
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .pool_timer(TokioTimer::new())
@@ -214,6 +235,17 @@ mod tests {
         assert!(!config.enable_early_data, "0-RTT stays off");
         // ALPN is empty here by design — the connector rewrites it.
         assert!(config.alpn_protocols.is_empty());
+    }
+
+    #[test]
+    fn record177_http2_windows_are_browser_scale() {
+        // The RFC-minimum 64 KiB windows stalled microsoft.com
+        // and bing.com for over a minute (record 177); the
+        // advertised windows must stay megabyte-scale.
+        const { assert!(HTTP2_INITIAL_STREAM_WINDOW >= 1024 * 1024) };
+        const {
+            assert!(HTTP2_INITIAL_CONNECTION_WINDOW >= HTTP2_INITIAL_STREAM_WINDOW)
+        };
     }
 
     #[test]

@@ -1574,7 +1574,7 @@ fn resolve_worker_fetch(
 fn caught_text(ctx: &Ctx<'_>, err: rquickjs::Error) -> String {
     let caught = ctx.catch();
     if !caught.is_undefined() && !caught.is_null() {
-        let text = crate::bindings::format_console_arg(ctx, &caught);
+        let text = crate::bindings::format_error_value(ctx, &caught);
         // Error objects stringify as "Name: message" already.
         return text.lines().next().unwrap_or_default().to_string();
     }
@@ -1686,6 +1686,8 @@ fn install_worker_globals_in<'js>(
 
         crate::bindings::events::install_events(&ctx, &bindings)
             .map_err(|e| format!("install events: {e}"))?;
+        crate::bindings::performance::install_performance(&ctx)
+            .map_err(|e| format!("install performance timeline: {e}"))?;
         install_message_event_globals(&ctx)?;
         crate::bindings::blob::install_blob(&ctx, &bindings)
             .map_err(|e| format!("install Blob: {e}"))?;

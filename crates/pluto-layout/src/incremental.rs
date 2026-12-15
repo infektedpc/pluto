@@ -742,6 +742,31 @@ fn dirty_elements(dom: &Dom, dirty: &DirtySet, extra: &[DomId]) -> Vec<DomId> {
     out
 }
 
+/// Record 177: a dirty element that cannot affect layout —
+/// inside `<head>` (except `<style>`/`<link>`, whose content
+/// feeds the sheet), or a non-rendered element anywhere
+/// (script/meta/title/noscript/template). These must not
+/// drag the dirty LCA to the document root: microsoft.com
+/// churned FullLayout every frame with an identical display
+/// list, dirty root = document root.
+fn is_non_rendered_dirty(dom: &Dom, el: DomId) -> bool {
+    let tag = dom.tag(el).unwrap_or("");
+    if matches!(tag, "script" | "meta" | "title" | "noscript" | "template") {
+        return true;
+    }
+    if matches!(tag, "style" | "link") {
+        return false;
+    }
+    let mut cur = dom.get(el).and_then(|n| n.parent);
+    while let Some(id) = cur {
+        if dom.tag(id) == Some("head") {
+            return true;
+        }
+        cur = dom.get(id).and_then(|n| n.parent);
+    }
+    false
+}
+
 /// True when `id`'s ancestor chain reaches the document root —
 /// i.e. the node is still in the document, not a detached subtree.
 fn is_attached(dom: &Dom, id: DomId) -> bool {
@@ -791,7 +816,10 @@ fn lowest_common_ancestor(dom: &Dom, a: DomId, b: DomId) -> Option<DomId> {
 /// carries nodes damaged by other means (Stage 12 Rec 5: an image
 /// arrival's changed `<img>` nodes).
 fn lowest_common_dirty_root(dom: &Dom, dirty: &DirtySet, extra: &[DomId]) -> Option<DomId> {
-    let ids = dirty_elements(dom, dirty, extra);
+    let ids: Vec<DomId> = dirty_elements(dom, dirty, extra)
+        .into_iter()
+        .filter(|&el| !is_non_rendered_dirty(dom, el))
+        .collect();
     let mut it = ids.into_iter();
     let mut acc = it.next()?;
     for id in it {
@@ -1155,6 +1183,18 @@ impl LayoutTree {
         // (Stage 12 Rec 6), so only the dirty subtree pays the
         // cascade.
         let Some(dirty_root) = lowest_common_dirty_root(dom, dirty, &image_changed) else {
+            // Record 177: every dirty element is non-rendered
+            // (head/script/title) — nothing to lay out, not a
+            // full rebuild.
+            let els = dirty_elements(dom, dirty, &image_changed);
+            if !els.is_empty()
+                && els.iter().all(|&el| is_non_rendered_dirty(dom, el))
+            {
+                return Ok(RelayoutOutcome::of(
+                    RelayoutKind::NothingToDo,
+                    "dirty subtree has no boxes (display:none / head)",
+                ));
+            }
             return self.full_rebuild(
                 dom,
                 sheet,
@@ -1423,16 +1463,50 @@ impl LayoutTree {
                     "dirty subtree has no boxes (display:none / head)",
                 )))
             }
-            EffectiveRoot::DocumentRoot => self
-                .full_rebuild(
+            EffectiveRoot::DocumentRoot => {
+                // Record 177: dirty nodes spread across the
+                // document (countdown text + a class toggle)
+                // made the LCA the document root and forced a
+                // FullLayout every frame — microsoft.com
+                // re-submitted an identical 184 KB list at
+                // epochs 43..313, layout p50 ~400 ms. When
+                // every dirty element is covered by a safe
+                // subtree root below the document, and no
+                // element outside those roots changed style,
+                // rebuild each dirty subtree instead.
+                match self.relayout_dirty_subtrees(
                     dom,
                     sheet,
-                    viewport_width,
-                    viewport_height,
+                    &styles,
+                    node_styles.clone(),
+                    &dirty_els,
+                    (viewport_width, viewport_height),
                     state,
-                    "dirty root is the document root",
-                )
-                .map(attach),
+                ) {
+                    Some(outcome) => outcome.map(attach),
+                    None => {
+                        let tags: Vec<&str> = dirty_els
+                            .iter()
+                            .take(8)
+                            .map(|&id| dom.tag(id).unwrap_or("?"))
+                            .collect();
+                        eprintln!(
+                            "[pluto] full layout: {} dirty elements, first: {}",
+                            dirty_els.len(),
+                            tags.join(",")
+                        );
+                        self.full_rebuild(
+                            dom,
+                            sheet,
+                            viewport_width,
+                            viewport_height,
+                            state,
+                            "dirty root is the document root",
+                        )
+                        .map(attach)
+                    }
+                }
+            }
             EffectiveRoot::Node(eff) => {
                 // A display change can move the effective root: an
                 // element that became inline (or `display: none`) no
@@ -2174,6 +2248,114 @@ impl LayoutTree {
     /// passed the safe-root predicate). The rest of the tree keeps
     /// its cached taffy layouts; taffy recomputes the new nodes and
     /// their ancestors.
+    #[allow(clippy::too_many_arguments)]
+    /// Record 177: rebuild each dirty subtree separately
+    /// when the dirty LCA is the document root. `None` =
+    /// not provably safe, caller full-rebuilds. Safety:
+    /// every dirty element must be covered by a safe root
+    /// below the document root, html/body themselves must
+    /// not have changed style, and no element outside the
+    /// roots may have changed style (a class toggle on an
+    /// ancestor restyles descendants the dirty set does not
+    /// name — those must be inside a rebuilt root).
+    #[allow(clippy::too_many_arguments)]
+    fn relayout_dirty_subtrees(
+        &mut self,
+        dom: &Dom,
+        sheet: &Stylesheet,
+        styles: &HashMap<DomId, Arc<ComputedStyle>>,
+        node_styles: SparseSecondaryMap<DomId, NodeStyle>,
+        dirty_els: &[DomId],
+        viewport: (f32, f32),
+        state: &ElementState,
+    ) -> Option<Result<RelayoutOutcome, LayoutError>> {
+        let mut roots: Vec<DomId> = Vec::new();
+        for &el in dirty_els {
+            if is_non_rendered_dirty(dom, el) {
+                continue;
+            }
+            let tag = dom.tag(el).unwrap_or("");
+            if matches!(tag, "html" | "body" | "head") {
+                // A style change on html/body can restyle the
+                // whole document; an unchanged one (dirtied
+                // by a descendant) covers nothing itself.
+                let changed = match (self.node_styles.get(el), styles.get(&el)) {
+                    (Some(old), Some(new)) => *old.computed != **new,
+                    _ => true,
+                };
+                if changed {
+                    return None;
+                }
+                continue;
+            }
+            let eff = match self.effective_layout_root(dom, el) {
+                EffectiveRoot::Node(id) => id,
+                EffectiveRoot::NotRendered => continue,
+                EffectiveRoot::DocumentRoot => return None,
+            };
+            let eff = self.adjust_effective_root(dom, styles, eff)?;
+            if self.dom_to_taffy.get(&eff).copied() == self.root {
+                return None;
+            }
+            let safe = self.nearest_safe_ancestor(dom, styles, eff)?;
+            if self.dom_to_taffy.get(&safe).copied() == self.root
+                || matches!(dom.tag(safe), Some("html" | "body"))
+            {
+                return None;
+            }
+            if !roots.contains(&safe) {
+                roots.push(safe);
+            }
+        }
+        if roots.is_empty() {
+            return None;
+        }
+        // Drop roots inside another root.
+        let roots: Vec<DomId> = roots
+            .iter()
+            .copied()
+            .filter(|&r| {
+                !roots
+                    .iter()
+                    .any(|&o| o != r && is_descendant_or_self(dom, r, o))
+            })
+            .collect();
+        // No style change outside the roots.
+        for (&id, new) in styles {
+            let changed = match self.node_styles.get(id) {
+                Some(old) => *old.computed != **new,
+                None => true,
+            };
+            if changed
+                && !roots
+                    .iter()
+                    .any(|&r| is_descendant_or_self(dom, id, r))
+            {
+                return None;
+            }
+        }
+        let mut outcome = None;
+        for &root in &roots {
+            match self.relayout_subtree(
+                dom,
+                sheet,
+                styles,
+                node_styles.clone(),
+                root,
+                viewport,
+                state,
+            ) {
+                Ok(o) => outcome = Some(o),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        outcome.map(|mut o| {
+            o.kind = RelayoutKind::SubtreeLayout;
+            o.reason = "dirty subtrees rebuilt separately (record 177)";
+            Ok(o)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn relayout_subtree(
         &mut self,
@@ -2941,6 +3123,49 @@ mod tests {
             .iter()
             .find(|b| b.dom.is_some_and(|id| dom.tag(id) == Some(tag)))
             .unwrap_or_else(|| panic!("no box for <{tag}>"))
+    }
+
+    #[test]
+    fn record177_spread_dirty_rebuilds_subtrees_not_full() {
+        // microsoft.com churn: dirty nodes spread across the
+        // document (two countdown texts + a <title> write)
+        // made the LCA the document root -> FullLayout every
+        // frame with an identical display list.
+        let (mut dom, sheet, mut tree) = build(
+            "<html><head><title>old</title></head><body>\
+             <div class=\"box\"><p id=\"a\">1</p></div>\
+             <div class=\"box\"><p id=\"b\">2</p></div></body></html>",
+            SAFE_DIV_CSS,
+        );
+        dom.clear_dirty();
+        let title = el(&dom, "title");
+        let title_text = first_text(&dom, title);
+        dom.set_text(title_text, "new");
+        for id in ["a", "b"] {
+            let target = find_by_id(&dom, id);
+            let text = first_text(&dom, target);
+            dom.set_text(text, "changed text here");
+        }
+        let out = relayout(&mut tree, &mut dom, &sheet);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "spread dirty must not full-layout: {}",
+            out.reason
+        );
+        assert_same_geometry(&tree, &cold(&dom, &sheet));
+    }
+
+    fn find_by_id(dom: &Dom, id: &str) -> DomId {
+        fn walk(dom: &Dom, node: DomId, id: &str) -> Option<DomId> {
+            if dom.attr(node, "id") == Some(id) {
+                return Some(node);
+            }
+            dom.children(node)
+                .iter()
+                .find_map(|&c| walk(dom, c, id))
+        }
+        walk(dom, dom.root().unwrap(), id).unwrap()
     }
 
     // ---- (a) safe-root predicate ----
