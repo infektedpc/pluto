@@ -13,12 +13,15 @@
 //! module whose import was never fetched rejects cleanly instead
 //! of hanging or poisoning the realm.
 //!
-//! Resolution is URL-only: relative (`./`, `../`) and absolute
-//! (`/`, `https://…`) specifiers resolve against the importing
-//! module's URL. **Bare specifiers are rejected** — there is no
-//! import map in M4 (TODO M5); a bare `import "lodash"` rejects
-//! with a message saying so. `data:` specifiers are rejected the
-//! same way (M4 does not decode inline modules).
+//! Resolution is URL-based plus the document import map
+//! (record 174): relative (`./`, `../`) and absolute (`/`,
+//! `https://…`) specifiers resolve against the importing
+//! module's URL, and bare specifiers (`react`) resolve
+//! through `<script type="importmap">` when the document
+//! provides one — github.com's React modules were the
+//! evidence. A bare specifier no map covers rejects with a
+//! message saying so. `data:` specifiers are rejected the
+//! same way (inline modules are not decoded).
 //!
 //! Dynamic `import()` goes through the same loader, so a
 //! string-literal dynamic import that the pre-fetch scan saw works;
@@ -53,9 +56,16 @@ use rquickjs::{
 /// loader (reader). One instance per navigation: `TabJs::navigate`
 /// replaces it, so a dying load task's late inserts land in the old
 /// map, never in the new document's.
+///
+/// Record 174: also carries the document's import map, shared
+/// the same way — the load task writes it when it sees
+/// `<script type="importmap">`, the realm resolver and the
+/// graph pre-fetch read it, so bare specifiers (`react` on
+/// github.com) resolve identically in both places.
 #[derive(Debug, Clone, Default)]
 pub struct ModuleSources {
     inner: Arc<Mutex<HashMap<String, String>>>,
+    import_map: Arc<Mutex<Option<ImportMap>>>,
 }
 
 impl ModuleSources {
@@ -82,6 +92,171 @@ impl ModuleSources {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Install (or merge into) the document import map.
+    /// Multiple `<script type="importmap">` elements merge,
+    /// later entries winning per key, as browsers do.
+    pub fn add_import_map(&self, map: ImportMap) {
+        let mut slot = self.import_map.lock().unwrap();
+        match slot.as_mut() {
+            Some(existing) => existing.merge(map),
+            None => *slot = Some(map),
+        }
+    }
+
+    pub fn has_import_map(&self) -> bool {
+        self.import_map.lock().unwrap().is_some()
+    }
+
+    /// Resolve a specifier the way this document does: import
+    /// map first (bare and URL-like specifiers alike), then
+    /// plain URL resolution. The pre-fetch and the realm
+    /// resolver both call this, so they cannot disagree.
+    pub fn resolve_specifier(&self, base: &str, spec: &str) -> Result<String, String> {
+        if let Some(map) = self.import_map.lock().unwrap().as_ref()
+            && let Some(resolved) = map.resolve(spec.trim(), base)
+        {
+            return Ok(resolved);
+        }
+        resolve_module_specifier(base, spec)
+    }
+}
+
+/// A parsed import map (record 174): `imports` plus `scopes`,
+/// addresses already resolved absolute against the document
+/// base URL. Entries are kept longest-key-first so prefix
+/// matching is a linear scan in spec order.
+#[derive(Debug, Clone, Default)]
+pub struct ImportMap {
+    imports: Vec<(String, String)>,
+    scopes: Vec<(String, Vec<(String, String)>)>,
+}
+
+impl ImportMap {
+    /// Parse import-map JSON against the document base URL.
+    /// Invalid entries (non-string address, unresolvable
+    /// address, trailing-slash key with non-slash address)
+    /// are skipped, not fatal — one bad entry must not kill
+    /// the whole map. A wholly invalid document is an error.
+    pub fn parse(json: &str, base_url: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("import map JSON: {e}"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "import map is not a JSON object".to_string())?;
+        let mut map = ImportMap::default();
+        if let Some(imports) = object.get("imports") {
+            map.imports = parse_specifier_map(imports, base_url);
+        }
+        if let Some(scopes) = object.get("scopes").and_then(|s| s.as_object()) {
+            for (scope, entries) in scopes {
+                let Some(scope_url) = resolve_address(base_url, scope) else {
+                    continue;
+                };
+                map.scopes
+                    .push((scope_url, parse_specifier_map(entries, base_url)));
+            }
+            map.scopes.sort_by_key(|(scope, _)| std::cmp::Reverse(scope.len()));
+        }
+        Ok(map)
+    }
+
+    fn merge(&mut self, other: ImportMap) {
+        for (key, address) in other.imports {
+            self.imports.retain(|(k, _)| k != &key);
+            self.imports.push((key, address));
+        }
+        self.imports
+            .sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+        for (scope, entries) in other.scopes {
+            match self.scopes.iter_mut().find(|(s, _)| s == &scope) {
+                Some((_, existing)) => {
+                    for (key, address) in entries {
+                        existing.retain(|(k, _)| k != &key);
+                        existing.push((key, address));
+                    }
+                    existing.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+                }
+                None => self.scopes.push((scope, entries)),
+            }
+        }
+        self.scopes.sort_by_key(|(scope, _)| std::cmp::Reverse(scope.len()));
+    }
+
+    /// Resolve `spec` imported from `referrer`, or `None` when
+    /// the map does not cover it. Scopes whose URL prefixes
+    /// the referrer win over top-level imports, longest scope
+    /// first. URL-like specifiers are normalized against the
+    /// referrer before matching, per spec.
+    pub fn resolve(&self, spec: &str, referrer: &str) -> Option<String> {
+        let normalized = if is_bare_specifier(spec) {
+            spec.to_string()
+        } else {
+            resolve_module_specifier(referrer, spec).ok()?
+        };
+        for (scope, entries) in &self.scopes {
+            if referrer.starts_with(scope.as_str())
+                && let Some(resolved) = match_entries(entries, &normalized)
+            {
+                return Some(resolved);
+            }
+        }
+        match_entries(&self.imports, &normalized)
+    }
+}
+
+fn match_entries(entries: &[(String, String)], spec: &str) -> Option<String> {
+    for (key, address) in entries {
+        if key == spec {
+            return Some(address.clone());
+        }
+        if key.ends_with('/')
+            && let Some(rest) = spec.strip_prefix(key.as_str())
+        {
+            return Some(format!("{address}{rest}"));
+        }
+    }
+    None
+}
+
+fn resolve_address(base_url: &str, address: &str) -> Option<String> {
+    let base = url::Url::parse(base_url).ok()?;
+    let mut joined = base.join(address).ok()?;
+    joined.set_fragment(None);
+    Some(joined.to_string())
+}
+
+fn parse_specifier_map(
+    value: &serde_json::Value,
+    base_url: &str,
+) -> Vec<(String, String)> {
+    let Some(object) = value.as_object() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for (key, address) in object {
+        let Some(address) = address.as_str() else {
+            continue;
+        };
+        // A trailing-slash key is a prefix mapping; its
+        // address must also end in `/` or the mapping is
+        // invalid and skipped (spec).
+        if key.ends_with('/') && !address.ends_with('/') {
+            continue;
+        }
+        let Some(resolved) = resolve_address(base_url, address) else {
+            continue;
+        };
+        // URL-like keys normalize against the base too.
+        let key = if is_bare_specifier(key) {
+            key.clone()
+        } else {
+            resolve_address(base_url, key).unwrap_or_else(|| key.clone())
+        };
+        entries.push((key, resolved));
+    }
+    entries.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+    entries
 }
 
 /// True when `spec` is a bare specifier: no scheme, not relative
@@ -132,7 +307,7 @@ pub fn resolve_module_specifier(base: &str, spec: &str) -> Result<String, String
     }
     if is_bare_specifier(spec) {
         return Err(format!(
-            "bare module specifier '{spec}' requires an import map (M5)"
+            "bare module specifier '{spec}' is not in the document import map"
         ));
     }
     if spec.starts_with("data:") {
@@ -404,8 +579,20 @@ fn push_spec(out: &mut Vec<String>, spec: String) {
     }
 }
 
-/// The module resolver: URL-only, no import maps (M5).
-pub struct PlutoResolver;
+/// The module resolver (record 174: import-map aware — it
+/// holds the same [`ModuleSources`] the loader serves from,
+/// so a bare specifier the document's import map covers
+/// resolves to the mapped URL; uncovered bare specifiers
+/// still reject with the reason).
+pub struct PlutoResolver {
+    sources: ModuleSources,
+}
+
+impl PlutoResolver {
+    pub fn new(sources: ModuleSources) -> Self {
+        Self { sources }
+    }
+}
 
 impl Resolver for PlutoResolver {
     fn resolve<'js>(
@@ -415,7 +602,8 @@ impl Resolver for PlutoResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
-        resolve_module_specifier(base, name)
+        self.sources
+            .resolve_specifier(base, name)
             .map_err(|msg| Error::new_resolving_message(base, name, msg))
     }
 }
@@ -576,6 +764,88 @@ mod tests {
         assert!(is_bare_specifier("@scope/pkg"));
         assert!(!is_bare_specifier("./rel.mjs"));
         assert!(!is_bare_specifier("https://example.com/a.mjs"));
+    }
+
+    /// Record 174: import maps — bare specifiers, prefix
+    /// mappings, scopes, relative addresses, invalid entries
+    /// skipped, and the realm resolver honouring the map
+    /// (github.com's `react` shape).
+    #[test]
+    fn record174_import_map_resolves_bare_and_scoped() {
+        let map = ImportMap::parse(
+            r#"{
+              "imports": {
+                "react": "https://cdn.example.com/react.js",
+                "react-dom/": "https://cdn.example.com/react-dom/",
+                "local": "./vendor/local.js",
+                "bad/": "https://cdn.example.com/no-slash",
+                "num": 42
+              },
+              "scopes": {
+                "https://example.com/app/": {
+                  "react": "https://cdn.example.com/react-app.js"
+                }
+              }
+            }"#,
+            "https://example.com/index.html",
+        )
+        .unwrap();
+        assert_eq!(
+            map.resolve("react", "https://example.com/main.mjs").as_deref(),
+            Some("https://cdn.example.com/react.js")
+        );
+        assert_eq!(
+            map.resolve("react", "https://example.com/app/main.mjs").as_deref(),
+            Some("https://cdn.example.com/react-app.js"),
+            "scope wins over top-level"
+        );
+        assert_eq!(
+            map.resolve("react-dom/client", "https://example.com/main.mjs").as_deref(),
+            Some("https://cdn.example.com/react-dom/client"),
+            "trailing-slash prefix mapping"
+        );
+        assert_eq!(
+            map.resolve("local", "https://example.com/main.mjs").as_deref(),
+            Some("https://example.com/vendor/local.js"),
+            "relative address resolves against document base"
+        );
+        assert_eq!(map.resolve("bad/x", "https://example.com/main.mjs"), None);
+        assert_eq!(map.resolve("num", "https://example.com/main.mjs"), None);
+        assert_eq!(map.resolve("unmapped", "https://example.com/main.mjs"), None);
+        assert!(ImportMap::parse("not json", "https://example.com/").is_err());
+    }
+
+    #[test]
+    fn record174_realm_resolver_honours_import_map() {
+        use crate::engine::{EvalKind, JsEngine, JsValue};
+        use crate::realm::{RealmConfig, TabRealm};
+        let mut realm = TabRealm::new(&RealmConfig::default()).unwrap();
+        let sources = ModuleSources::new();
+        sources.add_import_map(
+            ImportMap::parse(
+                r#"{"imports":{"react":"https://cdn.example.com/react.js"}}"#,
+                "https://example.com/",
+            )
+            .unwrap(),
+        );
+        sources.insert(
+            "https://cdn.example.com/react.js",
+            "export const version = '19';".to_string(),
+        );
+        realm.install_module_loader(sources).unwrap();
+        realm
+            .eval(
+                EvalKind::Module,
+                "import { version } from 'react'; globalThis.__v = version;",
+                "https://example.com/main.mjs",
+            )
+            .unwrap();
+        assert_eq!(
+            realm
+                .eval(EvalKind::Classic, "globalThis.__v", "read.js")
+                .unwrap(),
+            JsValue::String("19".to_string())
+        );
     }
 
     /// QuickJS dedups loaded modules by resolved name per runtime:

@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.40"
+version = "0.10.41"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -94,7 +94,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 http = "1"
-hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "client-proxy", "http1", "http2", "tokio"] }
 # NOTE: `default-features = false` is load-bearing. hyper-rustls's default
 # features include `aws-lc-rs`, so requesting `ring` on top enables TWO
 # rustls crypto providers and rustls panics at the first TLS use
@@ -205,12 +205,12 @@ fontdb = "0.23"
 # from GLSL ES 1.00 page shaders (pulls `pp-rs`, fetched from
 # crates.io — verified reachable 2026-12-12).
 naga = { version = "28", features = ["glsl-in"] }
-pluto-html = { path = "crates/pluto-html", version = "0.10.40" }
-pluto-css = { path = "crates/pluto-css", version = "0.10.40" }
-pluto-layout = { path = "crates/pluto-layout", version = "0.10.40" }
-pluto-net = { path = "crates/pluto-net", version = "0.10.40" }
-pluto-js = { path = "crates/pluto-js", version = "0.10.40" }
-pluto-cli-core = { path = "crates/pluto-cli-core", version = "0.10.40" }
+pluto-html = { path = "crates/pluto-html", version = "0.10.41" }
+pluto-css = { path = "crates/pluto-css", version = "0.10.41" }
+pluto-layout = { path = "crates/pluto-layout", version = "0.10.41" }
+pluto-net = { path = "crates/pluto-net", version = "0.10.41" }
+pluto-js = { path = "crates/pluto-js", version = "0.10.41" }
+pluto-cli-core = { path = "crates/pluto-cli-core", version = "0.10.41" }
 # Stage 21 (M9 stage 6): clap for the shared CLI parser
 # (`pluto-cli-core`) — default features off, so no colour deps
 # (anstream/anstyle) and no terminal-size probing; `derive` for
@@ -253,33 +253,33 @@ opt-level = 3
 
 [workspace.dependencies.pluto-paint]
 path = "crates/pluto-paint"
-version = "0.10.40"
+version = "0.10.41"
 
 [workspace.dependencies.pluto-ipc]
 path = "crates/pluto-ipc"
-version = "0.10.40"
+version = "0.10.41"
 
 [workspace.dependencies.pluto-media]
 path = "crates/pluto-media"
-version = "0.10.40"
+version = "0.10.41"
 
 [workspace.dependencies.pluto-ext]
 path = "crates/pluto-ext"
-version = "0.10.40"
+version = "0.10.41"
 
 [workspace.dependencies.pluto-ext-sdk]
 path = "crates/pluto-ext-sdk"
-version = "0.10.40"
+version = "0.10.41"
 
 # Record 161 (embed split): the host-facing engine boundary —
 # no libcosmic dependency, so another Rust app can host a Pluto
 # page view without the shell.
 [workspace.dependencies.pluto-embed]
 path = "crates/pluto-embed"
-version = "0.10.40"
+version = "0.10.41"
 
 # Record 162 (worker extraction): engine spawn — renderer
 # worker, network broker, profile — no libcosmic dependency.
 [workspace.dependencies.pluto-engine]
 path = "crates/pluto-engine"
-version = "0.10.40"
+version = "0.10.41"

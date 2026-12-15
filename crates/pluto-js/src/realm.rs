@@ -229,7 +229,7 @@ impl TabRealm {
         sources: crate::module_loader::ModuleSources,
     ) -> Result<(), JsError> {
         self.check_usable()?;
-        let resolver = crate::module_loader::PlutoResolver;
+        let resolver = crate::module_loader::PlutoResolver::new(sources.clone());
         let loader = crate::module_loader::PlutoLoader::new(sources);
         block_on_sync(self.runtime.set_loader(resolver, loader));
         Ok(())

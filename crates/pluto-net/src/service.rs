@@ -2217,12 +2217,12 @@ async fn serve_redirect(
 /// (see `origin_header_for` in `cors.rs`): script never sets it —
 /// it is a forbidden request-header name.
 /// Record 95: the User-Agent for one request. Google serves
-/// Pluto's `Pluto/0.10.40` UA a legacy fallback homepage (89 KB, no
+/// Pluto's `Pluto/0.10.41` UA a legacy fallback homepage (89 KB, no
 /// textarea, no modern JS bundles) while the same URL with a
 /// Chrome UA returns the modern page (219 KB, textarea search
 /// box, xjs bundles) — proven by byte comparison against the
 /// live site (round95). Joel's call: use a Chrome UA on Google's
-/// own search pages only; every other host keeps `Pluto/0.10.40`.
+/// own search pages only; every other host keeps `Pluto/0.10.41`.
 /// Host-scoped, never global. The Chrome string is the exact one
 /// the probe used, so the modern payload it returns is the one
 /// proven, not assumed. (Record 101 closed the JS side too:
@@ -2231,19 +2231,173 @@ async fn serve_redirect(
 /// Record 101: the UA decision as a string function, so the JS
 /// side (`navigator.userAgent` in pluto-js) can ask the same
 /// question the wire asks — one decision, two readers, no drift.
-/// An unparseable URL is not Google: it gets `Pluto/0.10.40`.
-pub fn user_agent_for_url(url: &str) -> &'static str {
-    let is_google = url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"));
-    if is_google {
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    } else {
-        // Record 133: flows from the workspace version, so it can
-        // never drift from the `version` output again.
-        concat!("Pluto/", env!("CARGO_PKG_VERSION"))
+/// An unparseable URL is not Google: it gets `Pluto/0.10.41`.
+/// Record 174: switchable User-Agent. Joel's standing order
+/// was to check loads after switching user agents; until now
+/// there was nothing to switch — `Pluto/<version>` everywhere
+/// except Google's hardcoded Chrome string, and evidence
+/// (2026-12-14 probe) showed sites do answer differently by
+/// UA (github.com served Pluto's UA roughly half the bytes
+/// it served Chrome's). Modes: `Pluto` (default, Google
+/// exception kept), `Chrome`, `Firefox`, plus per-host
+/// overrides that win over the global mode. Wire and
+/// `navigator.userAgent` read the same decision through
+/// [`user_agent_for_url`].
+///
+/// State is process-wide, initialised from `PLUTO_UA_MODE` /
+/// `PLUTO_UA_OVERRIDES` (`host=chrome;host2=firefox`) so a
+/// renderer child inherits the shell's setting at spawn;
+/// the shell updates both the live state and the env on a
+/// settings change, so the wire switches immediately and
+/// new tabs' `navigator.userAgent` matches. An already-open
+/// tab's navigator keeps its spawn-time value until reopened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UserAgentMode {
+    #[default]
+    Pluto,
+    Chrome,
+    Firefox,
+}
+
+impl UserAgentMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            UserAgentMode::Pluto => "pluto",
+            UserAgentMode::Chrome => "chrome",
+            UserAgentMode::Firefox => "firefox",
+        }
     }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "pluto" => Some(UserAgentMode::Pluto),
+            "chrome" => Some(UserAgentMode::Chrome),
+            "firefox" => Some(UserAgentMode::Firefox),
+            _ => None,
+        }
+    }
+
+    fn ua_string(self) -> &'static str {
+        match self {
+            // Record 133: flows from the workspace version, so
+            // it can never drift from the `version` output.
+            UserAgentMode::Pluto => concat!("Pluto/", env!("CARGO_PKG_VERSION")),
+            UserAgentMode::Chrome => CHROME_UA,
+            UserAgentMode::Firefox => {
+                "Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0"
+            }
+        }
+    }
+}
+
+const CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+struct UserAgentState {
+    mode: UserAgentMode,
+    overrides: HashMap<String, UserAgentMode>,
+}
+
+fn user_agent_state() -> &'static std::sync::RwLock<UserAgentState> {
+    static STATE: std::sync::OnceLock<std::sync::RwLock<UserAgentState>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        let mode = std::env::var("PLUTO_UA_MODE")
+            .ok()
+            .and_then(|v| UserAgentMode::from_key(&v))
+            .unwrap_or_default();
+        let overrides = std::env::var("PLUTO_UA_OVERRIDES")
+            .map(|v| parse_ua_overrides(&v))
+            .unwrap_or_default();
+        std::sync::RwLock::new(UserAgentState { mode, overrides })
+    })
+}
+
+/// Parse `host=chrome;other.example=firefox` override lists.
+pub fn parse_ua_overrides(text: &str) -> HashMap<String, UserAgentMode> {
+    let mut out = HashMap::new();
+    for entry in text.split(';') {
+        if let Some((host, mode)) = entry.split_once('=')
+            && let Some(mode) = UserAgentMode::from_key(mode)
+        {
+            out.insert(host.trim().to_ascii_lowercase(), mode);
+        }
+    }
+    out
+}
+
+/// Serialise overrides back to the env/prefs string form,
+/// sorted for stable files.
+pub fn format_ua_overrides(overrides: &HashMap<String, UserAgentMode>) -> String {
+    let mut entries: Vec<String> = overrides
+        .iter()
+        .map(|(host, mode)| format!("{host}={}", mode.key()))
+        .collect();
+    entries.sort();
+    entries.join(";")
+}
+
+pub fn set_user_agent_mode(mode: UserAgentMode) {
+    user_agent_state().write().unwrap().mode = mode;
+}
+
+pub fn user_agent_mode() -> UserAgentMode {
+    user_agent_state().read().unwrap().mode
+}
+
+pub fn set_user_agent_overrides(overrides: HashMap<String, UserAgentMode>) {
+    user_agent_state().write().unwrap().overrides = overrides;
+}
+
+pub fn user_agent_overrides() -> HashMap<String, UserAgentMode> {
+    user_agent_state().read().unwrap().overrides.clone()
+}
+
+/// The UA decision, pure: per-host override (exact host or a
+/// parent domain of it) wins, then the global mode; `Pluto`
+/// mode keeps the record-95 Google exception.
+pub fn user_agent_for_url_with(
+    url: &str,
+    mode: UserAgentMode,
+    overrides: &HashMap<String, UserAgentMode>,
+) -> &'static str {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+    if let Some(host) = &host {
+        // Longest matching override host wins.
+        let mut best: Option<(&String, &UserAgentMode)> = None;
+        for (override_host, override_mode) in overrides {
+            if (host == override_host
+                || host
+                    .strip_suffix(override_host.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+                && best.is_none_or(|(h, _)| override_host.len() > h.len())
+            {
+                best = Some((override_host, override_mode));
+            }
+        }
+        if let Some((_, override_mode)) = best {
+            return override_mode.ua_string();
+        }
+    }
+    match mode {
+        UserAgentMode::Pluto => {
+            let is_google = host
+                .as_deref()
+                .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"));
+            if is_google {
+                CHROME_UA
+            } else {
+                UserAgentMode::Pluto.ua_string()
+            }
+        }
+        other => other.ua_string(),
+    }
+}
+
+pub fn user_agent_for_url(url: &str) -> &'static str {
+    let state = user_agent_state().read().unwrap();
+    user_agent_for_url_with(url, state.mode, &state.overrides)
 }
 
 fn user_agent_for(url: &Uri) -> &'static str {
@@ -2295,6 +2449,15 @@ fn build_request(
         header::ACCEPT_ENCODING,
         header::HeaderValue::from_static("gzip, deflate"),
     );
+    // Record 174: plain-http through a proxy carries
+    // Proxy-Authorization on the request itself (https auth
+    // rides the CONNECT tunnel in the connector and must never
+    // appear inside TLS to the origin). Inserted after script
+    // headers below would let a script override it, so it goes
+    // in here and script headers are forbidden from the name.
+    if let Some(auth) = crate::proxy::proxy_authorization_for(url) {
+        headers.insert(header::PROXY_AUTHORIZATION, auth);
+    }
     if let Some(referer) = referer_for_request(request, url, scheduler)
         && let Ok(value) = referer.parse::<header::HeaderValue>()
     {
@@ -2473,7 +2636,7 @@ mod tests {
 
     /// Record 95: the UA override is host-scoped to google.com.
     /// google.com and its subdomains get the Chrome UA; everything
-    /// else — including lookalike hosts — keeps `Pluto/0.10.40`.
+    /// else — including lookalike hosts — keeps `Pluto/0.10.41`.
     #[test]
     fn record95_user_agent_scoped_to_google_com() {
         let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -2491,7 +2654,7 @@ mod tests {
             "https://www.gstatic.com/",
         ] {
             let uri = other.parse::<Uri>().unwrap();
-            assert_eq!(user_agent_for(&uri), "Pluto/0.10.40", "{other}");
+            assert_eq!(user_agent_for(&uri), "Pluto/0.10.41", "{other}");
         }
     }
 
@@ -2512,7 +2675,7 @@ mod tests {
             "not a url",
             "",
         ] {
-            assert_eq!(user_agent_for_url(other), "Pluto/0.10.40", "{other}");
+            assert_eq!(user_agent_for_url(other), "Pluto/0.10.41", "{other}");
         }
     }
 
@@ -2524,6 +2687,63 @@ mod tests {
         let expected = format!("Pluto/{}", env!("CARGO_PKG_VERSION"));
         assert_eq!(user_agent_for_url("https://example.com/"), expected);
         assert_eq!(user_agent_for_url("not a url"), expected);
+    }
+
+    /// Record 174: UA switching — global modes, per-host
+    /// overrides (exact + parent domain, longest wins), the
+    /// Google exception only in Pluto mode, and the
+    /// env/prefs override string round-trip. Pure function,
+    /// so no process-global state is mutated under parallel
+    /// tests.
+    #[test]
+    fn record174_user_agent_modes_and_overrides() {
+        let none = HashMap::new();
+        let pluto = format!("Pluto/{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            user_agent_for_url_with("https://example.com/", UserAgentMode::Pluto, &none),
+            pluto
+        );
+        assert!(
+            user_agent_for_url_with("https://www.google.com/", UserAgentMode::Pluto, &none)
+                .contains("Chrome/"),
+            "record-95 Google exception stays in Pluto mode"
+        );
+        assert!(
+            user_agent_for_url_with("https://example.com/", UserAgentMode::Chrome, &none)
+                .contains("Chrome/")
+        );
+        assert!(
+            user_agent_for_url_with("https://www.google.com/", UserAgentMode::Firefox, &none)
+                .contains("Firefox/"),
+            "explicit mode wins over the Google exception"
+        );
+
+        let overrides = parse_ua_overrides("github.com=chrome;example.com=firefox;bad=nope");
+        assert_eq!(overrides.len(), 2, "invalid mode entry skipped");
+        assert!(
+            user_agent_for_url_with(
+                "https://api.github.com/",
+                UserAgentMode::Pluto,
+                &overrides
+            )
+            .contains("Chrome/"),
+            "parent-domain override applies to subdomains"
+        );
+        assert!(
+            user_agent_for_url_with(
+                "https://notgithub.com/",
+                UserAgentMode::Pluto,
+                &overrides
+            )
+            .starts_with("Pluto/"),
+            "suffix without a dot boundary does not match"
+        );
+        assert_eq!(
+            format_ua_overrides(&overrides),
+            "example.com=firefox;github.com=chrome"
+        );
+        assert_eq!(UserAgentMode::from_key("CHROME"), Some(UserAgentMode::Chrome));
+        assert_eq!(UserAgentMode::from_key("safari"), None);
     }
 
     /// Local server: every request gets a canned response by path.

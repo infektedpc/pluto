@@ -22,10 +22,9 @@
 //! connection, so the cache buys nothing and the extra hop would
 //! only add failure modes.
 //!
-//! Proxy note: this opens a direct TCP connection, like the hyper
-//! client's connector. A deployment that reaches the internet only
-//! through an HTTP proxy needs a CONNECT tunnel here first —
-//! follow-up, not this phase.
+//! Proxy note (record 174): when an env-configured HTTP proxy
+//! applies, the socket is a CONNECT tunnel through it
+//! (`proxy::open_ws_tunnel`); otherwise direct TCP as before.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -42,9 +41,11 @@ use crate::service::csp_pre_request_check;
 use crate::{NetError, ResourceLoader};
 
 /// The connected socket type: tungstenite over a plain or
-/// rustls-wrapped TCP stream.
+/// rustls-wrapped TCP stream (record 174: possibly a CONNECT
+/// tunnel; `PrefixedStream` serves any bytes read past the
+/// proxy's CONNECT headers before the socket).
 pub type WsStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    tokio_tungstenite::MaybeTlsStream<crate::proxy::PrefixedStream>,
 >;
 
 impl ResourceLoader {
@@ -171,12 +172,38 @@ impl ResourceLoader {
         } else {
             Some(Connector::Plain)
         };
-        let connect = tokio_tungstenite::connect_async_tls_with_config(
-            builder,
-            None,
-            false,
-            connector,
-        );
+        // Record 174: proxy CONNECT tunnel when one applies.
+        // The tunnel open is inside the same timeout/cancel
+        // envelope as the handshake.
+        let connect = async {
+            match crate::proxy::open_ws_tunnel(&current).await {
+                Ok(Some(stream)) => {
+                    tokio_tungstenite::client_async_tls_with_config(
+                        builder, stream, None, connector,
+                    )
+                    .await
+                }
+                Ok(None) => {
+                    // Direct: open the TCP stream ourselves so
+                    // both paths share the WsStream type.
+                    let host = current.host().unwrap_or_default().to_string();
+                    let port = current.port_u16().unwrap_or(
+                        if current.scheme_str() == Some("wss") { 443 } else { 80 },
+                    );
+                    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+                        .await
+                        .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
+                    let stream = crate::proxy::PrefixedStream::new(tcp, Vec::new());
+                    tokio_tungstenite::client_async_tls_with_config(
+                        builder, stream, None, connector,
+                    )
+                    .await
+                }
+                Err(e) => Err(tokio_tungstenite::tungstenite::Error::Io(
+                    std::io::Error::other(e.to_string()),
+                )),
+            }
+        };
         let outcome = tokio::select! {
             _ = cancel.cancelled() => return Err(NetError::Cancelled),
             outcome = tokio::time::timeout(CONNECT_TIMEOUT, connect) => match outcome {

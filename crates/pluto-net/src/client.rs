@@ -22,6 +22,7 @@ use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use crate::dns::{CachedResolver, DnsCache};
+use crate::proxy::ProxyConnector;
 
 /// Body type for the shared client: empty request bodies (GET only
 /// for now; POST bodies arrive with forms at M5).
@@ -30,7 +31,11 @@ pub type Body = Full<Bytes>;
 /// rustls-backed HTTPS connector. The connector's resolver is
 /// Pluto's [`CachedResolver`] (Stage 11 Rec 6) — DNS answers are
 /// cached in front of `GaiResolver`, not re-queried per connect.
-pub type HttpsClient = Client<HttpsConnector<HttpConnector<CachedResolver>>, Body>;
+/// Record 174: the inner connector is [`ProxyConnector`], so
+/// env-configured HTTP proxies (CONNECT for https, absolute-form
+/// for http) apply to every fetch; with no proxy env it is the
+/// direct connector it always was.
+pub type HttpsClient = Client<HttpsConnector<ProxyConnector>, Body>;
 
 /// Maximum idle connections kept per host. Matches the per-origin
 /// HTTP/1.1 concurrency limit (6) — a host cannot accumulate more
@@ -52,7 +57,15 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// - ring is the only crypto provider (workspace rustls has
 ///   `default-features = false` + `ring`; a second provider would
 ///   panic at first TLS use),
-/// - Mozilla roots via webpki-roots, compiled in (no OS store),
+/// - Mozilla roots via webpki-roots, compiled in, PLUS any PEM
+///   bundle named by `SSL_CERT_FILE` (record 174: the OpenSSL/
+///   curl convention — corporate TLS-inspecting proxies and
+///   sandbox egress CAs live there; without it every https
+///   load through such a proxy died on an untrusted issuer
+///   even though the OS trusted it). The env var is the
+///   user's own configuration, same trust as curl honouring
+///   it; an unreadable/invalid bundle is logged and ignored,
+///   never fatal, and never removes the compiled-in roots.
 /// - TLS 1.3 preferred, 1.2 allowed (rustls safe defaults);
 ///   1.0/1.1 and weak ciphers are refused by rustls and never
 ///   re-enabled here,
@@ -67,6 +80,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    add_env_ca_roots(&mut roots);
     let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -80,6 +94,45 @@ pub fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
         "ALPN is set by the connector builder, not here"
     );
     Ok(config)
+}
+
+/// Parse a PEM bundle into certificates (record 174).
+/// Non-certificate sections and malformed entries are skipped;
+/// the caller decides what an empty result means.
+fn parse_pem_certs(
+    pem: &[u8],
+) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    use rustls::pki_types::pem::PemObject;
+    rustls::pki_types::CertificateDer::pem_slice_iter(pem)
+        .filter_map(|cert| cert.ok())
+        .collect()
+}
+
+/// Add `SSL_CERT_FILE` roots to the store (record 174).
+/// Returns how many were added; logs and returns 0 on any
+/// problem. Split from the env read so tests can drive the
+/// file half without mutating process env.
+fn add_ca_bundle(roots: &mut rustls::RootCertStore, path: &std::path::Path) -> usize {
+    let pem = match std::fs::read(path) {
+        Ok(pem) => pem,
+        Err(e) => {
+            eprintln!("[pluto] SSL_CERT_FILE {} unreadable: {e}", path.display());
+            return 0;
+        }
+    };
+    let certs = parse_pem_certs(&pem);
+    let (added, ignored) = roots.add_parsable_certificates(certs);
+    eprintln!(
+        "[pluto] SSL_CERT_FILE {}: {added} CA roots added, {ignored} ignored",
+        path.display()
+    );
+    added
+}
+
+fn add_env_ca_roots(roots: &mut rustls::RootCertStore) {
+    if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()) {
+        add_ca_bundle(roots, std::path::Path::new(&path));
+    }
 }
 
 /// The one shared TLS config for the whole browser process
@@ -111,7 +164,7 @@ pub fn shared_dns_cache() -> &'static DnsCache {
 /// on the next connect — the old "DNS cache" comment on
 /// [`shared_client`] was wrong: hyper-util's `GaiResolver` calls
 /// `getaddrinfo` per connect, and no cache existed at all).
-pub fn build_connector() -> HttpsConnector<HttpConnector<CachedResolver>> {
+pub fn build_connector() -> HttpsConnector<ProxyConnector> {
     let mut http = HttpConnector::new_with_resolver(CachedResolver::new(shared_dns_cache().clone()));
     http.set_connect_timeout(Some(CONNECT_TIMEOUT));
     // `HttpConnector::new()` enforces http-only URIs by default
@@ -126,7 +179,7 @@ pub fn build_connector() -> HttpsConnector<HttpConnector<CachedResolver>> {
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(http)
+        .wrap_connector(ProxyConnector::new(http))
 }
 
 /// Build the shared client with explicit pool caps. Cheap to clone;
@@ -166,5 +219,55 @@ mod tests {
     #[test]
     fn shared_client_is_a_singleton() {
         assert!(std::ptr::eq(shared_client(), shared_client()));
+    }
+
+    /// Record 174: a PEM bundle (the `SSL_CERT_FILE` shape)
+    /// parses and its CA lands in the root store; garbage and
+    /// missing files add nothing and never panic. The cert is
+    /// a throwaway self-signed CA generated for this test —
+    /// public half only, no key anywhere near the tree.
+    #[test]
+    fn record174_ssl_cert_file_bundle_adds_roots() {
+        const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIDJTCCAg2gAwIBAgIUBpozU6yQJtmAZvw8ZHRP2twmqe4wDQYJKoZIhvcNAQEL\n\
+BQAwIjEgMB4GA1UEAwwXUGx1dG8gUmVjb3JkMTc0IFRlc3QgQ0EwHhcNMjYxMjE0\n\
+MjEzNDU0WhcNMzYxMjExMjEzNDU0WjAiMSAwHgYDVQQDDBdQbHV0byBSZWNvcmQx\n\
+NzQgVGVzdCBDQTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAL8NBN+9\n\
+5rIUNXuzy6FqMnqcGb7sbb+H70PnjOMblZxFqNgLt3ynSi3jFnRPZJZX4r7zKJAX\n\
+hUt1rwtryzTcEBFvCduxiFwyruDe6mBUiH2f/D0wbH8+gvVfqssceJyoecdDQ6y6\n\
+gBtl7RQSJ4MB4usWZBEAh/ZD+4uWRI8Sz3vp0Lorr/gkgLVavTcdnlm+ClEoXPVG\n\
++YJwRCVLNIulniAcrhxNL+8Q38dl6blVXaN+TdEqYTdL6L1bsKR6FPciZv0McD1D\n\
+fVlpAhJ62imAq8hyz3aBYVWg1IjrcRsTrJ94ZbaVj1rzrwMhM8Ojdn1PJFGs90rm\n\
+BaStPowPCYYk6VECAwEAAaNTMFEwHQYDVR0OBBYEFKxnx6/hOnRv0CsIVUIbJAQz\n\
+dIrUMB8GA1UdIwQYMBaAFKxnx6/hOnRv0CsIVUIbJAQzdIrUMA8GA1UdEwEB/wQF\n\
+MAMBAf8wDQYJKoZIhvcNAQELBQADggEBAJs9PtkRAOOyDKE1E1XVjUZpaT8wbbUM\n\
+AWC1jSCT+XqUtfK6w5rlQfW98SM6nDpDdLXKao4+k1CPhcc9vH3N0Ii8wo1DEQ8W\n\
+JpiyGgLXFxu2+tNEhLD4kCFhyvtJSWJf03AZX5R5P11ztQLxEWbcxJGnvzl1/e6z\n\
+CWoB+Q9ZiIm/SQ3rA49Zk2Bd5saVHys4YeLr+g7hBrhKVom5Uk5PUpdFrHfsXCtx\n\
+puNvzPG9LUCCrP/LgyHhUik8tCEZL3apMzSMOIKtRrk2CFvAp3dVMYce7UkPLrDW\n\
+vXpu7pBW+R/hvu3uBl8yBpc5l0cVyfvTzzKErLRSsIy64NAyUPrJNAM=\n\
+-----END CERTIFICATE-----\n";
+        let dir = std::env::temp_dir().join(format!(
+            "pluto-record174-ca-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = dir.join("ca-bundle.pem");
+        std::fs::write(&bundle, TEST_CA_PEM).unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        assert_eq!(add_ca_bundle(&mut roots, &bundle), 1, "test CA added");
+        assert_eq!(roots.len(), 1);
+
+        let garbage = dir.join("garbage.pem");
+        std::fs::write(&garbage, "not a pem bundle").unwrap();
+        assert_eq!(add_ca_bundle(&mut roots, &garbage), 0);
+        assert_eq!(
+            add_ca_bundle(&mut roots, &dir.join("missing.pem")),
+            0,
+            "missing bundle is logged, not fatal"
+        );
+        assert_eq!(roots.len(), 1, "compiled-in roots untouched by failures");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

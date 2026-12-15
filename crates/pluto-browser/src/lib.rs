@@ -1142,6 +1142,12 @@ pub struct PlutoBrowser {
     /// `preferences.json`. On by default; existing tabs keep
     /// the mode they were created with.
     javascript: bool,
+    /// Record 174: the global User-Agent mode key
+    /// ("pluto"/"chrome"/"firefox") and per-host overrides
+    /// ("host=chrome;…"), persisted in `preferences.json`
+    /// and applied to pluto-net + the spawn env on change.
+    user_agent: String,
+    user_agent_overrides: String,
     /// Whether the bookmarks bar is in edit mode (bookmarks
     /// round, 2026-11-28): toggled by the pencil at the bar's
     /// far right; chips show a × to remove them, and chip clicks
@@ -1354,6 +1360,12 @@ pub enum Message {
     ToggleReverseScrolling,
     /// Record 171: flip the JavaScript setting for new tabs.
     ToggleJavaScript,
+    /// Record 174: set the global User-Agent mode.
+    SettingsUserAgentChanged(pluto_net::UserAgentMode),
+    /// Record 174: cycle the per-site User-Agent override
+    /// for the most recent web tab's host
+    /// (default → Chrome → Firefox → Pluto → default).
+    CycleSiteUserAgent,
     /// The settings page's "HTTPS-only" checkbox (record 149):
     /// when on, every `http://` address is rewritten to
     /// `https://` (except IP literals / localhost and the
@@ -2895,11 +2907,47 @@ impl PlutoBrowser {
     /// preference calls this instead of building a
     /// `ShellPrefs` by hand — a hand-built literal would
     /// silently reset the fields it does not mention.
+    /// Record 174: apply the User-Agent settings to pluto-net
+    /// (wire, immediately) and to the process env, so
+    /// renderer children spawned from now on inherit them and
+    /// their `navigator.userAgent` agrees with the wire.
+    fn apply_user_agent(&self) {
+        apply_user_agent_settings(&self.user_agent, &self.user_agent_overrides);
+    }
+
+    /// Record 174: the host a per-site UA override would
+    /// apply to — the active web tab's, or the most recent
+    /// web tab when Settings itself is active.
+    fn current_site_host(&self) -> Option<String> {
+        let tab = if self.tabs[self.active_tab].kind == TabKind::Web {
+            Some(&self.tabs[self.active_tab])
+        } else {
+            self.tabs.iter().rev().find(|t| t.kind == TabKind::Web)
+        }?;
+        let rest = tab
+            .active_url
+            .strip_prefix("https://")
+            .or_else(|| tab.active_url.strip_prefix("http://"))?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let authority = authority.rsplit('@').next()?;
+        let host = authority
+            .strip_prefix('[')
+            .and_then(|a| a.split(']').next())
+            .unwrap_or_else(|| authority.split(':').next().unwrap_or_default());
+        if host.is_empty() {
+            None
+        } else {
+            Some(host.to_ascii_lowercase())
+        }
+    }
+
     fn save_prefs(&mut self) {
         let mut prefs = ShellPrefs {
             show_bookmarks_bar: self.show_bookmarks_bar,
             reverse_scrolling: self.reverse_scrolling,
             javascript: self.javascript,
+            user_agent: self.user_agent.clone(),
+            user_agent_overrides: self.user_agent_overrides.clone(),
             theme: self.theme_pref,
             homepage: self.homepage.clone(),
             search_provider: self.search_provider,
@@ -4533,6 +4581,35 @@ impl PlutoBrowser {
                 Message::SettingsSearchProviderChanged(provider),
             ));
         }
+        // Record 174: User-Agent mode buttons, same idiom.
+        let mut ua_buttons: Vec<Element<'_, Message>> = Vec::new();
+        for (mode, label) in [
+            (pluto_net::UserAgentMode::Pluto, "Pluto"),
+            (pluto_net::UserAgentMode::Chrome, "Chrome"),
+            (pluto_net::UserAgentMode::Firefox, "Firefox"),
+        ] {
+            let selected = self.user_agent == mode.key();
+            ua_buttons.push(option(
+                if selected {
+                    format!("{label} \u{2713}")
+                } else {
+                    label.to_string()
+                },
+                selected,
+                Message::SettingsUserAgentChanged(mode),
+            ));
+        }
+        let site_host = self.current_site_host();
+        let site_ua_label = match &site_host {
+            Some(host) => {
+                let overrides = pluto_net::parse_ua_overrides(&self.user_agent_overrides);
+                match overrides.get(host) {
+                    Some(mode) => format!("{host}: {} (tap to change)", mode.key()),
+                    None => format!("{host}: default (tap to change)"),
+                }
+            }
+            None => "No web site open".to_string(),
+        };
         let bar_label = if self.show_bookmarks_bar {
             "Bookmarks bar ✓"
         } else {
@@ -4616,6 +4693,14 @@ impl PlutoBrowser {
                 self.javascript,
                 Message::ToggleJavaScript,
             ),
+            widget::text("User agent").size(12).into(),
+            widget::row(ua_buttons).spacing(8).into(),
+            option(site_ua_label, false, Message::CycleSiteUserAgent),
+            widget::text(
+                "Some sites serve different pages by user agent. Pluto is the honest default (Google still gets a Chrome string, record 95); Chrome/Firefox apply everywhere, and the per-site row overrides one host. The wire switches immediately; open tabs keep their navigator.userAgent until reopened, new tabs match.",
+            )
+            .size(12)
+            .into(),
             widget::text(
                 "Off is the no-JS static mode: new tabs parse, style, and paint without a JavaScript engine — scripts never run or load, <noscript> content shows, links and scrolling still work. Applies to new tabs; open tabs keep their mode.",
             )
@@ -7449,6 +7534,10 @@ struct ShellPrefs {
     /// JavaScript. On by default — an old prefs file without
     /// the key loads as on.
     javascript: bool,
+    /// Record 174: User-Agent mode key + per-host overrides.
+    /// Missing keys (old prefs) load as Pluto / none.
+    user_agent: String,
+    user_agent_overrides: String,
     /// The profile dir these prefs loaded from (record
     /// 173); saves write there, never to whatever `HOME`
     /// resolves to at save time. `None` until first save
@@ -7476,6 +7565,8 @@ impl PartialEq for ShellPrefs {
             && self.window_geometry == other.window_geometry
             && self.reverse_scrolling == other.reverse_scrolling
             && self.javascript == other.javascript
+            && self.user_agent == other.user_agent
+            && self.user_agent_overrides == other.user_agent_overrides
     }
 }
 
@@ -7491,6 +7582,8 @@ impl Default for ShellPrefs {
             window_geometry: None,
             reverse_scrolling: false,
             javascript: true,
+            user_agent: "pluto".to_string(),
+            user_agent_overrides: String::new(),
             profile_dir: None,
             baseline: None,
         }
@@ -7508,6 +7601,23 @@ fn shell_prefs_file() -> Option<std::path::PathBuf> {
 
 /// The preferences file's name in the profile dir.
 const PREFS_FILE: &str = "preferences.json";
+
+/// Record 174: push User-Agent settings into pluto-net and
+/// the process env (renderer children inherit the env at
+/// spawn and initialise their own pluto-net state from it).
+fn apply_user_agent_settings(mode_key: &str, overrides: &str) {
+    let mode = pluto_net::UserAgentMode::from_key(mode_key).unwrap_or_default();
+    pluto_net::set_user_agent_mode(mode);
+    pluto_net::set_user_agent_overrides(pluto_net::parse_ua_overrides(overrides));
+    // SAFETY: env mutation is process-global; this runs on
+    // the shell thread at startup / on a settings change,
+    // and readers (renderer spawn) only inherit it. Same
+    // pattern as the headless HOME guard.
+    unsafe {
+        std::env::set_var("PLUTO_UA_MODE", mode.key());
+        std::env::set_var("PLUTO_UA_OVERRIDES", overrides);
+    }
+}
 
 /// Load the shell preferences (missing/corrupt → defaults),
 /// bound to the profile dir they loaded from with the loaded
@@ -7590,13 +7700,28 @@ fn parse_shell_prefs(text: &str) -> ShellPrefs {
     if let Some(JsonValue::Bool(javascript)) = parsed.get("javascript") {
         prefs.javascript = *javascript;
     }
+    // Record 174: User-Agent mode + overrides.
+    if let Some(key) = parsed.get("user_agent").and_then(JsonValue::as_str)
+        && pluto_net::UserAgentMode::from_key(key).is_some()
+    {
+        prefs.user_agent = key.to_ascii_lowercase();
+    }
+    if let Some(overrides) = parsed
+        .get("user_agent_overrides")
+        .and_then(JsonValue::as_str)
+    {
+        // Normalise through the parser so a hand-edited file
+        // cannot carry junk into the env.
+        prefs.user_agent_overrides =
+            pluto_net::format_ua_overrides(&pluto_net::parse_ua_overrides(overrides));
+    }
     prefs
 }
 
 /// Serialise the shell preferences for the profile file.
 fn shell_prefs_json(prefs: &ShellPrefs) -> String {
     let mut text = format!(
-        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{},\"reverse_scrolling\":{},\"javascript\":{}}}",
+        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{},\"reverse_scrolling\":{},\"javascript\":{},\"user_agent\":{},\"user_agent_overrides\":{}}}",
         prefs.show_bookmarks_bar,
         json_escape(prefs.theme.key()),
         json_escape(&prefs.homepage),
@@ -7605,6 +7730,8 @@ fn shell_prefs_json(prefs: &ShellPrefs) -> String {
         json_escape(prefs.devtools_view.key()),
         prefs.reverse_scrolling,
         prefs.javascript,
+        json_escape(&prefs.user_agent),
+        json_escape(&prefs.user_agent_overrides),
     );
     // Record 135: the saved geometry rides in the same file,
     // as an optional key — an old file without it loads as
@@ -7679,6 +7806,8 @@ fn save_shell_prefs(prefs: &mut ShellPrefs) {
     replay!(window_geometry);
     replay!(reverse_scrolling);
     replay!(javascript);
+    replay!(user_agent);
+    replay!(user_agent_overrides);
     if let Err(e) = write_file_atomic(&dir, PREFS_FILE, &shell_prefs_json(&merged)) {
         eprintln!("[pluto] failed to save preferences ({e})");
         return;
@@ -8249,6 +8378,9 @@ impl Application for PlutoBrowser {
         // the first tab's URL, the theme preference decides the
         // starting dark flag and (when forced) the shell theme.
         let prefs = load_shell_prefs();
+        // Record 174: User-Agent settings apply before the
+        // first tab spawns, so wire and navigator agree.
+        apply_user_agent_settings(&prefs.user_agent, &prefs.user_agent_overrides);
         let url = prefs.homepage.clone();
         eprintln!("[pluto] starting, loading {url}");
         // Stage 21 (M9 stage 6): the CLI socket listener starts
@@ -8358,6 +8490,8 @@ impl Application for PlutoBrowser {
             // old prefs file without the key.
             reverse_scrolling: prefs.reverse_scrolling,
             javascript: prefs.javascript,
+            user_agent: prefs.user_agent.clone(),
+            user_agent_overrides: prefs.user_agent_overrides.clone(),
             bookmarks_edit_mode: false,
             bar_context_menu: None,
             bar_context_chip: false,
@@ -11162,6 +11296,41 @@ impl Application for PlutoBrowser {
                 // creation), so no live renderer restarts.
                 self.javascript = !self.javascript;
                 self.save_prefs();
+            }
+            Message::SettingsUserAgentChanged(mode) => {
+                // Record 174: persist + apply at once (wire
+                // immediately, new tabs' navigator via env).
+                self.user_agent = mode.key().to_string();
+                self.apply_user_agent();
+                self.save_prefs();
+            }
+            Message::CycleSiteUserAgent => {
+                if let Some(host) = self.current_site_host() {
+                    let mut overrides =
+                        pluto_net::parse_ua_overrides(&self.user_agent_overrides);
+                    let next = match overrides.get(&host) {
+                        None => Some(pluto_net::UserAgentMode::Chrome),
+                        Some(pluto_net::UserAgentMode::Chrome) => {
+                            Some(pluto_net::UserAgentMode::Firefox)
+                        }
+                        Some(pluto_net::UserAgentMode::Firefox) => {
+                            Some(pluto_net::UserAgentMode::Pluto)
+                        }
+                        Some(pluto_net::UserAgentMode::Pluto) => None,
+                    };
+                    match next {
+                        Some(mode) => {
+                            overrides.insert(host, mode);
+                        }
+                        None => {
+                            overrides.remove(&host);
+                        }
+                    }
+                    self.user_agent_overrides =
+                        pluto_net::format_ua_overrides(&overrides);
+                    self.apply_user_agent();
+                    self.save_prefs();
+                }
             }
             Message::ToggleHttpsOnly => {
                 // Record 149: flip the shared preference and
@@ -17489,7 +17658,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.40"));
+        assert!(response.output.contains("pluto 0.10.41"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -17886,7 +18055,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.40"));
+        assert!(version.output.contains("0.10.41"));
         // The IPC protocol version (Record 172 bumped it 29 ->
         // 30: the capture channel, appended last so existing
         // postcard discriminants never move).
@@ -17927,7 +18096,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.40"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.41"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

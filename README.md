@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.40** (record 173). Pluto is under active
+Current version: **0.10.41** (record 174). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -99,7 +99,9 @@ directory (`~/.config/pluto/`).
   compositing through the same canvas bitmap path as 2D), and
   `TextEncoder`/`TextDecoder` (record 173: full WHATWG label
   table via `encoding_rs`, `fatal`/`ignoreBOM`/streaming decode;
-  page, worker, and service-worker realms).
+  page, worker, and service-worker realms), and import maps
+  (record 174: `<script type="importmap">` with scopes and
+  prefix mappings, so bare specifiers like `react` resolve).
 - **DevTools**: console + REPL, DOM/style inspector with pick and
   highlight, matched rules with live CSS overrides, network waterfall,
   and a terminal (also reachable from the external `pluto` CLI).
@@ -118,6 +120,13 @@ directory (`~/.config/pluto/`).
   systemd `--user` unit included; `post-json` is loopback-only).
   Background workers, content scripts, and distribution are not
   built yet.
+- **Networking**: HTTP proxies from the environment
+  (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`, curl
+  rules; CONNECT tunnels for https/wss, absolute-form for
+  http, basic auth; record 174), `SSL_CERT_FILE` CA bundles
+  added to the compiled-in Mozilla roots, and a switchable
+  User-Agent (Settings: Pluto/Chrome/Firefox plus per-site
+  overrides; wire and `navigator.userAgent` agree).
 - **Spatial canvas mode**: first slice — the mode switch only (menu
   entry, `canvas open|close`, Escape to leave). Nodes and dragging are
   not built yet.
@@ -262,14 +271,20 @@ partial. Absent rather than faked:
   survives).
 - The scrollbar drags and track-clicks page-jump, but holding the
   track doesn't auto-repeat.
+- Proxy support is environment-configured only (no settings UI
+  yet) and HTTP proxies only — a SOCKS proxy URL fails closed
+  with an error instead of silently connecting direct. Plain
+  `ws:` through a proxy needs CONNECT to port 80, which some
+  proxies refuse. `SSL_CERT_DIR` is not read, only
+  `SSL_CERT_FILE`.
 - Milestone 11 (built-in WireGuard VPN) and Milestone 12 (porn mode,
   replacing private mode) are designed in `ARCHITECTURE.md` but not
   built. There is no private/incognito mode today.
 
 ## Tests
 
-Full workspace suite: **2117 tests, all passing** (12 ignored), as of
-record 173. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2129 tests, all passing** (12 ignored), as of
+record 174. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

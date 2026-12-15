@@ -52,8 +52,8 @@ pub mod tab;
 pub use bindings::{FetchBackend, FetchCompletion, FetchError, FetchRequest, FetchResponse, ResponseType};
 pub use bytecode::{BytecodeCache, CacheHit, CacheStats, CacheKey};
 pub use module_loader::{
-    ModuleSources, PlutoLoader, PlutoResolver, is_bare_specifier, resolve_module_specifier,
-    scan_module_imports,
+    ImportMap, ModuleSources, PlutoLoader, PlutoResolver, is_bare_specifier,
+    resolve_module_specifier, scan_module_imports,
 };
 pub use engine::{EvalKind, JsEngine, JsValue};
 pub use error::JsError;

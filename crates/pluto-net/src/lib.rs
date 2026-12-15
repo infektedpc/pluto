@@ -19,11 +19,12 @@
 //!   `RequestResource` and the browser fetches. `ResourceLoader`
 //!   is the browser-side API for that.
 //!
-//! Sandbox note: this VM only reaches the internet through an HTTP proxy
-//! and hyper does not speak proxies, so a live TLS fetch to example.com
-//! cannot be proven here -- it is compile-verified in the sandbox and
-//! the live proof belongs on Joel's box. The redirect/body logic *is*
-//! proven here, against a local test server (see the tests below).
+//! Proxy/CA note (record 174): env-configured HTTP proxies
+//! are honoured (`proxy.rs` — CONNECT for https, absolute-form
+//! for http) and `SSL_CERT_FILE` bundles extend the root
+//! store, so a proxy-only network with a TLS-inspecting CA
+//! loads sites instead of dying on connect/issuer. That is
+//! what made live-site diagnosis from the sandbox possible.
 
 pub mod cache;
 pub mod client;
@@ -36,6 +37,7 @@ pub mod hsts;
 pub mod https_only;
 pub mod jar;
 pub mod mixed;
+pub mod proxy;
 pub mod redirect;
 pub mod referrer;
 pub mod service;
@@ -65,7 +67,11 @@ pub use https_only::HttpsOnly;
 pub use jar::CookieJar;
 pub use referrer::{ReferrerContext, ReferrerPolicy};
 pub use service::SharedLoader;
-pub use service::user_agent_for_url;
+pub use service::{
+    UserAgentMode, format_ua_overrides, parse_ua_overrides, set_user_agent_mode,
+    set_user_agent_overrides, user_agent_for_url, user_agent_for_url_with, user_agent_mode,
+    user_agent_overrides,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {

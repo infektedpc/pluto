@@ -903,7 +903,9 @@ async fn fetch_module_graph_into(
         let mut wanted: Vec<String> = Vec::new();
         for (url, source) in &level {
             for spec in pluto_js::scan_module_imports(source) {
-                let Ok(resolved) = pluto_js::resolve_module_specifier(url, &spec) else {
+                // Record 174: import-map aware, same resolution
+                // the realm resolver uses.
+                let Ok(resolved) = store.resolve_specifier(url, &spec) else {
                     // Bare / data: specifier — the loader rejects it
                     // at link time with the reason; nothing to fetch.
                     continue;
@@ -3025,10 +3027,49 @@ impl<'h> StreamingLoad<'h> {
     /// logged and skipped — the importing module rejects at link
     /// time with a loader-miss error. No-op when no module store
     /// is attached (no JS on this load).
+    /// Record 174: (re)read `<script type="importmap">`
+    /// elements from the DOM so far and merge them into the
+    /// shared module store. Called before every module-graph
+    /// walk: an import map in the head is parsed before any
+    /// module that uses it (spec requires maps before module
+    /// loads), and merging is idempotent, so re-scanning is
+    /// safe. A malformed map is logged and skipped.
+    fn refresh_import_map(&self) {
+        let Some(store) = self.sinks.module_sources.clone() else {
+            return;
+        };
+        if !self.sinks.scripting {
+            return;
+        }
+        let texts: Vec<String> = {
+            let parser = self.parser.borrow();
+            let dom = parser.shared_dom();
+            let dom = dom.lock().unwrap();
+            dom.all_node_ids()
+                .into_iter()
+                .filter(|&node| {
+                    dom.tag(node) == Some("script")
+                        && dom.attr(node, "type").is_some_and(|t| {
+                            pluto_html::scripts::classify_script_type(Some(t))
+                                == pluto_html::scripts::ScriptTypeKind::ImportMap
+                        })
+                })
+                .map(|node| script_text(&dom, node))
+                .collect()
+        };
+        for text in texts {
+            match pluto_js::ImportMap::parse(&text, &self.base_url) {
+                Ok(map) => store.add_import_map(map),
+                Err(e) => eprintln!("[pluto] import map ignored: {e}"),
+            }
+        }
+    }
+
     async fn fetch_module_graph(&mut self, entry_url: &str, entry_source: &str) {
         let Some(store) = self.sinks.module_sources.clone() else {
             return;
         };
+        self.refresh_import_map();
         // Record 157: the walk itself is the shared
         // `fetch_module_graph_into`, so a late async module
         // fetched after commit gets its graph walked the same

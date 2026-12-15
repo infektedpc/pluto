@@ -2996,6 +2996,49 @@ privacy controls, and extensibility.
   by integer id. The worker fetch `text()` shim and the
   service-worker scope's utf8 helpers now use the real
   classes.
+  And a site-loading round (Record 174 — Joel's pick
+  2026-12-14, diagnosis-first). Headless loads of his named
+  sites from the sandbox first proved impossible: the
+  sandbox egresses only through an HTTP proxy and Pluto
+  spoke only direct TCP, so every navigation died
+  `client error (Connect)` — the same failure any
+  proxy-only network (corporate) would hit. (1) HTTP proxy
+  support (`pluto-net/src/proxy.rs`): env configuration,
+  curl rules via hyper-util's `Matcher`
+  (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`);
+  https/wss ride CONNECT tunnels (basic auth on the
+  CONNECT, bytes past the response headers kept as a
+  stream prefix), plain http connects to the proxy with
+  absolute-form targets (`Connected::proxy(true)`) and
+  `Proxy-Authorization` added by `build_request` (never
+  inside TLS to an origin); SOCKS URLs fail closed.
+  (2) `SSL_CERT_FILE` PEM bundles are added to the
+  compiled-in Mozilla roots — TLS-inspecting proxies
+  present their own CA, which the OS trusts and Pluto
+  previously rejected on every https load. (3) Import
+  maps: `<script type="importmap">` parsed (imports,
+  scopes, trailing-slash prefix mappings, invalid entries
+  skipped), merged into the shared `ModuleSources`, and
+  consulted by both the graph pre-fetch and the realm
+  resolver — github.com's bare `react` specifier was the
+  evidence (it now resolves; execution then hits a deeper
+  `TypeError: not a function`, still open). (4) Switchable
+  User-Agent (Joel's 2026-12-10 order): Settings
+  Pluto/Chrome/Firefox plus per-site overrides, persisted
+  in `preferences.json`, applied to pluto-net immediately
+  and to the spawn env so new tabs' `navigator.userAgent`
+  matches the wire; Pluto mode keeps the Record-95 Google
+  exception. Diagnosis table (sandbox, debug build,
+  SwiftShader — shape, not Joel's on-box seconds):
+  wikipedia/github/bing/facebook/good.com→blackberry/yahoo
+  commit and paint (6–42 s to commit; yahoo slowest, a
+  script hit the 5 s budget); microsoft.com paints
+  partially but never commits in 75 s (47 subresource
+  TTFB timeouts — still open); monster 403 and amazon bot
+  page are server blocks, not Pluto failures; reddit
+  serves a JS-challenge shell that never submits (still
+  open, unchanged under a Chrome UA); bing throws
+  `PerformanceObserver is not defined` (still open).
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

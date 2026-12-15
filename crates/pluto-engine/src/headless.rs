@@ -936,4 +936,84 @@ mod tests {
         );
         tab.shutdown().await;
     }
+
+    /// Record 174: import maps end to end — a page whose
+    /// module imports the bare specifier `react` (github.com's
+    /// shape) resolves it through `<script type="importmap">`,
+    /// the mapped module is pre-fetched through the normal
+    /// loader, and the entry executes.
+    #[tokio::test]
+    async fn record174_import_map_bare_specifier_over_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = request
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let (content_type, body) = match path.as_str() {
+                        "/react.js" => (
+                            "text/javascript",
+                            "export const version = '19';".to_string(),
+                        ),
+                        "/main.js" => (
+                            "text/javascript",
+                            "import { version } from 'react'; \
+                             document.title = 'react:' + version;"
+                                .to_string(),
+                        ),
+                        _ => (
+                            "text/html",
+                            "<!doctype html><title>importmap</title>\
+                             <script type=\"importmap\">\
+                             {\"imports\":{\"react\":\"/react.js\"}}\
+                             </script>\
+                             <script type=\"module\" src=\"/main.js\"></script>\
+                             <p>x</p>"
+                                .to_string(),
+                        ),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let mut tab = HeadlessTab::spawn();
+        tab.navigate(&url).await;
+        assert!(
+            tab.wait_commit(&url, Duration::from_secs(20)).await,
+            "import-map page commits"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let title = tab
+                .eval("document.title", Duration::from_secs(5))
+                .await
+                .unwrap_or_default();
+            if title == "react:19" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bare specifier never resolved through the import map (title={title:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tab.shutdown().await;
+    }
 }
