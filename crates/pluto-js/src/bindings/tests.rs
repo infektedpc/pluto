@@ -1422,7 +1422,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.42`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.43`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1433,7 +1433,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.42");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.43");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -5726,13 +5726,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.42` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.43` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.42");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.43");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5741,7 +5741,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.42");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.43");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -8314,4 +8314,98 @@ fn record173_text_encoding_in_worker_realm() {
     wait_for(&mut tab, "__r !== 'pending'", "worker text encoding");
     assert_eq!(read_str(&mut tab, "__err"), "");
     assert_eq!(read_str(&mut tab, "__r"), "ok:195,169");
+}
+
+#[test]
+fn record176_window_named_access_by_id_and_name() {
+    // Bare identifiers resolve to elements by id (and by
+    // `name` on the named-access elements): WPT files read
+    // `test1` / `removeMe` without getElementById.
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html(
+        "<!doctype html><body><div id=\"test1\">x</div>\
+         <img name=\"pic\"><div id=\"dup\">a</div><span id=\"dup\">b</span></body>",
+    )));
+    run(
+        &mut tab,
+        "globalThis.__r = [test1 === document.getElementById('test1'), \
+         pic.tagName, Array.isArray(dup), dup.length].join('|');",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "true|IMG|true|2");
+    // Removal drops the global; a page assignment shadows it
+    // for the rest of the realm.
+    run(
+        &mut tab,
+        "document.getElementById('test1').remove();",
+    );
+    // The sync runs at task boundaries, so the name drops on
+    // the next task, not mid-script (named limit).
+    run(&mut tab, "globalThis.__r = typeof test1;");
+    assert_eq!(read_str(&mut tab, "__r"), "undefined");
+    run(
+        &mut tab,
+        "pic = 42; globalThis.__r = String(pic);",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "42");
+}
+
+#[test]
+fn record176_document_fonts_ready_status_check_load() {
+    // document.fonts exists, ready resolves with the set,
+    // status/check/load answer, and FontFace constructs.
+    // (The test host reports settled with no faces.)
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         const set = document.fonts; \
+         const face = new FontFace('Probe', 'url(/probe.woff2)'); \
+         set.add(face); \
+         document.fonts.ready.then((s) => { \
+           globalThis.__r = [s === set, set instanceof FontFaceSet, \
+             set.status, set.check('10px Probe'), set.has(face), \
+             face.family, face.status].join('|'); \
+         });",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "true|true|loaded|false|true|Probe|unloaded"
+    );
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; \
+         document.fonts.load('10px Probe').then((faces) => { \
+           globalThis.__r = faces.length + ':' + faces[0].family; \
+         });",
+    );
+    assert_eq!(read_str(&mut tab, "__r"), "1:Probe");
+}
+
+#[test]
+fn record176_waapi_css_float_keyframe_maps_to_float() {
+    // The WPT interpolation harness sends WAAPI keyframes
+    // under the CSSOM name `cssFloat`; the engine property
+    // is `float`. Before the mapping the animation sampled
+    // nothing and computed float stayed `none`.
+    let log = Arc::new(Mutex::new(TestHostLog::default()));
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
+    run(
+        &mut tab,
+        "document.getElementById('app').animate( \
+           [{cssFloat: 'left'}, {cssFloat: 'right'}], \
+           {duration: 1000, fill: 'forwards'});",
+    );
+    let requests = &log.lock().unwrap().animate_requests;
+    assert_eq!(requests.len(), 1);
+    let props: Vec<&str> = requests[0]
+        .2
+        .steps
+        .iter()
+        .flat_map(|step| step.1.iter().map(|(p, _)| p.as_str()))
+        .collect();
+    assert_eq!(props, vec!["float", "float"]);
 }

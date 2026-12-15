@@ -68,6 +68,7 @@ pub mod dom;
 pub mod events;
 pub mod eventsource;
 pub mod fetch;
+pub mod fonts;
 pub mod forms;
 pub mod history;
 pub mod indexed_db;
@@ -187,6 +188,22 @@ pub struct BindingState {
     /// document is always attached before scripts run in the
     /// integration wave; tests attach a [`test_host::TestHost`]).
     pub host: Option<Rc<RefCell<Box<dyn DomHost>>>>,
+    /// Window named access (record 176): the global properties
+    /// the sync installed from element ids/names — `(name,
+    /// element)` for a single match, `(name, None)` for a
+    /// multi-match array — so a later sync can remove the ones
+    /// that no longer exist and detect a page assignment
+    /// shadowing one (the current value stops being our
+    /// wrapper).
+    pub named_installed: Vec<(String, Option<DomKey>)>,
+    /// Names the page shadowed by assigning its own global:
+    /// the sync never reinstalls these (named properties sit
+    /// below own properties in the spec's lookup order).
+    pub named_shadowed: Vec<String>,
+    /// Document revision the named-access sync last ran at;
+    /// `None` until the first sync. An unchanged revision
+    /// skips the sync wholesale.
+    pub named_revision: Option<u64>,
     /// The fetch backend, set via [`crate::TabJs::set_fetch_backend`].
     /// `None` until then: `fetch()` rejects with a `TypeError`.
     pub fetch_backend: Option<std::sync::Arc<dyn FetchBackend>>,
@@ -471,6 +488,9 @@ impl BindingState {
             device_pixel_ratio: Rc::new(Cell::new(1.0)),
             owner_documents: HashMap::new(),
             host: None,
+            named_installed: Vec::new(),
+            named_shadowed: Vec::new(),
+            named_revision: None,
             fetch_backend: None,
             console_lines: Vec::new(),
             errors: Vec::new(),
@@ -1034,6 +1054,8 @@ fn install_bindings_in<'js>(
     dom::install_window(&ctx, bindings).map_err(|e| format!("install window: {e}"))?;
     custom_elements::install_custom_elements(&ctx, bindings)
         .map_err(|e| format!("install customElements: {e}"))?;
+    fonts::install_fonts(&ctx, bindings)
+        .map_err(|e| format!("install document.fonts: {e}"))?;
     dom::install_console(&ctx, bindings).map_err(|e| format!("install console: {e}"))?;
     dom::install_url(&ctx, bindings).map_err(|e| format!("install URL: {e}"))?;
     dom::install_clone_helpers(&ctx, bindings)

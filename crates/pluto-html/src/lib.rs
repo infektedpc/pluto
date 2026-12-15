@@ -1353,6 +1353,39 @@ impl Dom {
         cands.into_iter().next()
     }
 
+    /// Every `(name, element)` pair the window named-access
+    /// rules expose (record 176, HTML "named access on the
+    /// `Window` object"): the `id` of every connected element,
+    /// plus the `name` of every connected `embed` / `form` /
+    /// `frame` / `iframe` / `img` / `object`. Empty names are
+    /// excluded. Order is unspecified (index order); a name
+    /// with several elements appears once per element and the
+    /// caller groups them.
+    pub fn named_elements(&self) -> Vec<(String, NodeId)> {
+        let mut out: Vec<(String, NodeId)> = Vec::new();
+        for (id, bucket) in &self.id_index {
+            if id.is_empty() {
+                continue;
+            }
+            for &node in bucket {
+                out.push((id.clone(), node));
+            }
+        }
+        for tag in ["embed", "form", "frame", "iframe", "img", "object"] {
+            let Some(bucket) = self.tag_index.get(tag) else {
+                continue;
+            };
+            for &node in bucket {
+                if let Some(name) = self.attr(node, "name")
+                    && !name.is_empty()
+                {
+                    out.push((name.to_string(), node));
+                }
+            }
+        }
+        out
+    }
+
     /// Sort `nodes` into document order.
     ///
     /// Mark every ancestor of every candidate, then take one

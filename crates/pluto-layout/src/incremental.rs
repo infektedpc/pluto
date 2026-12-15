@@ -1609,6 +1609,7 @@ impl LayoutTree {
         viewport_width: f32,
         viewport_height: f32,
         state: &ElementState,
+        target: Option<DomId>,
     ) -> Option<RelayoutOutcome> {
         if self.root.is_none()
             || self.viewport != (viewport_width, viewport_height)
@@ -1618,10 +1619,29 @@ impl LayoutTree {
         }
         let dirty = dom.dirty_set();
         if dirty.is_empty() {
-            return Some(RelayoutOutcome::of(
-                RelayoutKind::NothingToDo,
-                "style flush with an empty dirty set",
-            ));
+            // Record 176: the read target may have no cached
+            // computed style at all (a `display:none` element
+            // never lands in a layout outcome's
+            // `changed_styles`, so `getComputedStyle(test1)
+            // .float` read `undefined`). Answer with the
+            // target's retained style, or resolve it below
+            // when it has none.
+            if let Some(target) = target {
+                if let Some(ns) = self.node_styles.get(target) {
+                    let mut outcome = RelayoutOutcome::of(
+                        RelayoutKind::PaintOnly,
+                        "style flush target readout (record 176)",
+                    );
+                    outcome.changed_styles =
+                        vec![(target, ns.computed.to_pairs())];
+                    return Some(outcome);
+                }
+            } else {
+                return Some(RelayoutOutcome::of(
+                    RelayoutKind::NothingToDo,
+                    "style flush with an empty dirty set",
+                ));
+            }
         }
         let dirty_els = dirty_elements(dom, dirty, &[]);
         self.invalidate_matched_cache(dom, dirty, &[], state);
@@ -1635,7 +1655,7 @@ impl LayoutTree {
         // restyles from a structure change land at the tick's
         // full relayout; a same-task read of an unaffected
         // sibling can be stale — named limit.)
-        let candidates: Vec<DomId> = dirty_els
+        let mut candidates: Vec<DomId> = dirty_els
             .iter()
             .copied()
             .filter(|id| {
@@ -1643,6 +1663,20 @@ impl LayoutTree {
                     || !self.node_styles.contains_key(*id)
             })
             .collect();
+        // Record 176: a target with no retained style resolves
+        // when nothing is dirty (see above). Not when dirty:
+        // the interpolation harness reads a fresh target per
+        // subtest, and resolving each one as its own root
+        // (RuleIndex rebuild per read) blew the script budget
+        // on the borders file.
+        if dirty.is_empty()
+            && let Some(target) = target
+            && !self.node_styles.contains_key(target)
+            && dom.tag(target).is_some()
+            && !candidates.contains(&target)
+        {
+            candidates.push(target);
+        }
         let roots: Vec<DomId> = candidates
             .iter()
             .copied()
@@ -1837,6 +1871,23 @@ impl LayoutTree {
                     .filter(|(_, pairs)| !pairs.is_empty())
             })
             .collect();
+        // Record 176: the read target's pairs ride along even
+        // when it was not restyled (its cache entry may not
+        // exist yet — `display:none` elements never appear in
+        // a layout outcome).
+        if let Some(target) = target
+            && !outcome.changed_styles.iter().any(|(id, _)| *id == target)
+        {
+            if let Some(style) = styles.get(&target) {
+                outcome
+                    .changed_styles
+                    .push((target, style.to_pairs()));
+            } else if let Some(ns) = self.node_styles.get(target) {
+                outcome
+                    .changed_styles
+                    .push((target, ns.computed.to_pairs()));
+            }
+        }
         Some(outcome)
     }
 

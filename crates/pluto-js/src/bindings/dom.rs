@@ -678,6 +678,141 @@ fn wrap_or_null<'js>(
     }
 }
 
+/// The `DomKey` a JS value wraps, if it is one of our node
+/// wrappers (the identity symbol `wrap_node` stamps), with
+/// the symbol already minted — the named-access sync checks
+/// every installed name per mutation, and minting a global
+/// symbol per check was its hot spot on the WPT
+/// interpolation harness.
+fn wrapper_key_with_symbol<'js>(
+    state: &Rc<RefCell<BindingState>>,
+    value: &Value<'js>,
+    sym: &Symbol<'js>,
+) -> Option<DomKey> {
+    let obj = value.as_object()?;
+    let id: f64 = obj.get(sym.as_atom()).ok()?;
+    state.borrow().wrapper_keys.get(&(id as u64)).copied()
+}
+
+/// Sync window named access (record 176, HTML "named access
+/// on the `Window` object"): an element's `id` (and `name` on
+/// embed/form/frame/iframe/img/object) is reachable as a
+/// global — `removeMe.style…`, `getComputedStyle(test1)` —
+/// with no `getElementById`. QuickJS gives no named-properties
+/// object in the global's prototype chain to hang this on, so
+/// the sync materialises the names as own global properties
+/// before each task/eval and removes them when the element
+/// goes away. Own properties shadow named ones in the spec's
+/// lookup order, so a name the page (or the bindings) already
+/// defined is never overwritten, and a page assignment over an
+/// installed name shadows it permanently for this realm.
+/// A name matching several elements installs an array of the
+/// wrappers (the spec's live `HTMLCollection` is not modelled
+/// here). An unchanged document revision skips the sync.
+pub fn sync_named_properties(ctx: &Ctx<'_>, state: &Rc<RefCell<BindingState>>) {
+    let Some(host) = state.borrow().host.clone() else {
+        return;
+    };
+    let known = state.borrow().named_revision;
+    let (revision, pairs) = host.borrow().named_elements(known);
+    if state.borrow().named_revision == Some(revision) {
+        return;
+    }
+    // Group by name, preserving first-seen order.
+    let mut grouped: Vec<(String, Vec<DomKey>)> = Vec::new();
+    let mut group_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (name, key) in pairs {
+        match group_index.get(&name) {
+            Some(&i) => {
+                if !grouped[i].1.contains(&key) {
+                    grouped[i].1.push(key);
+                }
+            }
+            None => {
+                group_index.insert(name.clone(), grouped.len());
+                grouped.push((name, vec![key]));
+            }
+        }
+    }
+    let globals = ctx.globals();
+    let sym = Symbol::new_global(ctx.clone(), DOMKEY_SYMBOL).ok();
+    let previously = std::mem::take(&mut state.borrow_mut().named_installed);
+    let previous_by_name: std::collections::HashMap<&str, Option<DomKey>> =
+        previously.iter().map(|(n, k)| (n.as_str(), *k)).collect();
+    let mut installed: Vec<(String, Option<DomKey>)> = Vec::new();
+    // Names that vanished (or whose element changed) come off
+    // the global — unless the page shadowed them meanwhile.
+    for (name, key) in &previously {
+        let still = group_index.contains_key(name);
+        if still {
+            continue;
+        }
+        if let Some(k) = key
+            && let Ok(current) = globals.get::<_, Value>(name.as_str())
+            && sym.as_ref().and_then(|s| wrapper_key_with_symbol(state, &current, s))
+                != Some(*k)
+        {
+            // The page assigned its own value over ours.
+            state.borrow_mut().named_shadowed.push(name.clone());
+            continue;
+        }
+        let _ = globals.remove(name.as_str());
+    }
+    for (name, keys) in &grouped {
+        if state.borrow().named_shadowed.contains(name) {
+            continue;
+        }
+        let was_installed = previous_by_name.get(name.as_str()).map(|k| (name, k));
+        if was_installed.is_none()
+            && globals.contains_key(name.as_str()).unwrap_or(false)
+        {
+            // An own (or inherited) property already answers to
+            // this name — it shadows the named property.
+            continue;
+        }
+        if let Some((_, Some(old_key))) = was_installed
+            && let Ok(current) = globals.get::<_, Value>(name.as_str())
+            && sym.as_ref().and_then(|s| wrapper_key_with_symbol(state, &current, s))
+                != Some(*old_key)
+        {
+            state.borrow_mut().named_shadowed.push(name.clone());
+            continue;
+        }
+        // Unchanged single match: the global already holds
+        // this element's wrapper — re-wrapping and re-setting
+        // every named element on every mutation made the sync
+        // the slowest thing on the page.
+        if let Some((_, Some(old_key))) = was_installed
+            && keys.len() == 1
+            && *old_key == keys[0]
+        {
+            installed.push((name.clone(), Some(keys[0])));
+            continue;
+        }
+        if keys.len() == 1 {
+            if let Ok(wrapper) = wrap_node(ctx, state, keys[0]) {
+                let _ = globals.set(name.as_str(), wrapper);
+                installed.push((name.clone(), Some(keys[0])));
+            }
+        } else {
+            let arr = rquickjs::Array::new(ctx.clone());
+            if let Ok(arr) = arr {
+                for (i, &key) in keys.iter().enumerate() {
+                    if let Ok(wrapper) = wrap_node(ctx, state, key) {
+                        let _ = arr.set(i, wrapper);
+                    }
+                }
+                let _ = globals.set(name.as_str(), arr);
+                installed.push((name.clone(), None));
+            }
+        }
+    }
+    let mut s = state.borrow_mut();
+    s.named_installed = installed;
+    s.named_revision = Some(revision);
+}
+
 /// Install the prototype objects into the registry. Requires
 /// `EventTarget.prototype` (installed by `events::install_events`).
 pub fn install_prototypes<'js>(
@@ -2341,7 +2476,20 @@ fn parse_keyframes(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<Vec<Waa
                 continue;
             }
             let v: Coerced<String> = step_obj.get(key.as_str())?;
-            decls.push((camel_to_kebab(&key), v.to_string()));
+            // Record 176: the Web Animations keyframe property
+            // names are the CSSOM names — `float` arrives as
+            // `cssFloat` and `offset` (the motion-path property)
+            // as `cssOffset`, exactly as on `CSSStyleDeclaration`.
+            // Kebab-casing them verbatim produced `css-float` /
+            // `css-offset`, which no engine property matches, so
+            // a WAAPI `float` animation sampled nothing and the
+            // computed value stayed `none` at every progress.
+            let prop = match key.as_str() {
+                "cssFloat" => "float".to_string(),
+                "cssOffset" => "offset".to_string(),
+                _ => camel_to_kebab(&key),
+            };
+            decls.push((prop, v.to_string()));
         }
         steps.push((offset.map(|o| o as f32), decls));
     }

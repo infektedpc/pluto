@@ -2692,6 +2692,12 @@ pub fn is_bfc_root(style: &ComputedStyle, is_root: bool) -> bool {
     is_root
         || style.display == DisplayKind::FlowRoot
         || style.display == DisplayKind::InlineBlock
+        // A float establishes a BFC (CSS2 §9.4.1): its own
+        // inline content must not wrap around the float
+        // itself — without this, the line plan for a link
+        // inside a float pushed the line below the float's
+        // bottom edge (record 176, hit-test-floats-001).
+        || style.float != Float::None
         || matches!(
             style.position,
             PositionKind::Absolute | PositionKind::Fixed
@@ -3418,7 +3424,16 @@ impl LayoutTree {
         if let Some(bc) = block_container(&self.taffy, bx.taffy) {
             let root = self.root?;
             let leaf_bfc = bfc_root(&self.taffy, &self.meta, root, bx.taffy);
-            for fb in boxes.iter().filter(|b| b.style.float != Float::None) {
+            for fb in boxes.iter().filter(|b| {
+                // Element boxes only, and never the leaf
+                // itself: a text leaf inside a float carries
+                // the float's style (float:left included), so
+                // it matched this filter and intruded into
+                // its own line plan, pushing its line below
+                // the float's bottom (record 176,
+                // hit-test-floats-001).
+                b.style.float != Float::None && b.dom.is_some() && b.taffy != bx.taffy
+            }) {
                 let Some(cb) = block_container(&self.taffy, fb.taffy) else {
                     continue;
                 };
@@ -5058,7 +5073,33 @@ impl LayoutTree {
     /// integer-valued ones, like `offsetWidth` already does.
     /// `None` when the element has no box (`display: none`).
     pub fn box_metrics(&self, id: DomId, dom: &Dom) -> Option<LayoutMetrics> {
-        let bx = *self.boxes_for_dom(id).first()?;
+        let Some(bx) = self.boxes_for_dom(id).first().copied() else {
+            // Record 176: a plain inline element owns no box;
+            // its metrics come from the glyph union
+            // (`geometry_for_dom`) so `offsetWidth` on a link
+            // is its text width, not 0. Borders/scroll are
+            // zero for an inline box by construction here.
+            let (x, y, width, height) = self.geometry_for_dom(id)?;
+            return Some(LayoutMetrics {
+                x,
+                y,
+                width,
+                height,
+                border_top: 0.0,
+                border_left: 0.0,
+                border_right: 0.0,
+                border_bottom: 0.0,
+                client_width: width,
+                client_height: height,
+                scroll_width: width,
+                scroll_height: height,
+                scroll_top: 0.0,
+                scroll_left: 0.0,
+                offset_top: y,
+                offset_left: x,
+                offset_parent: None,
+            });
+        };
         let font_size = bx.style.font_size;
         let border = |i: usize| {
             bx.style.border.widths[i].resolve_px(font_size, 16.0, self.viewport, 0.0)
@@ -5361,7 +5402,10 @@ impl LayoutTree {
     /// same walk `hit_test_detail` uses, minus the winner rule.
     /// `hit_test_all` (record 129) and `hit_test_detail` share
     /// it so the two can never disagree about what is hittable.
-    fn hit_candidates(&self, x: f32, y: f32) -> Vec<(DomId, bool, DomId)> {
+    /// The fourth field is whether the candidate's box is
+    /// positioned (`relative` / `absolute` / `fixed` / `sticky`)
+    /// — the winner rule needs it (record 176).
+    fn hit_candidates(&self, x: f32, y: f32) -> Vec<(DomId, bool, DomId, bool)> {
         let transforms = self.page_transforms();
         let order = self.paint_order();
         // M6 Phase 3 (Rec 1): the point arrives in page
@@ -5425,8 +5469,16 @@ impl LayoutTree {
             }
             // Resolve the candidate: a box's own dom, or — for an
             // anonymous text leaf — the glyph owner at the point.
+            // A box that carries its inline content's glyphs
+            // (the float div holding a link) resolves to the
+            // glyph's inline owner when the point is on one:
+            // the link, not the float, is the hit target
+            // (hit-test-floats-001).
             let (cand_dom, from_glyph, anchor) = match b.dom {
-                Some(dom) => (dom, false, dom),
+                Some(dom) => match self.glyph_owner_in_leaf(b, lx, ly) {
+                    Some(Some(owner)) if owner != dom => (owner, true, dom),
+                    _ => (dom, false, dom),
+                },
                 None => {
                     let Some(owner) = self.glyph_owner_in_leaf(b, lx, ly) else {
                         continue;
@@ -5437,20 +5489,36 @@ impl LayoutTree {
                     (owner.unwrap_or(parent), true, parent)
                 }
             };
-            out.push((cand_dom, from_glyph, anchor));
+            out.push((
+                cand_dom,
+                from_glyph,
+                anchor,
+                b.style.position != PositionKind::Static,
+            ));
         }
         out
     }
 
     fn hit_test_detail(&self, x: f32, y: f32) -> Option<HitDetail> {
+        // `best_positioned`: whether the current winner's box is
+        // positioned. The descendant-displacement rule below
+        // exists for positioned ancestors painting after their
+        // in-flow descendants; a STATIC ancestor visited first
+        // is genuinely on top of what follows it in the walk
+        // (a negative-z-index float child paints behind its
+        // static parent's background — record 176,
+        // hit-test-floats-003), so nothing behind it displaces
+        // it.
         let mut best: Option<HitDetail> = None;
-        for (cand_dom, from_glyph, anchor) in self.hit_candidates(x, y) {
+        let mut best_positioned = false;
+        for (cand_dom, from_glyph, anchor, positioned) in self.hit_candidates(x, y) {
             match best {
                 None => {
                     best = Some(HitDetail {
                         dom: cand_dom,
                         from_glyph,
                     });
+                    best_positioned = positioned;
                 }
                 Some(cur) if cand_dom == cur.dom => {
                     // Same node hit twice — a text leaf and its own
@@ -5466,11 +5534,26 @@ impl LayoutTree {
                         });
                     }
                 }
-                Some(cur) if anchor == cur.dom || self.is_descendant(anchor, cur.dom) => {
+                Some(cur)
+                    if (best_positioned || from_glyph)
+                        && (anchor == cur.dom
+                            || self.is_descendant(anchor, cur.dom)
+                            || self.is_descendant(cand_dom, cur.dom)) =>
+                {
+                    // A glyph candidate also displaces its
+                    // ancestor block even when that block is
+                    // static: inline content paints above the
+                    // block's background (the link inside a
+                    // float, hit-test-floats-001 — the float
+                    // box is visited first, the link's glyphs
+                    // second). A descendant BOX behind a static
+                    // ancestor (negative z-index) still does
+                    // not displace it.
                     best = Some(HitDetail {
                         dom: cand_dom,
                         from_glyph,
                     });
+                    best_positioned = positioned;
                 }
                 Some(_) => {}
             }
@@ -5484,7 +5567,7 @@ impl LayoutTree {
     /// box resolve to the same element).
     pub fn hit_test_all(&self, x: f32, y: f32) -> Vec<DomId> {
         let mut out: Vec<DomId> = Vec::new();
-        for (dom, _, _) in self.hit_candidates(x, y) {
+        for (dom, _, _, _) in self.hit_candidates(x, y) {
             if !out.contains(&dom) {
                 out.push(dom);
             }
@@ -6310,6 +6393,43 @@ impl LayoutTree {
     /// and link handling.
     pub fn boxes_for_dom(&self, id: DomId) -> Vec<&LayoutBox> {
         self.boxes.iter().filter(|b| b.dom == Some(id)).collect()
+    }
+
+    /// Border-box rect `(x, y, width, height)` for one DOM node
+    /// (record 176): the element's first box when it has one,
+    /// else — for a plain inline element like `<a>`, which owns
+    /// no box and lives only as glyphs in a text leaf — the
+    /// union of its glyphs' advances on their line(s), with
+    /// the containing leaf's vertical span. Before this,
+    /// `getBoundingClientRect()` on an inline link read the
+    /// zero rect, so `elementFromPoint(bounds.x + 1, …)` in
+    /// hit-test-floats-001 probed the page corner instead of
+    /// the link. `None` when the node has neither box nor
+    /// glyphs (`display: none`, empty inline).
+    pub fn geometry_for_dom(&self, id: DomId) -> Option<(f32, f32, f32, f32)> {
+        if let Some(b) = self.boxes_for_dom(id).first() {
+            return Some((b.x, b.y, b.width, b.height));
+        }
+        let mut rect: Option<(f32, f32, f32, f32)> = None;
+        for leaf in &self.boxes {
+            for glyph in &leaf.glyphs {
+                if glyph.dom != Some(id) {
+                    continue;
+                }
+                // Vertical span from the glyph's line, not
+                // the leaf box: the leaf can be taller than
+                // the line (its top sits above `line_top`),
+                // and a rect starting at the leaf top put
+                // `bounds.y + 1` above the glyphs entirely.
+                let (gx, gy) = (glyph.x, glyph.line_top);
+                let (gr, gb) = (glyph.x + glyph.advance, glyph.line_top + leaf.height);
+                rect = Some(match rect {
+                    None => (gx, gy, gr, gb),
+                    Some((x, y, r, b)) => (x.min(gx), y.min(gy), r.max(gr), b.max(gb)),
+                });
+            }
+        }
+        rect.map(|(x, y, r, b)| (x, y, (r - x).max(0.0), (b - y).max(0.0)))
     }
 
     /// Retained scroll offset of a scroll container, if any.
@@ -13011,6 +13131,21 @@ fn resolve_style(
     // Record 114: gradient stops / box-shadow colors deferred
     // for `currentcolor` resolve against the final `color`.
     resolve_currentcolor_deferred(&mut style);
+    // Record 176: `float` computes to `none` when the element
+    // generates no box (`display: none` / `contents`) or is
+    // absolutely positioned (CSS2 §9.7 — `position: absolute`
+    // wins over `float`). The specified `float: left` used to
+    // survive into the computed style, so `getComputedStyle`
+    // reported `left` for a boxless/abspos element and the
+    // builder's float arm could claim an abspos inline before
+    // the positioned-inline path saw it.
+    if matches!(
+        style.position,
+        PositionKind::Absolute | PositionKind::Fixed
+    ) || matches!(style.display, DisplayKind::None | DisplayKind::Contents)
+    {
+        style.float = Float::None;
+    }
     (style, flags, matched, store)
 }
 
@@ -21470,6 +21605,81 @@ mod tests {
             tree.glyph_at(glyph.x + 1.0, glyph.line_top + line_height / 2.0),
             "link text is glyphs"
         );
+    }
+
+    #[test]
+    fn record176_hit_test_link_inside_float_and_inline_geometry() {
+        // hit-test-floats-001: a link inside a float. The
+        // float box is visited before the link's glyphs in
+        // the topmost-first walk; the glyph owner must still
+        // win, and the inline link's geometry is its glyph
+        // union (it owns no box).
+        let dom = parse_html(
+            "<!doctype html><body><div style=\"width:270px\">\
+             <img width=\"260\" height=\"68\">\
+             <div style=\"float:left\"><a id=\"target\" href=\"#\">Link</a></div>\
+             <br style=\"clear:both\"></div></body>",
+        );
+        let sheet = Stylesheet::parse("");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let a = find_element(&dom, root, "a").expect("anchor exists");
+        let (x, y, w, h) = tree
+            .geometry_for_dom(a)
+            .expect("inline anchor has glyph geometry");
+        assert!(w > 0.0 && h > 0.0, "link geometry {x},{y} {w}x{h}");
+        assert_eq!(
+            tree.hit_test(x + 1.0, y + 1.0),
+            Some(a),
+            "candidates: {:?} geometry {x},{y} {w}x{h} boxes: {:?}",
+            tree.hit_candidates(x + 1.0, y + 1.0),
+            tree.boxes
+                .iter()
+                .map(|b| (b.dom, b.x, b.y, b.width, b.height, b.glyphs.iter().map(|g| (g.x, g.y, g.line_top)).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn record176_hit_test_negative_z_float_behind_static_parent() {
+        // hit-test-floats-003: a relative float child with
+        // z-index:-1 paints behind its static parent's
+        // background, so the parent is the hit target even
+        // though the child is its descendant.
+        let dom = parse_html(
+            "<!doctype html><body><div id=\"target\">\
+             <div id=\"error\" style=\"float:left;position:relative;z-index:-1;\
+             width:100px;height:100px\"></div></div></body>",
+        );
+        let sheet = Stylesheet::parse("#target { width: 100px; height: 100px; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let target = find_element(&dom, root, "div").expect("target exists");
+        assert_eq!(tree.hit_test(20.0, 20.0), Some(target));
+    }
+
+    #[test]
+    fn record176_computed_float_none_when_abspos_or_no_box() {
+        // CSS2 §9.7: float computes to none when the element
+        // is absolutely positioned or generates no box
+        // (display:none / contents).
+        let dom = parse_html(
+            "<!doctype html><head><style>div[id]{position:absolute;float:left}</style></head>\
+             <body><div id=\"a\" style=\"display:none\"></div>\
+             <div id=\"b\" style=\"display:contents\"></div>\
+             <div id=\"c\"></div></body>",
+        );
+        let sheet = Stylesheet::parse("div[id] { position: absolute; float: left; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
+        for (id, _name) in tree.node_styles.iter() {
+            let pairs = tree.node_styles[id].computed.to_pairs();
+            if let Some((_, float)) = pairs.iter().find(|(p, _)| p == "float") {
+                assert_eq!(float, "none", "float must compute to none");
+            }
+        }
     }
 
     #[test]

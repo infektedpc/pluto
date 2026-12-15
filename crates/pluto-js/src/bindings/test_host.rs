@@ -1225,6 +1225,14 @@ impl DomHost for TestHost {
         self.dom.get_element_by_id(id)
     }
 
+    fn named_elements(&self, known_revision: Option<u64>) -> (u64, Vec<(String, DomKey)>) {
+        let revision = self.dom.revision();
+        if known_revision == Some(revision) {
+            return (revision, Vec::new());
+        }
+        (revision, self.dom.named_elements())
+    }
+
     fn text_content(&self, key: DomKey) -> Option<String> {
         self.dom.get(key)?;
         let mut out = String::new();

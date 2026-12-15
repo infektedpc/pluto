@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.42** (record 174). Pluto is under active
+Current version: **0.10.43** (record 176). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -283,8 +283,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2132 tests, all passing** (12 ignored), as of
-record 175. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2138 tests** (12 ignored), as of
+record 176. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh
@@ -296,7 +296,7 @@ of skipping silently. Extra args pass through to `cargo test`
 (e.g. `scripts/run-gate.sh -p pluto-paint --lib`).
 
 WPT: `pluto-wpt` runs a checked-in subset; the current 20-file check
-stands at 18 OK / 2 timeouts, 289 of 307 subtests passing. Numbers are
+stands at 20 OK / 0 timeouts, 320 of 329 subtests passing. Numbers are
 only valid for the subset run — see `WPT-RUNNER.md`.
 
 ## Version notes (read before "upgrading" anything)
