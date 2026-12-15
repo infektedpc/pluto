@@ -11462,6 +11462,40 @@ pub(crate) fn resolve_subtree_styles(
     theme: Theme,
     cache: &mut MatchedCache,
 ) -> ResolvedStyles {
+    let (sub_styles, sub_node_styles, pseudos) = resolve_subtree_styles_only(
+        dom, ua, sheet, parallel, viewport, state, root, retained, theme, cache,
+    );
+    let mut styles: HashMap<DomId, Arc<ComputedStyle>> =
+        HashMap::with_capacity(retained.len() + sub_styles.len());
+    for (id, ns) in retained.iter() {
+        styles.insert(id, ns.computed.clone());
+    }
+    styles.extend(sub_styles);
+    let mut node_styles = retained.clone();
+    for (id, ns) in sub_node_styles.iter() {
+        node_styles.insert(id, ns.clone());
+    }
+    (styles, node_styles, pseudos)
+}
+
+/// The subtree-only half of [`resolve_subtree_styles`]: just the
+/// restyled subtree's maps, no full-document merge (record 175:
+/// the style flush resolves one small subtree per
+/// `getComputedStyle` read and merges into the retained map
+/// itself — cloning the whole map per read was quadratic).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_subtree_styles_only(
+    dom: &Dom,
+    ua: &Stylesheet,
+    sheet: &Stylesheet,
+    parallel: bool,
+    viewport: (f32, f32),
+    state: &ElementState,
+    root: DomId,
+    retained: &SparseSecondaryMap<DomId, NodeStyle>,
+    theme: Theme,
+    cache: &mut MatchedCache,
+) -> ResolvedStyles {
     // The restyle root must have a resolvable parent style: the
     // seed for level 0 comes from the retained map, but the dirty
     // LCA's parent may itself have been inserted after the last
@@ -11524,19 +11558,8 @@ pub(crate) fn resolve_subtree_styles(
         None,
     );
     let sub_ids: Vec<DomId> = sub_styles.keys().copied().collect();
-    let mut styles: HashMap<DomId, Arc<ComputedStyle>> =
-        HashMap::with_capacity(retained.len() + sub_styles.len());
-    for (id, ns) in retained.iter() {
-        styles.insert(id, ns.computed.clone());
-    }
-    styles.extend(sub_styles);
-    let mut node_styles = retained.clone();
-    for (id, ns) in sub_node_styles.iter() {
-        node_styles.insert(id, ns.clone());
-    }
     // `::before` / `::after` for the restyled subtree only (the
-    // caller merges these into the tree's retained pseudo map);
-    // the merged `styles` map above is the inheritance source.
+    // caller merges these into the tree's retained pseudo map).
     let ctx = StyleCtx {
         index: &index,
         state,
@@ -11549,8 +11572,8 @@ pub(crate) fn resolve_subtree_styles(
         cache: None,
         scope_root: None,
     };
-    let pseudos = resolve_pseudo_styles(dom, &ctx, &styles, sub_ids.into_iter());
-    (styles, node_styles, pseudos)
+    let pseudos = resolve_pseudo_styles(dom, &ctx, &sub_styles, sub_ids.into_iter());
+    (sub_styles, sub_node_styles, pseudos)
 }
 
 // ---- selector matching (right-to-left) ----

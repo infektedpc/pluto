@@ -371,7 +371,7 @@ fn scroll_into_view_axis(
 /// Whether `key` is a block-level box (record 102, `innerText`):
 /// the computed `display` when the host knows it, else a tag
 /// fallback for hosts without styles.
-fn is_block_display(host: &dyn DomHost, key: DomKey, tag: &str) -> bool {
+fn is_block_display(host: &mut dyn DomHost, key: DomKey, tag: &str) -> bool {
     if let Some(display) = host.computed_style(key, "display") {
         return matches!(
             display.as_str(),
@@ -433,7 +433,7 @@ fn is_block_display(host: &dyn DomHost, key: DomKey, tag: &str) -> bool {
 /// contents. Trailing spaces before a newline are trimmed, so
 /// each rendered line is clean; `<pre>` interior spacing
 /// survives (only whole-result blank lines collapse).
-fn inner_text_walk(host: &dyn DomHost, key: DomKey, in_pre: bool, out: &mut String) {
+fn inner_text_walk(host: &mut dyn DomHost, key: DomKey, in_pre: bool, out: &mut String) {
     let Some(node_type) = host.node_type(key) else {
         return;
     };
@@ -535,9 +535,9 @@ fn inner_text_walk(host: &dyn DomHost, key: DomKey, in_pre: bool, out: &mut Stri
 /// text of its selected option only (record 116), not every
 /// option concatenated.
 fn inner_text_of(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) -> String {
-    let host = host.borrow();
+    let mut host = host.borrow_mut();
     let mut out = String::new();
-    inner_text_walk(&**host, key, false, &mut out);
+    inner_text_walk(&mut **host, key, false, &mut out);
     let mut result = String::new();
     let mut prev_nl = true;
     for ch in out.chars() {
@@ -2484,12 +2484,11 @@ fn animation_object<'js>(
     // playhead — the getter-only accessor threw "no setter for
     // property", which broke every WPT interpolation file at setup
     // time (`animation.currentTime = 50 * 1000` is the harness's
-    // standard way to sample a midpoint). The setter moves the
-    // local bookkeeping clock (the JS-visible clock); the host
-    // engine is not told about the seek — there is no seek op yet
-    // — so sampled values stay at the pre-seek point. That gap is
-    // documented in WPT-RUNNER.md; the setter still matters here
-    // because without it the file's tests never register at all.
+    // standard way to sample a midpoint). Record 175: the seek
+    // now reaches the host engine (`WaapiOp::Seek`), so sampled
+    // values move with it — before, only the local bookkeeping
+    // clock moved and `getComputedStyle` stayed at the pre-seek
+    // point.
     let b = Rc::clone(bindings);
     let get_time = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
         let ms = b
@@ -2555,6 +2554,17 @@ fn animation_object<'js>(
         if l.duration_ms.is_finite() && target >= l.duration_ms as f64 {
             l.play_state = "finished".to_string();
             l.paused_at = None;
+        }
+        drop(state);
+        // Record 175: forward the seek to the host engine so
+        // sampled values move. Unclamped (past-the-end seeks
+        // finish the animation, holding under a forwards
+        // fill); the local clock above keeps its clamp.
+        if let Some(id) = anim_id
+            && let Ok(host) = host_of(&b)
+        {
+            host.borrow_mut()
+                .waapi_control(key, id, WaapiOp::Seek(ms as f32));
         }
         Ok(())
     };
@@ -2656,6 +2666,9 @@ fn animation_object<'js>(
                             l.paused_at = None;
                         }
                     }
+                    // Seek arrives only via the `currentTime`
+                    // setter, never through this method loop.
+                    WaapiOp::Seek(_) => {}
                 }
                 Ok(())
             },
@@ -8030,7 +8043,7 @@ pub fn install_window<'js>(
         move |ctx: Ctx<'js>, el: Value<'js>, _pseudo: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
             let key = node_arg(&ctx, &b, &el)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let pairs = host.borrow().computed_styles(key);
+            let pairs = host.borrow_mut().computed_styles(key);
             let obj = Object::new(ctx.clone())?;
             for (name, value) in &pairs {
                 obj.set(name.as_str(), value.as_str())?;
@@ -8047,7 +8060,7 @@ pub fn install_window<'js>(
                         Ok(h) => h,
                         Err(_) => return Ok(js(&ctx, "")),
                     };
-                    Ok(match host.borrow().computed_style(key, &name.to_ascii_lowercase()) {
+                    Ok(match host.borrow_mut().computed_style(key, &name.to_ascii_lowercase()) {
                         Some(v) => js(&ctx, v),
                         None => js(&ctx, ""),
                     })

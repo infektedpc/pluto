@@ -1904,14 +1904,14 @@ impl DomHost for TestHost {
     // host applies controls synchronously (no engine): pause /
     // cancel / finish update the records `get_animations` reads,
     // so binding tests can assert the round trip.
-    fn computed_style(&self, key: DomKey, property: &str) -> Option<String> {
+    fn computed_style(&mut self, key: DomKey, property: &str) -> Option<String> {
         self.computed_styles
             .get(&key)
             .and_then(|pairs| pairs.iter().find(|(p, _)| p == property))
             .map(|(_, v)| v.clone())
     }
 
-    fn computed_styles(&self, key: DomKey) -> Vec<(String, String)> {
+    fn computed_styles(&mut self, key: DomKey) -> Vec<(String, String)> {
         self.computed_styles.get(&key).cloned().unwrap_or_default()
     }
 

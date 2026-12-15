@@ -632,6 +632,12 @@ pub struct RelayoutOutcome {
 #[derive(Debug, Clone)]
 pub struct PendingTransition {
     pub id: DomId,
+    /// The actual property transitioning (record 175: under
+    /// `transition-property: all` the spec's property is
+    /// `"all"`, which is not a property the sample can report
+    /// under — each changed property gets its own pending
+    /// transition naming itself).
+    pub property: String,
     pub spec: Transition,
     pub from: AnimatedValue,
     pub to: AnimatedValue,
@@ -1257,18 +1263,54 @@ impl LayoutTree {
             };
             let Some(old) = self.node_styles.get(id) else {
                 // Record 130: an inserted element has no retained
-                // old style, so no transition or animation can
-                // start (there is no before-change value) — but
-                // its computed style IS new, and the
-                // `getComputedStyle` cache must carry it. Before
-                // this, a freshly-created element's first style
-                // resolution shipped nothing: `getComputedStyle`
-                // fell back to the raw inline declarations (so
-                // `float: initial` read back as `"initial"`, and
-                // properties only in `@keyframes` read as `""`),
-                // which is what the WPT interpolation and
-                // computed-value harnesses both hit — they create
-                // their targets fresh.
+                // old style, so no transition can start (there is
+                // no before-change value) — but its computed style
+                // IS new, and the `getComputedStyle` cache must
+                // carry it. Before this, a freshly-created
+                // element's first style resolution shipped
+                // nothing: `getComputedStyle` fell back to the raw
+                // inline declarations (so `float: initial` read
+                // back as `"initial"`, and properties only in
+                // `@keyframes` read as `""`), which is what the
+                // WPT interpolation and computed-value harnesses
+                // both hit — they create their targets fresh.
+                //
+                // Record 175: a CSS animation DOES start on
+                // insertion (unlike a transition, it needs no
+                // before-change value — `animation-name` applying
+                // to a fresh element starts it). Skipping it here
+                // meant an animation set on a freshly-created
+                // element never ran at all: the next pass saw the
+                // same spec in the old style and treated it as
+                // already running.
+                let ctx = CalcCtx {
+                    font_size: new.font_size,
+                    root_font_size: self.root_font_size,
+                    viewport: (viewport_width, viewport_height),
+                    pct_basis: None,
+                };
+                for spec in &new.animations {
+                    if spec.name == "none" {
+                        continue;
+                    }
+                    if let Some(kf) =
+                        sheet.keyframes.iter().find(|k| k.name == spec.name)
+                    {
+                        let base = ANIMATABLE_PROPERTIES
+                            .iter()
+                            .filter_map(|p| {
+                                animated_value_of_style(new, p, &ctx)
+                                    .map(|v| (p.to_string(), v))
+                            })
+                            .collect();
+                        pending_animations.push(PendingAnimation {
+                            id,
+                            spec: spec.clone(),
+                            keyframes: kf.clone(),
+                            base,
+                        });
+                    }
+                }
                 let pairs = new.to_pairs();
                 if !pairs.is_empty() {
                     changed_styles.push((id, pairs));
@@ -1317,6 +1359,7 @@ impl LayoutTree {
                     if from != to {
                         pending_transitions.push(PendingTransition {
                             id,
+                            property: prop.to_string(),
                             spec: spec.clone(),
                             from,
                             to,
@@ -1544,6 +1587,259 @@ impl LayoutTree {
             }
         }
     }
+
+    /// Style-only flush (record 175): resolve the dirty
+    /// elements' styles and report the transitions/animations
+    /// the change starts plus their computed styles, WITHOUT
+    /// laying out. `getComputedStyle` after a mutation needs
+    /// exactly this; running the full incremental relayout per
+    /// read restyled the dirty LCA's whole subtree (body, for
+    /// appended targets) and blew the 5 s script budget on the
+    /// WPT interpolation harness (168 targets, a read each).
+    /// Boxes go stale until the frame tick's relayout — the
+    /// host flags that layout pending and clears the dirty
+    /// bits this pass consumed. `None` when the style-only
+    /// pass cannot answer (no retained tree, viewport moved,
+    /// shadow DOM): the caller falls back to
+    /// [`Self::relayout_incremental`].
+    pub fn flush_styles(
+        &mut self,
+        dom: &Dom,
+        sheet: &Stylesheet,
+        viewport_width: f32,
+        viewport_height: f32,
+        state: &ElementState,
+    ) -> Option<RelayoutOutcome> {
+        if self.root.is_none()
+            || self.viewport != (viewport_width, viewport_height)
+            || dom.has_shadow_roots()
+        {
+            return None;
+        }
+        let dirty = dom.dirty_set();
+        if dirty.is_empty() {
+            return Some(RelayoutOutcome::of(
+                RelayoutKind::NothingToDo,
+                "style flush with an empty dirty set",
+            ));
+        }
+        let dirty_els = dirty_elements(dom, dirty, &[]);
+        self.invalidate_matched_cache(dom, dirty, &[], state);
+        // Restyle roots: elements whose own style may have
+        // changed (style-dirty or inserted — no retained
+        // style), not inside another root's subtree. Ancestors
+        // dirtied only by structure (an append marks the
+        // parent layout-dirty) are NOT roots: resolving the
+        // parent's whole subtree per read is the quadratic
+        // cost this pass exists to avoid. (Sibling-selector
+        // restyles from a structure change land at the tick's
+        // full relayout; a same-task read of an unaffected
+        // sibling can be stale — named limit.)
+        let candidates: Vec<DomId> = dirty_els
+            .iter()
+            .copied()
+            .filter(|id| {
+                dom.get(*id).is_some_and(|n| n.dirty.style_self)
+                    || !self.node_styles.contains_key(*id)
+            })
+            .collect();
+        let roots: Vec<DomId> = candidates
+            .iter()
+            .copied()
+            .filter(|id| {
+                let mut cur = dom.get(*id).and_then(|n| n.parent);
+                while let Some(p) = cur {
+                    if candidates.contains(&p) {
+                        return false;
+                    }
+                    cur = dom.get(p).and_then(|n| n.parent);
+                }
+                true
+            })
+            .collect();
+        // Pre-flush styles of every element under a root
+        // (transition detection diffs against these; the
+        // resolve below replaces the retained map).
+        let mut old_styles: HashMap<DomId, Arc<ComputedStyle>> = HashMap::new();
+        // Elements under a root: the only ones detection and
+        // `changed_styles` cover (the resolve returns the full
+        // merged style map — walking all of it per read was
+        // the quadratic cost).
+        let mut root_subtree_ids: Vec<DomId> = Vec::new();
+        for root in &roots {
+            let mut stack = vec![*root];
+            while let Some(id) = stack.pop() {
+                root_subtree_ids.push(id);
+                if let Some(ns) = self.node_styles.get(id) {
+                    old_styles.insert(id, Arc::clone(&ns.computed));
+                }
+                if let Some(node) = dom.get(id) {
+                    stack.extend(node.children.iter().copied());
+                }
+            }
+        }
+        let ua = Stylesheet::ua_with_scripting(state.scripting_enabled);
+        let mut styles: HashMap<DomId, Arc<ComputedStyle>> = HashMap::new();
+        for root in roots {
+            let (sub_styles, sub_node_styles, pseudos) =
+                resolve_subtree_styles_only(
+                    dom,
+                    &ua,
+                    sheet,
+                    false,
+                    (viewport_width, viewport_height),
+                    state,
+                    root,
+                    &self.node_styles,
+                    self.theme,
+                    &mut self.matched_cache,
+                );
+            styles.extend(sub_styles);
+            for (id, ns) in sub_node_styles.iter() {
+                self.node_styles.insert(id, ns.clone());
+            }
+            self.pseudo_styles.extend(pseudos);
+        }
+        // In-flight samples ride over the resolved styles, as
+        // in the incremental pass.
+        for (id, pairs) in &self.animation_overrides {
+            if let Some(old) = styles.get(id) {
+                let mut new_style = (**old).clone();
+                for (prop, val) in pairs {
+                    apply_animated_value(&mut new_style, prop, val);
+                }
+                styles.insert(*id, Arc::new(new_style));
+            }
+        }
+        // Pending starts, mirroring the incremental pass's
+        // detection: an inserted element (no old style) starts
+        // CSS animations but no transitions; a restyled element
+        // starts the transitions its new spec covers (discrete
+        // properties only with `allow-discrete`) and any CSS
+        // animation whose spec is new.
+        let mut pending_transitions: Vec<PendingTransition> = Vec::new();
+        let mut pending_animations: Vec<PendingAnimation> = Vec::new();
+        let resolved_ids: Vec<DomId> = root_subtree_ids
+            .into_iter()
+            .filter(|id| styles.contains_key(id))
+            .collect();
+        for &id in &resolved_ids {
+            let Some(new) = styles.get(&id) else {
+                continue;
+            };
+            let ctx = CalcCtx {
+                font_size: new.font_size,
+                root_font_size: self.root_font_size,
+                viewport: (viewport_width, viewport_height),
+                pct_basis: self
+                    .boxes
+                    .iter()
+                    .find(|b| b.dom == Some(id))
+                    .map(|b| b.width),
+            };
+            let Some(old) = old_styles.get(&id) else {
+                for spec in &new.animations {
+                    if spec.name == "none" {
+                        continue;
+                    }
+                    if let Some(kf) =
+                        sheet.keyframes.iter().find(|k| k.name == spec.name)
+                    {
+                        let base = ANIMATABLE_PROPERTIES
+                            .iter()
+                            .filter_map(|p| {
+                                animated_value_of_style(new, p, &ctx)
+                                    .map(|v| (p.to_string(), v))
+                            })
+                            .collect();
+                        pending_animations.push(PendingAnimation {
+                            id,
+                            spec: spec.clone(),
+                            keyframes: kf.clone(),
+                            base,
+                        });
+                    }
+                }
+                continue;
+            };
+            for spec in &new.transitions {
+                if spec.duration <= 0.0 {
+                    continue;
+                }
+                let props: Vec<&str> = if spec.property == "all" {
+                    ANIMATABLE_PROPERTIES.to_vec()
+                } else {
+                    vec![spec.property.as_str()]
+                };
+                for prop in props {
+                    if is_discrete_property(prop)
+                        && spec.behavior != TransitionBehavior::AllowDiscrete
+                    {
+                        continue;
+                    }
+                    let (Some(from), Some(to)) = (
+                        animated_value_of_style(old, prop, &ctx),
+                        animated_value_of_style(new, prop, &ctx),
+                    ) else {
+                        continue;
+                    };
+                    if from != to {
+                        pending_transitions.push(PendingTransition {
+                            id,
+                            property: prop.to_string(),
+                            spec: spec.clone(),
+                            from,
+                            to,
+                        });
+                    }
+                }
+            }
+            for spec in &new.animations {
+                if spec.name == "none" {
+                    continue;
+                }
+                let already = old
+                    .animations
+                    .iter()
+                    .any(|o| o.name == spec.name && o == spec);
+                if already {
+                    continue;
+                }
+                if let Some(kf) = sheet.keyframes.iter().find(|k| k.name == spec.name) {
+                    let base = ANIMATABLE_PROPERTIES
+                        .iter()
+                        .filter_map(|p| {
+                            animated_value_of_style(new, p, &ctx)
+                                .map(|v| (p.to_string(), v))
+                        })
+                        .collect();
+                    pending_animations.push(PendingAnimation {
+                        id,
+                        spec: spec.clone(),
+                        keyframes: kf.clone(),
+                        base,
+                    });
+                }
+            }
+        }
+        let mut outcome = RelayoutOutcome::of(
+            RelayoutKind::PaintOnly,
+            "style flush (record 175)",
+        );
+        outcome.pending_transitions = pending_transitions;
+        outcome.pending_animations = pending_animations;
+        outcome.changed_styles = resolved_ids
+            .iter()
+            .filter_map(|id| {
+                styles
+                    .get(id)
+                    .map(|new| (*id, new.to_pairs()))
+                    .filter(|(_, pairs)| !pairs.is_empty())
+            })
+            .collect();
+        Some(outcome)
+    }
+
 
     /// The position-only fast path (Stage 8 Rec 6 §d.3): translate
     /// the subtree rooted at `id` by `(dx, dy)` without running

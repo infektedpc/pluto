@@ -2584,6 +2584,7 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "transition-duration",
     "transition-timing-function",
     "transition-delay",
+    "transition-behavior",
     "animation",
     "animation-name",
     "animation-duration",
@@ -3054,15 +3055,28 @@ impl Stylesheet {
     /// scripting is enabled). Everything else — including
     /// `script` staying hidden — is unchanged.
     pub fn ua_with_scripting(scripting_enabled: bool) -> Stylesheet {
+        // Record 175: parsed once, cloned after — the style
+        // flush resolves per `getComputedStyle` read, and
+        // re-parsing the UA sheet each time was a measurable
+        // slice of the script budget on the WPT harness.
+        static CACHE: std::sync::OnceLock<(Stylesheet, Stylesheet)> =
+            std::sync::OnceLock::new();
+        let (scripting, no_scripting) = CACHE.get_or_init(|| {
+            let css = UA_CSS.replace(
+                "head, title, style, script, meta, link, base, noscript { display: none; }",
+                "head, title, style, script, meta, link, base { display: none; }",
+            );
+            debug_assert_ne!(css, UA_CSS, "UA hidden-elements rule drifted from ua_with_scripting");
+            (
+                Self::parse_with_origin(UA_CSS, Origin::Ua),
+                Self::parse_with_origin(&css, Origin::Ua),
+            )
+        });
         if scripting_enabled {
-            return Self::parse_with_origin(UA_CSS, Origin::Ua);
+            scripting.clone()
+        } else {
+            no_scripting.clone()
         }
-        let css = UA_CSS.replace(
-            "head, title, style, script, meta, link, base, noscript { display: none; }",
-            "head, title, style, script, meta, link, base { display: none; }",
-        );
-        debug_assert_ne!(css, UA_CSS, "UA hidden-elements rule drifted from ua_with_scripting");
-        Self::parse_with_origin(&css, Origin::Ua)
     }
 
     fn parse_with_origin(css: &str, origin: Origin) -> Self {
@@ -6677,17 +6691,19 @@ pub fn parse_value(raw: &str) -> Value {
     {
         return Value::Percentage(v);
     }
-    // Time: `ms` before `s` ("300ms" ends in "s" too). A negative
-    // duration is not a valid duration — it falls through to `Raw`.
+    // Time: `ms` before `s` ("300ms" ends in "s" too). Negative
+    // times are legal delays (record 175: `transition-delay:
+    // -30s` starts the transition partway through — the WPT
+    // interpolation harness parks progress with exactly that,
+    // and rejecting it silently zeroed every delay). Duration
+    // consumers clamp to 0 where a negative duration is invalid.
     if let Some(num) = lower.strip_suffix("ms")
         && let Ok(v) = num.trim().parse::<f32>()
-        && v >= 0.0
     {
         return Value::Time(v / 1000.0);
     }
     if let Some(num) = lower.strip_suffix('s')
         && let Ok(v) = num.trim().parse::<f32>()
-        && v >= 0.0
     {
         return Value::Time(v);
     }
@@ -9646,8 +9662,11 @@ mod tests {
         assert_eq!(parse_value("300ms"), Value::Time(0.3));
         assert_eq!(parse_value("0s"), Value::Time(0.0));
         assert_eq!(parse_value("2s"), Value::Time(2.0));
-        // A negative duration is not valid: it stays Raw.
-        assert_eq!(parse_value("-0.3s"), Value::Raw("-0.3s".to_string()));
+        // Record 175: negative times parse (legal delays —
+        // `transition-delay: -30s` starts partway through);
+        // duration consumers clamp.
+        assert_eq!(parse_value("-0.3s"), Value::Time(-0.3));
+        assert_eq!(parse_value("-50s"), Value::Time(-50.0));
         assert_eq!(parse_value("45deg"), Value::Angle(45.0));
         assert_eq!(parse_value("0.5turn"), Value::Angle(180.0));
         assert!((match parse_value("1rad") {

@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use pluto_css::{Selector, SimpleSelector, Stylesheet};
+use pluto_css::{CalcCtx, Easing, Selector, SimpleSelector, Stylesheet, Transition, parse_value};
 use pluto_html::observers::{MutationObserverOptions, ObserverMutationRecord};
 use pluto_html::{
     Dom, NodeId, NodeKind, Parser, QueuedScript, ScriptPaused, SeedKey, parse_fragment,
@@ -45,7 +45,10 @@ use pluto_js::{
     BoxMetrics, DomHost, DomHostError, DomKey, FetchBackend, FetchCompletion, FetchError,
     FetchRequest, FetchResponse, Geometry, JsError, RealmConfig, ResponseType, TabJs,
 };
-use pluto_layout::{ElementState, selector_matches};
+use pluto_layout::animation::{
+    AnimTiming, AnimatedValue, AnimationDirection, AnimationEngine, FillMode, IterationCount,
+};
+use pluto_layout::{ElementState, RelayoutOutcome, selector_matches};
 use pluto_paint::perf;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -132,9 +135,13 @@ pub struct BrowserDomHost {
     viewport: (f32, f32),
     /// Dynamic pseudo-class state, for forced-flush rebuilds.
     element_state: ElementState,
-    /// Merged author stylesheet of the current document (empty
-    /// during a parse; set from the finished `Document`).
-    sheet: Stylesheet,
+    /// The finished document as a template (record 175):
+    /// `current_document` re-syncs it from the live `Dom` and
+    /// refreshes its style sources, so a `<style>` JS inserted
+    /// or edited after the parse reaches the merged sheet.
+    /// `None` during a parse (the refresh then merges inline
+    /// sources only) and dropped at navigation start.
+    document_template: Option<Document>,
     /// Document base URL (final URL after redirects).
     base_url: String,
     /// Forced synchronous layout flushes so far (debug counter —
@@ -219,16 +226,49 @@ pub struct BrowserDomHost {
     /// `getAnimations` can report their `playState`. Cleared on
     /// navigation.
     waapi_finished: std::collections::HashSet<(DomKey, u64)>,
-    /// WAAPI animations queued by JS (`Element.animate`): the tab
-    /// thread drains these each tick and starts them in the
-    /// animation engine. `(element, host anim id, spec)`.
-    pending_animate: Vec<(DomKey, u64, AnimateSpec)>,
-    /// WAAPI play-state controls queued by JS (`pause` / `play` /
-    /// `cancel` / `finish` on an `Animation`): drained per tick.
-    pending_waapi_control: Vec<(DomKey, u64, WaapiOp)>,
-    /// CSS-animation play-state controls queued by JS (same ops,
-    /// by animation name): drained per tick.
-    pending_css_control: Vec<(DomKey, String, WaapiOp)>,
+    /// The CSS transition / keyframe / WAAPI engine (record
+    /// 175: moved here from the tab state so a
+    /// `getComputedStyle` read can flush pending style
+    /// changes, start the transitions/animations they imply,
+    /// and sample the engine synchronously — the tab tick
+    /// still samples it every frame through
+    /// [`BrowserDomHost::advance_animations_tick`]).
+    animation_engine: AnimationEngine,
+    /// Currently sampled animated values per element, keyed by
+    /// property: the transition `from` source, and the values
+    /// the actor applies as overrides on the next layout.
+    current_animated:
+        std::collections::HashMap<DomKey, std::collections::HashMap<String, AnimatedValue>>,
+    /// `transitionend` / `animationend` events sampled outside
+    /// the tick (a `getComputedStyle` flush): the tab thread
+    /// drains and dispatches them each tick.
+    pending_animation_events: Vec<(DomKey, &'static str)>,
+    /// The last transition started per (element, property)
+    /// (record 175): the style flush and the frame tick both
+    /// report the same style change (the flush does not clear
+    /// the dirty bits), so an identical start while the
+    /// transition is still running is a duplicate, not a
+    /// restart.
+    last_transition_start: std::collections::HashMap<
+        (DomKey, String),
+        (Transition, AnimatedValue, AnimatedValue),
+    >,
+    /// The last CSS animation started per (element, name),
+    /// same dedupe as `last_transition_start`.
+    last_css_animation_start:
+        std::collections::HashMap<(DomKey, String), pluto_css::Animation>,
+    /// The `Dom` revision the last style flush consumed
+    /// (record 175): a read at the same revision only
+    /// re-samples the engine, it does not re-flush layout.
+    last_flush_revision: Option<u64>,
+    /// A style flush consumed dirty bits without laying out
+    /// (record 175): the tick's next relayout must rebuild in
+    /// full, since the incremental dirty set no longer names
+    /// what changed.
+    layout_pending_after_flush: bool,
+    /// The actor holds a sheet from an earlier flush of this
+    /// document (record 175 sheet-on-change sending).
+    flush_sheet_sent: bool,
     /// `window.open` requests queued by JS (record 107): the tab
     /// thread drains these and forwards them to the shell as
     /// `RendererToBrowser::WindowOpen`.
@@ -368,7 +408,7 @@ impl BrowserDomHost {
             layout_tx,
             viewport,
             element_state,
-            sheet: Stylesheet::default(),
+            document_template: None,
             base_url: base_url.to_string(),
             forced_flushes: 0,
             errors,
@@ -389,9 +429,14 @@ impl BrowserDomHost {
             cookie_jar: None,
             computed_styles: std::collections::HashMap::new(),
             waapi_finished: std::collections::HashSet::new(),
-            pending_animate: Vec::new(),
-            pending_waapi_control: Vec::new(),
-            pending_css_control: Vec::new(),
+            animation_engine: AnimationEngine::new(),
+            current_animated: std::collections::HashMap::new(),
+            pending_animation_events: Vec::new(),
+            last_transition_start: std::collections::HashMap::new(),
+            last_css_animation_start: std::collections::HashMap::new(),
+            last_flush_revision: None,
+            layout_pending_after_flush: false,
+            flush_sheet_sent: false,
             pending_window_opens: Vec::new(),
             pending_window_closes: Vec::new(),
             pending_window_name: None,
@@ -464,11 +509,29 @@ impl BrowserDomHost {
         self.element_state = state;
     }
 
-    /// Take the finished document's stylesheet / base URL (the
-    /// sheet is only known once the parse has merged it).
+    /// Take the finished document as the re-sync template
+    /// (the sheet is only known once the parse has merged it;
+    /// a late stylesheet landing re-sets it with the updated
+    /// cache). The next style read flushes afresh — the sheet
+    /// changed under the same `Dom` revision.
     pub fn set_document(&mut self, document: &Document) {
-        self.sheet = document.sheet().clone();
+        self.document_template = Some(document.clone());
         self.base_url = document.base_url().to_string();
+        self.last_flush_revision = None;
+        self.flush_sheet_sent = false;
+    }
+
+    /// A new navigation starts (record 175): point the base
+    /// URL at the requested URL and drop the previous
+    /// document's template, so a mid-parse style flush merges
+    /// the new document's inline sources, never the old
+    /// page's sheet. Same-document navigations keep using
+    /// [`Self::set_base_url`] (the template stays valid).
+    pub fn begin_navigation(&mut self, url: &str) {
+        self.base_url = url.to_string();
+        self.document_template = None;
+        self.last_flush_revision = None;
+        self.flush_sheet_sent = false;
     }
 
     /// Point the base URL at a navigation's requested URL (the
@@ -800,6 +863,13 @@ impl BrowserDomHost {
     /// samples here; same-name properties replace, others keep
     /// their last value.
     pub fn set_computed_styles(&mut self, id: DomKey, pairs: Vec<(String, String)>) {
+        // Record 175: a full `to_pairs` readout replaces the
+        // entry outright — the linear merge below is quadratic
+        // in the pair count and ran per style flush.
+        if pairs.len() >= 50 {
+            self.computed_styles.insert(id, pairs);
+            return;
+        }
         let entry = self.computed_styles.entry(id).or_default();
         for (prop, value) in pairs {
             if let Some((_, old)) = entry.iter_mut().find(|(p, _)| *p == prop) {
@@ -808,6 +878,25 @@ impl BrowserDomHost {
                 entry.push((prop, value));
             }
         }
+    }
+
+    /// Restore an element's underlying values after a cancel
+    /// (record 175): the sampled cache snaps back at once,
+    /// without waiting for a layout pass.
+    fn restore_animation_base(
+        &mut self,
+        id: DomKey,
+        base: std::collections::HashMap<String, AnimatedValue>,
+    ) {
+        let vals: Vec<(String, AnimatedValue)> = base.into_iter().collect();
+        let entry = self.current_animated.entry(id).or_default();
+        for (prop, val) in &vals {
+            entry.insert(prop.clone(), val.clone());
+        }
+        let pairs: Vec<(String, String)> =
+            vals.iter().map(|(p, v)| (p.clone(), v.to_css())).collect();
+        self.set_computed_styles(id, pairs);
+        self.render_requested.set(true);
     }
 
     /// Drop the whole computed-style cache + WAAPI finish records
@@ -896,20 +985,269 @@ impl BrowserDomHost {
         std::mem::take(&mut self.pending_tracks)
     }
 
-    /// Take the pending WAAPI animation starts, if any (M6 Phase
-    /// 3, Rec 11): `(element, host anim id, spec)`.
-    pub fn take_pending_animate(&mut self) -> Vec<(DomKey, u64, AnimateSpec)> {
-        std::mem::take(&mut self.pending_animate)
+    /// The in-flight sampled values as layout overrides
+    /// (record 175: the tab thread feeds these to the layout
+    /// actor on every layout job, as it did from its own
+    /// `current_animated` before the engine moved here).
+    pub fn animation_overrides(
+        &self,
+    ) -> Vec<(DomKey, Vec<(String, AnimatedValue)>)> {
+        self.current_animated
+            .iter()
+            .map(|(id, vals)| {
+                (
+                    *id,
+                    vals.iter()
+                        .map(|(p, v)| (p.clone(), v.clone()))
+                        .collect(),
+                )
+            })
+            .collect()
     }
 
-    /// Take the pending WAAPI play-state controls, if any.
-    pub fn take_pending_waapi_control(&mut self) -> Vec<(DomKey, u64, WaapiOp)> {
-        std::mem::take(&mut self.pending_waapi_control)
+    /// Refresh the engine's resolution context (viewport
+    /// resize / zoom — the tab thread calls this where it
+    /// used to call `animation_engine.set_ctx`).
+    pub fn set_animation_viewport(&mut self, viewport: (f32, f32)) {
+        self.animation_engine.set_ctx(CalcCtx {
+            font_size: 16.0,
+            root_font_size: 16.0,
+            viewport,
+            pct_basis: None,
+        });
     }
 
-    /// Take the pending CSS-animation play-state controls, if any.
-    pub fn take_pending_css_control(&mut self) -> Vec<(DomKey, String, WaapiOp)> {
-        std::mem::take(&mut self.pending_css_control)
+    /// Fold one layout outcome into the animation state
+    /// (record 175: formerly the tab thread's
+    /// `process_animation_outcome`): merge `changed_styles`
+    /// into the computed-style cache, start the pending
+    /// transitions (from the currently sampled value when one
+    /// is already running on that property) and keyframe
+    /// animations. An identical start the style flush already
+    /// reported is deduped while it is still running — the
+    /// flush does not clear the dirty bits, so the frame tick
+    /// reports the same change a second time.
+    pub fn process_style_outcome(
+        &mut self,
+        outcome: &RelayoutOutcome,
+        now: std::time::Instant,
+    ) {
+        for (id, pairs) in &outcome.changed_styles {
+            self.set_computed_styles(*id, pairs.clone());
+        }
+        for pt in &outcome.pending_transitions {
+            let key = (pt.id, pt.property.clone());
+            let fingerprint = (pt.spec.clone(), pt.from.clone(), pt.to.clone());
+            if self
+                .animation_engine
+                .has_transition(pt.id, &pt.property)
+                && self.last_transition_start.get(&key) == Some(&fingerprint)
+            {
+                continue;
+            }
+            self.last_transition_start.insert(key, fingerprint);
+            let from = self
+                .current_animated
+                .get(&pt.id)
+                .and_then(|m| m.get(&pt.property))
+                .cloned()
+                .unwrap_or_else(|| pt.from.clone());
+            let mut spec = pt.spec.clone();
+            spec.property = pt.property.clone();
+            self.animation_engine.start_transition(
+                pt.id,
+                spec,
+                from,
+                pt.to.clone(),
+                now,
+            );
+        }
+        let ctx = CalcCtx {
+            font_size: 16.0,
+            root_font_size: 16.0,
+            viewport: self.viewport,
+            pct_basis: None,
+        };
+        for pa in &outcome.pending_animations {
+            let key = (pa.id, pa.spec.name.clone());
+            if self.animation_engine.has_css_animation(pa.id, &pa.spec.name)
+                && self.last_css_animation_start.get(&key) == Some(&pa.spec)
+            {
+                continue;
+            }
+            self.last_css_animation_start
+                .insert(key, pa.spec.clone());
+            let base: std::collections::HashMap<String, AnimatedValue> =
+                pa.base.iter().cloned().collect();
+            self.animation_engine.start_animation(
+                pa.id,
+                pa.spec.clone(),
+                &pa.keyframes,
+                base,
+                &ctx,
+                now,
+            );
+            self.note_css_animation_started(pa.id, pa.spec.name.clone());
+        }
+    }
+
+    /// Sample the engine at `now` (record 175): changed values
+    /// merge into `current_animated` + the computed-style
+    /// cache and mark the frame dirty; finished events queue
+    /// for the tab thread to dispatch (a flush runs inside a
+    /// JS call — dispatching from here would re-enter the
+    /// realm).
+    fn sample_animations(&mut self, now: std::time::Instant) {
+        self.sample_animations_for(now, None);
+    }
+
+    fn sample_animations_for(
+        &mut self,
+        now: std::time::Instant,
+        only: Option<DomKey>,
+    ) {
+        if self.animation_engine.is_empty() {
+            return;
+        }
+        let outcome = match only {
+            Some(id) => self.animation_engine.advance_element(id, now),
+            None => self.animation_engine.advance(now),
+        };
+        // Record 175: a running discrete transition reports the
+        // same value every sample until its flip; only a value
+        // that actually moved needs a frame. (Without this, 168
+        // parked WPT transitions spun the tick layout for the
+        // whole per-test timeout and starved completion.)
+        let mut moved = false;
+        for (id, vals) in &outcome.changed {
+            let entry = self.current_animated.entry(*id).or_default();
+            // Always rewrite the cache pairs: a layout outcome
+            // may have overwritten them with underlying values
+            // since the last sample (the tick's changed_styles
+            // merge), even when the sampled value itself did
+            // not move.
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            for (prop, val) in vals {
+                if entry.get(prop) != Some(val) {
+                    moved = true;
+                }
+                pairs.push((prop.clone(), val.to_css()));
+                entry.insert(prop.clone(), val.clone());
+            }
+            if !pairs.is_empty() {
+                self.set_computed_styles(*id, pairs);
+            }
+        }
+        for (id, wid) in &outcome.waapi_finished {
+            self.mark_waapi_finished(*id, *wid);
+        }
+        for (id, ev) in &outcome.finished_events {
+            if *ev == "animationend" {
+                let names = self.animation_engine.running_css_animations(*id);
+                self.set_css_animations(*id, names);
+            }
+            self.pending_animation_events.push((*id, ev));
+        }
+        if moved {
+            self.render_requested.set(true);
+        }
+    }
+
+    /// The frame tick's animation advance (record 175):
+    /// pause while hidden (the clock freezes; no jump on
+    /// return), otherwise resume + sample. Returns the
+    /// finished events for the tab thread to dispatch.
+    pub fn advance_animations_tick(
+        &mut self,
+        now: std::time::Instant,
+        visible: bool,
+    ) -> Vec<(DomKey, &'static str)> {
+        if self.animation_engine.is_empty() {
+            return std::mem::take(&mut self.pending_animation_events);
+        }
+        if !visible {
+            self.animation_engine.pause(now);
+            return std::mem::take(&mut self.pending_animation_events);
+        }
+        self.animation_engine.resume(now);
+        self.sample_animations(now);
+        std::mem::take(&mut self.pending_animation_events)
+    }
+
+    /// Flush pending style changes synchronously (record
+    /// 175): if the `Dom` moved since the last flush, run an
+    /// incremental relayout on the layout actor, start the
+    /// transitions/animations the change implies, then sample
+    /// the engine at `now`. This is what makes a same-task
+    /// mutation + `getComputedStyle` read the animated value
+    /// (the WPT interpolation harness's whole shape) instead
+    /// of the stale cache. The dirty bits stay set — the
+    /// frame tick still re-lays out and submits a display
+    /// list; the duplicate start report is deduped in
+    /// [`Self::process_style_outcome`].
+    fn flush_styles(&mut self, sample_id: Option<DomKey>) {
+        let now = std::time::Instant::now();
+        let revision = self.dom.lock().unwrap().revision();
+        if self.last_flush_revision != Some(revision) {
+            // Not counted in `forced_flushes`: that counter is
+            // the geometry-flush (layout thrash) metric, and a
+            // style-only flush is not a layout.
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let sheet = self.flush_sheet().map(Box::new);
+            // Overrides only for the elements this flush can
+            // restyle (dirty + the read target): cloning every
+            // animated element's values per read was quadratic
+            // on the WPT harness.
+            let overrides: Vec<(DomKey, Vec<(String, AnimatedValue)>)> = {
+                let dom = self.dom.lock().unwrap();
+                let dirty = dom.dirty_set();
+                self.current_animated
+                    .iter()
+                    .filter(|(id, _)| {
+                        Some(**id) == sample_id
+                            || dirty.style.contains(id)
+                            || dirty.layout.contains(id)
+                    })
+                    .map(|(id, vals)| {
+                        (
+                            *id,
+                            vals.iter()
+                                .map(|(p, v)| (p.clone(), v.clone()))
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            };
+            let sent = self
+                .layout_tx
+                .send(LayoutJob::FlushStyles {
+                    dom: Arc::clone(&self.dom),
+                    sheet,
+                    viewport: self.viewport,
+                    state: self.element_state.clone(),
+                    animation_overrides: overrides,
+                    reply: reply_tx,
+                })
+                .is_ok();
+            if sent
+                && let Ok(outcome) = reply_rx.recv_timeout(GEOMETRY_TIMEOUT)
+            {
+                self.process_style_outcome(&outcome, now);
+                // The flush consumed the dirty bits (the actor's
+                // retained tree is current): clear them on the
+                // live `Dom`, or every later flush re-dirties
+                // everything mutated since the last frame tick
+                // (the WPT harness reads after each of 168
+                // targets — quadratic, and it timed the file
+                // out). `render_requested` keeps the tick
+                // submitting the updated tree.
+                self.dom.lock().unwrap().clear_dirty();
+                self.layout_pending_after_flush = true;
+                self.render_requested.set(true);
+            }
+            self.last_flush_revision = Some(revision);
+        }
+        self.sample_animations_for(now, sample_id);
     }
 
     /// Record that the tab thread started a WAAPI animation (so
@@ -1066,9 +1404,53 @@ impl BrowserDomHost {
     }
 
     /// Build the `Document` the layout actor should lay out right
-    /// now: the live `Dom` plus the current sheet / base URL.
-    pub fn current_document(&self) -> Document {
-        Document::from_parts(self.dom_snapshot(), self.sheet.clone(), &self.base_url)
+    /// now: the finished document re-synced from the live `Dom`
+    /// (or, mid-parse, a from-parts document), with its style
+    /// sources refreshed from the live DOM (record 175 — a
+    /// JS-inserted or JS-edited `<style>` reaches the merged
+    /// sheet; external sheets re-merge from the fetched-text
+    /// cache the template carries).
+    /// The author sheet for a style flush (record 175):
+    /// refresh the template's sources from the live `Dom`
+    /// (dynamic `<style>` rules/keyframes) and clone the
+    /// merged sheet — no whole-document snapshot clone.
+    fn flush_sheet(&mut self) -> Option<Stylesheet> {
+        if self.document_template.is_none() {
+            self.document_template = Some(Document::from_parts(
+                pluto_html::Dom::new(),
+                Stylesheet::default(),
+                &self.base_url,
+            ));
+        }
+        let origin = Origin::from_url(&self.base_url);
+        let csp = self.csp.lock().unwrap();
+        let dom = self.dom.lock().unwrap();
+        let template = self.document_template.as_mut().unwrap();
+        let changed =
+            template.refresh_style_sources_from(&dom, Some((&csp, &origin)));
+        // The actor keeps the last sheet it was sent; only a
+        // changed sheet crosses (cloning the merged sheet per
+        // read was a measurable slice of the flush cost).
+        if changed || !self.flush_sheet_sent {
+            self.flush_sheet_sent = true;
+            Some(template.sheet().clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn current_document(&mut self) -> Document {
+        let snapshot = self.dom_snapshot();
+        let mut document = match &self.document_template {
+            Some(template) => template.with_dom(snapshot),
+            None => {
+                Document::from_parts(snapshot, Stylesheet::default(), &self.base_url)
+            }
+        };
+        let origin = Origin::from_url(&self.base_url);
+        let csp = self.csp.lock().unwrap();
+        document.refresh_style_sources(Some((&csp, &origin)));
+        document
     }
 
     /// True while any node carries dirty bits (the tab thread's
@@ -1093,10 +1475,11 @@ impl BrowserDomHost {
         }
         let doc_id = self.document_node()?;
         let (flush_tx, flush_rx) = mpsc::channel();
+        let document = Box::new(self.current_document());
         if self
             .layout_tx
             .send(LayoutJob::FlushGeometry {
-                document: Box::new(self.current_document()),
+                document,
                 viewport: self.viewport,
                 state: self.element_state.clone(),
                 id: doc_id,
@@ -1114,6 +1497,13 @@ impl BrowserDomHost {
     /// re-layout has consumed them).
     pub fn clear_dirty(&mut self) {
         self.dom.lock().unwrap().clear_dirty();
+    }
+
+    /// Take the style-flush layout-pending flag (record 175):
+    /// true when a flush consumed dirty bits style-only, so
+    /// the tick relayout must rebuild in full.
+    pub fn take_layout_pending_after_flush(&mut self) -> bool {
+        std::mem::take(&mut self.layout_pending_after_flush)
     }
 
     /// Mark nodes dirty on the live `Dom` (Stage 8 Rec 9): a
@@ -2265,10 +2655,11 @@ impl DomHost for BrowserDomHost {
             }
             let doc_id = self.document_node()?;
             let (flush_tx, flush_rx) = mpsc::channel();
+            let document = Box::new(self.current_document());
             if self
                 .layout_tx
                 .send(LayoutJob::FlushGeometry {
-                    document: Box::new(self.current_document()),
+                    document,
                     viewport: self.viewport,
                     state: self.element_state.clone(),
                     id: doc_id,
@@ -2666,9 +3057,11 @@ impl DomHost for BrowserDomHost {
         });
     }
 
-    // M6 Phase 3 (Rec 11): computed style + WAAPI. The tab thread
-    // owns the engine; this host is the queue + the read cache.
-    fn computed_style(&self, key: DomKey, property: &str) -> Option<String> {
+    // M6 Phase 3 (Rec 11) + record 175: computed style + WAAPI.
+    // The host owns the engine; a read flushes pending style
+    // changes and samples it synchronously first.
+    fn computed_style(&mut self, key: DomKey, property: &str) -> Option<String> {
+        self.flush_styles(Some(key));
         if let Some(v) = self
             .computed_styles
             .get(&key)
@@ -2688,7 +3081,8 @@ impl DomHost for BrowserDomHost {
             .map(|(_, v)| v)
     }
 
-    fn computed_styles(&self, key: DomKey) -> Vec<(String, String)> {
+    fn computed_styles(&mut self, key: DomKey) -> Vec<(String, String)> {
+        self.flush_styles(Some(key));
         let mut out = self.computed_styles.get(&key).cloned().unwrap_or_default();
         for (p, v) in self.inline_style_declarations(key) {
             if !out.iter().any(|(op, _)| op == &p) {
@@ -2699,9 +3093,90 @@ impl DomHost for BrowserDomHost {
     }
 
     fn request_animate(&mut self, key: DomKey, spec: AnimateSpec) -> Option<u64> {
+        // Record 175: start immediately in the host engine
+        // (formerly queued for the tab tick — a same-task
+        // `animate()` + `getComputedStyle` read nothing). The
+        // style flush first populates the computed cache the
+        // base values resolve from.
+        self.flush_styles(Some(key));
         let id = self.next_waapi_id;
         self.next_waapi_id += 1;
-        self.pending_animate.push((key, id, spec));
+        let now = std::time::Instant::now();
+        let ctx = CalcCtx {
+            font_size: 16.0,
+            root_font_size: 16.0,
+            viewport: self.viewport,
+            pct_basis: None,
+        };
+        // Keyframe declaration text → sampled values (lengths
+        // resolve to px here; unresolvable declarations — e.g.
+        // `display` — drop out of their step).
+        let mut steps: Vec<(f32, Vec<(String, AnimatedValue)>)> = Vec::new();
+        for (offset, decls) in &spec.steps {
+            let mut vals = Vec::new();
+            for (prop, text) in decls {
+                let value = parse_value(text);
+                if let Some(v) = AnimatedValue::from_value(&value, &ctx) {
+                    vals.push((prop.clone(), v));
+                }
+            }
+            if !vals.is_empty() {
+                steps.push((*offset, vals));
+            }
+        }
+        if steps.is_empty() {
+            // Nothing animatable: report it finished at once
+            // rather than leaving a "running" object that never
+            // samples.
+            self.mark_waapi_finished(key, id);
+            return Some(id);
+        }
+        let timing = AnimTiming {
+            duration: spec.duration_ms.max(0.0) / 1000.0,
+            // Record 175: a negative delay is legal WAAPI (the
+            // animation starts partway through); the old drain
+            // clamped it to 0.
+            delay: spec.delay_ms / 1000.0,
+            timing: Easing::parse(&spec.easing).unwrap_or(Easing::Linear),
+            iteration_count: match spec.iterations {
+                None => IterationCount::Infinite,
+                Some(n) => IterationCount::Finite(n.max(0.0)),
+            },
+            direction: match spec.direction.as_str() {
+                "reverse" => AnimationDirection::Reverse,
+                "alternate" => AnimationDirection::Alternate,
+                "alternate-reverse" => AnimationDirection::AlternateReverse,
+                _ => AnimationDirection::Normal,
+            },
+            fill_mode: match spec.fill.as_str() {
+                "forwards" => FillMode::Forwards,
+                "backwards" => FillMode::Backwards,
+                "both" => FillMode::Both,
+                _ => FillMode::None,
+            },
+        };
+        // Base values for a fill-`none` return and CSS-wide
+        // keyword resolution: in-flight samples first, then
+        // the computed cache.
+        let mut base: std::collections::HashMap<String, AnimatedValue> =
+            std::collections::HashMap::new();
+        if let Some(pairs) = self.computed_styles.get(&key) {
+            for (prop, css) in pairs {
+                let value = parse_value(css);
+                if let Some(v) = AnimatedValue::from_value(&value, &ctx) {
+                    base.insert(prop.clone(), v);
+                }
+            }
+        }
+        if let Some(current) = self.current_animated.get(&key) {
+            for (prop, val) in current {
+                base.insert(prop.clone(), val.clone());
+            }
+        }
+        self.animation_engine
+            .start_waapi(key, id, timing, steps, base, now);
+        self.note_waapi_started(key, id, spec);
+        self.sample_animations_for(now, Some(key));
         Some(id)
     }
 
@@ -2730,18 +3205,72 @@ impl DomHost for BrowserDomHost {
     }
 
     fn waapi_control(&mut self, key: DomKey, anim_id: u64, op: WaapiOp) {
-        self.pending_waapi_control.push((key, anim_id, op));
+        // Record 175: applied immediately in the host engine
+        // (formerly queued for the tab tick), then sampled so
+        // a same-task read sees the result — `pause()` +
+        // `currentTime = t` + `getComputedStyle` is the WPT
+        // harness's sampling shape.
+        let now = std::time::Instant::now();
+        match op {
+            WaapiOp::Pause => {
+                self.animation_engine.pause_waapi(key, anim_id, now);
+            }
+            WaapiOp::Play => {
+                self.animation_engine.resume_waapi(key, anim_id, now);
+            }
+            WaapiOp::Cancel => {
+                if let Some(base) =
+                    self.animation_engine.cancel_waapi(key, anim_id)
+                {
+                    self.restore_animation_base(key, base);
+                }
+                self.waapi_forget(key, anim_id);
+            }
+            WaapiOp::Finish => {
+                self.animation_engine.finish_waapi(key, anim_id, now);
+            }
+            WaapiOp::Seek(ms) => {
+                self.animation_engine.seek_waapi(key, anim_id, ms, now);
+            }
+        }
+        self.sample_animations_for(now, Some(key));
     }
 
     fn css_animation_control(&mut self, key: DomKey, name: &str, op: WaapiOp) {
-        self.pending_css_control.push((key, name.to_string(), op));
+        let now = std::time::Instant::now();
+        match op {
+            WaapiOp::Pause => {
+                self.animation_engine.pause_css(key, name, now);
+            }
+            WaapiOp::Play => {
+                self.animation_engine.resume_css(key, name, now);
+            }
+            WaapiOp::Cancel => {
+                if let Some(base) =
+                    self.animation_engine.cancel_css(key, name)
+                {
+                    self.restore_animation_base(key, base);
+                }
+                self.css_forget(key, name);
+            }
+            WaapiOp::Finish => {
+                self.animation_engine.finish_css(key, name, now);
+            }
+            // CSS animations have no seek surface in the
+            // bindings; accept and ignore.
+            WaapiOp::Seek(_) => {}
+        }
+        self.sample_animations_for(now, Some(key));
     }
 
     fn clear_animations(&mut self) {
         self.clear_computed_style_cache();
-        self.pending_animate.clear();
-        self.pending_waapi_control.clear();
-        self.pending_css_control.clear();
+        self.animation_engine.clear();
+        self.current_animated.clear();
+        self.pending_animation_events.clear();
+        self.last_transition_start.clear();
+        self.last_css_animation_start.clear();
+        self.last_flush_revision = None;
         self.waapi_known.clear();
         self.css_animations.clear();
     }
@@ -3706,11 +4235,30 @@ impl DomHost for SharedHost {
     // `SharedHost`, so without the forward `getComputedStyle`
     // and `innerText`'s `display: none` check read the trait
     // default (`None`) even though `BrowserDomHost` knows.
-    fn computed_style(&self, key: DomKey, property: &str) -> Option<String> {
+    fn computed_style(&mut self, key: DomKey, property: &str) -> Option<String> {
         self.0.lock().unwrap().computed_style(key, property)
     }
-    fn computed_styles(&self, key: DomKey) -> Vec<(String, String)> {
+    fn computed_styles(&mut self, key: DomKey) -> Vec<(String, String)> {
         self.0.lock().unwrap().computed_styles(key)
+    }
+    // Record 175: these forwards were missing too (same trap as
+    // record 102 above) — `Element.animate` and its controls
+    // hit the trait defaults (`None` / no-op), so WAAPI never
+    // reached the engine in the real browser at all.
+    fn request_animate(&mut self, key: DomKey, spec: AnimateSpec) -> Option<u64> {
+        self.0.lock().unwrap().request_animate(key, spec)
+    }
+    fn get_animations(&self, key: DomKey) -> Vec<AnimationInfo> {
+        self.0.lock().unwrap().get_animations(key)
+    }
+    fn waapi_control(&mut self, key: DomKey, anim_id: u64, op: WaapiOp) {
+        self.0.lock().unwrap().waapi_control(key, anim_id, op)
+    }
+    fn css_animation_control(&mut self, key: DomKey, name: &str, op: WaapiOp) {
+        self.0.lock().unwrap().css_animation_control(key, name, op)
+    }
+    fn clear_animations(&mut self) {
+        self.0.lock().unwrap().clear_animations()
     }
     fn set_scroll_offset(&mut self, key: DomKey, x: f64, y: f64) -> bool {
         self.0.lock().unwrap().set_scroll_offset(key, x, y)
@@ -6625,6 +7173,86 @@ mod tests {
             .unwrap()
             .set_csp_policies(pluto_net::csp::PolicySet::from_headers(&[], &[]));
         assert!(host.lock().unwrap().eval_allowed());
+    }
+
+    /// Record 175: discrete properties flip at 50% — and a
+    /// same-task mutation + `getComputedStyle` reads the
+    /// animated value. This is the WPT
+    /// `discrete-no-interpolation` harness shape in miniature:
+    /// fresh elements, negative delays parking progress at
+    /// 30% / 60%, measurement in the same script turn. Before
+    /// the record the read hit the stale cache / inline
+    /// fallback (allow-discrete read the target value at 30%,
+    /// CSS/WAAPI animations read nothing at all).
+    #[test]
+    fn discrete_transitions_and_animations_flip_at_half_same_task() {
+        let (mut tab, _host) = wiring_setup(
+            "<html><body></body></html>",
+            "http://127.0.0.1/",
+        );
+        let got = read_str(
+            &mut tab,
+            r#"
+            var out = [];
+            function mk() {
+              var d = document.createElement('div');
+              document.body.appendChild(d);
+              return d;
+            }
+            function transitionAt(delay, behavior) {
+              var d = mk();
+              d.style.borderLeftStyle = 'initial';
+              getComputedStyle(d).getPropertyValue('border-left-style');
+              d.style.transitionDuration = '100s';
+              d.style.transitionDelay = delay;
+              d.style.transitionTimingFunction = 'linear';
+              d.style.transitionProperty = 'border-left-style';
+              if (behavior) d.style.transitionBehavior = behavior;
+              d.style.borderLeftStyle = 'dotted';
+              return getComputedStyle(d).getPropertyValue('border-left-style');
+            }
+out.push(transitionAt('-30s', 'allow-discrete')); // none
+            out.push(transitionAt('-60s', 'allow-discrete')); // dotted
+            out.push(transitionAt('-30s', null));             // dotted (normal: instant)
+            var all = mk();
+            all.style.borderLeftStyle = 'initial';
+            getComputedStyle(all).getPropertyValue('border-left-style');
+            all.style.transitionDuration = '100s';
+            all.style.transitionDelay = '-30s';
+            all.style.transitionTimingFunction = 'linear';
+            all.style.transitionProperty = 'all';
+            all.style.transitionBehavior = 'allow-discrete';
+            all.style.borderLeftStyle = 'dotted';
+            out.push(getComputedStyle(all).getPropertyValue('border-left-style')); // none
+            var st = document.createElement('style');
+            st.textContent = '@keyframes bs175 {' +
+              'from { border-top-style: initial; }' +
+              'to { border-top-style: dotted; } }';
+            document.body.appendChild(st);
+            function cssAnimAt(delay) {
+              var d = mk();
+              d.style.animationName = 'bs175';
+              d.style.animationDuration = '100s';
+              d.style.animationDelay = delay;
+              d.style.animationTimingFunction = 'linear';
+              return getComputedStyle(d).getPropertyValue('border-top-style');
+            }
+            out.push(cssAnimAt('-30s')); // none
+            out.push(cssAnimAt('-60s')); // dotted
+            var f = mk();
+            var anim = f.animate(
+              [{ borderLeftStyle: 'initial', offset: 0 },
+               { borderLeftStyle: 'dotted', offset: 1 }],
+              { fill: 'forwards', duration: 100000, easing: 'linear' });
+            anim.pause();
+            anim.currentTime = 30000;
+            out.push(getComputedStyle(f).getPropertyValue('border-left-style')); // none
+            anim.currentTime = 60000;
+            out.push(getComputedStyle(f).getPropertyValue('border-left-style')); // dotted
+            out.join(',');
+            "#,
+        );
+        assert_eq!(got, "none,dotted,dotted,none,none,dotted,none,dotted");
     }
 }
 
