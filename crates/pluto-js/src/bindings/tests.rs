@@ -1489,7 +1489,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.44`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.45`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1500,7 +1500,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.44");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.45");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -5842,13 +5842,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.44` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.45` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.44");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.45");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5857,7 +5857,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.44");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.45");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -8433,6 +8433,49 @@ fn record173_text_encoding_in_worker_realm() {
 }
 
 #[test]
+fn record178_api_surface_in_worker_realm() {
+    // The 178 shim installs in worker realms too: Intl,
+    // AbortController/AbortSignal statics (absent there
+    // before), MessageChannel, streams, navigator extras.
+    let (mut tab, _requests) = worker_tab(&[(
+        "https://example.com/api178-worker.js",
+        200,
+        "(async () => { \
+           const out = []; \
+           out.push(new Intl.NumberFormat('en-US').format(1234.5)); \
+           const c = new AbortController(); \
+           c.abort(); \
+           out.push(c.signal.aborted, c.signal.reason.name); \
+           out.push(typeof AbortSignal.timeout); \
+           const ch = new MessageChannel(); \
+           const got = new Promise((r) => { \
+             ch.port1.onmessage = (e) => r(e.data); }); \
+           ch.port2.postMessage({ n: 7 }); \
+           out.push((await got).n); \
+           const reader = ReadableStream.from([1, 2]).getReader(); \
+           out.push((await reader.read()).value); \
+           out.push(navigator.hardwareConcurrency > 0); \
+           out.push(structuredClone({ a: [1] }).a[0]); \
+           out.push(typeof scheduler.postTask); \
+           postMessage(out.join('|')); \
+         })().catch((e) => postMessage('ERR:' + e.message));",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; globalThis.__err = ''; \
+         const w = new Worker('/api178-worker.js'); \
+         w.onerror = (e) => { globalThis.__err = e.message; }; \
+         w.onmessage = (e) => { globalThis.__r = e.data; };",
+    );
+    wait_for(&mut tab, "__r !== 'pending'", "worker api178");
+    assert_eq!(read_str(&mut tab, "__err"), "");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "1,234.5|true|AbortError|function|7|1|true|1|function"
+    );
+}
+
+#[test]
 fn record176_window_named_access_by_id_and_name() {
     // Bare identifiers resolve to elements by id (and by
     // `name` on the named-access elements): WPT files read
@@ -8524,4 +8567,273 @@ fn record176_waapi_css_float_keyframe_maps_to_float() {
         .flat_map(|step| step.1.iter().map(|(p, _)| p.as_str()))
         .collect();
     assert_eq!(props, vec!["float", "float"]);
+}
+
+
+// ---------------------------------------------------------------- Record 178: deep JS API surface
+
+#[test]
+fn record178_intl_formats() {
+    let mut tab = test_tab();
+    assert_eq!(
+        read_str(&mut tab, "new Intl.DateTimeFormat('en-US', {dateStyle: 'medium', timeZone: 'UTC'}).format(new Date(Date.UTC(2026, 11, 15)))"),
+        "Dec 15, 2026"
+    );
+    assert_eq!(
+        read_str(&mut tab, "new Intl.DateTimeFormat('en-US', {year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC'}).format(new Date(Date.UTC(2026, 0, 2)))"),
+        "January 2, 2026"
+    );
+    assert_eq!(
+        read_str(&mut tab, "new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'}).format(1234.5)"),
+        "$1,234.50"
+    );
+    assert_eq!(
+        read_str(&mut tab, "new Intl.NumberFormat('en-US', {style: 'percent', maximumFractionDigits: 1}).format(0.1234)"),
+        "12.3%"
+    );
+    assert_eq!(
+        read_str(&mut tab, "new Intl.NumberFormat('en-US', {notation: 'compact'}).format(1234567)"),
+        "1.2M"
+    );
+    assert_eq!(
+        read_str(&mut tab, "new Intl.RelativeTimeFormat('en', {numeric: 'auto'}).format(-1, 'day')"),
+        "yesterday"
+    );
+    assert_eq!(
+        read_str(&mut tab, "new Intl.ListFormat('en').format(['a', 'b', 'c'])"),
+        "a, b, and c"
+    );
+    assert_eq!(
+        read_str(&mut tab, "new Intl.PluralRules('en').select(1) + '/' + new Intl.PluralRules('en').select(2)"),
+        "one/other"
+    );
+    assert_eq!(
+        read_str(&mut tab, "Array.from(new Intl.Segmenter('en', {granularity: 'word'}).segment('hi there')).filter(s => s.isWordLike).map(s => s.segment).join('|')"),
+        "hi|there"
+    );
+    assert_eq!(
+        read_str(&mut tab, "new Intl.DisplayNames(['en'], {type: 'language'}).of('fr')"),
+        "French"
+    );
+    assert_eq!(
+        read_str(&mut tab, "Intl.getCanonicalLocales('EN-us')[0]"),
+        "en-US"
+    );
+    assert_eq!(
+        read_str(&mut tab, "(1234.5).toLocaleString('en-US', {minimumFractionDigits: 2})"),
+        "1,234.50"
+    );
+}
+
+#[test]
+fn record178_abort_url_fetch_extras() {
+    let mut tab = test_tab();
+    assert_eq!(
+        read_str(&mut tab, "(() => { const c = new AbortController(); c.abort(new Error('nope')); return c.signal.reason.message; })()"),
+        "nope"
+    );
+    assert_eq!(
+        read_str(&mut tab, "AbortSignal.abort().reason.name"),
+        "AbortError"
+    );
+    assert!(read_bool(&mut tab, "URL.canParse('https://example.com') && !URL.canParse('::')"));
+    assert!(read_bool(&mut tab, "URL.parse('::') === null"));
+    assert_eq!(
+        read_str(&mut tab, "new URL('https://user:pass@example.com/').username"),
+        "user"
+    );
+    assert_eq!(
+        read_num(&mut tab, "new URLSearchParams('b=2&a=1').size"),
+        2.0
+    );
+    assert_eq!(
+        read_str(&mut tab, "(() => { const u = new URLSearchParams('b=2&a=1'); u.sort(); return u.toString(); })()"),
+        "a=1&b=2"
+    );
+    assert_eq!(
+        read_str(&mut tab, "Response.json({a: 1}).headers.get('content-type')"),
+        "application/json"
+    );
+    assert_eq!(
+        read_num(&mut tab, "Response.redirect('https://example.com/', 301).status"),
+        301.0
+    );
+    assert_eq!(
+        read_str(&mut tab, "new Request('https://example.com/x', {method: 'POST'}).clone().method"),
+        "POST"
+    );
+}
+
+#[test]
+fn record178_streams_and_messaging() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "window.__out = []; \
+         const ts = new TransformStream({transform(c, ctl) { ctl.enqueue(c.toUpperCase()); }}); \
+         ReadableStream.from(['a', 'b']).pipeThrough(ts).pipeTo(new WritableStream({ \
+           write(c) { window.__out.push(c); }, \
+           close() { window.__out.push('done'); } \
+         })); \
+         const ch = new MessageChannel(); \
+         ch.port1.onmessage = (e) => window.__out.push('msg:' + e.data); \
+         ch.port2.postMessage('hello'); \
+         const bc1 = new BroadcastChannel('t178'); \
+         const bc2 = new BroadcastChannel('t178'); \
+         bc2.onmessage = (e) => window.__out.push('bc:' + e.data); \
+         bc1.postMessage('ping'); \
+         new Response(new TextEncoderStream().readable).text().then(() => {});",
+    );
+    assert_eq!(read_str(&mut tab, "window.__out.join('|')"), "msg:hello|bc:ping|A|B|done");
+}
+
+#[test]
+fn record178_file_domparser_geometry() {
+    let mut tab = test_tab();
+    assert_eq!(
+        read_str(&mut tab, "(() => { const f = new File(['hi'], 'a.txt', {type: 'text/plain'}); return f.name + '/' + f.size + '/' + (f instanceof Blob); })()"),
+        "a.txt/2/true"
+    );
+    run(
+        &mut tab,
+        "window.__fr = ''; const reader = new FileReader(); \
+         reader.onload = () => { window.__fr = reader.result; }; \
+         reader.readAsText(new Blob(['file-body']));",
+    );
+    assert_eq!(read_str(&mut tab, "window.__fr"), "file-body");
+    assert_eq!(
+        read_str(&mut tab, "new DOMParser().parseFromString('<p>parsed</p>', 'text/html').body.innerHTML"),
+        "<p>parsed</p>"
+    );
+    assert_eq!(
+        read_str(&mut tab, "new XMLSerializer().serializeToString(document.getElementById('para'))"),
+        "<p id=\"para\">Hello</p>"
+    );
+    assert_eq!(
+        read_str(&mut tab, "(() => { const m = new DOMMatrix().translate(10, 20).scale(2); const p = m.transformPoint(new DOMPoint(1, 1)); return p.x + ',' + p.y; })()"),
+        "12,22"
+    );
+    assert_eq!(
+        read_str(&mut tab, "(() => { const r = new DOMRect(10, 10, -4, 6); return r.left + ',' + r.right + ',' + r.bottom; })()"),
+        "6,10,16"
+    );
+    assert_eq!(
+        read_num(&mut tab, "new ImageData(2, 3).data.length"),
+        24.0
+    );
+}
+
+#[test]
+fn record178_document_and_element_surface() {
+    let mut tab = test_tab();
+    assert_eq!(read_str(&mut tab, "document.readyState"), "loading");
+    run(&mut tab, "document.dispatchEvent(new Event('DOMContentLoaded'));");
+    assert_eq!(read_str(&mut tab, "document.readyState"), "interactive");
+    assert_eq!(read_str(&mut tab, "document.characterSet"), "UTF-8");
+    assert_eq!(read_str(&mut tab, "document.compatMode"), "CSS1Compat");
+    assert!(read_bool(&mut tab, "document.hidden === false && document.visibilityState === 'visible'"));
+    assert!(read_bool(&mut tab, "document.scrollingElement === document.documentElement"));
+    assert!(read_bool(&mut tab, "document.defaultView === window"));
+    assert_eq!(
+        read_str(&mut tab, "(() => { const a = document.createElement('a'); a.href = '/x'; return a.href; })()"),
+        "https://example.com/x"
+    );
+    assert_eq!(
+        read_num(&mut tab, "document.body.childElementCount"),
+        2.0
+    );
+    assert_eq!(
+        read_str(&mut tab, "document.body.firstElementChild.id"),
+        "app"
+    );
+    assert_eq!(
+        read_str(&mut tab, "(() => { const d = document.createElement('div'); d.title = 'T'; d.hidden = true; d.tabIndex = 3; return d.title + '/' + d.hidden + '/' + d.tabIndex + '/' + d.getAttribute('title'); })()"),
+        "T/true/3/T"
+    );
+    assert_eq!(
+        read_str(&mut tab, "(() => { const d = document.createElement('div'); d.ariaLabel = 'hi'; return d.getAttribute('aria-label'); })()"),
+        "hi"
+    );
+    assert!(read_bool(&mut tab, "document.getElementById('app').checkVisibility()"));
+    assert_eq!(
+        read_str(&mut tab, "document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT).nextNode().tagName"),
+        "DIV"
+    );
+    assert_eq!(
+        read_str(&mut tab, "document.importNode(document.getElementById('para'), true).textContent"),
+        "Hello"
+    );
+}
+
+#[test]
+fn record178_stylesheets_dialog_popover_details() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "const style = document.createElement('style'); \
+         style.textContent = '.x { color: red; } .y { color: blue; }'; \
+         document.head.appendChild(style); \
+         window.__sheet = style.sheet;",
+    );
+    assert_eq!(read_num(&mut tab, "window.__sheet.cssRules.length"), 2.0);
+    assert_eq!(
+        read_str(&mut tab, "window.__sheet.cssRules[0].selectorText"),
+        ".x"
+    );
+    assert!(read_bool(&mut tab, "document.styleSheets.length >= 1"));
+    run(
+        &mut tab,
+        "const adopted = new CSSStyleSheet(); \
+         adopted.replaceSync('.adopted178 { color: green; }'); \
+         document.adoptedStyleSheets = [adopted];",
+    );
+    assert_eq!(
+        read_str(&mut tab, "document.querySelector('style[data-pluto-adopted]').textContent"),
+        ".adopted178 { color: green; }"
+    );
+    assert_eq!(
+        read_str(&mut tab, "(() => { const d = document.createElement('dialog'); document.body.appendChild(d); d.showModal(); const open = d.open; d.close('done'); return open + '/' + d.open + '/' + d.returnValue; })()"),
+        "true/false/done"
+    );
+    assert_eq!(
+        read_str(&mut tab, "(() => { const d = document.createElement('div'); d.setAttribute('popover', ''); document.body.appendChild(d); d.showPopover(); const shown = d.style.display; d.hidePopover(); return shown + '/' + d.style.display; })()"),
+        "block/"
+    );
+    assert_eq!(
+        read_str(&mut tab, "(() => { const d = document.createElement('details'); d.innerHTML = '<summary>s</summary>body'; document.body.appendChild(d); d.querySelector('summary').click(); return String(d.open); })()"),
+        "true"
+    );
+}
+
+#[test]
+fn record178_navigator_scheduler_locks_waapi() {
+    let mut tab = test_tab();
+    assert!(read_bool(&mut tab, "navigator.hardwareConcurrency >= 1"));
+    assert!(read_bool(&mut tab, "navigator.cookieEnabled === true && navigator.maxTouchPoints === 0"));
+    assert_eq!(read_str(&mut tab, "typeof navigator.sendBeacon"), "function");
+    assert_eq!(read_str(&mut tab, "typeof navigator.userAgentData.getHighEntropyValues"), "function");
+    run(
+        &mut tab,
+        "window.__seq = []; \
+         navigator.locks.request('r178', async () => { window.__seq.push('a-start'); \
+           await new Promise(r => setTimeout(r, 5)); window.__seq.push('a-end'); }); \
+         navigator.locks.request('r178', async () => { window.__seq.push('b'); }); \
+         scheduler.postTask(() => window.__seq.push('task')); \
+         const anim = document.getElementById('app').animate([{opacity: 0}, {opacity: 1}], 10); \
+         window.__anim = anim; \
+         anim.finished.then(() => window.__seq.push('finished'));",
+    );
+    // Drive timers/microtasks to idle a few rounds.
+    for _ in 0..5 {
+        run(&mut tab, "void 0;");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    run(&mut tab, "void 0;");
+    let seq = read_str(&mut tab, "window.__seq.join('|')");
+    assert!(seq.contains("a-start"), "locks ran: {seq}");
+    assert!(seq.contains("task"), "scheduler ran: {seq}");
+    assert_eq!(read_str(&mut tab, "typeof window.__anim.finished.then"), "function");
+    assert_eq!(read_str(&mut tab, "typeof document.getAnimations"), "function");
+    assert_eq!(read_str(&mut tab, "typeof visualViewport.width"), "number");
+    assert_eq!(read_str(&mut tab, "typeof isSecureContext"), "boolean");
 }

@@ -1881,6 +1881,8 @@ globalThis.btoa = function (input) {{
         );
         ctx.eval::<(), _>(shim.as_str())
             .map_err(|e| format!("worker shim: {e}"))?;
+        crate::bindings::api178::install_api178(&ctx, "worker")
+            .map_err(|e| format!("install record-178 API surface: {e}"))?;
 
         let reg = registry(&ctx).map_err(|e| format!("registry: {e}"))?;
         // workerFetches promise halves, by sequence id.

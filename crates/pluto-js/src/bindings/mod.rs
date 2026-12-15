@@ -62,6 +62,7 @@
 //! hand-written per interface; a generator would replace them when
 //! the binding surface grows (forms, storage, workers).
 
+pub mod api178;
 pub mod blob;
 pub mod custom_elements;
 pub mod dom;
@@ -1120,6 +1121,8 @@ fn install_bindings_in<'js>(
     webgl::install_webgl(&ctx, bindings).map_err(|e| format!("install WebGL: {e}"))?;
     text_encoding::install_text_encoding(&ctx)
         .map_err(|e| format!("install TextEncoder/TextDecoder: {e}"))?;
+    api178::install_api178(&ctx, "page")
+        .map_err(|e| format!("install record-178 API surface: {e}"))?;
     Ok(())
 }
 

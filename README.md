@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.44** (record 177). Pluto is under active
+Current version: **0.10.45** (record 178). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -245,9 +245,10 @@ partial. Absent rather than faked:
   stores/indexes/transactions/cursors persisted per origin
   (64 MiB bound), but no Blob/File values, blocked/versionchange
   coordination is same-realm only, and readonly transactions
-  serialize with writers. Dedicated workers are a first slice: no `MessageChannel`,
-  transferables are `ArrayBuffer`-only, and cyclic structured
-  clone throws instead of cloning. Service workers are a first
+  serialize with writers. Dedicated workers are a first slice:
+  transferables are `ArrayBuffer`-only, cyclic structured
+  clone throws instead of cloning, and `BroadcastChannel`
+  delivery is same-realm only (no cross-tab). Service workers are a first
   slice (record 166): real register/install/activate lifecycle,
   fetch interception, and persisted Cache Storage (32 MiB per
   origin), but no push notifications, background/periodic sync,
@@ -260,15 +261,27 @@ partial. Absent rather than faked:
   iframe documents, computed styles, and image bytes (stylesheet
   assets only); the shell captures on popup open / popup events,
   so Save archives the page as of the last popup interaction.
-- No declarative shadow DOM, `::slotted()` / `::part`, form-associated
-  custom elements, or `ElementInternals`; shadow `<link>` stylesheets
-  aren't fetched yet.
+- No declarative shadow DOM or `::slotted()` / `::part` styling;
+  `ElementInternals` exists (record 178) but form-associated
+  custom element submission is partial; shadow `<link>`
+  stylesheets aren't fetched yet.
 - Layout is still 100 ms+ on heavy pages, and pages with shadow roots
   pay full layout rebuilds. Scrolling heavy pages is not yet 60 FPS.
 - Performance Timeline (record 177) covers marks, measures,
   navigation, and fetch/XHR resource entries; subresource
   (script/css/img) resource entries and paint/longtask entries
-  are not generated, and `document.styleSheets` is absent.
+  are not generated.
+- Record 178 deepened the JS API surface (Intl, streams,
+  MessageChannel, File/FileReader, DOMParser, constructed
+  stylesheets + `adoptedStyleSheets`, `document.styleSheets`,
+  dialog/popover, scheduler, Web Locks, navigator extras).
+  Limits: Intl formats with en-US rules for every locale
+  (`resolvedOptions` reports the requested locale);
+  `document.styleSheets` lists `<link>` sheets but their
+  `cssRules` text is empty; popover has no top layer or
+  light-dismiss; no Notification, speechSynthesis,
+  AudioContext, RTCPeerConnection, OffscreenCanvas,
+  `createImageBitmap`, CompressionStream, or SharedWorker.
 - Google search submits, but Google answers Pluto with its bot-check
   page instead of results. Some sites will still render wrong, hang,
   or crash their renderer (the tab shows a crash state; the browser
@@ -287,8 +300,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2145 tests** (12 ignored), as of
-record 177. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2153 tests** (12 ignored), as of
+record 178. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

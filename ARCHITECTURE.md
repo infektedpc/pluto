@@ -3201,6 +3201,83 @@ privacy controls, and extensibility.
   expanded/unstyled in places; `document.styleSheets`
   absent; yahoo black-with-glyphs and good.com
   title-but-no-paint not pinned this round.
+  And a deep JS API surface round (Record 178 — Joel's
+  direction 2026-12-15: "do as many api js work as you
+  can"). Method: a ~280-check feature-detection probe of
+  the page realm plus headless loads of the named sites
+  capturing JS errors, then implement in impact order.
+  The surface lives in `crates/pluto-js/src/bindings/
+  api178.js` (+ `api178.rs` installer), evaluated after
+  the Rust bindings in every realm (page, dedicated
+  worker, service worker; page-only sections deferred
+  until the DOM host attaches), define-only-if-absent so
+  host implementations always win. Landed: full `Intl`
+  (DateTimeFormat/NumberFormat/PluralRules/
+  RelativeTimeFormat/ListFormat/Collator/Segmenter/
+  DisplayNames, locale helpers rerouted — en-US rules
+  for every locale, `resolvedOptions` reports the
+  requested one); `AbortSignal.abort/timeout/any` +
+  `reason` (worker/SW realms gained real
+  `AbortController`/`DOMException`/`structuredClone`
+  prerequisites they lacked); URL `canParse/parse`,
+  username/password, `URLSearchParams` size/sort,
+  `Headers.getSetCookie`, `Response.json/redirect/
+  error`, `Request.clone`; streams — JS-constructed
+  `ReadableStream` with real queue/pull/cancel on the
+  host prototype (fetch bodies stay `instanceof`),
+  `from/tee/pipeThrough/pipeTo`, `WritableStream`,
+  `TransformStream`, queuing strategies,
+  `TextEncoderStream/TextDecoderStream`, `Blob.stream`
+  (BYOB throws); `MessageChannel/MessagePort`,
+  same-realm `BroadcastChannel`; `File`/`FileReader`;
+  `DOMParser` (HTML real, XML minimal) /
+  `XMLSerializer`; `DOMRect/DOMPoint/DOMMatrix`,
+  `ImageData`; Pointer/Drag/Clipboard/Storage/
+  PromiseRejection/BeforeUnload/Animation/Transition
+  event constructors + `DataTransfer`;
+  `scheduler.postTask/yield` + `TaskController`;
+  navigator extras (`hardwareConcurrency` real core
+  count, `sendBeacon` real POST, `userAgentData`,
+  Web Locks with exclusive/shared/steal/ifAvailable,
+  `mediaDevices.enumerateDevices`, `vibrate`/`share`
+  honest refusals); `isSecureContext`/
+  `crossOriginIsolated`; `visualViewport`,
+  `screen.orientation`, window bars/offsets/`find`/
+  `print` events, `history.scrollRestoration`,
+  `location.ancestorOrigins`; document surface
+  (`readyState`, `hidden/visibilityState`, `referrer`,
+  `characterSet`, `compatMode`, `scrollingElement`,
+  live `links/scripts/embeds/plugins/anchors`
+  collections, `importNode/adoptNode`, real
+  `execCommand` selectAll/copy/cut, `TreeWalker`/
+  `NodeIterator`/`NodeFilter`, caret-from-point);
+  constructed `CSSStyleSheet` (`replaceSync/replace/
+  insertRule/deleteRule`), `document.styleSheets`,
+  `adoptedStyleSheets` on document and shadow roots
+  (applied via managed `<style>` elements), style/link
+  `.sheet`; element reflection (`title/dir/hidden/
+  inert/popover/role/tabIndex/aria*`/`part`),
+  `getClientRects`, `checkVisibility`, `outerText`,
+  element-sibling/child accessors, pointer capture,
+  `computedStyleMap/attributeStyleMap`, popover
+  show/hide/toggle (no top layer/light-dismiss),
+  `attachInternals`; `dialog` show/showModal/close,
+  `details` open + native summary toggle; input
+  `valueAsNumber/valueAsDate/stepUp/stepDown/files`,
+  img `decode`, canvas `toBlob`; absolutized URL
+  reflection (`a.href` returned the raw attribute
+  before); WAAPI `finished/ready/id/timeline/effect`,
+  `document.timeline/getAnimations`, animation
+  constructors; `IntersectionObserver`
+  root/rootMargin/thresholds. Absent rather than faked:
+  Notification, speechSynthesis, AudioContext,
+  RTCPeerConnection, OffscreenCanvas/
+  `createImageBitmap`, CompressionStream, SharedWorker,
+  file pickers, trustedTypes, wakeLock, connection,
+  paint/longtask + subresource resource entries,
+  cross-tab BroadcastChannel, `<link>` sheet `cssRules`
+  text, structuredClone transfer. Eight `record178_*`
+  tests (incl. worker-realm surface); suite 2153.
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

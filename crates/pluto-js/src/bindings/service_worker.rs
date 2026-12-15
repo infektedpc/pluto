@@ -3368,6 +3368,8 @@ globalThis.btoa = function (input) {{
     );
     ctx.eval::<(), _>(shim.as_str())
         .map_err(|e| format!("sw scope shim: {e}"))?;
+    crate::bindings::api178::install_api178(&ctx, "sw")
+        .map_err(|e| format!("install record-178 API surface: {e}"))?;
 
     let reg = registry(&ctx).map_err(|e| format!("registry: {e}"))?;
     let fetches_map: Object = ctx.eval("new Map()").map_err(|e| e.to_string())?;

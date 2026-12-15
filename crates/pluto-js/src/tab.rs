@@ -312,6 +312,16 @@ impl TabJs {
         let shared = Rc::new(RefCell::new(host));
         self.host = Some(Rc::clone(&shared));
         self.bindings.borrow_mut().host = Some(shared);
+        // Record 178: the page-realm API surface patches the
+        // document/element prototypes, which only exist once a
+        // host document is attached (bindings install at realm
+        // creation, before this). Idempotent in the shim.
+        self.realm.with_ctx(|ctx| {
+            let _ = ctx.eval::<(), _>(
+                "globalThis.__pluto_install_page178 && \
+                 globalThis.__pluto_install_page178()",
+            );
+        });
     }
 
     /// The attached host, if any (tests only: inject canvas image
