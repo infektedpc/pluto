@@ -1059,6 +1059,7 @@ impl TabJs {
     /// Pending microtasks are drained first so the read sees settled
     /// state.
     pub fn eval_value(&mut self, source: &str) -> Result<JsValue, JsError> {
+        self.sync_named();
         self.microtask_checkpoint()?;
         self.realm.eval(EvalKind::Classic, source, "host-read.js")
     }
@@ -1073,8 +1074,19 @@ impl TabJs {
     /// realm, so the caller gets a plain `String`, never a JS
     /// value. A throw is the exception formatted with its stack.
     pub fn eval_to_string(&mut self, source: &str) -> Result<String, String> {
+        self.sync_named();
         self.microtask_checkpoint().map_err(|e| e.to_string())?;
         self.realm.eval_formatted(source).map_err(|e| e.to_string())
+    }
+
+    /// Window named access sync (record 176): materialise
+    /// element id/name globals for the current document
+    /// revision. See `bindings::dom::sync_named_properties`.
+    fn sync_named(&mut self) {
+        let bindings = Rc::clone(&self.bindings);
+        self.realm.with_ctx(|ctx| {
+            crate::bindings::dom::sync_named_properties(&ctx, &bindings);
+        });
     }
 
     /// How many dedicated workers (record 165) are still
@@ -1490,6 +1502,14 @@ impl TabJs {
     /// propagates as `Err`.
     pub fn run_turn(&mut self) -> Result<TurnOutcome, JsError> {
         self.drain_backend_events();
+        // Record 176: window named access — sync element
+        // id/name globals before the task (a script must see
+        // the elements parsed so far) and again after it,
+        // before the microtask checkpoint (a task that inserted
+        // an element, then queued a promise reading it by id).
+        // Revision-gated inside, so an unmutated document costs
+        // one host read.
+        self.sync_named();
         let task = self.state.borrow_mut().next_task();
         // Record 156: parser-inserted custom elements have no
         // mutation hook (the parser works host-side), so sweep
@@ -1515,6 +1535,7 @@ impl TabJs {
             }
             None => TurnOutcome::Idle,
         };
+        self.sync_named();
         self.microtask_checkpoint()?;
         if ce_sweep {
             ce_sweep_realm(&mut self.realm, &self.bindings);

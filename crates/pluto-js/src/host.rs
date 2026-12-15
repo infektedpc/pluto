@@ -338,6 +338,30 @@ pub trait DomHost {
     /// First element with this `id` in document order, or `None`.
     fn get_element_by_id(&self, id: &str) -> Option<DomKey>;
 
+    /// Window named access (record 176): `(revision, pairs)` —
+    /// every `(name, element)` the named-access rules expose
+    /// (element `id`s, plus `name` on embed/form/frame/iframe/
+    /// img/object), stamped with the document revision they
+    /// were read at so the bindings can skip re-syncing the
+    /// global object when nothing mutated. Default: no named
+    /// elements (a host with no document).
+    fn named_elements(&self, _known_revision: Option<u64>) -> (u64, Vec<(String, DomKey)>) {
+        (0, Vec::new())
+    }
+
+    /// Font loading state (record 176, `document.fonts`):
+    /// `(settled, faces)` — `settled` is true when the
+    /// document has finished loading, every `@font-face` fetch
+    /// has completed, and the landed faces have been applied
+    /// by a layout; `faces` lists `(family, status)` per
+    /// `@font-face` the host knows (`loading` / `loaded` /
+    /// `error`). Default: settled, no faces (a host with no
+    /// font pipeline — `document.fonts.ready` resolves at
+    /// once, which is the truth for it).
+    fn fonts_state(&self) -> (bool, Vec<(String, String)>) {
+        (true, Vec::new())
+    }
+
     /// The `textContent` of a node: for an element, the concatenation of
     /// its descendant text; for a text node, its data. `None` if the key
     /// is stale or the node has no text.

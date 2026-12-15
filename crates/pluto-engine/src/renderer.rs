@@ -784,6 +784,11 @@ pub enum LayoutJob {
         viewport: (f32, f32),
         state: ElementState,
         animation_overrides: Vec<(NodeId, Vec<(String, AnimatedValue)>)>,
+        /// The element being read (record 176): its computed
+        /// pairs ride back even when nothing restyled, so a
+        /// `display:none` element's `getComputedStyle` is not
+        /// empty.
+        target: Option<NodeId>,
         reply: std::sync::mpsc::Sender<RelayoutOutcome>,
     },
     /// Hit-test a click (page coordinates) and return the node hit,
@@ -1015,11 +1020,13 @@ fn scroll_chain_for(
 
 /// Geometry of one node from a laid-out tree, in page coordinates.
 fn geometry_of(tree: &LayoutTree, id: NodeId) -> Option<pluto_js::Geometry> {
-    tree.boxes_for_dom(id).first().map(|b| pluto_js::Geometry {
-        x: b.x as f64,
-        y: b.y as f64,
-        width: b.width as f64,
-        height: b.height as f64,
+    tree.geometry_for_dom(id).map(|(x, y, width, height)| {
+        pluto_js::Geometry {
+            x: x as f64,
+            y: y as f64,
+            width: width as f64,
+            height: height as f64,
+        }
     })
 }
 
@@ -1747,6 +1754,7 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 viewport,
                 state,
                 animation_overrides,
+                target,
                 reply,
             } => {
                 // Record 175: style-only flush on the retained
@@ -1775,6 +1783,7 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                             viewport.0,
                             viewport.1,
                             &state,
+                            target,
                         ) {
                             o
                         } else {
@@ -2898,6 +2907,14 @@ struct TabState {
     /// `@font-face` URLs already fetched or in flight for this
     /// document (dedup — one fetch per URL per navigation).
     font_fetch_urls: HashSet<String>,
+    /// `@font-face` fetches in flight (record 176): with the
+    /// load state and `pending_fonts`, decides when
+    /// `document.fonts` settles.
+    font_inflight: usize,
+    /// Per-face `(url, family, status)` for `document.fonts`
+    /// (record 176): `loading` at request, `loaded` / `error`
+    /// at outcome.
+    font_face_status: Vec<(String, String, String)>,
     /// Font fetch outcomes, sent back by fetch tasks.
     font_outcome_tx: tokio::sync::mpsc::UnboundedSender<FontOutcome>,
     /// Font outcomes, received by the main loop (see `exec_rx`).
@@ -3190,6 +3207,8 @@ impl TabState {
             last_frame_log_total: 0,
             pending_fonts: Vec::new(),
             font_fetch_urls: HashSet::new(),
+            font_inflight: 0,
+            font_face_status: Vec::new(),
             font_outcome_tx,
             font_outcome_rx: Some(font_outcome_rx),
             stylesheet_outcome_tx,
@@ -3707,6 +3726,10 @@ async fn tab_main(
                 // starves; a deferred resource batch keeps its
                 // dirty flags set and lays out once when the
                 // window ends, carrying every arrival since.
+                // Record 176: keep `document.fonts` current —
+                // this tick may be the one after the layout
+                // that applied the landed faces.
+                publish_fonts_state(&state);
                 let urgent_dirty = state.render_requested.get()
                     || state.host.lock().unwrap().dom_is_dirty();
                 let resource_dirty = state.images.images_dirty
@@ -6239,6 +6262,9 @@ fn start_navigation_with_body(
     // and fetches its own faces.
     state.pending_fonts.clear();
     state.font_fetch_urls.clear();
+    state.font_inflight = 0;
+    state.font_face_status.clear();
+    publish_fonts_state(state);
     state.host.lock().unwrap().clear_animations();
     if let Some(backend) = &state.fetch_backend {
         backend.set_epoch(epoch);
@@ -6658,6 +6684,31 @@ async fn maybe_request_favicon(
     // when it lands.
 }
 
+/// Publish the `document.fonts` state into the JS host
+/// (record 176): settled once the document load has finished
+/// (no load handle, the committed epoch is current), every
+/// `@font-face` fetch has completed, and the landed bytes
+/// have been consumed by a layout (`pending_fonts` empty) —
+/// so a `fonts.ready` continuation measuring text sees the
+/// webfont metrics, not the fallback's. Called on navigation,
+/// on font request/outcome, and every frame tick (the tick
+/// is what flips it after the layout that applies the faces).
+fn publish_fonts_state(state: &TabState) {
+    let settled = state.load_handle.is_none()
+        && state.document_epoch == Some(state.nav_epoch)
+        && state.font_inflight == 0
+        && state.pending_fonts.is_empty();
+    let faces: Vec<(String, String)> = state
+        .font_face_status
+        .iter()
+        .map(|(_, family, status)| (family.clone(), status.clone()))
+        .collect();
+    let mut host = state.host.lock().unwrap();
+    if host.fonts_state.0 != settled || host.fonts_state.1 != faces {
+        host.fonts_state = (settled, faces);
+    }
+}
+
 /// M6 Phase 3 (Rec 12): fetch the committed document's
 /// `@font-face` sources through the existing loader — the same
 /// Stage 9 gates as any other subresource (CSP / referrer /
@@ -6697,6 +6748,14 @@ fn maybe_request_font_faces(state: &mut TabState) {
             continue;
         }
         count += 1;
+        // Record 176: `document.fonts` tracks the face from
+        // request to outcome.
+        state.font_inflight += 1;
+        state.font_face_status.push((
+            url.clone(),
+            face.family.clone().unwrap_or_default(),
+            "loading".to_string(),
+        ));
         let request =
             page::font_resource_request(&url, &origin_url, state.tab_id, state.nav_epoch);
         let fetch = state.fetch_source.clone();
@@ -6724,6 +6783,7 @@ fn maybe_request_font_faces(state: &mut TabState) {
             let _ = tx.send(outcome);
         });
     }
+    publish_fonts_state(state);
 }
 
 /// First `url(...)` in a `@font-face` `src` list. `local(...)`
@@ -6760,6 +6820,21 @@ fn resolve_font_url(base_url: &str, raw: &str) -> Result<String, url::ParseError
 /// `pending_fonts` for the next layout (which rebuilds with it);
 /// a failed face leaves the fallback in place, never fatal.
 fn handle_font_outcome(state: &mut TabState, outcome: FontOutcome) {
+    // Record 176: the outcome settles one in-flight face for
+    // `document.fonts` (only in its own epoch — a stale
+    // outcome was already zeroed by the navigation reset).
+    let (url, epoch, status) = match &outcome {
+        FontOutcome::Loaded { url, epoch, .. } => (url.clone(), *epoch, "loaded"),
+        FontOutcome::Failed { url, epoch } => (url.clone(), *epoch, "error"),
+    };
+    if epoch == state.nav_epoch {
+        state.font_inflight = state.font_inflight.saturating_sub(1);
+        for face in state.font_face_status.iter_mut() {
+            if face.0 == url {
+                face.2 = status.to_string();
+            }
+        }
+    }
     match outcome {
         FontOutcome::Loaded { url, epoch, bytes } => {
             if epoch != state.nav_epoch {
@@ -6779,6 +6854,7 @@ fn handle_font_outcome(state: &mut TabState, outcome: FontOutcome) {
             eprintln!("[pluto] font failed: {url}");
         }
     }
+    publish_fonts_state(state);
 }
 
 /// Record 154: how many pending stylesheets one commit retries.

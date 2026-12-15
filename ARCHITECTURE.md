@@ -3085,6 +3085,57 @@ privacy controls, and extensibility.
   unaffected sibling can be stale; CSS animation seek is
   not plumbed; border styles share one uniform style
   across sides.
+  And a CSS floats round (Record 176 — Joel's pick
+  2026-12-15, from the WPT subset breakdown: floats and
+  the two float TIMEOUT files were the largest remaining
+  chunk). The failures were mostly not float placement:
+  (1) WAAPI keyframes under the CSSOM name `cssFloat`
+  kebab-cased to a nonexistent `css-float`, so float
+  animations sampled nothing (`cssOffset` likewise).
+  (2) `document.fonts` did not exist, so
+  `fonts.ready.then(measure)` threw and explicit-done WPT
+  files never finished — the two TIMEOUTs were not hangs.
+  `FontFace`/`FontFaceSet`/`document.fonts` now exist;
+  the tab thread publishes settled/faces as `@font-face`
+  fetches land and are applied by a layout, and the shim
+  polls that state to resolve `ready`/`load()` and fire
+  `loadingdone`. (Subclassing Pluto's Rust `EventTarget`
+  constructor yields the subclass function as `this`, so
+  the set carries its own listener table.) (3) Window
+  named access was missing: bare `test1`/`removeMe`
+  identifiers now resolve by element `id` (and `name` on
+  embed/form/frame/iframe/img/object), synced at task
+  boundaries, never overwriting an own property, with
+  page assignment shadowing permanently. (4) `float` now
+  computes to `none` when absolutely positioned or
+  boxless (CSS2 §9.7), and a computed-style read of a
+  `display:none` element returns its retained style
+  instead of an empty snapshot. (5) Hit-testing: a
+  negative-z-index float child no longer displaces its
+  static parent, a link's glyphs win over the float box
+  holding them, a text leaf inside a float no longer
+  intrudes into its own line plan (floats establish a
+  BFC), inline elements report glyph-union geometry, and
+  a clean geometry/hit read that answers empty flushes
+  once per revision (the retained tree can predate the
+  parse). WPT 20-file subset 289/307 (18 OK / 2 TIMEOUT)
+  → 320/329 (20 OK / 0 TIMEOUT); floats 78/113 →
+  107/113, floats-clear stays 42/42, borders 168/168,
+  abspos 1/6 → 3/6. Remaining: intrinsic sizing of
+  inline content with floats (6 subtests — min/max-content
+  text contribution next to floats) and the abspos
+  containing block for a block-in-inline inside a
+  relative inline (3 subtests — the inline ancestor has
+  no layout box, so percentages resolve against the
+  initial containing block). Limits: JS-constructed
+  `FontFace`s do not reach the layout font system;
+  late-stylesheet `@font-face` faces are not fetched;
+  named access syncs at task boundaries, not live;
+  multi-match named access is an array, not a live
+  `HTMLCollection`. Rider: the unused
+  `[workspace.dependencies.pluto-ext-sdk]` entry is gone
+  (nothing inherited it; the sample path-deps it), so the
+  workspace builds warning-free.
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

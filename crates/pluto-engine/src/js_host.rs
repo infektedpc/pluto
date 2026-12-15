@@ -150,6 +150,25 @@ pub struct BrowserDomHost {
     /// `window.onerror` / host error reports, shared with the tab
     /// thread (which logs them to the shell).
     errors: Rc<std::sync::Mutex<Vec<String>>>,
+    /// Font loading state for `document.fonts` (record 176),
+    /// published by the tab thread (it owns the `@font-face`
+    /// fetch pipeline): `(settled, [(family, status)])`. See
+    /// `DomHost::fonts_state`.
+    pub fonts_state: (bool, Vec<(String, String)>),
+    /// Dom revision at the last forced geometry flush (record
+    /// 176): a clean geometry/hit-test read that comes back
+    /// empty may mean the actor's retained tree predates the
+    /// parse (parser insertions mark nothing dirty, so the
+    /// dirty check alone never flushes) — flush once per
+    /// revision and retry, instead of answering the zero rect
+    /// / null hit for a laid-out page.
+    geometry_flush_revision: Option<u64>,
+    /// Last `(target, revision)` a computed-style read
+    /// flushed for solely because the target was uncached
+    /// (record 176): one attempt per target per revision —
+    /// a fresh interpolation target whose style never lands
+    /// in the cache must not re-flush on every read.
+    target_flush_attempt: Option<(DomKey, u64)>,
     /// Set when a mutation marks the document dirty; the tab
     /// thread's frame tick reads and clears it, then asks the loop
     /// for a rendering opportunity.
@@ -412,6 +431,9 @@ impl BrowserDomHost {
             base_url: base_url.to_string(),
             forced_flushes: 0,
             errors,
+            fonts_state: (true, Vec::new()),
+            geometry_flush_revision: None,
+            target_flush_attempt: None,
             render_requested,
             implicit_open_done: false,
             pending_navigation: None,
@@ -497,6 +519,7 @@ impl BrowserDomHost {
         // A new arena means new keys: drop every cached result,
         // or an old key could validate against a new node.
         self.query_cache.lock().unwrap().clear();
+        self.geometry_flush_revision = None;
     }
 
     /// Update the viewport the forced-flush rebuilds use.
@@ -1188,7 +1211,22 @@ impl BrowserDomHost {
     fn flush_styles(&mut self, sample_id: Option<DomKey>) {
         let now = std::time::Instant::now();
         let revision = self.dom.lock().unwrap().revision();
-        if self.last_flush_revision != Some(revision) {
+        // Record 176: also flush when the read target has no
+        // full computed-style cache entry yet (a
+        // `display:none` element never lands in a layout
+        // outcome, so revision alone would skip forever and
+        // `getComputedStyle(el).float` read `undefined`).
+        let target_uncached = sample_id.is_some_and(|id| {
+            self.target_flush_attempt != Some((id, revision))
+                && self.computed_styles.get(&id).is_none_or(|pairs| {
+                    !pairs.iter().any(|(p, _)| p == "float")
+                })
+        });
+        if target_uncached {
+            self.target_flush_attempt =
+                sample_id.map(|id| (id, revision));
+        }
+        if self.last_flush_revision != Some(revision) || target_uncached {
             // Not counted in `forced_flushes`: that counter is
             // the geometry-flush (layout thrash) metric, and a
             // style-only flush is not a layout.
@@ -1226,6 +1264,7 @@ impl BrowserDomHost {
                     viewport: self.viewport,
                     state: self.element_state.clone(),
                     animation_overrides: overrides,
+                    target: sample_id,
                     reply: reply_tx,
                 })
                 .is_ok();
@@ -1466,7 +1505,16 @@ impl BrowserDomHost {
     /// `None` when there is no document or the flush send
     /// failed, so the caller answers empty.
     fn flush_for_hit_test(&mut self) -> Option<()> {
-        if !self.dom_is_dirty() {
+        self.flush_geometry_tree(false)
+    }
+
+    /// Force the actor's retained tree current (record 176):
+    /// `force` flushes even when nothing is dirty — the
+    /// retained tree can predate the parse (parser insertions
+    /// mark nothing dirty), so a clean read that answers
+    /// empty is retried after one flush per Dom revision.
+    fn flush_geometry_tree(&mut self, force: bool) -> Option<()> {
+        if !force && !self.dom_is_dirty() {
             return Some(());
         }
         self.forced_flushes += 1;
@@ -1490,7 +1538,37 @@ impl BrowserDomHost {
             return None;
         }
         let _ = flush_rx.recv_timeout(GEOMETRY_TIMEOUT);
+        self.geometry_flush_revision =
+            Some(self.dom.lock().unwrap().revision());
         Some(())
+    }
+
+    /// One hit-test against the actor's retained tree, no
+    /// flushing (record 176 split for the stale-tree retry).
+    fn hit_test_once(&mut self, x: f32, y: f32) -> Option<DomKey> {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .layout_tx
+            .send(LayoutJob::HitTestSync {
+                x,
+                y,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        // `std` channel + `recv_timeout`, like `geometry`: the
+        // tab thread runs inside a tokio runtime on the
+        // headless path, where `oneshot::blocking_recv` panics.
+        rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()
+    }
+
+    /// True when a forced flush at the current Dom revision
+    /// has not happened yet (record 176 stale-tree retry).
+    fn geometry_flush_stale(&self) -> bool {
+        self.geometry_flush_revision
+            != Some(self.dom.lock().unwrap().revision())
     }
 
     /// Clear every dirty flag (called by the tab thread after a
@@ -1993,6 +2071,26 @@ impl DomHost for BrowserDomHost {
         // Round 2 (record 87): the Dom's id index — O(1) instead
         // of a full-tree walk per call.
         self.dom.lock().unwrap().get_element_by_id(id)
+    }
+
+    fn named_elements(
+        &self,
+        known_revision: Option<u64>,
+    ) -> (u64, Vec<(String, DomKey)>) {
+        // Record 176: window named access, read off the Dom's
+        // id/tag indexes and stamped with the revision. An
+        // unchanged revision answers empty pairs — cloning
+        // every id on every task sync was the slow path.
+        let dom = self.dom.lock().unwrap();
+        let revision = dom.revision();
+        if known_revision == Some(revision) {
+            return (revision, Vec::new());
+        }
+        (revision, dom.named_elements())
+    }
+
+    fn fonts_state(&self) -> (bool, Vec<(String, String)>) {
+        self.fonts_state.clone()
     }
 
     fn text_content(&self, key: DomKey) -> Option<String> {
@@ -2586,6 +2684,32 @@ impl DomHost for BrowserDomHost {
         // geometry question — the tab thread's frame tick still
         // re-lays out and submits a fresh display list, and clears
         // the bits then.
+        let answer = rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten();
+        if answer.is_some() || dirty {
+            if dirty {
+                self.geometry_flush_revision =
+                    Some(self.dom.lock().unwrap().revision());
+            }
+            return answer;
+        }
+        // Record 176: a clean read with no box may be a stale
+        // retained tree (it can predate the parse — parser
+        // insertions mark nothing dirty), not a boxless
+        // element. Flush once per revision and retry; a
+        // genuinely boxless element (`display: none`) still
+        // answers `None`, just after one flush.
+        if !self.geometry_flush_stale() {
+            return None;
+        }
+        self.flush_geometry_tree(true)?;
+        let (tx, rx) = mpsc::channel();
+        if self
+            .layout_tx
+            .send(LayoutJob::Geometry { id: key, reply: tx })
+            .is_err()
+        {
+            return None;
+        }
         rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()
     }
 
@@ -2597,22 +2721,15 @@ impl DomHost for BrowserDomHost {
     /// its retained tree.
     fn hit_test(&mut self, x: f32, y: f32) -> Option<DomKey> {
         self.flush_for_hit_test()?;
-        let (tx, rx) = mpsc::channel();
-        if self
-            .layout_tx
-            .send(LayoutJob::HitTestSync {
-                x,
-                y,
-                reply: tx,
-            })
-            .is_err()
-        {
-            return None;
+        let answer = self.hit_test_once(x, y);
+        if answer.is_some() || !self.geometry_flush_stale() {
+            return answer;
         }
-        // `std` channel + `recv_timeout`, like `geometry`: the tab
-        // thread runs inside a tokio runtime on the headless path,
-        // where `oneshot::blocking_recv` panics.
-        rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()
+        // Record 176: same stale-retained-tree retry as
+        // `geometry` — a null hit on a laid-out page is the
+        // tree predating the parse, not empty space.
+        self.flush_geometry_tree(true)?;
+        self.hit_test_once(x, y)
     }
 
     /// Every element at the point, topmost-first (record 129):
@@ -2727,7 +2844,31 @@ impl DomHost for BrowserDomHost {
         {
             return None;
         }
-        let mut m = rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()?;
+        let answer = rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten();
+        let mut m = match answer {
+            Some(m) => {
+                if dirty {
+                    self.geometry_flush_revision =
+                        Some(self.dom.lock().unwrap().revision());
+                }
+                m
+            }
+            None if !dirty && self.geometry_flush_stale() => {
+                // Record 176 stale-retained-tree retry, as in
+                // `geometry`.
+                self.flush_geometry_tree(true)?;
+                let (tx, rx) = mpsc::channel();
+                if self
+                    .layout_tx
+                    .send(LayoutJob::BoxMetrics { id: key, reply: tx })
+                    .is_err()
+                {
+                    return None;
+                }
+                rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten()?
+            }
+            None => return None,
+        };
         if self.document_element() == Some(key) {
             if let Some((x, y)) = self.viewport_scroll_overlay {
                 m.scroll_left = x as f64;
@@ -4190,6 +4331,12 @@ impl DomHost for SharedHost {
     }
     fn get_element_by_id(&self, id: &str) -> Option<DomKey> {
         self.0.lock().unwrap().get_element_by_id(id)
+    }
+    fn named_elements(&self, known_revision: Option<u64>) -> (u64, Vec<(String, DomKey)>) {
+        self.0.lock().unwrap().named_elements(known_revision)
+    }
+    fn fonts_state(&self) -> (bool, Vec<(String, String)>) {
+        self.0.lock().unwrap().fonts_state()
     }
     fn text_content(&self, key: DomKey) -> Option<String> {
         self.0.lock().unwrap().text_content(key)
