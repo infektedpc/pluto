@@ -302,6 +302,14 @@ struct Tab {
     thumbnail: SharedThumbnail,
     /// The address bar's text for this tab.
     url_input: String,
+    /// Record 179: the user has typed an unsubmitted address
+    /// (differs from the committed URL's display form). Worker
+    /// events (a stale `DidCommit`, `pushState`) must not
+    /// clobber the typed text, and a captured Enter while this
+    /// is set navigates even if the text input lost focus
+    /// (Joel: typed digg.com / clicktheredbutton.com, nothing
+    /// happened, tab kept the old page).
+    url_input_dirty: bool,
     /// The committed URL for this tab.
     active_url: String,
     /// The status line's text for this tab.
@@ -490,6 +498,7 @@ impl Tab {
             favicon_by_origin: std::collections::HashMap::new(),
             thumbnail: Arc::new(std::sync::Mutex::new(ThumbnailSlot::default())),
             url_input: address_display(&url).to_string(), // Record 161: a new tab's about:blank shows as an empty bar.
+            url_input_dirty: false,
             active_url: url.clone(),
             status: format!("Loading {url}…"),
             pending_url: Some(url),
@@ -585,7 +594,26 @@ impl Tab {
                     .filter(|(_, ok)| !*ok)
                     .map(|(name, _)| name.as_str())
                     .collect();
-                Some(format!("sandbox self-test failed: {}", checks.join(", ")))
+                // Record 179: `seccomp-ptrace` failing in LOG
+                // mode (PLUTO_SANDBOX_LOG=1 in the renderer) is
+                // expected — the filter logs, not blocks — and
+                // the renderer now reports that mode explicitly.
+                // Say which it is; never hide either: LOG mode
+                // is still an unenforced sandbox, and a ptrace
+                // failure WITHOUT log mode (Joel's box, env
+                // unset) is a filter that is not enforcing.
+                let log_mode = self
+                    .sandbox_self_test
+                    .iter()
+                    .any(|(name, ok)| name == "seccomp-log-mode" && *ok);
+                if log_mode && checks == ["seccomp-ptrace"] {
+                    Some(
+                        "sandbox LOG mode (PLUTO_SANDBOX_LOG=1): seccomp logging, not enforcing"
+                            .to_string(),
+                    )
+                } else {
+                    Some(format!("sandbox self-test failed: {}", checks.join(", ")))
+                }
             }
             SandboxState::InProcess => {
                 Some("renderer running in-process (unsandboxed)".to_string())
@@ -1307,6 +1335,9 @@ pub struct PlutoBrowser {
 pub enum Message {
     UrlChanged(String),
     Navigate,
+    /// Record 179: captured Enter while an unsubmitted address
+    /// edit exists (the text input may have lost focus).
+    AddressEnterFallback,
     Back,
     Forward,
     Reload,
@@ -3100,6 +3131,7 @@ impl PlutoBrowser {
             let tab = &mut self.tabs[tab_index];
             tab.active_url = url.clone();
             tab.url_input = address_display(&url).to_string(); // Record 161: about:blank shows empty.
+            tab.url_input_dirty = false;
             tab.title = url.clone();
             match restore_scroll {
                 Some(scroll) => tab.pending_scroll_restore = Some(scroll),
@@ -8148,6 +8180,22 @@ fn captured_key_event(
                 ..
             },
         ) => Some(Message::ToggleDevTools),
+        // Record 179: Enter captured by SOME widget while the
+        // address bar holds an unsubmitted edit. If the address
+        // input itself has focus its on_submit already fired
+        // Navigate and cleared the dirty flag, so the handler
+        // no-ops; if focus was lost (view rebuild), this is the
+        // navigation Joel typed and never got.
+        cosmic::iced::event::Event::Keyboard(
+            cosmic::iced::keyboard::Event::KeyPressed {
+                key:
+                    cosmic::iced::keyboard::Key::Named(
+                        cosmic::iced::keyboard::key::Named::Enter,
+                    ),
+                repeat: false,
+                ..
+            },
+        ) => Some(Message::AddressEnterFallback),
         _ => None,
     }
 }
@@ -8685,12 +8733,25 @@ impl Application for PlutoBrowser {
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
             Message::UrlChanged(val) => {
-                self.active_mut().url_input = val;
+                let tab = self.active_mut();
+                tab.url_input_dirty =
+                    val != address_display(&tab.active_url);
+                tab.url_input = val;
                 // Stage 21: typing in the address bar means the
                 // terminal input is not focused — Tab / Up / Down
                 // go to the page again, not the terminal.
                 if let Some(panel) = self.devtools_panel.as_mut() {
                     panel.terminal_focused = false;
+                }
+            }
+            Message::AddressEnterFallback => {
+                if self.active().url_input_dirty
+                    && self.bookmark_dialog.is_none()
+                    && self.download_dialog.is_none()
+                    && self.find_bar.is_none()
+                    && self.devtools_panel.is_none()
+                {
+                    return self.update(Message::Navigate);
                 }
             }
             Message::Navigate => {
@@ -9112,7 +9173,9 @@ impl Application for PlutoBrowser {
                         self.start_address_glow_fade(tab_index);
                         let tab = &mut self.tabs[tab_index];
                         tab.active_url = url.clone();
-                        tab.url_input = address_display(&url).to_string(); // Record 161: about:blank shows empty.
+                        if !tab.url_input_dirty {
+                            tab.url_input = address_display(&url).to_string();
+                        }
                         // Google hunt 2026-11-28: this commit
                         // belongs to `epoch`. Only clobber the
                         // title with the URL when no title for
@@ -10128,7 +10191,9 @@ impl Application for PlutoBrowser {
                             });
                             tab.history_index = tab.history.len() - 1;
                             tab.active_url = url.clone();
-                            tab.url_input = address_display(&url).to_string(); // Record 161: about:blank shows empty.
+                            if !tab.url_input_dirty {
+                                tab.url_input = address_display(&url).to_string();
+                            }
                             (tab.id, is_active)
                         };
                         if persist {
@@ -10166,7 +10231,9 @@ impl Application for PlutoBrowser {
                                 tab.history_index = tab.history.len() - 1;
                             }
                             tab.active_url = url.clone();
-                            tab.url_input = address_display(&url).to_string(); // Record 161: about:blank shows empty.
+                            if !tab.url_input_dirty {
+                                tab.url_input = address_display(&url).to_string();
+                            }
                             (tab.id, if is_active { old_url } else { None })
                         };
                         if let Some(old_url) = persist {
@@ -17658,7 +17725,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.45"));
+        assert!(response.output.contains("pluto 0.10.46"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -18055,7 +18122,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.45"));
+        assert!(version.output.contains("0.10.46"));
         // The IPC protocol version (Record 172 bumped it 29 ->
         // 30: the capture channel, appended last so existing
         // postcard discriminants never move).
@@ -18096,7 +18163,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.45"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.46"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app
@@ -18506,6 +18573,45 @@ mod tests {
     // Record 125 (M10 Rec 3): the sandbox state derivation, the
     // event log, and the shell-side handling of `SandboxReport`,
     // `RendererMode`, and `RendererCrashed`.
+
+    #[test]
+    fn record179_sandbox_log_mode_suffix_is_explicit() {
+        let mut tab = Tab::new(0, "https://example.com/".to_string());
+        tab.sandbox_layers = vec![("seccomp".to_string(), true)];
+        // LOG mode reported: expected failure, named as such.
+        tab.sandbox_self_test = vec![
+            ("seccomp-ptrace".to_string(), false),
+            ("seccomp-log-mode".to_string(), true),
+            ("seccomp-mode=2".to_string(), true),
+        ];
+        assert_eq!(
+            tab.sandbox_status_suffix().as_deref(),
+            Some("sandbox LOG mode (PLUTO_SANDBOX_LOG=1): seccomp logging, not enforcing")
+        );
+        // No log mode (Joel's box): the failure stays a failure.
+        tab.sandbox_self_test = vec![
+            ("seccomp-ptrace".to_string(), false),
+            ("seccomp-mode=2".to_string(), true),
+            ("seccomp-ptrace-errno=0".to_string(), true),
+        ];
+        assert_eq!(
+            tab.sandbox_status_suffix().as_deref(),
+            Some("sandbox self-test failed: seccomp-ptrace")
+        );
+    }
+
+    #[test]
+    fn record179_typed_address_survives_and_enter_fallback_navigates() {
+        let (dir, home, mut app) = test_shell("record179-nav");
+        let _ = app.update(Message::UrlChanged("digg.com".to_string()));
+        assert!(app.active().url_input_dirty);
+        // Enter captured elsewhere (focus lost): still navigates.
+        let _ = app.update(Message::AddressEnterFallback);
+        assert_eq!(app.active().active_url, "https://digg.com");
+        assert!(!app.active().url_input_dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
 
     #[test]
     fn record125_sandbox_state_derivation() {

@@ -479,11 +479,39 @@ fn run_sandbox_self_test(program: &SeccompProgram) -> Vec<(String, bool)> {
         libc::close(write_fd);
         libc::fcntl(read_fd, libc::F_SETFL, libc::O_NONBLOCK);
     }
-    let (reported, killed_by_seccomp, install_errno) = drain_self_test_pipe(read_fd, pid);
+    let (reported, killed_by_seccomp, install_errno, mode, ptrace_errno) =
+        drain_self_test_pipe(read_fd, pid);
     unsafe {
         libc::close(read_fd);
     }
-    let finalised = finalize_self_test(&reported, &expected, killed_by_seccomp);
+    let mut finalised = finalize_self_test(&reported, &expected, killed_by_seccomp);
+    // Record 179: surface the grandchild's diagnostics. The
+    // mode/errno ride as informational entries (ok=true; the
+    // failure itself is `seccomp-ptrace`) so the shell can
+    // distinguish LOG mode from a non-enforcing filter, and the
+    // stderr line carries the raw numbers for a pasted log.
+    if let Some(mode) = mode {
+        finalised.push((format!("seccomp-mode={mode}"), true));
+    }
+    if let Some(errno) = ptrace_errno {
+        finalised.push((format!("seccomp-ptrace-errno={errno}"), true));
+    }
+    if env_flag_on(SANDBOX_LOG_ENV) {
+        finalised.push(("seccomp-log-mode".to_string(), true));
+    }
+    if finalised
+        .iter()
+        .any(|(name, ok)| name == "seccomp-ptrace" && !*ok)
+    {
+        sandbox_warn(&format!(
+            "self-test: seccomp-ptrace returned (mode={} ptrace-errno={} log-mode={}) — filter not enforcing",
+            mode.map(|m| m.to_string()).unwrap_or_else(|| "?".into()),
+            ptrace_errno
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "?".into()),
+            env_flag_on(SANDBOX_LOG_ENV),
+        ));
+    }
     // Record 137: a failed grandchild install is now visible —
     // the errno goes to the child's stderr (the channel Joel
     // pastes from) and the `seccomp-install` probe rides the
@@ -516,10 +544,11 @@ fn run_sandbox_self_test(program: &SeccompProgram) -> Vec<(String, bool)> {
 /// [`sigsys_handler`]) — and the grandchild's seccomp-install
 /// errno, if it reported one (record 137, see
 /// [`parse_install_errno`]).
-fn drain_self_test_pipe(
-    read_fd: RawFd,
-    pid: libc::pid_t,
-) -> (Vec<(String, bool)>, bool, Option<i32>) {
+/// (probe lines, died-to-seccomp, install errno, seccomp mode,
+/// ptrace errno) — record 179 added the last two diagnostics.
+type SelfTestDrain = (Vec<(String, bool)>, bool, Option<i32>, Option<i32>, Option<i32>);
+
+fn drain_self_test_pipe(read_fd: RawFd, pid: libc::pid_t) -> SelfTestDrain {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 256];
@@ -569,7 +598,13 @@ fn drain_self_test_pipe(
     }
     let killed_by_seccomp = (libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS)
         || (libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 127);
-    (parse_self_test_lines(&buf), killed_by_seccomp, parse_install_errno(&buf))
+    (
+        parse_self_test_lines(&buf),
+        killed_by_seccomp,
+        parse_install_errno(&buf),
+        parse_value_line(&buf, "seccomp-mode"),
+        parse_value_line(&buf, "seccomp-ptrace-errno"),
+    )
 }
 
 /// The grandchild's seccomp-install errno, if it reported one:
@@ -578,9 +613,16 @@ fn drain_self_test_pipe(
 /// non-numeric value — is no errno, not a made-up one. Pure —
 /// unit-tested without forking.
 fn parse_install_errno(buf: &[u8]) -> Option<i32> {
+    parse_value_line(buf, "seccomp-install-errno")
+}
+
+/// Parse a `name=<decimal>` diagnostic line from the grandchild
+/// pipe (record 137 errno, record 179 mode/ptrace-errno). Pure.
+fn parse_value_line(buf: &[u8], name: &str) -> Option<i32> {
     let text = String::from_utf8_lossy(buf);
     text.lines().find_map(|line| {
-        line.strip_prefix("seccomp-install-errno=")?
+        line.strip_prefix(name)?
+            .strip_prefix('=')?
             .parse::<i32>()
             .ok()
     })
@@ -810,11 +852,28 @@ fn sandbox_self_test_grandchild(write_fd: RawFd, run_net_probe: bool) {
     if run_net_probe {
         self_test_write(write_fd, "net-loopback-down", probe_loopback_down());
     }
+    // Record 179 diagnostics: report the kernel's view of the
+    // filter mode (PR_GET_SECCOMP: 0=none, 1=strict, 2=filter)
+    // BEFORE the ptrace probe, so a failure distinguishes
+    // "no filter installed" (mode 0) from "filter installed but
+    // not enforcing" (mode 2 + ptrace returned — LOG mode or a
+    // kernel/action problem). Joel's box (LOG env unset) showed
+    // only `seccomp-ptrace=FAIL`; the next run must say why.
+    let mode = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
+    self_test_write_value(write_fd, "seccomp-mode", mode);
     // LAST: `ptrace` is never allow-listed. A live filter kills
     // this call (SIGSYS, or the TRAP handler's exit 127) before
     // it returns; reaching the write below proves the filter did
-    // not enforce.
-    let _ = unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) };
+    // not enforce. Report its errno too: success (0) means the
+    // syscall ran (LOG mode); EPERM means something else denied
+    // it without the filter killing us.
+    let ret = unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) };
+    let errno = if ret == 0 {
+        0
+    } else {
+        io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+    };
+    self_test_write_value(write_fd, "seccomp-ptrace-errno", errno);
     self_test_write(write_fd, "seccomp-ptrace", false);
 }
 
@@ -1389,15 +1448,40 @@ fn install_seccomp_filter(prog: &[libc::sock_filter]) -> io::Result<()> {
         len: prog.len() as u16,
         filter: prog.as_ptr() as *mut libc::sock_filter,
     };
+    // Record 179: install via seccomp(2) with TSYNC so EVERY
+    // thread of the renderer is filtered, not only the calling
+    // one (prctl PR_SET_SECCOMP is per-thread; threads spawned
+    // before the hook — tokio blocking pool, layout/tab actors
+    // in respawn paths — would otherwise run unfiltered while
+    // the self-test grandchild, forked from the filtered thread,
+    // reported a healthy sandbox). Fall back to prctl only when
+    // the syscall itself is unavailable (ENOSYS/EINVAL on old
+    // kernels); a TSYNC conflict (threads with differing
+    // filters) is a real error and surfaces.
     let ret = unsafe {
-        libc::prctl(
-            libc::PR_SET_SECCOMP,
-            libc::SECCOMP_MODE_FILTER,
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            libc::SECCOMP_FILTER_FLAG_TSYNC,
             &fprog as *const libc::sock_fprog,
         )
     };
     if ret != 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EINVAL)) {
+            let ret = unsafe {
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &fprog as *const libc::sock_fprog,
+                )
+            };
+            if ret != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        return Err(err);
     }
     Ok(())
 }

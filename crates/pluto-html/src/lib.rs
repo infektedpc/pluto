@@ -723,26 +723,40 @@ impl Dom {
     /// children when none; with `flatten`, slot elements in the
     /// result are replaced by their own flattened assigned nodes.
     pub fn assigned_nodes_flattened(&self, slot: NodeId, flatten: bool) -> Vec<NodeId> {
-        let assigned = self.assigned_nodes(slot);
-        if !flatten {
-            return assigned;
-        }
-        let base = if assigned.is_empty() {
-            self.children(slot).to_vec()
-        } else {
-            assigned
-        };
-        let mut out = Vec::new();
-        for node in base {
-            if self.tag(node) == Some("slot")
-                && self.containing_shadow_root(node).is_some()
-            {
-                out.extend(self.assigned_nodes_flattened(node, true));
-            } else {
-                out.push(node);
+        // Record 179: a slot assigned (transitively) to itself
+        // through nested shadow hosts must not recurse forever.
+        fn inner(
+            dom: &Dom,
+            slot: NodeId,
+            flatten: bool,
+            seen: &mut Vec<NodeId>,
+        ) -> Vec<NodeId> {
+            if seen.contains(&slot) {
+                return Vec::new();
             }
+            seen.push(slot);
+            let assigned = dom.assigned_nodes(slot);
+            if !flatten {
+                return assigned;
+            }
+            let base = if assigned.is_empty() {
+                dom.children(slot).to_vec()
+            } else {
+                assigned
+            };
+            let mut out = Vec::new();
+            for node in base {
+                if dom.tag(node) == Some("slot")
+                    && dom.containing_shadow_root(node).is_some()
+                {
+                    out.extend(inner(dom, node, true, seen));
+                } else {
+                    out.push(node);
+                }
+            }
+            out
         }
-        out
+        inner(self, slot, flatten, &mut Vec::new())
     }
 
     /// The slot `node` is assigned to, if its parent is a shadow

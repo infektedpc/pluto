@@ -806,6 +806,14 @@ pub struct ComputedStyle {
     /// Computed line height in px (already resolved: number and `%`
     /// are multiples of the font size, `normal` is 1.2x).
     pub line_height: f32,
+    /// Record 179: when `line-height` is `normal` or a unitless
+    /// number, CSS inherits the FACTOR, not the px — a child with
+    /// a bigger font recomputes (68px h1 under a 16px body got
+    /// the body's 19.2px line height and its lines collided,
+    /// theuselessweb.com). `Some(factor)` = factor form (px is
+    /// `factor * font_size`, recomputed after the cascade);
+    /// `None` = a length/percentage, which inherits as px.
+    pub line_height_factor: Option<f32>,
     pub font_family: String,
     pub font_style: FontStyle,
     pub color: [u8; 3],
@@ -1097,6 +1105,7 @@ impl ComputedStyle {
             inset: [None; 4],
             font_size: 16.0,
             line_height: 16.0 * 1.2,
+            line_height_factor: Some(1.2),
             font_family: "sans-serif".to_string(),
             font_style: FontStyle::Normal,
             color: [0, 0, 0],
@@ -6719,6 +6728,27 @@ impl<'a, 't> Builder<'a, 't> {
         id: DomId,
         parent_style: &ComputedStyle,
     ) -> Option<TaffyId> {
+        // Record 179: recursion guard. A composed-tree cycle
+        // (slot/shadow) or a pathological deep tree must not
+        // overflow the layout thread stack and abort the
+        // renderer (wikipedia.org portal did exactly that).
+        // Browsers cap layout depth; past the cap the subtree
+        // builds nothing and the page still paints.
+        thread_local! {
+            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct DepthGuard;
+        impl Drop for DepthGuard {
+            fn drop(&mut self) {
+                DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = DEPTH.with(|d| { let v = d.get() + 1; d.set(v); v });
+        let _guard = DepthGuard;
+        if depth > 512 {
+            eprintln!("[pluto-layout] build_node depth cap at {:?} tag={:?}", id, self.dom.tag(id));
+            return None;
+        }
         // Stage 15 (M7 Phase 1, Rec 2): an `<svg>` / `<canvas>` with
         // an author `display: block` is still a replaced-element
         // leaf — its children must never build (no boxes, no leaked
@@ -13140,6 +13170,11 @@ fn resolve_style(
     // Record 114: gradient stops / box-shadow colors deferred
     // for `currentcolor` resolve against the final `color`.
     resolve_currentcolor_deferred(&mut style);
+    // Record 179: factor-form line-height recomputes against
+    // THIS element's font size (inherited factor, own font).
+    if let Some(factor) = style.line_height_factor {
+        style.line_height = factor * style.font_size;
+    }
     // Record 176: `float` computes to `none` when the element
     // generates no box (`display: none` / `contents`) or is
     // absolutely positioned (CSS2 §9.7 — `position: absolute`
@@ -13267,6 +13302,9 @@ fn resolve_pseudo_style(
     resolve_currentcolor_deferred(&mut style);
     // No `content` means no generated box.
     style.content.as_ref()?;
+    if let Some(factor) = style.line_height_factor {
+        style.line_height = factor * style.font_size;
+    }
     Some(Arc::new(style))
 }
 
@@ -14042,13 +14080,17 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "font-family" => style.font_family = source.font_family.clone(),
         "font-weight" => style.bold = source.bold,
         "font-style" => style.font_style = source.font_style,
-        "line-height" => style.line_height = source.line_height,
+        "line-height" => {
+            style.line_height = source.line_height;
+            style.line_height_factor = source.line_height_factor;
+        }
         "font" => {
             style.font_size = source.font_size;
             style.font_family = source.font_family.clone();
             style.bold = source.bold;
             style.font_style = source.font_style;
             style.line_height = source.line_height;
+            style.line_height_factor = source.line_height_factor;
         }
         "color" => style.color = source.color,
         "fill" => style.fill = source.fill.clone(),
@@ -14729,18 +14771,36 @@ fn apply_decl(
             // conflated `1.6` with `1.6px`.
             Value::Length(v) => {
                 style.line_height = *v;
+                style.line_height_factor = None;
             }
-            Value::Percentage(p) => style.line_height = style.font_size * p / 100.0,
-            Value::Em(v) => style.line_height = style.font_size * v,
-            Value::Rem(v) => style.line_height = root_font_size * v,
-            Value::Vh(v) => style.line_height = viewport.1 * v / 100.0,
-            Value::Vw(v) => style.line_height = viewport.0 * v / 100.0,
+            Value::Percentage(p) => {
+                style.line_height = style.font_size * p / 100.0;
+                style.line_height_factor = None;
+            }
+            Value::Em(v) => {
+                style.line_height = style.font_size * v;
+                style.line_height_factor = None;
+            }
+            Value::Rem(v) => {
+                style.line_height = root_font_size * v;
+                style.line_height_factor = None;
+            }
+            Value::Vh(v) => {
+                style.line_height = viewport.1 * v / 100.0;
+                style.line_height_factor = None;
+            }
+            Value::Vw(v) => {
+                style.line_height = viewport.0 * v / 100.0;
+                style.line_height_factor = None;
+            }
             Value::Keyword(k) if k == "normal" => {
-                style.line_height = style.font_size * 1.2
+                style.line_height = style.font_size * 1.2;
+                style.line_height_factor = Some(1.2);
             }
             Value::Raw(raw) => {
                 if let Ok(n) = raw.trim().parse::<f32>() {
                     style.line_height = n * style.font_size;
+                    style.line_height_factor = Some(n);
                 }
             }
             _ => {}
@@ -21735,12 +21795,20 @@ mod tests {
             "plain text is glyphs"
         );
         // Empty body area (below the listing, above the second
-        // rule — the document is only 125px tall): the body is
-        // hit, but no glyph is there — the cursor stays the
-        // default arrow.
+        // rule): the body is hit, but no glyph is there — the
+        // cursor stays the default arrow. Record 179: the h1's
+        // line-height is now 1.2 x 32px (factor inheritance),
+        // so the listing sits ~19px lower than the old probe.
         let body = find_element(&dom, root, "body").expect("body exists");
-        assert_eq!(tree.hit_test(500.0, 110.0), Some(body));
-        assert!(!tree.glyph_at(500.0, 110.0), "empty area has no glyph");
+        let ul = find_element(&dom, root, "ul").expect("ul exists");
+        let ul_box = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom == Some(ul))
+            .expect("ul box exists");
+        let empty_y = ul_box.y + ul_box.height + 4.0;
+        assert_eq!(tree.hit_test(500.0, empty_y), Some(body));
+        assert!(!tree.glyph_at(500.0, empty_y), "empty area has no glyph");
     }
 
     #[test]
@@ -27400,4 +27468,64 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn record179_line_height_factor_inherits_as_factor() {
+        // theuselessweb.com: 68px h1 under 16px body inherited
+        // the body's 19.2px line height; heading lines collided.
+        let html = "<body><h1>TAKE ME</h1><p class=\"unit\">x</p><p class=\"px\">y</p></body>";
+        let dom = parse_html(html);
+        let styles = styles_for(
+            html,
+            "h1 { font-size: 68px; } body { line-height: 1.5; } .unit { font-size: 40px; } .px { font-size: 40px; line-height: 20px; }",
+            (1024.0, 768.0),
+        );
+        let find = |tag: &str| {
+            dom.all_node_ids()
+                .into_iter()
+                .find(|&id| dom.tag(id) == Some(tag))
+                .unwrap()
+        };
+        let h1 = styles.get(&find("h1")).unwrap();
+        assert_eq!(h1.line_height, 68.0 * 1.5);
+        let ps: Vec<_> = dom
+            .all_node_ids()
+            .into_iter()
+            .filter(|&id| dom.tag(id) == Some("p"))
+            .collect();
+        assert_eq!(styles.get(&ps[0]).unwrap().line_height, 60.0);
+        assert_eq!(styles.get(&ps[1]).unwrap().line_height, 20.0);
+    }
+
+    #[test]
+    fn record179_deep_tree_builds_without_overflow() {
+        // 600-deep nesting: past the 512 build cap, layout must
+        // still return a tree instead of aborting the thread.
+        let mut html = String::from("<body>");
+        for _ in 0..600 {
+            html.push_str("<div>");
+        }
+        html.push_str("deep");
+        for _ in 0..600 {
+            html.push_str("</div>");
+        }
+        html.push_str("</body>");
+        // Production layout runs on a 64 MiB stack thread
+        // (record 179); the test thread's 2 MiB is not the
+        // condition being proven.
+        let boxes = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let dom = parse_html(&html);
+                let sheet = Stylesheet::parse("");
+                let tree =
+                    LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+                        .expect("layout builds");
+                tree.boxes.len()
+            })
+            .unwrap()
+            .join()
+            .expect("layout thread survives");
+        assert!(boxes > 0);
+    }
 }

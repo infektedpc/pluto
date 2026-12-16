@@ -302,7 +302,57 @@ async fn run_renderer_bridge(
                         .send(&cmd)
                         .await
                         .is_err();
-                    if send_failed {
+                    if send_failed
+                        && matches!(cmd, BrowserToRenderer::CommitNavigation { .. })
+                        && !shutting_down
+                    {
+                        // Record 179: the renderer died before
+                        // this navigation (msn.com: layout stack
+                        // overflow aborted the child, the NEXT
+                        // command's send failed and the tab showed
+                        // "Renderer crashed: renderer IPC send
+                        // failed"). A navigation is exactly the
+                        // revive signal the no-renderer arm below
+                        // uses — respawn and resend instead of
+                        // reporting a crash for a page that never
+                        // got its chance.
+                        eprintln!(
+                            "[pluto] renderer IPC send failed on navigation; respawning renderer"
+                        );
+                        renderer.take();
+                        match crate::renderer_process::RendererProcess::spawn_with_options(
+                            exe, child_env, tab_id, scripting,
+                        )
+                        .await
+                        {
+                            Ok(mut fresh) => {
+                                if fresh.send(&cmd).await.is_err() {
+                                    report_renderer_crash(
+                                        tab_id,
+                                        &mut output,
+                                        &mut Some(fresh),
+                                        "respawned renderer IPC send failed",
+                                        false,
+                                    )
+                                    .await;
+                                } else {
+                                    renderer = Some(fresh);
+                                }
+                            }
+                            Err(e) => {
+                                let _ = output
+                                    .send(crate::EngineMessage::RendererEvent(
+                                        tab_id,
+                                        RendererToBrowser::RendererCrashed {
+                                            reason: format!(
+                                                "renderer respawn failed: {e}"
+                                            ),
+                                        },
+                                    ))
+                                    .await;
+                            }
+                        }
+                    } else if send_failed {
                         report_renderer_crash(
                             tab_id,
                             &mut output,
@@ -5298,6 +5348,7 @@ fn spawn_tab_threads(tab_id: u64, broker: bool, scripting: bool) -> TabThreads {
     let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
     std::thread::Builder::new()
         .name("pluto-layout".to_string())
+        .stack_size(64 * 1024 * 1024)
         .spawn(move || layout_thread(layout_rx))
         .expect("layout actor thread spawns");
     let (tab_cmd_tx, tab_cmd_rx) = tokio::sync::mpsc::channel::<BrowserToRenderer>(100);
@@ -5306,6 +5357,7 @@ fn spawn_tab_threads(tab_id: u64, broker: bool, scripting: bool) -> TabThreads {
     let shared = SharedLoader::new();
     std::thread::Builder::new()
         .name("pluto-tab".to_string())
+        .stack_size(64 * 1024 * 1024)
         .spawn(move || {
             tab_thread_main(
                 tab_cmd_rx, tab_event_tx, layout_tx2, tab_id, shared, broker, scripting,
@@ -7117,6 +7169,10 @@ fn handle_script_outcome(state: &mut TabState, outcome: ScriptOutcome) {
         } => (epoch, node, src, Err(reason)),
     };
     if epoch != state.nav_epoch {
+        eprintln!(
+            "[pluto] late async script dropped (stale epoch {epoch} != {}): {src}",
+            state.nav_epoch
+        );
         return;
     }
     let was_pending = state
@@ -7129,6 +7185,7 @@ fn handle_script_outcome(state: &mut TabState, outcome: ScriptOutcome) {
         })
         .unwrap_or(false);
     if !was_pending {
+        eprintln!("[pluto] late async script dropped (not pending): {src}");
         return;
     }
     match result {
@@ -12588,10 +12645,11 @@ mod tests {
         let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
         let listing = format!("http://127.0.0.1:{}/", addr.port());
         commit_and_wait(&cmd_tx, &mut event_rx, &listing).await;
-        // On the link text (the link row is y=80..99, the text
+        // On the link text (record 179: h1 line-height factor
+        // inheritance moved the link row to ~y=99..118, the text
         // starts at x=48): navigates to the probe page.
         assert!(
-            click_navigates(&cmd_tx, &mut event_rx, 130.0, 89.0, Duration::from_secs(10)).await,
+            click_navigates(&cmd_tx, &mut event_rx, 130.0, 108.0, Duration::from_secs(10)).await,
             "click on the inline link text must navigate"
         );
         // The click's commit is followed by the probe page's
@@ -12617,13 +12675,13 @@ mod tests {
             .await,
             "click on plain text must not navigate"
         );
-        // On empty body area (below the listing, y=110): no navigation.
+        // On empty body area (below the listing, y=128): no navigation.
         assert!(
             !click_navigates(
                 &cmd_tx,
                 &mut event_rx,
                 500.0,
-                110.0,
+                128.0,
                 Duration::from_millis(500)
             )
             .await,
@@ -12672,7 +12730,7 @@ mod tests {
         let listing = format!("http://127.0.0.1:{}/", addr.port());
         commit_and_wait(&cmd_tx, &mut event_rx, &listing).await;
         // Over the link text: the pointing hand.
-        send_move(&cmd_tx, 130.0, 89.0);
+        send_move(&cmd_tx, 130.0, 108.0);
         assert!(
             wait_for_cursor_kind(
                 &mut event_rx,
@@ -12694,7 +12752,7 @@ mod tests {
             "move over plain text must report Text"
         );
         // Over empty body area: the default arrow.
-        send_move(&cmd_tx, 500.0, 110.0);
+        send_move(&cmd_tx, 500.0, 128.0);
         assert!(
             wait_for_cursor_kind(
                 &mut event_rx,

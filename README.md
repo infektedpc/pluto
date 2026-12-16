@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.45** (record 178). Pluto is under active
+Current version: **0.10.46** (record 179). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -300,8 +300,8 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2153 tests** (12 ignored), as of
-record 178. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2157 tests** (11 ignored), as of
+record 179. Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

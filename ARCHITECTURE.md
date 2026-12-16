@@ -3278,6 +3278,34 @@ privacy controls, and extensibility.
   cross-tab BroadcastChannel, `<link>` sheet `cssRules`
   text, structuredClone transfer. Eight `record178_*`
   tests (incl. worker-realm surface); suite 2153.
+  And a deep layout + robustness round (Record 179 — Joel's
+  on-box screenshot batches: "no matter what site i load it
+  doesnt load right"): `line-height` inherits as a FACTOR
+  when specified `normal`/unitless (a 68px heading under a
+  16px body inherited 19.2px and its lines collided —
+  theuselessweb; length/% still inherit px); layout
+  `build_node` depth cap 512 + 64 MiB layout/tab thread
+  stacks (wikipedia.org aborted headless with a layout
+  stack overflow; it now loads, bodyText 6888); DOM cycle
+  guards (fragment-children hierarchy checks in
+  append/insertBefore, slot `assigned_nodes_flattened`
+  visited set); typed address text is never clobbered by
+  worker events and a captured Enter navigates even when
+  the address input lost focus (navigation-not-taking);
+  a dead renderer respawns and resends on navigation
+  instead of reporting "renderer IPC send failed"
+  (msn.com crash capture); seccomp installs via
+  `seccomp(2)` + `SECCOMP_FILTER_FLAG_TSYNC` so every
+  thread is filtered (prctl is per-thread), and the
+  self-test reports mode/errno/log-mode — the status
+  suffix names LOG mode only when provably the cause,
+  otherwise the failure stays a failure (Joel's box:
+  LOG unset, real failure, now diagnosable). Late async
+  script drops log their reason. Honest limits: msn.com
+  app still renders empty headless (bundles held, app
+  never fills), book.com still no commit in 25 s
+  headless, black-page family not root-caused beyond
+  mapcrunch content-present.
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

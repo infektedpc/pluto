@@ -2299,6 +2299,15 @@ impl DomHost for BrowserDomHost {
             Some(NodeKind::DocumentFragment)
         ) {
             let kids: Vec<NodeId> = dom.children(child).to_vec();
+            // Record 179: fragment children bypassed the
+            // hierarchy check — a fragment holding an ancestor
+            // of `parent` created a DOM cycle and layout
+            // recursed until the stack overflowed.
+            for &kid in &kids {
+                if kid == parent || self.is_ancestor_or_self(&dom, kid, parent) {
+                    return Err(DomHostError::Hierarchy);
+                }
+            }
             for kid in kids {
                 dom.append_child(parent, kid);
             }
@@ -2335,6 +2344,11 @@ impl DomHost for BrowserDomHost {
             None => {
                 if is_fragment {
                     let kids: Vec<NodeId> = dom.children(child).to_vec();
+                    for &kid in &kids {
+                        if kid == parent || self.is_ancestor_or_self(&dom, kid, parent) {
+                            return Err(DomHostError::Hierarchy);
+                        }
+                    }
                     for kid in kids {
                         dom.append_child(parent, kid);
                     }
@@ -2354,6 +2368,11 @@ impl DomHost for BrowserDomHost {
                 }
                 if is_fragment {
                     let kids: Vec<NodeId> = dom.children(child).to_vec();
+                    for &kid in &kids {
+                        if kid == parent || self.is_ancestor_or_self(&dom, kid, parent) {
+                            return Err(DomHostError::Hierarchy);
+                        }
+                    }
                     for kid in kids {
                         dom.insert_before(parent, sib, kid);
                     }

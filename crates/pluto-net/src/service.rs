@@ -2143,6 +2143,11 @@ async fn serve_cached(
             },
         )
         .await;
+    eprintln!(
+        "[pluto-broker] cache serve done id={} bytes={}",
+        request.request_id,
+        entry.body.len()
+    );
     Ok(())
 }
 
@@ -2217,12 +2222,12 @@ async fn serve_redirect(
 /// (see `origin_header_for` in `cors.rs`): script never sets it —
 /// it is a forbidden request-header name.
 /// Record 95: the User-Agent for one request. Google serves
-/// Pluto's `Pluto/0.10.45` UA a legacy fallback homepage (89 KB, no
+/// Pluto's `Pluto/0.10.46` UA a legacy fallback homepage (89 KB, no
 /// textarea, no modern JS bundles) while the same URL with a
 /// Chrome UA returns the modern page (219 KB, textarea search
 /// box, xjs bundles) — proven by byte comparison against the
 /// live site (round95). Joel's call: use a Chrome UA on Google's
-/// own search pages only; every other host keeps `Pluto/0.10.45`.
+/// own search pages only; every other host keeps `Pluto/0.10.46`.
 /// Host-scoped, never global. The Chrome string is the exact one
 /// the probe used, so the modern payload it returns is the one
 /// proven, not assumed. (Record 101 closed the JS side too:
@@ -2231,7 +2236,7 @@ async fn serve_redirect(
 /// Record 101: the UA decision as a string function, so the JS
 /// side (`navigator.userAgent` in pluto-js) can ask the same
 /// question the wire asks — one decision, two readers, no drift.
-/// An unparseable URL is not Google: it gets `Pluto/0.10.45`.
+/// An unparseable URL is not Google: it gets `Pluto/0.10.46`.
 /// Record 174: switchable User-Agent. Joel's standing order
 /// was to check loads after switching user agents; until now
 /// there was nothing to switch — `Pluto/<version>` everywhere
@@ -2636,7 +2641,7 @@ mod tests {
 
     /// Record 95: the UA override is host-scoped to google.com.
     /// google.com and its subdomains get the Chrome UA; everything
-    /// else — including lookalike hosts — keeps `Pluto/0.10.45`.
+    /// else — including lookalike hosts — keeps `Pluto/0.10.46`.
     #[test]
     fn record95_user_agent_scoped_to_google_com() {
         let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -2654,7 +2659,7 @@ mod tests {
             "https://www.gstatic.com/",
         ] {
             let uri = other.parse::<Uri>().unwrap();
-            assert_eq!(user_agent_for(&uri), "Pluto/0.10.45", "{other}");
+            assert_eq!(user_agent_for(&uri), "Pluto/0.10.46", "{other}");
         }
     }
 
@@ -2675,7 +2680,7 @@ mod tests {
             "not a url",
             "",
         ] {
-            assert_eq!(user_agent_for_url(other), "Pluto/0.10.45", "{other}");
+            assert_eq!(user_agent_for_url(other), "Pluto/0.10.46", "{other}");
         }
     }
 
