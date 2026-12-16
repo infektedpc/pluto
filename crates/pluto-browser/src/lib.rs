@@ -477,8 +477,13 @@ struct Tab {
 impl Tab {
     /// A fresh tab for `url` (not yet navigated — the
     /// subscription starts its renderer, and `pending_url` is
-    /// flushed on `RendererReady`).
+    /// flushed on `RendererReady`). A blank tab (`about:blank`,
+    /// Erin 2026-12-16) is a local new-tab page, not a load: no
+    /// pending navigation is ever flushed, no fetch, no loading
+    /// status/progress — it just sits empty until the user
+    /// types a URL, which navigates normally via `commit_tab`.
     fn new(id: u64, url: String) -> Self {
+        let blank = url == "about:blank";
         Self {
             id,
             javascript: true,
@@ -493,15 +498,23 @@ impl Tab {
             history_nav: false,
             pending_scroll_restore: None,
             ws_commands: std::collections::HashMap::new(),
-            title: url.clone(),
+            title: if blank {
+                "New Tab".to_string()
+            } else {
+                url.clone()
+            },
             favicon_id: None,
             favicon_by_origin: std::collections::HashMap::new(),
             thumbnail: Arc::new(std::sync::Mutex::new(ThumbnailSlot::default())),
             url_input: address_display(&url).to_string(), // Record 161: a new tab's about:blank shows as an empty bar.
             url_input_dirty: false,
             active_url: url.clone(),
-            status: format!("Loading {url}…"),
-            pending_url: Some(url),
+            status: if blank {
+                String::new()
+            } else {
+                format!("Loading {url}…")
+            },
+            pending_url: if blank { None } else { Some(url) },
             progress: None,
             progress_at: None,
             console_lines: Vec::new(),
@@ -644,7 +657,16 @@ impl Tab {
         name: Option<String>,
         opener: (Option<u64>, bool),
     ) -> Self {
+        let blank = url == "about:blank";
         let mut tab = Self::new(id, url);
+        if blank {
+            // A script-opened blank tab still needs its document
+            // loaded (opener scripting, document.write) — unlike
+            // a user new tab, it is a real local navigation.
+            tab.title = "about:blank".to_string();
+            tab.status = "Loading about:blank…".to_string();
+            tab.pending_url = Some("about:blank".to_string());
+        }
         tab.script_opened = true;
         tab.name = name;
         tab.pending_opener = Some(opener);
@@ -18209,6 +18231,36 @@ mod tests {
         assert_eq!(tab.url_input, "");
         assert_eq!(tab.favicon_id, None);
         assert!(app.default_favicon.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn new_tab_is_local_blank_not_a_load() {
+        // Erin 2026-12-16: a new tab must not load about:blank
+        // as a page — no pending navigation (so RendererReady
+        // flushes no fetch), no loading status/progress, empty
+        // address bar. Typing a URL then navigates normally.
+        let (dir, home, mut app) = test_shell("new-tab-local-blank");
+        app.new_tab("about:blank".to_string());
+        let tab = app.active();
+        assert_eq!(tab.active_url, "about:blank");
+        assert_eq!(tab.url_input, "");
+        assert_eq!(tab.title, "New Tab");
+        assert!(tab.pending_url.is_none(), "no navigation to flush");
+        assert!(tab.progress.is_none(), "no loading progress");
+        assert!(
+            !tab.status.contains("Loading"),
+            "no loading status, got {:?}",
+            tab.status
+        );
+        // Navigating from the blank tab works as usual: with no
+        // renderer up yet the URL is held as pending + loading.
+        app.commit("https://example.com".to_string());
+        let tab = app.active();
+        assert_eq!(tab.active_url, "https://example.com");
+        assert_eq!(tab.pending_url.as_deref(), Some("https://example.com"));
+        assert_eq!(tab.status, "Loading https://example.com…");
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
