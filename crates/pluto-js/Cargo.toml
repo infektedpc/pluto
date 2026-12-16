@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Stage-1 tok-js embedding (TOK-JS-EMBEDDING.md): links tok-js
+# (JS engine + JIT in Tok) behind the JsEngine trait. Off by
+# default; Pluto builds without a Tok toolchain when off.
+tok-js = []
+
 [dependencies]
 rquickjs.workspace = true
 tokio.workspace = true
@@ -46,3 +52,7 @@ pluto-paint.workspace = true
 # `Canvas2d::set_transform` takes. Record 126 moved it to
 # `[dependencies]`: the production bindings need it for
 # `CSS.supports` (the `@supports` evaluator).
+
+[[example]]
+name = "tok_bench"
+required-features = ["tok-js"]

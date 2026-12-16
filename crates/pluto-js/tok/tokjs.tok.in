@@ -1,0 +1,114 @@
+// tokjs.tok — Pluto's embedding wrapper around tok-js (stage 1).
+//
+// build.rs substitutes @TOK_JS@ with the absolute path to js.tok
+// (TOK_JS_DIR env, sandbox default ~/workspace/tok-js) and compiles
+// this file with `tokc --lib --target x86_64`. js.tok itself is
+// NOT modified by Pluto; this wrapper only uses its public seam
+// (jsInit/jsEval) plus read access to its value pools to report
+// the completion value / error back to the host.
+//
+// Why the JS-level try/catch wrap: tok-js's unwindExc prints
+// "Uncaught ..." and exit(1)s on an uncaught exception, and its
+// lexer/parser exit(1) on a syntax error. Wrapping the script in
+// try/catch turns JS exceptions into a status code the host can
+// report. Syntax errors still exit the process — that is a
+// documented stage-1 gap (see TOK-JS-EMBEDDING.md); fixing it
+// needs error returns in js.tok's lexer/parser, tok-js side.
+//
+// Completion value: tok-js discards the script completion value
+// (top level compiles to push-undef; return). So tokjs_eval
+// resets globalThis.__tokjs_result to undefined before running;
+// a script that assigns it reports that value. tokjs_eval_expr
+// wraps an expression source as an assignment to it. General
+// completion values need engine support (stage 2, tok-js side).
+use "@TOK_JS@"
+
+tokjsLastTag := 0
+tokjsLastNum := 0.0
+tokjsLastObj := 0
+tokjsStrBuf := alloc(u8, 65536)
+tokjsStrLen := 0
+tokjsErrBuf := alloc(u8, 4096)
+tokjsErrLen := 0
+
+fn tokjsCopyStr(dst:[]u8, strId:i64) -> i64 {
+  n := sLen[strId]
+  if n > len(dst) { n = len(dst) }
+  for i in 0..n { dst[i] = bp[sOff[strId] + i] }
+  ret n
+}
+
+fn tokjsReadGlobal(name:[]u8, dst:[]u8) -> i64 !io {
+  v := objGetVal(globalObj, internLit(name))
+  if v < 0 { tokjsLastTag = T_UNDEF; tokjsLastNum = 0.0; tokjsLastObj = 0; ret 0 }
+  tokjsLastTag = vTag[v]; tokjsLastNum = vNum[v]; tokjsLastObj = vObj[v];
+  if vTag[v] == T_STR { ret tokjsCopyStr(dst, vObj[v]) }
+  ret 0
+}
+
+fn tokjsRun(src:[]u8, expr:i64) -> i64 !io {
+  jsInit()
+  pre := "globalThis.__tokjs_status=0;globalThis.__tokjs_err='';globalThis.__tokjs_result=undefined;try{"
+  mid := ""
+  if expr != 0 { mid = "globalThis.__tokjs_result=(" }
+  post := "}catch(__tokjs_e){globalThis.__tokjs_status=1;globalThis.__tokjs_err=(__tokjs_e&&__tokjs_e.name)?(__tokjs_e.name+': '+__tokjs_e.message):String(__tokjs_e);}"
+  if expr != 0 { post = ");}catch(__tokjs_e){globalThis.__tokjs_status=1;globalThis.__tokjs_err=(__tokjs_e&&__tokjs_e.name)?(__tokjs_e.name+': '+__tokjs_e.message):String(__tokjs_e);}" }
+  total := len(pre) + len(mid) + len(src) + len(post) + 2
+  buf := alloc(u8, total)
+  n := 0
+  for i in 0..len(pre) { buf[n] = pre[i]; n += 1 }
+  for i in 0..len(mid) { buf[n] = mid[i]; n += 1 }
+  for i in 0..len(src) { buf[n] = src[i]; n += 1 }
+  buf[n] = 10; n += 1
+  for i in 0..len(post) { buf[n] = post[i]; n += 1 }
+  ok := jsEval(sub(buf, 0, n))
+  status := 0
+  v := objGetVal(globalObj, internLit("__tokjs_status"))
+  if v >= 0 && vTag[v] == T_NUM && vNum[v] != 0.0 { status = 1 }
+  if !ok && status == 0 { status = 1 }
+  tokjsStrLen = tokjsReadGlobal("__tokjs_result", tokjsStrBuf)
+  errTag := tokjsLastTag
+  tokjsErrLen = tokjsReadGlobal("__tokjs_err", tokjsErrBuf)
+  // restore result triple (ReadGlobal overwrote it with the error's)
+  tokjsStrLen = tokjsReadGlobal("__tokjs_result", tokjsStrBuf)
+  ret status
+}
+
+export fn tokjs_init() -> i64 !io {
+  jsInit()
+  ret 0
+}
+
+export fn tokjs_eval(src:[]u8) -> i64 !io {
+  ret tokjsRun(src, 0)
+}
+
+export fn tokjs_eval_expr(src:[]u8) -> i64 !io {
+  ret tokjsRun(src, 1)
+}
+
+export fn tokjs_last_tag() -> i64 {
+  ret tokjsLastTag
+}
+
+export fn tokjs_last_num() -> f64 {
+  ret tokjsLastNum
+}
+
+export fn tokjs_last_obj() -> i64 {
+  ret tokjsLastObj
+}
+
+export fn tokjs_last_str(buf:[]u8) -> i64 {
+  n := tokjsStrLen
+  if n > len(buf) { n = len(buf) }
+  for i in 0..n { buf[i] = tokjsStrBuf[i] }
+  ret n
+}
+
+export fn tokjs_last_error(buf:[]u8) -> i64 {
+  n := tokjsErrLen
+  if n > len(buf) { n = len(buf) }
+  for i in 0..n { buf[i] = tokjsErrBuf[i] }
+  ret n
+}

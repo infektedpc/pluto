@@ -27,9 +27,12 @@ below). No QuickJS type appears in this crate's public API.
   pre-generated bindings. If a future pin cannot build without
   bindgen, that is a blocker, not a reason to turn bindgen on.
 - The engine is QuickJS-NG (the `quickjs.c` vendored by
-  rquickjs-sys 0.14.0). No JIT anywhere: adding one was explicitly
-  decided against, and no JIT code (QuickJIT, TCC, or similar) is
-  vendored or referenced.
+  rquickjs-sys 0.14.0). No JIT in the engine: adding one was
+  explicitly decided against at Stage 7, and no JIT code (QuickJIT,
+  TCC, or similar) is vendored or referenced. The Tok path
+  (2026-12-15): tok-js (JS engine + JIT written in Tok) embedded
+  behind the `JsEngine` trait in stages — see TOK-JS-EMBEDDING.md
+  and `src/tok_host.rs`.
 - No Servo-origin code anywhere in this crate. The parser, DOM, and
   layout are Pluto's own; this crate only embeds the JS engine.
 

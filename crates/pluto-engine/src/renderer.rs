@@ -15884,6 +15884,169 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+    /// connect-src fetch proof (M10 Rec 2 follow-through, 2026-12-15): a page whose
+    /// `Content-Security-Policy` header says `connect-src
+    /// 'none'` has its `fetch()` blocked — the promise rejects,
+    /// and the `/api` body never reaches the script. This is
+    /// the end-to-end proof that the `connect-src` gate the
+    /// `pluto-net` fetch path runs actually governs `fetch()`
+    /// from page JS, not just subresource loads at the
+    /// scheduler level. The catch distinguishes the reason:
+    /// a CSP refusal carries "CSP" in its message, so a
+    /// CORS or network failure would log
+    /// `fetch-blocked-other` and fail this test instead of
+    /// passing for the wrong reason. (Known wart, not fixed
+    /// here: the refusal is returned as
+    /// `NetError::CorsBlocked`, so the broker log reads
+    /// `cors_blocked` for a CSP block.)
+    #[tokio::test]
+    async fn connect_src_fetch_blocked_by_connect_src_none() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script>fetch('/api').then(r=>r.text()).then(t=>console.log('fetch-ran:'+t)).catch(e=>console.log(e.message.includes('CSP') ? 'fetch-blocked-by-csp' : 'fetch-blocked-other:'+e.message));</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                "Content-Security-Policy: connect-src 'none'\r\n".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/api".to_string(),
+                "text/plain".to_string(),
+                String::new(),
+                "api-ok".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "fetch-blocked-by-csp",
+                Some("fetch-ran"),
+                Duration::from_secs(20)
+            )
+            .await,
+            "timed out waiting for fetch() to be blocked by connect-src 'none'"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// connect-src fetch proof: the control for the `connect-src 'none'`
+    /// block — the same `fetch()` succeeds when the policy
+    /// lists `'self'` and the target is same-origin.
+    #[tokio::test]
+    async fn connect_src_fetch_allowed_by_connect_src_self() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script>fetch('/api').then(r=>r.text()).then(t=>console.log('fetch-ran:'+t)).catch(e=>console.log('fetch-blocked:'+e.message));</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                "Content-Security-Policy: connect-src 'self'\r\n".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/api".to_string(),
+                "text/plain".to_string(),
+                String::new(),
+                "api-ok".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "fetch-ran:api-ok",
+                Some("fetch-blocked"),
+                Duration::from_secs(20)
+            )
+            .await,
+            "timed out waiting for fetch() to succeed under connect-src 'self'"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// connect-src fetch proof: the report-only control — a
+    /// `Content-Security-Policy-Report-Only: connect-src
+    /// 'none'` header must NOT block the fetch, even though
+    /// the same policy in enforce mode would.
+    #[tokio::test]
+    async fn connect_src_fetch_allowed_under_report_only_connect_src() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script>fetch('/api').then(r=>r.text()).then(t=>console.log('fetch-ran:'+t)).catch(e=>console.log('fetch-blocked:'+e.message));</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                "Content-Security-Policy-Report-Only: connect-src 'none'\r\n".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/api".to_string(),
+                "text/plain".to_string(),
+                String::new(),
+                "api-ok".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "fetch-ran:api-ok",
+                Some("fetch-blocked"),
+                Duration::from_secs(20)
+            )
+            .await,
+            "timed out waiting for fetch() to succeed under report-only connect-src 'none'"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
     /// Record 124 (M10 Rec 2): a `Content-Security-Policy:
     /// sandbox` header (no `allow-scripts`) blocks an inline
     /// script — and the control with `sandbox allow-scripts`

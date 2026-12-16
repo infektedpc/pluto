@@ -133,7 +133,15 @@ Go pressed
 - Stage 7 application (JS engine + event loop, applied 2026-11-24):
   rquickjs 0.14.0 pinned (QuickJS-NG, no JIT — a JIT is a whole
   second compiler, multi-month baseline; engine swap to V8 stays the
-  later path). ES probe verdict: ES2020 floor, no Temporal /
+  later path). Revisited the Tok way (Erin, 2026-12-15, after
+  Record 179): the JIT for Pluto is written in Tok, inside tok-js
+  (JS engine in Tok: bytecode VM, hidden classes + inline caches,
+  mark-sweep, baseline JIT), and Pluto embeds tok-js behind the
+  `JsEngine` trait in stages — host trampoline in
+  `pluto-js/src/tok_host.rs` (W^X), ABI spec in
+  `crates/pluto-js/TOK-JS-EMBEDDING.md`, DOM bindings last (the
+  real QuickJS coupling), QuickJS as deopt until probe parity.
+  ES probe verdict: ES2020 floor, no Temporal /
   decorators. Cheap perf win in: per-URL in-memory bytecode cache
   (`pluto-js/src/bytecode.rs`); `-Os` for the QuickJS C build
   landed in Stage 12 (per-package profile overrides scoped to

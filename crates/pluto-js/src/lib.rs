@@ -48,6 +48,9 @@ pub mod probe;
 pub mod realm;
 pub mod scriptlets;
 pub mod tab;
+pub mod tok_host;
+#[cfg(feature = "tok-js")]
+pub mod tok_realm;
 
 pub use bindings::{FetchBackend, FetchCompletion, FetchError, FetchRequest, FetchResponse, ResponseType};
 pub use bytecode::{BytecodeCache, CacheHit, CacheStats, CacheKey};
@@ -57,6 +60,8 @@ pub use module_loader::{
 };
 pub use engine::{EvalKind, JsEngine, JsValue};
 pub use error::JsError;
+#[cfg(feature = "tok-js")]
+pub use tok_realm::TokJsRealm;
 pub use event_loop::{FRAME_INTERVAL, TaskSource};
 pub use observers::{
     ComputedIntersection, IntersectionObserverEntry, IntersectionObserverRegistry, MarginValue,
