@@ -3896,6 +3896,7 @@ impl PlutoBrowser {
             // dark on-box instead of white (see PLUS_ICON_SVG).
             widget::button::icon(bundled_icon(PLUS_ICON_SVG))
                 .class(plus_button_style())
+                .id(cosmic::iced::core::widget::Id::new("pluto-tab-plus"))
                 .on_press(Message::NewTab)
                 .width(Length::Fixed(TAB_BAR_BUTTON))
                 .height(Length::Fixed(TAB_BAR_BUTTON))
@@ -3917,7 +3918,7 @@ impl PlutoBrowser {
             ))
             .on_scroll(Message::TabStripScrolled);
         if !overflow {
-            return scrolled.into();
+            return self.tab_strip_shell(scrolled.into());
         }
         // Record 142: scroll arrows at both ends, in-flow like
         // Firefox — each is a live button only while its
@@ -3927,6 +3928,7 @@ impl PlutoBrowser {
         // arrows enable/disable.
         let mut left = widget::button::text("‹")
             .class(accent_hover_button_style(SmallButtonBase::Text, false))
+            .id(cosmic::iced::core::widget::Id::new("pluto-tab-scroll-left"))
             .width(Length::Fixed(TAB_BAR_BUTTON))
             .height(Length::Fixed(TAB_BAR_BUTTON));
         if self.tab_scroll_offset > 0.0 {
@@ -3934,16 +3936,68 @@ impl PlutoBrowser {
         }
         let mut right = widget::button::text("›")
             .class(accent_hover_button_style(SmallButtonBase::Text, false))
+            .id(cosmic::iced::core::widget::Id::new("pluto-tab-scroll-right"))
             .width(Length::Fixed(TAB_BAR_BUTTON))
             .height(Length::Fixed(TAB_BAR_BUTTON));
         if self.tab_scroll_offset < self.tab_scroll_max {
             right = right.on_press(Message::TabStripScrollRight);
         }
-        widget::row([left.into(), scrolled.into(), right.into()])
-            .spacing(TAB_GAP)
-            .width(Length::Fill)
-            .align_y(Alignment::Center)
-            .into()
+        self.tab_strip_shell(
+            widget::row([left.into(), scrolled.into(), right.into()])
+                .spacing(TAB_GAP)
+                .width(Length::Fill)
+                .align_y(Alignment::Center)
+                .into(),
+        )
+    }
+
+    /// The strip's outer shell (tab-close garble fix,
+    /// 2026-12-15): a keyed container whose identity is the
+    /// exact set of open tab ids, painting the opaque header
+    /// background across the whole strip.
+    ///
+    /// Why: record 158 keyed only the inner tab button and
+    /// clamped the scroll, yet closing a bunch of tabs still
+    /// left black chip-shaped remnants across the strip
+    /// on-box (Erin, 2026-12-15). The row's children were
+    /// ID-less `mouse_area`s, so iced reconciled the chips
+    /// by position: chip container/canvas/favicon subtrees
+    /// stayed with the slot while the named button state
+    /// migrated with the tab, and the scrollable kept its
+    /// state across the overflow/non-overflow shape change.
+    /// Keying the shell by the tab-id set makes any open or
+    /// close rebuild the strip subtree fresh — no stale
+    /// chip state, layout, or scrollable content can survive
+    /// into the next frame — and the opaque background
+    /// guarantees the area a closed tab occupied is painted
+    /// header colour, never left as a remnant. The scroll
+    /// offset is restored by the `CloseTab` handler's
+    /// scroll-to task, so a fresh scrollable does not lose
+    /// the user's place in an overflowing strip.
+    fn tab_strip_shell<'a>(&self, strip: Element<'a, Message>) -> Element<'a, Message> {
+        // NOTE: iced's `Container` is transparent in the
+        // widget tree (its `id()` returns the content's id
+        // and `diff` delegates), so keying must go through
+        // libcosmic's `id_container`, whose id the tree diff
+        // actually honours. The plain container around it
+        // only paints the opaque background.
+        widget::container(cosmic::widget::id_container(
+            strip,
+            cosmic::iced::core::widget::Id::from(tab_strip_shell_id(
+                self.tabs.iter().map(|tab| tab.id),
+            )),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fixed(TAB_BAR_BUTTON))
+        .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+            background: Some(cosmic::iced::core::Background::Color(
+                cosmic::iced::core::Color::from(
+                    theme.cosmic().background(theme.transparent).base,
+                ),
+            )),
+            ..Default::default()
+        })
+        .into()
     }
 
     /// One horizontal tab in the header strip: favicon, site name,
@@ -4047,9 +4101,12 @@ impl PlutoBrowser {
         // by position, so closing a tab shifts every later
         // chip into its neighbour's widget state and the
         // closed chip's rectangle lingered as a grey/black
-        // ghost in the strip (Joel's screenshots).
+        // ghost in the strip (Joel's screenshots). The whole
+        // chip is keyed too (see the container below,
+        // 2026-12-15): keying only this button left the chip
+        // container/canvas/favicon subtrees positional.
         .id(cosmic::iced::core::widget::Id::from(format!(
-            "pluto-tab-{}",
+            "pluto-tab-button-{}",
             tab.id
         )))
         .on_press(Message::SelectTab(index))
@@ -4094,10 +4151,21 @@ impl PlutoBrowser {
                 .height(Length::Fixed(TAB_BAR_BUTTON))
                 .into()
         };
-        cosmic::iced::widget::mouse_area(element)
-            .on_enter(Message::TabPreviewHover(index))
-            .on_exit(Message::TabPreviewLeave)
-            .into()
+        // Tab-close garble fix (2026-12-15): the row child
+        // itself is keyed by tab id. `mouse_area` has no id
+        // in this iced pin and plain `Container` ignores its
+        // own id in tree diff, so libcosmic's `id_container`
+        // wraps it — iced's row diff then matches the whole
+        // chip subtree (container, canvas, favicon, close
+        // button) to its tab, instead of leaving those
+        // subtrees with the slot a closed tab vacated.
+        cosmic::widget::id_container(
+            cosmic::iced::widget::mouse_area(element)
+                .on_enter(Message::TabPreviewHover(index))
+                .on_exit(Message::TabPreviewLeave),
+            cosmic::iced::core::widget::Id::from(format!("pluto-tab-{}", tab.id)),
+        )
+        .into()
     }
 
     /// The find-in-page bar (Record 140, M10 Rec 6): a row
@@ -5928,6 +5996,29 @@ pub const TAB_PREVIEW_WIDTH: f32 = 264.0;
 /// [`TAB_STRIP_RESERVE`].
 pub fn tab_strip_width(window_width: f32) -> f32 {
     (window_width - TAB_STRIP_RESERVE).max(0.0)
+}
+
+/// The tab strip shell's widget identity (tab-close garble
+/// fix, 2026-12-15): a hash of the exact open tab ids, in
+/// order. Any open/close/reorder changes it, so iced
+/// rebuilds the strip subtree fresh instead of reconciling
+/// closed chips' state by position; an unchanged tab set
+/// keeps the same identity, so ordinary frames (hover,
+/// title, favicon updates) keep continuity. Pure, so the
+/// identity contract is testable without a renderer.
+pub fn tab_strip_shell_id(tab_ids: impl Iterator<Item = u64>) -> String {
+    // FNV-1a over the ids with a separator step per id, so
+    // [1, 23] and [12, 3] cannot collide by concatenation.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in tab_ids {
+        for byte in id.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("pluto-tab-strip-{hash:016x}")
 }
 
 /// Whether the tab strip overflows at its minimum tab width
@@ -8850,10 +8941,19 @@ impl Application for PlutoBrowser {
                 self.tab_scroll_max = max;
                 if self.tab_scroll_offset > max {
                     self.tab_scroll_offset = max;
+                }
+                // Tab-close garble fix (2026-12-15): the strip
+                // shell is keyed by the tab-id set, so closing
+                // rebuilds the scrollable fresh at offset 0 —
+                // always drive it back to the clamped offset,
+                // not only when the clamp moved it, or an
+                // overflowing strip would jump to its start on
+                // every close.
+                if self.tab_scroll_offset > 0.0 {
                     return cosmic::iced::widget::scrollable::scroll_to(
                         cosmic::iced::core::widget::Id::new(TAB_STRIP_SCROLL_ID),
                         cosmic::iced::core::widget::operation::scrollable::AbsoluteOffset {
-                            x: Some(max),
+                            x: Some(self.tab_scroll_offset),
                             y: None,
                         },
                     );
@@ -13635,6 +13735,121 @@ mod tests {
         let expect = tab_strip_max_scroll(app.tabs.len(), tab_strip_width(800.0));
         assert_eq!(app.tab_scroll_max, expect);
         assert_eq!(app.tab_scroll_offset, expect);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // Tab-close garble fix (2026-12-15, Erin on-box: black
+    // chip-shaped remnants across the strip after closing a
+    // bunch of tabs): the strip shell identity is the exact
+    // tab-id set, and reconciling the strip tree across
+    // closing many tabs leaves exactly the remaining chips
+    // keyed by their tab ids plus the "+" — no stale chip
+    // subtree survives a close, from the front, middle, or
+    // end. (Pixels are on-box proof; this pins the tree and
+    // identity contract the repaint relies on.)
+    #[test]
+    fn tab_close_garble_strip_rebuilds_without_stale_chips() {
+        // Identity: stable for an unchanged set, changes on
+        // any close/open/reorder, no concatenation collisions.
+        assert_eq!(
+            tab_strip_shell_id([1, 2, 3].into_iter()),
+            tab_strip_shell_id([1, 2, 3].into_iter())
+        );
+        assert_ne!(
+            tab_strip_shell_id([1, 2, 3].into_iter()),
+            tab_strip_shell_id([1, 3].into_iter())
+        );
+        assert_ne!(
+            tab_strip_shell_id([1, 23].into_iter()),
+            tab_strip_shell_id([12, 3].into_iter())
+        );
+        assert_ne!(
+            tab_strip_shell_id([1, 2].into_iter()),
+            tab_strip_shell_id([2, 1].into_iter())
+        );
+
+        fn strip_child_ids(
+            tree: &cosmic::iced::core::widget::Tree,
+        ) -> Vec<String> {
+            // shell container -> scrollable -> row -> chips/plus
+            let row = &tree.children[0].children[0];
+            row.children
+                .iter()
+                .map(|child| format!("{:?}", child.id))
+                .collect()
+        }
+
+        let (dir, home, mut app) = test_shell("tab-close-garble");
+        for i in 0..11 {
+            app.new_tab(format!("https://example.com/{i}"));
+        }
+        app.window_size = (1280.0, 800.0);
+        let mut tree = {
+            let mut element = app.header_tab_bar();
+            let mut tree =
+                cosmic::iced::core::widget::Tree::new(element.as_widget());
+            tree.diff(element.as_widget_mut());
+            tree
+        };
+        fn dump(tree: &cosmic::iced::core::widget::Tree, depth: usize) -> String {
+            let mut out = format!(
+                "{}{:?} children={}\n",
+                "  ".repeat(depth),
+                tree.id,
+                tree.children.len()
+            );
+            for child in &tree.children {
+                out.push_str(&dump(child, depth + 1));
+            }
+            out
+        }
+        assert_eq!(
+            strip_child_ids(&tree).len(),
+            app.tabs.len() + 1,
+            "{}",
+            dump(&tree, 0)
+        );
+        // Close from the front, then the middle, then the
+        // end, down to one tab — mirroring
+        // UserInterface::build (harvest named state, diff).
+        let mut step = 0;
+        while app.tabs.len() > 1 {
+            let index = match step % 3 {
+                0 => 0,
+                1 => app.tabs.len() / 2,
+                _ => app.tabs.len() - 1,
+            };
+            step += 1;
+            let _ = app.update(Message::CloseTab(index));
+            cosmic::iced::core::widget::tree::NAMED.with(|named| {
+                *named.borrow_mut() = tree.take_all_named();
+            });
+            {
+                let mut element = app.header_tab_bar();
+                tree.diff(element.as_widget_mut());
+            }
+            cosmic::iced::core::widget::tree::NAMED.with(|named| {
+                named.borrow_mut().clear();
+            });
+            let ids = strip_child_ids(&tree);
+            assert_eq!(
+                ids.len(),
+                app.tabs.len() + 1,
+                "strip children must be remaining tabs + plus: {ids:?}"
+            );
+            for (child, tab) in ids.iter().zip(app.tabs.iter()) {
+                assert!(
+                    child.contains(&format!("pluto-tab-{}", tab.id)),
+                    "chip keyed by its tab id: {child} vs tab {}",
+                    tab.id
+                );
+            }
+            assert!(
+                ids.last().unwrap().contains("pluto-tab-plus"),
+                "plus stays last: {ids:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
