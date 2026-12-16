@@ -436,7 +436,7 @@ pub fn animated_value_of_style(
         )),
         "background-color" => style
             .background
-            .map(|[r, g, b]| AnimatedValue::Colour(r, g, b, 1.0)),
+            .map(|[r, g, b]| AnimatedValue::Colour(r, g, b, style.background_alpha)),
         "width" => dim_px(style.width),
         "height" => dim_px(style.height),
         "left" => dim_px(style.inset[3]),
@@ -516,8 +516,9 @@ pub fn apply_animated_value(style: &mut ComputedStyle, property: &str, value: &A
         }
         ("transform", AnimatedValue::Transform(list)) => style.transform = list.clone(),
         ("color", AnimatedValue::Colour(r, g, b, _)) => style.color = [*r, *g, *b],
-        ("background-color", AnimatedValue::Colour(r, g, b, _)) => {
+        ("background-color", AnimatedValue::Colour(r, g, b, a)) => {
             style.background = Some([*r, *g, *b]);
+            style.background_alpha = a.clamp(0.0, 1.0);
         }
         ("width", AnimatedValue::Length(v)) => style.width = Some(Dim::Px(*v)),
         ("height", AnimatedValue::Length(v)) => style.height = Some(Dim::Px(*v)),

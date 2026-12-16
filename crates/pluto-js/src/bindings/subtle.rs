@@ -935,6 +935,54 @@ fn dispatch(
     }
 }
 
+
+/// The key store as one value, for the tok-js host op
+/// (stage M): the same `dispatch` the QuickJS `subtleCall`
+/// closure drives, with byte arguments/results base64 in
+/// JSON (the host ABI is UTF-8 strings). One store per
+/// realm thread, like the closure-captured QuickJS store.
+pub(crate) struct SubtleStore {
+    store: KeyStore,
+    next_id: Cell<u64>,
+}
+
+impl SubtleStore {
+    pub(crate) fn new() -> Self {
+        Self {
+            store: Rc::new(RefCell::new(HashMap::new())),
+            next_id: Cell::new(1),
+        }
+    }
+
+    /// One request: `{ok:true, bytesB64|json|bool}` or
+    /// `{ok:false, name, message}` (the subtleCall outcome
+    /// shapes).
+    pub(crate) fn call_json(
+        &self,
+        req_json: &str,
+        data: &[u8],
+        data2: &[u8],
+    ) -> String {
+        use base64::Engine as _;
+        let answer = match dispatch(&self.store, &self.next_id, req_json, data, data2) {
+            Ok(Outcome::Bytes(bytes)) => serde_json::json!({
+                "ok": true,
+                "bytesB64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            }),
+            Ok(Outcome::Json(value)) => serde_json::json!({
+                "ok": true, "json": value.to_string(),
+            }),
+            Ok(Outcome::Bool(value)) => serde_json::json!({
+                "ok": true, "bool": value,
+            }),
+            Err(e) => serde_json::json!({
+                "ok": false, "name": e.name, "message": e.message,
+            }),
+        };
+        answer.to_string()
+    }
+}
+
 /// Install `crypto.subtle` (+ the `CryptoKey` global). Called
 /// from the `window.crypto` install in `dom.rs`, after
 /// `getRandomValues` / `randomUUID` are in place.

@@ -34,6 +34,90 @@
 //! ignored, and setting the title with no head is refused (the
 //! prelude throws `TypeError: the document has no head`).
 //!
+//! DOM stages C/D (2026-12-16) add CSSOM style + geometry +
+//! window metrics (ops 1045-1056, viewport state on
+//! [`TokDomState`]) and the host-owned timer/rAF/idle loop
+//! state ([`TokLoopState`], ops 1057-1061): scheduling lives
+//! here (ids, nesting clamp, interval re-arm, frame cadence,
+//! performance clock, optional virtual clock for deterministic
+//! tests), callbacks live in the prelude, and `TokJsRealm`
+//! pumps turns exactly like `TabJs` (one timer task, microtask
+//! checkpoint, then a rendering opportunity).
+//!
+//! DOM stages E/F (2026-12-16) add fetch/XHR (ops 1062-1063)
+//! and storage/cookie/history/location completion (ops
+//! 1064-1070). Fetch rides the SAME [`FetchBackend`] trait and
+//! stream channel QuickJS uses (`start_stream_fetch` ->
+//! `FetchStreamEvent`s): the installed backend is the
+//! browser-side `pluto-net` backend in production, so CSP
+//! `connect-src` / CORS / blocker gates are authoritative
+//! there and never bypassed or re-decided in the realm (the
+//! realm-side gate is the same pass-through as
+//! `bindings::fetch::check_fetch_allowed`). Events queue in
+//! the channel; `TokJsRealm`'s turn pump delivers one per
+//! turn (Networking priority, ahead of timers) into the
+//! prelude. Storage rides the same [`StorageBackend`] trait
+//! QuickJS uses, keyed by the fetch backend's document origin
+//! exactly like `bindings::storage::storage_key`; history
+//! mirrors `bindings::history` (JSON state, same-origin
+//! `SecurityError`s, traversal requests recorded for the
+//! shell). Production wiring (install the tab fetch/storage
+//! backends, drain traversals, fire popstate/hashchange/
+//! storage from the shell) is still owed; tests install a
+//! deterministic mock `FetchBackend`.
+//!
+//! DOM stages G/H (2026-12-16) add forms/inputs (op 1071) and
+//! canvas 2d (op 1072), both generic JSON ops dispatching to
+//! the installed `DomHost`'s form methods / `canvas_call` —
+//! the same host state QuickJS `bindings/forms.rs` and the
+//! canvas binding in `bindings/dom.rs` drive, including
+//! constraint validation computed by `bindings::forms::
+//! validity_of` itself so both engines agree flag for flag.
+//!
+//! DOM stages I/J (2026-12-16) add observers (op 1073) and
+//! shadow DOM (ops 1074–1077): mutation records come from the
+//! same host queue QuickJS `bindings/observers.rs` drains
+//! (`observe_mutation` / `take_mutation_records` /
+//! `take_pending_mutation_observers` /
+//! `take_pending_slotchanges`); resize/intersection registries
+//! live in the prelude (the QuickJS `BindingState` registries'
+//! shape) over host geometry/sizes; shadow attach/root/host/
+//! mode/template-content/assigned-nodes dispatch to the
+//! `DomHost` shadow methods. Op 1078 marks stage I/J active
+//! (first observer/custom-element/shadow use) so the realm
+//! microtask checkpoint can skip its delivery eval on pages
+//! that never touch them -- each host eval bump-allocates
+//! tok-js pool space. Stage K (range/selection) needs
+//! no new op: boundaries are prelude state over the stage-A
+//! tree ops + geometry (op 1051), like QuickJS
+//! `bindings/range.rs` over `DomHost` primitives.
+//!
+//! DOM stage L (2026-12-16) adds blob/text-encoding/streams/
+//! websocket/eventsource + URL/misc globals (ops 1079-1083):
+//! the prelude part 6 carries the JS surface; the host ops
+//! are only where Rust owns the truth QuickJS uses (the `url`
+//! crate, `encoding_rs`, /dev/urandom, and the same
+//! `WebSocketBackend` trait `bindings/websocket.rs` drives,
+//! events one per realm turn like fetch). EventSource rides
+//! the stage-E fetch backend (the QuickJS shape). Production
+//! wiring (install the tab WebSocket backend) is still owed;
+//! tests install a deterministic mock.
+//!
+//! [`FetchBackend`]: crate::bindings::fetch::FetchBackend
+//! [`StorageBackend`]: crate::bindings::storage::StorageBackend
+//!
+//! DOM stage A (2026-12-16) adds the generic host ABI:
+//! [`pluto_host_call`], one op-coded extern (ops >= 1000 through
+//! the same `__tokHost` bridge) dispatching to a process-wide
+//! `Box<dyn DomHost + Send>` installed with [`set_dom_host`], so
+//! new binding families need no js.tok change. The op table is
+//! documented at [`pluto_host_call`] and in
+//! `TOK-JS-EMBEDDING.md`; the JS side is the Node/Element core in
+//! `tok/dom_prelude.js`. When a `DomHost` is installed it is the
+//! source of truth for `document.title` / `location.href` too
+//! (the family-1 externs consult it first); [`TokDomState`]
+//! remains the no-host fallback.
+//!
 //! `pluto_console` (stage 2) is tok-js's console sink: the engine
 //! formats the line (inspect form, space-joined, no trailing
 //! newline) and calls here with a level (0 log, 1 info, 2 debug,
@@ -51,7 +135,8 @@
 //! changes, this module and the spec in `TOK-JS-EMBEDDING.md`
 //! change together.
 
-#![allow(unsafe_code)] // the trampoline is unsafe by definition; each block says why
+#![allow(unsafe_code)]
+// the trampoline is unsafe by definition; each block says why
 // extern "C" entry points cannot be `unsafe fn` (tok-js calls them
 // by symbol); each documents its caller contract instead.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -342,7 +427,7 @@ pub extern "C" fn tok_libm_addr(id: i64) -> i64 {
 /// and the embedding proof.
 ///
 /// [`TokJsRealm`]: crate::tok_realm::TokJsRealm
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TokDomState {
     /// `document.title` (host `DomHost::title`, "" when none).
     pub title: String,
@@ -370,6 +455,16 @@ pub struct TokDomState {
     /// navigates itself, so `location.href` keeps reading `url`
     /// until the host updates it.
     pub navigations: Vec<(String, bool)>,
+    /// Layout viewport width in CSS px (`window.innerWidth`,
+    /// `screen.width`, `matchMedia`): the QuickJS tab default
+    /// 1024 (worker default viewport), updated by the shell on
+    /// resize in production wiring.
+    pub viewport_width: f64,
+    /// Layout viewport height in CSS px (`window.innerHeight`).
+    pub viewport_height: f64,
+    /// `window.devicePixelRatio`: page zoom x 1.0 until the
+    /// shell's HiDPI scale reaches the worker (QuickJS parity).
+    pub device_pixel_ratio: f64,
 }
 
 impl Default for TokDomState {
@@ -383,6 +478,9 @@ impl Default for TokDomState {
             ready_state: "complete".to_string(),
             window_name: String::new(),
             navigations: Vec::new(),
+            viewport_width: 1024.0,
+            viewport_height: 768.0,
+            device_pixel_ratio: 1.0,
         }
     }
 }
@@ -396,6 +494,9 @@ static DOM_STATE: Mutex<TokDomState> = Mutex::new(TokDomState {
     ready_state: String::new(),
     window_name: String::new(),
     navigations: Vec::new(),
+    viewport_width: 1024.0,
+    viewport_height: 768.0,
+    device_pixel_ratio: 1.0,
 });
 
 fn dom_lock() -> std::sync::MutexGuard<'static, TokDomState> {
@@ -475,9 +576,12 @@ unsafe fn read_str<'a>(ptr: *const u8, len: i64) -> &'a str {
 }
 
 /// `document.title` getter. See [`copy_out`] for the contract.
+/// An installed `DomHost` (stage A) is the source of truth; the
+/// family-1 [`TokDomState`] answers when none is installed.
 #[unsafe(no_mangle)]
 pub extern "C" fn pluto_host_title(buf: *mut u8, cap: i64) -> i64 {
-    let title = dom_lock().title.clone();
+    let title = with_dom_host(|host| host.title().unwrap_or_default())
+        .unwrap_or_else(|| dom_lock().title.clone());
     // SAFETY: caller contract of copy_out.
     unsafe { copy_out(&title, buf, cap) }
 }
@@ -487,6 +591,9 @@ pub extern "C" fn pluto_host_title(buf: *mut u8, cap: i64) -> i64 {
 pub extern "C" fn pluto_host_set_title(ptr: *const u8, len: i64) -> i64 {
     // SAFETY: caller contract of read_str.
     let value = unsafe { read_str(ptr, len) }.to_string();
+    if let Some(ok) = with_dom_host(|host| host.set_title(&value)) {
+        return i64::from(ok);
+    }
     let mut state = dom_lock();
     if !state.has_head {
         return 0;
@@ -495,10 +602,15 @@ pub extern "C" fn pluto_host_set_title(ptr: *const u8, len: i64) -> i64 {
     1
 }
 
-/// `location.href` / `document.URL` getter.
+/// `location.href` / `document.URL` getter. An installed
+/// `DomHost`'s `document_url` wins over the family-1 state
+/// (navigation recording still goes through [`TokDomState`]
+/// until production wiring drains it into the host).
 #[unsafe(no_mangle)]
 pub extern "C" fn pluto_host_url(buf: *mut u8, cap: i64) -> i64 {
-    let url = dom_url(&dom_lock()).to_string();
+    let url = with_dom_host(|host| host.document_url())
+        .flatten()
+        .unwrap_or_else(|| dom_url(&dom_lock()).to_string());
     // SAFETY: caller contract of copy_out.
     unsafe { copy_out(&url, buf, cap) }
 }
@@ -584,6 +696,4066 @@ pub extern "C" fn pluto_host_set_window_name(ptr: *const u8, len: i64) -> i64 {
     let value = unsafe { read_str(ptr, len) }.to_string();
     dom_lock().window_name = value;
     1
+}
+
+// ---- DOM stage D: host-owned timer / rAF / idle loop state ----
+//
+// Mirrors `event_loop::LoopState` (the QuickJS `TabJs` loop):
+// one shared id space for setTimeout/setInterval (clearTimeout
+// and clearInterval cancel either), requestIdleCallback rides
+// the timer wheel as a delay-0 timer re-tagged at fire time,
+// rAF callbacks run only at a rendering opportunity (frame due
+// + visible), the HTML nesting clamp forces >= 4 ms past five
+// nested levels (interval repeats count), and
+// `performance.now()` is ms since creation quantized to
+// 5-microsecond steps. Callbacks themselves live in the JS
+// prelude's Maps (like the QuickJS registry); this state holds
+// only ids and instants, no engine values.
+//
+// Clock: wall-clock (`Instant`) in production. Tests may pin a
+// virtual clock (`set_virtual_clock`): `now` then only moves
+// when the realm advances it, so timer/rAF ordering and
+// timestamps are deterministic with no wall-clock sleeps —
+// the QuickJS side has no virtual clock, so differential
+// scripts compare ordering/relative properties, and exact
+// virtual timestamps are pinned tok-only.
+
+use std::collections::{HashSet, VecDeque};
+use std::time::Instant;
+
+/// Frame cadence (60 Hz), as `event_loop::FRAME_INTERVAL`.
+pub const TOK_FRAME_INTERVAL_MS: f64 = 16.0;
+/// Nesting clamp level / minimum delay (HTML timer model).
+const NESTING_CLAMP_LEVEL: u32 = 5;
+const MIN_NESTED_TIMER_DELAY_MS: f64 = 4.0;
+
+#[derive(Debug, Clone)]
+struct TokTimerEntry {
+    id: u64,
+    fire_at_ms: f64,
+    interval_ms: Option<f64>,
+    nesting: u32,
+    seq: u64,
+}
+
+/// One queued timer/idle task (the `TaskKind::Timer` /
+/// `IdleCallback` slice of the QuickJS loop; script/host tasks
+/// have no tok-js counterpart yet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokTimerTask {
+    Timer {
+        id: u64,
+        nesting: u32,
+        repeats: bool,
+    },
+    Idle {
+        id: u64,
+    },
+}
+
+/// Host loop state for the tok-js realm (one realm per process,
+/// so process-wide like the DOM state above).
+#[derive(Debug)]
+pub struct TokLoopState {
+    created: Instant,
+    virtual_now_ms: Option<f64>,
+    timers: Vec<TokTimerEntry>,
+    queue: VecDeque<TokTimerTask>,
+    idle: HashSet<u64>,
+    raf: Vec<u64>,
+    next_timer_id: u64,
+    next_raf_id: u64,
+    next_seq: u64,
+    current_nesting: u32,
+    next_frame_at_ms: f64,
+    visible: bool,
+}
+
+impl TokLoopState {
+    fn new() -> Self {
+        Self {
+            created: Instant::now(),
+            virtual_now_ms: None,
+            timers: Vec::new(),
+            queue: VecDeque::new(),
+            idle: HashSet::new(),
+            raf: Vec::new(),
+            next_timer_id: 1,
+            next_raf_id: 1,
+            next_seq: 0,
+            current_nesting: 0,
+            next_frame_at_ms: 0.0, // first frame due immediately
+            visible: true,
+        }
+    }
+
+    /// Raw ms since creation (virtual when pinned).
+    pub fn now_raw_ms(&self) -> f64 {
+        match self.virtual_now_ms {
+            Some(v) => v,
+            None => self.created.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
+    /// `performance.now()`: quantized to 5 us steps, exactly
+    /// `LoopState::now_ms` on the QuickJS side.
+    pub fn now_ms(&self) -> f64 {
+        let ms = self.now_raw_ms();
+        (ms / 0.005).floor() * 0.005
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        self.virtual_now_ms.is_some()
+    }
+
+    /// Pin/unpin the virtual clock. Pinning freezes `now` at
+    /// its current value; unpinning re-bases the wall clock so
+    /// `now` continues from the virtual value.
+    pub fn set_virtual_clock(&mut self, enabled: bool) {
+        match (enabled, self.virtual_now_ms) {
+            (true, None) => self.virtual_now_ms = Some(self.now_raw_ms()),
+            (false, Some(v)) => {
+                self.virtual_now_ms = None;
+                self.created =
+                    Instant::now() - std::time::Duration::from_secs_f64((v.max(0.0)) / 1000.0);
+            }
+            _ => {}
+        }
+    }
+
+    /// Move the virtual clock forward to `target_ms` (never
+    /// backwards; no-op on the wall clock).
+    pub fn advance_virtual_to(&mut self, target_ms: f64) {
+        if let Some(v) = self.virtual_now_ms
+            && target_ms > v
+        {
+            self.virtual_now_ms = Some(target_ms);
+        }
+    }
+
+    /// Schedule a timer/idle callback. `delay_ms` follows
+    /// `duration_from_ms` (negative/NaN/infinite -> 0); nesting
+    /// is `current_nesting + 1` with the 4 ms clamp past level
+    /// 5, as `LoopState::schedule_timer`.
+    pub fn schedule_timer(&mut self, delay_ms: f64, interval: bool, idle: bool) -> u64 {
+        let mut delay = if delay_ms.is_finite() && delay_ms > 0.0 {
+            delay_ms
+        } else {
+            0.0
+        };
+        let nesting = self.current_nesting.saturating_add(1);
+        if nesting > NESTING_CLAMP_LEVEL && delay < MIN_NESTED_TIMER_DELAY_MS {
+            delay = MIN_NESTED_TIMER_DELAY_MS;
+        }
+        let id = self.next_timer_id;
+        self.next_timer_id += 1;
+        self.next_seq += 1;
+        self.timers.push(TokTimerEntry {
+            id,
+            fire_at_ms: self.now_raw_ms() + delay,
+            interval_ms: if interval { Some(delay) } else { None },
+            nesting,
+            seq: self.next_seq,
+        });
+        if idle {
+            self.idle.insert(id);
+        }
+        id
+    }
+
+    /// Cancel a timer/interval/idle callback by id (one pool).
+    pub fn cancel_timer(&mut self, id: u64) -> bool {
+        let before = self.timers.len();
+        self.timers.retain(|t| t.id != id);
+        self.idle.remove(&id);
+        before != self.timers.len()
+    }
+
+    pub fn register_raf(&mut self) -> u64 {
+        let id = self.next_raf_id;
+        self.next_raf_id += 1;
+        self.raf.push(id);
+        id
+    }
+
+    pub fn cancel_raf(&mut self, id: u64) -> bool {
+        let before = self.raf.len();
+        self.raf.retain(|r| *r != id);
+        before != self.raf.len()
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn set_current_nesting(&mut self, nesting: u32) {
+        self.current_nesting = nesting;
+    }
+
+    /// Move due timers into the task queue in fire-time order,
+    /// re-arming intervals before they fire (nesting + 1, clamp
+    /// applied) — `LoopState::fire_due_timers`, minus epochs
+    /// (no navigation/reset in this realm yet).
+    fn fire_due_timers(&mut self) {
+        let now = self.now_raw_ms();
+        let mut due: Vec<TokTimerEntry> = Vec::new();
+        let mut keep: Vec<TokTimerEntry> = Vec::new();
+        for entry in self.timers.drain(..) {
+            if entry.fire_at_ms <= now {
+                due.push(entry);
+            } else {
+                keep.push(entry);
+            }
+        }
+        self.timers = keep;
+        due.sort_by(|a, b| {
+            a.fire_at_ms
+                .partial_cmp(&b.fire_at_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.seq.cmp(&b.seq))
+        });
+        for entry in due {
+            if let Some(interval) = entry.interval_ms {
+                let nesting = entry.nesting.saturating_add(1);
+                let mut fire_at = now + interval;
+                if nesting > NESTING_CLAMP_LEVEL && fire_at < now + MIN_NESTED_TIMER_DELAY_MS {
+                    fire_at = now + MIN_NESTED_TIMER_DELAY_MS;
+                }
+                self.next_seq += 1;
+                self.timers.push(TokTimerEntry {
+                    id: entry.id,
+                    fire_at_ms: fire_at,
+                    interval_ms: Some(interval),
+                    nesting,
+                    seq: self.next_seq,
+                });
+            }
+            if self.idle.remove(&entry.id) {
+                self.queue.push_back(TokTimerTask::Idle { id: entry.id });
+            } else {
+                self.queue.push_back(TokTimerTask::Timer {
+                    id: entry.id,
+                    nesting: entry.nesting,
+                    repeats: entry.interval_ms.is_some(),
+                });
+            }
+        }
+    }
+
+    /// The next timer/idle task, firing due timers first.
+    pub fn next_task(&mut self) -> Option<TokTimerTask> {
+        self.fire_due_timers();
+        self.queue.pop_front()
+    }
+
+    /// Idle-callback budget: ms until the next frame, capped
+    /// at 50 (`TabJs` idle task handling).
+    pub fn idle_time_remaining_ms(&self) -> f64 {
+        (self.next_frame_at_ms - self.now_raw_ms()).clamp(0.0, 50.0)
+    }
+
+    /// Take one frame's rAF callbacks when a rendering
+    /// opportunity is due (visible + frame time reached +
+    /// callbacks pending), with the shared frame timestamp.
+    /// Callbacks registered while the frame runs wait for the
+    /// next frame (`LoopState::take_raf_frame`).
+    pub fn take_raf_frame(&mut self) -> Option<(Vec<u64>, f64)> {
+        if !self.visible || self.raf.is_empty() {
+            return None;
+        }
+        let now = self.now_raw_ms();
+        if now < self.next_frame_at_ms {
+            return None;
+        }
+        let timestamp = self.now_ms();
+        let frame = std::mem::take(&mut self.raf);
+        self.next_frame_at_ms = now + TOK_FRAME_INTERVAL_MS;
+        Some((frame, timestamp))
+    }
+
+    /// When the loop should next wake (ms on this clock): the
+    /// earliest timer, or the next frame when rAF is pending
+    /// and visible.
+    pub fn next_wake_ms(&self) -> Option<f64> {
+        let mut wake = self
+            .timers
+            .iter()
+            .map(|t| t.fire_at_ms)
+            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if self.visible && !self.raf.is_empty() {
+            wake = Some(match wake {
+                Some(t) => t.min(self.next_frame_at_ms),
+                None => self.next_frame_at_ms,
+            });
+        }
+        wake
+    }
+
+    pub fn has_work(&self) -> bool {
+        !self.queue.is_empty() || !self.timers.is_empty() || !self.raf.is_empty()
+    }
+
+    /// Drop every scheduled timer/idle/rAF callback (test
+    /// isolation; the navigation boundary once production
+    /// wiring lands). Id counters keep rising, like a fresh
+    /// QuickJS realm's would not — ids are opaque to pages.
+    pub fn clear_scheduled(&mut self) {
+        self.timers.clear();
+        self.queue.clear();
+        self.idle.clear();
+        self.raf.clear();
+        self.current_nesting = 0;
+    }
+}
+
+static LOOP_STATE: Mutex<Option<TokLoopState>> = Mutex::new(None);
+
+fn loop_lock() -> std::sync::MutexGuard<'static, Option<TokLoopState>> {
+    LOOP_STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Run `f` against the loop state, creating it on first use
+/// (its creation instant is the `performance.now()` origin;
+/// the prelude's first `performance.now()` read at install
+/// creates it, so the origin is realm creation in practice).
+pub fn with_loop_state<R>(f: impl FnOnce(&mut TokLoopState) -> R) -> R {
+    let mut guard = loop_lock();
+    f(guard.get_or_insert_with(TokLoopState::new))
+}
+
+// ---- DOM stage E: fetch/XHR backend queue ----
+//
+// The tok-js realm reaches the network only through the same
+// `FetchBackend` QuickJS uses: `fetch()` / XHR `send()` in the
+// prelude cross op 1062 with a JSON request, this state builds
+// the identical `FetchRequest` the QuickJS bindings build and
+// calls `start_stream_fetch` with a channel sender; the
+// backend (pluto-net in production: CSP connect-src, CORS,
+// blocker, credentials rules all authoritative there) sends
+// `FetchStreamEvent`s back over the channel from any thread,
+// and `TokJsRealm`'s pump delivers one event per turn into
+// the prelude (`__plutoFetchEvent`), Networking priority ahead
+// of timers, exactly the QuickJS loop's shape. The realm
+// never decides CORS/CSP itself and never resolves a promise
+// inline in the `fetch()` call. Tests install a deterministic
+// mock backend (fixed routes, synchronous channel sends, one
+// delayed route) through `TokJsRealm::set_fetch_backend` —
+// the same trait object shape `TabJs::set_fetch_backend`
+// takes, so one mock serves both engines in the differential.
+//
+// Request JSON (prelude -> host, op 1062):
+//   {url, method, headers: [[name, value], ...],
+//    bodyB64: string|null, mode, credentials}
+// Event JSON (host -> prelude, via the realm pump):
+//   {kind: "headers", id, status, statusText,
+//    headers: [[name, value], ...], responseType}
+//   {kind: "chunk", id, bytesB64}
+//   {kind: "done", id}
+//   {kind: "error", id, error}  // FetchError Display text,
+//                               // the QuickJS TypeError message
+// Bodies cross base64: the ABI is UTF-8 strings, bodies are
+// bytes (binary routes must survive intact).
+
+use std::sync::{Arc, mpsc};
+
+use crate::bindings::fetch::{FetchBackend, FetchRequest, FetchStreamEvent};
+use crate::bindings::storage::{
+    MemoryStorageBackend, StorageBackend, StorageError, StorageKey, StorageKind,
+};
+
+/// Process-wide fetch state (one realm per process, like the
+/// DOM host above): the installed backend, the stream-event
+/// channel both engines' backends speak, ids, and the
+/// in-flight set the pump's idle check reads.
+struct TokFetchState {
+    backend: Option<Arc<dyn FetchBackend>>,
+    tx: mpsc::Sender<FetchStreamEvent>,
+    rx: mpsc::Receiver<FetchStreamEvent>,
+    /// Events received from the channel but not yet delivered
+    /// to the prelude (one per turn).
+    queue: VecDeque<FetchStreamEvent>,
+    next_id: u64,
+    pending: HashSet<u64>,
+}
+
+static FETCH_STATE: Mutex<Option<TokFetchState>> = Mutex::new(None);
+
+fn with_fetch_state<R>(f: impl FnOnce(&mut TokFetchState) -> R) -> R {
+    let mut guard = FETCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(|| {
+        let (tx, rx) = mpsc::channel();
+        TokFetchState {
+            backend: None,
+            tx,
+            rx,
+            queue: VecDeque::new(),
+            next_id: 1,
+            pending: HashSet::new(),
+        }
+    });
+    f(state)
+}
+
+/// Install the fetch backend (`TokJsRealm::set_fetch_backend`):
+/// the same `Arc<dyn FetchBackend>` `TabJs` takes, so
+/// production installs the identical pluto-net backend (CSP /
+/// CORS / blocker gates included) and tests install a mock.
+/// Returns the previously installed backend. In-flight
+/// fetches keep their channel; their events still deliver.
+pub fn set_fetch_backend(backend: Arc<dyn FetchBackend>) -> Option<Arc<dyn FetchBackend>> {
+    with_fetch_state(|state| state.backend.replace(backend))
+}
+
+/// Remove the fetch backend: `fetch()` then rejects with
+/// `TypeError: fetch: no fetch backend installed` and XHR
+/// fails with an `error` event, the QuickJS no-backend
+/// answers.
+pub fn clear_fetch_backend() -> Option<Arc<dyn FetchBackend>> {
+    with_fetch_state(|state| state.backend.take())
+}
+
+/// The document origin the fetch backend tracks (storage
+/// keying reads it, like the QuickJS bindings; `None` = no
+/// backend / no origin tracked).
+pub fn fetch_document_origin() -> Option<pluto_ipc::Origin> {
+    with_fetch_state(|state| {
+        state
+            .backend
+            .as_ref()
+            .and_then(|backend| backend.document_origin())
+    })
+}
+
+/// Op 1062: start one fetch/XHR request from its JSON shape.
+/// Returns the pending id (> 0), or 0 when no backend is
+/// installed (the prelude rejects/fails exactly like QuickJS)
+/// or the JSON is malformed (prelude bug; never a crash).
+fn fetch_start(request_json: &str) -> i64 {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(request_json) else {
+        return 0;
+    };
+    let text = |name: &str| {
+        value
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let headers: Vec<(String, String)> = value
+        .get("headers")
+        .and_then(|v| v.as_array())
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|pair| {
+                    let pair = pair.as_array()?;
+                    Some((
+                        pair.first()?.as_str()?.to_string(),
+                        pair.get(1)?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let body = value
+        .get("bodyB64")
+        .and_then(|v| v.as_str())
+        .and_then(|b64| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.decode(b64).ok()
+        });
+    let mode = match text("mode").as_str() {
+        "navigate" => pluto_ipc::RequestMode::Navigate,
+        "same-origin" => pluto_ipc::RequestMode::SameOrigin,
+        "no-cors" => pluto_ipc::RequestMode::NoCors,
+        _ => pluto_ipc::RequestMode::Cors,
+    };
+    let credentials = match text("credentials").as_str() {
+        "omit" => pluto_ipc::CredentialsMode::Omit,
+        "include" => pluto_ipc::CredentialsMode::Include,
+        _ => pluto_ipc::CredentialsMode::SameOrigin,
+    };
+    with_fetch_state(|state| {
+        let Some(backend) = state.backend.clone() else {
+            return 0;
+        };
+        let id = state.next_id;
+        state.next_id += 1;
+        state.pending.insert(id);
+        let request = FetchRequest {
+            id,
+            url: text("url"),
+            method: text("method"),
+            headers,
+            body,
+            mode,
+            credentials,
+        };
+        // The backend owns delivery from here (any thread);
+        // events land in the channel for the realm pump. A
+        // panicking backend must not unwind across the C ABI.
+        let tx = state.tx.clone();
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            backend.start_stream_fetch(request, tx);
+        }));
+        if started.is_err() {
+            state.pending.remove(&id);
+            return 0;
+        }
+        id as i64
+    })
+}
+
+/// Op 1063: cancel an in-flight fetch (AbortSignal / XHR
+/// abort / timeout / re-open). Best effort like QuickJS: the
+/// backend is told, the pending entry drops, and a late event
+/// for the id finds no prelude entry and is ignored.
+fn fetch_cancel(id: u64) -> bool {
+    with_fetch_state(|state| {
+        let was_pending = state.pending.remove(&id);
+        if let Some(backend) = &state.backend {
+            backend.cancel_fetch(id);
+        }
+        was_pending
+    })
+}
+
+/// True while any fetch/XHR is in flight (the pump's
+/// `has_pending_work` slice; QuickJS counts pending fetches
+/// and XHR send flags the same way).
+pub fn has_pending_fetch() -> bool {
+    with_fetch_state(|state| !state.pending.is_empty() || !state.queue.is_empty())
+}
+
+/// Take the next stream event for delivery (queued first,
+/// then the channel, non-blocking). Terminal events
+/// (`Done`/`Error`) drop the pending entry. One event per
+/// turn is the caller's policy (Networking task shape).
+pub fn next_fetch_event() -> Option<FetchStreamEvent> {
+    with_fetch_state(|state| {
+        while let Ok(event) = state.rx.try_recv() {
+            state.queue.push_back(event);
+        }
+        let event = state.queue.pop_front()?;
+        if matches!(
+            event,
+            FetchStreamEvent::Done { .. } | FetchStreamEvent::Error { .. }
+        ) {
+            state.pending.remove(&event.fetch_id());
+        }
+        Some(event)
+    })
+}
+
+/// Block up to `timeout` for the next stream event (the
+/// pump's idle wait when only network work remains; the
+/// network is wall-clock even on the virtual timer clock).
+/// Returns true when an event is queued for the next turn.
+pub fn wait_fetch_event(timeout: std::time::Duration) -> bool {
+    with_fetch_state(|state| {
+        if !state.queue.is_empty() {
+            return true;
+        }
+        match state.rx.recv_timeout(timeout) {
+            Ok(event) => {
+                state.queue.push_back(event);
+                true
+            }
+            Err(_) => false,
+        }
+    })
+}
+
+/// One stream event as the JSON the prelude's
+/// `__plutoFetchEvent` consumes (shape in the section docs).
+pub fn fetch_event_json(event: &FetchStreamEvent) -> String {
+    use base64::Engine as _;
+    let value = match event {
+        FetchStreamEvent::Headers {
+            id,
+            status,
+            status_text,
+            headers,
+            response_type,
+        } => serde_json::json!({
+            "kind": "headers",
+            "id": id,
+            "status": status,
+            "statusText": status_text,
+            "headers": headers,
+            "responseType": response_type.as_str(),
+        }),
+        FetchStreamEvent::Chunk { id, bytes } => serde_json::json!({
+            "kind": "chunk",
+            "id": id,
+            "bytesB64": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }),
+        FetchStreamEvent::Done { id } => serde_json::json!({
+            "kind": "done",
+            "id": id,
+        }),
+        FetchStreamEvent::Error { id, error } => serde_json::json!({
+            "kind": "error",
+            "id": id,
+            "error": error.to_string(),
+        }),
+    };
+    value.to_string()
+}
+
+// ---- DOM stage F: storage / cookie / history ----
+//
+// Storage rides the same `StorageBackend` trait QuickJS uses
+// (partitioned by (top-level site, origin), 5 MiB quota),
+// keyed by the fetch backend's document origin exactly like
+// `bindings::storage::storage_key`: no origin / opaque origin
+// is a SecurityError for every operation except `length`
+// (which reads 0). The default backend is
+// `MemoryStorageBackend::default_for_realm()` (local shared
+// process-wide, session per realm), created once;
+// `reset_storage` mirrors a navigation (fresh session bucket,
+// local survives). Production installs the profile-backed
+// backend via `TokJsRealm::set_storage_backend` (owed).
+// Same-realm writes fire NO `storage` event (QuickJS parity:
+// cross-tab events arrive through the backend's
+// `drain_storage_events`, which the shell pump delivers —
+// production wiring owed, `dispatch_host_event` with the
+// storage shape is the entry point meanwhile).
+//
+// History mirrors `bindings::history`: realm-mirrored
+// length/index/state-JSON (shell `HistorySync` authoritative
+// in production), push/replace resolve against the effective
+// base URL with same-origin SecurityErrors, update the host
+// document URL at once, and record the request on the host;
+// back/forward/go record a traversal request (the shell
+// navigates and fires popstate after the commit —
+// `TokJsRealm::dispatch_popstate` is that entry point).
+
+static STORAGE_BACKEND: Mutex<Option<Arc<dyn StorageBackend>>> = Mutex::new(None);
+
+fn storage_backend() -> Arc<dyn StorageBackend> {
+    let mut guard = STORAGE_BACKEND.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.get_or_insert_with(|| Arc::new(MemoryStorageBackend::default_for_realm())))
+}
+
+/// Install the storage backend (`TokJsRealm::set_storage_backend`):
+/// the same `Arc<dyn StorageBackend>` `TabJs` takes.
+pub fn set_storage_backend(backend: Arc<dyn StorageBackend>) -> Option<Arc<dyn StorageBackend>> {
+    STORAGE_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(backend)
+}
+
+/// Back to the in-memory default backend (fresh session
+/// bucket; the shared local map survives, like a navigation).
+pub fn reset_storage() {
+    *STORAGE_BACKEND.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(Arc::new(MemoryStorageBackend::default_for_realm()));
+}
+
+/// Op 1064: one storage operation. `kind` is `local` or
+/// `session`; the JSON request is `{action, name?, value?,
+/// index?}` with action get/set/remove/clear/key/length/keys.
+/// The JSON answer is `{value}` or `{error, message}` (the
+/// DOMException name/message the prelude throws).
+fn storage_op(kind: &str, request_json: &str) -> String {
+    let kind = if kind == "session" {
+        StorageKind::Session
+    } else {
+        StorageKind::Local
+    };
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(request_json) else {
+        return serde_json::json!({ "value": null }).to_string();
+    };
+    let action = request
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    // The QuickJS keying: document origin from the fetch
+    // backend; missing/opaque is a SecurityError (length: 0).
+    let key = match fetch_document_origin() {
+        Some(origin) if !origin.is_opaque() => StorageKey::for_document(&origin),
+        _ => {
+            if action == "length" {
+                return serde_json::json!({ "value": 0 }).to_string();
+            }
+            return serde_json::json!({
+                "error": "SecurityError",
+                "message": "storage is unavailable for an opaque origin",
+            })
+            .to_string();
+        }
+    };
+    let backend = storage_backend();
+    let name = request
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let answer = match action {
+        "get" => match backend.get_item(kind, &key, name) {
+            Ok(value) => serde_json::json!({ "value": value }),
+            Err(e) => storage_error_json(e),
+        },
+        "set" => {
+            let value = request
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match backend.set_item(kind, &key, name, value) {
+                Ok(()) => serde_json::json!({ "value": true }),
+                Err(e) => storage_error_json(e),
+            }
+        }
+        "remove" => {
+            backend.remove_item(kind, &key, name);
+            serde_json::json!({ "value": true })
+        }
+        "clear" => {
+            backend.clear(kind, &key);
+            serde_json::json!({ "value": true })
+        }
+        "key" => {
+            let index = request.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            serde_json::json!({ "value": backend.key(kind, &key, index) })
+        }
+        "length" => serde_json::json!({ "value": backend.len(kind, &key) }),
+        // Named-property access / ownKeys support: every key
+        // name in insertion order (the backend's key(i) walk).
+        "keys" => {
+            let keys: Vec<Option<String>> = (0..backend.len(kind, &key))
+                .map(|i| backend.key(kind, &key, i))
+                .collect();
+            serde_json::json!({ "value": keys })
+        }
+        _ => serde_json::json!({ "value": null }),
+    };
+    answer.to_string()
+}
+
+fn storage_error_json(error: StorageError) -> serde_json::Value {
+    match error {
+        StorageError::QuotaExceeded => serde_json::json!({
+            "error": "QuotaExceededError",
+            "message": "storage quota exceeded (5 MiB per origin)",
+        }),
+        StorageError::SecurityError => serde_json::json!({
+            "error": "SecurityError",
+            "message": "storage is unavailable for an opaque origin",
+        }),
+    }
+}
+
+/// Realm-mirrored session history (the QuickJS
+/// `BindingState` history fields + recorded requests).
+#[derive(Debug, Clone)]
+pub struct TokHistoryState {
+    /// `history.length` (shell-mirrored; local pushState
+    /// bookkeeping until the shell re-syncs).
+    pub length: usize,
+    /// Current entry index (pushState truncates forward
+    /// entries: length = index + 2).
+    pub index: usize,
+    /// Current entry state JSON (`None` = no state).
+    pub state_json: Option<String>,
+    /// Recorded `back`/`forward`/`go` deltas for the shell.
+    pub traversals: Vec<i32>,
+}
+
+impl Default for TokHistoryState {
+    fn default() -> Self {
+        Self {
+            length: 1,
+            index: 0,
+            state_json: None,
+            traversals: Vec::new(),
+        }
+    }
+}
+
+static HISTORY_STATE: Mutex<Option<TokHistoryState>> = Mutex::new(None);
+
+fn with_history_state<R>(f: impl FnOnce(&mut TokHistoryState) -> R) -> R {
+    let mut guard = HISTORY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(TokHistoryState::default))
+}
+
+/// Snapshot of the mirrored history state.
+pub fn history_state() -> TokHistoryState {
+    with_history_state(|state| state.clone())
+}
+
+/// Mirror the shell's session-history length/index
+/// (`TabJs::set_history_length`).
+pub fn set_history_length(length: usize, index: usize) {
+    with_history_state(|state| {
+        state.length = length;
+        state.index = index;
+    });
+}
+
+/// Set the current entry's state JSON (traversal commit;
+/// `TabJs::set_history_state`).
+pub fn set_history_state_json(state_json: Option<String>) {
+    with_history_state(|state| state.state_json = state_json);
+}
+
+/// Drain recorded traversal requests (each crosses once).
+pub fn take_history_traversals() -> Vec<i32> {
+    with_history_state(|state| std::mem::take(&mut state.traversals))
+}
+
+/// Reset history to the fresh-document mirror (tests;
+/// navigation boundary in production wiring).
+pub fn reset_history() {
+    with_history_state(|state| *state = TokHistoryState::default());
+}
+
+/// Op 1067: `{length, stateJson}` for `history.length/state`.
+fn history_info() -> String {
+    with_history_state(|state| {
+        serde_json::json!({
+            "length": state.length,
+            "stateJson": state.state_json,
+        })
+        .to_string()
+    })
+}
+
+/// Op 1068: pushState/replaceState. Request JSON
+/// `{replace, url: string|null, stateJson: string|null}`
+/// (state already JSON-serialised by the prelude, the QuickJS
+/// subset). Answer `{ok: true}` or `{error, message}` with
+/// the exact `bindings::history` shapes: no host is a
+/// TypeError, unparseable/cross-origin a SecurityError.
+fn history_push_replace(request_json: &str) -> String {
+    let error = |name: &str, message: &str| {
+        serde_json::json!({ "error": name, "message": message }).to_string()
+    };
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(request_json) else {
+        return error("TypeError", "history: malformed request");
+    };
+    if !has_dom_host() {
+        return error("TypeError", "no document attached to this tab");
+    }
+    let replace = request
+        .get("replace")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let url_input = request.get("url").and_then(|v| v.as_str());
+    let state_json = request
+        .get("stateJson")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    // Resolve + same-origin check against the host's URLs,
+    // exactly `history_push_replace` in bindings/history.rs.
+    let resolved = with_dom_host(|host| {
+        let current = host
+            .document_url()
+            .unwrap_or_else(|| "about:blank".to_string());
+        let effective = host
+            .effective_base_url()
+            .unwrap_or_else(|| "about:blank".to_string());
+        let target = match url_input {
+            Some(input) => {
+                let base = url::Url::parse(&effective)
+                    .map_err(|_| "history: current URL is not parseable".to_string())?;
+                base.join(input)
+                    .map_err(|_| "history: the URL could not be resolved".to_string())?
+            }
+            None => url::Url::parse(&current)
+                .map_err(|_| "history: current URL is not parseable".to_string())?,
+        };
+        let current_url = url::Url::parse(&current)
+            .map_err(|_| "history: current URL is not parseable".to_string())?;
+        if target.origin() != current_url.origin() {
+            return Err("history: a cross-origin URL cannot be pushed".to_string());
+        }
+        Ok(target.to_string())
+    });
+    let target = match resolved {
+        Some(Ok(target)) => target,
+        Some(Err(message)) => return error("SecurityError", &message),
+        None => return error("TypeError", "no document attached to this tab"),
+    };
+    with_history_state(|state| {
+        state.state_json = state_json.clone();
+        if !replace {
+            state.length = state.index + 2;
+            state.index += 1;
+        }
+    });
+    // The host updates its document URL (location.href reads
+    // the new URL at once) and records the push/replace for
+    // the shell; TokDomState stays in sync for the no-host
+    // fallback.
+    with_dom_host(|host| {
+        host.set_document_url(&target);
+        if replace {
+            host.request_history_replace(&target, state_json.as_deref());
+        } else {
+            host.request_history_push(&target, state_json.as_deref());
+        }
+    });
+    dom_lock().url = target;
+    serde_json::json!({ "ok": true }).to_string()
+}
+
+/// Op 1070: resolve `input` against the document's effective
+/// base URL (`bindings::dom::resolve_url`): the absolute URL,
+/// or the input unchanged when it cannot be resolved (no
+/// host / no base / unparseable). XHR `open()` is the caller.
+fn resolve_url(input: &str) -> String {
+    let base = with_dom_host(|host| host.effective_base_url())
+        .flatten()
+        .unwrap_or_default();
+    if base.is_empty() {
+        return input.to_string();
+    }
+    match url::Url::parse(&base) {
+        Ok(base_url) => match base_url.join(input) {
+            Ok(joined) => joined.to_string(),
+            Err(_) => input.to_string(),
+        },
+        Err(_) => input.to_string(),
+    }
+}
+
+/// Op 1069: back/forward/go — record the traversal for the
+/// shell and forward it to the host (QuickJS: no host is a
+/// silent no-op; the recording still happens here so tests
+/// and production wiring can drain it).
+fn history_traversal(delta: i32) -> i64 {
+    with_history_state(|state| state.traversals.push(delta));
+    with_dom_host(|host| host.request_history_traversal(delta));
+    1
+}
+
+// ---- DOM stage L: blob/text-encoding/streams/websocket/
+// eventsource + URL/misc globals (ops 1079-1083) ----
+//
+// Most of stage L is prelude JS (part 6): Blob/File/FileReader,
+// streams, EventSource (over the stage-E fetch backend, the
+// QuickJS eventsource.rs shape), atob/btoa, structuredClone and
+// the navigator/document/window extras are realm state. The
+// host ops are only where Rust owns the truth QuickJS uses:
+//   1079 url_op(b=kind, c=JSON) S JSON -- the `url` crate
+//        parse/setters behind bindings/dom.rs install_url
+//        (href stored verbatim on href-set, parts read from a
+//        fresh parse, component setters mutate + reserialise)
+//   1080 text_decode_op(b=kind, c=JSON) S JSON -- encoding_rs
+//        decoders, the bindings/text_encoding.rs state machine
+//        (labels, fatal, ignoreBOM, streaming state by id)
+//   1081 random_op(b=byteCount) S base64 -- /dev/urandom, the
+//        bindings/dom.rs install_crypto entropy source
+//   1082 ws_op(b=kind, c=JSON) S JSON -- the SAME
+//        WebSocketBackend trait QuickJS bindings/websocket.rs
+//        drives (pluto-net/broker pump in production, owed
+//        wiring; a deterministic mock in tests). Events queue
+//        on a channel and TokJsRealm delivers one per turn
+//        (Networking priority, like fetch).
+//   1083 misc_op(b=kind) S -- realm facts with no DomHost:
+//        "cores" (navigator.hardwareConcurrency, the api178
+//        __pluto_cores stamp), "documentUrl" /
+//        "effectiveBaseUrl" (WS/ES resolution + blob: origin).
+
+/// One URL's parts as the prelude consumes them. `href` is the
+/// stored text (verbatim after an href-set, reserialised after
+/// a component set -- the QuickJS UrlEntry shape); the rest
+/// read from a fresh parse, exactly like `url_part`.
+fn url_parts_json(href: &str) -> serde_json::Value {
+    let Ok(url) = url::Url::parse(href) else {
+        return serde_json::json!({ "ok": false });
+    };
+    let host = url
+        .host_str()
+        .map(|h| match url.port() {
+            Some(p) => format!("{h}:{p}"),
+            None => h.to_string(),
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "ok": true,
+        "href": href,
+        "protocol": format!("{}:", url.scheme()),
+        "host": host,
+        "hostname": url.host_str().unwrap_or_default(),
+        "port": url.port().map(|p| p.to_string()).unwrap_or_default(),
+        "pathname": url.path(),
+        "search": url.query().map(|q| format!("?{q}")).unwrap_or_default(),
+        "hash": url.fragment().map(|f| format!("#{f}")).unwrap_or_default(),
+        "origin": url.origin().ascii_serialization(),
+        "username": url.username(),
+        "password": url.password().unwrap_or_default(),
+        "query": url.query().unwrap_or_default(),
+        "queryPairs": url.query_pairs().into_owned().collect::<Vec<_>>(),
+    })
+}
+
+/// Op 1079. Kinds: "parse" {input, base|null} (base resolution
+/// is the url crate join, the QuickJS factory shape; an
+/// unparseable input is {ok:false} and the prelude throws
+/// TypeError("Invalid URL")), "set" {href, prop, value}
+/// (component setters mirror with_url in dom.rs, invalid
+/// values ignored; href-set stores verbatim when parseable).
+fn url_op(kind: &str, request_json: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(request_json) else {
+        return "{\"ok\":false}".to_string();
+    };
+    let text = |name: &str| {
+        value
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let answer = match kind {
+        "parse" => {
+            let input = text("input");
+            let parsed = url::Url::parse(&input).ok().or_else(|| {
+                let base = value.get("base").and_then(|v| v.as_str())?;
+                url::Url::parse(base).ok()?.join(&input).ok()
+            });
+            match parsed {
+                Some(url) => url_parts_json(url.as_str()),
+                None => serde_json::json!({ "ok": false }),
+            }
+        }
+        "set" => {
+            let href = text("href");
+            let prop = text("prop");
+            let v = text("value");
+            if prop == "href" {
+                if url::Url::parse(&v).is_ok() {
+                    url_parts_json(&v)
+                } else {
+                    url_parts_json(&href)
+                }
+            } else if let Ok(mut url) = url::Url::parse(&href) {
+                match prop.as_str() {
+                    "protocol" => {
+                        let _ = url.set_scheme(v.trim_end_matches(':'));
+                    }
+                    "host" | "hostname" => {
+                        let _ = url.set_host(Some(&v));
+                    }
+                    "port" => {
+                        let _ = url.set_port(if v.is_empty() {
+                            None
+                        } else {
+                            v.parse::<u16>().ok()
+                        });
+                    }
+                    "pathname" => url.set_path(&v),
+                    "search" => url.set_query(if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.strip_prefix('?').unwrap_or(&v))
+                    }),
+                    "hash" => url.set_fragment(if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.strip_prefix('#').unwrap_or(&v))
+                    }),
+                    _ => {}
+                }
+                url_parts_json(url.as_str())
+            } else {
+                serde_json::json!({ "ok": false })
+            }
+        }
+        _ => serde_json::json!({ "ok": false }),
+    };
+    answer.to_string()
+}
+
+/// One live TextDecoder (bindings/text_encoding.rs
+/// DecoderState, same fields): encoding + options + the
+/// streaming decoder kept across {stream:true} calls.
+struct TokDecoderState {
+    encoding: &'static encoding_rs::Encoding,
+    fatal: bool,
+    ignore_bom: bool,
+    decoder: Option<encoding_rs::Decoder>,
+}
+
+static TEXT_DECODERS: Mutex<Option<(u64, std::collections::HashMap<u64, TokDecoderState>)>> =
+    Mutex::new(None);
+
+/// Op 1080. Kinds: "new" {label, fatal, ignoreBOM} ->
+/// {ok,id,name} | {ok:false,name,message} (RangeError for
+/// unknown/replacement labels, the text_encoding.rs shapes);
+/// "decode" {id, bytesB64, stream} -> {ok,text} | error.
+/// State resets after a non-streaming call and on fatal
+/// error, exactly like op_decode there.
+fn text_decode_op(kind: &str, request_json: &str) -> String {
+    use encoding_rs::{CoderResult, REPLACEMENT};
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(request_json) else {
+        return "{\"ok\":false,\"name\":\"TypeError\",\"message\":\"bad request\"}".to_string();
+    };
+    let flag = |name: &str| value.get(name).and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut guard = TEXT_DECODERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (next_id, store) = guard.get_or_insert_with(|| (1, std::collections::HashMap::new()));
+    let answer = match kind {
+        "new" => {
+            let label = value
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match encoding_rs::Encoding::for_label(label.as_bytes()) {
+                Some(encoding) if encoding != REPLACEMENT => {
+                    let id = *next_id;
+                    *next_id += 1;
+                    store.insert(
+                        id,
+                        TokDecoderState {
+                            encoding,
+                            fatal: flag("fatal"),
+                            ignore_bom: flag("ignoreBOM"),
+                            decoder: None,
+                        },
+                    );
+                    serde_json::json!({
+                        "ok": true, "id": id,
+                        "name": encoding.name().to_ascii_lowercase(),
+                    })
+                }
+                _ => serde_json::json!({
+                    "ok": false, "name": "RangeError",
+                    "message": format!(
+                        "The encoding label provided ('{label}') is invalid."
+                    ),
+                }),
+            }
+        }
+        "decode" => {
+            let id = value.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let bytes = value
+                .get("bytesB64")
+                .and_then(|v| v.as_str())
+                .and_then(|b64| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+                })
+                .unwrap_or_default();
+            let stream = flag("stream");
+            match store.get_mut(&id) {
+                None => serde_json::json!({
+                    "ok": false, "name": "TypeError",
+                    "message": "argument is not a TextDecoder",
+                }),
+                Some(state) => {
+                    let mut decoder = state.decoder.take().unwrap_or_else(|| {
+                        if state.ignore_bom {
+                            state.encoding.new_decoder_without_bom_handling()
+                        } else {
+                            state.encoding.new_decoder_with_bom_removal()
+                        }
+                    });
+                    let mut out = String::new();
+                    if let Some(capacity) = decoder.max_utf8_buffer_length(bytes.len()) {
+                        out.reserve(capacity);
+                    }
+                    let mut rest: &[u8] = &bytes;
+                    let mut had_errors = false;
+                    loop {
+                        let (result, read, errors) =
+                            decoder.decode_to_string(rest, &mut out, !stream);
+                        had_errors |= errors;
+                        rest = &rest[read..];
+                        match result {
+                            CoderResult::InputEmpty => break,
+                            CoderResult::OutputFull => {
+                                out.reserve(rest.len().max(64));
+                            }
+                        }
+                    }
+                    if state.fatal && had_errors {
+                        // State resets on a fatal error (the
+                        // taken decoder drops here).
+                        serde_json::json!({
+                            "ok": false, "name": "TypeError",
+                            "message":
+                                "The encoded data was not valid for the encoding.",
+                        })
+                    } else {
+                        if stream {
+                            state.decoder = Some(decoder);
+                        }
+                        serde_json::json!({ "ok": true, "text": out })
+                    }
+                }
+            }
+        }
+        _ => serde_json::json!({
+            "ok": false, "name": "TypeError",
+            "message": format!("unsupported text-encoding operation: {kind}"),
+        }),
+    };
+    answer.to_string()
+}
+
+/// Op 1081: `n` OS-random bytes, base64 ("" on RNG failure;
+/// the prelude throws the install_crypto TypeError shape).
+fn random_op(count: &str) -> String {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    let n = count.parse::<usize>().unwrap_or(0).min(65_536);
+    let mut buf = vec![0u8; n];
+    let read = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut buf));
+    match read {
+        Ok(()) => base64::engine::general_purpose::STANDARD.encode(&buf),
+        Err(_) => String::new(),
+    }
+}
+
+/// Process-wide WebSocket state (stage L): the installed
+/// backend (the same trait object TabJs takes), the event
+/// channel both engines' backends speak, queued events.
+struct TokWsState {
+    backend: Option<Arc<dyn crate::bindings::websocket::WebSocketBackend>>,
+    tx: mpsc::Sender<crate::bindings::websocket::WsEvent>,
+    rx: mpsc::Receiver<crate::bindings::websocket::WsEvent>,
+    queue: VecDeque<crate::bindings::websocket::WsEvent>,
+    next_id: u64,
+}
+
+static WS_STATE: Mutex<Option<TokWsState>> = Mutex::new(None);
+
+fn with_ws_state<R>(f: impl FnOnce(&mut TokWsState) -> R) -> R {
+    let mut guard = WS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(|| {
+        let (tx, rx) = mpsc::channel();
+        TokWsState {
+            backend: None,
+            tx,
+            rx,
+            queue: VecDeque::new(),
+            next_id: 1,
+        }
+    });
+    f(state)
+}
+
+/// Install the WebSocket backend (`TokJsRealm::
+/// set_websocket_backend`): the same `Arc<dyn
+/// WebSocketBackend>` `TabJs::set_websocket_backend` takes,
+/// so production installs the identical browser-side pump
+/// (tungstenite in pluto-browser, wiring owed) and tests a
+/// deterministic mock. Returns the previous backend.
+pub fn set_websocket_backend(
+    backend: Arc<dyn crate::bindings::websocket::WebSocketBackend>,
+) -> Option<Arc<dyn crate::bindings::websocket::WebSocketBackend>> {
+    with_ws_state(|state| state.backend.replace(backend))
+}
+
+/// Remove the WebSocket backend: `new WebSocket()` then
+/// throws `TypeError: WebSocket: no WebSocket backend
+/// attached`, the QuickJS no-backend answer.
+pub fn clear_websocket_backend(
+) -> Option<Arc<dyn crate::bindings::websocket::WebSocketBackend>> {
+    with_ws_state(|state| state.backend.take())
+}
+
+/// True while a WebSocket event is queued for delivery (the
+/// pump's pending-work slice; an open-but-quiet socket is
+/// not work, exactly like QuickJS has_pending_work).
+pub fn has_pending_ws() -> bool {
+    with_ws_state(|state| {
+        while let Ok(event) = state.rx.try_recv() {
+            state.queue.push_back(event);
+        }
+        !state.queue.is_empty()
+    })
+}
+
+/// Take the next WebSocket event for delivery (queued first,
+/// then the channel, non-blocking; one per turn is the
+/// caller's policy, Networking task shape).
+pub fn next_ws_event() -> Option<crate::bindings::websocket::WsEvent> {
+    with_ws_state(|state| {
+        while let Ok(event) = state.rx.try_recv() {
+            state.queue.push_back(event);
+        }
+        state.queue.pop_front()
+    })
+}
+
+/// One WebSocket event as the JSON the prelude's
+/// `__plutoWsEvent` consumes (bindings/websocket.rs
+/// resolve_ws_event shapes: opened/protocol, message
+/// dataB64+isBinary, closed code/reason/clean, error).
+pub fn ws_event_json(event: &crate::bindings::websocket::WsEvent) -> String {
+    use crate::bindings::websocket::WsEvent;
+    use base64::Engine as _;
+    let value = match event {
+        WsEvent::Opened { id, protocol } => serde_json::json!({
+            "kind": "opened", "id": id, "protocol": protocol,
+        }),
+        WsEvent::Message {
+            id,
+            data,
+            is_binary,
+        } => serde_json::json!({
+            "kind": "message", "id": id,
+            "dataB64": base64::engine::general_purpose::STANDARD.encode(data),
+            "isBinary": is_binary,
+        }),
+        WsEvent::Closed {
+            id,
+            code,
+            reason,
+            clean,
+        } => serde_json::json!({
+            "kind": "closed", "id": id, "code": code,
+            "reason": reason, "clean": clean,
+        }),
+        WsEvent::Error { id, message } => serde_json::json!({
+            "kind": "error", "id": id, "message": message,
+        }),
+    };
+    value.to_string()
+}
+
+/// Op 1082. Kinds: "connect" {url, protocols} -> {ok,id} |
+/// {ok:false} (no backend; URL/protocol validation is the
+/// prelude's, mirroring websocket_new; the handshake Origin
+/// is the document origin, read here like the binding),
+/// "send" {id, dataB64, isBinary} -> {ok}, "close"
+/// {id, code, reason} -> {ok}. A panicking backend must not
+/// unwind across the C ABI (the fetch_start shape).
+fn ws_op(kind: &str, request_json: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(request_json) else {
+        return "{\"ok\":false}".to_string();
+    };
+    let id = value.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let answer = match kind {
+        "connect" => {
+            let url = value
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let protocols: Vec<String> = value
+                .get("protocols")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let doc_origin = with_dom_host(|host| host.document_url())
+                .flatten()
+                .unwrap_or_default();
+            let origin = pluto_ipc::Origin::from_url(&doc_origin).serialize();
+            with_ws_state(|state| {
+                let Some(backend) = state.backend.clone() else {
+                    return serde_json::json!({ "ok": false });
+                };
+                let id = state.next_id;
+                state.next_id += 1;
+                let request = crate::bindings::websocket::WsConnectRequest {
+                    id,
+                    url,
+                    protocols,
+                    origin,
+                };
+                let tx = state.tx.clone();
+                let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    backend.connect(request, tx);
+                }));
+                if started.is_err() {
+                    return serde_json::json!({ "ok": false });
+                }
+                serde_json::json!({ "ok": true, "id": id })
+            })
+        }
+        "send" => {
+            let data = value
+                .get("dataB64")
+                .and_then(|v| v.as_str())
+                .and_then(|b64| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+                })
+                .unwrap_or_default();
+            let is_binary = value
+                .get("isBinary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            with_ws_state(|state| {
+                if let Some(backend) = state.backend.clone() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.send(id, data, is_binary);
+                    }));
+                }
+            });
+            serde_json::json!({ "ok": true })
+        }
+        "close" => {
+            let code = value
+                .get("code")
+                .and_then(|v| v.as_u64())
+                .map(|c| c as u16);
+            let reason = value
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            with_ws_state(|state| {
+                if let Some(backend) = state.backend.clone() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.close(id, code, reason);
+                    }));
+                }
+            });
+            serde_json::json!({ "ok": true })
+        }
+        _ => serde_json::json!({ "ok": false }),
+    };
+    answer.to_string()
+}
+
+/// Op 1083: realm facts with no DomHost behind them.
+fn misc_op(kind: &str) -> String {
+    match kind {
+        // api178's __pluto_cores stamp (install_api178).
+        "cores" => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .to_string(),
+        "documentUrl" => with_dom_host(|host| host.document_url())
+            .flatten()
+            .unwrap_or_default(),
+        "effectiveBaseUrl" => with_dom_host(|host| host.effective_base_url())
+            .flatten()
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+
+// ---- DOM stage M: worker/service-worker/indexeddb/subtle/
+// webgl/media/fonts/permissions/api178 remainder (ops
+// 1084-1091) ----
+//
+// Prelude part 7 (+ the indexed_db.js / webgl.js shims as
+// parts 8/9, the SAME shim text QuickJS evals) carries the JS
+// surface; the host ops are only where Rust owns the truth
+// QuickJS uses:
+//   1084 idb_op(b=kind, c=JSON) S JSON -- the SAME
+//        IdbBackend trait + origin derivation
+//        (bindings/indexed_db.rs) behind the shim's
+//        origin/load/begin/commit/abort host object
+//   1085 subtle_op(b=reqJSON, c=JSON{dataB64,data2B64}) S
+//        JSON -- bindings::subtle::dispatch itself (the
+//        RustCrypto stack), key store thread-local like the
+//        QuickJS closure store
+//   1086 media_op(a=handle, b=kind, c=JSON) S JSON --
+//        bindings::media::MediaState + pluto_media session,
+//        candidates/request_media exactly as media.rs
+//   1087 webgl_op(a=handle, b=op, c=JSON args) S JSON --
+//        DomHost::webgl_call (pluto-paint via the host)
+//   1088 sw_op(b=kind, c=JSON) S JSON -- the SAME SwManager
+//        + SwBackend cache store QuickJS drives; register/
+//        update run on a helper thread (the QuickJS shape)
+//        and results/client events queue for one-per-turn
+//        delivery into __plutoSwEvent
+//   1089 image_op(a=handle, b=kind, c=JSON) S JSON --
+//        image load state + DomHost::request_image (the
+//        bindings/dom.rs image_states shape)
+//   1090 fonts_op S JSON -- DomHost::fonts_state
+// Worker/SW *realm execution* is the honest deopt: a tok-js
+// realm cannot host a second realm in-process. SW workers
+// still run in the manager's own (QuickJS) realm thread --
+// the production seam QuickJS page code uses -- while a
+// dedicated Worker's script runs in a prelude closure with
+// shadowed globals (no isolation) until a tok worker
+// process/realm exists. See TOK-JS-EMBEDDING.md stage M.
+
+fn b64_encode(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn b64_decode(text: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .unwrap_or_default()
+}
+
+fn json_text(value: &serde_json::Value, name: &str) -> String {
+    value
+        .get(name)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+// --- IndexedDB (op 1084) ---
+
+static IDB_BACKEND: Mutex<Option<Arc<dyn crate::bindings::indexed_db::IdbBackend>>> =
+    Mutex::new(None);
+
+/// Install the IndexedDB backend override
+/// (`TokJsRealm::set_idb_backend`): the same
+/// `Arc<dyn IdbBackend>` `TabJs::set_idb_backend` takes.
+/// Until installed the process-global backend serves (the
+/// engine's profile backend in production), exactly like
+/// QuickJS. Returns the previous override.
+pub fn set_idb_backend(
+    backend: Arc<dyn crate::bindings::indexed_db::IdbBackend>,
+) -> Option<Arc<dyn crate::bindings::indexed_db::IdbBackend>> {
+    IDB_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(backend)
+}
+
+/// Remove the IndexedDB backend override (back to the
+/// process-global backend; test isolation).
+pub fn clear_idb_backend(
+) -> Option<Arc<dyn crate::bindings::indexed_db::IdbBackend>> {
+    IDB_BACKEND.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn idb_resolve() -> (
+    Arc<dyn crate::bindings::indexed_db::IdbBackend>,
+    Option<String>,
+) {
+    let backend = IDB_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(crate::bindings::indexed_db::global_backend);
+    // Origin: the fetch backend's tracked document origin,
+    // opaque filtered -- bindings/indexed_db.rs
+    // IdbOrigin::Document, never from JS.
+    let origin = fetch_document_origin()
+        .filter(|origin| !origin.is_opaque())
+        .map(|origin| origin.serialize());
+    (backend, origin)
+}
+
+/// Op 1084. Kinds mirror the shim's host object: "origin"
+/// -> {value: string|null}, "load" -> {value}, "begin" ->
+/// {value: {token, state}|null}, "commit" {token, state} ->
+/// {value: ""|errorName}, "abort" {token} -> {value: null}.
+fn idb_op(kind: &str, request_json: &str) -> String {
+    let value: serde_json::Value =
+        serde_json::from_str(request_json).unwrap_or(serde_json::Value::Null);
+    let (backend, origin) = idb_resolve();
+    let answer = match kind {
+        "origin" => serde_json::json!({ "value": origin }),
+        "load" => {
+            let state = origin.and_then(|origin| backend.load(&origin));
+            serde_json::json!({ "value": state })
+        }
+        "begin" => {
+            let begun = origin.and_then(|origin| backend.begin(&origin));
+            match begun {
+                Some((token, state)) => serde_json::json!({
+                    "value": { "token": token.to_string(), "state": state }
+                }),
+                None => serde_json::json!({ "value": null }),
+            }
+        }
+        "commit" => {
+            let token = json_text(&value, "token").parse::<u64>().unwrap_or(0);
+            let state = value
+                .get("state")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let result = match origin {
+                Some(origin) => match backend.commit(token, &origin, state) {
+                    Ok(()) => String::new(),
+                    Err(error) => error.name().to_string(),
+                },
+                None => crate::bindings::indexed_db::IdbError::Unknown
+                    .name()
+                    .to_string(),
+            };
+            serde_json::json!({ "value": result })
+        }
+        "abort" => {
+            let token = json_text(&value, "token").parse::<u64>().unwrap_or(0);
+            if let Some(origin) = origin {
+                backend.abort(token, &origin);
+            }
+            serde_json::json!({ "value": null })
+        }
+        _ => serde_json::json!({ "value": null }),
+    };
+    answer.to_string()
+}
+
+// --- crypto.subtle (op 1085) ---
+
+thread_local! {
+    static SUBTLE_STORE: std::cell::RefCell<crate::bindings::subtle::SubtleStore> =
+        std::cell::RefCell::new(crate::bindings::subtle::SubtleStore::new());
+}
+
+/// Op 1085: one subtle request through
+/// `bindings::subtle::dispatch` (the identical RustCrypto
+/// operations QuickJS calls). `b` is the shim's request JSON
+/// verbatim; `c` carries the two byte arguments base64.
+fn subtle_op(request_json: &str, args_json: &str) -> String {
+    let args: serde_json::Value =
+        serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+    let data = b64_decode(&json_text(&args, "dataB64"));
+    let data2 = b64_decode(&json_text(&args, "data2B64"));
+    SUBTLE_STORE.with(|store| {
+        store.borrow().call_json(request_json, &data, &data2)
+    })
+}
+
+// --- media (op 1086) + image (op 1089) ---
+
+thread_local! {
+    // MediaSession owns a non-Send audio sink; the QuickJS
+    // states live in the tab thread's BindingState, these in
+    // the realm thread's thread-local (one realm per process).
+    static MEDIA_STATES: std::cell::RefCell<
+        std::collections::HashMap<i64, crate::bindings::media::MediaState>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn with_media_states<R>(
+    f: impl FnOnce(
+        &mut std::collections::HashMap<i64, crate::bindings::media::MediaState>,
+    ) -> R,
+) -> R {
+    MEDIA_STATES.with(|states| f(&mut states.borrow_mut()))
+}
+
+/// Clear media/image state (navigation / test isolation;
+/// handles are host-generation-scoped).
+pub fn reset_media_image_state() {
+    with_media_states(|states| states.clear());
+    let mut guard = IMAGE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(states) = guard.as_mut() {
+        states.clear();
+    }
+}
+
+/// Register every `<video>`/`<audio>` in the document
+/// (`TokJsRealm::register_media_elements`, the
+/// `TabJs::register_media_elements` shape): create the
+/// media state and start resource selection. The shell
+/// calls this after parsing; until then media getters read
+/// the unregistered defaults, exactly like QuickJS.
+pub fn register_media_elements() {
+    fn walk(
+        host: &mut (dyn crate::host::DomHost + Send),
+        key: crate::host::DomKey,
+        out: &mut Vec<crate::host::DomKey>,
+    ) {
+        if matches!(host.tag_name(key).as_deref(), Some("video" | "audio")) {
+            out.push(key);
+        }
+        for child in host.children(key) {
+            walk(host, child, out);
+        }
+    }
+    let keys = with_dom_host(|host| {
+        let mut out = Vec::new();
+        if let Some(doc) = host.document_node() {
+            walk(host, doc, &mut out);
+        }
+        out
+    })
+    .unwrap_or_default();
+    for key in keys {
+        media_start_load(encode_key(Some(key)), key);
+    }
+}
+
+fn media_snapshot(state: &crate::bindings::media::MediaState) -> serde_json::Value {
+    let session = &state.session;
+    serde_json::json!({
+        "currentSrc": state.current_src,
+        "readyState": session.ready_state() as u8,
+        "networkState": session.network_state() as u8,
+        "duration": session.duration(),
+        "currentTime": session.current_time(),
+        "paused": session.paused(),
+        "ended": session.ended(),
+        "seeking": session.seeking(),
+        "volume": session.volume(),
+        "muted": session.muted(),
+        "loop": session.loop_(),
+        "autoplay": state.autoplay,
+        "controls": state.controls,
+        "defaultMuted": state.default_muted,
+        "preload": state.preload,
+        "error": session.error().map(|(code, message)| {
+            serde_json::json!({ "code": code, "message": message })
+        }),
+        "buffered": session.buffered(),
+        "videoSize": session.video_size().map(|(w, h)| vec![w, h]),
+        "tracks": session.tracks().iter().map(|track| {
+            serde_json::json!({
+                "kind": track.kind.as_str(),
+                "label": track.label,
+                "language": track.language,
+                "mode": track.mode,
+                "cues": track.cues.iter().map(|cue| {
+                    let mut cue_json = serde_json::json!({
+                        "startTime": cue.start,
+                        "endTime": cue.end,
+                        "text": cue.text,
+                    });
+                    if let Some(id) = &cue.id {
+                        cue_json["id"] = serde_json::json!(id);
+                    }
+                    cue_json
+                }).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn media_event_names(
+    state: &mut crate::bindings::media::MediaState,
+) -> Vec<String> {
+    use pluto_media::MediaEvent;
+    state
+        .session
+        .drain_events()
+        .iter()
+        .map(|event| {
+            match event {
+                MediaEvent::LoadedMetadata => "loadedmetadata",
+                MediaEvent::LoadedData => "loadeddata",
+                MediaEvent::CanPlay => "canplay",
+                MediaEvent::CanPlayThrough => "canplaythrough",
+                MediaEvent::Play => "play",
+                MediaEvent::Playing => "playing",
+                MediaEvent::Pause => "pause",
+                MediaEvent::TimeUpdate => "timeupdate",
+                MediaEvent::Seeking => "seeking",
+                MediaEvent::Seeked => "seeked",
+                MediaEvent::Ended => "ended",
+                MediaEvent::Error(_) => "error",
+                MediaEvent::Progress => "progress",
+            }
+            .to_string()
+        })
+        .collect()
+}
+
+/// Candidate collection + selection start, the
+/// `bindings/media.rs` collect_candidates/start_media_load/
+/// try_next_candidate shape over the installed DomHost.
+/// Returns event names drained after selection.
+fn media_start_load(handle: i64, key: crate::host::DomKey) -> Vec<String> {
+    // Raw srcs inside the host closure; resolve_url takes
+    // the host lock itself, so resolution happens after.
+    let (raw_candidates, preload, autoplay, controls, default_muted, muted_attr) =
+        with_dom_host(|host| {
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            if let Some(src) = host.get_attribute(key, "src")
+                && !src.is_empty()
+            {
+                candidates.push((src, String::new()));
+            }
+            for child in host.children(key) {
+                if host.tag_name(child).as_deref() != Some("source") {
+                    continue;
+                }
+                let Some(src) = host.get_attribute(child, "src") else {
+                    continue;
+                };
+                if src.is_empty() {
+                    continue;
+                }
+                let mime = host.get_attribute(child, "type").unwrap_or_default();
+                if !mime.is_empty()
+                    && pluto_media::can_play_type(&mime)
+                        == pluto_media::CanPlay::Empty
+                {
+                    continue;
+                }
+                candidates.push((src, mime));
+            }
+            (
+                candidates,
+                host.get_attribute(key, "preload")
+                    .unwrap_or_else(|| "auto".to_string()),
+                host.get_attribute(key, "autoplay").is_some(),
+                host.get_attribute(key, "controls").is_some(),
+                host.get_attribute(key, "muted").is_some(),
+                host.get_attribute(key, "muted").is_some(),
+            )
+        })
+        .unwrap_or_else(|| (Vec::new(), "auto".to_string(), false, false, false, false));
+    let candidates: Vec<crate::bindings::media::MediaCandidate> = raw_candidates
+        .into_iter()
+        .map(|(src, mime)| crate::bindings::media::MediaCandidate {
+            url: resolve_url(&src),
+            mime,
+        })
+        .collect();
+    let request = with_media_states(|states| {
+        let state = states.entry(handle).or_default();
+        state.candidates = candidates;
+        state.candidate_idx = None;
+        state.current_src = String::new();
+        state.loading = false;
+        state.preload = preload.clone();
+        state.autoplay = autoplay;
+        state.controls = controls;
+        state.default_muted = default_muted;
+        if muted_attr {
+            state.session.set_muted(true);
+        }
+        // try_next_candidate: first candidate or no-source.
+        match state.candidates.first().cloned() {
+            Some(candidate) => {
+                state.candidate_idx = Some(0);
+                state.current_src = candidate.url.clone();
+                state.loading = preload != "none";
+                if preload == "none" {
+                    None
+                } else {
+                    Some(candidate)
+                }
+            }
+            None => {
+                state.session.no_source();
+                None
+            }
+        }
+    });
+    if let Some(candidate) = request {
+        with_dom_host(|host| {
+            let base = host.document_url().unwrap_or_default();
+            host.request_media(key, &candidate.url, &base, &candidate.mime);
+        });
+    }
+    with_media_states(|states| {
+        states
+            .get_mut(&handle)
+            .map(media_event_names)
+            .unwrap_or_default()
+    })
+}
+
+/// Op 1086. Kinds: "state" (snapshot + drained events),
+/// "setSrc" {src}, "load", "play" -> {started, mutedOnly},
+/// "pause", "seek" {time}, "volume" {value}, "muted"
+/// {value}, "bool" {prop, value} (loop/autoplay/controls/
+/// defaultMuted, attribute written host-side like media.rs),
+/// "preload" {value}, "canPlayType" {mime}. Every answer
+/// carries the fresh snapshot + drained event names so the
+/// prelude fires events in order (drain_and_fire shape).
+fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
+    let value: serde_json::Value =
+        serde_json::from_str(request_json).unwrap_or(serde_json::Value::Null);
+    let key = decode_key(handle);
+    let mut extra = serde_json::json!({});
+    let mut events: Vec<String> = Vec::new();
+    match kind {
+        "canPlayType" => {
+            let mime = json_text(&value, "mime");
+            extra["canPlay"] = serde_json::json!(match pluto_media::can_play_type(&mime) {
+                pluto_media::CanPlay::Empty => "",
+                pluto_media::CanPlay::Maybe => "maybe",
+                pluto_media::CanPlay::Probably => "probably",
+            });
+        }
+        "setSrc" => {
+            if let Some(key) = key {
+                let src = json_text(&value, "src");
+                let written = with_dom_host(|host| {
+                    host.set_attribute(key, "src", &src)
+                })
+                .unwrap_or(false);
+                extra["written"] = serde_json::json!(written);
+                if written {
+                    events = media_start_load(handle, key);
+                }
+            }
+        }
+        "load" => {
+            if let Some(key) = key {
+                events = media_start_load(handle, key);
+            }
+        }
+        "play" => {
+            // Autoplay policy: the default policy over a fresh
+            // (inactive) activation -- bindings/media.rs
+            // autoplay_decision with no recorded gesture. A
+            // recorded user activation is production wiring
+            // (the shell's activation cell), noted in the doc.
+            let muted = with_media_states(|states| {
+                states
+                    .get(&handle)
+                    .map(|state| state.session.muted())
+                    .unwrap_or(false)
+            });
+            let activation = crate::activation::UserActivation::default();
+            let decision =
+                crate::activation::AutoplayPolicy::default().decide(muted, &activation);
+            match decision {
+                crate::activation::AutoplayDecision::Block => {
+                    extra["started"] = serde_json::json!(false);
+                    extra["blocked"] = serde_json::json!(true);
+                }
+                crate::activation::AutoplayDecision::MutedOnly if !muted => {
+                    with_media_states(|states| {
+                        if let Some(state) = states.get_mut(&handle) {
+                            state.session.set_muted(true);
+                        }
+                    });
+                    let started = with_media_states(|states| {
+                        states
+                            .get_mut(&handle)
+                            .map(|state| state.session.play())
+                            .unwrap_or(false)
+                    });
+                    extra["started"] = serde_json::json!(started);
+                }
+                _ => {
+                    let started = with_media_states(|states| {
+                        states
+                            .get_mut(&handle)
+                            .map(|state| state.session.play())
+                            .unwrap_or(false)
+                    });
+                    extra["started"] = serde_json::json!(started);
+                }
+            }
+        }
+        "pause" => {
+            with_media_states(|states| {
+                if let Some(state) = states.get_mut(&handle) {
+                    state.session.pause();
+                }
+            });
+        }
+        "seek" => {
+            let time = value.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            with_media_states(|states| {
+                if let Some(state) = states.get_mut(&handle) {
+                    state.session.seek(time);
+                }
+            });
+        }
+        "volume" => {
+            let volume = value
+                .get("value")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0) as f32;
+            with_media_states(|states| {
+                if let Some(state) = states.get_mut(&handle) {
+                    state.session.set_volume(volume);
+                }
+            });
+        }
+        "muted" => {
+            let muted = value.get("value").and_then(|v| v.as_bool()).unwrap_or(false);
+            with_media_states(|states| {
+                if let Some(state) = states.get_mut(&handle) {
+                    state.session.set_muted(muted);
+                }
+            });
+        }
+        "bool" => {
+            let prop = json_text(&value, "prop");
+            let flag = value.get("value").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(key) = key {
+                let attr = if prop == "defaultMuted" { "muted" } else { &prop };
+                with_dom_host(|host| {
+                    if flag {
+                        host.set_attribute(key, attr, "");
+                    } else {
+                        host.remove_attribute(key, attr);
+                    }
+                });
+            }
+            with_media_states(|states| {
+                // No state creation: QuickJS setters write the
+                // attribute and touch the state only when the
+                // element was registered (media.rs).
+                let Some(state) = states.get_mut(&handle) else {
+                    return;
+                };
+                match prop.as_str() {
+                    "loop" => state.session.set_loop(flag),
+                    "autoplay" => state.autoplay = flag,
+                    "controls" => state.controls = flag,
+                    _ => {
+                        state.default_muted = flag;
+                        if flag {
+                            state.session.set_muted(true);
+                        }
+                    }
+                }
+            });
+        }
+        "preload" => {
+            let preload = json_text(&value, "value");
+            if let Some(key) = key {
+                with_dom_host(|host| {
+                    host.set_attribute(key, "preload", &preload);
+                });
+            }
+            with_media_states(|states| {
+                if let Some(state) = states.get_mut(&handle) {
+                    state.preload = preload;
+                }
+            });
+        }
+        _ => {}
+    }
+    if events.is_empty() {
+        events = with_media_states(|states| {
+            states
+                .get_mut(&handle)
+                .map(media_event_names)
+                .unwrap_or_default()
+        });
+    }
+    let snapshot = with_media_states(|states| match states.get(&handle) {
+        Some(state) => {
+            let mut snap = media_snapshot(state);
+            snap["exists"] = serde_json::json!(true);
+            snap
+        }
+        None => {
+            let mut snap =
+                media_snapshot(&crate::bindings::media::MediaState::new());
+            snap["exists"] = serde_json::json!(false);
+            snap
+        }
+    });
+    extra["state"] = snapshot;
+    extra["events"] = serde_json::json!(events);
+    extra.to_string()
+}
+
+#[derive(Default, Clone)]
+struct TokImageState {
+    current_src: String,
+    complete: bool,
+    width: u32,
+    height: u32,
+}
+
+static IMAGE_STATES: Mutex<
+    Option<std::collections::HashMap<i64, TokImageState>>,
+> = Mutex::new(None);
+
+/// Op 1089. Kinds: "state" -> {currentSrc, complete,
+/// naturalWidth, naturalHeight} (bindings/dom.rs
+/// image_states; a never-set image reads the src attribute
+/// resolved, complete false), "setSrc" {src} (attribute +
+/// request_image unless lazy + state reset, set_image_src).
+fn image_op(handle: i64, kind: &str, request_json: &str) -> String {
+    let value: serde_json::Value =
+        serde_json::from_str(request_json).unwrap_or(serde_json::Value::Null);
+    let key = decode_key(handle);
+    if kind == "setSrc"
+        && let Some(key) = key
+    {
+        let src = json_text(&value, "src");
+        let written =
+            with_dom_host(|host| host.set_attribute(key, "src", &src))
+                .unwrap_or(false);
+        if !written {
+            return serde_json::json!({ "written": false }).to_string();
+        }
+        let resolved = resolve_url(&src);
+        let (base, is_lazy) = with_dom_host(|host| {
+            (
+                host.document_url().unwrap_or_default(),
+                host.get_attribute(key, "loading")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy")),
+            )
+        })
+        .unwrap_or_default();
+        if !is_lazy {
+            with_dom_host(|host| host.request_image(&resolved, &base));
+        }
+        let mut guard = IMAGE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(
+                handle,
+                TokImageState {
+                    current_src: resolved,
+                    complete: false,
+                    width: 0,
+                    height: 0,
+                },
+            );
+        return serde_json::json!({ "written": true }).to_string();
+    }
+    let stored = {
+        let guard = IMAGE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|states| states.get(&handle).cloned())
+    };
+    let answer = match stored {
+        Some(state) => serde_json::json!({
+            "currentSrc": state.current_src,
+            "complete": state.complete,
+            "naturalWidth": state.width,
+            "naturalHeight": state.height,
+        }),
+        None => {
+            let current = key
+                .and_then(|key| {
+                    with_dom_host(|host| host.get_attribute(key, "src"))
+                        .flatten()
+                })
+                .map(|src| resolve_url(&src))
+                .unwrap_or_default();
+            serde_json::json!({
+                "currentSrc": current,
+                "complete": false,
+                "naturalWidth": 0,
+                "naturalHeight": 0,
+            })
+        }
+    };
+    answer.to_string()
+}
+
+// --- WebGL (op 1087) ---
+
+fn webgl_arg(value: &serde_json::Value) -> crate::host::WebGlArg {
+    use crate::host::WebGlArg;
+    match value {
+        serde_json::Value::Null => WebGlArg::Null,
+        serde_json::Value::Bool(b) => WebGlArg::Bool(*b),
+        serde_json::Value::Number(n) => {
+            WebGlArg::Num(n.as_f64().unwrap_or(0.0))
+        }
+        serde_json::Value::String(s) => WebGlArg::Str(s.clone()),
+        serde_json::Value::Array(items) => WebGlArg::Nums(
+            items.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            if let Some(bytes) = map.get("$bytes").and_then(|v| v.as_str()) {
+                WebGlArg::Bytes(b64_decode(bytes))
+            } else if let Some(handle) =
+                map.get("$handle").and_then(|v| v.as_f64())
+            {
+                // texImage source element: DomKey ffi as f64,
+                // the convert_arg shape in bindings/webgl.rs.
+                WebGlArg::Num(handle)
+            } else {
+                WebGlArg::Null
+            }
+        }
+    }
+}
+
+fn webgl_ret_json(ret: &crate::host::WebGlRet) -> serde_json::Value {
+    use crate::host::WebGlRet;
+    match ret {
+        WebGlRet::Null => serde_json::json!({ "kind": "null" }),
+        WebGlRet::Bool(b) => serde_json::json!({ "kind": "bool", "value": b }),
+        WebGlRet::Num(n) => serde_json::json!({ "kind": "num", "value": n }),
+        WebGlRet::Str(s) => serde_json::json!({ "kind": "str", "value": s }),
+        WebGlRet::Bytes(bytes) => {
+            serde_json::json!({ "kind": "bytes", "value": b64_encode(bytes) })
+        }
+        WebGlRet::Nums(nums) => {
+            serde_json::json!({ "kind": "nums", "value": nums })
+        }
+        WebGlRet::Ints(ints) => {
+            serde_json::json!({ "kind": "nums", "value": ints })
+        }
+        WebGlRet::Strs(strs) => {
+            serde_json::json!({ "kind": "strs", "value": strs })
+        }
+        WebGlRet::Obj(fields) => {
+            let mut object = serde_json::Map::new();
+            for (name, value) in fields {
+                object.insert(name.clone(), webgl_ret_json(value));
+            }
+            serde_json::json!({ "kind": "obj", "value": object })
+        }
+    }
+}
+
+/// Op 1087: one `DomHost::webgl_call` (including
+/// "createContext"). Args cross as a JSON array; typed
+/// arrays/ArrayBuffers as {"$bytes": base64}, element
+/// wrappers as {"$handle": ffi} -- the bindings/webgl.rs
+/// convert_arg shapes. No host: Null (getContext -> null).
+fn webgl_op(handle: i64, op: &str, args_json: &str) -> String {
+    let Some(key) = decode_key(handle) else {
+        return webgl_ret_json(&crate::host::WebGlRet::Null).to_string();
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+    let args: Vec<crate::host::WebGlArg> = parsed
+        .as_array()
+        .map(|items| items.iter().map(webgl_arg).collect())
+        .unwrap_or_default();
+    let ret = with_dom_host(|host| host.webgl_call(key, op, &args))
+        .unwrap_or(crate::host::WebGlRet::Null);
+    webgl_ret_json(&ret).to_string()
+}
+
+// --- service worker + caches (op 1088) ---
+
+struct TokSwState {
+    manager: Arc<crate::bindings::service_worker::SwManager>,
+    bypass_backend: Option<Arc<dyn FetchBackend>>,
+    tab_id: Option<u64>,
+    tx: mpsc::Sender<crate::bindings::service_worker::SwClientEvent>,
+    rx: mpsc::Receiver<crate::bindings::service_worker::SwClientEvent>,
+    queue: VecDeque<crate::bindings::service_worker::SwClientEvent>,
+    next_op_id: u64,
+    ops_pending: usize,
+}
+
+static SW_STATE: Mutex<Option<TokSwState>> = Mutex::new(None);
+
+fn with_sw_state<R>(f: impl FnOnce(&mut TokSwState) -> R) -> R {
+    let mut guard = SW_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(|| {
+        let (tx, rx) = mpsc::channel();
+        TokSwState {
+            manager: crate::bindings::service_worker::SwManager::global(),
+            bypass_backend: None,
+            tab_id: None,
+            tx,
+            rx,
+            queue: VecDeque::new(),
+            next_op_id: 1,
+            ops_pending: 0,
+        }
+    });
+    f(state)
+}
+
+/// Install the service worker manager
+/// (`TokJsRealm::set_service_worker_manager`): the same
+/// `Arc<SwManager>` `TabJs::set_service_worker_manager`
+/// takes (process-wide global by default; tests a fresh
+/// one). Re-registers the client when a tab id is attached.
+pub fn set_sw_manager(
+    manager: Arc<crate::bindings::service_worker::SwManager>,
+) {
+    with_sw_state(|state| {
+        if let Some(tab_id) = state.tab_id {
+            state.manager.unregister_client(tab_id);
+            manager.register_client(tab_id, state.tx.clone());
+        }
+        state.manager = manager;
+    });
+}
+
+/// Attach this tab's client id (`TokJsRealm::set_sw_client`,
+/// the `TabJs::set_sw_client` shape).
+pub fn set_sw_client(tab_id: u64) {
+    with_sw_state(|state| {
+        state.tab_id = Some(tab_id);
+        state.manager.register_client(tab_id, state.tx.clone());
+    });
+}
+
+/// Install the bypass fetch backend
+/// (`TokJsRealm::set_sw_bypass_backend`).
+pub fn set_sw_bypass_backend(backend: Arc<dyn FetchBackend>) {
+    with_sw_state(|state| state.bypass_backend = Some(backend));
+}
+
+fn sw_bypass_backend() -> Option<Arc<dyn FetchBackend>> {
+    let installed = with_sw_state(|state| state.bypass_backend.clone());
+    installed.or_else(|| {
+        with_fetch_state(|state| state.backend.clone())
+    })
+}
+
+fn sw_document_urls() -> (String, String) {
+    with_dom_host(|host| {
+        let doc = host.document_url().unwrap_or_default();
+        let base = host.effective_base_url().unwrap_or_else(|| doc.clone());
+        (doc, base)
+    })
+    .unwrap_or_default()
+}
+
+fn sw_resolve(base: &str, url: &str) -> Option<String> {
+    if let Ok(parsed) = url::Url::parse(url) {
+        return Some(parsed.to_string());
+    }
+    url::Url::parse(base).ok()?.join(url).ok().map(|u| u.to_string())
+}
+
+/// True while a service-worker op/client event is queued
+/// (the pump's pending-work slice).
+pub fn has_pending_sw() -> bool {
+    with_sw_state(|state| {
+        while let Ok(event) = state.rx.try_recv() {
+            state.queue.push_back(event);
+        }
+        !state.queue.is_empty() || state.ops_pending > 0
+    })
+}
+
+/// Take the next queued SW event as the JSON the prelude's
+/// `__plutoSwEvent` consumes (one per turn, Networking
+/// priority like fetch/WS). OpResult payloads carry the
+/// registration info / boolean / bypass response the
+/// PAGE_SHIM shapes; client events mirror
+/// dispatch_sw_client_event. CloneValue message data crosses
+/// as tagged JSON the prelude revives.
+pub fn next_sw_event_json() -> Option<String> {
+    use crate::bindings::service_worker::SwClientEvent;
+    let event = with_sw_state(|state| {
+        while let Ok(event) = state.rx.try_recv() {
+            state.queue.push_back(event);
+        }
+        state.queue.pop_front()
+    })?;
+    let value = match event {
+        SwClientEvent::OpResult { id, ok, payload } => {
+            with_sw_state(|state| {
+                state.ops_pending = state.ops_pending.saturating_sub(1)
+            });
+            serde_json::json!({
+                "kind": "op", "id": id, "ok": ok, "payload": payload,
+            })
+        }
+        SwClientEvent::BypassFetch { id, result } => {
+            with_sw_state(|state| {
+                state.ops_pending = state.ops_pending.saturating_sub(1)
+            });
+            match result {
+                Ok(response) => serde_json::json!({
+                    "kind": "bypass", "id": id, "ok": true,
+                    "status": response.status,
+                    "statusText": response.status_text,
+                    "headers": response.headers,
+                    "bodyB64": b64_encode(&response.body),
+                }),
+                Err(message) => serde_json::json!({
+                    "kind": "bypass", "id": id, "ok": false,
+                    "message": message,
+                }),
+            }
+        }
+        SwClientEvent::ControllerChange => {
+            serde_json::json!({ "kind": "controllerchange" })
+        }
+        SwClientEvent::StateChange {
+            scope,
+            worker_id,
+            script_url,
+            state,
+        } => serde_json::json!({
+            "kind": "statechange", "scope": scope, "id": worker_id,
+            "scriptURL": script_url, "state": state.as_str(),
+        }),
+        SwClientEvent::UpdateFound { scope } => {
+            serde_json::json!({ "kind": "updatefound", "scope": scope })
+        }
+        SwClientEvent::Ready { scope } => {
+            serde_json::json!({ "kind": "ready", "scope": scope })
+        }
+        SwClientEvent::Message { data, scope } => {
+            let origin = pluto_ipc::Origin::from_url(&scope).serialize();
+            serde_json::json!({
+                "kind": "message", "scope": scope, "origin": origin,
+                "data": clone_value_json(&data),
+            })
+        }
+    };
+    Some(value.to_string())
+}
+
+/// CloneValue -> tagged JSON (prelude `reviveClone`).
+fn clone_value_json(
+    value: &crate::bindings::worker::CloneValue,
+) -> serde_json::Value {
+    use crate::bindings::worker::CloneValue;
+    match value {
+        CloneValue::Undefined => serde_json::json!({ "t": "undefined" }),
+        CloneValue::Null => serde_json::json!({ "t": "null" }),
+        CloneValue::Bool(b) => serde_json::json!({ "t": "bool", "v": b }),
+        CloneValue::Number(n) => {
+            serde_json::json!({ "t": "number", "v": n })
+        }
+        CloneValue::String(s) => {
+            serde_json::json!({ "t": "string", "v": s })
+        }
+        CloneValue::BigInt(s) => {
+            serde_json::json!({ "t": "bigint", "v": s })
+        }
+        CloneValue::Date(ms) => serde_json::json!({ "t": "date", "v": ms }),
+        CloneValue::RegExp { source, flags } => {
+            serde_json::json!({ "t": "regexp", "v": [source, flags] })
+        }
+        CloneValue::Array(items) => serde_json::json!({
+            "t": "array",
+            "v": items.iter().map(clone_value_json).collect::<Vec<_>>(),
+        }),
+        CloneValue::Object(fields) => serde_json::json!({
+            "t": "object",
+            "v": fields.iter().map(|(name, value)| {
+                serde_json::json!([name, clone_value_json(value)])
+            }).collect::<Vec<_>>(),
+        }),
+        CloneValue::Map(entries) => serde_json::json!({
+            "t": "map",
+            "v": entries.iter().map(|(k, v)| {
+                serde_json::json!([clone_value_json(k), clone_value_json(v)])
+            }).collect::<Vec<_>>(),
+        }),
+        CloneValue::Set(items) => serde_json::json!({
+            "t": "set",
+            "v": items.iter().map(clone_value_json).collect::<Vec<_>>(),
+        }),
+        CloneValue::ArrayBuffer(bytes) => {
+            serde_json::json!({ "t": "buffer", "v": b64_encode(bytes) })
+        }
+        CloneValue::TypedArray { name, bytes } => serde_json::json!({
+            "t": "view", "v": [name, b64_encode(bytes)],
+        }),
+        CloneValue::DataView(bytes) => {
+            serde_json::json!({ "t": "dataview", "v": b64_encode(bytes) })
+        }
+        CloneValue::Error { name, message } => {
+            serde_json::json!({ "t": "error", "v": [name, message] })
+        }
+    }
+}
+
+/// Tagged JSON -> CloneValue (prelude `encodeClone`).
+fn clone_value_from_json(
+    value: &serde_json::Value,
+) -> crate::bindings::worker::CloneValue {
+    use crate::bindings::worker::CloneValue;
+    let tag = value.get("t").and_then(|v| v.as_str()).unwrap_or("null");
+    let v = value.get("v").cloned().unwrap_or(serde_json::Value::Null);
+    match tag {
+        "undefined" => CloneValue::Undefined,
+        "bool" => CloneValue::Bool(v.as_bool().unwrap_or(false)),
+        "number" => CloneValue::Number(v.as_f64().unwrap_or(f64::NAN)),
+        "string" => CloneValue::String(v.as_str().unwrap_or_default().to_string()),
+        "bigint" => CloneValue::BigInt(v.as_str().unwrap_or_default().to_string()),
+        "date" => CloneValue::Date(v.as_f64().unwrap_or(f64::NAN)),
+        "regexp" => CloneValue::RegExp {
+            source: v.get(0).and_then(|s| s.as_str()).unwrap_or_default().to_string(),
+            flags: v.get(1).and_then(|s| s.as_str()).unwrap_or_default().to_string(),
+        },
+        "array" => CloneValue::Array(
+            v.as_array()
+                .map(|items| items.iter().map(clone_value_from_json).collect())
+                .unwrap_or_default(),
+        ),
+        "object" => CloneValue::Object(
+            v.as_array()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .filter_map(|field| {
+                            Some((
+                                field.get(0)?.as_str()?.to_string(),
+                                clone_value_from_json(field.get(1)?),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+        "map" => CloneValue::Map(
+            v.as_array()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| {
+                            Some((
+                                clone_value_from_json(entry.get(0)?),
+                                clone_value_from_json(entry.get(1)?),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+        "set" => CloneValue::Set(
+            v.as_array()
+                .map(|items| items.iter().map(clone_value_from_json).collect())
+                .unwrap_or_default(),
+        ),
+        "buffer" => {
+            CloneValue::ArrayBuffer(b64_decode(v.as_str().unwrap_or_default()))
+        }
+        "view" => CloneValue::TypedArray {
+            name: v.get(0).and_then(|s| s.as_str()).unwrap_or_default().to_string(),
+            bytes: b64_decode(v.get(1).and_then(|s| s.as_str()).unwrap_or_default()),
+        },
+        "dataview" => {
+            CloneValue::DataView(b64_decode(v.as_str().unwrap_or_default()))
+        }
+        "error" => CloneValue::Error {
+            name: v.get(0).and_then(|s| s.as_str()).unwrap_or_default().to_string(),
+            message: v.get(1).and_then(|s| s.as_str()).unwrap_or_default().to_string(),
+        },
+        _ => CloneValue::Null,
+    }
+}
+
+/// Op 1088. SW kinds mirror the PAGE_SHIM host object
+/// (register/update/unregister async via the event queue,
+/// getRegistration/getRegistrations/registrationInfo/
+/// readyInfo/controllerInfo sync info JSON, workerPostMessage
+/// with tagged-clone data); cache kinds mirror the
+/// CACHE_SHIM host object over manager.backend() keyed by
+/// the document origin (baseUrl/names/open/has/delete/put/
+/// match/matchAll/deleteEntry/keys + bypassFetch async).
+/// Validation/error messages are install_service_worker's.
+fn sw_op(kind: &str, request_json: &str) -> String {
+    use crate::bindings::service_worker::{CachedResponseData, SwClientEvent};
+    let value: serde_json::Value =
+        serde_json::from_str(request_json).unwrap_or(serde_json::Value::Null);
+    let manager = with_sw_state(|state| Arc::clone(&state.manager));
+    let (doc_url, base) = sw_document_urls();
+    let origin = pluto_ipc::Origin::from_url(&doc_url).serialize();
+    let reject = |name: &str, message: &str| {
+        serde_json::json!({
+            "ok": false, "name": name, "message": message,
+        })
+        .to_string()
+    };
+    match kind {
+        "register" => {
+            let script_url = json_text(&value, "scriptURL");
+            let scope = value
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let Some(script) = sw_resolve(&base, &script_url) else {
+                return reject(
+                    "TypeError",
+                    "service worker script URL could not be parsed",
+                );
+            };
+            if !script.starts_with("http://") && !script.starts_with("https://") {
+                return reject(
+                    "TypeError",
+                    "service worker script URL must be http(s)",
+                );
+            }
+            if !pluto_ipc::Origin::from_url(&script)
+                .is_same_origin(&pluto_ipc::Origin::from_url(&doc_url))
+            {
+                return reject(
+                    "SecurityError",
+                    "service worker script is not same-origin with the document",
+                );
+            }
+            let scope = match scope {
+                Some(scope) => match sw_resolve(&base, &scope) {
+                    Some(resolved) => {
+                        if !pluto_ipc::Origin::from_url(&resolved)
+                            .is_same_origin(&pluto_ipc::Origin::from_url(&doc_url))
+                        {
+                            return reject(
+                                "SecurityError",
+                                "service worker scope is not same-origin with the document",
+                            );
+                        }
+                        Some(resolved)
+                    }
+                    None => {
+                        return reject(
+                            "TypeError",
+                            "service worker scope URL could not be parsed",
+                        );
+                    }
+                },
+                None => None,
+            };
+            let Some(backend) = sw_bypass_backend() else {
+                return reject(
+                    "TypeError",
+                    "no fetch backend attached; service worker cannot register",
+                );
+            };
+            let (id, tx) = with_sw_state(|state| {
+                let id = state.next_op_id;
+                state.next_op_id += 1;
+                state.ops_pending += 1;
+                (id, state.tx.clone())
+            });
+            std::thread::Builder::new()
+                .name("pluto-sw-register".to_string())
+                .spawn(move || {
+                    let (ok, payload) =
+                        match manager.register(&backend, &script, scope.as_deref()) {
+                            Ok(info) => (true, info.to_json().to_string()),
+                            Err(e) => (
+                                false,
+                                serde_json::json!({
+                                    "name": e.name, "message": e.message
+                                })
+                                .to_string(),
+                            ),
+                        };
+                    let _ = tx.send(SwClientEvent::OpResult { id, ok, payload });
+                })
+                .ok();
+            serde_json::json!({ "ok": true, "id": id }).to_string()
+        }
+        "update" => {
+            let scope = json_text(&value, "scope");
+            let backend = sw_bypass_backend();
+            let (id, tx) = with_sw_state(|state| {
+                let id = state.next_op_id;
+                state.next_op_id += 1;
+                state.ops_pending += 1;
+                (id, state.tx.clone())
+            });
+            std::thread::Builder::new()
+                .name("pluto-sw-update".to_string())
+                .spawn(move || {
+                    let (ok, payload) =
+                        match manager.update(&scope, backend.as_ref()) {
+                            Ok(info) => (true, info.to_json().to_string()),
+                            Err(e) => (
+                                false,
+                                serde_json::json!({
+                                    "name": e.name, "message": e.message
+                                })
+                                .to_string(),
+                            ),
+                        };
+                    let _ = tx.send(SwClientEvent::OpResult { id, ok, payload });
+                })
+                .ok();
+            serde_json::json!({ "ok": true, "id": id }).to_string()
+        }
+        "unregister" => {
+            let scope = json_text(&value, "scope");
+            let (id, tx) = with_sw_state(|state| {
+                let id = state.next_op_id;
+                state.next_op_id += 1;
+                state.ops_pending += 1;
+                (id, state.tx.clone())
+            });
+            let removed = manager.unregister(&scope);
+            let _ = tx.send(SwClientEvent::OpResult {
+                id,
+                ok: true,
+                payload: removed.to_string(),
+            });
+            serde_json::json!({ "ok": true, "id": id }).to_string()
+        }
+        "getRegistration" => {
+            let target = value
+                .get("url")
+                .and_then(|v| v.as_str())
+                .and_then(|u| sw_resolve(&base, u))
+                .unwrap_or_else(|| doc_url.clone());
+            let info = manager
+                .registration_for_url(&target)
+                .map(|info| info.to_json());
+            serde_json::json!({ "value": info }).to_string()
+        }
+        "getRegistrations" => {
+            let infos: Vec<serde_json::Value> = manager
+                .all_registrations()
+                .iter()
+                .map(|info| info.to_json())
+                .collect();
+            serde_json::json!({ "value": infos }).to_string()
+        }
+        "registrationInfo" => {
+            let scope = json_text(&value, "scope");
+            let info = manager
+                .all_registrations()
+                .into_iter()
+                .find(|info| info.scope == scope)
+                .map(|info| info.to_json());
+            serde_json::json!({ "value": info }).to_string()
+        }
+        "readyInfo" => {
+            let info = manager
+                .ready_registration(&doc_url)
+                .map(|info| info.to_json());
+            serde_json::json!({ "value": info }).to_string()
+        }
+        "controllerInfo" => {
+            let tab_id = with_sw_state(|state| state.tab_id);
+            let info = manager.controller_for(tab_id, &doc_url).map(|worker| {
+                let scope = manager
+                    .registration_for_url(&doc_url)
+                    .map(|info| info.scope)
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "scope": scope,
+                    "worker": {
+                        "id": worker.id,
+                        "scriptURL": worker.script_url,
+                        "state": worker.state.as_str(),
+                    },
+                })
+            });
+            serde_json::json!({ "value": info }).to_string()
+        }
+        "workerPostMessage" => {
+            let scope = json_text(&value, "scope");
+            let state = json_text(&value, "state");
+            let tab_id = with_sw_state(|state| state.tab_id);
+            let data = value
+                .get("data")
+                .map(clone_value_from_json)
+                .unwrap_or(crate::bindings::worker::CloneValue::Undefined);
+            manager.post_to_worker(&scope, &state, tab_id, data);
+            serde_json::json!({ "ok": true }).to_string()
+        }
+        // Cache Storage (CACHE_SHIM host object).
+        "cacheBaseUrl" => {
+            serde_json::json!({ "value": doc_url }).to_string()
+        }
+        "cacheNames" => {
+            serde_json::json!({
+                "value": manager.backend().cache_names(&origin)
+            })
+            .to_string()
+        }
+        "cacheOpen" => {
+            manager
+                .backend()
+                .cache_open(&origin, &json_text(&value, "name"));
+            serde_json::json!({ "value": null }).to_string()
+        }
+        "cacheHas" => {
+            serde_json::json!({
+                "value": manager.backend().cache_has(&origin, &json_text(&value, "name"))
+            })
+            .to_string()
+        }
+        "cacheDelete" => {
+            serde_json::json!({
+                "value": manager.backend().cache_delete(&origin, &json_text(&value, "name"))
+            })
+            .to_string()
+        }
+        "cachePut" => {
+            let headers: Vec<(String, String)> = value
+                .get("headers")
+                .and_then(|v| v.as_array())
+                .map(|pairs| {
+                    pairs
+                        .iter()
+                        .filter_map(|pair| {
+                            Some((
+                                pair.get(0)?.as_str()?.to_string(),
+                                pair.get(1)?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let entry = CachedResponseData {
+                url: json_text(&value, "url"),
+                status: value.get("status").and_then(|v| v.as_u64()).unwrap_or(0)
+                    as u16,
+                status_text: json_text(&value, "statusText"),
+                headers,
+                body: b64_decode(&json_text(&value, "bodyB64")),
+            };
+            let ok = manager
+                .backend()
+                .cache_put(&origin, &json_text(&value, "name"), entry)
+                .is_ok();
+            serde_json::json!({ "value": ok }).to_string()
+        }
+        "cacheMatch" => {
+            let name = value.get("name").and_then(|v| v.as_str());
+            let found = manager.backend().cache_match(
+                &origin,
+                name,
+                &json_text(&value, "url"),
+                value
+                    .get("ignoreSearch")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            );
+            serde_json::json!({
+                "value": found.map(|entry| serde_json::json!({
+                    "url": entry.url, "status": entry.status,
+                    "statusText": entry.status_text,
+                    "headers": entry.headers,
+                    "bodyB64": b64_encode(&entry.body),
+                }))
+            })
+            .to_string()
+        }
+        "cacheMatchAll" => {
+            let url = value.get("url").and_then(|v| v.as_str());
+            let entries = manager.backend().cache_match_all(
+                &origin,
+                &json_text(&value, "name"),
+                url,
+                value
+                    .get("ignoreSearch")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            );
+            serde_json::json!({
+                "value": entries.iter().map(|entry| serde_json::json!({
+                    "url": entry.url, "status": entry.status,
+                    "statusText": entry.status_text,
+                    "headers": entry.headers,
+                    "bodyB64": b64_encode(&entry.body),
+                })).collect::<Vec<_>>()
+            })
+            .to_string()
+        }
+        "cacheDeleteEntry" => {
+            serde_json::json!({
+                "value": manager.backend().cache_delete_entry(
+                    &origin,
+                    &json_text(&value, "name"),
+                    &json_text(&value, "url"),
+                    value.get("ignoreSearch").and_then(|v| v.as_bool()).unwrap_or(false),
+                )
+            })
+            .to_string()
+        }
+        "cacheKeys" => {
+            serde_json::json!({
+                "value": manager.backend().cache_keys(&origin, &json_text(&value, "name"))
+            })
+            .to_string()
+        }
+        "cacheBypassFetch" => {
+            let Some(backend) = sw_bypass_backend() else {
+                return reject(
+                    "TypeError",
+                    "cache add: no fetch backend attached",
+                );
+            };
+            let url = json_text(&value, "url");
+            let (id, tx) = with_sw_state(|state| {
+                let id = state.next_op_id;
+                state.next_op_id += 1;
+                state.ops_pending += 1;
+                (id, state.tx.clone())
+            });
+            std::thread::Builder::new()
+                .name("pluto-sw-cache-add".to_string())
+                .spawn(move || {
+                    let terminate =
+                        std::sync::atomic::AtomicBool::new(false);
+                    let result =
+                        crate::bindings::worker::fetch_blocking_with_headers(
+                            &backend,
+                            0x5eed,
+                            id,
+                            &url,
+                            pluto_ipc::RequestMode::Cors,
+                            &terminate,
+                            vec![(
+                                "cache-control".to_string(),
+                                "no-cache".to_string(),
+                            )],
+                        )
+                        .map(|(status, status_text, headers, body)| {
+                            crate::bindings::fetch::FetchResponse {
+                                status,
+                                status_text,
+                                headers,
+                                body,
+                                response_type:
+                                    crate::bindings::fetch::ResponseType::Basic,
+                            }
+                        });
+                    let _ = tx.send(SwClientEvent::BypassFetch { id, result });
+                })
+                .ok();
+            serde_json::json!({ "ok": true, "id": id }).to_string()
+        }
+        _ => serde_json::json!({ "ok": false }).to_string(),
+    }
+}
+
+// --- fonts (op 1090) ---
+
+/// Op 1090: DomHost::fonts_state as the FONTS_SHIM JSON
+/// (`{"settled":bool,"faces":[[family,status],…]}`); no host
+/// is settled-empty, the install_fonts answer.
+thread_local! {
+    static WORKER_EVALS: std::cell::RefCell<
+        std::collections::VecDeque<(u64, String)>,
+    > = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Op 1091: queue a dedicated-Worker script for realm eval.
+/// tok-js has no eval/Function, so the prelude cannot run
+/// the worker script itself; TokJsRealm::run_turn evals it
+/// as a classic script wrapped in the shadowed-globals
+/// scope (the stage-M worker deopt: same realm, no
+/// isolation -- production wiring is a tok worker
+/// process/realm).
+fn worker_eval_op(kind: &str, request_json: &str) -> String {
+    let value: serde_json::Value =
+        serde_json::from_str(request_json).unwrap_or(serde_json::Value::Null);
+    if kind == "queue" {
+        let id = value.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+        let source = json_text(&value, "source");
+        WORKER_EVALS.with(|queue| queue.borrow_mut().push_back((id, source)));
+        return serde_json::json!({ "queued": true }).to_string();
+    }
+    serde_json::json!({ "queued": false }).to_string()
+}
+
+/// Next queued worker script (TokJsRealm::run_turn).
+pub fn next_worker_eval() -> Option<(u64, String)> {
+    WORKER_EVALS.with(|queue| queue.borrow_mut().pop_front())
+}
+
+/// Whether a worker script eval is queued (run_until_idle
+/// work accounting).
+pub fn has_pending_worker_eval() -> bool {
+    WORKER_EVALS.with(|queue| !queue.borrow().is_empty())
+}
+
+fn fonts_op() -> String {
+    let (settled, faces) = with_dom_host(|host| host.fonts_state())
+        .unwrap_or((true, Vec::new()));
+    serde_json::json!({ "settled": settled, "faces": faces }).to_string()
+}
+
+// ---- Generic host ABI (DOM stage A): pluto_host_call ----
+//
+// One op-coded extern so new binding families need no js.tok
+// change. JS reaches it as __tokHost(op, a, b, c, wantStr) with
+// op >= 1000 (legacy family-1 ops 1-11 unchanged): `a` is a node
+// handle (DomKey slotmap FFI bits as i64, 0 = null — a real key's
+// bits are never 0 because slotmap versions are odd, so the
+// first node encodes as 2^32; generation is preserved, so a
+// stale handle validates false and never aliases a reused slot),
+// `b`/`c` are UTF-8 string args (a second handle crosses as its
+// decimal string in b/c), `out` is the string copy-out buffer.
+// Returns: handle / status / count as i64, or for string ops the
+// full byte length copied into `out` (negative = absent/null;
+// the engine retries with a bigger buffer). List ops return
+// space-separated decimal handles as a string ("" = empty);
+// attribute_names returns newline-separated names. Tree-surgery
+// ops return a status: 0 ok, 1 HierarchyRequestError,
+// 2 NotFoundError, 3 stale key (TypeError), 4 InvalidStateError,
+// 5 NotSupportedError — the prelude throws the same DOMException
+// shapes as the QuickJS bindings (throw_host_error). Boolean
+// host methods return 1/0. No host installed (or an unknown op,
+// or a panicking host method): -1, never a crash; the prelude
+// reads that as null / empty / false for getters and throws
+// TypeError for mutators, mirroring the QuickJS no-host answers.
+//
+// Op table (a = handle, b/c = strings; S = string copy-out):
+//   1000 validate(a) -> 0/1            1019 has_attribute(a,b)
+//   1001 host_generation -> i64        1020 attribute_names(a) S
+//        (0 = no host; increments on
+//         every install/clear so the
+//         JS identity cache can drop
+//         wrappers from a swapped host)
+//   1002 document_node -> handle       1021 create_element(b)
+//   1003 document_element(a=doc)       1022 create_text_node(b)
+//   1004 body(a=doc)                   1023 create_comment(b)
+//   1005 head(a=doc)                   1024 create_document_fragment
+//   1006 parent(a)                     1025 append_child(a,b=child) status
+//   1007 children(a) S list            1026 insert_before(a,b=child,c=sib|"0")
+//   1008 node_type(a) -> i64|-1        1027 remove_child(a,b=child) status
+//   1009 node_name(a) S                1028 replace_child(a,b=new,c=old)
+//   1010 tag_name(a) S (raw stored)    1029 get_element_by_id(a=doc,b)
+//   1011 namespace_uri(a) S            1030 query_selector(a,b)
+//   1012 text_content(a) S             1031 query_selector_all(a,b) S list
+//   1013 set_text_content(a,b) 1/0     1032 collection_items(a,b=kind,
+//   1014 character_data(a) S                c=arg+"\n"+arg2) S list
+//   1015 set_character_data(a,b) 1/0   1033 inner_html(a) S
+//   1016 get_attribute(a,b) S          1034 set_inner_html(a,b) 1/0
+//   1017 set_attribute(a,b,c) 1/0      1035 clone_node(a,b="1" deep)
+//   1018 remove_attribute(a,b) 1/0     1036 matches(a,b=selector) 0/1
+//
+// Stage B (events) ops, from 1037:
+//   1037 is_disabled(a) 0/1            1041 form_owner(a) -> handle
+//   1038 input_type(a) S               1042 active_element -> handle
+//   1039 form_checked(a) -1|0|1        1043 focus_element(a) 1/0
+//   1040 set_form_checked(a,b="1") 1/0 1044 blur_element -> 1
+// (form_checked -1 = host has no checked state for the node,
+// the QuickJS `checked` getter's null.)
+//
+// Stage C (CSSOM style + geometry + window metrics) ops, from
+// 1045. f64 values cross as JSON number strings (the i64
+// return cannot carry them); the prelude Number()/JSON.parse()s.
+//   1045 style_text(a) S               1051 geometry(a) S JSON
+//   1046 set_style_text(a,b) 1/0            [x,y,width,height]|null
+//   1047 known_property(b) 1/0 *       1052 box_metrics(a) S JSON
+//   1048 style_value_valid(b,c) 1/0 *       object|null (offsetParent
+//   1049 computed_styles(a) S JSON          is a handle)
+//        [[name,value],...]            1053 set_scroll_offset(a,
+//   1050 computed_style(a,b) S              b=x,c=y) 1/0
+//                                      1054 request_viewport_scroll
+//                                           (b=x,c=y) 1
+//                                      1055 viewport_metrics S JSON
+//                                           [innerW,innerH,dpr] *
+//                                      1056 media_matches(b) 1/0 *
+// Stage D (timers/rAF) ops, from 1057 (all * — scheduling is
+// realm state, not document state):
+//   1057 performance_now S number      1060 raf_register -> id
+//   1058 timer_schedule(b=delayMs,     1061 raf_cancel(b=id) 1/0
+//        c=timeout|interval|idle) -> id
+//   1059 timer_cancel(b=id) 1/0
+// Stage E (fetch/XHR) ops, from 1062 (all * — the backend is
+// realm state; events return through the realm pump, not an
+// op, one Networking task per turn):
+//   1062 fetch_start(b=JSON request) -> id|0 (0 = no backend)
+//   1063 fetch_cancel(b=id) 1/0
+// Stage F (storage/cookie/history/location) ops, from 1064:
+//   1064 storage_op(b=local|session, c=JSON) S JSON answer *
+//   1065 cookie_get S ("" with no host/cookies, QuickJS shape)
+//   1066 cookie_set(b=text) 1/0 (0 = no host; prelude throws)
+//   1067 history_info S JSON {length, stateJson} *
+//   1068 history_push_replace(b=JSON) S JSON {ok}|{error,...}
+//   1069 history_traversal(b=delta) -> 1 *
+//   1070 resolve_url(b=input) S (effective-base resolution,
+//        input unchanged when unresolvable, QuickJS shape)
+// Stage G (forms/inputs) op, from 1071 (generic, JSON answer):
+//   1071 form_op(a,b=kind,c=arg) S JSON — kinds: value /
+//        defaultValue (string|null), setValue(c=text) bool,
+//        isControl bool, selectedIndex number|null,
+//        setSelectedIndex(c=int) bool, entries(c=submitter
+//        handle|"") [[name,value]], reset bool, selection
+//        [start,end]|null, setSelection(c="s,e") bool,
+//        customValidity string|null, setCustomValidity(c)
+//        bool, validity {flags,valid,message,willValidate},
+//        firstInvalid handle|0, requestSubmit(c=submitter
+//        handle|"") bool, documentForms [handles],
+//        labels [handles], labelControl handle|0
+// Stage H (canvas 2d) op:
+//   1072 canvas_op(a,b=JSON {call,n:[f64],s,flag,src,w,h,
+//        dataB64}) S JSON {kind,value} — one DomHost::
+//        canvas_call per op; pixels cross base64 (the ABI is
+//        UTF-8 strings), paint as {color:[r,g,b,a]} or
+//        {gradient:id}, outcome kinds mirror CanvasOutcome
+// Stage I (observers) op, from 1073 (generic, JSON answer):
+//   1073 observer_op(a,b=kind,c=JSON) S JSON — kinds:
+//        mutationObserve(a=target,c={id,childList,attributes,
+//        characterData,subtree,attributeOldValue,
+//        characterDataOldValue,attributeFilter}) bool,
+//        mutationDisconnect(c={id}) true, mutationTake(c={id})
+//        [records], mutationTakePending [ids] (drained),
+//        slotchanges [handles] (drained), sizes(a) {border,
+//        content,device,offset,depth}|null (the QuickJS
+//        host_observed_sizes shape for ResizeObserver)
+// Stage J (shadow DOM) ops, from 1074:
+//   1074 shadow_host(a) -> handle    1076 is_shadow_root(a) 0/1
+//   1075 assigned_slot(a) -> handle  1077 shadow_op(a,b=kind,
+//        c=arg) S JSON — kinds: attach(c=mode) {handle}|
+//        {error,message}, shadowRoot handle|0, shadowMode
+//        string|null, templateContent handle|0,
+//        assignedNodes(c="1" flatten) [handles]
+// Stage K (range/selection) adds no op (prelude state over
+// the stage-A tree ops + 1051 geometry).
+//   1078 stage_ij_active() -> 1 (realm-state op, no host:
+//        first observer/CE/shadow use; checkpoint fast path)
+// Stage L (blob/text/streams/websocket/eventsource + URL/
+// misc) ops, from 1079 (all * -- realm/backend state; WS
+// events return through the realm pump like fetch):
+//   1079 url_op(b=kind, c=JSON) S JSON (parse/set, url crate)
+//   1080 text_decode_op(b=kind, c=JSON) S JSON (new/decode,
+//        encoding_rs decoder state by id)
+//   1081 random_op(b=byteCount) S base64 (/dev/urandom)
+//   1082 ws_op(b=kind, c=JSON) S JSON (connect/send/close
+//        over the WebSocketBackend trait QuickJS drives)
+//   1083 misc_op(b=kind) S (cores/documentUrl/
+//        effectiveBaseUrl)
+// (* = answered without a DomHost installed, from TokDomState /
+// TokLoopState / pluto-css / the fetch+storage+history realm
+// state; the rest report absent with no host, like stage A.)
+//
+// document_element/body/head/get_element_by_id take the document
+// handle so a detached document (createHTMLDocument, a later
+// family) reports its own parts; a = 0 or the main document node
+// reads the host's main-document answers, exactly like the
+// QuickJS bindings. matches() mirrors the QuickJS binding: host
+// query_selector_all over the document node, membership test —
+// a detached element therefore matches nothing (spec divergence
+// inherited from QuickJS, documented in TOK-JS-EMBEDDING.md).
+
+use crate::host::{DomHost, DomHostError, DomKey};
+use slotmap::Key as _;
+
+/// The installed stage-A `DomHost` (one realm per process, so
+/// one process-wide host, like the console capture). `Send` so
+/// the static is `Sync`; entered only from the realm thread in
+/// practice, serialised by the mutex either way.
+static DOM_HOST: Mutex<Option<Box<dyn DomHost + Send>>> = Mutex::new(None);
+
+/// Bumped on every install/clear; op 1001 reports it (0 when no
+/// host is installed) so the prelude's handle->wrapper identity
+/// cache never serves a wrapper minted against a previous host
+/// whose handles happen to repeat.
+static DOM_HOST_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stage I/J used at least once in this realm (op 1078):
+/// the microtask checkpoint then runs its sweep/delivery
+/// eval; before that it is a plain job drain.
+static STAGE_IJ_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn stage_ij_active() -> bool {
+    STAGE_IJ_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn dom_host_lock() -> std::sync::MutexGuard<'static, Option<Box<dyn DomHost + Send>>> {
+    DOM_HOST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Install the `DomHost` the generic ABI dispatches to
+/// (`TokJsRealm::set_dom_host`). Returns the previously
+/// installed host, if any. Production wiring (filling this from
+/// the tab host) is still owed; tests install a `TestHost`.
+pub fn set_dom_host(host: Box<dyn DomHost + Send>) -> Option<Box<dyn DomHost + Send>> {
+    DOM_HOST_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    dom_host_lock().replace(host)
+}
+
+/// Remove the installed `DomHost`, returning it. Afterwards the
+/// generic ops report absent (-1) and family 1 falls back to
+/// [`TokDomState`].
+pub fn clear_dom_host() -> Option<Box<dyn DomHost + Send>> {
+    DOM_HOST_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    dom_host_lock().take()
+}
+
+/// True when a `DomHost` is installed.
+pub fn has_dom_host() -> bool {
+    dom_host_lock().is_some()
+}
+
+/// Run `f` against the installed host, or `None` when none is
+/// installed. The accessor tests (and the family-1 title/url
+/// externs) use to reach the host without taking it out.
+pub fn with_dom_host<R>(f: impl FnOnce(&mut (dyn DomHost + Send)) -> R) -> Option<R> {
+    let mut guard = dom_host_lock();
+    // The closure is load-bearing: `.map(f)` infers a 'static
+    // borrow of the guard and does not compile.
+    #[allow(clippy::redundant_closure)]
+    guard.as_deref_mut().map(|host| f(host))
+}
+
+/// Encode a key as the JS-visible handle (0 = null). Slotmap
+/// FFI bits: `(version << 32) | index`, version odd and >= 1, so
+/// a live key never encodes as 0. Exact as a JS number while
+/// version < 2^21 (2^53 limit) — generations that large mean
+/// millions of occupants of one slot.
+/// Encode a `DomKey` for the JS side (host-event target
+/// handles in `TokJsRealm::dispatch_host_event_at`).
+pub(crate) fn encode_dom_key(key: DomKey) -> i64 {
+    encode_key(Some(key))
+}
+
+fn encode_key(key: Option<DomKey>) -> i64 {
+    key.map(|k| k.data().as_ffi() as i64).unwrap_or(0)
+}
+
+/// Decode a JS handle. 0 and negatives are null (never fed to
+/// `from_ffi`, whose 0 would alias index 0 version 1). Any other
+/// value decodes to some key; `validate` decides liveness, so a
+/// forged/stale handle is safe.
+fn decode_key(handle: i64) -> Option<DomKey> {
+    if handle <= 0 {
+        None
+    } else {
+        Some(DomKey::from(slotmap::KeyData::from_ffi(handle as u64)))
+    }
+}
+
+/// A second handle crossing as a decimal string in b/c.
+fn decode_key_str(s: &str) -> Option<DomKey> {
+    s.parse::<i64>().ok().and_then(decode_key)
+}
+
+fn encode_list(keys: &[DomKey]) -> String {
+    keys.iter()
+        .map(|k| encode_key(Some(*k)).to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn status_of(result: Result<(), DomHostError>) -> i64 {
+    match result {
+        Ok(()) => 0,
+        Err(DomHostError::Hierarchy) => 1,
+        Err(DomHostError::NotFound) => 2,
+        Err(DomHostError::StaleKey) => 3,
+        Err(DomHostError::InvalidState) => 4,
+        Err(DomHostError::NotSupported) => 5,
+    }
+}
+
+/// First child element of `parent` with tag `tag` (detached
+/// document parts, mirroring the QuickJS binding's walk).
+fn child_element(host: &dyn DomHost, parent: DomKey, tag: &str) -> Option<DomKey> {
+    host.children(parent)
+        .into_iter()
+        .find(|&k| host.tag_name(k).as_deref() == Some(tag))
+}
+
+/// First node in `root`'s subtree (inclusive, document order)
+/// whose `id` attribute is `id` (detached-document
+/// getElementById, mirroring the QuickJS binding's walk).
+fn find_by_id_in(host: &dyn DomHost, root: DomKey, id: &str) -> Option<DomKey> {
+    let mut stack = vec![root];
+    while let Some(key) = stack.pop() {
+        if host.get_attribute(key, "id").as_deref() == Some(id) {
+            return Some(key);
+        }
+        let kids = host.children(key);
+        for kid in kids.iter().rev() {
+            stack.push(*kid);
+        }
+    }
+    None
+}
+
+/// What one dispatched op returns: a number, or a string to copy
+/// out (`None` = absent, reported as -1).
+enum HostOut {
+    Num(i64),
+    Str(Option<String>),
+}
+
+/// Pre-order subtree walk (inclusive), document order.
+fn walk_subtree(host: &dyn DomHost, root: DomKey, out: &mut Vec<DomKey>) {
+    out.push(root);
+    for kid in host.children(root) {
+        walk_subtree(host, kid, out);
+    }
+}
+
+/// The tree root a labels walk starts from: the document node
+/// when the control is in it, else the control's own root
+/// (detached trees still resolve their labels).
+fn tree_root(host: &dyn DomHost, key: DomKey) -> DomKey {
+    let mut cur = key;
+    while let Some(parent) = host.parent(cur) {
+        cur = parent;
+    }
+    cur
+}
+
+fn is_labelable(host: &dyn DomHost, key: DomKey) -> bool {
+    match host.tag_name(key).as_deref() {
+        Some("textarea" | "select" | "button" | "meter" | "output" | "progress") => true,
+        Some("input") => host.input_type(key).as_deref() != Some("hidden"),
+        _ => false,
+    }
+}
+
+/// A `<label>`'s labeled control: the `for` target when the
+/// attribute is present (labelable only), else the first
+/// labelable descendant.
+fn label_control(host: &dyn DomHost, label: DomKey) -> Option<DomKey> {
+    if let Some(for_id) = host.get_attribute(label, "for") {
+        if for_id.is_empty() {
+            return None;
+        }
+        let root = tree_root(host, label);
+        let mut nodes = Vec::new();
+        walk_subtree(host, root, &mut nodes);
+        return nodes.into_iter().find(|&k| {
+            host.get_attribute(k, "id").as_deref() == Some(for_id.as_str()) && is_labelable(host, k)
+        });
+    }
+    let mut nodes = Vec::new();
+    walk_subtree(host, label, &mut nodes);
+    nodes.into_iter().skip(1).find(|&k| is_labelable(host, k))
+}
+
+/// Op 1071 (stage G): one form operation, JSON answer. The
+/// prelude shapes these into the QuickJS forms surface; all
+/// live state is the host's (see the op table).
+fn form_op(host: &mut (dyn DomHost + Send), key: Option<DomKey>, kind: &str, arg: &str) -> String {
+    use serde_json::json;
+    let answer = match kind {
+        "documentForms" => {
+            let handles: Vec<i64> = host
+                .document_forms()
+                .iter()
+                .map(|k| encode_key(Some(*k)))
+                .collect();
+            json!(handles)
+        }
+        _ => {
+            let Some(key) = key else {
+                return "null".to_string();
+            };
+            match kind {
+                "value" => json!(host.form_value(key)),
+                "defaultValue" => json!(host.form_default_value(key)),
+                "setValue" => json!(host.set_form_value(key, arg)),
+                "isControl" => json!(host.is_form_control(key)),
+                "selectedIndex" => json!(host.form_selected_index(key)),
+                "setSelectedIndex" => {
+                    json!(host.set_form_selected_index(key, arg.parse().unwrap_or(-1)))
+                }
+                "entries" => json!(host.form_entries(key, decode_key_str(arg))),
+                "reset" => json!(host.reset_form(key)),
+                "selection" => match host.form_selection(key) {
+                    Some((s, e)) => json!([s, e]),
+                    None => json!(null),
+                },
+                "setSelection" => {
+                    let (s, e) = arg.split_once(',').unwrap_or(("0", "0"));
+                    json!(host.set_form_selection(
+                        key,
+                        s.parse().unwrap_or(0),
+                        e.parse().unwrap_or(0),
+                    ))
+                }
+                "customValidity" => json!(host.custom_validity(key)),
+                "setCustomValidity" => json!(host.set_custom_validity(key, arg)),
+                "validity" => {
+                    let v = crate::bindings::forms::validity_of(host, key);
+                    json!({
+                        "valueMissing": v.value_missing,
+                        "typeMismatch": v.type_mismatch,
+                        "patternMismatch": v.pattern_mismatch,
+                        "tooLong": v.too_long,
+                        "tooShort": v.too_short,
+                        "rangeUnderflow": v.range_underflow,
+                        "rangeOverflow": v.range_overflow,
+                        "stepMismatch": v.step_mismatch,
+                        "badInput": v.bad_input,
+                        "customError": v.custom_error,
+                        "valid": v.valid(),
+                        "message": v.message,
+                        "willValidate": crate::bindings::forms::will_validate(host, key),
+                    })
+                }
+                "firstInvalid" => {
+                    let bad = host
+                        .form_controls(key)
+                        .into_iter()
+                        .find(|&c| !crate::bindings::forms::validity_of(host, c).valid());
+                    json!(encode_key(bad))
+                }
+                "requestSubmit" => {
+                    json!(host.request_form_submit(key, decode_key_str(arg)))
+                }
+                "labels" => {
+                    let root = tree_root(host, key);
+                    let mut nodes = Vec::new();
+                    walk_subtree(host, root, &mut nodes);
+                    let handles: Vec<i64> = nodes
+                        .into_iter()
+                        .filter(|&k| host.tag_name(k).as_deref() == Some("label"))
+                        .filter(|&k| label_control(host, k) == Some(key))
+                        .map(|k| encode_key(Some(k)))
+                        .collect();
+                    json!(handles)
+                }
+                "labelControl" => json!(encode_key(label_control(host, key))),
+                _ => json!(null),
+            }
+        }
+    };
+    answer.to_string()
+}
+
+/// Op 1072 (stage H): one canvas operation, JSON in/out. The
+/// request names a `CanvasCall` variant; numbers ride `n`,
+/// strings `s`, the bool `flag`, a source handle `src`, pixel
+/// bytes base64 in `dataB64` (see the op table).
+fn canvas_op(host: &mut (dyn DomHost + Send), key: DomKey, request_json: &str) -> String {
+    use crate::host::{
+        CanvasCall, CanvasGradientKindSpec, CanvasGradientSpec, CanvasOutcome, CanvasPaintSpec,
+    };
+    use base64::Engine as _;
+    use serde_json::json;
+    let Ok(req) = serde_json::from_str::<serde_json::Value>(request_json) else {
+        return json!({ "kind": "unsupported" }).to_string();
+    };
+    let call_name = req.get("call").and_then(|v| v.as_str()).unwrap_or("");
+    let nums: Vec<f64> = req
+        .get("n")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+        .unwrap_or_default();
+    let n = |i: usize| nums.get(i).copied().unwrap_or(0.0);
+    let text = req
+        .get("s")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let flag = req.get("flag").and_then(|v| v.as_bool()).unwrap_or(false);
+    let src = req.get("src").and_then(|v| v.as_i64()).and_then(decode_key);
+    let paint = |req: &serde_json::Value| -> Option<CanvasPaintSpec> {
+        if let Some(id) = req.get("gradient").and_then(|v| v.as_u64()) {
+            return Some(CanvasPaintSpec::Gradient(id));
+        }
+        let color = req.get("color")?.as_array()?;
+        let byte = |i: usize| color.get(i).and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+        Some(CanvasPaintSpec::Color([byte(0), byte(1), byte(2), byte(3)]))
+    };
+    let call = match call_name {
+        "ensure" => CanvasCall::Ensure,
+        "ensure2d" => CanvasCall::Ensure2d,
+        "resize" => CanvasCall::Resize(n(0).max(0.0) as u32, n(1).max(0.0) as u32),
+        "setFill" => match paint(&req) {
+            Some(p) => CanvasCall::SetFill(p),
+            None => return json!({ "kind": "none" }).to_string(),
+        },
+        "fillStyle" => CanvasCall::FillStyle,
+        "setFillText" => CanvasCall::SetFillText(text),
+        "setStroke" => match paint(&req) {
+            Some(p) => CanvasCall::SetStroke(p),
+            None => return json!({ "kind": "none" }).to_string(),
+        },
+        "strokeStyle" => CanvasCall::StrokeStyle,
+        "setStrokeText" => CanvasCall::SetStrokeText(text),
+        "setLineWidth" => CanvasCall::SetLineWidth(n(0)),
+        "lineWidth" => CanvasCall::LineWidth,
+        "setLineCap" => CanvasCall::SetLineCap(text),
+        "lineCap" => CanvasCall::LineCap,
+        "setLineJoin" => CanvasCall::SetLineJoin(text),
+        "lineJoin" => CanvasCall::LineJoin,
+        "setFont" => CanvasCall::SetFont(text),
+        "font" => CanvasCall::Font,
+        "setTextAlign" => CanvasCall::SetTextAlign(text),
+        "textAlign" => CanvasCall::TextAlign,
+        "setTextBaseline" => CanvasCall::SetTextBaseline(text),
+        "textBaseline" => CanvasCall::TextBaseline,
+        "fillRect" => CanvasCall::FillRect(n(0), n(1), n(2), n(3)),
+        "clearRect" => CanvasCall::ClearRect(n(0), n(1), n(2), n(3)),
+        "strokeRect" => CanvasCall::StrokeRect(n(0), n(1), n(2), n(3)),
+        "beginPath" => CanvasCall::BeginPath,
+        "moveTo" => CanvasCall::MoveTo(n(0), n(1)),
+        "lineTo" => CanvasCall::LineTo(n(0), n(1)),
+        "closePath" => CanvasCall::ClosePath,
+        "rect" => CanvasCall::RectPath(n(0), n(1), n(2), n(3)),
+        "arc" => CanvasCall::Arc(n(0), n(1), n(2), n(3), n(4), flag),
+        "quadraticCurveTo" => CanvasCall::QuadraticCurveTo(n(0), n(1), n(2), n(3)),
+        "bezierCurveTo" => CanvasCall::BezierCurveTo(n(0), n(1), n(2), n(3), n(4), n(5)),
+        "fill" => CanvasCall::Fill(flag),
+        "stroke" => CanvasCall::Stroke,
+        "clip" => CanvasCall::Clip,
+        "save" => CanvasCall::Save,
+        "restore" => CanvasCall::Restore,
+        "translate" => CanvasCall::Translate(n(0), n(1)),
+        "scale" => CanvasCall::Scale(n(0), n(1)),
+        "rotate" => CanvasCall::Rotate(n(0)),
+        "setTransform" => CanvasCall::SetTransform([n(0), n(1), n(2), n(3), n(4), n(5)]),
+        "resetTransform" => CanvasCall::ResetTransform,
+        "getTransform" => CanvasCall::GetTransform,
+        "createLinearGradient" => CanvasCall::CreateGradient(CanvasGradientSpec {
+            kind: CanvasGradientKindSpec::Linear(n(0), n(1), n(2), n(3)),
+            stops: Vec::new(),
+        }),
+        "createRadialGradient" => CanvasCall::CreateGradient(CanvasGradientSpec {
+            kind: CanvasGradientKindSpec::Radial(n(0), n(1), n(2), n(3), n(4), n(5)),
+            stops: Vec::new(),
+        }),
+        "addColorStop" => CanvasCall::AddColorStop(
+            req.get("gradient").and_then(|v| v.as_u64()).unwrap_or(0),
+            n(0) as f32,
+            text,
+        ),
+        "fillText" => CanvasCall::FillText(text, n(0), n(1), if flag { Some(n(2)) } else { None }),
+        "strokeText" => {
+            CanvasCall::StrokeText(text, n(0), n(1), if flag { Some(n(2)) } else { None })
+        }
+        "measureText" => CanvasCall::MeasureText(text),
+        "drawImageCanvas" | "drawImageElement" => {
+            let Some(src) = src else {
+                return json!({ "kind": "bool", "value": false }).to_string();
+            };
+            let (sx, sy, sw, sh, dx, dy, dw, dh) = (n(0), n(1), n(2), n(3), n(4), n(5), n(6), n(7));
+            if call_name == "drawImageCanvas" {
+                CanvasCall::DrawImageCanvas {
+                    src,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                }
+            } else {
+                CanvasCall::DrawImageElement {
+                    src,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                }
+            }
+        }
+        "getImageData" => CanvasCall::GetImageData(n(0), n(1), n(2), n(3)),
+        "putImageData" => {
+            let data = req
+                .get("dataB64")
+                .and_then(|v| v.as_str())
+                .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                .unwrap_or_default();
+            CanvasCall::PutImageData {
+                width: req.get("w").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                height: req.get("h").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                data,
+                dx: n(0),
+                dy: n(1),
+            }
+        }
+        "toDataURL" => CanvasCall::ToDataUrl,
+        "originClean" => CanvasCall::OriginClean,
+        _ => return json!({ "kind": "unsupported" }).to_string(),
+    };
+    let answer = match host.canvas_call(key, call) {
+        CanvasOutcome::Unsupported => json!({ "kind": "unsupported" }),
+        CanvasOutcome::None => json!({ "kind": "none" }),
+        CanvasOutcome::Bool(v) => json!({ "kind": "bool", "value": v }),
+        CanvasOutcome::Size(w, h) => json!({ "kind": "size", "value": [w, h] }),
+        CanvasOutcome::Number(v) => json!({ "kind": "number", "value": v }),
+        CanvasOutcome::Text(t) => json!({ "kind": "text", "value": t }),
+        CanvasOutcome::Paint(CanvasPaintSpec::Color(c)) => {
+            // The colour string is formatted host-side: the
+            // QuickJS getter formats alpha as f32, which JS
+            // numbers (f64, no Math.fround in tok-js) cannot
+            // reproduce digit for digit.
+            let text = if c[3] == 255 {
+                format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+            } else {
+                format!(
+                    "rgba({}, {}, {}, {})",
+                    c[0],
+                    c[1],
+                    c[2],
+                    c[3] as f32 / 255.0
+                )
+            };
+            json!({ "kind": "paint",
+                    "value": { "color": c, "text": text } })
+        }
+        CanvasOutcome::Paint(CanvasPaintSpec::Gradient(id)) => {
+            json!({ "kind": "paint", "value": { "gradient": id } })
+        }
+        CanvasOutcome::GradientId(id) => json!({ "kind": "gradient", "value": id }),
+        CanvasOutcome::ImageData(img) => json!({
+            "kind": "image",
+            "value": {
+                "width": img.width,
+                "height": img.height,
+                "dataB64": base64::engine::general_purpose::STANDARD
+                    .encode(&img.data),
+            },
+        }),
+        CanvasOutcome::Bitmap(_) => json!({ "kind": "none" }),
+        CanvasOutcome::Transform(m) => json!({ "kind": "transform", "value": m }),
+        CanvasOutcome::Tainted => json!({ "kind": "tainted" }),
+    };
+    answer.to_string()
+}
+
+/// Op 1073 (stage I): one observer operation, JSON answer.
+/// Mutation records come from the host's own queue — the same
+/// `DomHost` methods QuickJS `bindings/observers.rs` drains —
+/// so both engines see identical records for identical
+/// mutations. Resize/intersection registries live in the
+/// prelude; `sizes` is their host read (the QuickJS
+/// `host_observed_sizes` shape: border from `geometry()`,
+/// content from `content_size()` with the border fallback,
+/// device = content at DPR 1, offset (0,0)).
+fn observer_op(
+    host: &mut (dyn DomHost + Send),
+    key: Option<DomKey>,
+    kind: &str,
+    arg_json: &str,
+) -> String {
+    use serde_json::json;
+    let arg: serde_json::Value =
+        serde_json::from_str(arg_json).unwrap_or(serde_json::Value::Null);
+    let id = arg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let flag = |name: &str| arg.get(name).and_then(|v| v.as_bool()).unwrap_or(false);
+    let handles = |keys: &[DomKey]| -> Vec<i64> {
+        keys.iter().map(|k| encode_key(Some(*k))).collect()
+    };
+    let answer = match kind {
+        "mutationObserve" => {
+            let Some(target) = key else {
+                return "false".to_string();
+            };
+            let options = pluto_html::observers::MutationObserverOptions {
+                child_list: flag("childList"),
+                attributes: flag("attributes"),
+                character_data: flag("characterData"),
+                subtree: flag("subtree"),
+                attribute_old_value: flag("attributeOldValue"),
+                character_data_old_value: flag("characterDataOldValue"),
+                attribute_filter: arg.get("attributeFilter").and_then(|v| {
+                    v.as_array().map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|i| i.as_str().map(str::to_string))
+                            .collect()
+                    })
+                }),
+            };
+            json!(host.observe_mutation(id, target, options))
+        }
+        "mutationDisconnect" => {
+            host.disconnect_mutation_observer(id);
+            json!(true)
+        }
+        "mutationTake" => {
+            let records: Vec<serde_json::Value> = host
+                .take_mutation_records(id)
+                .iter()
+                .map(|rec| {
+                    json!({
+                        "type": rec.kind.type_name(),
+                        "target": encode_key(Some(rec.target)),
+                        "added": handles(&rec.added_nodes),
+                        "removed": handles(&rec.removed_nodes),
+                        "previousSibling": encode_key(rec.previous_sibling),
+                        "nextSibling": encode_key(rec.next_sibling),
+                        "attributeName": rec.attribute_name,
+                        "oldValue": rec.old_value,
+                    })
+                })
+                .collect();
+            json!(records)
+        }
+        "mutationTakePending" => json!(host.take_pending_mutation_observers()),
+        "slotchanges" => json!(handles(&host.take_pending_slotchanges())),
+        "sizes" => {
+            let Some(target) = key else {
+                return "null".to_string();
+            };
+            match host.geometry(target) {
+                Some(g) => {
+                    let content = host.content_size(target).unwrap_or((g.width, g.height));
+                    json!({
+                        "border": [g.width, g.height],
+                        "content": [content.0, content.1],
+                        "device": [content.0, content.1],
+                        "offset": [0.0, 0.0],
+                        "depth": host.depth(target).unwrap_or(0),
+                    })
+                }
+                None => json!(null),
+            }
+        }
+        _ => json!(null),
+    };
+    answer.to_string()
+}
+
+/// Op 1077 (stage J): one shadow-DOM operation, JSON answer.
+/// `attach` errors carry the QuickJS `throw_host_error` name +
+/// message so the prelude throws the identical DOMException.
+fn shadow_op(host: &mut (dyn DomHost + Send), key: DomKey, kind: &str, arg: &str) -> String {
+    use serde_json::json;
+    let answer = match kind {
+        "attach" => match host.attach_shadow(key, arg) {
+            Ok(root) => json!({ "handle": encode_key(Some(root)) }),
+            Err(e) => {
+                let (name, message) = match e {
+                    DomHostError::StaleKey => {
+                        ("TypeError", "the node is no longer in the document")
+                    }
+                    DomHostError::Hierarchy => (
+                        "HierarchyRequestError",
+                        "the node cannot be inserted at the specified point in the hierarchy",
+                    ),
+                    DomHostError::NotFound => ("NotFoundError", "the node was not found"),
+                    DomHostError::InvalidState => {
+                        ("InvalidStateError", "the document is in an invalid state")
+                    }
+                    DomHostError::NotSupported => {
+                        ("NotSupportedError", "the operation is not supported")
+                    }
+                };
+                json!({ "error": name, "message": message })
+            }
+        },
+        "shadowRoot" => json!(encode_key(host.shadow_root(key))),
+        "shadowMode" => json!(host.shadow_mode(key)),
+        "templateContent" => json!(encode_key(host.template_content(key))),
+        "assignedNodes" => {
+            let keys = host.assigned_nodes(key, arg == "1");
+            let list: Vec<i64> = keys.iter().map(|k| encode_key(Some(*k))).collect();
+            json!(list)
+        }
+        _ => json!(null),
+    };
+    answer.to_string()
+}
+
+fn dispatch(host: &mut (dyn DomHost + Send), op: i64, a: i64, b: &str, c: &str) -> HostOut {
+    let key = decode_key(a);
+    // Most ops need a live key; a null handle is absent, not a
+    // crash. Create/has_host/document_node take no key.
+    macro_rules! need_key {
+        () => {
+            match key {
+                Some(k) => k,
+                None => return HostOut::Num(-1),
+            }
+        };
+    }
+    match op {
+        1000 => HostOut::Num(i64::from(key.is_some_and(|k| host.validate(k)))),
+        1001 => HostOut::Num(1),
+        1002 => HostOut::Num(encode_key(host.document_node())),
+        1003..=1005 => {
+            // documentElement / body / head of document `a`
+            // (0 or the main document = the host's answers).
+            let main = host.document_node();
+            let part = match key {
+                Some(doc) if Some(doc) != main => {
+                    child_element(host, doc, "html").and_then(|html| match op {
+                        1003 => Some(html),
+                        1004 => child_element(host, html, "body"),
+                        _ => child_element(host, html, "head"),
+                    })
+                }
+                _ => match op {
+                    1003 => host.document_element(),
+                    1004 => host.body(),
+                    _ => host.head(),
+                },
+            };
+            HostOut::Num(encode_key(part))
+        }
+        1006 => HostOut::Num(encode_key(host.parent(need_key!()))),
+        1007 => HostOut::Str(Some(encode_list(&host.children(need_key!())))),
+        1008 => HostOut::Num(host.node_type(need_key!()).map(i64::from).unwrap_or(-1)),
+        1009 => HostOut::Str(host.node_name(need_key!())),
+        1010 => HostOut::Str(host.tag_name(need_key!())),
+        1011 => HostOut::Str(host.namespace_uri(need_key!())),
+        1012 => HostOut::Str(host.text_content(need_key!())),
+        1013 => HostOut::Num(i64::from(host.set_text_content(need_key!(), b))),
+        1014 => HostOut::Str(host.character_data(need_key!())),
+        1015 => HostOut::Num(i64::from(host.set_character_data(need_key!(), b))),
+        1016 => HostOut::Str(host.get_attribute(need_key!(), b)),
+        1017 => HostOut::Num(i64::from(host.set_attribute(need_key!(), b, c))),
+        1018 => HostOut::Num(i64::from(host.remove_attribute(need_key!(), b))),
+        1019 => HostOut::Num(i64::from(host.has_attribute(need_key!(), b))),
+        1020 => HostOut::Str(Some(host.attribute_names(need_key!()).join("\n"))),
+        1021 => HostOut::Num(encode_key(host.create_element(b))),
+        1022 => HostOut::Num(encode_key(host.create_text_node(b))),
+        1023 => HostOut::Num(encode_key(host.create_comment(b))),
+        1024 => HostOut::Num(encode_key(host.create_document_fragment())),
+        1025 => {
+            let parent = need_key!();
+            let Some(child) = decode_key_str(b) else {
+                return HostOut::Num(3);
+            };
+            HostOut::Num(status_of(host.append_child(parent, child)))
+        }
+        1026 => {
+            let parent = need_key!();
+            let Some(child) = decode_key_str(b) else {
+                return HostOut::Num(3);
+            };
+            let sibling = decode_key_str(c);
+            HostOut::Num(status_of(host.insert_before(parent, child, sibling)))
+        }
+        1027 => {
+            let parent = need_key!();
+            let Some(child) = decode_key_str(b) else {
+                return HostOut::Num(3);
+            };
+            HostOut::Num(status_of(host.remove_child(parent, child)))
+        }
+        1028 => {
+            let parent = need_key!();
+            let (Some(new), Some(old)) = (decode_key_str(b), decode_key_str(c)) else {
+                return HostOut::Num(3);
+            };
+            HostOut::Num(status_of(host.replace_child(parent, old, new)))
+        }
+        1029 => {
+            if b.is_empty() {
+                return HostOut::Num(0);
+            }
+            let main = host.document_node();
+            let found = match key {
+                Some(doc) if Some(doc) != main => find_by_id_in(host, doc, b),
+                _ => host.get_element_by_id(b),
+            };
+            HostOut::Num(encode_key(found))
+        }
+        1030 => HostOut::Num(encode_key(host.query_selector(need_key!(), b))),
+        1031 => HostOut::Str(Some(encode_list(&host.query_selector_all(need_key!(), b)))),
+        1032 => {
+            let (arg, arg2) = c.split_once('\n').unwrap_or((c, ""));
+            HostOut::Str(Some(encode_list(&host.collection_items(
+                b,
+                need_key!(),
+                arg,
+                arg2,
+            ))))
+        }
+        1033 => HostOut::Str(host.inner_html(need_key!())),
+        1034 => HostOut::Num(i64::from(host.set_inner_html(need_key!(), b))),
+        1035 => HostOut::Num(encode_key(host.clone_node(need_key!(), b == "1"))),
+        1036 => {
+            let key = need_key!();
+            let matched = host
+                .document_node()
+                .is_some_and(|root| host.query_selector_all(root, b).contains(&key));
+            HostOut::Num(i64::from(matched))
+        }
+        // Stage B (events): click activation + focus state.
+        1037 => HostOut::Num(i64::from(host.is_disabled(need_key!()))),
+        1038 => HostOut::Str(host.input_type(need_key!())),
+        1039 => HostOut::Num(match host.form_checked(need_key!()) {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        }),
+        1040 => HostOut::Num(i64::from(host.set_form_checked(need_key!(), b == "1"))),
+        1041 => HostOut::Num(encode_key(host.form_owner(need_key!()))),
+        1042 => HostOut::Num(encode_key(host.active_element())),
+        1043 => HostOut::Num(i64::from(host.focus_element(need_key!()))),
+        1044 => {
+            host.blur_element();
+            HostOut::Num(1)
+        }
+        // Stage C: CSSOM style + geometry.
+        1045 => HostOut::Str(host.style_text(need_key!())),
+        1046 => HostOut::Num(i64::from(host.set_style_text(need_key!(), b))),
+        1049 => HostOut::Str(Some(
+            serde_json::to_string(&host.computed_styles(need_key!()))
+                .unwrap_or_else(|_| "[]".to_string()),
+        )),
+        1050 => HostOut::Str(host.computed_style(need_key!(), b)),
+        1051 => HostOut::Str(
+            host.geometry(need_key!())
+                .map(|g| serde_json::json!([g.x, g.y, g.width, g.height]).to_string()),
+        ),
+        1052 => HostOut::Str(host.box_metrics(need_key!()).map(|m| {
+            serde_json::json!({
+                "x": m.x, "y": m.y, "width": m.width, "height": m.height,
+                "borderTop": m.border_top, "borderLeft": m.border_left,
+                "borderRight": m.border_right,
+                "borderBottom": m.border_bottom,
+                "clientWidth": m.client_width,
+                "clientHeight": m.client_height,
+                "scrollWidth": m.scroll_width,
+                "scrollHeight": m.scroll_height,
+                "scrollTop": m.scroll_top, "scrollLeft": m.scroll_left,
+                "offsetTop": m.offset_top, "offsetLeft": m.offset_left,
+                "offsetParent": encode_key(m.offset_parent),
+            })
+            .to_string()
+        })),
+        1053 => {
+            let key = need_key!();
+            let x = b.parse::<f64>().unwrap_or(f64::NAN);
+            let y = c.parse::<f64>().unwrap_or(f64::NAN);
+            HostOut::Num(i64::from(host.set_scroll_offset(key, x, y)))
+        }
+        1054 => {
+            let x = b.parse::<f64>().unwrap_or(f64::NAN);
+            let y = c.parse::<f64>().unwrap_or(f64::NAN);
+            host.request_viewport_scroll(x, y);
+            HostOut::Num(1)
+        }
+        // Stage G: forms/inputs (generic JSON op).
+        1071 => HostOut::Str(Some(form_op(host, key, b, c))),
+        // Stage H: canvas 2d (generic JSON op). A stale key
+        // reads unsupported; the prelude shapes the QuickJS
+        // TypeError from its own handle check where needed.
+        1072 => HostOut::Str(Some(match key {
+            Some(k) if host.validate(k) => canvas_op(host, k, b),
+            _ => "{\"kind\":\"unsupported\"}".to_string(),
+        })),
+        // Stage I: observers (generic JSON op).
+        1073 => HostOut::Str(Some(observer_op(host, key, b, c))),
+        // Stage J: shadow DOM. The numeric trio is what the
+        // prelude's propagation/retarget walk reads per node;
+        // the rest ride the generic JSON op.
+        1074 => HostOut::Num(encode_key(host.shadow_host(need_key!()))),
+        1075 => HostOut::Num(encode_key(host.assigned_slot(need_key!()))),
+        1076 => HostOut::Num(i64::from(host.is_shadow_root(need_key!()))),
+        1077 => HostOut::Str(Some(shadow_op(host, need_key!(), b, c))),
+        _ => HostOut::Num(-1),
+    }
+}
+
+/// The generic host ABI entry point (stage A; op table above).
+/// `b`/`c` are `(ptr, len)` UTF-8 args, `out` the copy-out
+/// buffer. No host installed, an unknown op, or a panicking host
+/// method returns -1 (absent) — this never crashes the realm.
+///
+/// # Safety (caller contract)
+/// `b`/`c` must point at `b_len`/`c_len` readable bytes (null
+/// only when the length is 0); `out` at `cap` writable bytes
+/// (null only when `cap` is 0). tok-js's `__tokHost` bridge is
+/// the only producer.
+#[unsafe(no_mangle)]
+pub extern "C" fn pluto_host_call(
+    op: i64,
+    a: i64,
+    b: *const u8,
+    b_len: i64,
+    c: *const u8,
+    c_len: i64,
+    out: *mut u8,
+    cap: i64,
+) -> i64 {
+    if op == 1001 {
+        return if has_dom_host() {
+            DOM_HOST_GENERATION.load(std::sync::atomic::Ordering::SeqCst) as i64
+        } else {
+            0
+        };
+    }
+    // SAFETY: caller contract of read_str.
+    let b = unsafe { read_str(b, b_len) }.to_string();
+    // SAFETY: caller contract of read_str.
+    let c = unsafe { read_str(c, c_len) }.to_string();
+    // Stage C/D ops answered from realm state, no DomHost
+    // needed (see the op table): CSS property knowledge,
+    // viewport metrics, media queries, and the loop clock /
+    // scheduling. String answers copy out like dispatch's.
+    let realm_out: Option<HostOut> = match op {
+        1078 => {
+            STAGE_IJ_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(HostOut::Num(1))
+        }
+        1047 => Some(HostOut::Num(i64::from(
+            pluto_css::KNOWN_PROPERTIES.contains(&b.as_str()),
+        ))),
+        // 1 = store it (no grammar, or grammar-valid), 0 = a
+        // grammar-checked property with an invalid value: the
+        // QuickJS styleSet/setProperty silent-ignore.
+        1048 => Some(HostOut::Num(i64::from(
+            pluto_css::grammar_checked_value(&b, &c).is_none_or(|v| v),
+        ))),
+        1055 => {
+            let state = dom_lock();
+            Some(HostOut::Str(Some(
+                serde_json::json!([
+                    state.viewport_width,
+                    state.viewport_height,
+                    state.device_pixel_ratio
+                ])
+                .to_string(),
+            )))
+        }
+        1056 => Some(HostOut::Num(i64::from(pluto_html::media_matches(
+            &b,
+            dom_lock().viewport_width as f32,
+        )))),
+        1057 => Some(HostOut::Str(Some(
+            with_loop_state(|state| state.now_ms()).to_string(),
+        ))),
+        1058 => {
+            let delay = b.parse::<f64>().unwrap_or(f64::NAN);
+            Some(HostOut::Num(with_loop_state(|state| {
+                state.schedule_timer(delay, c == "interval", c == "idle") as i64
+            })))
+        }
+        1059 => Some(HostOut::Num(i64::from(with_loop_state(|state| {
+            state.cancel_timer(b.parse::<u64>().unwrap_or(0))
+        })))),
+        1060 => Some(HostOut::Num(
+            with_loop_state(|state| state.register_raf()) as i64
+        )),
+        1061 => Some(HostOut::Num(i64::from(with_loop_state(|state| {
+            state.cancel_raf(b.parse::<u64>().unwrap_or(0))
+        })))),
+        // Stage E: fetch/XHR through the installed backend.
+        1062 => Some(HostOut::Num(fetch_start(&b))),
+        1063 => Some(HostOut::Num(i64::from(fetch_cancel(
+            b.parse::<u64>().unwrap_or(0),
+        )))),
+        // Stage F: storage / cookie / history / URL resolve.
+        1064 => Some(HostOut::Str(Some(storage_op(&b, &c)))),
+        1065 => Some(HostOut::Str(Some(
+            with_dom_host(|host| host.document_cookie().unwrap_or_default()).unwrap_or_default(),
+        ))),
+        // 1 = host present (its bool is ignored, QuickJS
+        // shape), 0 = no host (prelude throws TypeError).
+        1066 => Some(HostOut::Num(i64::from(
+            with_dom_host(|host| {
+                host.set_document_cookie(&b);
+            })
+            .is_some(),
+        ))),
+        1067 => Some(HostOut::Str(Some(history_info()))),
+        1068 => Some(HostOut::Str(Some(history_push_replace(&b)))),
+        1069 => Some(HostOut::Num(history_traversal(
+            b.parse::<i32>().unwrap_or(0),
+        ))),
+        1070 => Some(HostOut::Str(Some(resolve_url(&b)))),
+        // Stage L: URL/text-decoder/random/websocket/misc.
+        1079 => Some(HostOut::Str(Some(url_op(&b, &c)))),
+        1080 => Some(HostOut::Str(Some(text_decode_op(&b, &c)))),
+        1081 => Some(HostOut::Str(Some(random_op(&b)))),
+        1082 => Some(HostOut::Str(Some(ws_op(&b, &c)))),
+        1083 => Some(HostOut::Str(Some(misc_op(&b)))),
+        // Stage M: idb/subtle/media/webgl/sw+cache/image/fonts.
+        1084 => Some(HostOut::Str(Some(idb_op(&b, &c)))),
+        1085 => Some(HostOut::Str(Some(subtle_op(&b, &c)))),
+        1086 => Some(HostOut::Str(Some(media_op(a, &b, &c)))),
+        1087 => Some(HostOut::Str(Some(webgl_op(a, &b, &c)))),
+        1088 => Some(HostOut::Str(Some(sw_op(&b, &c)))),
+        1089 => Some(HostOut::Str(Some(image_op(a, &b, &c)))),
+        1090 => Some(HostOut::Str(Some(fonts_op()))),
+        1091 => Some(HostOut::Str(Some(worker_eval_op(&b, &c)))),
+        _ => None,
+    };
+    if let Some(out_value) = realm_out {
+        return match out_value {
+            HostOut::Num(n) => n,
+            HostOut::Str(Some(text)) => {
+                // SAFETY: caller contract of copy_out.
+                unsafe { copy_out(&text, out, cap) }
+            }
+            HostOut::Str(None) => -1,
+        };
+    }
+    let mut guard = dom_host_lock();
+    let Some(host) = guard.as_deref_mut() else {
+        return -1;
+    };
+    // A host method panicking on a forged handle must not unwind
+    // across the C ABI into tok-js; report absent instead. The
+    // host may be left mid-mutation — the same exposure the
+    // QuickJS bindings have when a host method panics, minus the
+    // process abort.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch(host, op, a, &b, &c)
+    }));
+    match result {
+        Ok(HostOut::Num(n)) => n,
+        Ok(HostOut::Str(Some(s))) => {
+            // SAFETY: caller contract of copy_out.
+            unsafe { copy_out(&s, out, cap) }
+        }
+        Ok(HostOut::Str(None)) | Err(_) => -1,
+    }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

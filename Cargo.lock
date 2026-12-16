@@ -5282,6 +5282,7 @@ dependencies = [
  "pluto-css",
  "pluto-html",
  "pluto-ipc",
+ "pluto-js",
  "pluto-media",
  "pluto-net",
  "pluto-paint",

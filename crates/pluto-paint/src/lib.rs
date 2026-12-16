@@ -1736,24 +1736,33 @@ impl DisplayList {
                 for shadow in shadows.iter().rev().filter(|s| !s.inset) {
                     list.0.push(shadow_item(bx, *shadow));
                 }
+                // Honour background alpha: a transparent or
+                // translucent overlay must not paint opaque
+                // (rgba(0,0,0,0) full-page overlays painted
+                // solid black over cookies.com/Facebook).
                 if let Some(bg) = bx.style.background {
-                    if bx.radii.is_zero() {
-                        list.0.push(DisplayItem::FillRect {
-                            x: bx.x,
-                            y: bx.y,
-                            width: bx.width,
-                            height: bx.height,
-                            color: rgba(bg),
-                        });
-                    } else {
-                        list.0.push(DisplayItem::RoundedRect {
-                            x: bx.x,
-                            y: bx.y,
-                            width: bx.width,
-                            height: bx.height,
-                            radii: bx.radii,
-                            color: rgba(bg),
-                        });
+                    let alpha = bx.style.background_alpha.clamp(0.0, 1.0);
+                    if alpha > 0.0 {
+                        let mut color = rgba(bg);
+                        color[3] = alpha;
+                        if bx.radii.is_zero() {
+                            list.0.push(DisplayItem::FillRect {
+                                x: bx.x,
+                                y: bx.y,
+                                width: bx.width,
+                                height: bx.height,
+                                color,
+                            });
+                        } else {
+                            list.0.push(DisplayItem::RoundedRect {
+                                x: bx.x,
+                                y: bx.y,
+                                width: bx.width,
+                                height: bx.height,
+                                radii: bx.radii,
+                                color,
+                            });
+                        }
                     }
                 }
                 // The border ring: after the background (it paints
@@ -3815,6 +3824,62 @@ mod tests {
             .expect("layout builds");
         let list = DisplayList::build(&tree);
         (dom, tree, list)
+    }
+
+    /// Background alpha is honoured (2026-12-16 black regions):
+    /// a full-page `rgba(0,0,0,0)` transparent overlay (the
+    /// cookies.com/password shape) must paint NOTHING, a
+    /// `rgba(0,0,0,0.4)` backdrop must keep its alpha (pixel
+    /// over the white canvas = 0.6 grey, not black), and an
+    /// opaque background still paints opaque. Discarding alpha
+    /// in the cascade turned transparent overlays into solid
+    /// black regions covering Facebook/cookies/atom pages.
+    #[test]
+    fn background_alpha_never_paints_opaque_black() {
+        let rects = |list: &DisplayList| -> Vec<[f32; 4]> {
+            list.0
+                .iter()
+                .filter_map(|i| match i {
+                    DisplayItem::FillRect { color, width, height, .. }
+                        if *width > 700.0 && *height > 500.0 =>
+                    {
+                        Some(*color)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // Transparent overlay: only the white canvas rect.
+        let (_, _, list) = build_list(
+            r#"<div class="overlay"></div>"#,
+            ".overlay { width: 800px; height: 600px; background-color: rgba(0, 0, 0, 0); }",
+        );
+        assert_eq!(rects(&list), vec![[1.0, 1.0, 1.0, 1.0]]);
+        // Translucent backdrop: alpha survives to the item.
+        let (_, _, list) = build_list(
+            r#"<div class="overlay"></div>"#,
+            ".overlay { width: 800px; height: 600px; background-color: rgba(0, 0, 0, 0.4); }",
+        );
+        let r = rects(&list);
+        assert_eq!(r.len(), 2, "canvas + backdrop: {r:?}");
+        assert_eq!(r[1], [0.0, 0.0, 0.0, 0.4]);
+        // Composited pixel over white is grey, never black.
+        let pixel = r[1][0] * r[1][3] + 1.0 * (1.0 - r[1][3]);
+        assert!((pixel - 0.6).abs() < 0.001);
+        // `background: transparent` shorthand also paints nothing.
+        let (_, _, list) = build_list(
+            r#"<div class="overlay"></div>"#,
+            ".overlay { width: 800px; height: 600px; background: transparent; }",
+        );
+        assert_eq!(rects(&list), vec![[1.0, 1.0, 1.0, 1.0]]);
+        // Opaque still opaque.
+        let (_, _, list) = build_list(
+            r#"<div class="overlay"></div>"#,
+            ".overlay { width: 800px; height: 600px; background-color: #123456; }",
+        );
+        let r = rects(&list);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[1][3], 1.0);
     }
 
     /// Borders emit a ring item (Google hunt 2026-11-28): the

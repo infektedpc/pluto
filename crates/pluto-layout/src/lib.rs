@@ -818,6 +818,13 @@ pub struct ComputedStyle {
     pub font_style: FontStyle,
     pub color: [u8; 3],
     pub background: Option<[u8; 3]>,
+    /// Alpha of `background` (0..=1). A separate field so the
+    /// many `background == Some([r,g,b])` comparisons stay
+    /// readable; paint must honour it — discarding it turned
+    /// `rgba(0,0,0,0)` transparent overlays into opaque black
+    /// regions covering whole pages (cookies.com/password,
+    /// Facebook login, 2026-12-16).
+    pub background_alpha: f32,
     /// SVG `fill` (Stage 15, M7 Phase 1, Rec 6): inherited,
     /// initial black. Paint reads it; layout only carries it.
     pub fill: Paint,
@@ -1110,6 +1117,7 @@ impl ComputedStyle {
             font_style: FontStyle::Normal,
             color: [0, 0, 0],
             background: None,
+            background_alpha: 1.0,
             fill: Paint::Color([0, 0, 0]),
             stroke: Paint::None,
             stroke_width: 1.0,
@@ -1362,7 +1370,17 @@ impl ComputedStyle {
         );
         add("color", fmt_rgb(self.color));
         if let Some(bg) = self.background {
-            add("background-color", fmt_rgb(bg));
+            if self.background_alpha < 1.0 {
+                add(
+                    "background-color",
+                    format!(
+                        "rgba({}, {}, {}, {})",
+                        bg[0], bg[1], bg[2], self.background_alpha
+                    ),
+                );
+            } else {
+                add("background-color", fmt_rgb(bg));
+            }
         }
         if let Some(url) = &self.background_image {
             add("background-image", format!("url({url})"));
@@ -3407,12 +3425,12 @@ impl LayoutTree {
             .boxes
             .iter()
             .find(|b| b.taffy == root)
-            .and_then(|b| b.style.background);
+            .and_then(|b| b.style.background.map(|bg| (bg, b.style.background_alpha)));
         let body_bg = root_dom
             .and_then(|r| find_element(dom, r, "body"))
             .and_then(|body_id| tree.boxes.iter().find(|b| b.dom == Some(body_id)))
-            .and_then(|b| b.style.background);
-        tree.canvas_background = html_bg.or(body_bg).unwrap_or([255, 255, 255]);
+            .and_then(|b| b.style.background.map(|bg| (bg, b.style.background_alpha)));
+        tree.canvas_background = canvas_composite(html_bg.or(body_bg));
         Ok(tree)
     }
 
@@ -12529,6 +12547,23 @@ fn flags_for_selector_into(sel: &Selector, flags: &mut SelectorFlags) {
 /// keep the cloned parent's values). Shared by `resolve_style`
 /// (real elements) and `resolve_pseudo_style` (::before/::after,
 /// which inherit from their originating element).
+/// Canvas colour from an html/body background with alpha:
+/// composite over the default white canvas; fully transparent
+/// (or absent) stays white — never opaque black.
+pub(crate) fn canvas_composite(bg: Option<([u8; 3], f32)>) -> [u8; 3] {
+    match bg {
+        Some((c, a)) if a > 0.0 => {
+            let a = a.clamp(0.0, 1.0);
+            [
+                (c[0] as f32 * a + 255.0 * (1.0 - a)).round() as u8,
+                (c[1] as f32 * a + 255.0 * (1.0 - a)).round() as u8,
+                (c[2] as f32 * a + 255.0 * (1.0 - a)).round() as u8,
+            ]
+        }
+        _ => [255, 255, 255],
+    }
+}
+
 fn reset_non_inherited(style: &mut ComputedStyle) {
     // Non-inherited properties fall back to initial (the inherited
     // ones — color, font-*, line-height, text-align, white-space —
@@ -12545,6 +12580,7 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     style.padding = init.padding;
     style.inset = init.inset;
     style.background = None;
+    style.background_alpha = 1.0;
     style.overflow_x = OverflowKind::Visible;
     style.overflow_y = OverflowKind::Visible;
     style.position = PositionKind::Static;
@@ -14097,9 +14133,13 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "stroke" => style.stroke = source.stroke.clone(),
         "stroke-width" => style.stroke_width = source.stroke_width,
         "stop-color" => style.stop_color = source.stop_color,
-        "background-color" => style.background = source.background,
+        "background-color" => {
+            style.background = source.background;
+            style.background_alpha = source.background_alpha;
+        }
         "background" => {
             style.background = source.background;
+            style.background_alpha = source.background_alpha;
             style.background_image = source.background_image.clone();
             style.background_gradient = source.background_gradient.clone();
             style.background_size = source.background_size;
@@ -14851,8 +14891,22 @@ fn apply_decl(
             _ => {}
         },
         "background-color" | "background" => match value {
-            Value::Color(r, g, b) => style.background = Some([*r, *g, *b]),
-            Value::ColorA(r, g, b, _) => style.background = Some([*r, *g, *b]),
+            Value::Color(r, g, b) => {
+                style.background = Some([*r, *g, *b]);
+                style.background_alpha = 1.0;
+            }
+            Value::ColorA(r, g, b, a) => {
+                style.background = Some([*r, *g, *b]);
+                style.background_alpha = a.clamp(0.0, 1.0);
+            }
+            Value::Keyword(k) if k.eq_ignore_ascii_case("transparent") => {
+                style.background = None;
+                style.background_alpha = 0.0;
+            }
+            Value::Keyword(k) if k.eq_ignore_ascii_case("currentcolor") => {
+                style.background = Some(style.color);
+                style.background_alpha = 1.0;
+            }
             // Stage 11 Rec 3: `background: url(...)` is a
             // shorthand — the image rides the same property.
             // A shorthand resets the whole background-image, so

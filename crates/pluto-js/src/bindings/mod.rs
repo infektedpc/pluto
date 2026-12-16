@@ -87,7 +87,10 @@ pub mod webgl;
 pub mod websocket;
 pub mod worker;
 pub mod xhr;
-#[cfg(test)]
+// Also compiled for the stage I/J/K integration tests
+// (tests/dom_stage_ijk.rs), which need a fresh process:
+// tok-js pools are bump-allocated, one realm per process.
+#[cfg(any(test, feature = "test-host"))]
 pub mod test_host;
 #[cfg(test)]
 mod tests;

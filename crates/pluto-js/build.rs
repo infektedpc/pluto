@@ -78,24 +78,100 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let template = std::fs::read_to_string(manifest.join("tok/tokjs.tok.in"))
         .expect("tok-js feature: read tok/tokjs.tok.in");
-    // DOM family 1 prelude (C11): embedded as an escaped Tok
-    // string literal the wrapper evals once at init.
+    // DOM family 1 prelude (C11): embedded as escaped Tok
+    // string literals the wrapper evals once at init. Split
+    // at the part markers (part 2 = stage E/F, part 3 =
+    // stage G/H, part 4 = stage I/J, part 5 = stage K,
+    // part 6 = stage L, part 7 = stage M, parts 8/9 =
+    // the QuickJS webgl.js/indexed_db.js shims verbatim):
+    // stages A-D + E/F as one program crossed tok-js's token
+    // cap (CAP_TOK) and died in the lexer, so the wrapper
+    // evals each part as its own program, rewinding the AST
+    // pool between them.
     let prelude = std::fs::read_to_string(manifest.join("tok/dom_prelude.js"))
         .expect("tok-js feature: read tok/dom_prelude.js");
-    let mut escaped = String::with_capacity(prelude.len());
-    for c in prelude.chars() {
-        match c {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            _ => escaped.push(c),
+    let marker = "// === PRELUDE PART 2 (build.rs splits here) ===";
+    let (part1, rest) = prelude
+        .split_once(marker)
+        .expect("tok-js feature: prelude part-2 marker missing");
+    let marker3 = "// === PRELUDE PART 3 (build.rs splits here) ===";
+    let (part2, rest) = rest
+        .split_once(marker3)
+        .expect("tok-js feature: prelude part-3 marker missing");
+    let marker4 = "// === PRELUDE PART 4 (build.rs splits here) ===";
+    let (part3, rest) = rest
+        .split_once(marker4)
+        .expect("tok-js feature: prelude part-4 marker missing");
+    let marker5 = "// === PRELUDE PART 5 (build.rs splits here) ===";
+    let (part4, rest) = rest
+        .split_once(marker5)
+        .expect("tok-js feature: prelude part-5 marker missing");
+    let marker6 = "// === PRELUDE PART 6 (build.rs splits here) ===";
+    let (part5, rest) = rest
+        .split_once(marker6)
+        .expect("tok-js feature: prelude part-6 marker missing");
+    let marker7 = "// === PRELUDE PART 7 (build.rs splits here) ===";
+    let (part6, rest) = rest
+        .split_once(marker7)
+        .expect("tok-js feature: prelude part-7 marker missing");
+    let marker10 = "// === PRELUDE PART 10 (build.rs splits here) ===";
+    let (part7, rest) = rest
+        .split_once(marker10)
+        .expect("tok-js feature: prelude part-10 marker missing");
+    let marker11 = "// === PRELUDE PART 11 (build.rs splits here) ===";
+    let (part10, rest) = rest
+        .split_once(marker11)
+        .expect("tok-js feature: prelude part-11 marker missing");
+    let marker12 = "// === PRELUDE PART 12 (build.rs splits here) ===";
+    let (part11, part12) = rest
+        .split_once(marker12)
+        .expect("tok-js feature: prelude part-12 marker missing");
+    // Stage M parts 8/9: the QuickJS WebGL and IndexedDB JS
+    // shims run verbatim in the tok realm over the registry
+    // part 7 seeds (same semantics, same host backends).
+    println!("cargo:rerun-if-changed=src/bindings/webgl.js");
+    println!("cargo:rerun-if-changed=src/bindings/indexed_db.js");
+    let part8 = std::fs::read_to_string(manifest.join("src/bindings/webgl.js"))
+        .expect("tok-js feature: read src/bindings/webgl.js");
+    let part9 = std::fs::read_to_string(manifest.join("src/bindings/indexed_db.js"))
+        .expect("tok-js feature: read src/bindings/indexed_db.js")
+        // tok-js has no Object.is and its builtins are
+        // immutable; part 7 installs __plutoObjectIs.
+        .replace("Object.is(", "__plutoObjectIs(")
+        // tok-js slice(0, Infinity) is empty; getAll's
+        // unlimited limit rides a filter instead.
+        .replace(
+            ".slice(0, limit)",
+            ".filter(function (_, __i) { return __i < limit; })",
+        );
+    let escape = |s: &str| {
+        let mut escaped = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '\\' => escaped.push_str("\\\\"),
+                '"' => escaped.push_str("\\\""),
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                '\t' => escaped.push_str("\\t"),
+                _ => escaped.push(c),
+            }
         }
-    }
+        escaped
+    };
     let wrapper = template
         .replace("@TOK_JS@", &js_tok.display().to_string())
-        .replace("@DOM_PRELUDE_JS@", &escaped);
+        .replace("@DOM_PRELUDE_JS@", &escape(part1))
+        .replace("@DOM_PRELUDE2_JS@", &escape(part2))
+        .replace("@DOM_PRELUDE3_JS@", &escape(part3))
+        .replace("@DOM_PRELUDE4_JS@", &escape(part4))
+        .replace("@DOM_PRELUDE5_JS@", &escape(part5))
+        .replace("@DOM_PRELUDE6_JS@", &escape(part6))
+        .replace("@DOM_PRELUDE7_JS@", &escape(part7))
+        .replace("@DOM_PRELUDE8_JS@", &escape(&part8))
+        .replace("@DOM_PRELUDE9_JS@", &escape(&part9))
+        .replace("@DOM_PRELUDE10_JS@", &escape(part10))
+        .replace("@DOM_PRELUDE11_JS@", &escape(part11))
+        .replace("@DOM_PRELUDE12_JS@", &escape(part12));
     let wrapper_path = out.join("tokjs.tok");
     std::fs::write(&wrapper_path, wrapper).expect("tok-js feature: write wrapper");
 

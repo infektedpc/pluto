@@ -2638,13 +2638,13 @@ impl LayoutTree {
         let html_bg = self
             .root
             .and_then(|r| self.boxes.iter().find(|b| b.taffy == r))
-            .and_then(|b| b.style.background);
+            .and_then(|b| b.style.background.map(|bg| (bg, b.style.background_alpha)));
         let body_bg = dom
             .root()
             .and_then(|r| find_element(dom, r, "body"))
             .and_then(|body_id| self.boxes.iter().find(|b| b.dom == Some(body_id)))
-            .and_then(|b| b.style.background);
-        self.canvas_background = html_bg.or(body_bg).unwrap_or([255, 255, 255]);
+            .and_then(|b| b.style.background.map(|bg| (bg, b.style.background_alpha)));
+        self.canvas_background = super::canvas_composite(html_bg.or(body_bg));
     }
 
     /// Recompute clips for `subtree` boxes from the (already

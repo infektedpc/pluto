@@ -447,7 +447,7 @@ pub struct RegistrationInfo {
 }
 
 impl RegistrationInfo {
-    fn to_json(&self) -> serde_json::Value {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
         let worker = |w: &Option<WorkerInfo>| match w {
             Some(w) => serde_json::json!({
                 "id": w.id,

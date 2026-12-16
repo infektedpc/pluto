@@ -50,6 +50,25 @@ fn tokjsCapture() !io {
   tokjsErrLen = jsLastError(tokjsErrBuf)
 }
 
+// AST pool reuse (stage C/D): js.tok's parser allocates AST
+// nodes from a fixed pool (CAP_AST) and never rewinds astN, so
+// node use was cumulative across every host eval in the process
+// -- the DOM prelude plus a few dozen page/test scripts exhaust
+// it and die("program too large (AST)"). AST nodes are
+// compile-time scratch only: parseProgram/modParse compile to
+// bytecode (fid) before any execution, compiled closures and
+// pending module/classic-await coroutines reference fids, never
+// node ids, and nested eval/Function parses only append while
+// the outer program is already compiled. So the wrapper (not
+// js.tok) rewinds the pool at each host entry point, clearing
+// astDone marks for the reused ids. A single program (or one
+// module graph) larger than CAP_AST nodes still dies in js.tok,
+// exactly as before.
+fn tokjsResetAst() {
+  for i in 0..astN { astDone[i] = 0 }
+  astN = 0
+}
+
 tokjsDomInstalled := 0
 // Returns false only when this call ran the prelude and it
 // failed; a stale error kind from an earlier page script is
@@ -57,8 +76,82 @@ tokjsDomInstalled := 0
 fn tokjsInstallDom() -> bool !io {
   if tokjsDomInstalled != 0 { ret true }
   tokjsDomInstalled = 1
+  tokjsResetAst()
   jsEval("@DOM_PRELUDE_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Prelude part 2 (stage E/F): separate eval -- A-D + E/F as
+  // one program crossed tok-js's token cap (CAP_TOK). Part 1
+  // stashes shared helpers on __plutoPrelude; part 3 (stage
+  // G/H), part 4 (stage I/J), part 5 (stage K), part 6
+  // (stage L) and part 7 (stage M) eval the same way; part
+  // 7 deletes the stash. Part 8 is the QuickJS webgl.js
+  // shim verbatim, lazy like parts 9-11. Part 9 (indexed_db.js shim), part 10
+  // (stage-M api178 remainder) and part 11 (stage-M
+  // subtle/fonts/worker/SW/navigator) install lazily via
+  // tokjs_install_lazy: tok-js bytecode/function pools are
+  // process-cumulative (CAP_CODE/CAP_FN, no GC), and the
+  // full stage-M surface on top of A-L overflowed them in
+  // the shared unit-test realm. The realm triggers the
+  // install before evaluating a script that names the
+  // surface (keyword scan, tok_realm.rs); dynamic-name
+  // access (globalThis["index"+"edDB"]) before any naming
+  // script is the documented divergence, owed upstream
+  // pool growth/GC.
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE2_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE3_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE4_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE5_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE6_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE7_JS@")
   ret jsLastErrorKind() == 0
+}
+
+tokjsLazyIdb := 0
+tokjsLazyApi178 := 0
+tokjsLazyStageM := 0
+tokjsLazyWebGl := 0
+// Lazy stage-M parts: 9 = indexed_db.js shim, 10 = api178
+// remainder, 11 = subtle/fonts/worker/SW/navigator.
+// Idempotent; returns the error kind (0 = ok).
+export fn tokjs_install_lazy(which:i64) -> i64 !io {
+  jsInit()
+  if !tokjsInstallDom() { ret -1 }
+  if which == 9 {
+    if tokjsLazyIdb != 0 { ret 0 }
+    tokjsLazyIdb = 1
+    tokjsResetAst()
+    jsEval("@DOM_PRELUDE9_JS@")
+  } else if which == 10 {
+    if tokjsLazyApi178 != 0 { ret 0 }
+    tokjsLazyApi178 = 1
+    tokjsResetAst()
+    jsEval("@DOM_PRELUDE10_JS@")
+  } else if which == 11 {
+    if tokjsLazyStageM != 0 { ret 0 }
+    tokjsLazyStageM = 1
+    tokjsResetAst()
+    jsEval("@DOM_PRELUDE11_JS@")
+  } else {
+    if tokjsLazyWebGl != 0 { ret 0 }
+    tokjsLazyWebGl = 1
+    tokjsResetAst()
+    jsEval("@DOM_PRELUDE12_JS@")
+    if jsLastErrorKind() != 0 { ret jsLastErrorKind() }
+    tokjsResetAst()
+    jsEval("@DOM_PRELUDE8_JS@")
+  }
+  ret jsLastErrorKind()
 }
 
 export fn tokjs_init() -> i64 !io {
@@ -70,6 +163,7 @@ export fn tokjs_init() -> i64 !io {
 export fn tokjs_eval(src:[]u8) -> i64 !io {
   jsInit()
   tokjsInstallDom()
+  tokjsResetAst()
   jsEval(src)
   tokjsCapture()
   ret jsLastErrorKind()
@@ -85,6 +179,7 @@ export fn tokjs_eval_expr(src:[]u8) -> i64 !io {
   buf[0] = '('
   for i in 0..len(src) { buf[i + 1] = src[i] }
   buf[len(src) + 1] = ')'
+  tokjsResetAst()
   jsEval(buf)
   tokjsCapture()
   r := jsLastErrorKind()
@@ -95,6 +190,7 @@ export fn tokjs_eval_expr(src:[]u8) -> i64 !io {
 // Drain the promise microtask queue. Returns jobs run (>= 0), or
 // -status on interrupt (remaining jobs stay queued).
 export fn tokjs_drain_jobs() -> i64 !io {
+  tokjsResetAst()
   n := jsDrainJobs()
   tokjsCapture()
   if jsLastErrorKind() == 3 || jsLastErrorKind() == 4 {
@@ -158,6 +254,7 @@ export fn tokjs_last_error(buf:[]u8) -> i64 {
 export fn tokjs_eval_await(src:[]u8) -> i64 !io {
   jsInit()
   tokjsInstallDom()
+  tokjsResetAst()
   jsEvalClassicAwait(src)
   tokjsCapture()
   ret jsLastErrorKind()
@@ -184,6 +281,7 @@ export fn tokjs_module_alias(spec:[]u8, target:[]u8) -> i64 !io {
 export fn tokjs_eval_module(spec:[]u8, src:[]u8) -> i64 !io {
   jsInit()
   tokjsInstallDom()
+  tokjsResetAst()
   jsEvalModule(spec, src)
   tokjsCapture()
   ret jsLastErrorKind()
@@ -194,6 +292,7 @@ export fn tokjs_eval_module(spec:[]u8, src:[]u8) -> i64 !io {
 export fn tokjs_module_start(entry:[]u8) -> i64 !io {
   jsInit()
   tokjsInstallDom()
+  tokjsResetAst()
   r := jsModuleStart(entry)
   tokjsCapture()
   if r < 0 { ret 0 - jsLastErrorKind() }
@@ -203,6 +302,7 @@ export fn tokjs_module_start(entry:[]u8) -> i64 !io {
 // Poll a started module: 0 evaluated, 1 pending, -status error.
 export fn tokjs_module_poll(entry:[]u8) -> i64 !io {
   jsInit()
+  tokjsResetAst()
   r := jsModulePoll(entry)
   tokjsCapture()
   if r < 0 { ret 0 - jsLastErrorKind() }

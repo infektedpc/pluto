@@ -9,6 +9,10 @@ license.workspace = true
 # (JS engine + JIT in Tok) behind the JsEngine trait. Off by
 # default; Pluto builds without a Tok toolchain when off.
 tok-js = []
+# Exposes bindings::test_host to integration tests
+# (tests/dom_stage_ijk.rs); enabled via the self
+# dev-dependency below, never in production builds.
+test-host = ["dep:pluto-paint"]
 
 [dependencies]
 rquickjs.workspace = true
@@ -24,6 +28,7 @@ pluto-media.workspace = true
 pluto-net.workspace = true
 pluto-css.workspace = true
 slotmap.workspace = true
+pluto-paint = { workspace = true, optional = true }
 sha2.workspace = true
 # Record 164: crypto.subtle (see bindings::subtle).
 sha1.workspace = true
@@ -46,8 +51,9 @@ base64 = "0.22"
 # Stage 15 (M7 Phase 3, Rec 8/9): the test host implements the
 # canvas calls against the real `pluto-paint` rasteriser, so
 # binding tests exercise the production drawing code (not a
-# second rasteriser). Test-only: the library never imports paint.
-pluto-paint.workspace = true
+# second rasteriser). Test-only: the library never imports paint
+# (optional dep behind the test-host feature, enabled here).
+pluto-js = { path = ".", features = ["test-host"] }
 # `pluto-css` used to live here for `Affine`, the type
 # `Canvas2d::set_transform` takes. Record 126 moved it to
 # `[dependencies]`: the production bindings need it for
@@ -55,4 +61,28 @@ pluto-paint.workspace = true
 
 [[example]]
 name = "tok_bench"
+required-features = ["tok-js"]
+
+[[test]]
+name = "dom_stage_ijk"
+required-features = ["tok-js"]
+
+[[test]]
+name = "dom_stage_l"
+required-features = ["tok-js"]
+
+[[test]]
+name = "dom_stage_m"
+required-features = ["tok-js"]
+
+[[test]]
+name = "probe_table"
+required-features = ["tok-js"]
+
+[[test]]
+name = "page_proof"
+required-features = ["tok-js"]
+
+[[example]]
+name = "tok_install_cost"
 required-features = ["tok-js"]
