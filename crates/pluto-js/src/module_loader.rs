@@ -44,6 +44,7 @@
 //! script as a module would change its semantics.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rquickjs::{
@@ -66,6 +67,10 @@ use rquickjs::{
 pub struct ModuleSources {
     inner: Arc<Mutex<HashMap<String, String>>>,
     import_map: Arc<Mutex<Option<ImportMap>>>,
+    /// Bumped on every insert / import-map change, so a realm
+    /// that syncs sources into its engine (tok-js: define/alias
+    /// host calls) can skip re-syncing an unchanged graph.
+    generation: Arc<AtomicU64>,
 }
 
 impl ModuleSources {
@@ -75,6 +80,38 @@ impl ModuleSources {
 
     pub fn insert(&self, url: &str, source: String) {
         self.inner.lock().unwrap().insert(url.to_string(), source);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Monotonic change counter (see the field docs).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Every pre-fetched `(url, source)` pair, for a realm that
+    /// hands the whole graph to its engine up front (tok-js's
+    /// `jsModuleDefine`) instead of serving loader callbacks.
+    pub fn snapshot(&self) -> Vec<(String, String)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(url, source)| (url.clone(), source.clone()))
+            .collect()
+    }
+
+    /// Top-level import-map entries as `(specifier, resolved
+    /// address)` pairs (empty without a map). Scoped entries are
+    /// not included: an engine alias table is unscoped, so the
+    /// tok-js realm honours top-level exact mappings only and
+    /// scoped/prefix mappings stay a QuickJS-deopt gap.
+    pub fn import_map_entries(&self) -> Vec<(String, String)> {
+        self.import_map
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|map| map.imports.clone())
+            .unwrap_or_default()
     }
 
     pub fn get(&self, url: &str) -> Option<String> {
@@ -102,6 +139,8 @@ impl ModuleSources {
             Some(existing) => existing.merge(map),
             None => *slot = Some(map),
         }
+        drop(slot);
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn has_import_map(&self) -> bool {

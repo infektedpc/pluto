@@ -73,11 +73,29 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", js_tok.display());
     println!("cargo:rerun-if-changed=tok/tokjs.tok.in");
+    println!("cargo:rerun-if-changed=tok/dom_prelude.js");
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let template = std::fs::read_to_string(manifest.join("tok/tokjs.tok.in"))
         .expect("tok-js feature: read tok/tokjs.tok.in");
-    let wrapper = template.replace("@TOK_JS@", &js_tok.display().to_string());
+    // DOM family 1 prelude (C11): embedded as an escaped Tok
+    // string literal the wrapper evals once at init.
+    let prelude = std::fs::read_to_string(manifest.join("tok/dom_prelude.js"))
+        .expect("tok-js feature: read tok/dom_prelude.js");
+    let mut escaped = String::with_capacity(prelude.len());
+    for c in prelude.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            _ => escaped.push(c),
+        }
+    }
+    let wrapper = template
+        .replace("@TOK_JS@", &js_tok.display().to_string())
+        .replace("@DOM_PRELUDE_JS@", &escaped);
     let wrapper_path = out.join("tokjs.tok");
     std::fs::write(&wrapper_path, wrapper).expect("tok-js feature: write wrapper");
 

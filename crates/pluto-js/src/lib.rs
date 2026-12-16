@@ -61,6 +61,8 @@ pub use module_loader::{
 pub use engine::{EvalKind, JsEngine, JsValue};
 pub use error::JsError;
 #[cfg(feature = "tok-js")]
+pub use tok_host::TokDomState;
+#[cfg(feature = "tok-js")]
 pub use tok_realm::TokJsRealm;
 pub use event_loop::{FRAME_INTERVAL, TaskSource};
 pub use observers::{

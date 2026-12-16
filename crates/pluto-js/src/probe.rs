@@ -40,6 +40,17 @@ pub fn probe_engine() -> Vec<ProbeItem> {
             }];
         }
     };
+    probe_engine_with(&mut realm)
+}
+
+/// Run the whole checklist against any [`JsEngine`] realm (C12:
+/// the same rows against tok-js, so the score is comparable item
+/// by item with QuickJS's 14/16). Rows the realm deopts
+/// (modules / top-level await on tok-js today) fail with the
+/// deopt error as their detail -- that is the honest realm
+/// score; engine capabilities behind a different host API are
+/// reported separately, not smuggled into this table.
+pub fn probe_engine_with<E: JsEngine>(realm: &mut E) -> Vec<ProbeItem> {
     let mut items = Vec::new();
 
     // --- Feature checklist (report §(a): ES2020 vs ES2023) ---
@@ -74,7 +85,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     }
 
     check_async_value(
-        &mut realm,
+        realm,
         &mut items,
         "top-level-await",
         "globalThis.__probe_v = await Promise.resolve(42);",
@@ -82,7 +93,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     );
 
     check_async_value(
-        &mut realm,
+        realm,
         &mut items,
         "async-generators",
         "await (async () => { \
@@ -95,14 +106,14 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     );
 
     check_bool(
-        &mut realm,
+        realm,
         &mut items,
         "bigint",
         "10n ** 20n === 100000000000000000000n",
     );
 
     check_bool(
-        &mut realm,
+        realm,
         &mut items,
         "proxy",
         "(() => { \
@@ -114,7 +125,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     // Temporal: expected to be absent (QuickJS-NG has no Temporal). A
     // fail here is data, not a bug: it bounds the ES-version verdict.
     check_bool(
-        &mut realm,
+        realm,
         &mut items,
         "temporal",
         "typeof Temporal !== 'undefined'",
@@ -127,7 +138,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
         "probe.js",
     ) {
         Ok(JsValue::Bool(true)) => check_async_value(
-            &mut realm,
+            &mut *realm,
             &mut items,
             "array-fromAsync",
             "globalThis.__probe_v = (await Array.fromAsync([Promise.resolve(1), Promise.resolve(2)])).join(',');",
@@ -148,7 +159,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     // Decorators (ES2022, standard form): a decorator that returns the
     // method unchanged.
     check_bool(
-        &mut realm,
+        realm,
         &mut items,
         "decorators",
         "(() => { \
@@ -192,7 +203,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     }
 
     check_async_value(
-        &mut realm,
+        realm,
         &mut items,
         "test262: async-await",
         "await (async () => { const v = await Promise.resolve(41); globalThis.__probe_v = v + 1; })()",
@@ -200,7 +211,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     );
 
     check_bool(
-        &mut realm,
+        realm,
         &mut items,
         "test262: classes",
         "(() => { \
@@ -211,7 +222,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     );
 
     check_bool(
-        &mut realm,
+        realm,
         &mut items,
         "test262: generators",
         "(() => { \
@@ -222,7 +233,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     );
 
     check_bool(
-        &mut realm,
+        realm,
         &mut items,
         "test262: destructuring",
         "(() => { \
@@ -234,7 +245,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     );
 
     check_bool(
-        &mut realm,
+        realm,
         &mut items,
         "test262: optional-chaining",
         "(() => { \
@@ -244,7 +255,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     );
 
     check_bool(
-        &mut realm,
+        realm,
         &mut items,
         "test262: nullish-coalescing",
         "(null ?? 'x') === 'x' && (0 ?? 'x') === 0 && ('' ?? 'x') === '' \
@@ -252,7 +263,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
     );
 
     check_async_value(
-        &mut realm,
+        realm,
         &mut items,
         "test262: promise-all",
         "globalThis.__probe_v = (await Promise.all([Promise.resolve(1), Promise.resolve(2)])).join(',');",
@@ -263,7 +274,7 @@ pub fn probe_engine() -> Vec<ProbeItem> {
 }
 
 /// Evaluate a classic script that must produce `true`.
-fn check_bool(realm: &mut TabRealm, items: &mut Vec<ProbeItem>, name: &'static str, source: &str) {
+fn check_bool<E: JsEngine>(realm: &mut E, items: &mut Vec<ProbeItem>, name: &'static str, source: &str) {
     match realm.eval(EvalKind::Classic, source, "probe.js") {
         Ok(JsValue::Bool(true)) => items.push(ProbeItem {
             name,
@@ -294,8 +305,8 @@ fn check_bool(realm: &mut TabRealm, items: &mut Vec<ProbeItem>, name: &'static s
 /// value; capturing into a global and reading it back is the honest
 /// way to observe async results. The global is cleared first so a
 /// script that throws before assigning cannot pass on a stale value.
-fn check_async_value(
-    realm: &mut TabRealm,
+fn check_async_value<E: JsEngine>(
+    realm: &mut E,
     items: &mut Vec<ProbeItem>,
     name: &'static str,
     source: &str,
