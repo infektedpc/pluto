@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.46"
+version = "0.10.47"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -253,29 +253,29 @@ opt-level = 3
 
 [workspace.dependencies.pluto-paint]
 path = "crates/pluto-paint"
-version = "0.10.46"
+version = "0.10.47"
 
 [workspace.dependencies.pluto-ipc]
 path = "crates/pluto-ipc"
-version = "0.10.46"
+version = "0.10.47"
 
 [workspace.dependencies.pluto-media]
 path = "crates/pluto-media"
-version = "0.10.46"
+version = "0.10.47"
 
 [workspace.dependencies.pluto-ext]
 path = "crates/pluto-ext"
-version = "0.10.46"
+version = "0.10.47"
 
 # Record 161 (embed split): the host-facing engine boundary —
 # no libcosmic dependency, so another Rust app can host a Pluto
 # page view without the shell.
 [workspace.dependencies.pluto-embed]
 path = "crates/pluto-embed"
-version = "0.10.46"
+version = "0.10.47"
 
 # Record 162 (worker extraction): engine spawn — renderer
 # worker, network broker, profile — no libcosmic dependency.
 [workspace.dependencies.pluto-engine]
 path = "crates/pluto-engine"
-version = "0.10.46"
+version = "0.10.47"

@@ -185,9 +185,17 @@ impl Program<crate::Message> for WebViewport {
         if let cosmic::iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
             && let Some(pos) = cursor.position()
         {
+            // iced's ScrollDelta sign is "content moves with
+            // the wheel": wheel-down is negative (iced's own
+            // scrollable negates it). The worker, the JS
+            // WheelEvent delta, and the compositor all use
+            // browser sign: positive = scroll down/right.
+            // Forwarding raw inverted every wheel tick — at
+            // the top of a page, wheel-down clamped to 0 and
+            // nothing moved (Joel on-box, 2026-12-16).
             let (dx, dy, delta_mode) = match delta {
-                mouse::ScrollDelta::Lines { x, y } => (*x, *y, pluto_ipc::DeltaMode::Line),
-                mouse::ScrollDelta::Pixels { x, y } => (*x, *y, pluto_ipc::DeltaMode::Pixel),
+                mouse::ScrollDelta::Lines { x, y } => (-*x, -*y, pluto_ipc::DeltaMode::Line),
+                mouse::ScrollDelta::Pixels { x, y } => (-*x, -*y, pluto_ipc::DeltaMode::Pixel),
             };
             let (x, y) = widget_pos(pos);
             return Some(shader::Action::publish(crate::Message::Scrolled {

@@ -1659,6 +1659,11 @@ pub enum Message {
     SettingsSearchProviderChanged(page::SearchProvider),
     /// The hamburger button: open/close the menu.
     ToggleMenu,
+    /// A press outside the open hamburger menu (the backdrop
+    /// layer under the panel): dismiss it, like every other
+    /// browser menu. The press is consumed, not forwarded to
+    /// the page.
+    CloseMenu,
     /// Menu: open the History list panel.
     ShowHistory,
     /// The History panel's search box: substring over URLs +
@@ -10907,6 +10912,13 @@ impl Application for PlutoBrowser {
                         _ => {}
                     }
                 }
+                // Escape dismisses the hamburger menu when it
+                // is open — same transient-overlay idiom as
+                // the find bar below.
+                if pressed && !repeat && key == "Escape" && self.menu_open {
+                    self.menu_open = false;
+                    return Task::none();
+                }
                 // Record 140 (M10 Rec 6): Escape closes the find
                 // bar when it is open — on press only, never
                 // forwarded to the page. With no bar open,
@@ -11235,6 +11247,9 @@ impl Application for PlutoBrowser {
                     self.panel = None;
                     self.close_bar_popups();
                 }
+            }
+            Message::CloseMenu => {
+                self.menu_open = false;
             }
             Message::ShowHistory => {
                 self.menu_open = false;
@@ -12505,6 +12520,22 @@ impl Application for PlutoBrowser {
         let base = widget::column(children);
         let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
         if self.menu_open {
+            // Backdrop under the panel: a full-window
+            // mouse_area whose press dismisses the menu
+            // (Joel on-box, 2026-12-16 — before this, only
+            // re-clicking the hamburger closed it). The panel
+            // layer above captures its own button presses
+            // first, so menu items still work; a press
+            // anywhere else lands here and is consumed.
+            layers.push(
+                cosmic::iced::widget::mouse_area(
+                    widget::container(widget::text(""))
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .on_press(Message::CloseMenu)
+                .into(),
+            );
             layers.push(self.menu_overlay());
         }
         if let Some(dialog) = &self.bookmark_dialog {
@@ -16923,6 +16954,23 @@ mod tests {
         assert!(app.active().inspector_expanded.contains(&7));
         let _ = app.update(Message::DevToolsToggleNode(7));
         assert!(!app.active().inspector_expanded.contains(&7));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn close_menu_dismisses_open_menu() {
+        // Joel on-box 2026-12-16: clicking outside the
+        // hamburger menu must dismiss it (backdrop press ->
+        // CloseMenu), not only re-clicking the hamburger.
+        let (dir, home, mut app) = test_shell("close-menu");
+        let _ = app.update(Message::ToggleMenu);
+        assert!(app.menu_open);
+        let _ = app.update(Message::CloseMenu);
+        assert!(!app.menu_open);
+        // Idempotent when already closed.
+        let _ = app.update(Message::CloseMenu);
+        assert!(!app.menu_open);
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
