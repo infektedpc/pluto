@@ -97,19 +97,17 @@ use tokio_util::sync::CancellationToken;
 #[path = "observers.rs"]
 pub(crate) mod observers;
 
-/// Resolve JS engine selection for a tab: explicit config
-/// wins, otherwise `PLUTO_JS_ENGINE=tok-js` opts in, anything
-/// else is QuickJS (the default never changes by accident).
-/// Renderer children inherit the shell's env, so the same
-/// resolution runs in-process, in the child, and headless.
+/// Resolve JS engine selection for a tab: tok-js is the
+/// default (2026-12-16 flip); `PLUTO_JS_ENGINE=quickjs`
+/// forces QuickJS, `=tok-js` forces tok-js, otherwise the
+/// configured choice stands. Renderer children inherit the
+/// shell's env, so the same resolution runs in-process, in
+/// the child, and headless. QuickJS remains deopt/fallback.
 pub fn resolve_js_engine(configured: TabEngineKind) -> TabEngineKind {
-    let kind = if configured == TabEngineKind::TokJs {
-        TabEngineKind::TokJs
-    } else {
-        match std::env::var("PLUTO_JS_ENGINE").ok().as_deref() {
-            Some("tok-js") | Some("tokjs") | Some("tok") => TabEngineKind::TokJs,
-            _ => TabEngineKind::QuickJs,
-        }
+    let kind = match std::env::var("PLUTO_JS_ENGINE").ok().as_deref() {
+        Some("quickjs") | Some("quick") => TabEngineKind::QuickJs,
+        Some("tok-js") | Some("tokjs") | Some("tok") => TabEngineKind::TokJs,
+        _ => configured,
     };
     if kind == TabEngineKind::TokJs && std::env::var_os("PLUTO_TOK_SNAPSHOT_FILE").is_none() {
         // Cross-process startup snapshot in the profile dir:
@@ -164,14 +162,14 @@ pub async fn run_tab_with_scripting(
         tab_id,
         output,
         scripting,
-        resolve_js_engine(TabEngineKind::QuickJs),
+        resolve_js_engine(TabEngineKind::TokJs),
     )
     .await
 }
 
 /// Like [`run_tab_with_scripting`], with explicit JS engine
-/// selection (tok-js opt-in; QuickJS default, logged
-/// fallback). The renderer child resolves the same selection
+/// selection (tok-js default; QuickJS deopt/fallback,
+/// logged). The renderer child resolves the same selection
 /// from its inherited `PLUTO_JS_ENGINE`; the in-process
 /// fallback uses `js_engine` directly.
 pub async fn run_tab_with_engine(
@@ -2562,7 +2560,7 @@ struct TabState {
     /// and loads parse with scripting off.
     scripting: bool,
     /// JS engine selected for this tab, fixed at spawn
-    /// (QuickJS default; tok-js explicit opt-in).
+    /// (tok-js default; QuickJS deopt/fallback).
     js_engine: TabEngineKind,
     layout_tx: std::sync::mpsc::Sender<LayoutJob>,
     loader: ResourceLoader,
@@ -5324,7 +5322,7 @@ pub async fn run_worker_with_scripting(
         commands,
         events,
         scripting,
-        resolve_js_engine(TabEngineKind::QuickJs),
+        resolve_js_engine(TabEngineKind::TokJs),
     )
     .await
 }
@@ -5491,7 +5489,7 @@ pub async fn run_worker_transport_with_scripting<T: Transport>(
         transport,
         tab_id,
         scripting,
-        resolve_js_engine(TabEngineKind::QuickJs),
+        resolve_js_engine(TabEngineKind::TokJs),
     )
     .await
 }

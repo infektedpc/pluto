@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+# tok-js is Pluto's default JS engine (2026-12-16 flip);
+# QuickJS remains deopt/fallback. Building without the Tok
+# toolchain: --no-default-features (tabs then fall back to
+# QuickJS, logged).
+default = ["tok-js"]
 tok-js = ["pluto-engine/tok-js", "pluto-embed/tok-js"]
 
 [dependencies]

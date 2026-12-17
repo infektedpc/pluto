@@ -1,6 +1,6 @@
 //! Live-site corpus through the production headless tab.
-//! Engine from PLUTO_JS_ENGINE (quickjs default, tok-js
-//! opt-in; needs --features tok-js for tok). One process
+//! Engine from PLUTO_JS_ENGINE (tok-js default since the
+//! 2026-12-16 flip; =quickjs forces QuickJS). One process
 //! per engine (tok realm is one-per-process). URLs from
 //! argv; default example + Wikipedia. Emits one
 //! `CORPUS {json}` line per site: commit url/status,
@@ -21,7 +21,7 @@ async fn main() {
     } else {
         urls
     };
-    let engine = std::env::var("PLUTO_JS_ENGINE").unwrap_or_else(|_| "quickjs".into());
+    let engine = std::env::var("PLUTO_JS_ENGINE").unwrap_or_else(|_| "tok-js".into());
     let mut tab = HeadlessTab::spawn();
     for url in &urls {
         let started = Instant::now();
