@@ -28,22 +28,20 @@ use std::time::Duration;
 use pluto_css::{CalcCtx, Easing, Selector, SimpleSelector, Stylesheet, Transition, parse_value};
 use pluto_html::observers::{MutationObserverOptions, ObserverMutationRecord};
 use pluto_html::{
-    Dom, NodeId, NodeKind, Parser, QueuedScript, ScriptPaused, SeedKey, parse_fragment,
-    resolve_url,
+    Dom, NodeId, NodeKind, Parser, QueuedScript, ScriptPaused, SeedKey, parse_fragment, resolve_url,
 };
-use pluto_ipc::{
-    Destination, Origin, Priority, RequestMode, ResourceEvent, ResourceRequest,
-};
+use pluto_ipc::{Destination, Origin, Priority, RequestMode, ResourceEvent, ResourceRequest};
 use pluto_js::bindings::fetch::FetchStreamEvent;
 use pluto_js::bindings::websocket::{WebSocketBackend, WsConnectRequest, WsEvent};
 use pluto_js::host::{
-    AnimateSpec, AnimationInfo, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
-    CanvasOutcome, CanvasPaintSpec, QueryCache, WaapiOp, WebGlArg, WebGlRet,
-    WindowOpenRequest, build_html_document,
+    AnimateSpec, AnimationInfo, CanvasCall, CanvasGradientKindSpec, CanvasImageData, CanvasOutcome,
+    CanvasPaintSpec, QueryCache, WaapiOp, WebGlArg, WebGlRet, WindowOpenRequest,
+    build_html_document,
 };
 use pluto_js::{
     BoxMetrics, DomHost, DomHostError, DomKey, FetchBackend, FetchCompletion, FetchError,
-    FetchRequest, FetchResponse, Geometry, JsError, RealmConfig, ResponseType, TabJs,
+    FetchRequest, FetchResponse, Geometry, JsError, RealmConfig, ResponseType, TabEngine,
+    TabEngineKind,
 };
 use pluto_layout::animation::{
     AnimTiming, AnimatedValue, AnimationDirection, AnimationEngine, FillMode, IterationCount,
@@ -268,14 +266,11 @@ pub struct BrowserDomHost {
     /// the dirty bits), so an identical start while the
     /// transition is still running is a duplicate, not a
     /// restart.
-    last_transition_start: std::collections::HashMap<
-        (DomKey, String),
-        (Transition, AnimatedValue, AnimatedValue),
-    >,
+    last_transition_start:
+        std::collections::HashMap<(DomKey, String), (Transition, AnimatedValue, AnimatedValue)>,
     /// The last CSS animation started per (element, name),
     /// same dedupe as `last_transition_start`.
-    last_css_animation_start:
-        std::collections::HashMap<(DomKey, String), pluto_css::Animation>,
+    last_css_animation_start: std::collections::HashMap<(DomKey, String), pluto_css::Animation>,
     /// The `Dom` revision the last style flush consumed
     /// (record 175): a read at the same revision only
     /// re-samples the engine, it does not re-flush layout.
@@ -475,9 +470,7 @@ impl BrowserDomHost {
             next_waapi_id: 1,
             waapi_known: std::collections::HashMap::new(),
             css_animations: std::collections::HashMap::new(),
-            csp: std::sync::Arc::new(std::sync::Mutex::new(
-                pluto_net::csp::PolicySet::new(),
-            )),
+            csp: std::sync::Arc::new(std::sync::Mutex::new(pluto_net::csp::PolicySet::new())),
             canvases: std::collections::HashMap::new(),
             webgl: std::collections::HashMap::new(),
             canvas_gradients: std::collections::HashMap::new(),
@@ -627,16 +620,12 @@ impl BrowserDomHost {
         self.canvases.get_mut(&key).expect("just ensured")
     }
 
-
     /// Resolve pixels for a WebGL texture source or a canvas
     /// `drawImage` source: a WebGL canvas, a 2D canvas, decoded
     /// `<img>` pixels, or a blank canvas that has no context yet.
     /// Returns `(width, height, rgba, origin_clean)`. Video and
     /// other unsupported sources return `None`.
-    fn webgl_source_pixels(
-        &mut self,
-        src: DomKey,
-    ) -> Option<(u32, u32, Vec<u8>, bool)> {
+    fn webgl_source_pixels(&mut self, src: DomKey) -> Option<(u32, u32, Vec<u8>, bool)> {
         if let Some(gl) = self.webgl.get_mut(&src) {
             let img = gl.bitmap();
             return Some((img.width, img.height, img.rgba, gl.origin_clean()));
@@ -650,9 +639,7 @@ impl BrowserDomHost {
         }
         if self.dom.lock().unwrap().tag(src) == Some("canvas") {
             let (mut w, mut h) = self.canvas_attr_size(src);
-            if (w as usize).saturating_mul(h as usize)
-                > pluto_paint::svg::MAX_RASTER_PIXELS
-            {
+            if (w as usize).saturating_mul(h as usize) > pluto_paint::svg::MAX_RASTER_PIXELS {
                 (w, h) = (300, 150);
             }
             let len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
@@ -726,9 +713,7 @@ impl BrowserDomHost {
                 fail_if_major_performance_caveat: bool_arg(7, false),
             };
             let (mut w, mut h) = self.canvas_attr_size(key);
-            if (w as usize).saturating_mul(h as usize)
-                > pluto_paint::svg::MAX_RASTER_PIXELS
-            {
+            if (w as usize).saturating_mul(h as usize) > pluto_paint::svg::MAX_RASTER_PIXELS {
                 (w, h) = (300, 150);
             }
             return match WebGlContext::new(w, h, attrs) {
@@ -752,8 +737,7 @@ impl BrowserDomHost {
                 return WebGlRet::Null;
             }
             let src = NodeId::from(slotmap::KeyData::from_ffi(*source_value as u64));
-            let Some((w, h, rgba, origin_clean)) = self.webgl_source_pixels(src)
-            else {
+            let Some((w, h, rgba, origin_clean)) = self.webgl_source_pixels(src) else {
                 return WebGlRet::Null;
             };
             let Some(context) = self.webgl.get_mut(&key) else {
@@ -762,10 +746,8 @@ impl BrowserDomHost {
             if !origin_clean {
                 context.taint();
             }
-            let converted: Vec<GlArg> = args[..args.len() - 1]
-                .iter()
-                .map(Self::webgl_arg)
-                .collect();
+            let converted: Vec<GlArg> =
+                args[..args.len() - 1].iter().map(Self::webgl_arg).collect();
             let (paint_op, paint_args) = if op == "texImage2DSource" {
                 if converted.len() != 5 {
                     return WebGlRet::Null;
@@ -952,9 +934,7 @@ impl BrowserDomHost {
 
     /// Take the pending JS history requests, if any (Stage 16
     /// Phase 3, Rec 8): `(pushes, replaces, traversals)`.
-    pub fn take_pending_history(
-        &mut self,
-    ) -> PendingHistory {
+    pub fn take_pending_history(&mut self) -> PendingHistory {
         (
             std::mem::take(&mut self.pending_history_push),
             std::mem::take(&mut self.pending_history_replace),
@@ -1012,17 +992,13 @@ impl BrowserDomHost {
     /// (record 175: the tab thread feeds these to the layout
     /// actor on every layout job, as it did from its own
     /// `current_animated` before the engine moved here).
-    pub fn animation_overrides(
-        &self,
-    ) -> Vec<(DomKey, Vec<(String, AnimatedValue)>)> {
+    pub fn animation_overrides(&self) -> Vec<(DomKey, Vec<(String, AnimatedValue)>)> {
         self.current_animated
             .iter()
             .map(|(id, vals)| {
                 (
                     *id,
-                    vals.iter()
-                        .map(|(p, v)| (p.clone(), v.clone()))
-                        .collect(),
+                    vals.iter().map(|(p, v)| (p.clone(), v.clone())).collect(),
                 )
             })
             .collect()
@@ -1050,20 +1026,14 @@ impl BrowserDomHost {
     /// reported is deduped while it is still running — the
     /// flush does not clear the dirty bits, so the frame tick
     /// reports the same change a second time.
-    pub fn process_style_outcome(
-        &mut self,
-        outcome: &RelayoutOutcome,
-        now: std::time::Instant,
-    ) {
+    pub fn process_style_outcome(&mut self, outcome: &RelayoutOutcome, now: std::time::Instant) {
         for (id, pairs) in &outcome.changed_styles {
             self.set_computed_styles(*id, pairs.clone());
         }
         for pt in &outcome.pending_transitions {
             let key = (pt.id, pt.property.clone());
             let fingerprint = (pt.spec.clone(), pt.from.clone(), pt.to.clone());
-            if self
-                .animation_engine
-                .has_transition(pt.id, &pt.property)
+            if self.animation_engine.has_transition(pt.id, &pt.property)
                 && self.last_transition_start.get(&key) == Some(&fingerprint)
             {
                 continue;
@@ -1077,13 +1047,8 @@ impl BrowserDomHost {
                 .unwrap_or_else(|| pt.from.clone());
             let mut spec = pt.spec.clone();
             spec.property = pt.property.clone();
-            self.animation_engine.start_transition(
-                pt.id,
-                spec,
-                from,
-                pt.to.clone(),
-                now,
-            );
+            self.animation_engine
+                .start_transition(pt.id, spec, from, pt.to.clone(), now);
         }
         let ctx = CalcCtx {
             font_size: 16.0,
@@ -1093,13 +1058,14 @@ impl BrowserDomHost {
         };
         for pa in &outcome.pending_animations {
             let key = (pa.id, pa.spec.name.clone());
-            if self.animation_engine.has_css_animation(pa.id, &pa.spec.name)
+            if self
+                .animation_engine
+                .has_css_animation(pa.id, &pa.spec.name)
                 && self.last_css_animation_start.get(&key) == Some(&pa.spec)
             {
                 continue;
             }
-            self.last_css_animation_start
-                .insert(key, pa.spec.clone());
+            self.last_css_animation_start.insert(key, pa.spec.clone());
             let base: std::collections::HashMap<String, AnimatedValue> =
                 pa.base.iter().cloned().collect();
             self.animation_engine.start_animation(
@@ -1124,11 +1090,7 @@ impl BrowserDomHost {
         self.sample_animations_for(now, None);
     }
 
-    fn sample_animations_for(
-        &mut self,
-        now: std::time::Instant,
-        only: Option<DomKey>,
-    ) {
+    fn sample_animations_for(&mut self, now: std::time::Instant, only: Option<DomKey>) {
         if self.animation_engine.is_empty() {
             return;
         }
@@ -1218,13 +1180,13 @@ impl BrowserDomHost {
         // `getComputedStyle(el).float` read `undefined`).
         let target_uncached = sample_id.is_some_and(|id| {
             self.target_flush_attempt != Some((id, revision))
-                && self.computed_styles.get(&id).is_none_or(|pairs| {
-                    !pairs.iter().any(|(p, _)| p == "float")
-                })
+                && self
+                    .computed_styles
+                    .get(&id)
+                    .is_none_or(|pairs| !pairs.iter().any(|(p, _)| p == "float"))
         });
         if target_uncached {
-            self.target_flush_attempt =
-                sample_id.map(|id| (id, revision));
+            self.target_flush_attempt = sample_id.map(|id| (id, revision));
         }
         if self.last_flush_revision != Some(revision) || target_uncached {
             // Not counted in `forced_flushes`: that counter is
@@ -1249,9 +1211,7 @@ impl BrowserDomHost {
                     .map(|(id, vals)| {
                         (
                             *id,
-                            vals.iter()
-                                .map(|(p, v)| (p.clone(), v.clone()))
-                                .collect(),
+                            vals.iter().map(|(p, v)| (p.clone(), v.clone())).collect(),
                         )
                     })
                     .collect()
@@ -1268,9 +1228,7 @@ impl BrowserDomHost {
                     reply: reply_tx,
                 })
                 .is_ok();
-            if sent
-                && let Ok(outcome) = reply_rx.recv_timeout(GEOMETRY_TIMEOUT)
-            {
+            if sent && let Ok(outcome) = reply_rx.recv_timeout(GEOMETRY_TIMEOUT) {
                 self.process_style_outcome(&outcome, now);
                 // The flush consumed the dirty bits (the actor's
                 // retained tree is current): clear them on the
@@ -1373,9 +1331,7 @@ impl BrowserDomHost {
         let new_key = match &kind {
             // Stage 15 (M7 Phase 1, Rec 1): a clone keeps its
             // namespace — a cloned `<svg><path>` stays SVG.
-            NodeKind::Element { tag } => {
-                dom.create_element_with_attrs_ns(tag, attrs, &ns)
-            }
+            NodeKind::Element { tag } => dom.create_element_with_attrs_ns(tag, attrs, &ns),
             NodeKind::Text(data) => dom.create_text(data),
             NodeKind::Comment(data) => dom.create_comment(data),
             NodeKind::Doctype {
@@ -1383,9 +1339,7 @@ impl BrowserDomHost {
                 public_id,
                 system_id,
             } => dom.create_doctype(name, public_id, system_id),
-            NodeKind::ProcessingInstruction { target, data } => {
-                dom.create_pi(target, data)
-            }
+            NodeKind::ProcessingInstruction { target, data } => dom.create_pi(target, data),
             NodeKind::Document => dom.create_document(),
             NodeKind::DocumentFragment => dom.create_document_fragment(),
         };
@@ -1465,8 +1419,7 @@ impl BrowserDomHost {
         let csp = self.csp.lock().unwrap();
         let dom = self.dom.lock().unwrap();
         let template = self.document_template.as_mut().unwrap();
-        let changed =
-            template.refresh_style_sources_from(&dom, Some((&csp, &origin)));
+        let changed = template.refresh_style_sources_from(&dom, Some((&csp, &origin)));
         // The actor keeps the last sheet it was sent; only a
         // changed sheet crosses (cloning the merged sheet per
         // read was a measurable slice of the flush cost).
@@ -1482,9 +1435,7 @@ impl BrowserDomHost {
         let snapshot = self.dom_snapshot();
         let mut document = match &self.document_template {
             Some(template) => template.with_dom(snapshot),
-            None => {
-                Document::from_parts(snapshot, Stylesheet::default(), &self.base_url)
-            }
+            None => Document::from_parts(snapshot, Stylesheet::default(), &self.base_url),
         };
         let origin = Origin::from_url(&self.base_url);
         let csp = self.csp.lock().unwrap();
@@ -1538,8 +1489,7 @@ impl BrowserDomHost {
             return None;
         }
         let _ = flush_rx.recv_timeout(GEOMETRY_TIMEOUT);
-        self.geometry_flush_revision =
-            Some(self.dom.lock().unwrap().revision());
+        self.geometry_flush_revision = Some(self.dom.lock().unwrap().revision());
         Some(())
     }
 
@@ -1549,11 +1499,7 @@ impl BrowserDomHost {
         let (tx, rx) = mpsc::channel();
         if self
             .layout_tx
-            .send(LayoutJob::HitTestSync {
-                x,
-                y,
-                reply: tx,
-            })
+            .send(LayoutJob::HitTestSync { x, y, reply: tx })
             .is_err()
         {
             return None;
@@ -1567,8 +1513,7 @@ impl BrowserDomHost {
     /// True when a forced flush at the current Dom revision
     /// has not happened yet (record 176 stale-tree retry).
     fn geometry_flush_stale(&self) -> bool {
-        self.geometry_flush_revision
-            != Some(self.dom.lock().unwrap().revision())
+        self.geometry_flush_revision != Some(self.dom.lock().unwrap().revision())
     }
 
     /// Clear every dirty flag (called by the tab thread after a
@@ -1769,9 +1714,7 @@ impl BrowserDomHost {
                 public_id,
                 system_id,
             } => dom.create_doctype(name, public_id, system_id),
-            NodeKind::ProcessingInstruction { target, data } => {
-                dom.create_pi(target, data)
-            }
+            NodeKind::ProcessingInstruction { target, data } => dom.create_pi(target, data),
             NodeKind::Document => dom.create_document(),
             // WHATWG fix round 3: a template's `content` fragment
             // clones as a fragment, not a document.
@@ -1902,8 +1845,19 @@ fn escape_attr(s: &str) -> String {
 fn is_void(tag: &str) -> bool {
     matches!(
         tag,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
-            | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
@@ -1914,14 +1868,7 @@ fn is_void(tag: &str) -> bool {
 fn is_raw_text(tag: &str) -> bool {
     matches!(
         tag,
-        "script"
-            | "style"
-            | "xmp"
-            | "iframe"
-            | "noembed"
-            | "noframes"
-            | "noscript"
-            | "plaintext"
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext"
     )
 }
 
@@ -1970,11 +1917,7 @@ impl DomHost for BrowserDomHost {
         self.dom.lock().unwrap().template_content(key)
     }
 
-    fn attach_shadow(
-        &mut self,
-        key: DomKey,
-        mode: &str,
-    ) -> Result<DomKey, DomHostError> {
+    fn attach_shadow(&mut self, key: DomKey, mode: &str) -> Result<DomKey, DomHostError> {
         let mode = if mode == "closed" {
             pluto_html::ShadowMode::Closed
         } else {
@@ -2016,11 +1959,7 @@ impl DomHost for BrowserDomHost {
     }
 
     fn tag_name(&self, key: DomKey) -> Option<String> {
-        self.dom
-            .lock()
-            .unwrap()
-            .tag(key)
-            .map(|t| t.to_string())
+        self.dom.lock().unwrap().tag(key).map(|t| t.to_string())
     }
 
     fn node_type(&self, key: DomKey) -> Option<u16> {
@@ -2073,10 +2012,7 @@ impl DomHost for BrowserDomHost {
         self.dom.lock().unwrap().get_element_by_id(id)
     }
 
-    fn named_elements(
-        &self,
-        known_revision: Option<u64>,
-    ) -> (u64, Vec<(String, DomKey)>) {
+    fn named_elements(&self, known_revision: Option<u64>) -> (u64, Vec<(String, DomKey)>) {
         // Record 176: window named access, read off the Dom's
         // id/tag indexes and stamped with the revision. An
         // unchanged revision answers empty pairs — cloning
@@ -2443,7 +2379,11 @@ impl DomHost for BrowserDomHost {
         // Round 2 (record 87): a repeat query at the same tree
         // revision is a cache hit — no walk, no matching.
         let revision = dom.revision();
-        if let Some(cached) = self.query_cache.lock().unwrap().get(scope, selector, revision)
+        if let Some(cached) = self
+            .query_cache
+            .lock()
+            .unwrap()
+            .get(scope, selector, revision)
         {
             return cached;
         }
@@ -2501,7 +2441,10 @@ impl DomHost for BrowserDomHost {
         // WHATWG fix round 3 (HTML §4.12.3): a <template>'s
         // innerHTML is its *contents'* markup — the element
         // itself has no children in the main tree.
-        let target = if dom.tag(key).is_some_and(|t| t.eq_ignore_ascii_case("template")) {
+        let target = if dom
+            .tag(key)
+            .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+        {
             dom.template_content(key).unwrap_or(key)
         } else {
             key
@@ -2519,7 +2462,8 @@ impl DomHost for BrowserDomHost {
         // (parsed in template context), not the element's.
         let target_is_template = {
             let dom = self.dom.lock().unwrap();
-            dom.tag(key).is_some_and(|t| t.eq_ignore_ascii_case("template"))
+            dom.tag(key)
+                .is_some_and(|t| t.eq_ignore_ascii_case("template"))
                 && dom.template_content(key).is_some()
         };
         let mut dom = self.dom.lock().unwrap();
@@ -2706,8 +2650,7 @@ impl DomHost for BrowserDomHost {
         let answer = rx.recv_timeout(GEOMETRY_TIMEOUT).ok().flatten();
         if answer.is_some() || dirty {
             if dirty {
-                self.geometry_flush_revision =
-                    Some(self.dom.lock().unwrap().revision());
+                self.geometry_flush_revision = Some(self.dom.lock().unwrap().revision());
             }
             return answer;
         }
@@ -2760,11 +2703,7 @@ impl DomHost for BrowserDomHost {
         let (tx, rx) = mpsc::channel();
         if self
             .layout_tx
-            .send(LayoutJob::HitTestAllSync {
-                x,
-                y,
-                reply: tx,
-            })
+            .send(LayoutJob::HitTestAllSync { x, y, reply: tx })
             .is_err()
         {
             return Vec::new();
@@ -2867,8 +2806,7 @@ impl DomHost for BrowserDomHost {
         let mut m = match answer {
             Some(m) => {
                 if dirty {
-                    self.geometry_flush_revision =
-                        Some(self.dom.lock().unwrap().revision());
+                    self.geometry_flush_revision = Some(self.dom.lock().unwrap().revision());
                 }
                 m
             }
@@ -3032,12 +2970,8 @@ impl DomHost for BrowserDomHost {
             std::mem::take(&mut self.open_message_pending)
         {
             if oid == open_id {
-                self.pending_cross_tab.push((
-                    tab_id,
-                    data_json,
-                    target_origin,
-                    source_origin,
-                ));
+                self.pending_cross_tab
+                    .push((tab_id, data_json, target_origin, source_origin));
             } else {
                 kept.push((oid, data_json, target_origin, source_origin));
             }
@@ -3075,20 +3009,12 @@ impl DomHost for BrowserDomHost {
     ) {
         match self.open_tab_id(open_id) {
             Some(tab_id) => {
-                self.pending_cross_tab.push((
-                    tab_id,
-                    data_json,
-                    target_origin,
-                    source_origin,
-                ));
+                self.pending_cross_tab
+                    .push((tab_id, data_json, target_origin, source_origin));
             }
             None => {
-                self.open_message_pending.push((
-                    open_id,
-                    data_json,
-                    target_origin,
-                    source_origin,
-                ));
+                self.open_message_pending
+                    .push((open_id, data_json, target_origin, source_origin));
             }
         }
     }
@@ -3146,12 +3072,8 @@ impl DomHost for BrowserDomHost {
         target_origin: String,
         source_origin: String,
     ) {
-        self.pending_cross_tab.push((
-            target_tab_id,
-            data_json,
-            target_origin,
-            source_origin,
-        ));
+        self.pending_cross_tab
+            .push((target_tab_id, data_json, target_origin, source_origin));
     }
 
     fn take_pending_cross_tab_messages(&mut self) -> Vec<(u64, String, String, String)> {
@@ -3379,9 +3301,7 @@ impl DomHost for BrowserDomHost {
                 self.animation_engine.resume_waapi(key, anim_id, now);
             }
             WaapiOp::Cancel => {
-                if let Some(base) =
-                    self.animation_engine.cancel_waapi(key, anim_id)
-                {
+                if let Some(base) = self.animation_engine.cancel_waapi(key, anim_id) {
                     self.restore_animation_base(key, base);
                 }
                 self.waapi_forget(key, anim_id);
@@ -3406,9 +3326,7 @@ impl DomHost for BrowserDomHost {
                 self.animation_engine.resume_css(key, name, now);
             }
             WaapiOp::Cancel => {
-                if let Some(base) =
-                    self.animation_engine.cancel_css(key, name)
-                {
+                if let Some(base) = self.animation_engine.cancel_css(key, name) {
                     self.restore_animation_base(key, base);
                 }
                 self.css_forget(key, name);
@@ -3458,10 +3376,7 @@ impl DomHost for BrowserDomHost {
     }
 
     fn take_mutation_records(&mut self, observer_id: u64) -> Vec<ObserverMutationRecord> {
-        self.dom
-            .lock()
-            .unwrap()
-            .take_mutation_records(observer_id)
+        self.dom.lock().unwrap().take_mutation_records(observer_id)
     }
 
     fn pending_mutation_observers(&self) -> Vec<u64> {
@@ -3469,10 +3384,7 @@ impl DomHost for BrowserDomHost {
     }
 
     fn take_pending_mutation_observers(&mut self) -> Vec<u64> {
-        self.dom
-            .lock()
-            .unwrap()
-            .take_pending_mutation_observers()
+        self.dom.lock().unwrap().take_pending_mutation_observers()
     }
 
     fn take_pending_slotchanges(&mut self) -> Vec<DomKey> {
@@ -3709,10 +3621,10 @@ impl DomHost for BrowserDomHost {
     // --- Stage 15 (M7 Phase 3, Rec 8/9): 2D canvas ---
 
     fn canvas_call(&mut self, key: DomKey, call: CanvasCall) -> CanvasOutcome {
+        use pluto_paint::DecodedImage;
         use pluto_paint::canvas::{
             Canvas2d, CanvasGradient, CanvasGradientKind, CanvasPaint, parse_canvas_color,
         };
-        use pluto_paint::DecodedImage;
         match call {
             CanvasCall::Ensure => {
                 // A size query only: it must not establish 2D
@@ -3732,9 +3644,7 @@ impl DomHost for BrowserDomHost {
                     return CanvasOutcome::Size(c.width(), c.height());
                 }
                 let (w, h) = self.canvas_attr_size(key);
-                if (w as usize).saturating_mul(h as usize)
-                    > pluto_paint::svg::MAX_RASTER_PIXELS
-                {
+                if (w as usize).saturating_mul(h as usize) > pluto_paint::svg::MAX_RASTER_PIXELS {
                     CanvasOutcome::Size(300, 150)
                 } else {
                     CanvasOutcome::Size(w, h)
@@ -3895,12 +3805,8 @@ impl DomHost for BrowserDomHost {
                 CanvasOutcome::None
             }
             CanvasCall::QuadraticCurveTo(cpx, cpy, x, y) => {
-                self.canvas_ensure(key).quadratic_curve_to(
-                    cpx as f32,
-                    cpy as f32,
-                    x as f32,
-                    y as f32,
-                );
+                self.canvas_ensure(key)
+                    .quadratic_curve_to(cpx as f32, cpy as f32, x as f32, y as f32);
                 CanvasOutcome::None
             }
             CanvasCall::BezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) => {
@@ -3964,24 +3870,17 @@ impl DomHost for BrowserDomHost {
             CanvasCall::GetTransform => {
                 let m = self.canvas_ensure(key).transform();
                 CanvasOutcome::Transform([
-                    m.a as f64,
-                    m.b as f64,
-                    m.c as f64,
-                    m.d as f64,
-                    m.e as f64,
-                    m.f as f64,
+                    m.a as f64, m.b as f64, m.c as f64, m.d as f64, m.e as f64, m.f as f64,
                 ])
             }
             CanvasCall::CreateGradient(spec) => {
                 let kind = match spec.kind {
-                    CanvasGradientKindSpec::Linear(x1, y1, x2, y2) => {
-                        CanvasGradientKind::Linear {
-                            x1: x1 as f32,
-                            y1: y1 as f32,
-                            x2: x2 as f32,
-                            y2: y2 as f32,
-                        }
-                    }
+                    CanvasGradientKindSpec::Linear(x1, y1, x2, y2) => CanvasGradientKind::Linear {
+                        x1: x1 as f32,
+                        y1: y1 as f32,
+                        x2: x2 as f32,
+                        y2: y2 as f32,
+                    },
                     CanvasGradientKindSpec::Radial(x1, y1, r1, x2, y2, r2) => {
                         CanvasGradientKind::Radial {
                             x1: x1 as f32,
@@ -4040,8 +3939,7 @@ impl DomHost for BrowserDomHost {
                 if self.webgl.contains_key(&key) {
                     return CanvasOutcome::Bool(false);
                 }
-                let Some((src_w, src_h, src_rgba, src_clean)) =
-                    self.webgl_source_pixels(src)
+                let Some((src_w, src_h, src_rgba, src_clean)) = self.webgl_source_pixels(src)
                 else {
                     return CanvasOutcome::Bool(false);
                 };
@@ -4075,8 +3973,7 @@ impl DomHost for BrowserDomHost {
                 if self.webgl.contains_key(&key) {
                     return CanvasOutcome::Bool(false);
                 }
-                let Some((w, h, rgba, origin_clean)) =
-                    self.canvas_image_pixels.get(&src).cloned()
+                let Some((w, h, rgba, origin_clean)) = self.canvas_image_pixels.get(&src).cloned()
                 else {
                     return CanvasOutcome::Bool(false);
                 };
@@ -4144,9 +4041,7 @@ impl DomHost for BrowserDomHost {
                 if self.canvases.contains_key(&key) {
                     return match self.canvas_ensure(key).to_data_url() {
                         Ok(url) => CanvasOutcome::Text(url),
-                        Err(pluto_paint::canvas::CanvasError::Tainted) => {
-                            CanvasOutcome::Tainted
-                        }
+                        Err(pluto_paint::canvas::CanvasError::Tainted) => CanvasOutcome::Tainted,
                         Err(_) => CanvasOutcome::Text("data:,".to_string()),
                     };
                 }
@@ -4198,11 +4093,12 @@ impl DomHost for BrowserDomHost {
     }
 
     fn canvas_live_keys(&self) -> Vec<DomKey> {
-        self.dom.lock().unwrap().all_node_ids()
+        self.dom
+            .lock()
+            .unwrap()
+            .all_node_ids()
             .into_iter()
-            .filter(|id| {
-                self.canvases.contains_key(id) || self.webgl.contains_key(id)
-            })
+            .filter(|id| self.canvases.contains_key(id) || self.webgl.contains_key(id))
             .collect()
     }
 
@@ -4228,7 +4124,6 @@ impl DomHost for BrowserDomHost {
     fn webgl_call(&mut self, key: DomKey, op: &str, args: &[WebGlArg]) -> WebGlRet {
         self.webgl_dispatch(key, op, args)
     }
-
 }
 
 impl BrowserDomHost {
@@ -4286,7 +4181,10 @@ impl BrowserDomHost {
     /// for removed nodes go stale, per the generational keys.
     fn clear_document(&mut self) {
         let mut dom = self.dom.lock().unwrap();
-        let Some(html) = dom.root().and_then(|root| self.find_tag(&dom, root, "html")) else {
+        let Some(html) = dom
+            .root()
+            .and_then(|root| self.find_tag(&dom, root, "html"))
+        else {
             return;
         };
         let kids: Vec<NodeId> = dom.children(html).to_vec();
@@ -4337,6 +4235,18 @@ impl BrowserDomHost {
 /// `Box<dyn DomHost>`. Both sides see the same host.
 #[derive(Clone)]
 pub struct SharedHost(pub Rc<std::sync::Mutex<BrowserDomHost>>);
+
+// SAFETY: `SharedHost` is only ever entered on the tab thread
+// that created it. QuickJS holds it as `Box<dyn DomHost>` on
+// that thread; tok-js stores it in its process-wide host slot
+// typed `Box<dyn DomHost + Send>`, but the one-per-process tok
+// realm is likewise only entered from the owning tab thread
+// (every `TabEngine` call site is tab-thread code), and
+// tok_host's global host mutex serialises host entry. The `Rc`
+// clones all live and drop on the tab thread; the `Send` bound
+// is never used to actually move host access to another
+// thread. The inner `Mutex` guards the host state itself.
+unsafe impl Send for SharedHost {}
 
 impl DomHost for SharedHost {
     fn validate(&self, key: DomKey) -> bool {
@@ -4451,11 +4361,7 @@ impl DomHost for SharedHost {
         self.0.lock().unwrap().template_content(key)
     }
 
-    fn attach_shadow(
-        &mut self,
-        key: DomKey,
-        mode: &str,
-    ) -> Result<DomKey, DomHostError> {
+    fn attach_shadow(&mut self, key: DomKey, mode: &str) -> Result<DomKey, DomHostError> {
         self.0.lock().unwrap().attach_shadow(key, mode)
     }
     fn shadow_root(&self, key: DomKey) -> Option<DomKey> {
@@ -4516,7 +4422,10 @@ impl DomHost for SharedHost {
         self.0.lock().unwrap().create_comment(data)
     }
     fn create_processing_instruction(&mut self, target: &str, data: &str) -> Option<DomKey> {
-        self.0.lock().unwrap().create_processing_instruction(target, data)
+        self.0
+            .lock()
+            .unwrap()
+            .create_processing_instruction(target, data)
     }
     fn append_child(&mut self, parent: DomKey, child: DomKey) -> Result<(), DomHostError> {
         self.0.lock().unwrap().append_child(parent, child)
@@ -4527,10 +4436,7 @@ impl DomHost for SharedHost {
         child: DomKey,
         sibling: Option<DomKey>,
     ) -> Result<(), DomHostError> {
-        self.0
-            .lock()
-            .unwrap()
-            .insert_before(parent, child, sibling)
+        self.0.lock().unwrap().insert_before(parent, child, sibling)
     }
     fn remove_child(&mut self, parent: DomKey, child: DomKey) -> Result<(), DomHostError> {
         self.0.lock().unwrap().remove_child(parent, child)
@@ -4562,7 +4468,10 @@ impl DomHost for SharedHost {
         self.0.lock().unwrap().set_inner_html(key, html)
     }
     fn insert_adjacent_html(&mut self, key: DomKey, position: &str, html: &str) -> bool {
-        self.0.lock().unwrap().insert_adjacent_html(key, position, html)
+        self.0
+            .lock()
+            .unwrap()
+            .insert_adjacent_html(key, position, html)
     }
     fn document_write(&mut self, text: &str) -> bool {
         self.0.lock().unwrap().document_write(text)
@@ -4749,10 +4658,7 @@ impl DomHost for SharedHost {
         self.0.lock().unwrap().pending_mutation_observers()
     }
     fn take_pending_mutation_observers(&mut self) -> Vec<u64> {
-        self.0
-            .lock()
-            .unwrap()
-            .take_pending_mutation_observers()
+        self.0.lock().unwrap().take_pending_mutation_observers()
     }
 
     fn take_pending_slotchanges(&mut self) -> Vec<DomKey> {
@@ -4877,10 +4783,13 @@ impl DomHost for SharedHost {
     }
 }
 
-/// Create a fresh [`TabJs`] for the tab thread (one realm per tab,
-/// fresh per navigation via `TabJs::navigate`).
-pub fn new_tab_js() -> Result<TabJs, JsError> {
-    TabJs::new(&RealmConfig::default())
+/// Create the tab's JS engine (one realm per tab, fresh per
+/// navigation via `navigate`). QuickJS is the default;
+/// tok-js is explicit opt-in with logged QuickJS fallback
+/// (see `TabEngine::new`). Returns the engine and the kind
+/// actually running.
+pub fn new_tab_js(kind: TabEngineKind) -> Result<(TabEngine, TabEngineKind), JsError> {
+    TabEngine::new(kind, &RealmConfig::default())
 }
 
 // ------------------------------------------------------------------ storage
@@ -4929,9 +4838,7 @@ pub fn new_tab_backends() -> TabBackends {
 
 /// Build the backends for a new tab over an explicit shared
 /// local store (tests and the future broker inject theirs).
-pub fn new_tab_backends_with_shared(
-    local: Arc<Mutex<storage::LocalStorageStore>>,
-) -> TabBackends {
+pub fn new_tab_backends_with_shared(local: Arc<Mutex<storage::LocalStorageStore>>) -> TabBackends {
     let perms = Arc::new(Mutex::new(permissions::load_permissions()));
     TabBackends {
         storage: Arc::new(storage::PlutoStorageBackend::new(local)),
@@ -5103,12 +5010,7 @@ impl PlutoFetchBackend {
     /// context — but the seam is here so the iframe work does not
     /// have to re-derive the rule.
     #[allow(dead_code)]
-    pub fn set_base_url_with_creator(
-        &self,
-        url: &str,
-        creator: Option<&Origin>,
-        sandboxed: bool,
-    ) {
+    pub fn set_base_url_with_creator(&self, url: &str, creator: Option<&Origin>, sandboxed: bool) {
         *self.base_url.lock().unwrap() = url.to_string();
         *self.effective_base_url.lock().unwrap() = url.to_string();
         *self.origin.lock().unwrap() = Origin::for_document(url, creator, sandboxed);
@@ -5179,10 +5081,7 @@ impl FetchBackend for PlutoFetchBackend {
                             .headers
                             .iter()
                             .map(|(name, value)| {
-                                (
-                                    name.to_string(),
-                                    value.to_str().unwrap_or("").to_string(),
-                                )
+                                (name.to_string(), value.to_str().unwrap_or("").to_string())
                             })
                             .collect(),
                         body: response.body,
@@ -5199,7 +5098,10 @@ impl FetchBackend for PlutoFetchBackend {
                 outcome
             };
             tokens.lock().unwrap().remove(&id);
-            let _ = done.send(FetchCompletion { id, result: outcome });
+            let _ = done.send(FetchCompletion {
+                id,
+                result: outcome,
+            });
         });
     }
 
@@ -5220,11 +5122,7 @@ impl FetchBackend for PlutoFetchBackend {
     /// bridge as the completion path. `Destination::Stream` carries
     /// its own caps (1 GiB / 600 s), so a long-lived stream is not
     /// killed by the whole-response 20 s / 10 MiB limits.
-    fn start_stream_fetch(
-        &self,
-        request: FetchRequest,
-        stream_tx: mpsc::Sender<FetchStreamEvent>,
-    ) {
+    fn start_stream_fetch(&self, request: FetchRequest, stream_tx: mpsc::Sender<FetchStreamEvent>) {
         let id = request.id;
         let resource = match self.build_request(&request, Destination::Stream) {
             Ok(resource) => resource,
@@ -5243,8 +5141,7 @@ impl FetchBackend for PlutoFetchBackend {
             // (not the loader/broker directly) so service
             // worker fetch-event interception sees streaming
             // `fetch()` exactly like document/subresource loads.
-            let (mut rx, stream_cancel) =
-                fetch.fetch_stream(resource, token.clone()).await;
+            let (mut rx, stream_cancel) = fetch.fetch_stream(resource, token.clone()).await;
             tokio::select! {
                 _ = token.cancelled() => {
                     stream_cancel.cancel().await;
@@ -5294,9 +5191,7 @@ impl PlutoFetchBackend {
             )));
         }
         let doc_origin = self.origin.lock().unwrap().clone();
-        if doc_origin.is_opaque()
-            && !Origin::from_url(&absolute).is_same_origin(&doc_origin)
-        {
+        if doc_origin.is_opaque() && !Origin::from_url(&absolute).is_same_origin(&doc_origin) {
             return Err(FetchError::InvalidUrl(format!(
                 "cross-origin fetch from an opaque origin is blocked: {absolute}"
             )));
@@ -5668,7 +5563,10 @@ impl ScriptHooks for LoadHooks {
             .lock()
             .unwrap()
             .set_dom(parser.borrow().shared_dom());
-        self.host.lock().unwrap().set_parser(Some(Rc::clone(parser)));
+        self.host
+            .lock()
+            .unwrap()
+            .set_parser(Some(Rc::clone(parser)));
     }
 
     fn set_document_csp(&mut self, policies: pluto_net::csp::PolicySet) {
@@ -5712,9 +5610,11 @@ impl ScriptHooks for LoadHooks {
             .lock()
             .unwrap()
             .set_dom(parser.borrow().shared_dom());
-        self.host.lock().unwrap().set_parser(Some(Rc::clone(parser)));
+        self.host
+            .lock()
+            .unwrap()
+            .set_parser(Some(Rc::clone(parser)));
     }
-
 }
 
 impl LoadHooks {
@@ -5899,7 +5799,7 @@ impl ScriptExecutor {
     /// `TabJs::realm_poisoned`).
     pub fn exec_classic(
         &mut self,
-        tab: &mut TabJs,
+        tab: &mut TabEngine,
         node: NodeId,
         source: &str,
         url: &str,
@@ -5939,7 +5839,7 @@ impl ScriptExecutor {
     /// an `error` event in a later wave; today it is logged.
     pub fn exec_queued(
         &mut self,
-        tab: &mut TabJs,
+        tab: &mut TabEngine,
         node: NodeId,
         src: Option<String>,
         bytes: Vec<u8>,
@@ -6009,7 +5909,7 @@ impl ScriptExecutor {
     /// fire `DOMContentLoaded`, drive the loop briefly, and return
     /// the document re-synced from the host's live `Dom` (JS
     /// mutations made during the parse / defer drain live there).
-    pub fn finish_page(&mut self, tab: &mut TabJs, document: Document) -> Document {
+    pub fn finish_page(&mut self, tab: &mut TabEngine, document: Document) -> Document {
         // The parser is done: the host's `document.write` takes the
         // post-parse implicit-`open()` path from here on.
         self.host.lock().unwrap().set_parser(None);
@@ -6061,10 +5961,10 @@ mod tests {
     use super::*;
     // Test-only: the top-level import was removed by `cargo clippy --fix`
     // (unused in lib code) but the fetch-gate tests below need it.
-    use pluto_net::ResourceLoader;
-    use crate::renderer::{layout_thread, LayoutJob};
+    use crate::renderer::{LayoutJob, layout_thread};
     use pluto_ipc::CredentialsMode;
     use pluto_js::{JsValue, RealmConfig, TabJs};
+    use pluto_net::ResourceLoader;
     use std::sync::mpsc;
 
     /// Serialises the flush-driving tests (record 102): forced
@@ -6077,9 +5977,7 @@ mod tests {
     static FLUSH_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn flush_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        FLUSH_TEST_GUARD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        FLUSH_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A `TabJs` over a real layout actor thread, with the host's
@@ -6246,7 +6144,6 @@ mod tests {
         assert_eq!(pending, vec![(outer, 0.0, 200.0)]);
     }
 
-
     #[test]
     fn record102_scroll_into_view_scrolls_the_container() {
         let _guard = flush_test_guard();
@@ -6332,7 +6229,10 @@ mod tests {
             );
             let targets = host.image_targets("https://cdn.example/assets/pic.png");
             assert_eq!(targets.len(), 1);
-            assert!(host.image_targets("https://example.com/dir/pic.png").is_empty());
+            assert!(
+                host.image_targets("https://example.com/dir/pic.png")
+                    .is_empty()
+            );
         }
         tab.eval_script(
             "globalThis.__base = document.baseURI; \
@@ -6467,13 +6367,27 @@ mod tests {
             "template.js",
         )
         .expect("template script runs");
-        assert_eq!(read_num(&mut tab, "__contentType"), 11.0, "content is a DocumentFragment");
+        assert_eq!(
+            read_num(&mut tab, "__contentType"),
+            11.0,
+            "content is a DocumentFragment"
+        );
         assert_eq!(read_str(&mut tab, "__contentName"), "#document-fragment");
-        assert!(read_bool(&mut tab, "__isFragment"), "content instanceof DocumentFragment");
+        assert!(
+            read_bool(&mut tab, "__isFragment"),
+            "content instanceof DocumentFragment"
+        );
         assert_eq!(read_num(&mut tab, "__kids"), 1.0);
         assert_eq!(read_str(&mut tab, "__firstText"), "Hello world");
-        assert_eq!(read_str(&mut tab, "__inner"), "<p class=\"in\">Hello <b>world</b></p>");
-        assert_eq!(read_num(&mut tab, "__elKids"), 0.0, "template element itself has no children");
+        assert_eq!(
+            read_str(&mut tab, "__inner"),
+            "<p class=\"in\">Hello <b>world</b></p>"
+        );
+        assert_eq!(
+            read_num(&mut tab, "__elKids"),
+            0.0,
+            "template element itself has no children"
+        );
         assert_eq!(read_str(&mut tab, "__qs"), "world");
         // The write path: setting innerHTML replaces the contents,
         // and the stamp-out flow (cloneNode + appendChild) moves
@@ -6497,9 +6411,20 @@ mod tests {
         assert_eq!(read_str(&mut tab, "__inner2"), "<span>new</span>");
         assert_eq!(read_num(&mut tab, "__kids2"), 1.0);
         assert_eq!(read_str(&mut tab, "__out"), "<span>new</span>");
-        assert_eq!(read_num(&mut tab, "__outKids"), 1.0, "fragment children moved, not the fragment");
-        assert_eq!(read_num(&mut tab, "__cloneEmpty"), 0.0, "appended fragment is drained");
-        assert!(!read_bool(&mut tab, "__freshNull"), "script-created template has content");
+        assert_eq!(
+            read_num(&mut tab, "__outKids"),
+            1.0,
+            "fragment children moved, not the fragment"
+        );
+        assert_eq!(
+            read_num(&mut tab, "__cloneEmpty"),
+            0.0,
+            "appended fragment is drained"
+        );
+        assert!(
+            !read_bool(&mut tab, "__freshNull"),
+            "script-created template has content"
+        );
         assert_eq!(read_num(&mut tab, "__freshKids"), 0.0);
         assert_eq!(read_num(&mut tab, "__freshType"), 11.0);
     }
@@ -6580,8 +6505,7 @@ mod tests {
 
     #[test]
     fn production_host_location_reads_the_real_url() {
-        let (mut tab, host) =
-            wiring_setup(WIRING_DOC, "https://example.com/page?x=1#frag");
+        let (mut tab, host) = wiring_setup(WIRING_DOC, "https://example.com/page?x=1#frag");
         tab.eval_script(
             "globalThis.__href = location.href; \
              globalThis.__host = location.hostname; \
@@ -6591,7 +6515,10 @@ mod tests {
             "loc.js",
         )
         .expect("location script runs");
-        assert_eq!(read_str(&mut tab, "__href"), "https://example.com/page?x=1#frag");
+        assert_eq!(
+            read_str(&mut tab, "__href"),
+            "https://example.com/page?x=1#frag"
+        );
         assert_eq!(read_str(&mut tab, "__host"), "example.com");
         assert_eq!(read_str(&mut tab, "__path"), "/page");
         assert_eq!(read_str(&mut tab, "__search"), "?x=1");
@@ -6661,7 +6588,10 @@ mod tests {
         .expect("dataset script runs");
         assert_eq!(read_str(&mut tab, "__r"), "baz");
         assert_eq!(read_str(&mut tab, "__keys"), "fooBar,userName");
-        assert!(!read_bool(&mut tab, "__gone"), "delete removes the attribute");
+        assert!(
+            !read_bool(&mut tab, "__gone"),
+            "delete removes the attribute"
+        );
         // The writes landed as real content attributes on the
         // production host's live Dom, not a test-host copy.
         let host = host.lock().unwrap();
@@ -6678,7 +6608,11 @@ mod tests {
         );
         assert_eq!(
             host.attribute_names(app),
-            vec!["id".to_string(), "class".to_string(), "data-user-name".to_string()],
+            vec![
+                "id".to_string(),
+                "class".to_string(),
+                "data-user-name".to_string()
+            ],
             "attribute_names lists the live attributes in source order"
         );
     }
@@ -6822,30 +6756,25 @@ mod tests {
         )
         .expect("canvas script runs");
         let pic = host.lock().unwrap().get_element_by_id("pic").unwrap();
-        let red = vec![255u8, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255];
+        let red = vec![
+            255u8, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+        ];
         tab.notify_image_loaded(pic, 2, 2);
         // The notify is a queued host task (`run_turn` runs one
         // task): drain it before drawing, or the draw script sits
         // behind it and `drawImage` sees an incomplete image.
         tab.run_until_idle().unwrap();
-        host.lock().unwrap().set_image_pixels(
-            pic,
-            2,
-            2,
-            red.clone(),
-            false,
-        );
+        host.lock()
+            .unwrap()
+            .set_image_pixels(pic, 2, 2, red.clone(), false);
         tab.eval_script("x.drawImage(pic, 0, 0);", "canvas.js")
             .expect("cross-origin draw runs");
         assert_eq!(read_str(&mut tab, "__read()"), "err:SecurityError");
         // Same pixels, same origin: a width reset clears the
         // taint (fresh backing store), then the draw reads back.
         host.lock().unwrap().set_image_pixels(pic, 2, 2, red, true);
-        tab.eval_script(
-            "c.width = 2; x.drawImage(pic, 0, 0);",
-            "canvas.js",
-        )
-        .expect("same-origin draw runs");
+        tab.eval_script("c.width = 2; x.drawImage(pic, 0, 0);", "canvas.js")
+            .expect("same-origin draw runs");
         assert_eq!(read_str(&mut tab, "__read()"), "ok:255");
     }
 
@@ -6924,8 +6853,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("test runtime builds");
-        let backend =
-            PlutoFetchBackend::new(
+        let backend = PlutoFetchBackend::new(
             crate::broker::FetchSource::Direct(Arc::new(ResourceLoader::new())),
             rt.handle().clone(),
             base_url,
@@ -7059,8 +6987,7 @@ mod tests {
         );
         // An absolute same-origin URL still passes the gate.
         assert!(
-            answer_with_mode("https://example.com/dir/api.json", RequestMode::SameOrigin)
-                .is_none(),
+            answer_with_mode("https://example.com/dir/api.json", RequestMode::SameOrigin).is_none(),
             "absolute same-origin fetch still passes"
         );
         // A navigation resets the effective base to the document
@@ -7117,17 +7044,13 @@ mod tests {
         // different port), so this is a genuine cross-origin fetch.
         let (backend, rt) = fetch_backend("http://127.0.0.1:1/page");
         rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             tokio::spawn(serve_cors(listener));
             let fetch = |url: String| {
                 let (tx, rx) = mpsc::channel();
                 backend.start_fetch(fetch_request(&url), tx);
-                tokio::task::spawn_blocking(move || {
-                    rx.recv_timeout(Duration::from_secs(10))
-                })
+                tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)))
             };
             // Granted: resolves with the body.
             let completion = fetch(format!("http://127.0.0.1:{port}/data"))
@@ -7144,7 +7067,7 @@ mod tests {
                 .expect("a completion arrives");
             assert!(
                 matches!(completion.result, Err(FetchError::Network(_))),
-                "CORS-refused fetch must reject, got {:?}", 
+                "CORS-refused fetch must reject, got {:?}",
                 completion.result
             );
         });
@@ -7277,8 +7200,9 @@ mod tests {
                 0,
             );
             let host_rc = Rc::new(std::sync::Mutex::new(host));
-            let mut tab = TabJs::new(&RealmConfig::default()).expect("realm");
-            tab.set_dom_host(Box::new(SharedHost(Rc::clone(&host_rc))));
+            let (mut tab, _) =
+                TabEngine::new(TabEngineKind::QuickJs, &RealmConfig::default()).expect("realm");
+            tab.set_dom_host_send(Box::new(SharedHost(Rc::clone(&host_rc))));
             (tab, host_rc)
         };
         // `script-src 'none'`: both scripts blocked.
@@ -7295,8 +7219,14 @@ mod tests {
         );
         exec.exec_classic(&mut tab, plain, "globalThis.__a = 1;", "inline.js", true);
         exec.exec_classic(&mut tab, nonced, "globalThis.__b = 2;", "inline.js", true);
-        assert_eq!(read_str(&mut tab, "typeof globalThis.__a"), "undefined");
-        assert_eq!(read_str(&mut tab, "typeof globalThis.__b"), "undefined");
+        assert_eq!(
+            tab.eval_to_string("typeof globalThis.__a").unwrap(),
+            "undefined"
+        );
+        assert_eq!(
+            tab.eval_to_string("typeof globalThis.__b").unwrap(),
+            "undefined"
+        );
         // `script-src 'nonce-abc'`: only the nonce-listed script runs.
         let (mut tab, host) = setup();
         let plain = find_script(&host, false);
@@ -7311,14 +7241,17 @@ mod tests {
         );
         exec.exec_classic(&mut tab, plain, "globalThis.__a = 1;", "inline.js", true);
         exec.exec_classic(&mut tab, nonced, "globalThis.__b = 2;", "inline.js", true);
-        assert_eq!(read_str(&mut tab, "typeof globalThis.__a"), "undefined");
-        assert_eq!(read_num(&mut tab, "globalThis.__b"), 2.0);
+        assert_eq!(
+            tab.eval_to_string("typeof globalThis.__a").unwrap(),
+            "undefined"
+        );
+        assert_eq!(tab.eval_to_string("globalThis.__b").unwrap(), "2");
         // No policies: everything runs, as before.
         let (mut tab, host) = setup();
         let plain = find_script(&host, false);
         let mut exec = ScriptExecutor::new(Rc::clone(&host), None);
         exec.exec_classic(&mut tab, plain, "globalThis.__a = 1;", "inline.js", true);
-        assert_eq!(read_num(&mut tab, "globalThis.__a"), 1.0);
+        assert_eq!(tab.eval_to_string("globalThis.__a").unwrap(), "1");
     }
 
     /// Stage 15 (M7 Phase 1, Rec 11): the `DomHost::eval_allowed`
@@ -7329,13 +7262,19 @@ mod tests {
     fn host_eval_allowed_follows_document_csp() {
         let (_tab, host) = thrash_setup();
         assert!(host.lock().unwrap().eval_allowed());
-        host.lock().unwrap().set_csp_policies(
-            pluto_net::csp::PolicySet::from_headers(&["script-src 'none'"], &[]),
-        );
+        host.lock()
+            .unwrap()
+            .set_csp_policies(pluto_net::csp::PolicySet::from_headers(
+                &["script-src 'none'"],
+                &[],
+            ));
         assert!(!host.lock().unwrap().eval_allowed());
-        host.lock().unwrap().set_csp_policies(
-            pluto_net::csp::PolicySet::from_headers(&["script-src 'unsafe-eval'"], &[]),
-        );
+        host.lock()
+            .unwrap()
+            .set_csp_policies(pluto_net::csp::PolicySet::from_headers(
+                &["script-src 'unsafe-eval'"],
+                &[],
+            ));
         assert!(host.lock().unwrap().eval_allowed());
         // A later document with no CSP clears the previous one.
         host.lock()
@@ -7355,10 +7294,7 @@ mod tests {
     /// CSS/WAAPI animations read nothing at all).
     #[test]
     fn discrete_transitions_and_animations_flip_at_half_same_task() {
-        let (mut tab, _host) = wiring_setup(
-            "<html><body></body></html>",
-            "http://127.0.0.1/",
-        );
+        let (mut tab, _host) = wiring_setup("<html><body></body></html>", "http://127.0.0.1/");
         let got = read_str(
             &mut tab,
             r#"
@@ -7424,4 +7360,3 @@ out.push(transitionAt('-30s', 'allow-discrete')); // none
         assert_eq!(got, "none,dotted,dotted,none,none,dotted,none,dotted");
     }
 }
-

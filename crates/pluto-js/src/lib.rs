@@ -36,44 +36,48 @@
 //! probe verdict, the public API surface, and the performance notes.
 
 pub mod activation;
-pub mod bytecode;
 pub mod bindings;
-pub mod observers;
+pub mod bytecode;
 pub mod engine;
 pub mod error;
 pub mod event_loop;
 pub mod host;
 pub mod module_loader;
+pub mod observers;
 pub mod probe;
 pub mod realm;
 pub mod scriptlets;
 pub mod tab;
+pub mod tab_engine;
 pub mod tok_host;
 #[cfg(feature = "tok-js")]
 pub mod tok_realm;
 
-pub use bindings::{FetchBackend, FetchCompletion, FetchError, FetchRequest, FetchResponse, ResponseType};
-pub use bytecode::{BytecodeCache, CacheHit, CacheStats, CacheKey};
-pub use module_loader::{
-    ImportMap, ModuleSources, PlutoLoader, PlutoResolver, is_bare_specifier,
-    resolve_module_specifier, scan_module_imports,
+pub use bindings::{
+    FetchBackend, FetchCompletion, FetchError, FetchRequest, FetchResponse, ResponseType,
 };
+pub use bytecode::{BytecodeCache, CacheHit, CacheKey, CacheStats};
 pub use engine::{EvalKind, JsEngine, JsValue};
 pub use error::JsError;
-#[cfg(feature = "tok-js")]
-pub use tok_host::TokDomState;
-#[cfg(feature = "tok-js")]
-pub use tok_realm::TokJsRealm;
 pub use event_loop::{FRAME_INTERVAL, TaskSource};
-pub use observers::{
-    ComputedIntersection, IntersectionObserverEntry, IntersectionObserverRegistry, MarginValue,
-    RootMargin, MAX_ROUNDS, ObservedSizes, ResizeBoxKind, ResizeObserverEntry,
-    ResizeObserverRegistry, ResizeStepOutcome,
-};
 pub use host::{
     BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasGradientSpec, CanvasImageData,
     CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry,
 };
+pub use module_loader::{
+    ImportMap, ModuleSources, PlutoLoader, PlutoResolver, is_bare_specifier,
+    resolve_module_specifier, scan_module_imports,
+};
+pub use observers::{
+    ComputedIntersection, IntersectionObserverEntry, IntersectionObserverRegistry, MAX_ROUNDS,
+    MarginValue, ObservedSizes, ResizeBoxKind, ResizeObserverEntry, ResizeObserverRegistry,
+    ResizeStepOutcome, RootMargin,
+};
 pub use realm::{DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SCRIPT_BUDGET, RealmConfig, TabRealm};
 pub use scriptlets::scriptlet_source;
 pub use tab::{TabJs, TurnOutcome};
+pub use tab_engine::{TabEngine, TabEngineKind};
+#[cfg(feature = "tok-js")]
+pub use tok_host::TokDomState;
+#[cfg(feature = "tok-js")]
+pub use tok_realm::TokJsRealm;

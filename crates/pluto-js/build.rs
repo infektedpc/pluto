@@ -223,6 +223,24 @@ fn main() {
         "ar libtokjs.a",
     );
 
+    // Snapshot build hash: any change to engine, prelude, or
+    // wrapper invalidates a saved startup snapshot (validated
+    // in tok_host.rs before restore; mismatch falls back to
+    // full reinstall). FNV-1a over the three sources.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for path in [
+        js_tok.clone(),
+        manifest.join("tok/dom_prelude.js"),
+        manifest.join("tok/tokjs.tok.in"),
+    ] {
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        for b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    println!("cargo:rustc-env=TOKJS_BUILD_HASH={hash:016x}");
+
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=tokjs");
     println!("cargo:rustc-link-lib=m");

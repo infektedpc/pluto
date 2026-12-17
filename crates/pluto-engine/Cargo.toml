@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Production tok-js wiring: forward pluto-js/tok-js (off by
+# default; QuickJS stays default engine either way).
+tok-js = ["pluto-js/tok-js"]
+
 [dependencies]
 # Record 162 (worker extraction): the engine spawn — renderer
 # worker, network broker, profile — with NO libcosmic/iced

@@ -56,6 +56,15 @@ fn main() {
     }
     let tok_steady = ms(t) / 100.0;
     let tok_mem_all = tok.memory_usage_bytes();
+    // Navigation reset: snapshot restore (startup snapshot
+    // stage) vs the old prelude reinstall. 20 resets, mean.
+    let t = Instant::now();
+    for _ in 0..20 {
+        tok.reset().expect("tok reset");
+    }
+    let tok_reset = ms(t) / 20.0;
+    let (snap_bytes, snap_saves, snap_restores, snap_fallbacks) =
+        pluto_js::tok_host::snapshot_stats();
     drop(tok);
 
     // QuickJS: TabJs creation installs the full binding
@@ -82,7 +91,10 @@ fn main() {
         print!(" lazy{part}={cost:.2}({seen})");
     }
     println!(
-        " quick_new={quick_new:.2} quick_first_eval={quick_first_eval:.3} \
+        " tok_reset={tok_reset:.2} snap_bytes={snap_bytes} \
+         snap_saves={snap_saves} snap_restores={snap_restores} \
+         snap_fallbacks={snap_fallbacks} \
+         quick_new={quick_new:.2} quick_first_eval={quick_first_eval:.3} \
          quick_steady_eval={quick_steady:.4}"
     );
 }

@@ -46,27 +46,24 @@ use std::time::{Duration, Instant};
 use rquickjs::function::{Opt, This};
 use rquickjs::{Coerced, Ctx, Function, Object};
 
-use crate::bindings::{
-    BindingState, FetchBackend, FetchCompletion, call_onerror, install_bindings,
-    registry_map,
-};
-use crate::bindings::fetch::FetchStreamEvent;
-use crate::bindings::websocket::{WebSocketBackend, WsEvent};
 use crate::bindings::custom_elements::ce_sweep_realm;
 use crate::bindings::dom::fire_image_event;
 use crate::bindings::events::TypedEventKind;
+use crate::bindings::fetch::FetchStreamEvent;
 use crate::bindings::permissions::PermissionsBackend;
 use crate::bindings::storage::StorageBackend;
+use crate::bindings::websocket::{WebSocketBackend, WsEvent};
+use crate::bindings::{
+    BindingState, FetchBackend, FetchCompletion, call_onerror, install_bindings, registry_map,
+};
 use crate::bytecode::{BytecodeCache, CacheHit};
 use crate::engine::{EvalKind, JsEngine, JsValue};
 use crate::error::JsError;
-use crate::module_loader::ModuleSources;
-use crate::event_loop::{
-    FRAME_INTERVAL, LoopState, Microtask, TaskKind, TaskSource,
-};
+use crate::event_loop::{FRAME_INTERVAL, LoopState, Microtask, TaskKind, TaskSource};
 use crate::host::{DomHost, DomKey};
+use crate::module_loader::ModuleSources;
 use crate::observers::{
-    ComputedIntersection, RootMargin, MAX_ROUNDS, ObservedSizes, ResizeBoxKind, ResizeStepOutcome,
+    ComputedIntersection, MAX_ROUNDS, ObservedSizes, ResizeBoxKind, ResizeStepOutcome, RootMargin,
 };
 use crate::realm::{RealmConfig, TabRealm};
 
@@ -135,6 +132,12 @@ pub struct TabJs {
     /// The host document, re-attached to each fresh [`BindingState`]
     /// on navigation (set by the per-tab worker).
     host: Option<Rc<RefCell<Box<dyn DomHost>>>>,
+    /// True only when `host` was installed through
+    /// [`TabJs::set_dom_host_send`] (the concrete host is
+    /// `Send`). Load-bearing for [`TabJs::take_dom_host`]'s
+    /// recovery of the `Send` trait object for deopt routing;
+    /// cleared by every non-`Send` install.
+    host_is_send: bool,
     /// The fetch backend, re-attached the same way.
     fetch_backend: Option<std::sync::Arc<dyn FetchBackend>>,
     /// The storage backend, re-attached the same way (Stage 9
@@ -262,6 +265,7 @@ impl TabJs {
             device_pixel_ratio,
             autoplay_policy: crate::activation::AutoplayPolicy::new(),
             host: None,
+            host_is_send: false,
             fetch_backend: None,
             storage_backend: None,
             idb_backend: None,
@@ -309,6 +313,21 @@ impl TabJs {
     }
 
     pub fn set_dom_host(&mut self, host: Box<dyn DomHost>) {
+        self.host_is_send = false;
+        self.install_dom_host(host);
+    }
+
+    /// Attach a `Send` host document (deopt routing): same
+    /// install as [`TabJs::set_dom_host`], but recorded so
+    /// [`TabJs::take_dom_host`] can hand the host back as
+    /// `Box<dyn DomHost + Send>` when the tab swaps engines.
+    /// Production installs through here (via `TabEngine`).
+    pub fn set_dom_host_send(&mut self, host: Box<dyn DomHost + Send>) {
+        self.host_is_send = true;
+        self.install_dom_host(host);
+    }
+
+    fn install_dom_host(&mut self, host: Box<dyn DomHost>) {
         let shared = Rc::new(RefCell::new(host));
         self.host = Some(Rc::clone(&shared));
         self.bindings.borrow_mut().host = Some(shared);
@@ -330,6 +349,54 @@ impl TabJs {
     #[cfg(test)]
     pub fn dom_host(&self) -> Option<Rc<RefCell<Box<dyn DomHost>>>> {
         self.host.clone()
+    }
+
+    /// Detach and return the host document as the `Send`
+    /// trait object it was installed as (deopt routing: the
+    /// tab is swapping to tok-js on navigation and the same
+    /// host must move into the tok realm's process-wide slot;
+    /// the document itself is the renderer's, shared, and
+    /// must not be recreated). Only a host installed through
+    /// [`TabJs::set_dom_host_send`] can come back this way;
+    /// a non-`Send` host (or one whose `Rc` is still shared
+    /// outside the tab/bindings pair) returns `None` and
+    /// stays installed. After a successful take the bindings
+    /// report no host, exactly as before any install.
+    pub fn take_dom_host(&mut self) -> Option<Box<dyn DomHost + Send>> {
+        if !self.host_is_send {
+            return None;
+        }
+        let shared = self.host.take()?;
+        self.bindings.borrow_mut().host = None;
+        match Rc::try_unwrap(shared) {
+            Ok(cell) => {
+                self.host_is_send = false;
+                let host: Box<dyn DomHost> = cell.into_inner();
+                // SAFETY: `host_is_send` is set only by
+                // `set_dom_host_send`, which installed this
+                // exact box as `Box<dyn DomHost + Send>`, and
+                // cleared by every non-`Send` install, so the
+                // concrete host is `Send`. `Send` is an auto
+                // trait: `dyn DomHost` and
+                // `dyn DomHost + Send` have identical vtables
+                // and fat-pointer layout, so recovering the
+                // `Send` trait object is sound. (The bindings
+                // host slot is `Rc<RefCell<Box<dyn DomHost>>>`
+                // throughout; widening that type crate-wide
+                // to avoid this one recovery was judged the
+                // riskier change.)
+                Some(unsafe {
+                    std::mem::transmute::<Box<dyn DomHost>, Box<dyn DomHost + Send>>(host)
+                })
+            }
+            Err(shared) => {
+                // Still shared outside tab+bindings (a test
+                // holding `dom_host()`): put it back untouched.
+                self.bindings.borrow_mut().host = Some(Rc::clone(&shared));
+                self.host = Some(shared);
+                None
+            }
+        }
     }
 
     /// Attach the `fetch()` backend (the integration wave's
@@ -372,6 +439,28 @@ impl TabJs {
                         .borrow_mut()
                         .errors
                         .push(format!("load dispatch failed: {e}"));
+                }
+            }),
+        );
+    }
+
+    /// Dispatch a plain window event (`resize`, `scroll`)
+    /// as a loop task, like `load`/`popstate`.
+    pub fn dispatch_window_event(&mut self, event_type: &str) {
+        let event_type = event_type.to_string();
+        self.enqueue_host_task(
+            TaskSource::Networking,
+            Box::new(move |tab| {
+                let bindings = Rc::clone(&tab.bindings);
+                let result = tab.realm.with_ctx(|ctx| {
+                    crate::bindings::events::dispatch_window_event(&ctx, &bindings, &event_type)
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(e) = result {
+                    tab.bindings
+                        .borrow_mut()
+                        .errors
+                        .push(format!("window event dispatch failed: {e}"));
                 }
             }),
         );
@@ -482,6 +571,15 @@ impl TabJs {
         s.history_index = index;
     }
 
+    /// The mirrored session-history `(length, index)` (deopt
+    /// routing reads it back at an engine swap so a page
+    /// `pushState` before the swap is not lost; the shell
+    /// re-syncs authoritatively on `HistorySync` either way).
+    pub fn history_length_index(&self) -> (usize, usize) {
+        let s = self.bindings.borrow();
+        (s.history_length, s.history_index)
+    }
+
     /// Attach the storage backend (Stage 9 Rec 4: the shell's
     /// profile-backed `PlutoStorageBackend`). Until it is
     /// attached, storage bindings use the in-memory default.
@@ -505,10 +603,7 @@ impl TabJs {
     /// shell's profile-backed `PlutoPermissionsBackend`).
     /// Until it is attached, permission queries use the
     /// in-memory default.
-    pub fn set_permissions_backend(
-        &mut self,
-        backend: std::sync::Arc<dyn PermissionsBackend>,
-    ) {
+    pub fn set_permissions_backend(&mut self, backend: std::sync::Arc<dyn PermissionsBackend>) {
         self.permissions_backend = Some(std::sync::Arc::clone(&backend));
         self.bindings.borrow_mut().permissions_backend = backend;
     }
@@ -666,7 +761,11 @@ impl TabJs {
         self.realm
             .with_ctx(|ctx| {
                 crate::bindings::events::dispatch_external(
-                    &ctx, &bindings, target, &event_type, bubbles,
+                    &ctx,
+                    &bindings,
+                    target,
+                    &event_type,
+                    bubbles,
                 )
                 .map_err(|e| e.to_string())
             })
@@ -754,7 +853,12 @@ impl TabJs {
         self.realm
             .with_ctx(|ctx| {
                 crate::bindings::events::dispatch_typed_external_bool(
-                    &ctx, &bindings, target, &event_type, bubbles, &kind,
+                    &ctx,
+                    &bindings,
+                    target,
+                    &event_type,
+                    bubbles,
+                    &kind,
                 )
                 .map_err(|e| e.to_string())
             })
@@ -775,7 +879,11 @@ impl TabJs {
         self.realm
             .with_ctx(|ctx| {
                 crate::bindings::events::dispatch_external_bool(
-                    &ctx, &bindings, target, &event_type, bubbles,
+                    &ctx,
+                    &bindings,
+                    target,
+                    &event_type,
+                    bubbles,
                 )
                 .map_err(|e| e.to_string())
             })
@@ -818,7 +926,12 @@ impl TabJs {
         self.realm
             .with_ctx(|ctx| {
                 crate::bindings::events::dispatch_typed_external(
-                    &ctx, &bindings, target, &event_type, bubbles, &kind,
+                    &ctx,
+                    &bindings,
+                    target,
+                    &event_type,
+                    bubbles,
+                    &kind,
                 )
                 .map_err(|e| e.to_string())
             })
@@ -954,10 +1067,8 @@ impl TabJs {
             Box::new(move |tab| {
                 let bindings = Rc::clone(&tab.bindings);
                 let _ = tab.realm.with_ctx(|ctx| {
-                    crate::bindings::media::notify_track_failed(
-                        &ctx, &bindings, target, track_idx,
-                    )
-                    .map_err(|e| e.to_string())
+                    crate::bindings::media::notify_track_failed(&ctx, &bindings, target, track_idx)
+                        .map_err(|e| e.to_string())
                 });
             }),
         );
@@ -1005,6 +1116,38 @@ impl TabJs {
         errors
     }
 
+    /// Seed buffered console lines + script errors carried
+    /// over an engine swap (deopt routing: output the tok-js
+    /// realm captured before the tab swapped to QuickJS must
+    /// still cross the renderer's next drain exactly once,
+    /// and `script_errors` must keep reporting it). Lines
+    /// land ahead of anything this realm captures itself.
+    pub fn seed_console_and_errors(&mut self, console: Vec<(String, String)>, errors: Vec<String>) {
+        let mut bindings = self.bindings.borrow_mut();
+        let mut lines = console;
+        lines.append(&mut bindings.console_lines);
+        bindings.console_lines = lines;
+        drop(bindings);
+        let mut state = self.state.borrow_mut();
+        let mut seeded = errors;
+        seeded.append(&mut state.script_errors);
+        state.script_errors = seeded;
+    }
+
+    /// Snapshot the tab's user-activation state (deopt
+    /// routing carries it across an engine swap; the
+    /// bindings share this handle, so a restore is visible
+    /// to `navigator.userActivation` immediately).
+    pub fn user_activation(&self) -> crate::activation::UserActivation {
+        self.activation.borrow().clone()
+    }
+
+    /// Restore a user-activation snapshot taken before an
+    /// engine swap (see [`TabJs::user_activation`]).
+    pub fn set_user_activation(&mut self, activation: crate::activation::UserActivation) {
+        *self.activation.borrow_mut() = activation;
+    }
+
     /// Heap use of this tab's realm in bytes.
     pub fn memory_usage_bytes(&self) -> u64 {
         self.realm.memory_usage_bytes()
@@ -1022,6 +1165,17 @@ impl TabJs {
     /// time. Fresh per navigation (see `navigate`).
     pub fn module_sources(&self) -> ModuleSources {
         self.module_sources.clone()
+    }
+
+    /// Adopt an existing module-graph handle (deopt routing:
+    /// the tab swaps engines mid-document and the load task
+    /// keeps filling the SAME `ModuleSources` the tok realm
+    /// was syncing from; a fresh empty graph would lose every
+    /// pre-fetched module). Replaces the handle and reinstalls
+    /// the realm loader against it.
+    pub fn set_module_sources(&mut self, sources: ModuleSources) -> Result<(), JsError> {
+        self.module_sources = sources;
+        self.install_module_loader()
     }
 
     /// Load a module script through the bytecode cache: compile once
@@ -1049,11 +1203,7 @@ impl TabJs {
 
     /// Enqueue a Rust-side task (for the host: fetch completions,
     /// parser work, input dispatch in later waves).
-    pub fn enqueue_host_task(
-        &mut self,
-        source: TaskSource,
-        task: Box<dyn FnOnce(&mut TabJs)>,
-    ) {
+    pub fn enqueue_host_task(&mut self, source: TaskSource, task: Box<dyn FnOnce(&mut TabJs)>) {
         self.state
             .borrow_mut()
             .push_task(source, TaskKind::Host(task));
@@ -1161,8 +1311,7 @@ impl TabJs {
             new_bindings.borrow_mut().storage_backend = std::sync::Arc::clone(backend);
         }
         if let Some(backend) = &self.idb_backend {
-            new_bindings.borrow_mut().idb_backend =
-                Some(std::sync::Arc::clone(backend));
+            new_bindings.borrow_mut().idb_backend = Some(std::sync::Arc::clone(backend));
         }
         if let Some(backend) = &self.permissions_backend {
             new_bindings.borrow_mut().permissions_backend = std::sync::Arc::clone(backend);
@@ -1249,11 +1398,7 @@ impl TabJs {
     /// runs on pointer-up, once per drag. Returns false when the
     /// points resolve to no selection (or there is no host), in
     /// which case the JS selection is left untouched.
-    pub fn set_selection_from_points(
-        &mut self,
-        anchor: (f32, f32),
-        focus: (f32, f32),
-    ) -> bool {
+    pub fn set_selection_from_points(&mut self, anchor: (f32, f32), focus: (f32, f32)) -> bool {
         let Some(host) = self.host.clone() else {
             return false;
         };
@@ -1375,10 +1520,9 @@ impl TabJs {
         sizes: &HashMap<DomKey, ObservedSizes>,
         depths: &HashMap<DomKey, usize>,
     ) -> ResizeStepOutcome {
-        self.run_resize_rounds(
-            &|key| sizes.get(&key).copied(),
-            &|key| depths.get(&key).copied().unwrap_or(0),
-        )
+        self.run_resize_rounds(&|key| sizes.get(&key).copied(), &|key| {
+            depths.get(&key).copied().unwrap_or(0)
+        })
     }
 
     /// The gather/broadcast loop: gather a round, deliver its
@@ -1415,19 +1559,13 @@ impl TabJs {
                     self.state.borrow_mut().script_errors.push(e.to_string());
                 }
             }
-            if !self
-                .bindings
-                .borrow()
-                .resize_registry
-                .has_active(sizes)
-            {
+            if !self.bindings.borrow().resize_registry.has_active(sizes) {
                 break;
             }
             if round == MAX_ROUNDS {
                 outcome.loop_error = true;
                 self.state.borrow_mut().script_errors.push(
-                    "ResizeObserver loop completed with undelivered notifications."
-                        .to_string(),
+                    "ResizeObserver loop completed with undelivered notifications.".to_string(),
                 );
             }
         }
@@ -1619,8 +1757,7 @@ impl TabJs {
     /// `drain_ws_events`; the worker thread never touches the
     /// tab realm itself.
     fn drain_worker_events(&mut self) {
-        let events: Vec<crate::bindings::worker::WorkerEvent> =
-            self.worker_rx.try_iter().collect();
+        let events: Vec<crate::bindings::worker::WorkerEvent> = self.worker_rx.try_iter().collect();
         if !events.is_empty() {
             self.last_worker_event = Some(Instant::now());
         }
@@ -1630,10 +1767,8 @@ impl TabJs {
                 Box::new(move |tab| {
                     let bindings = Rc::clone(&tab.bindings);
                     let result = tab.realm.with_ctx(|ctx| {
-                        crate::bindings::worker::dispatch_worker_event(
-                            &ctx, &bindings, event,
-                        )
-                        .map_err(|e| e.to_string())
+                        crate::bindings::worker::dispatch_worker_event(&ctx, &bindings, event)
+                            .map_err(|e| e.to_string())
                     });
                     if let Err(e) = result {
                         tab.bindings
@@ -1891,16 +2026,18 @@ impl TabJs {
                     Err(e) => self.record_or_propagate_with_source(e, Some(&url)),
                 }
             }
-            TaskKind::Timer { id, nesting, repeats } => {
+            TaskKind::Timer {
+                id,
+                nesting,
+                repeats,
+            } => {
                 self.state.borrow_mut().current_nesting = nesting;
                 // Call first, then consume: the callback must still be
                 // in the Map for the lookup to find it. A re-entrant
                 // clearTimeout during the callback just makes the
                 // post-call removal a no-op. Intervals keep their
                 // callback in the Map for the next firing.
-                let result = self
-                    .realm
-                    .call_map_function("timers", id, None);
+                let result = self.realm.call_map_function("timers", id, None);
                 if !repeats {
                     self.realm.remove_map_function("timers", id);
                 }
@@ -1911,9 +2048,7 @@ impl TabJs {
                 }
             }
             TaskKind::AnimationFrame { id, timestamp_ms } => {
-                let result = self
-                    .realm
-                    .call_map_function("raf", id, Some(timestamp_ms));
+                let result = self.realm.call_map_function("raf", id, Some(timestamp_ms));
                 self.realm.remove_map_function("raf", id);
                 match result {
                     Ok(_) => Ok(()),
@@ -1934,9 +2069,7 @@ impl TabJs {
                     .as_secs_f64()
                     * 1000.0;
                 let remaining = remaining.clamp(0.0, 50.0);
-                let result = self
-                    .realm
-                    .call_idle_callback(id, did_timeout, remaining);
+                let result = self.realm.call_idle_callback(id, did_timeout, remaining);
                 self.realm.remove_map_function("idle", id);
                 match result {
                     Ok(_) => Ok(()),
@@ -1972,8 +2105,7 @@ impl TabJs {
     ) -> Result<(), JsError> {
         if err.is_script_error() {
             let full = err.to_string();
-            let (message, source, lineno, colno) =
-                parse_error_location(&full, source_url);
+            let (message, source, lineno, colno) = parse_error_location(&full, source_url);
             let suppressed = {
                 let bindings = Rc::clone(&self.bindings);
                 call_onerror(
@@ -2033,10 +2165,8 @@ impl TabJs {
                 for slot in slotchanges {
                     let bindings = Rc::clone(&bindings);
                     let result = self.realm.with_ctx(|ctx| {
-                        crate::bindings::events::dispatch_slotchange(
-                            &ctx, &bindings, slot,
-                        )
-                        .map_err(|e| e.to_string())
+                        crate::bindings::events::dispatch_slotchange(&ctx, &bindings, slot)
+                            .map_err(|e| e.to_string())
                     });
                     if let Err(e) = result {
                         self.state.borrow_mut().script_errors.push(e);
@@ -2190,7 +2320,10 @@ fn parse_error_location(
         let Some((file, line_no, col_no)) = parse_frame_location(loc) else {
             continue;
         };
-        let generic = matches!(file.as_str(), "eval_script" | "<eval>" | "eval" | "<anonymous>");
+        let generic = matches!(
+            file.as_str(),
+            "eval_script" | "<eval>" | "eval" | "<anonymous>"
+        );
         let source = if generic {
             source_url.map(|s| s.to_string())
         } else {
@@ -2221,15 +2354,11 @@ fn parse_frame_location(loc: &str) -> Option<(String, Option<u32>, Option<u32>)>
     }
 }
 
-
 /// Install the host globals into `ctx`. Runs once per realm, on the
 /// owner thread, while the runtime lock is held. The closures capture
 /// `Rc` clones of the loop state; they touch only that state — never
 /// the realm — so they cannot deadlock against the `with` lock.
-fn install_globals_in<'js>(
-    ctx: Ctx<'js>,
-    state: &Rc<RefCell<LoopState>>,
-) -> Result<(), String> {
+fn install_globals_in<'js>(ctx: Ctx<'js>, state: &Rc<RefCell<LoopState>>) -> Result<(), String> {
     let globals = ctx.globals();
 
     // Callback registries live in the symbol-keyed registry object
@@ -2271,16 +2400,17 @@ fn install_globals_in<'js>(
     let state_timeout = Rc::clone(state);
     let set_timeout = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, cb: Function<'js>, delay: Opt<Coerced<f64>>| -> rquickjs::Result<f64> {
+        move |ctx: Ctx<'js>,
+              cb: Function<'js>,
+              delay: Opt<Coerced<f64>>|
+              -> rquickjs::Result<f64> {
             let id = {
                 let nesting = state_timeout.borrow().current_nesting.saturating_add(1);
-                state_timeout
-                    .borrow_mut()
-                    .schedule_timer(
-                        duration_from_ms(delay.0.map(|c| c.0).unwrap_or(0.0)),
-                        None,
-                        nesting,
-                    )
+                state_timeout.borrow_mut().schedule_timer(
+                    duration_from_ms(delay.0.map(|c| c.0).unwrap_or(0.0)),
+                    None,
+                    nesting,
+                )
             };
             store_callback(&ctx, "timers", id, cb).inspect_err(|_| {
                 state_timeout.borrow_mut().cancel_timer(id);
@@ -2296,7 +2426,10 @@ fn install_globals_in<'js>(
     let state_interval = Rc::clone(state);
     let set_interval = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, cb: Function<'js>, delay: Opt<Coerced<f64>>| -> rquickjs::Result<f64> {
+        move |ctx: Ctx<'js>,
+              cb: Function<'js>,
+              delay: Opt<Coerced<f64>>|
+              -> rquickjs::Result<f64> {
             let delay = duration_from_ms(delay.0.map(|c| c.0).unwrap_or(0.0));
             let id = {
                 let nesting = state_interval.borrow().current_nesting.saturating_add(1);
@@ -2337,9 +2470,7 @@ fn install_globals_in<'js>(
     let clear_interval = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'_>, id: Coerced<f64>| -> rquickjs::Result<()> {
-            state_clear_interval
-                .borrow_mut()
-                .cancel_timer(id.0 as u64);
+            state_clear_interval.borrow_mut().cancel_timer(id.0 as u64);
             remove_callback(&ctx, "timers", id.0 as u64);
             Ok(())
         },
@@ -2553,8 +2684,7 @@ fn atob_decode(input: &str) -> Option<String> {
 /// Encode a Latin-1 string to base64 per the HTML Standard `btoa`
 /// steps. Returns `None` if any code point is above U+00FF.
 fn btoa_encode(input: &str) -> Option<String> {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bytes = Vec::with_capacity(input.len());
     for ch in input.chars() {
         let cp = ch as u32;
@@ -2608,8 +2738,7 @@ fn remove_callback(ctx: &Ctx<'_>, map_name: &str, id: u64) {
         && let Ok(delete) = map.get::<_, Function>("delete")
     {
         // Unbound Map method: pass the map as `this`.
-        let _: rquickjs::Result<rquickjs::Value> =
-            delete.call((This(map.clone()), id as f64));
+        let _: rquickjs::Result<rquickjs::Value> = delete.call((This(map.clone()), id as f64));
     }
 }
 
@@ -2652,8 +2781,14 @@ mod tests {
     fn atob_and_btoa_round_trip_and_reject() {
         let mut tab = test_tab();
         // Round-trip through the binary (Latin-1) string.
-        assert_eq!(read_str(&mut tab, "btoa('Hello, World!')"), "SGVsbG8sIFdvcmxkIQ==");
-        assert_eq!(read_str(&mut tab, "atob('SGVsbG8sIFdvcmxkIQ==')"), "Hello, World!");
+        assert_eq!(
+            read_str(&mut tab, "btoa('Hello, World!')"),
+            "SGVsbG8sIFdvcmxkIQ=="
+        );
+        assert_eq!(
+            read_str(&mut tab, "atob('SGVsbG8sIFdvcmxkIQ==')"),
+            "Hello, World!"
+        );
         assert_eq!(read_str(&mut tab, "btoa(atob('SGVsbG8='))"), "SGVsbG8=");
         // Empty, padding, and forgiving whitespace / missing padding.
         assert_eq!(read_str(&mut tab, "btoa('')"), "");
@@ -2666,15 +2801,24 @@ mod tests {
         assert_eq!(read_str(&mut tab, "btoa('\\u00ff')"), "/w==");
         // Invalid input throws InvalidCharacterError (DOMException name).
         assert_eq!(
-            read_str(&mut tab, "try { atob('!!!'); 'no-throw'; } catch (e) { e.name; }"),
+            read_str(
+                &mut tab,
+                "try { atob('!!!'); 'no-throw'; } catch (e) { e.name; }"
+            ),
             "InvalidCharacterError"
         );
         assert_eq!(
-            read_str(&mut tab, "try { atob('Y'); 'no-throw'; } catch (e) { e.name; }"),
+            read_str(
+                &mut tab,
+                "try { atob('Y'); 'no-throw'; } catch (e) { e.name; }"
+            ),
             "InvalidCharacterError"
         );
         assert_eq!(
-            read_str(&mut tab, "try { btoa('\\u0100'); 'no-throw'; } catch (e) { e.name; }"),
+            read_str(
+                &mut tab,
+                "try { btoa('\\u0100'); 'no-throw'; } catch (e) { e.name; }"
+            ),
             "InvalidCharacterError"
         );
     }
@@ -2841,9 +2985,7 @@ mod tests {
         tab.run_until_idle().unwrap();
         assert_eq!(read_str(&mut tab, "order.join(',')"), "second");
         assert!(
-            tab.script_errors()
-                .iter()
-                .any(|e| e.contains("timer-boom")),
+            tab.script_errors().iter().any(|e| e.contains("timer-boom")),
             "expected timer-boom in errors: {:?}",
             tab.script_errors()
         );
@@ -2870,9 +3012,12 @@ mod tests {
     fn stale_epoch_tasks_are_dropped_at_dispatch() {
         static RAN: AtomicBool = AtomicBool::new(false);
         let mut tab = test_tab();
-        tab.enqueue_host_task(TaskSource::Script, Box::new(|_| {
-            RAN.store(true, AtomicOrdering::SeqCst);
-        }));
+        tab.enqueue_host_task(
+            TaskSource::Script,
+            Box::new(|_| {
+                RAN.store(true, AtomicOrdering::SeqCst);
+            }),
+        );
         // The epoch moves without a navigation clear: the dispatch-time
         // check must drop the task.
         tab.state.borrow_mut().epoch += 1;
@@ -2902,7 +3047,11 @@ mod tests {
             tab.run_turn().unwrap();
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(read_num(&mut tab, "__timer"), 1.0, "timers run while hidden");
+        assert_eq!(
+            read_num(&mut tab, "__timer"),
+            1.0,
+            "timers run while hidden"
+        );
         assert_eq!(read_num(&mut tab, "__raf"), 0.0, "no rAF while hidden");
         tab.set_visible(true);
         assert!(tab.is_visible());
@@ -3003,8 +3152,10 @@ mod tests {
         // Sloppy: implicit global + var + function, twice through
         // the cache.
         let source = "__sloppy = 5; var __v = 7; function __f() { return 42; }";
-        tab.eval_script(source, "https://example.com/sloppy.js").unwrap();
-        tab.eval_script(source, "https://example.com/sloppy.js").unwrap();
+        tab.eval_script(source, "https://example.com/sloppy.js")
+            .unwrap();
+        tab.eval_script(source, "https://example.com/sloppy.js")
+            .unwrap();
         assert_eq!(read_num(&mut tab, "__sloppy"), 5.0);
         assert_eq!(read_num(&mut tab, "__v"), 7.0);
         assert_eq!(read_num(&mut tab, "__f()"), 42.0);
@@ -3066,8 +3217,14 @@ mod tests {
             times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
             results.push(read_num(&mut tab, "__big"));
         }
-        assert_eq!(results[0], results[1], "cached load must execute identically");
-        assert_eq!(results[0], results[2], "cached load must execute identically");
+        assert_eq!(
+            results[0], results[1],
+            "cached load must execute identically"
+        );
+        assert_eq!(
+            results[0], results[2],
+            "cached load must execute identically"
+        );
         assert!(tab.script_errors().is_empty(), "{:?}", tab.script_errors());
         let stats = tab.bytecode_cache().stats();
         assert_eq!(stats.hits, 2);
@@ -3120,7 +3277,6 @@ mod tests {
             read_str(&mut tab, "__meta_url"),
             "https://example.com/assets/chunk.js"
         );
-
     }
 
     /// A module that rejects after awaiting a host event is
@@ -3142,7 +3298,8 @@ mod tests {
             "expected module-boom in errors: {:?}",
             tab.script_errors()
         );
-        tab.eval_script("globalThis.__after = 7;", "after.js").unwrap();
+        tab.eval_script("globalThis.__after = 7;", "after.js")
+            .unwrap();
         assert_eq!(read_num(&mut tab, "__after"), 7.0);
     }
 
@@ -3151,17 +3308,19 @@ mod tests {
     #[test]
     fn module_sync_throw_does_not_kill_later_scripts() {
         let mut tab = test_tab();
-        tab.start_module_async("https://example.com/sync.mjs", "throw new Error('sync-boom');")
-            .unwrap();
+        tab.start_module_async(
+            "https://example.com/sync.mjs",
+            "throw new Error('sync-boom');",
+        )
+        .unwrap();
         tab.run_until_idle().unwrap();
         assert!(
-            tab.script_errors()
-                .iter()
-                .any(|e| e.contains("sync-boom")),
+            tab.script_errors().iter().any(|e| e.contains("sync-boom")),
             "expected sync-boom in errors: {:?}",
             tab.script_errors()
         );
-        tab.eval_script("globalThis.__after = 8;", "after.js").unwrap();
+        tab.eval_script("globalThis.__after = 8;", "after.js")
+            .unwrap();
         assert_eq!(read_num(&mut tab, "__after"), 8.0);
     }
 
@@ -3251,7 +3410,8 @@ mod tests {
             tab.script_errors()
         );
         assert!(!tab.realm.is_poisoned(), "realm must not be poisoned");
-        tab.eval_script("globalThis.__after = 9;", "after.js").unwrap();
+        tab.eval_script("globalThis.__after = 9;", "after.js")
+            .unwrap();
         assert_eq!(read_num(&mut tab, "__after"), 9.0);
     }
 
@@ -3286,9 +3446,7 @@ mod tests {
         .unwrap();
         tab.run_until_idle().unwrap();
         assert!(
-            tab.script_errors()
-                .iter()
-                .any(|e| e.contains("import map")),
+            tab.script_errors().iter().any(|e| e.contains("import map")),
             "expected import-map note in errors: {:?}",
             tab.script_errors()
         );
@@ -3388,6 +3546,4 @@ mod tests {
         assert_eq!(read_num(&mut tab, "__seen[0][2]"), 1.0);
         assert!(read_num(&mut tab, "__seen[0][3]") > 0.0);
     }
-
-
 }

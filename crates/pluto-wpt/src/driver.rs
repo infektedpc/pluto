@@ -12,6 +12,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use pluto_embed::{EmbedConfig, JsEngineKind};
 use pluto_engine::headless::{EvalOutcome, HeadlessTab};
 
 use crate::collector::{parse_collected, DONE_EXPR, RESULTS_EXPR};
@@ -39,6 +40,12 @@ pub struct RunConfig {
     pub per_test_timeout: Duration,
     pub poll_interval: Duration,
     pub port: u16,
+    /// JS engine for the tab (QuickJS default; tok-js opt-in
+    /// behind the tok-js feature, logged QuickJS fallback).
+    /// NOTE: the tab is reused across files; tok-js has no
+    /// realm reset yet, so a tok WPT run measures a leaking
+    /// realm — attribution in run_info, not a clean A/B.
+    pub js_engine: JsEngineKind,
     pub run_info: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
@@ -50,6 +57,7 @@ impl Default for RunConfig {
             per_test_timeout: Duration::from_secs(20),
             poll_interval: Duration::from_millis(250),
             port: 0,
+            js_engine: JsEngineKind::QuickJs,
             run_info: std::collections::BTreeMap::new(),
         }
     }
@@ -168,6 +176,17 @@ pub async fn run_one(
     }
 }
 
+fn spawn_tab(js_engine: JsEngineKind) -> HeadlessTab {
+    if js_engine == JsEngineKind::TokJs {
+        HeadlessTab::spawn_with_config(EmbedConfig {
+            js_engine,
+            ..EmbedConfig::default()
+        })
+    } else {
+        HeadlessTab::spawn()
+    }
+}
+
 /// Run the whole subset and build the report. `on_progress` is
 /// called after each file with (index, total, test path, outcome).
 /// A crashed tab is respawned and the file is recorded as CRASH;
@@ -186,7 +205,7 @@ where
     let server = WptServer::serve(config.wpt_root.clone(), config.port)
         .await
         .expect("test server binds");
-    let mut tab = HeadlessTab::spawn();
+    let mut tab = spawn_tab(config.js_engine);
     let total = config.tests.len();
     let mut results = Vec::with_capacity(total);
     for (i, test_path) in config.tests.iter().enumerate() {
@@ -216,7 +235,7 @@ where
                 // file instead of letting every later file fail the
                 // same way.
                 tab.shutdown().await;
-                tab = HeadlessTab::spawn();
+                tab = spawn_tab(config.js_engine);
             }
             FileOutcome::Crashed => {
                 results.push(TestResult {
@@ -228,7 +247,7 @@ where
                     duration: 0,
                 });
                 tab.shutdown().await;
-                tab = HeadlessTab::spawn();
+                tab = spawn_tab(config.js_engine);
             }
         }
     }

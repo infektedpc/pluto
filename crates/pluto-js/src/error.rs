@@ -45,6 +45,27 @@ pub enum JsError {
     /// misuse. The message is for the log, not for the page.
     #[error("JS host error: {0}")]
     Internal(String),
+
+    /// The tok-js engine cannot run this script/module but QuickJS
+    /// can (deopt routing, flip-blocker work 2026-12-16): a
+    /// parse-level engine gap or compile-time pool exhaustion,
+    /// classified at the eval entry point by a QuickJS
+    /// compile-oracle (QuickJS accepts the source, tok-js rejected
+    /// it before executing anything). The script did NOT run, so
+    /// the caller may safely re-run it verbatim on QuickJS.
+    /// [`crate::TabEngine`] consumes this by swapping the whole
+    /// tab to QuickJS for the rest of the document; any other
+    /// caller should treat it like [`JsError::Internal`] (log it,
+    /// never show it to the page as a script error). Only tok-js
+    /// produces it; QuickJS never does. A genuine syntax error
+    /// (QuickJS also rejects the source) stays
+    /// [`JsError::Exception`], and an evaluation pending on a host
+    /// event stays `Internal` — neither deopts. Host expression
+    /// reads, callbacks, drains and module poll never produce it
+    /// (page code may already have run); bytecode compile/eval
+    /// on tok-js does (unsupported there, QuickJS is the route).
+    #[error("JS engine deopt to QuickJS: {0}")]
+    Deopt(String),
 }
 
 impl JsError {

@@ -1838,3 +1838,752 @@ Items 1-4 above are the flip; 5-7 make it boring.
 QuickJS stays default, tok-js stays behind the
 off-by-default `tok-js` feature, nothing pushed without
 Erin's word.
+
+## Production wiring (flip blocker 1) — landed locally 2026-12-16, unpushed
+
+Erin approved after the DOM programme push. Local only, no
+push, **default does not flip**: QuickJS stays default,
+tok-js is explicit opt-in behind the off-by-default
+`tok-js` cargo feature (forwarded `pluto-js` →
+`pluto-engine` → `pluto-browser`/`pluto-wpt`).
+
+### Selection + deopt
+
+- `EmbedConfig.js_engine` (`pluto_embed::JsEngineKind`,
+  default QuickJs) and/or `PLUTO_JS_ENGINE=tok-js`
+  (shell → renderer child inherits env; headless/embed
+  thread the config; WPT `--engine tok-js` + run_info
+  attribution). Explicit config wins, env second, anything
+  else QuickJS.
+- `TabEngine` enum (`crates/pluto-js/src/tab_engine.rs`)
+  over QuickJS `TabJs` and tok `TokTabJs`/`TokJsRealm`;
+  the renderer drives the enum exactly as it drove
+  `TabJs`. Feature absent or realm already claimed →
+  logged QuickJS fallback, never a dead tab, never silent.
+  Creation logs engine + time per tab.
+- Production backends installed identically on both
+  paths in `TabState::tab_js`: shared `BrowserDomHost`
+  (tok via the Send host slot; `SharedHost` is tab-thread
+  confined, safety argument at the `unsafe impl Send`),
+  `PlutoFetchBackend` (CSP/CORS/blocker authoritative in
+  pluto-net, no bypass), SW bypass backend + client +
+  global `SwManager`/profile backend, global profile IDB,
+  `PlutoWebSocketBackend`, profile storage + permissions.
+  Known gap: prelude `navigator.permissions.query` is
+  still the deterministic stage-M stub; the backend is
+  held, query wiring owed.
+- Shell driving: input dispatch (queued + sync
+  preventDefault via new prelude `__plutoFireEventResult`),
+  timers/rAF, navigation lifecycle, popstate/hashchange/
+  storage, image/media/track delivery + tick, observer
+  steps (tok gathers from DomHost geometry; renderer
+  branches), visibility/viewport/DPR, tok
+  location/history requests drained into the same staged
+  shell handling as QuickJS host requests. Window
+  `resize`/`scroll` events were never fired by the
+  renderer on either engine — now fired on both
+  (queued FIFO on tok to preserve input ordering).
+- Navigation reset bounded: timers/observers/CE/
+  selection/storage/history/DOM/media-image state reset,
+  epoch bumped, page globals deleted against the prelude
+  keep-set snapshot. Measured in production proof:
+  configurable AND `var` globals both cleared (tok var
+  globals are deletable). Still leaking (blocker 2):
+  evaluated-module dedup by URL across navigations, any
+  non-configurable globals a page defines, one realm per
+  process (second tok tab falls back to QuickJS, logged).
+
+### Proof
+
+- `crates/pluto-engine/tests/tok_production.rs` (own
+  process, feature on): real headless tab path, local
+  server pages, QuickJS vs tok-js observables identical
+  (title/log/serialized body): DOM mutation, storage,
+  fetch JSON, rAF, timer, console, pointer click,
+  resize event+innerWidth, navigation reset + storage
+  persistence, module import. 1/1 passed.
+- Live smoke (`examples/tok_live_smoke.rs`, separate
+  process per engine): example.com and en.wikipedia.org
+  Rust article commit with correct titles on BOTH
+  engines. Honest gaps: tok `document.body.innerText`
+  is undefined (prelude gap); QuickJS body-text eval on
+  Wikipedia timed out busy.
+- Startup in production path (debug build, tab creation
+  log): QuickJS 41.8 ms, tok-js 176.0 ms. Release
+  install-cost numbers above still govern the flip
+  criterion; production wiring does not change them.
+- WPT: `--engine` plumbing landed, but no checkout/subset
+  in tree and the driver reuses one tab across files —
+  with no tok realm reset a tok WPT run measures a
+  leaking realm. Exact blocker documented in
+  `RunConfig::js_engine`; no A/B claimed.
+- Gates: pluto-js lib feature-off 417/1/2 and
+  feature-on 451/1/2, the one failure both times the
+  pre-existing `record177` float-timing flake (passes
+  isolated; effective 418/0/2 and 452/0/2 as before);
+  pluto-embed 14/0; pluto-engine/pluto-wpt/pluto-browser
+  check clean feature-off, engine+wpt clean feature-on;
+  headless record126 test passes; production proof 1/1.
+
+### Re-ranked remaining work to flip
+
+1. **Realm reset / context struct** (was 2): module
+   dedup + multi-tab/multi-realm. Production wiring now
+   exposes it directly: second tok tab deopts.
+2. **Pool growth / GC** (was 3), unchanged.
+3. **Parse-level engine gaps or deopt routing** (was 4),
+   unchanged; production fallback today is whole-tab at
+   creation, not per-script.
+4. **Startup cost** (was 5): 176 ms debug / ~164 ms
+   release all-in vs ~30-42 ms QuickJS.
+5. **Real worker/SW realms** (was 6), permissions.query
+   wiring, `innerText` prelude gap.
+6. **WPT A/B + real-site corpus** (was 7): needs
+   checkout + realm reset or process-per-file isolation.
+
+Verdict unchanged: not yet. Blocker 1 is done; the flip
+now waits on reset, pools, and parse gaps.
+
+## Realm reset (flip blocker 1) — landed locally 2026-12-16, unpushed
+
+Erin approved after production wiring. Local only, no push,
+**default does not flip**.
+
+### Design chosen, alternatives rejected with evidence
+
+- **(c) verified first:** production tabs are renderer
+  process-per-tab (shell re-executes `--renderer <fd>`), so
+  simultaneous tok tabs in production never share a process
+  and cannot cross-talk. Multi-realm only matters
+  headless/in-process, where the honest bound stays: one
+  live tok realm per process, second tab deopts to QuickJS
+  logged (never silent). The real leak was navigation
+  reset within one process.
+- **(a) context-struct refactor rejected:** js.tok has
+  1,066 top-level globals (346 alloc pools + 720 scalars)
+  in one 27k-line file; threading a context through every
+  function is a rewrite of the engine for a case
+  process-per-tab already covers.
+- **(b) arena snapshot/restore rejected:** scalars are not
+  generically addressable from Tok, and pool contents are
+  ~tens of MB to copy per navigation.
+- **Chosen: reset-by-reinit.** `jsReset()` in js.tok
+  rewinds every mutable scalar to its declared initial
+  value (672 assignments generated from the declarations
+  by `scripts/gen_js_reset.py`, `--check` guards drift;
+  preserves host budgets, RNG state, CLI dump flag),
+  clears the tables probed by key/pc/fid (intern/shape/
+  builtin/Math hash tables, region free-list heads, IC +
+  OSR state, JIT fid state, GC marks, AST marks), frees
+  JIT native code via new host extern `tok_jit_free_all`
+  (registry in Pluto `tok_host.rs` and CLI `jit_shim.c`,
+  cap 32768 mappings), then re-runs `jsInit`. Pool
+  contents are not scrubbed: counters/free lists/hash
+  clearing make stale slots unreachable and every
+  allocator constructor initialises reused slots
+  (`newVal` bump path fixed to initialise num/obj).
+  Task-boundary only: `jsReset` dies if called mid-eval.
+  Host must not hold engine ids (object/string/symbol/
+  module) across reset — ids rewind deterministically and
+  would alias new-realm entities.
+- Pluto side: wrapper export `tokjs_reset` (engine reset
+  + install/lazy flags cleared + DOM prelude reinstall);
+  `TokJsRealm::reset()` clears module-sync/script-error
+  state and JS-visible host state
+  (`tok_host::reset_realm_host_state`: timers/rAF/idle,
+  performance origin, in-flight fetch cancelled at the
+  backend with late events filtered by pending membership,
+  WS/SW queues, text decoders, media/image, console,
+  current script, document-scoped DOM state) while
+  preserving backends, storage contents, viewport/DPR,
+  window.name, visibility, virtual clock. `TokTabJs::
+  navigate` uses real reset (keep-set global deletion
+  removed; storage backend no longer replaced on
+  navigate). Sequential realm creation in one process
+  resets first, so headless tabs never inherit state.
+
+### Proof
+
+- tok-js host ABI test: 101 checks HOST ALL PASS, incl.
+  pollute (non-configurable global, Object/Array prototype
+  pollution, `Object.freeze(Object)`, Symbol.for, JIT-hot
+  fn, module) → reset → fresh globals/prototypes/builtins,
+  module re-evaluates, JIT recompiles, memory
+  1,412,242 → 48,968 bytes, 100 resets with allocation +
+  JIT each, no exhaustion. Differential vs Node 36/36.
+- `TokJsRealm` test `reset_gives_fresh_realm_and_long_
+  session`: A→reset→B fresh incl. non-configurable/proto,
+  storage persists, prelude reinstalled (`__tokHost` not
+  page-visible), module re-evaluates, JIT recompiles,
+  100 navigations in 11.8 s debug (~118 ms/nav, prelude
+  reinstall dominates — startup blocker interaction).
+- Production headless proof extended, 1/1: QuickJS vs
+  tok observables identical across A (now incl.
+  non-configurable + prototype pollution) → B (both
+  undefined, storage v1) → module page → module page
+  again (side-effect counter runs1 → runs2 both engines:
+  no dedup leak).
+- Gates: pluto-js lib feature-on 453/0/2; feature-off
+  417/1/2 (record177 flake, passes isolated; effective
+  418/0/2); pluto-engine/browser/wpt check clean
+  feature-on.
+
+### Re-ranked remaining work to flip
+
+1. **Pool growth / GC**: caps still bound one document's
+   lifetime (32k live objects, 4096 fns, cumulative code);
+   reset removes cross-navigation accumulation.
+2. **Parse-level engine gaps or deopt routing**,
+   unchanged.
+3. **Startup cost**: prelude reinstall now also paid per
+   navigation (~118 ms debug measured); snapshot work
+   fixes both.
+4. **Real worker/SW realms**, permissions.query wiring,
+   `innerText` prelude gap.
+5. **WPT A/B + real-site corpus**: realm reset unblocks
+   one-tab driver reuse; needs checkout/subset.
+6. **Simultaneous in-process multi-realm** (headless
+   only): bounded deopt documented above; context struct
+   only if headless multi-tab tok becomes a requirement.
+
+Verdict unchanged: not yet. Navigation is fresh-realm;
+the flip now waits on pools, parse gaps, and startup.
+
+## Stage 2-4: pool caps / GC — landed locally 2026-12-16, unpushed
+
+Default NOT flipped; QuickJS remains default, tok-js stays
+feature-gated. Inventory that motivated it: arena 98.1%
+committed (pools 62.79/64 MiB, headroom 1.21 MiB); host
+callbacks were eval snippets burning +1 fn/+10 code/+38 bp/
++2 consts each (60 fps rAF exhausted CAP_FN 4096 in ~30-43 s;
+`compileTopLevel` had no fn/code check at all); source was
+copied permanently into the byte pool (prelude 609 KB of
+767 KB bp, modules twice); shape exhaustion silently dropped
+properties; intern-full could infinite-loop; JIT numeric
+recursion segfaulted; GC ran only at cap and REACT/CORO died
+without a GC attempt.
+
+### A. Host callback ABI (by handle, no eval snippets)
+
+Engine: `jsHostResolve(name)` captures a prelude entry
+function into a GC-rooted, realm-scoped handle table (page
+code overwriting the `__pluto*` global cannot hijack
+dispatch); `jsHostPrepare/PushCallee/Push{Num,Bool,Null,
+Undef,Str,Json}/Invoke/Finish` call it with typed args,
+exception barrier, microtask drain, completion capture and
+optional JSON-stringify of the completion. JSON args parse
+in place over the host slice — payloads never enter the
+byte pool. Wrapper: `tokjs_resolve` + staged
+`tokjs_call_begin/arg/invoke` (Tok export ABI allows 6
+argument registers), optional `__plutoCeSweep` first in the
+same task. Pluto: every timer/idle/rAF/fetch/WS/SW/event/
+storage/selection/observer/checkpoint/reset site in
+`tok_realm.rs` converted; eval remains for scripts/modules/
+worker source only. Handle cache clears on realm reset.
+
+Proof (`host_callbacks_burn_no_pools_eager_prelude_and_
+deopt`): ~10k interval ticks + ~10k rAF frames (160 s
+virtual at 60 fps) after warm-up — fn 2287→2287, code
+97213→97213, bp 104336→104336, consts 7525→7525. Zero burn.
+Engine host test: 10k callbacks fn/code/consts delta 0, bp
+delta 130176 bounded by the task-boundary GC threshold
+(was +800000 and unbounded to cap).
+
+### B. Safety fixes
+
+- `compileTopLevel`/`compileFn`/`compileModule` fn+code cap
+  checks; consts, tokens, AST, bytecode buffer, jump
+  patches, scope/local/declared/free-name tables, closure
+  captures (≤256), function nesting (≤255), module
+  count/dependency pools: all structured parse errors
+  (`SyntaxError: ... (tok-js pool cap)`), realm survives.
+  Compiler state resets per compile entry so a discarded
+  compile cannot leak into the next program.
+- Shape exhaustion: clean `RangeError: too many distinct
+  object shapes (tok-js pool cap)`, never silent property
+  loss (verified: 16104 shapes then throw, no lost prop,
+  realm alive). No dictionary fallback — shapes are the
+  only property store; a clean error + deopt is the honest
+  bound at CAP_SHAPE 16384.
+- Intern table 32768→131072 entries (> CAP_STR 65536, so
+  probing always terminates).
+- JIT numeric self-recursion: frame-size-derived depth
+  counter in the prologue (~3 MiB native-stack budget,
+  clamped 1000..60000), bail → catchable
+  `RangeError: Maximum call stack size exceeded`; tail
+  calls do not increment. `fib(25)` still 75025.
+- REACT/CORO: `gc()` before die; reactions are swept
+  (mark + free-list rebuild), running reaction and
+  suspended coroutines are GC roots.
+- String-builder overflow: `RangeError: Invalid string
+  length` at runtime, structured pool-cap parse error at
+  compile time (4 KiB reserve kept for error construction).
+- GC root audit found pre-existing gaps exposed by
+  task-boundary GC: generator/async/error-subclass
+  prototypes and the completion value were not roots
+  (collecting `protoGen` made `__it.next` trap after one
+  GC). All intrinsic proto/object globals + completion now
+  rooted.
+
+### C. Caps, funded by scratch shrink; eager prelude
+
+Shrinks: bytecode staging buffers `CAP_CODE`→64k entries,
+compiler tables 65536→32768, JIT depth/offset tables
+`CAP_CODE`→4096 (indexing rebased to the JIT region), OSR
+code mirror `CAP_CODE`→512. Raises: CODE 131072→229376,
+FN 4096→8192, SHAPE 8192→16384, SYM 16384→32768,
+CORO 1024→4096, MOD 256→1024, MODPOOL 2048→8192,
+byte pool 12.25→12.5 MiB, intern 32768→131072,
+tmpRoots 4096→8192 (bounded die), host roots 4096.
+Arena: `arena_mark` 66,414,224, headroom 694,640 B
+(≥512 KiB scratch rule kept; was 1.21 MiB before raises).
+
+All DOM prelude parts now install eagerly (order 1-7, 9,
+10, 11, 12, 8); the keyword-scan lazy install and its
+dynamic-name divergence are gone (`ensure_lazy_parts` is a
+no-op, `tokjs_install_lazy` a no-op export). Full prelude:
+fn 2287/8192, code 97213/229376, bp 104336 (source no
+longer copied — see D), shapes ~3869/16384. Cost: prelude
+reinstall per navigation now pays all parts (debug reset
+dominates the 100-navigation proof, ~190 ms/nav debug;
+release/snapshot work remains the startup blocker).
+
+### D. Source-slice lexing
+
+Lexer reads the host source slice directly (`srcBuf`);
+only interned strings/identifiers copy into the byte pool.
+Module source interns once at define time and lexes in
+place (double copy eliminated; one copy lives until realm
+reset). JSON parsing likewise runs over a slice
+(`jsonParseSlice` for host payloads). Numeric/BigInt
+literals parse via the string builder, no permanent digit
+copies. Prelude bp fell 767 KB→104 KB.
+
+### E. GC policy
+
+- Byte pool is now a size-class free-list allocator
+  (16 B..16 MiB classes, splitting, `bpLive` accounting;
+  `jsMemoryUsed` reports live bytes, not high-water).
+  Dead flat strings return their blocks in the sweep.
+  Interned strings own their blocks (no sharing with the
+  source string — unsafe once blocks recycle).
+- Task-boundary collection: bump allocations counted
+  (values/objects/strings + bp bytes/16); at true task
+  boundaries only (`jsInEval == 0`: eval/host-call/drain
+  exit) a counter over 8192 triggers `gc()`. Bounds
+  high-water growth between tasks (rAF string returns etc.)
+  with the sweep amortised over ~8k allocations. Nested
+  drains inside eval/module/classic-await never collect
+  (unrooted Tok-local ids).
+- Bench vs Node (this box, median wall): gc.js 446 ms vs
+  Node 98 ms (4.56x wall; README before 404 ms/4.08x on a
+  faster-Node run — no regression beyond box variance),
+  arrays.js 323 ms vs 180 ms (1.79x; before 328/1.83x).
+  Geomean wall 0.71x. Outputs match Node on all benches.
+- Region fragmentation: size-class splitting + free lists
+  already bound internal fragmentation to <2x per block;
+  no compaction (ids/offsets are stable by design).
+
+### F. Exhaustion behaviour
+
+Compile-time caps (TOK/AST/FN/CODE/MOD/consts/compiler
+tables) → structured parse error with the `(tok-js pool
+cap)` marker; Pluto maps it to `JsError::Internal`
+"… — deopt to QuickJS" so a valid-but-huge program deopts
+instead of showing the page a SyntaxError. Realm survives
+(proven in host test + realm test). Runtime clean errors:
+shape cap and string-length cap → RangeError; JIT
+recursion → RangeError.
+
+Remaining runtime dies (documented, process exit):
+live-set pool exhaustion after GC — objects 32768, values,
+cells, envs, regions, string bytes 12.5 MiB, shapes'
+transition table, symbols/coroutines/modules at their
+caps; microtask queue overflow; handler-stack (4096) and
+tmp-root (8192) overflow bounded dies; arena exhaustion
+from scratch allocs beyond the 694 KiB headroom. The
+256 MiB memory limit is still effectively unreachable
+(pool caps total ~41 MB) — pool caps are the real bound.
+
+### Proof
+
+- tok-js differential vs Node: ALL PASS (36/36).
+- tok-js host ABI: 130 checks HOST ALL PASS (callbacks,
+  caps, shape/sb/JIT-recursion RangeErrors, bp churn
+  20000×4 KiB through 12.5 MiB, promise/coroutine churn,
+  arena headroom ≥512 KiB, reset stability).
+- Pluto feature-on: pluto-js lib 454/0/2, integration
+  14/0 (dom_stage_ijk 4, dom_stage_l 3, dom_stage_m 4,
+  page_proof 1, probe_table 2); page proof 1/1;
+  production headless proof (`tok_production`) 1/1.
+- Pluto feature-off: pluto-js lib 418/0/2.
+- 100 navigations with script+timer+rAF each: pools
+  bounded vs first document, callbacks fire every nav.
+- rAF long session: ~10k frames + ~10k interval ticks,
+  zero pool burn (above).
+
+### Re-ranked remaining work to flip
+
+1. **Startup cost**: eager prelude reinstall per navigation
+   (~190 ms debug); snapshot work fixes init + navigation.
+2. **Parse-level engine gaps or deopt routing**, unchanged
+   (pool-cap deopt now routes; syntax gaps still surface).
+3. **Live-set caps**: 32k live objects is the next ceiling
+   for heavy pages; raising needs arena funding or a
+   context-struct refactor.
+4. **Real worker/SW realms**, permissions.query,
+   `innerText` gap.
+5. **WPT A/B + real-site corpus.**
+6. **Simultaneous in-process multi-realm** (headless only).
+
+Verdict unchanged: not yet — but pool exhaustion is no
+longer a per-callback or per-navigation death; it is a
+bounded, documented live-set ceiling with clean errors
+and a deopt signal at compile time.
+
+## Startup snapshot (flip blocker 1) — landed locally 2026-12-16, unpushed
+
+Design chosen: **(a) host-owned snapshot blob, generated
+pool/scalar table, memcpy restore**. (b) COW arena pages
+rejected: no page-protection hook in the Tok arena/host ABI
+without runtime changes, and restore would still need
+scalar/pointer fixups. (c) bytecode-cache prelude rejected:
+still pays prelude execution + registration per realm;
+snapshot restores executed state. Snapshot is created at
+first install in-process and persisted to a profile file
+for cross-process restore; no blob is shipped.
+
+### Engine (tok-js)
+
+- `scripts/gen_js_snapshot.py` classifies every top-level
+  pool SLICE (copy `[0:count]`), FULL (sparse hash/free-list
+  tables) or SKIP (scratch, GC marks, JIT feedback/native
+  pointers, host source pointers); unclassified pools fail
+  generation (drift guard, `--check`). Generated tables in
+  js.tok: 134 pools, 667 int + 10 float scalars (reset list
+  inverted; budgets/RNG/dump flag preserved across restore).
+- `jsSnapshotSave/jsSnapshotRestore`: quiescent task
+  boundary only (dies inside eval, like `jsReset`).
+  Restore frees JIT native code (`tok_jit_free_all`),
+  reads scalars then pools, then fixups: `srcBuf/jpBuf`
+  re-alloc'd empty, JIT tick/depth reset, OSR/IC-feedback
+  and GC marks cleared, `fJit*` zeroed (JIT recompiles
+  lazily; IC slices copied are valid — shape ids restore
+  verbatim). Short read returns -1; realm undefined,
+  caller falls back to full reset.
+- Host byte-stream externs `pluto_snap_clear/rewind/
+  write/read`; CLI `jit_shim.c` growable buffer, Pluto
+  Rust owns validation. Engine-only blob 3,089,930 B;
+  with DOM prelude 8,127,830 B.
+
+### Pluto host
+
+- Blob header: magic `TOKJSNAP`, version 1, build hash
+  (FNV-1a over js.tok + dom_prelude.js + wrapper template,
+  emitted by build.rs as `TOKJS_BUILD_HASH`), payload
+  length, word-wise checksum. Validation failures
+  (magic/version/hash/length/checksum) log + fall back to
+  full install + re-save; never a dead tab. Checksum is
+  cached after first validation (in-process blob;
+  re-checksumming 8 MB per navigation ate the win in
+  debug: 40–110 ms → restore 2–3 ms).
+- Reset = snapshot restore (`fresh_engine_realm`);
+  host state (backends, storage, viewport, timers, fetch/
+  WS/SW queues, media/image) reset separately, never in
+  the blob. Host callback handles re-resolve after restore.
+- Cross-process: `PLUTO_TOK_SNAPSHOT_FILE` (pluto-engine
+  sets it to `<profile>/tok-snapshot.bin` when tok-js is
+  selected; renderer children inherit). First realm in a
+  process restores the file when it validates, else
+  installs + saves (atomic tmp+rename). Per-tab renderer
+  processes no longer each pay prelude install.
+- Prelude audit: `navigator.userAgentData` was derived
+  from the install-time UA — now a getter re-deriving on
+  UA change (per-site overrides survive snapshot restore).
+
+### Timing (tok_install_cost, fresh processes, box contended)
+
+Before (eager reinstall): tok tab creation ~176–201 ms
+debug / ~176 ms release median; ~190 ms/nav debug reset;
+QuickJS tab creation ~33–42 ms debug / ~30 ms release.
+
+After: navigation reset (mean of 20) **2.5–5.9 ms debug,
+~4 ms release**; cross-process tab creation from snapshot
+file **~57–59 ms debug** (file read + checksum dominate),
+**~14.7 ms release** vs QuickJS ~30 ms release median —
+beats QuickJS creation in release, the flip target.
+First-ever install (no file) still pays ~200 ms debug /
+~226 ms release once, then saves.
+
+### Proof
+
+- tok-js differential vs Node: ALL PASS (36/36).
+- tok-js host ABI: **137 checks HOST ALL PASS** (snapshot
+  save/restore, pollute→restore→fresh, JIT recompile,
+  100 restores fresh).
+- Pluto feature-on: pluto-js lib **455/0/2**, integration
+  **14/0** (incl. page proof 1/1); production headless
+  (`tok_production`) **1/1**.
+- Pluto feature-off: pluto-js lib **418/0/2**.
+- Snapshot corruption fallback test: corrupt blob →
+  validation error → full reinstall fallback, fresh realm,
+  re-saved blob validates, restore resumes.
+- Pollute→reset→fresh (non-configurable globals, proto
+  pollution) still holds via reset + snapshot tests.
+- 100 navigations (reset + allocating/JIT script each,
+  debug): **1.11 s** total, vs 11.8 s at realm-reset stage
+  and ~190 ms/nav eager reinstall.
+- `cargo check` pluto-engine/browser/wpt feature-on clean.
+
+### Re-ranked remaining work to flip
+
+1. **Parse-level engine gaps or deopt routing** (private
+   fields, logical assignment, tagged templates, labels,
+   eval; normalize/WeakRef/fromAsync) — syntax gaps still
+   surface to the page.
+2. **Live-set caps**: 32k live objects ceiling for heavy
+   pages; arena funding or context-struct refactor.
+3. **Real worker/SW realms**, permissions.query,
+   `innerText` gap.
+4. **WPT A/B + real-site corpus.**
+5. **Simultaneous in-process multi-realm** (headless only).
+6. Snapshot file is x86-64-Linux/build-hash pinned by
+   design; other targets reinstall (feature already
+   x86-64-Linux only).
+
+Verdict unchanged: not yet — startup is no longer the
+blocker; parse gaps/deopt routing are next. Default stays
+QuickJS; tok-js opt-in only.
+
+## Deopt routing — landed locally 2026-12-16, unpushed
+
+Whole-tab deopt: when a page classic script or entry module
+cannot run on tok-js for a parse-level reason, the tab swaps
+to QuickJS for the rest of the document and re-runs that
+script/module verbatim there. The next navigation (or realm
+recreate) retries tok-js. Default stays QuickJS; this only
+affects tok-js-selected tabs. (Parse-gap closure itself is
+tracked separately; deopt is the safety net under whatever
+gaps remain.)
+
+### Classification (`JsError::Deopt`)
+
+tok-js `STATUS_PARSE` is atomic — the script/module graph
+did not execute — so a verbatim re-run on QuickJS is safe.
+At the eval entry points that own page source (classic
+eval, classic-await, module eval/start), `TokJsRealm`
+classifies a parse failure:
+
+- **Pool cap** (`(tok-js pool cap)` in the message): deopt
+  outright, no oracle — compile-time pool exhaustion is a
+  tok-js limit by construction.
+- **Other parse failure**: QuickJS compile-oracle. A fresh
+  scratch `TabRealm` compile-checks the same source
+  (`compile_script` compile-only; `compile_module` declares
+  without evaluating/resolving imports, so a missing
+  dependency cannot mask an entry gap, and a dependency gap
+  still deopts via the entry accepting). QuickJS accepts →
+  `Deopt`; QuickJS also rejects → genuine syntax error,
+  `Exception`, tab stays on tok-js and the page sees its
+  SyntaxError. Syntax QuickJS also lacks (decorators etc.)
+  correctly stays a page SyntaxError. Oracle creation
+  failure stays on tok-js (no swap on a guess); oracle
+  budget/memory failure deopts (let the real QuickJS tab
+  try with its own budgets).
+- **Never deopt**: host expression reads
+  (`eval_value`/`eval_to_string`), host callbacks, drains,
+  and module *poll* — a parse failure there (page `eval()`,
+  a dynamic `import()` of an unparseable module after the
+  entry already ran) cannot re-run verbatim, so it records
+  as the page's SyntaxError and the tab stays on tok-js.
+  This is a documented bound: dynamic-import parse gaps do
+  not deopt. Bytecode compile/eval on tok-js returns
+  `Deopt` ("unsupported") at the `JsEngine` trait level; no
+  tab path calls it.
+
+### Swap semantics (`TabEngine`)
+
+`TabEngine` is now a struct: live engine + preferred kind +
+realm config + install record (backends recorded as cloned
+`Arc`s on the setters). On `Deopt` from `eval_script` /
+`start_module_async`:
+
+1. Create the QuickJS tab first. If that fails, stay on
+   tok-js, record the failure in `script_errors`, do not
+   run the script — never a dead tab.
+2. Drain queued dispatches into tok (its listeners are
+   about to die; module starts do not drain first, so this
+   is where a queued `resize`/`load` still lands).
+3. Capture and carry over: shared `DomHost` (same document;
+   `window.name` written back from tok family-1 state to
+   the host), installed fetch/WebSocket/storage/IDB/
+   permissions/SW-bypass backends, SW client id (tok client
+   unregisters, QuickJS re-registers the same id),
+   viewport/DPR/visibility, history length/index/state,
+   `document.currentScript`, the **same** `ModuleSources`
+   handle (the load task keeps filling the graph the tok
+   realm was syncing from), user activation, and buffered
+   console lines / script errors / location navigations /
+   history traversals (seeded into the QuickJS tab /
+   returned by the next `take_tok_*` drain, exactly once).
+4. Teardown tok host state (`clear_sw_client` +
+   `reset_realm_host_state`), drop the tok tab — dropping
+   `TokJsRealm` releases the process realm claim.
+5. Re-run the failing script/module verbatim on QuickJS;
+   stay QuickJS for the rest of the document
+   (`kind()` QuickJS, `preferred_kind()` TokJs,
+   `deopt_count()` increments; swap is logged).
+
+Navigation/recreate with tok preferred and QuickJS live
+retries tok: fresh tok tab created first, host taken from
+the QuickJS tab (`take_dom_host`, `Send` installs only —
+production installs via `set_dom_host_send`), installs
+re-applied, `window.name` synced host→tok, sticky
+activation carried (transient cleared), history mirror
+reset (shell restores entry state/length after navigate,
+as for QuickJS), fresh module graph (renderer re-grabs
+`module_sources()` after navigate, as for QuickJS). Any
+failure — realm claimed, non-`Send` host, host still shared
+outside the tab — stays on QuickJS with a fresh realm,
+logged. A tok-live tab navigates in place as before.
+
+### Heap-loss bound (honest)
+
+The JS heap does not carry: globals (incl. `var`/function
+leaks), event listeners, timers/rAF/idle callbacks, pending
+modules and fetches (in-flight tok fetches are cancelled at
+teardown), the evaluated-module registry (dependencies
+re-evaluate on QuickJS), workers, and JS-side caches die
+with the tok realm. DOM mutations, storage contents (via
+the installed backend — production installs the profile
+backend; the engine-local in-memory defaults do not
+carry), history, and the carry-over list above survive.
+The swap is therefore fully correct when the gap is in the
+first/early script — the common case for a parse gap in a
+bundle — and lossy-but-alive later: the page keeps its DOM
+and storage and the failing script runs, but earlier
+scripts' JS state is gone. `window.name` set on tok only
+reaches the shell at swap/navigation sync points (the tok
+setter writes family-1 state, not the host pending slot).
+
+### Proof
+
+- `crates/pluto-js/tests/tok_deopt.rs` (own process,
+  feature-on): tok tab → early script (DOM/storage/
+  `window.name`/history/console/buffered navigation) →
+  genuine `var x =;` stays tok, recorded → pool-cap
+  `eval_value`/`eval_to_string` do not deopt → pool-cap
+  script (`"1;".repeat(40_000)` + marker) flips kind to
+  QuickJS, marker observable, earlier DOM/storage/session
+  intact, earlier global gone, history/name/viewport/DPR
+  equal pre-swap, buffered console/errors/navigation
+  delivered once → subsequent script runs → navigate →
+  tok again → genuine module syntax stays tok → pool-cap
+  entry module with a graph dependency swaps, queued
+  resize drains into tok first, module evaluates on
+  QuickJS against the adopted graph → navigate → tok.
+- `tok_production` extended: pool-cap page (early script +
+  40k-statement script) observable identical QuickJS vs
+  tok-selected, post-deopt navigation clean.
+- Gate counts are reported with the stack; feature-off
+  behaviour is unchanged (QuickJS only, preference
+  remembered but no tok code compiled in).
+
+### Remaining deopt-adjacent gaps
+
+- Dynamic-`import()` parse gaps after the entry ran do not
+  deopt (above).
+- Classic-await classification uses the classic-script
+  oracle, so a hypothetical top-level-await-only grammar
+  gap would read as genuine; tok-js implements TLA today.
+- Heap loss on late deopt (above); no heap serialization
+  is planned — closing parse gaps shrinks the trigger set.
+- One tok realm per process still: a second tok-preferring
+  tab falls back to QuickJS and retries each navigation.
+
+## Parse gaps — landed locally 2026-12-16, unpushed
+
+Engine-side closure of the parse-level gap list, in
+`~/workspace/tok-js/js.tok` (33,173 lines). Default stays
+QuickJS; deopt routing above is the safety net under what
+remains.
+
+Landed, differential-proven vs Node (`tests/26-parse-gaps.js`,
+suite now 37/37 incl. modules; host ABI 137/137):
+
+- **Class private fields/methods/accessors** (`#x`, `#m()`,
+  `get/set #x`, static private, `#x in obj`, brand checks),
+  plus the public instance/static fields and static blocks
+  real pages use alongside them. Private state is a hidden
+  WeakMap per declaration; undeclared private names are a
+  parse error; foreign/cross-class access is a TypeError.
+- **Logical assignment** `&&=`/`||=`/`??=` for ident, member,
+  computed and private targets, target evaluated once, RHS
+  short-circuited.
+- **Tagged templates**: frozen cooked/raw strings arrays
+  (content-cached, so a site keeps identity across calls;
+  distinct sites with identical content share — documented
+  divergence), invalid escapes yield `undefined` cooked with
+  raw preserved, `String.raw`, member-tag receiver.
+- **Labels** with `break`/`continue label`, nested labels,
+  labeled blocks/switch; duplicate/undefined labels and
+  `continue` to a non-loop are parse errors.
+- **Direct/indirect `eval` + `Function`**: direct eval sees
+  caller locals/upvalues/module imports/`this`/`arguments`
+  and private names (descriptor at the call site, op 118);
+  indirect eval is global-scope; `"use strict"` directives
+  honoured in scripts, functions and eval; parse failures
+  inside eval are catchable SyntaxErrors, never process
+  exits. Bounds: sloppy direct-eval `var`/function
+  declarations leak to the global object instead of the
+  caller's variable environment; `await`/`yield`/`super`/
+  `new.target` in eval are clean SyntaxErrors.
+- **`String.prototype.normalize`**: Unicode 17.0.0 tables
+  (canonical/compatibility decomposition, combining class,
+  composition; Hangul algorithmic). Full code-point sweep
+  in all four forms identical to Node 24.
+- **WeakRef / FinalizationRegistry**: spec-shaped
+  bookkeeping and validation; targets stored strongly (like
+  WeakMap entries), so `deref()` never returns `undefined`
+  from collection and cleanup callbacks never fire.
+- **`Array.fromAsync`**: async-iterator, sync-iterator and
+  array-like sources, awaited mapFn, rejection on invalid
+  input.
+- **TDZ**: `let`/`const`/class bindings throw ReferenceError
+  before initialization (load, store, `++`/`--`, `typeof`,
+  destructuring defaults, switch/catch/for bindings). The
+  message does not name the binding.
+- **Parity rows**: Temporal is `undefined` and decorators
+  are a clean SyntaxError, matching QuickJS, so Pluto stays
+  on tok-js. Sloppy `with` is a clean SyntaxError, so the
+  oracle deopts that script to QuickJS.
+
+Standings after this stage: Pluto probe tok-js **14/16** vs
+QuickJS 14/16 (only Temporal + decorators fail, both
+engines); curated Test262-style subset tok-js **48/48** vs
+QuickJS 46/48 (QuickJS fails weakref + structuredClone).
+Gates: pluto-js feature-on 455 lib + 15 integration
+(4+3+4+1+2+1), 0 failed, 2 ignored; feature-off 418/0/2;
+`tok_production` 1/1; `page_proof` 1/1. Arena scratch
+headroom after the new pools: 528,384 B (host ABI asserts
+>= 512 KiB). Reset/snapshot generators regenerated
+(718 reset assignments; snapshot 134 pools, 705 int + 11
+float scalars; new parse/normalize pools classified SKIP).
+
+### Re-ranked remaining work to flip
+
+1. **Live-set caps**: 32k live objects ceiling for heavy
+   pages; arena funding or context-struct refactor.
+2. **Real worker/SW realms**, permissions.query,
+   `innerText` gap.
+3. **WPT A/B + real-site corpus.**
+4. **Simultaneous in-process multi-realm** (headless only).
+5. Snapshot file is x86-64-Linux/build-hash pinned by
+   design; other targets reinstall (feature already
+   x86-64-Linux only).
+
+Verdict unchanged: not yet — parse gaps and deopt routing
+are done; live-set caps are next. Default stays QuickJS;
+tok-js opt-in only. Push order when Erin says so: tok-js
+first, then Pluto (the whole wiring/reset/pools/snapshot/
+parse/deopt stack).

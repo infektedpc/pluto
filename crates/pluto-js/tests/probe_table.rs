@@ -44,10 +44,10 @@ fn probe_table_tok_vs_quickjs() {
     );
     // QuickJS baseline the programme is measured against.
     assert_eq!((quick_passed, quick.len()), (14, 16));
-    // tok-js realm score (stage D): modules / top-level
-    // await / async rows run in-realm; only temporal /
-    // fromAsync / decorators fail (temporal + decorators
-    // absent in both engines, fromAsync QuickJS-only).
+    // tok-js realm score (parse-gaps stage): modules /
+    // top-level await / async rows run in-realm and
+    // Array.fromAsync landed; only temporal / decorators
+    // fail, absent in both engines.
     let find = |name: &str| tok.iter().find(|i| i.name == name).unwrap();
     for name in [
         "modules",
@@ -66,10 +66,12 @@ fn probe_table_tok_vs_quickjs() {
     ] {
         assert!(find(name).passed, "{name}: {}", find(name).detail);
     }
-    for name in ["temporal", "array-fromAsync", "decorators"] {
+    assert!(find("array-fromAsync").passed,
+            "array-fromAsync: {}", find("array-fromAsync").detail);
+    for name in ["temporal", "decorators"] {
         assert!(!find(name).passed, "{name} unexpectedly passes");
     }
-    assert_eq!(tok_passed, 13);
+    assert_eq!(tok_passed, 14);
 }
 
 /// Curated Test262-style subset (C12): behaviour checks for
@@ -317,11 +319,7 @@ fn test262_style_subset() {
 /// Subset rows tok-js does not pass yet (C12 standings;
 /// update with TOK-JS-EMBEDDING.md when one lands).
 /// Stage L landed typed-array + structuredClone in the
-/// prelude, so those rows pass now.
-const EXPECTED_TOK_SUBSET_FAILURES: &[&str] = &[
-    "logical-assign",
-    "class-private",
-    "tagged-template",
-    "string-normalize",
-    "weakref",
-];
+/// prelude; the parse-gaps stage landed logical assignment,
+/// class private fields, tagged templates, String.normalize
+/// and WeakRef in the engine, so every row passes now.
+const EXPECTED_TOK_SUBSET_FAILURES: &[&str] = &[];

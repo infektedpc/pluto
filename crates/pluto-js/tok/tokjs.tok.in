@@ -114,50 +114,87 @@ fn tokjsInstallDom() -> bool !io {
   if jsLastErrorKind() != 0 { ret false }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE7_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Stage 2-4 (pool caps/GC): ALL parts install eagerly now.
+  // Raised caps (FN 8192 / CODE 229376 / SHAPE 16384) plus
+  // source-slice lexing (prelude source no longer copied into
+  // the byte pool) leave ample headroom: full prelude is
+  // ~2283 fns / ~97k code / ~3869 shapes. The old lazy +
+  // keyword-scan shape (and its dynamic-name divergence) is
+  // gone; tokjs_install_lazy stays as a no-op for ABI compat.
+  // Order matches the old lazy order: 9, 10, 11, then 12
+  // (media) before 8 (WebGL shim).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE9_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE10_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE11_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE12_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE8_JS@")
   ret jsLastErrorKind() == 0
 }
 
-tokjsLazyIdb := 0
-tokjsLazyApi178 := 0
-tokjsLazyStageM := 0
-tokjsLazyWebGl := 0
-// Lazy stage-M parts: 9 = indexed_db.js shim, 10 = api178
-// remainder, 11 = subtle/fonts/worker/SW/navigator.
-// Idempotent; returns the error kind (0 = ok).
+// All prelude parts install eagerly in tokjsInstallDom
+// (stage 2-4); kept as a no-op success for ABI compatibility.
 export fn tokjs_install_lazy(which:i64) -> i64 !io {
   jsInit()
   if !tokjsInstallDom() { ret -1 }
-  if which == 9 {
-    if tokjsLazyIdb != 0 { ret 0 }
-    tokjsLazyIdb = 1
-    tokjsResetAst()
-    jsEval("@DOM_PRELUDE9_JS@")
-  } else if which == 10 {
-    if tokjsLazyApi178 != 0 { ret 0 }
-    tokjsLazyApi178 = 1
-    tokjsResetAst()
-    jsEval("@DOM_PRELUDE10_JS@")
-  } else if which == 11 {
-    if tokjsLazyStageM != 0 { ret 0 }
-    tokjsLazyStageM = 1
-    tokjsResetAst()
-    jsEval("@DOM_PRELUDE11_JS@")
-  } else {
-    if tokjsLazyWebGl != 0 { ret 0 }
-    tokjsLazyWebGl = 1
-    tokjsResetAst()
-    jsEval("@DOM_PRELUDE12_JS@")
-    if jsLastErrorKind() != 0 { ret jsLastErrorKind() }
-    tokjsResetAst()
-    jsEval("@DOM_PRELUDE8_JS@")
-  }
-  ret jsLastErrorKind()
+  ret 0
 }
 
 export fn tokjs_init() -> i64 !io {
   jsInit()
   if !tokjsInstallDom() { ret -1 }
   ret 0
+}
+
+// Realm reset (flip blocker 1): fresh engine realm + fresh
+// prelude in the same process. jsReset rewinds all engine
+// pools/scalars and frees JIT code; wrapper install flags and
+// capture state clear so the DOM prelude (incl. lazy parts on
+// demand) reinstalls exactly as at first init. Host backends
+// and budgets are Rust-side / preserved in the engine.
+export fn tokjs_reset() -> i64 !io {
+  jsReset()
+  tokjsDomInstalled = 0
+  tokjsLastTag = 0
+  tokjsLastNum = 0.0
+  tokjsLastObj = 0
+  tokjsStrLen = 0
+  tokjsErrLen = 0
+  if !tokjsInstallDom() { ret -1 }
+  ret 0
+}
+
+// Startup snapshot (flip blocker 1): save post-init+prelude
+// state to the host blob; restore is memcpy + fixups instead
+// of prelude reinstall. Rust validates the blob (magic /
+// version / build hash / checksum) before calling restore
+// and falls back to tokjs_reset on any mismatch, so a -1
+// here (short read) also means full reinstall.
+export fn tokjs_snapshot_save() -> i64 !io {
+  jsInit()
+  if !tokjsInstallDom() { ret -1 }
+  ret jsSnapshotSave()
+}
+
+export fn tokjs_snapshot_restore() -> i64 !io {
+  n := jsSnapshotRestore()
+  if n < 0 { ret -1 }
+  tokjsDomInstalled = 1
+  tokjsLastTag = 0
+  tokjsLastNum = 0.0
+  tokjsLastObj = 0
+  tokjsStrLen = 0
+  tokjsErrLen = 0
+  ret n
 }
 
 export fn tokjs_eval(src:[]u8) -> i64 !io {
@@ -314,4 +351,88 @@ export fn tokjs_module_poll(entry:[]u8) -> i64 !io {
 export fn tokjs_module_missing(buf:[]u8) -> i64 !io {
   jsInit()
   ret jsModuleMissingSpecifier(buf)
+}
+
+// ---- host callback ABI (stage 2-4 A) ----
+// Timers/rAF/events/fetch/etc. dispatch by GC-rooted handle
+// instead of eval snippets: an eval per callback burned
+// +1 fn/+10 code/+38 bp/+2 consts from bump-only pools, so
+// 60 fps rAF exhausted CAP_FN in ~30-43 s. Handles resolve
+// once per realm (tokjs_resolve) and are invalid after
+// tokjs_reset (Rust clears its cache). Args cross typed, max
+// 5 (storage event): kind 0 number, 1 interned string
+// (repeated short strings only: event type/target), 2 bool,
+// 3 null, 4 undefined, 5 JSON slice parsed in place (payload
+// never copied into the byte pool). An optional sweep handle
+// (__plutoCeSweep) runs first in the same task; if it throws
+// the task is skipped and the error reported, matching the
+// old "__plutoCeSweep(); __plutoTask(...)" snippet. Completion
+// capture is tokjsCapture, status codes as tokjs_eval.
+fn tokjsPushArg(kind:i64, num:f64, str:[]u8) !io {
+  if kind == 0 { jsHostPushNum(num) }
+  else if kind == 1 { jsHostPushStr(str) }
+  else if kind == 2 {
+    b := 0
+    if num != 0.0 { b = 1 }
+    jsHostPushBool(b)
+  }
+  else if kind == 3 { jsHostPushNull() }
+  else if kind == 5 { jsHostPushJson(str) }
+  else { jsHostPushUndef() }
+}
+
+export fn tokjs_resolve(name:[]u8) -> i64 !io {
+  jsInit()
+  if !tokjsInstallDom() { ret -1 }
+  ret jsHostResolve(name)
+}
+
+// Staged because Tok's export ABI allows 6 argument
+// registers: begin (prepare + optional sweep + push callee),
+// one arg per call, invoke (call + drain + capture).
+tokjsCallBase := 0
+tokjsCallThrew := 0
+
+export fn tokjs_call_begin(sweep:i64, handle:i64) -> i64 !io {
+  jsInit()
+  if !tokjsInstallDom() { ret 1 }
+  tokjsResetAst()
+  tokjsCallThrew = 0
+  if !jsHostPrepare() {
+    tokjsCallThrew = 1
+    tokjsCapture()
+    ret jsLastErrorKind()
+  }
+  if sweep >= 0 {
+    base := jsHostPushCallee(sweep)
+    if !jsHostInvoke(base, 0, 0) { tokjsCallThrew = 1 }
+  }
+  if tokjsCallThrew == 0 {
+    tokjsCallBase = jsHostPushCallee(handle)
+  }
+  ret 0
+}
+
+export fn tokjs_call_arg(kind:i64, num:f64, str:[]u8) !io {
+  if tokjsCallThrew != 0 { ret }
+  tokjsPushArg(kind, num, str)
+}
+
+export fn tokjs_call_invoke(argc:i64, stringify:i64) -> i64 !io {
+  threw := tokjsCallThrew != 0
+  if !threw {
+    threw = !jsHostInvoke(tokjsCallBase, argc, stringify)
+  }
+  jsHostFinish(threw)
+  tokjsCapture()
+  ret jsLastErrorKind()
+}
+
+// Pool high-water stats for proof tests (jsPoolStat codes:
+// 0 fn, 1 code, 2 bp high-water, 3 bp live, 4 consts,
+// 5 shapes, 6 strings, 7 arena_mark, 8 gc count, 9 objects,
+// 10 values, 11 host roots).
+export fn tokjs_pool_stat(which:i64) -> i64 !io {
+  jsInit()
+  ret jsPoolStat(which)
 }

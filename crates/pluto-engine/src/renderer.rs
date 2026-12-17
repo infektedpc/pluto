@@ -64,26 +64,25 @@ use crate::page::{self, Document};
 use futures_channel::mpsc;
 use futures_util::SinkExt;
 use pluto_html::NodeId;
-use slotmap::Key as _;
+use pluto_ipc::transport::{Transport, recv_browser_message};
 use pluto_ipc::{
     BrowserToRenderer, CommandReceiver, CredentialsMode, CursorKind, DeltaMode, Destination,
     InputEvent, Origin, PointerKind, Priority, RendererToBrowser, RequestMode, ResourceRequest,
     WheelPhase, origin_of,
 };
-use pluto_ipc::transport::{recv_browser_message, Transport};
 use pluto_js::DomHost;
-use pluto_js::TabJs;
 use pluto_js::bindings::events::TypedEventKind;
+use pluto_js::{TabEngine, TabEngineKind};
 use pluto_layout::animation::AnimatedValue;
 use pluto_layout::{
-    ElementState, ImageMap, LayoutTree, OverscrollBehavior, RelayoutKind, RelayoutOutcome,
-    Theme, VideoInfo,
+    ElementState, ImageMap, LayoutTree, OverscrollBehavior, RelayoutKind, RelayoutOutcome, Theme,
+    VideoInfo,
 };
 use pluto_net::{ResourceLoader, SharedLoader};
 use pluto_paint::{
-    CompositedUpdate, DisplayList, Resource, ResourceId, ResourceTable, perf,
-    svg::SvgRasterCache,
+    CompositedUpdate, DisplayList, Resource, ResourceId, ResourceTable, perf, svg::SvgRasterCache,
 };
+use slotmap::Key as _;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -97,6 +96,44 @@ use tokio_util::sync::CancellationToken;
 /// with an explicit path so `main.rs` needs no new `mod` line.
 #[path = "observers.rs"]
 pub(crate) mod observers;
+
+/// Resolve JS engine selection for a tab: explicit config
+/// wins, otherwise `PLUTO_JS_ENGINE=tok-js` opts in, anything
+/// else is QuickJS (the default never changes by accident).
+/// Renderer children inherit the shell's env, so the same
+/// resolution runs in-process, in the child, and headless.
+pub fn resolve_js_engine(configured: TabEngineKind) -> TabEngineKind {
+    let kind = if configured == TabEngineKind::TokJs {
+        TabEngineKind::TokJs
+    } else {
+        match std::env::var("PLUTO_JS_ENGINE").ok().as_deref() {
+            Some("tok-js") | Some("tokjs") | Some("tok") => TabEngineKind::TokJs,
+            _ => TabEngineKind::QuickJs,
+        }
+    };
+    if kind == TabEngineKind::TokJs && std::env::var_os("PLUTO_TOK_SNAPSHOT_FILE").is_none() {
+        // Cross-process startup snapshot in the profile dir:
+        // per-tab renderer processes restore instead of each
+        // paying prelude install. Build-hash validated in
+        // pluto-js; stale files fall back + re-save.
+        if let Some(dir) = crate::security::profile_dir() {
+            // SAFETY: set once during engine resolution, before
+            // tab workers spawn; renderer children inherit it.
+            unsafe {
+                std::env::set_var("PLUTO_TOK_SNAPSHOT_FILE", dir.join("tok-snapshot.bin"));
+            }
+        }
+    }
+    kind
+}
+
+/// Convert the embed surface's engine kind.
+pub fn engine_kind(kind: pluto_embed::JsEngineKind) -> TabEngineKind {
+    match kind {
+        pluto_embed::JsEngineKind::QuickJs => TabEngineKind::QuickJs,
+        pluto_embed::JsEngineKind::TokJs => TabEngineKind::TokJs,
+    }
+}
 
 /// Run one tab's worker until the host drops the event
 /// channel (record 162: this was the shell's iced
@@ -120,8 +157,28 @@ pub async fn run_tab(tab_id: u64, output: mpsc::Sender<crate::EngineMessage>) {
 /// widget mode. Fixed for the tab's life.
 pub async fn run_tab_with_scripting(
     tab_id: u64,
+    output: mpsc::Sender<crate::EngineMessage>,
+    scripting: bool,
+) {
+    run_tab_with_engine(
+        tab_id,
+        output,
+        scripting,
+        resolve_js_engine(TabEngineKind::QuickJs),
+    )
+    .await
+}
+
+/// Like [`run_tab_with_scripting`], with explicit JS engine
+/// selection (tok-js opt-in; QuickJS default, logged
+/// fallback). The renderer child resolves the same selection
+/// from its inherited `PLUTO_JS_ENGINE`; the in-process
+/// fallback uses `js_engine` directly.
+pub async fn run_tab_with_engine(
+    tab_id: u64,
     mut output: mpsc::Sender<crate::EngineMessage>,
     scripting: bool,
+    js_engine: TabEngineKind,
 ) {
     let (cmd_tx, cmd_rx) = pluto_ipc::command_channel();
     let _ = output
@@ -138,6 +195,7 @@ pub async fn run_tab_with_scripting(
                 watchdog_timeout(),
                 &[],
                 scripting,
+                js_engine,
             )
             .await
         }
@@ -166,7 +224,7 @@ pub async fn run_tab_with_scripting(
                         RendererToBrowser::RendererMode { in_process: true },
                     ))
                     .await;
-                run_worker_with_scripting(tab_id, cmd_rx, output, scripting).await;
+                run_worker_with_engine(tab_id, cmd_rx, output, scripting, js_engine).await;
             } else {
                 run_renderer_bridge(
                     tab_id,
@@ -177,6 +235,7 @@ pub async fn run_tab_with_scripting(
                     watchdog_timeout(),
                     &[],
                     scripting,
+                    js_engine,
                 )
                 .await;
             }
@@ -227,6 +286,7 @@ async fn run_renderer_bridge(
     watchdog: Option<Duration>,
     child_env: &[(&str, &str)],
     scripting: bool,
+    js_engine: TabEngineKind,
 ) {
     // Stage 13 Rec 12b: the watchdog — the last instant any
     // event (heartbeat or otherwise) arrived from the renderer.
@@ -236,48 +296,47 @@ async fn run_renderer_bridge(
     // Consume the immediate first tick: the first real check is
     // one second in.
     watchdog_tick.tick().await;
-    let mut renderer =
-        match crate::renderer_process::RendererProcess::spawn_with_options(
-            exe, child_env, tab_id, scripting,
-        )
-        .await
-        {
-            Ok(renderer) => Some(renderer),
-            Err(e) => {
-                eprintln!("[pluto] renderer process spawn failed ({e})");
-                if allow_inprocess_fallback {
-                    eprintln!(
-                        "[pluto] PLUTO_ALLOW_INPROCESS_FALLBACK=1 — falling back to the in-process renderer"
-                    );
-                    // Record 125 (M10 Rec 3): tell the shell the
-                    // tab is running in-process (unsandboxed)
-                    // before handing the worker the channel (see
-                    // the no-executable site above).
-                    let _ = output
-                        .send(crate::EngineMessage::RendererEvent(
-                            tab_id,
-                            RendererToBrowser::RendererMode { in_process: true },
-                        ))
-                        .await;
-                    run_worker_with_scripting(tab_id, commands, output, scripting).await;
-                    return;
-                }
-                // Fail closed (Stage 13 Rec 12d): report the crash
-                // and stay alive with no renderer — the loop below
-                // respawns on the next `CommitNavigation`.
+    let mut renderer = match crate::renderer_process::RendererProcess::spawn_with_options(
+        exe, child_env, tab_id, scripting,
+    )
+    .await
+    {
+        Ok(renderer) => Some(renderer),
+        Err(e) => {
+            eprintln!("[pluto] renderer process spawn failed ({e})");
+            if allow_inprocess_fallback {
+                eprintln!(
+                    "[pluto] PLUTO_ALLOW_INPROCESS_FALLBACK=1 — falling back to the in-process renderer"
+                );
+                // Record 125 (M10 Rec 3): tell the shell the
+                // tab is running in-process (unsandboxed)
+                // before handing the worker the channel (see
+                // the no-executable site above).
                 let _ = output
                     .send(crate::EngineMessage::RendererEvent(
                         tab_id,
-                        RendererToBrowser::RendererCrashed {
-                            reason: format!(
-                                "renderer spawn failed: {e} (in-process fallback disabled)"
-                            ),
-                        },
+                        RendererToBrowser::RendererMode { in_process: true },
                     ))
                     .await;
-                None
+                run_worker_with_engine(tab_id, commands, output, scripting, js_engine).await;
+                return;
             }
-        };
+            // Fail closed (Stage 13 Rec 12d): report the crash
+            // and stay alive with no renderer — the loop below
+            // respawns on the next `CommitNavigation`.
+            let _ = output
+                .send(crate::EngineMessage::RendererEvent(
+                    tab_id,
+                    RendererToBrowser::RendererCrashed {
+                        reason: format!(
+                            "renderer spawn failed: {e} (in-process fallback disabled)"
+                        ),
+                    },
+                ))
+                .await;
+            None
+        }
+    };
     // Whether the shell has asked for shutdown: a clean EOF after
     // `Shutdown` is an orderly exit, not a crash.
     let mut shutting_down = false;
@@ -725,9 +784,7 @@ pub enum LayoutJob {
     },
     /// The tree's scroll containers, excluding root/body (whose
     /// overflow propagates to the viewport instead).
-    ScrollContainers {
-        reply: oneshot::Sender<Vec<NodeId>>,
-    },
+    ScrollContainers { reply: oneshot::Sender<Vec<NodeId>> },
     /// Maximum scroll offset of one scroll container (Stage 10 Rec
     /// 2 — see [`LayoutTree::scrollable_size`]); `None` when the
     /// actor holds no tree / the node has no box.
@@ -738,9 +795,7 @@ pub enum LayoutJob {
     /// Maximum viewport (page) scroll offset, per axis: the tree's
     /// `content - viewport`, clamped at zero (Stage 10 Rec 2).
     /// `(0, 0)` when the actor holds no tree.
-    PageMaxScroll {
-        reply: oneshot::Sender<(f32, f32)>,
-    },
+    PageMaxScroll { reply: oneshot::Sender<(f32, f32)> },
     /// Geometry of one node from the actor's retained tree, with NO
     /// flush (the caller already knows the layout is clean).
     /// `None` when the actor holds no tree / node.
@@ -1010,12 +1065,7 @@ pub struct ScrollChainEntry {
 /// worker scrolls with a `ScrollViewport` message instead. Each
 /// entry carries the container's `overscroll-behavior` per axis,
 /// read from the retained tree's computed styles.
-fn scroll_chain_for(
-    tree: &LayoutTree,
-    doc: &Document,
-    x: f32,
-    y: f32,
-) -> Vec<ScrollChainEntry> {
+fn scroll_chain_for(tree: &LayoutTree, doc: &Document, x: f32, y: f32) -> Vec<ScrollChainEntry> {
     let dom = doc.dom();
     let mut chain: Vec<(usize, f32, ScrollChainEntry)> = tree
         .scroll_containers()
@@ -1064,20 +1114,22 @@ fn scroll_chain_for(
         .collect();
     // Deepest first; a smaller rect wins a depth tie (the more
     // nested container is usually the smaller one).
-    chain.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)));
+    chain.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
     chain.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
 /// Geometry of one node from a laid-out tree, in page coordinates.
 fn geometry_of(tree: &LayoutTree, id: NodeId) -> Option<pluto_js::Geometry> {
-    tree.geometry_for_dom(id).map(|(x, y, width, height)| {
-        pluto_js::Geometry {
+    tree.geometry_for_dom(id)
+        .map(|(x, y, width, height)| pluto_js::Geometry {
             x: x as f64,
             y: y as f64,
             width: width as f64,
             height: height as f64,
-        }
-    })
+        })
 }
 
 /// Full CSSOM layout metrics of one node from a laid-out tree
@@ -1134,9 +1186,7 @@ fn devtools_matched_to_ipc(
                 pluto_layout::MatchedOrigin::User => pluto_ipc::DevToolsRuleOrigin::User,
                 pluto_layout::MatchedOrigin::Author => pluto_ipc::DevToolsRuleOrigin::Author,
                 pluto_layout::MatchedOrigin::Inline => pluto_ipc::DevToolsRuleOrigin::Inline,
-                pluto_layout::MatchedOrigin::DevTools => {
-                    pluto_ipc::DevToolsRuleOrigin::DevTools
-                }
+                pluto_layout::MatchedOrigin::DevTools => pluto_ipc::DevToolsRuleOrigin::DevTools,
             },
             source_order: r.source_order,
             declarations: r
@@ -1397,11 +1447,10 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 // Record 141 (M10 Rec 7): a zoom change is the
                 // same — the CSS viewport moved, so the retained
                 // tree's boxes are all stale.
-                let zoom_changed = tree
-                    .as_ref()
-                    .is_some_and(|t| t.zoom != zoom);
+                let zoom_changed = tree.as_ref().is_some_and(|t| t.zoom != zoom);
                 let force_full = theme_changed || fonts_landed || zoom_changed;
-                if incremental && !force_full
+                if incremental
+                    && !force_full
                     && let Some(retained) = tree.as_mut()
                 {
                     // M6 Phase 3 (Rec 11): the tab thread's
@@ -1421,18 +1470,13 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                         if images_dirty { Some(&images) } else { None },
                     ) {
                         Ok(o) => {
-                            eprintln!(
-                                "[pluto] incremental layout: {:?} ({})",
-                                o.kind, o.reason
-                            );
+                            eprintln!("[pluto] incremental layout: {:?} ({})", o.kind, o.reason);
                             kind = o.kind;
                             built_fresh = false;
                             outcome = Some(o);
                         }
                         Err(e) => {
-                            eprintln!(
-                                "[pluto] incremental layout failed ({e}), full rebuild"
-                            );
+                            eprintln!("[pluto] incremental layout failed ({e}), full rebuild");
                             kind = RelayoutKind::FullLayout;
                         }
                     }
@@ -1541,15 +1585,14 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 let (display, blobs) = match tree.as_ref() {
                     Some(tree) => match document.as_ref() {
                         Some(doc) => {
-                            let (list, blobs) =
-                                DisplayList::build_with_svg_and_canvas(
-                                    tree,
-                                    doc.dom(),
-                                    &mut svg_cache,
-                                    &svg_images,
-                                    &canvas_live,
-                                    &canvas_new,
-                                );
+                            let (list, blobs) = DisplayList::build_with_svg_and_canvas(
+                                tree,
+                                doc.dom(),
+                                &mut svg_cache,
+                                &svg_images,
+                                &canvas_live,
+                                &canvas_new,
+                            );
                             (Arc::new(list), blobs)
                         }
                         None => (Arc::new(DisplayList::build(tree)), Vec::new()),
@@ -1557,7 +1600,10 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     None => (Arc::new(DisplayList::new()), Vec::new()),
                 };
                 let (items, glyphs) = display_list_counts(&display);
-                eprintln!("[pluto-worker] actor display list built items={items} glyphs={glyphs} blobs={}", blobs.len());
+                eprintln!(
+                    "[pluto-worker] actor display list built items={items} glyphs={glyphs} blobs={}",
+                    blobs.len()
+                );
                 let _ = reply.send((display, blobs));
             }
             LayoutJob::ResizeSizes { ids, reply } => {
@@ -1621,14 +1667,14 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     .as_ref()
                     .and_then(|tree| tree.hit_test(x, y))
                     .and_then(|id| {
-                        document.as_ref().and_then(|doc| page::find_link_href(doc, id))
+                        document
+                            .as_ref()
+                            .and_then(|doc| page::find_link_href(doc, id))
                     });
                 let _ = reply.send(target);
             }
             LayoutJob::HitGlyph { x, y, reply } => {
-                let on_glyph = tree
-                    .as_ref()
-                    .is_some_and(|tree| tree.glyph_at(x, y));
+                let on_glyph = tree.as_ref().is_some_and(|tree| tree.glyph_at(x, y));
                 let _ = reply.send(on_glyph);
             }
             LayoutJob::CaretX { id, chars, reply } => {
@@ -1696,14 +1742,15 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 focus,
                 reply,
             } => {
-                let boundaries =
-                    tree.as_ref().and_then(|tree| tree.selection_boundaries(anchor, focus));
+                let boundaries = tree
+                    .as_ref()
+                    .and_then(|tree| tree.selection_boundaries(anchor, focus));
                 let _ = reply.send(boundaries);
             }
             LayoutJob::BoxMetrics { id, reply } => {
-                let metrics = tree.as_ref().and_then(|tree| {
-                    metrics_of(tree, document.as_ref().map(|d| d.dom()), id)
-                });
+                let metrics = tree
+                    .as_ref()
+                    .and_then(|tree| metrics_of(tree, document.as_ref().map(|d| d.dom()), id));
                 let _ = reply.send(metrics);
             }
             LayoutJob::NodeRect { id, reply } => {
@@ -1732,10 +1779,7 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 // A flush keeps the retained tree's theme (a
                 // theme change arrives through the layout job,
                 // not through a flush).
-                let theme = old_tree
-                    .as_ref()
-                    .map(|t| t.theme)
-                    .unwrap_or(Theme::Light);
+                let theme = old_tree.as_ref().map(|t| t.theme).unwrap_or(Theme::Light);
                 // Record 141 (M10 Rec 7): and its zoom factor,
                 // for the same reason — the flush rebuilds at
                 // the same CSS viewport.
@@ -1745,7 +1789,8 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 let old_highlight = old_tree.as_ref().and_then(|t| t.highlight);
                 let old_selection = old_tree.as_ref().and_then(|t| t.text_selection);
                 let old_find_query = old_tree.as_ref().and_then(|t| t.find_query.clone());
-                let mut new_tree = build_full_tree(doc, viewport, &state, old_tree, &images, theme, zoom);
+                let mut new_tree =
+                    build_full_tree(doc, viewport, &state, old_tree, &images, theme, zoom);
                 new_tree.highlight = old_highlight;
                 new_tree.text_selection = old_selection;
                 // M10 Rec 6: same-document flush re-runs the
@@ -1775,17 +1820,15 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     .as_ref()
                     .map(|t| t.images.clone())
                     .unwrap_or_default();
-                let theme = old_tree
-                    .as_ref()
-                    .map(|t| t.theme)
-                    .unwrap_or(Theme::Light);
+                let theme = old_tree.as_ref().map(|t| t.theme).unwrap_or(Theme::Light);
                 // Record 141 (M10 Rec 7): and its zoom factor,
                 // like `FlushGeometry` above.
                 let zoom = old_tree.as_ref().map(|t| t.zoom).unwrap_or(1.0);
                 let old_highlight = old_tree.as_ref().and_then(|t| t.highlight);
                 let old_selection = old_tree.as_ref().and_then(|t| t.text_selection);
                 let old_find_query = old_tree.as_ref().and_then(|t| t.find_query.clone());
-                let mut new_tree = build_full_tree(doc, viewport, &state, old_tree, &images, theme, zoom);
+                let mut new_tree =
+                    build_full_tree(doc, viewport, &state, old_tree, &images, theme, zoom);
                 new_tree.highlight = old_highlight;
                 new_tree.text_selection = old_selection;
                 // M10 Rec 6: same-document flush re-runs the
@@ -1827,50 +1870,31 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 let outcome = match tree.as_mut() {
                     Some(retained) => {
                         retained.animation_overrides = animation_overrides;
-                        if let Some(o) = retained.flush_styles(
-                            &dom,
-                            sheet,
-                            viewport.0,
-                            viewport.1,
-                            &state,
-                            target,
-                        ) {
+                        if let Some(o) = retained
+                            .flush_styles(&dom, sheet, viewport.0, viewport.1, &state, target)
+                        {
                             o
                         } else {
                             match retained.relayout_incremental(
-                                &dom,
-                                sheet,
-                                viewport.0,
-                                viewport.1,
-                                &state,
-                                None,
+                                &dom, sheet, viewport.0, viewport.1, &state, None,
                             ) {
                                 Ok(o) => o,
                                 Err(e) => {
                                     eprintln!(
                                         "[pluto] style flush incremental failed ({e}), full rebuild"
                                     );
-                                    let doc = Document::from_parts(
-                                        dom.clone(),
-                                        (*sheet).clone(),
-                                        "",
-                                    );
+                                    let doc =
+                                        Document::from_parts(dom.clone(), (*sheet).clone(), "");
                                     let old_tree = tree.take();
                                     let images = old_tree
                                         .as_ref()
                                         .map(|t| t.images.clone())
                                         .unwrap_or_default();
-                                    let theme = old_tree
-                                        .as_ref()
-                                        .map(|t| t.theme)
-                                        .unwrap_or(Theme::Light);
-                                    let zoom = old_tree
-                                        .as_ref()
-                                        .map(|t| t.zoom)
-                                        .unwrap_or(1.0);
+                                    let theme =
+                                        old_tree.as_ref().map(|t| t.theme).unwrap_or(Theme::Light);
+                                    let zoom = old_tree.as_ref().map(|t| t.zoom).unwrap_or(1.0);
                                     tree = Some(build_full_tree(
-                                        &doc, viewport, &state, old_tree,
-                                        &images, theme, zoom,
+                                        &doc, viewport, &state, old_tree, &images, theme, zoom,
                                     ));
                                     RelayoutOutcome {
                                         kind: RelayoutKind::FullLayout,
@@ -1885,8 +1909,7 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                         }
                     }
                     None => {
-                        let doc =
-                            Document::from_parts(dom.clone(), (*sheet).clone(), "");
+                        let doc = Document::from_parts(dom.clone(), (*sheet).clone(), "");
                         tree = Some(build_full_tree(
                             &doc,
                             viewport,
@@ -1973,9 +1996,7 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     if style.is_none() && !has_box {
                         return None;
                     }
-                    let computed = style
-                        .map(|s| s.computed.to_pairs())
-                        .unwrap_or_default();
+                    let computed = style.map(|s| s.computed.to_pairs()).unwrap_or_default();
                     let (margin, padding) = match style {
                         Some(s) => (
                             s.computed.margin.map(|m| m.to_css()),
@@ -1989,9 +2010,7 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                     // Stage 19 (M9 stage 4): the retained matched
                     // rules ride along — a node with a style entry
                     // has them; a box-only node has none.
-                    let matched = style
-                        .map(|s| s.matched.clone())
-                        .unwrap_or_default();
+                    let matched = style.map(|s| s.matched.clone()).unwrap_or_default();
                     Some(InspectNodeData {
                         computed,
                         geometry: geometry_of(tree, id),
@@ -2485,10 +2504,7 @@ pub enum LoadOutcome {
     /// `large_enum_variant` reason as `Loaded`. No `final_url`:
     /// the tab already shows the navigating URL, and the partial
     /// must not move it.
-    Partial {
-        epoch: u64,
-        document: Box<Document>,
-    },
+    Partial { epoch: u64, document: Box<Document> },
     /// Record 138 (M10 Rec 4): the navigation's response said
     /// "save" — the prompt + whole body, for the shell's
     /// download manager. The body is a plain `Vec<u8>` (already
@@ -2533,6 +2549,9 @@ struct TabState {
     /// realm, no media sessions, no service-worker client —
     /// and loads parse with scripting off.
     scripting: bool,
+    /// JS engine selected for this tab, fixed at spawn
+    /// (QuickJS default; tok-js explicit opt-in).
+    js_engine: TabEngineKind,
     layout_tx: std::sync::mpsc::Sender<LayoutJob>,
     loader: ResourceLoader,
     /// Where this tab's fetches go (Stage 13 Rec 11): direct
@@ -2727,8 +2746,10 @@ struct TabState {
     /// id, receiver). Polled non-blockingly every tick — the
     /// `Geometry` job replies over a std channel, which cannot
     /// join the `select!`.
-    animation_geometry_pending:
-        Vec<(ResourceId, std::sync::mpsc::Receiver<Option<pluto_js::Geometry>>)>,
+    animation_geometry_pending: Vec<(
+        ResourceId,
+        std::sync::mpsc::Receiver<Option<pluto_js::Geometry>>,
+    )>,
     /// Tick of the last animation-visibility check (every ~30
     /// ticks, ~0.5 s).
     last_animation_check_tick: u64,
@@ -2750,7 +2771,7 @@ struct TabState {
     fetch_handle: tokio::runtime::Handle,
     /// The JS host for this tab (created on the first navigation,
     /// fresh realm per navigation via `TabJs::navigate`).
-    tab_js: Option<TabJs>,
+    tab_js: Option<TabEngine>,
     /// The production `DomHost`, shared with the `TabJs` (see
     /// `js_host::SharedHost`); the tab thread updates its parser /
     /// sheet / viewport between navigations.
@@ -3007,8 +3028,15 @@ struct TabState {
 /// URL it was fetched for (the dedup key) plus the bytes, or the
 /// failure — a failed face is never fatal, the fallback font stays.
 enum FontOutcome {
-    Loaded { url: String, epoch: u64, bytes: Vec<u8> },
-    Failed { url: String, epoch: u64 },
+    Loaded {
+        url: String,
+        epoch: u64,
+        bytes: Vec<u8>,
+    },
+    Failed {
+        url: String,
+        epoch: u64,
+    },
 }
 
 /// One late-stylesheet outcome (site-compat round; Record 154
@@ -3092,6 +3120,7 @@ impl TabState {
         broker: Option<Arc<crate::broker::BrokerHandle>>,
         events: tokio::sync::mpsc::Sender<RendererToBrowser>,
         scripting: bool,
+        js_engine: TabEngineKind,
     ) -> Self {
         let errors = Rc::new(std::sync::Mutex::new(Vec::new()));
         let render_requested = Rc::new(Cell::new(false));
@@ -3112,10 +3141,8 @@ impl TabState {
         let (media_outcome_tx, media_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
         let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let (font_outcome_tx, font_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (stylesheet_outcome_tx, stylesheet_outcome_rx) =
-            tokio::sync::mpsc::unbounded_channel();
-        let (script_outcome_tx, script_outcome_rx) =
-            tokio::sync::mpsc::unbounded_channel();
+        let (stylesheet_outcome_tx, stylesheet_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (script_outcome_tx, script_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
         // Stage 9 Rec 5: the tab's loader starts with the
         // persisted HSTS store + HTTPS-only preference/exceptions
         // from the browser profile (defaults when none exists).
@@ -3135,9 +3162,7 @@ impl TabState {
         if broker.is_none() {
             // Stage 13 Rec 10c: `document.cookie` reads/writes
             // the shared jar through the host.
-            host.lock()
-                .unwrap()
-                .set_cookie_jar(loader.cookie_jar());
+            host.lock().unwrap().set_cookie_jar(loader.cookie_jar());
             crate::security::load_into(&loader);
             // Stage 13 Rec 9: restore the persisted cookie jar
             // into the shared loader (session cookies were
@@ -3161,6 +3186,7 @@ impl TabState {
         Self {
             tab_id,
             scripting,
+            js_engine,
             layout_tx,
             loader,
             fetch_source,
@@ -3289,9 +3315,18 @@ impl TabState {
     }
 
     /// The live `TabJs`, creating it on the first navigation.
-    fn tab_js(&mut self) -> &mut TabJs {
+    fn tab_js(&mut self) -> &mut TabEngine {
         if self.tab_js.is_none() {
-            let mut js = crate::js_host::new_tab_js().expect("tab JS realm creates");
+            let started = std::time::Instant::now();
+            let (mut js, actual) =
+                crate::js_host::new_tab_js(self.js_engine).expect("tab JS realm creates");
+            eprintln!(
+                "[pluto] tab {} JS engine: {} (selected {}, created in {:?})",
+                self.tab_id,
+                actual.name(),
+                self.js_engine.name(),
+                started.elapsed()
+            );
             // Compat round 1: the fresh realm's viewport must be
             // the worker's CURRENT viewport, not the 1024×768
             // default — the window is usually a real size by the
@@ -3302,7 +3337,7 @@ impl TabState {
             // Record 155: devicePixelRatio is the zoom factor
             // (no HiDPI scale plumbing yet).
             js.set_device_pixel_ratio(self.zoom);
-            js.set_dom_host(Box::new(crate::js_host::SharedHost(Rc::clone(&self.host))));
+            js.set_dom_host_send(Box::new(crate::js_host::SharedHost(Rc::clone(&self.host))));
             let backend = std::sync::Arc::new(crate::js_host::PlutoFetchBackend::new(
                 self.fetch_source.clone(),
                 self.fetch_handle.clone(),
@@ -3310,23 +3345,21 @@ impl TabState {
                 self.tab_id,
             ));
             js.set_fetch_backend(
-                std::sync::Arc::clone(&backend) as std::sync::Arc<dyn pluto_js::FetchBackend>,
+                std::sync::Arc::clone(&backend) as std::sync::Arc<dyn pluto_js::FetchBackend>
             );
             // Record 166: service workers. The bypass backend
             // carries registration/update/cache-add/worker
             // fetches past fetch-event interception; the
             // manager gets the profile backend + this tab as a
             // client.
-            let bypass = std::sync::Arc::new(
-                crate::js_host::PlutoFetchBackend::new_bypass_sw(
-                    self.fetch_source.clone(),
-                    self.fetch_handle.clone(),
-                    "",
-                    self.tab_id,
-                ),
-            );
+            let bypass = std::sync::Arc::new(crate::js_host::PlutoFetchBackend::new_bypass_sw(
+                self.fetch_source.clone(),
+                self.fetch_handle.clone(),
+                "",
+                self.tab_id,
+            ));
             js.set_sw_bypass_backend(
-                std::sync::Arc::clone(&bypass) as std::sync::Arc<dyn pluto_js::FetchBackend>,
+                std::sync::Arc::clone(&bypass) as std::sync::Arc<dyn pluto_js::FetchBackend>
             );
             js.set_sw_client(self.tab_id);
             {
@@ -3335,28 +3368,27 @@ impl TabState {
                 manager.set_backend(std::sync::Arc::new(
                     crate::service_worker::ProfileSwBackend::new(),
                 ));
-                manager.set_fetch_backend(
-                    std::sync::Arc::clone(&bypass)
-                        as std::sync::Arc<dyn pluto_js::FetchBackend>,
-                );
+                manager
+                    .set_fetch_backend(std::sync::Arc::clone(&bypass)
+                        as std::sync::Arc<dyn pluto_js::FetchBackend>);
             }
             // Record 169: IndexedDB profile backend, shared
             // by page/worker/service-worker realms through
             // the process-global slot.
-            pluto_js::bindings::indexed_db::set_global_backend(
-                std::sync::Arc::new(crate::indexed_db::ProfileIdbBackend::new()),
-            );
+            pluto_js::bindings::indexed_db::set_global_backend(std::sync::Arc::new(
+                crate::indexed_db::ProfileIdbBackend::new(),
+            ));
             self.sw_bypass_backend = Some(bypass);
             // Stage 16 Phase 3 (Rec 11): the `WebSocket` backend —
             // the realm's sockets open through the shell, never
             // from this process.
-            js.set_websocket_backend(
-                std::sync::Arc::new(crate::js_host::PlutoWebSocketBackend::new(
+            js.set_websocket_backend(std::sync::Arc::new(
+                crate::js_host::PlutoWebSocketBackend::new(
                     self.events.clone(),
                     self.fetch_handle.clone(),
-                ))
-                    as std::sync::Arc<dyn pluto_js::bindings::websocket::WebSocketBackend>,
-            );
+                ),
+            )
+                as std::sync::Arc<dyn pluto_js::bindings::websocket::WebSocketBackend>);
             // Stage 9 Rec 4/11: attach the profile-backed
             // storage + permissions backends (created once per
             // tab; `TabJs::navigate` re-attaches them to the
@@ -3365,14 +3397,10 @@ impl TabState {
             // Tag this tab's mutations for the cross-tab `storage`
             // event fan-out (Stage 13 Rec 10d).
             backends.storage.set_tab_id(self.tab_id);
-            js.set_storage_backend(
-                std::sync::Arc::clone(&backends.storage)
-                    as std::sync::Arc<dyn pluto_js::bindings::storage::StorageBackend>,
-            );
-            js.set_permissions_backend(
-                std::sync::Arc::clone(&backends.permissions)
-                    as std::sync::Arc<dyn pluto_js::bindings::permissions::PermissionsBackend>,
-            );
+            js.set_storage_backend(std::sync::Arc::clone(&backends.storage)
+                as std::sync::Arc<dyn pluto_js::bindings::storage::StorageBackend>);
+            js.set_permissions_backend(std::sync::Arc::clone(&backends.permissions)
+                as std::sync::Arc<dyn pluto_js::bindings::permissions::PermissionsBackend>);
             self.tab_backends = Some(backends);
             self.fetch_backend = Some(backend);
             self.tab_js = Some(js);
@@ -3398,6 +3426,7 @@ fn tab_thread_main(
     shared: SharedLoader,
     broker: bool,
     scripting: bool,
+    js_engine: TabEngineKind,
 ) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3406,7 +3435,7 @@ fn tab_thread_main(
     runtime.block_on(async {
         tokio::task::LocalSet::new()
             .run_until(tab_main(
-                commands, events, layout_tx, tab_id, shared, broker, scripting,
+                commands, events, layout_tx, tab_id, shared, broker, scripting, js_engine,
             ))
             .await;
     });
@@ -3425,6 +3454,7 @@ async fn tab_main(
     shared: SharedLoader,
     broker: bool,
     scripting: bool,
+    js_engine: TabEngineKind,
 ) {
     // Stage 13 Rec 11: the out-of-process child fetches through
     // the browser-side broker (no sockets in this process); the
@@ -3442,6 +3472,7 @@ async fn tab_main(
         broker_handle,
         events.clone(),
         scripting,
+        js_engine,
     );
     // Stage 9 Rec 12: refresh the tracker lists in the
     // background (EasyList + EasyPrivacy, fetched by default).
@@ -3484,10 +3515,7 @@ async fn tab_main(
         .media_outcome_rx
         .take()
         .expect("media outcome receiver present");
-    let mut progress_rx = state
-        .progress_rx
-        .take()
-        .expect("progress receiver present");
+    let mut progress_rx = state.progress_rx.take().expect("progress receiver present");
     let mut font_outcome_rx = state
         .font_outcome_rx
         .take()
@@ -3952,10 +3980,12 @@ async fn handle_command(
     let mut latest: Option<BrowserToRenderer> = Some(BrowserToRenderer::InputEvent(ev));
     loop {
         match commands.try_recv() {
-            Ok(other @ BrowserToRenderer::InputEvent(InputEvent::Pointer {
-                kind: PointerKind::Move,
-                ..
-            })) => latest = Some(other),
+            Ok(
+                other @ BrowserToRenderer::InputEvent(InputEvent::Pointer {
+                    kind: PointerKind::Move,
+                    ..
+                }),
+            ) => latest = Some(other),
             Ok(other) => {
                 // A non-move command queued after moves must not
                 // jump ahead of them: handle the coalesced move
@@ -3998,7 +4028,16 @@ async fn handle_single_command(
             // restores the entry's `history.state` and scroll and
             // fires `popstate` after the commit; a plain navigation
             // carries `None` / `false` / `(0.0, 0.0)`.
-            start_navigation_with_body(state, url, None, false, state_json, traversal, scroll, no_referrer);
+            start_navigation_with_body(
+                state,
+                url,
+                None,
+                false,
+                state_json,
+                traversal,
+                scroll,
+                no_referrer,
+            );
         }
         BrowserToRenderer::Resize { width, height } => {
             resize(state, events, width, height).await;
@@ -4107,7 +4146,9 @@ async fn handle_single_command(
                     id: socket_id,
                     protocol,
                 },
-                pluto_ipc::WebSocketEvent::Message { data, is_binary, .. } => WsEvent::Message {
+                pluto_ipc::WebSocketEvent::Message {
+                    data, is_binary, ..
+                } => WsEvent::Message {
                     id: socket_id,
                     data,
                     is_binary,
@@ -4152,11 +4193,7 @@ async fn handle_single_command(
                 .as_ref()
                 .is_some_and(|p| p.download_id == download_id)
             {
-                let _ = emit_tab(
-                    events,
-                    RendererToBrowser::DownloadGone { download_id },
-                )
-                .await;
+                let _ = emit_tab(events, RendererToBrowser::DownloadGone { download_id }).await;
                 return true;
             }
             let pending = state
@@ -4184,11 +4221,8 @@ async fn handle_single_command(
                 }
             }
             if sent {
-                let _ = emit_tab(
-                    events,
-                    RendererToBrowser::DownloadStreamEnd { download_id },
-                )
-                .await;
+                let _ =
+                    emit_tab(events, RendererToBrowser::DownloadStreamEnd { download_id }).await;
             }
         }
         BrowserToRenderer::DownloadCancelled { download_id } => {
@@ -4249,8 +4283,7 @@ async fn handle_single_command(
                         })
                         .collect();
                     assets.sort_by(|a, b| a.url.cmp(&b.url));
-                    let total = html.len()
-                        + assets.iter().map(|a| a.data.len()).sum::<usize>();
+                    let total = html.len() + assets.iter().map(|a| a.data.len()).sum::<usize>();
                     if total > 48 * 1024 * 1024 {
                         Err(format!(
                             "captured page is {total} bytes, over the 48 MiB capture cap"
@@ -4269,10 +4302,7 @@ async fn handle_single_command(
                     }
                 }
             };
-            let _ = events.try_send(RendererToBrowser::SnapshotCaptured {
-                request_id,
-                result,
-            });
+            let _ = events.try_send(RendererToBrowser::SnapshotCaptured { request_id, result });
         }
         BrowserToRenderer::SetOpener {
             opener_tab_id,
@@ -4372,9 +4402,7 @@ async fn handle_single_command(
                         let dom = doc.dom();
                         let parent = match node {
                             None => dom.root(),
-                            Some(v) => {
-                                Some(NodeId::from(slotmap::KeyData::from_ffi(v)))
-                            }
+                            Some(v) => Some(NodeId::from(slotmap::KeyData::from_ffi(v))),
                         };
                         match parent {
                             Some(id) => dom
@@ -4425,7 +4453,10 @@ async fn handle_single_command(
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if state
                     .layout_tx
-                    .send(LayoutJob::InspectNode { id, reply: reply_tx })
+                    .send(LayoutJob::InspectNode {
+                        id,
+                        reply: reply_tx,
+                    })
                     .is_err()
                 {
                     (Vec::new(), None, Vec::new())
@@ -4441,14 +4472,16 @@ async fn handle_single_command(
                             } = data;
                             (
                                 computed,
-                                geometry.map(|g| Box::new(pluto_ipc::DevToolsBox {
-                                    x: g.x as f32,
-                                    y: g.y as f32,
-                                    width: g.width as f32,
-                                    height: g.height as f32,
-                                    margin,
-                                    padding,
-                                })),
+                                geometry.map(|g| {
+                                    Box::new(pluto_ipc::DevToolsBox {
+                                        x: g.x as f32,
+                                        y: g.y as f32,
+                                        width: g.width as f32,
+                                        height: g.height as f32,
+                                        margin,
+                                        padding,
+                                    })
+                                }),
                                 devtools_matched_to_ipc(&matched),
                             )
                         }
@@ -4608,10 +4641,11 @@ async fn handle_single_command(
             // order, so the answer carries the fresh styles.
             if epoch == state.nav_epoch
                 && state.has_document
-                && state
-                    .document
-                    .as_ref()
-                    .is_some_and(|doc| doc.dom().get(NodeId::from(slotmap::KeyData::from_ffi(node))).is_some())
+                && state.document.as_ref().is_some_and(|doc| {
+                    doc.dom()
+                        .get(NodeId::from(slotmap::KeyData::from_ffi(node)))
+                        .is_some()
+                })
             {
                 let id = NodeId::from(slotmap::KeyData::from_ffi(node));
                 if enabled {
@@ -4679,7 +4713,7 @@ fn drain_console_lines(
     state: &mut TabState,
     events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
 ) {
-    let Some(js) = state.tab_js.as_ref() else {
+    let Some(js) = state.tab_js.as_mut() else {
         return;
     };
     let lines = js.take_console_lines();
@@ -4741,8 +4775,7 @@ fn handle_exec(state: &mut TabState, msg: crate::js_host::ExecMsg) {
             blocker.scriptlets_for(&url)
         };
         for scriptlet in scriptlets {
-            let Some(source) = pluto_js::scriptlet_source(&scriptlet.name, &scriptlet.args)
-            else {
+            let Some(source) = pluto_js::scriptlet_source(&scriptlet.name, &scriptlet.args) else {
                 eprintln!(
                     "[pluto] scriptlet {}: unknown scriptlet, skipped (url={})",
                     scriptlet.name, url
@@ -4750,8 +4783,7 @@ fn handle_exec(state: &mut TabState, msg: crate::js_host::ExecMsg) {
                 continue;
             };
             eprintln!("[pluto] scriptlet {} injected for {}", scriptlet.name, url);
-            if let Err(e) =
-                js.eval_script(&source, &format!("pluto-scriptlet:{}", scriptlet.name))
+            if let Err(e) = js.eval_script(&source, &format!("pluto-scriptlet:{}", scriptlet.name))
             {
                 eprintln!("[pluto] scriptlet {} failed: {e}", scriptlet.name);
             }
@@ -4806,11 +4838,7 @@ fn handle_exec(state: &mut TabState, msg: crate::js_host::ExecMsg) {
             let _ = reply.send(document);
         }
     }
-    if state
-        .tab_js
-        .as_ref()
-        .is_some_and(|js| js.realm_poisoned())
-    {
+    if state.tab_js.as_ref().is_some_and(|js| js.realm_poisoned()) {
         recreate_realm(state);
     }
     // Stage 12 Rec 7: a parser / defer script may have asked for
@@ -4847,10 +4875,16 @@ fn drain_animation_events(state: &mut TabState) {
     }
 }
 
-
 fn drain_host_requests(state: &mut TabState) {
     drain_animation_events(state);
-    let (navigation, images, media, tracks, history, scrolls, viewport_scroll) = {
+    // tok-js records location/history requests in the realm,
+    // not on the DomHost (QuickJS path); merge them into the
+    // same staged handling so shell behaviour is identical.
+    let (tok_navigations, tok_traversals) = match state.tab_js.as_mut() {
+        Some(js) => (js.take_tok_navigations(), js.take_tok_history_traversals()),
+        None => (Vec::new(), Vec::new()),
+    };
+    let (mut navigation, images, media, tracks, history, scrolls, viewport_scroll) = {
         let mut host = state.host.lock().unwrap();
         (
             host.take_pending_navigation(),
@@ -4886,7 +4920,11 @@ fn drain_host_requests(state: &mut TabState) {
     // Stage 16 Phase 3, Rec 8 (finisher): the sync drain has no
     // event sender, so history requests stage here and the async
     // drain forwards them to the shell.
-    let (pushes, replaces, traversals) = history;
+    let (pushes, replaces, mut traversals) = history;
+    traversals.extend(tok_traversals);
+    if navigation.is_none() {
+        navigation = tok_navigations.into_iter().last();
+    }
     state.staged_history_push.extend(pushes);
     state.staged_history_replace.extend(replaces);
     state.staged_history_traversal.extend(traversals);
@@ -4969,10 +5007,7 @@ async fn drain_host_requests_async(
 ) {
     let (focus, submits) = {
         let mut host = state.host.lock().unwrap();
-        (
-            host.take_pending_focus(),
-            host.take_pending_form_submits(),
-        )
+        (host.take_pending_focus(), host.take_pending_form_submits())
     };
     if let Some(focus) = focus {
         set_focus(state, events, focus).await;
@@ -4986,12 +5021,7 @@ async fn drain_host_requests_async(
     // order is not observable, since each request is a separate
     // JS call. A failed send means the tab is dead; stop.
     for (url, state_json) in std::mem::take(&mut state.staged_history_push) {
-        if !emit_tab(
-            events,
-            RendererToBrowser::HistoryPush { url, state_json },
-        )
-        .await
-        {
+        if !emit_tab(events, RendererToBrowser::HistoryPush { url, state_json }).await {
             return;
         }
     }
@@ -5138,16 +5168,19 @@ async fn navigate_same_document(
         state.host.lock().unwrap().get_element_by_id(fragment)
     };
     if let Some(id) = anchor_id {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if state
-                .layout_tx
-                .send(LayoutJob::NodeRect { id, reply: reply_tx })
-                .is_ok()
-                && let Ok(Some(geometry)) = reply_rx.await
-            {
-                target = (geometry.x as f32, geometry.y as f32);
-            }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if state
+            .layout_tx
+            .send(LayoutJob::NodeRect {
+                id,
+                reply: reply_tx,
+            })
+            .is_ok()
+            && let Ok(Some(geometry)) = reply_rx.await
+        {
+            target = (geometry.x as f32, geometry.y as f32);
         }
+    }
     let (max_x, max_y) = page_max_scroll(state).await;
     let clamped = (target.0.clamp(0.0, max_x), target.1.clamp(0.0, max_y));
     if clamped != state.viewport_scroll {
@@ -5258,11 +5291,30 @@ pub async fn run_worker(
 /// the tab thread never creates a JS realm or media stack.
 pub async fn run_worker_with_scripting(
     tab_id: u64,
+    commands: CommandReceiver,
+    events: mpsc::Sender<crate::EngineMessage>,
+    scripting: bool,
+) {
+    run_worker_with_engine(
+        tab_id,
+        commands,
+        events,
+        scripting,
+        resolve_js_engine(TabEngineKind::QuickJs),
+    )
+    .await
+}
+
+/// Like [`run_worker_with_scripting`], with explicit JS
+/// engine selection (headless/embed path).
+pub async fn run_worker_with_engine(
+    tab_id: u64,
     mut commands: CommandReceiver,
     mut events: mpsc::Sender<crate::EngineMessage>,
     scripting: bool,
+    js_engine: TabEngineKind,
 ) {
-    let threads = spawn_tab_threads(tab_id, false, scripting);
+    let threads = spawn_tab_threads(tab_id, false, scripting, js_engine);
     let tab_cmd_tx = threads.tab_cmd_tx;
     let mut tab_event_rx = threads.tab_event_rx;
     loop {
@@ -5313,12 +5365,9 @@ pub async fn run_worker_with_scripting(
         // saves must finish before this worker returns.
         if events.is_closed() {
             let _ = tab_cmd_tx.send(BrowserToRenderer::Shutdown).await;
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                async {
-                    while tab_event_rx.recv().await.is_some() {}
-                },
-            )
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while tab_event_rx.recv().await.is_some() {}
+            })
             .await;
             break;
         }
@@ -5344,7 +5393,12 @@ struct TabThreads {
 /// process — one tab per process today, so one handle covers the
 /// tab — and handed to the tab thread, which builds its
 /// `ResourceLoader` from it instead of a fresh private one.
-fn spawn_tab_threads(tab_id: u64, broker: bool, scripting: bool) -> TabThreads {
+fn spawn_tab_threads(
+    tab_id: u64,
+    broker: bool,
+    scripting: bool,
+    js_engine: TabEngineKind,
+) -> TabThreads {
     let (layout_tx, layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
     std::thread::Builder::new()
         .name("pluto-layout".to_string())
@@ -5360,7 +5414,14 @@ fn spawn_tab_threads(tab_id: u64, broker: bool, scripting: bool) -> TabThreads {
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
             tab_thread_main(
-                tab_cmd_rx, tab_event_tx, layout_tx2, tab_id, shared, broker, scripting,
+                tab_cmd_rx,
+                tab_event_tx,
+                layout_tx2,
+                tab_id,
+                shared,
+                broker,
+                scripting,
+                js_engine,
             )
         })
         .expect("tab thread spawns");
@@ -5396,11 +5457,30 @@ pub async fn run_worker_transport<T: Transport>(transport: T, tab_id: u64) -> i3
 /// flag (record 171) — the `--renderer --no-js` child runs
 /// this.
 pub async fn run_worker_transport_with_scripting<T: Transport>(
-    mut transport: T,
+    transport: T,
     tab_id: u64,
     scripting: bool,
 ) -> i32 {
-    let threads = spawn_tab_threads(tab_id, true, scripting);
+    // Renderer child: engine selection rides the inherited
+    // PLUTO_JS_ENGINE env (same resolution as the shell).
+    run_worker_transport_with_engine(
+        transport,
+        tab_id,
+        scripting,
+        resolve_js_engine(TabEngineKind::QuickJs),
+    )
+    .await
+}
+
+/// Like [`run_worker_transport_with_scripting`], with
+/// explicit JS engine selection.
+pub async fn run_worker_transport_with_engine<T: Transport>(
+    mut transport: T,
+    tab_id: u64,
+    scripting: bool,
+    js_engine: TabEngineKind,
+) -> i32 {
+    let threads = spawn_tab_threads(tab_id, true, scripting, js_engine);
     let tab_cmd_tx = threads.tab_cmd_tx;
     let mut tab_event_rx = threads.tab_event_rx;
     loop {
@@ -5538,18 +5618,20 @@ async fn set_focus(
         return;
     }
     if let Some(old_id) = old
-        && let Some(js) = state.tab_js.as_mut() {
-            let _ = js.dispatch_event_sync(old_id, "blur", false);
-        }
+        && let Some(js) = state.tab_js.as_mut()
+    {
+        let _ = js.dispatch_event_sync(old_id, "blur", false);
+    }
     state.focused = new;
     state.element_state.focus = new.into_iter().collect();
     state.host.lock().unwrap().set_focused(new);
     state.caret_blink_epoch = std::time::Instant::now();
     state.caret_blink_on = true;
     if let Some(new_id) = new
-        && let Some(js) = state.tab_js.as_mut() {
-            let _ = js.dispatch_event_sync(new_id, "focus", false);
-        }
+        && let Some(js) = state.tab_js.as_mut()
+    {
+        let _ = js.dispatch_event_sync(new_id, "focus", false);
+    }
     let mut changed: Vec<NodeId> = Vec::new();
     if let Some(old_id) = old {
         changed.push(old_id);
@@ -5586,7 +5668,11 @@ fn tab_order(doc: &Document) -> Vec<NodeId> {
         }
     }
     positive.sort_by_key(|(t, i, _)| (*t, *i));
-    positive.into_iter().map(|(_, _, id)| id).chain(rest).collect()
+    positive
+        .into_iter()
+        .map(|(_, _, id)| id)
+        .chain(rest)
+        .collect()
 }
 
 /// The `code` for a `KeyboardEvent` from its `key` (best effort:
@@ -5650,9 +5736,15 @@ async fn handle_edit_key(
         if (key == "a" || key == "A") && !modifiers.alt {
             let len = {
                 let host = state.host.lock().unwrap();
-                host.form_value(focused).map(|v| v.chars().count()).unwrap_or(0)
+                host.form_value(focused)
+                    .map(|v| v.chars().count())
+                    .unwrap_or(0)
             };
-            state.host.lock().unwrap().set_form_selection(focused, 0, len);
+            state
+                .host
+                .lock()
+                .unwrap()
+                .set_form_selection(focused, 0, len);
             state.caret_blink_epoch = std::time::Instant::now();
             restyle(state, events, &[focused]).await;
         }
@@ -5675,7 +5767,11 @@ async fn handle_edit_key(
                 .unwrap_or((0, 0));
             let at = if modifiers.shift { end } else { start.min(end) };
             let at = at.saturating_sub(1);
-            let (s, e) = if modifiers.shift { (start.min(at), start.max(at)) } else { (at, at) };
+            let (s, e) = if modifiers.shift {
+                (start.min(at), start.max(at))
+            } else {
+                (at, at)
+            };
             state.host.lock().unwrap().set_form_selection(focused, s, e);
             state.caret_blink_epoch = std::time::Instant::now();
             restyle(state, events, &[focused]).await;
@@ -5684,7 +5780,9 @@ async fn handle_edit_key(
         "ArrowRight" => {
             let len = {
                 let host = state.host.lock().unwrap();
-                host.form_value(focused).map(|v| v.chars().count()).unwrap_or(0)
+                host.form_value(focused)
+                    .map(|v| v.chars().count())
+                    .unwrap_or(0)
             };
             let (start, end) = state
                 .host
@@ -5694,7 +5792,11 @@ async fn handle_edit_key(
                 .unwrap_or((0, 0));
             let at = if modifiers.shift { end } else { start.max(end) };
             let at = (at + 1).min(len);
-            let (s, e) = if modifiers.shift { (start.min(at), start.max(at)) } else { (at, at) };
+            let (s, e) = if modifiers.shift {
+                (start.min(at), start.max(at))
+            } else {
+                (at, at)
+            };
             state.host.lock().unwrap().set_form_selection(focused, s, e);
             state.caret_blink_epoch = std::time::Instant::now();
             restyle(state, events, &[focused]).await;
@@ -5709,9 +5811,15 @@ async fn handle_edit_key(
         "End" => {
             let len = {
                 let host = state.host.lock().unwrap();
-                host.form_value(focused).map(|v| v.chars().count()).unwrap_or(0)
+                host.form_value(focused)
+                    .map(|v| v.chars().count())
+                    .unwrap_or(0)
             };
-            state.host.lock().unwrap().set_form_selection(focused, len, len);
+            state
+                .host
+                .lock()
+                .unwrap()
+                .set_form_selection(focused, len, len);
             state.caret_blink_epoch = std::time::Instant::now();
             restyle(state, events, &[focused]).await;
             return true;
@@ -5754,9 +5862,7 @@ fn form_urlencode(value: &str) -> String {
     let mut out = String::new();
     for &b in value.as_bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
-                out.push(b as char)
-            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
             b' ' => out.push('+'),
             _ => out.push_str(&format!("%{b:02X}")),
         }
@@ -5795,10 +5901,7 @@ fn encode_multipart(entries: &[(String, String)]) -> (Vec<u8>, String) {
         body.extend_from_slice(b"\r\n");
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    (
-        body,
-        format!("multipart/form-data; boundary={boundary}"),
-    )
+    (body, format!("multipart/form-data; boundary={boundary}"))
 }
 
 /// Encode an entry list as `text/plain` (`name=value` lines).
@@ -5817,8 +5920,10 @@ fn encode_text_plain(entries: &[(String, String)]) -> Vec<u8> {
 fn first_invalid_control(state: &TabState, form: NodeId) -> Option<NodeId> {
     let shared = crate::js_host::SharedHost(Rc::clone(&state.host));
     let host: &dyn pluto_js::DomHost = &shared;
-    host.form_controls(form).into_iter().find(|&control| pluto_js::bindings::forms::will_validate(host, control)
-            && !pluto_js::bindings::forms::validity_of(host, control).valid())
+    host.form_controls(form).into_iter().find(|&control| {
+        pluto_js::bindings::forms::will_validate(host, control)
+            && !pluto_js::bindings::forms::validity_of(host, control).valid()
+    })
 }
 
 /// Submit a form (Stage 13 Rec 6/7/8): validation gate first
@@ -6224,8 +6329,8 @@ fn start_navigation_with_body(
     // client — no registration, no fetch interception.
     if state.scripting {
         pluto_js::bindings::service_worker::SwManager::global().note_navigation(
-        state.tab_id,
-        &url,
+            state.tab_id,
+            &url,
             state
                 .sw_bypass_backend
                 .clone()
@@ -6237,9 +6342,7 @@ fn start_navigation_with_body(
     // effort, like the other fire-and-forget job sends: a dead
     // actor drops it, and the shell clears its own selection on
     // `DidCommit` too.
-    let _ = state
-        .layout_tx
-        .send(LayoutJob::SetHighlight { id: None });
+    let _ = state.layout_tx.send(LayoutJob::SetHighlight { id: None });
     // Text selection (highlight round): a navigation drops
     // the old page's selection with its highlight — stale
     // points would highlight the wrong text on the new page.
@@ -6412,8 +6515,7 @@ fn start_navigation_with_body(
         .map(|doc| doc.base_url().to_string())
         .unwrap_or_default();
     let handle = tokio::task::spawn_local(async move {
-        let hooks =
-            crate::js_host::LoadHooks::with_scripting(epoch, exec_tx, host, scripting);
+        let hooks = crate::js_host::LoadHooks::with_scripting(epoch, exec_tx, host, scripting);
         let outcome = page::load_page_cancellable_with_hooks(
             &fetch_source,
             url.clone(),
@@ -6448,11 +6550,7 @@ fn start_navigation_with_body(
                 body,
                 final_url,
             },
-            Err(reason) => LoadOutcome::Failed {
-                epoch,
-                url,
-                reason,
-            },
+            Err(reason) => LoadOutcome::Failed { epoch, url, reason },
         };
         let _ = outcome_tx.send(outcome);
     });
@@ -6489,7 +6587,14 @@ async fn handle_nav_outcome(
     if let LoadOutcome::Partial { document, .. } = outcome {
         state.document = Some((*document).clone());
         state.document_epoch = Some(epoch);
-        layout_and_submit(state, events, Some(*document), false, std::time::Instant::now()).await;
+        layout_and_submit(
+            state,
+            events,
+            Some(*document),
+            false,
+            std::time::Instant::now(),
+        )
+        .await;
         return;
     }
     state.nav_cancel = None;
@@ -6512,7 +6617,10 @@ async fn handle_nav_outcome(
             ..
         } => {
             eprintln!("[pluto] worker fetched {final_url}");
-            eprintln!("[pluto-worker] nav outcome loaded epoch={} url={}", epoch, final_url);
+            eprintln!(
+                "[pluto-worker] nav outcome loaded epoch={} url={}",
+                epoch, final_url
+            );
             // Stage 10 Rec 3: a committed URL is visited from now
             // on — record it before laying out, so the new page's
             // own links to it already match `:visited`.
@@ -6560,39 +6668,49 @@ async fn handle_nav_outcome(
             // behind the per-origin cap; late execution never
             // re-enters the load state.
             maybe_fetch_pending_async_scripts(state);
-            if !emit_tab(events, RendererToBrowser::DidCommit {
-                // Stage 16 Phase 3, Rec 9 (finisher): the
-                // committed URL is the realm's effective URL — a
-                // same-document fragment change during the load
-                // (a script setting `location.hash` during the
-                // first parse) moves the realm's URL before the
-                // commit lands, and the entry must carry the
-                // fragment; the fetch-side URL has none.
-                url: {
-                    let host_url = state.host.lock().unwrap().document_url();
-                    match host_url {
-                        Some(u) if same_document_url(&u, &final_url) => u,
-                        _ => final_url.clone(),
-                    }
+            if !emit_tab(
+                events,
+                RendererToBrowser::DidCommit {
+                    // Stage 16 Phase 3, Rec 9 (finisher): the
+                    // committed URL is the realm's effective URL — a
+                    // same-document fragment change during the load
+                    // (a script setting `location.hash` during the
+                    // first parse) moves the realm's URL before the
+                    // commit lands, and the entry must carry the
+                    // fragment; the fetch-side URL has none.
+                    url: {
+                        let host_url = state.host.lock().unwrap().document_url();
+                        match host_url {
+                            Some(u) if same_document_url(&u, &final_url) => u,
+                            _ => final_url.clone(),
+                        }
+                    },
+                    status: format!("Loaded {final_url}"),
+                    // Stage 16 Phase 3, Rec 8 (finisher): the shell
+                    // replaces the current entry in place on a
+                    // `location.replace()` commit instead of pushing.
+                    replace: state.nav_replace,
+                    epoch,
+                    // Record 100: the committed document's
+                    // `<meta http-equiv="refresh">`, if any — the
+                    // shell schedules the redirect. Record 106: it
+                    // resolves against the document's effective base.
+                    meta_refresh: crate::page::find_meta_refresh(document.as_ref()),
                 },
-                status: format!("Loaded {final_url}"),
-                // Stage 16 Phase 3, Rec 8 (finisher): the shell
-                // replaces the current entry in place on a
-                // `location.replace()` commit instead of pushing.
-                replace: state.nav_replace,
-                epoch,
-                // Record 100: the committed document's
-                // `<meta http-equiv="refresh">`, if any — the
-                // shell schedules the redirect. Record 106: it
-                // resolves against the document's effective base.
-                meta_refresh: crate::page::find_meta_refresh(document.as_ref()),
-            })
+            )
             .await
             {
                 return;
             }
             eprintln!("[pluto-worker] did commit url={}", final_url);
-            layout_and_submit(state, events, Some(*document), false, std::time::Instant::now()).await;
+            layout_and_submit(
+                state,
+                events,
+                Some(*document),
+                false,
+                std::time::Instant::now(),
+            )
+            .await;
             // Stage 16 Phase 3, Rec 8 (finisher): a traversal's
             // `popstate` fires after the commit — the state was
             // restored into the fresh realm at navigation start.
@@ -6600,9 +6718,10 @@ async fn handle_nav_outcome(
             // has no realm state to report); a stale outcome never
             // reaches here (the epoch guard above returns first).
             if let Some(state_json) = state.pending_popstate.take()
-                && let Some(js) = state.tab_js.as_mut() {
-                    js.dispatch_popstate(state_json);
-                }
+                && let Some(js) = state.tab_js.as_mut()
+            {
+                js.dispatch_popstate(state_json);
+            }
         }
         LoadOutcome::Download {
             prompt,
@@ -6652,17 +6771,23 @@ async fn handle_nav_outcome(
         }
         LoadOutcome::Failed { url, reason, .. } => {
             eprintln!("[pluto] worker fetch failed: {reason}");
-            eprintln!("[pluto-worker] nav outcome failed epoch={} url={} reason={}", epoch, url, reason);
+            eprintln!(
+                "[pluto-worker] nav outcome failed epoch={} url={} reason={}",
+                epoch, url, reason
+            );
             let document = page::parse_document(&page::error_document(&url, &reason));
             state.document = Some(document.clone());
             state.document_epoch = Some(epoch);
             state.scroll_offsets.clear();
-            layout_and_submit(state, events, Some(document), false, std::time::Instant::now()).await;
-            let _ = emit_tab(
+            layout_and_submit(
+                state,
                 events,
-                RendererToBrowser::LoadFailed { url, reason, epoch },
+                Some(document),
+                false,
+                std::time::Instant::now(),
             )
             .await;
+            let _ = emit_tab(events, RendererToBrowser::LoadFailed { url, reason, epoch }).await;
         }
         LoadOutcome::Partial { .. } => {
             // Record 150: handled by the early return above — a
@@ -6817,13 +6942,9 @@ fn maybe_request_font_faces(state: &mut TabState) {
             face.family.clone().unwrap_or_default(),
             "loading".to_string(),
         ));
-        let request =
-            page::font_resource_request(&url, &origin_url, state.tab_id, state.nav_epoch);
+        let request = page::font_resource_request(&url, &origin_url, state.tab_id, state.nav_epoch);
         let fetch = state.fetch_source.clone();
-        let cancel = state
-            .nav_cancel
-            .clone()
-            .unwrap_or_default();
+        let cancel = state.nav_cancel.clone().unwrap_or_default();
         let epoch = state.nav_epoch;
         let tx = state.font_outcome_tx.clone();
         tokio::task::spawn(async move {
@@ -6857,9 +6978,7 @@ fn parse_font_src_url(src: &str) -> Option<String> {
         let pos = lower.find("url(")?;
         let after = &rest[pos + 4..];
         let end = after.find(')')?;
-        let inner = after[..end]
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'');
+        let inner = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
         if !inner.is_empty() {
             return Some(inner.to_string());
         }
@@ -7018,9 +7137,7 @@ async fn handle_stylesheet_outcome(
             continue;
         }
         if doc.pending_stylesheets.iter().any(|p| p == failed_url) {
-            eprintln!(
-                "[pluto] @import stylesheet failed, retrying: {failed_url}: {reason}"
-            );
+            eprintln!("[pluto] @import stylesheet failed, retrying: {failed_url}: {reason}");
             import_retries.push(failed_url.clone());
         } else {
             eprintln!("{}", late_stylesheet_failure_log(failed_url, reason));
@@ -7233,10 +7350,7 @@ fn maybe_fetch_pending_async_scripts(state: &mut TabState) {
     let epoch = state.nav_epoch;
     let tab_id = state.tab_id;
     let tx = state.script_outcome_tx.clone();
-    let module_sources = state
-        .tab_js
-        .as_ref()
-        .map(|js| js.module_sources());
+    let module_sources = state.tab_js.as_ref().map(|js| js.module_sources());
     let cancel = CancellationToken::new();
     state.late_script_cancel = Some(cancel.clone());
     eprintln!(
@@ -7351,10 +7465,7 @@ fn handle_image_request(state: &mut TabState, req: ImageRequest) {
 /// Fetch + decode one image on detached tasks, for a request the
 /// store accepted (see `handle_image_request`).
 fn spawn_image_fetch(state: &mut TabState, req: ImageRequest) {
-    let cancel = state
-        .nav_cancel
-        .clone()
-        .unwrap_or_default();
+    let cancel = state.nav_cancel.clone().unwrap_or_default();
     ImageStore::spawn_fetch(
         state.fetch_source.clone(),
         req,
@@ -7491,13 +7602,7 @@ fn handle_js_media_request(state: &mut TabState, req: MediaRequest) {
         js.deliver_media(req.key, bytes, req.mime_hint, true, true);
         return;
     }
-    let is_video = state
-        .host
-        .lock()
-        .unwrap()
-        .tag_name(req.key)
-        .as_deref()
-        == Some("video");
+    let is_video = state.host.lock().unwrap().tag_name(req.key).as_deref() == Some("video");
     let destination = if is_video {
         Destination::Video
     } else {
@@ -7511,10 +7616,7 @@ fn handle_js_media_request(state: &mut TabState, req: MediaRequest) {
         state.tab_id,
         state.nav_epoch,
     );
-    let cancel = state
-        .nav_cancel
-        .clone()
-        .unwrap_or_default();
+    let cancel = state.nav_cancel.clone().unwrap_or_default();
     let outcome_tx = state.media_outcome_tx.clone();
     let key = req.key;
     let epoch = state.nav_epoch;
@@ -7522,16 +7624,14 @@ fn handle_js_media_request(state: &mut TabState, req: MediaRequest) {
     tokio::task::spawn(async move {
         let result = match fetch.fetch_with(request, cancel).await {
             Ok(response) => {
-                let mime = response
-                    .content_type()
-                    .unwrap_or("")
-                    .to_string();
+                let mime = response.content_type().unwrap_or("").to_string();
                 // Mode is always NoCors in M8 (see
                 // `media_resource_request`), so a cross-origin
                 // success is NOT CORS-approved — the clean bit
                 // comes from same-origin / data: only.
                 let cors_approved = false;
-                let origin_clean = media_origin_clean(&base_url, &response.final_url.to_string(), cors_approved);
+                let origin_clean =
+                    media_origin_clean(&base_url, &response.final_url.to_string(), cors_approved);
                 Ok(MediaDelivery {
                     bytes: response.body,
                     mime,
@@ -7541,11 +7641,7 @@ fn handle_js_media_request(state: &mut TabState, req: MediaRequest) {
             }
             Err(e) => Err(format!("{e}")),
         };
-        let _ = outcome_tx.send(MediaOutcome::Media {
-            key,
-            epoch,
-            result,
-        });
+        let _ = outcome_tx.send(MediaOutcome::Media { key, epoch, result });
     });
 }
 
@@ -7570,10 +7666,7 @@ fn handle_js_track_request(state: &mut TabState, req: TrackRequest) {
         state.tab_id,
         state.nav_epoch,
     );
-    let cancel = state
-        .nav_cancel
-        .clone()
-        .unwrap_or_default();
+    let cancel = state.nav_cancel.clone().unwrap_or_default();
     let outcome_tx = state.media_outcome_tx.clone();
     let key = req.key;
     let track_idx = req.track_idx;
@@ -7635,10 +7728,7 @@ fn handle_media_outcome(state: &mut TabState, outcome: MediaOutcome) {
 /// moves the frames. A size/liveness change marks the media
 /// map dirty (layout re-runs on the next dirty check); a
 /// plain frame never does.
-async fn drive_media(
-    state: &mut TabState,
-    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
-) {
+async fn drive_media(state: &mut TabState, events: &tokio::sync::mpsc::Sender<RendererToBrowser>) {
     let Some(js) = state.tab_js.as_mut() else {
         return;
     };
@@ -7827,9 +7917,7 @@ async fn handle_image_outcome(
         Some(applied) => {
             if let Some(resource) = state.images.cache.get(applied.id).cloned() {
                 let fits = match &resource {
-                    Resource::Image { rgba, .. } => {
-                        ImageStore::resource_fits_frame(rgba.len())
-                    }
+                    Resource::Image { rgba, .. } => ImageStore::resource_fits_frame(rgba.len()),
                 };
                 if fits {
                     if !emit_tab(
@@ -7845,9 +7933,7 @@ async fn handle_image_outcome(
                         return;
                     }
                 } else {
-                    eprintln!(
-                        "[pluto] image {url} exceeds the IPC frame cap — broken placeholder"
-                    );
+                    eprintln!("[pluto] image {url} exceeds the IPC frame cap — broken placeholder");
                 }
             }
             if is_favicon {
@@ -7927,9 +8013,7 @@ type CanvasState = (
     HashMap<NodeId, ResourceId>,
 );
 
-fn collect_canvas_state(
-    state: &mut TabState,
-) -> CanvasState {
+fn collect_canvas_state(state: &mut TabState) -> CanvasState {
     let (live, dirty) = {
         let mut host = state.host.lock().unwrap();
         (host.canvas_live_keys(), host.canvas_take_dirty())
@@ -8065,7 +8149,10 @@ async fn submit_encoded(
         state.last_submitted_hash = Some((state.nav_epoch, hash));
         state.last_submit_skipped = false;
     }
-    eprintln!("[pluto-worker] submit display list epoch={} bytes={} sent={}", state.epoch, byte_len, sent);
+    eprintln!(
+        "[pluto-worker] submit display list epoch={} bytes={} sent={}",
+        state.epoch, byte_len, sent
+    );
     sent
 }
 
@@ -8309,7 +8396,6 @@ fn advance_animations(state: &mut TabState, now: std::time::Instant) {
     }
 }
 
-
 async fn layout_and_submit(
     state: &mut TabState,
     events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
@@ -8459,7 +8545,10 @@ async fn layout_and_submit(
         )
         .await;
     }
-    eprintln!("[pluto-worker] layout tree sent epoch={} incremental={}", state.nav_epoch, incremental);
+    eprintln!(
+        "[pluto-worker] layout tree sent epoch={} incremental={}",
+        state.nav_epoch, incremental
+    );
     // Stage 12 Rec 3: the actor reports which path the layout
     // took; the frame sample carries it into the histogram.
     let outcome = match tree_rx.await {
@@ -8564,12 +8653,7 @@ async fn layout_and_submit(
             clamped.1 - state.viewport_scroll.1,
         );
         state.viewport_scroll = clamped;
-        if !emit_tab(
-            events,
-            RendererToBrowser::ScrollViewport { dx, dy },
-        )
-        .await
-        {
+        if !emit_tab(events, RendererToBrowser::ScrollViewport { dx, dy }).await {
             return false;
         }
         // M6 Phase 3 (Rec 3): the clamp moved the viewport
@@ -8645,7 +8729,10 @@ async fn layout_and_submit(
             // plus the collect round trip).
             let collect_ms = collect_started.elapsed().as_secs_f32() * 1000.0;
             let (items, glyphs) = display_list_counts(&display);
-            eprintln!("[pluto-worker] display list collected items={items} glyphs={glyphs} blobs={}", blobs.len());
+            eprintln!(
+                "[pluto-worker] display list collected items={items} glyphs={glyphs} blobs={}",
+                blobs.len()
+            );
             perf::record_span(
                 perf::SpanKind::WorkerBuild,
                 started.elapsed().as_secs_f32() * 1000.0,
@@ -8703,13 +8790,15 @@ async fn layout_and_submit(
                 .note_layout_finished(std::time::Instant::now());
             submitted
         }
-        Err(_) => emit_tab(
-            events,
-            RendererToBrowser::RendererCrashed {
-                reason: "layout actor reply lost".to_string(),
-            },
-        )
-        .await,
+        Err(_) => {
+            emit_tab(
+                events,
+                RendererToBrowser::RendererCrashed {
+                    reason: "layout actor reply lost".to_string(),
+                },
+            )
+            .await
+        }
     }
 }
 
@@ -8722,6 +8811,17 @@ async fn layout_and_submit(
 /// trip at all. A resize-loop error is logged (the loop already
 /// recorded it in the tab's script errors).
 async fn run_resize_observer_step(state: &mut TabState) {
+    // tok-js: the prelude registry gathers sizes from DomHost
+    // geometry itself; no layout-actor round trip.
+    if state.tab_js.as_ref().is_some_and(|js| js.is_tok()) {
+        if let Some(js) = state.tab_js.as_mut() {
+            let outcome = js.run_resize_observers();
+            if outcome.loop_error {
+                eprintln!("[pluto] ResizeObserver loop completed with undelivered notifications.");
+            }
+        }
+        return;
+    }
     let targets = match state.tab_js.as_mut() {
         Some(js) => js.resize_observation_targets(),
         None => return,
@@ -8771,6 +8871,16 @@ async fn run_resize_observer_step(state: &mut TabState) {
 /// trip at all. Runs on the retained tree, so scrolls can re-run it
 /// without a re-layout (see `handle_wheel`).
 async fn run_intersection_observer_step(state: &mut TabState) {
+    if state.tab_js.as_ref().is_some_and(|js| js.is_tok()) {
+        if let Some(js) = state.tab_js.as_mut() {
+            js.run_intersection_observers_with_geometry(
+                &HashMap::new(),
+                state.tab_started.elapsed().as_secs_f64() * 1000.0,
+                state.viewport_scroll,
+            );
+        }
+        return;
+    }
     let targets = match state.tab_js.as_mut() {
         Some(js) => js.intersection_observation_targets(),
         None => return,
@@ -8780,11 +8890,13 @@ async fn run_intersection_observer_step(state: &mut TabState) {
     }
     let queries: Vec<observers::IntersectionQuery> = targets
         .iter()
-        .map(|(_, target, root, root_margin)| observers::IntersectionQuery {
-            target: *target,
-            root: *root,
-            root_margin: *root_margin,
-        })
+        .map(
+            |(_, target, root, root_margin)| observers::IntersectionQuery {
+                target: *target,
+                root: *root,
+                root_margin: *root_margin,
+            },
+        )
         .collect();
     let (reply_tx, reply_rx) = oneshot::channel();
     if state
@@ -8890,7 +9002,10 @@ fn check_animation_visibility(state: &mut TabState) {
         let (tx, rx) = std::sync::mpsc::channel();
         if state
             .layout_tx
-            .send(LayoutJob::Geometry { id: node, reply: tx })
+            .send(LayoutJob::Geometry {
+                id: node,
+                reply: tx,
+            })
             .is_err()
         {
             return;
@@ -8939,7 +9054,10 @@ fn check_lazy_images(state: &mut TabState) {
         // visible area, even when the container itself is in view.
         if state
             .layout_tx
-            .send(LayoutJob::LazyGeometry { id: node, reply: tx })
+            .send(LayoutJob::LazyGeometry {
+                id: node,
+                reply: tx,
+            })
             .is_err()
         {
             return;
@@ -9031,13 +9149,8 @@ async fn relayout_and_submit(
     // tick until the commit lands).
     // Record 175: a style flush consumed the dirty bits
     // without laying out — rebuild in full once.
-    let flush_layout_pending = state
-        .host
-        .lock()
-        .unwrap()
-        .take_layout_pending_after_flush();
-    let incremental =
-        state.document_epoch == Some(state.nav_epoch) && !flush_layout_pending;
+    let flush_layout_pending = state.host.lock().unwrap().take_layout_pending_after_flush();
+    let incremental = state.document_epoch == Some(state.nav_epoch) && !flush_layout_pending;
     // Same-lineage snapshot of the live Dom: the actor may lay
     // out incrementally on its retained tree (Stage 8 Rec 6).
     layout_and_submit(state, events, Some(document), incremental, started).await;
@@ -9285,10 +9398,7 @@ fn cosmetic_matched_nodes(
         }
         for (sel, decls) in styles {
             if pluto_layout::selector_matches(dom, id, sel, state) {
-                styled
-                    .entry(id)
-                    .or_default()
-                    .extend(decls.iter().cloned());
+                styled.entry(id).or_default().extend(decls.iter().cloned());
             }
         }
     }
@@ -9333,7 +9443,10 @@ fn refresh_cosmetic_hidden(state: &mut TabState, document: &Option<Document>) {
                 pluto_net::blocker::CosmeticAction::Hide { selector } => {
                     selectors.extend(pluto_css::parse_selectors(&selector));
                 }
-                pluto_net::blocker::CosmeticAction::HideAncestor { selector, upward: up } => {
+                pluto_net::blocker::CosmeticAction::HideAncestor {
+                    selector,
+                    upward: up,
+                } => {
                     let target = match up {
                         pluto_net::blocker::Upward::Ancestors(n) => UpwardParsed::Ancestors(n),
                         pluto_net::blocker::Upward::Matching(text) => {
@@ -9369,8 +9482,7 @@ fn refresh_cosmetic_hidden(state: &mut TabState, document: &Option<Document>) {
         state.cosmetic_doc_epoch = None;
     }
     let revision = doc.dom().revision();
-    if state.cosmetic_doc_epoch != state.document_epoch || revision != state.cosmetic_dom_revision
-    {
+    if state.cosmetic_doc_epoch != state.document_epoch || revision != state.cosmetic_dom_revision {
         let (hidden, styled) = cosmetic_matched_nodes(
             doc.dom(),
             &state.cosmetic_selectors,
@@ -9430,27 +9542,29 @@ fn restyle_dirty_set(
 ) -> Vec<NodeId> {
     let mut dirty: HashSet<NodeId> = changed.iter().copied().collect();
     if (reach.descendants || reach.siblings || reach.ancestors)
-        && let Some(doc) = state.document.as_ref() {
-            let dom = doc.dom();
-            for &id in changed {
-                if reach.descendants {
-                    collect_descendants(dom, id, &mut dirty);
+        && let Some(doc) = state.document.as_ref()
+    {
+        let dom = doc.dom();
+        for &id in changed {
+            if reach.descendants {
+                collect_descendants(dom, id, &mut dirty);
+            }
+            if reach.siblings
+                && let Some(parent) = dom.get(id).and_then(|n| n.parent)
+            {
+                for &sib in dom.children(parent) {
+                    dirty.insert(sib);
                 }
-                if reach.siblings
-                    && let Some(parent) = dom.get(id).and_then(|n| n.parent) {
-                        for &sib in dom.children(parent) {
-                            dirty.insert(sib);
-                        }
-                    }
-                if reach.ancestors {
-                    let mut cur = dom.get(id).and_then(|n| n.parent);
-                    while let Some(parent) = cur {
-                        dirty.insert(parent);
-                        cur = dom.get(parent).and_then(|n| n.parent);
-                    }
+            }
+            if reach.ancestors {
+                let mut cur = dom.get(id).and_then(|n| n.parent);
+                while let Some(parent) = cur {
+                    dirty.insert(parent);
+                    cur = dom.get(parent).and_then(|n| n.parent);
                 }
             }
         }
+    }
     // Stage 10 Rec 4: `:has()` anchors are ancestors of the changed
     // element, so they belong in this same expansion. The re-check
     // is still stubbed (returns no nodes — `:has()` matching is not
@@ -9547,11 +9661,7 @@ fn has_features_for(state: &TabState, id: NodeId) -> Vec<pluto_css::HasArgFeatur
 }
 
 /// All descendants of `id` (exclusive), into `out`.
-fn collect_descendants(
-    dom: &pluto_html::Dom,
-    id: NodeId,
-    out: &mut HashSet<NodeId>,
-) {
+fn collect_descendants(dom: &pluto_html::Dom, id: NodeId, out: &mut HashSet<NodeId>) {
     for &child in dom.children(id) {
         out.insert(child);
         collect_descendants(dom, child, out);
@@ -9691,9 +9801,10 @@ async fn handle_pointer_down(
     // on pointer-up) — a click on an input focuses it first.
     if state.focused != Some(target)
         && let Some(doc) = state.document.as_ref()
-            && is_focusable(doc.dom(), target) {
-                set_focus(state, events, Some(target)).await;
-            }
+        && is_focusable(doc.dom(), target)
+    {
+        set_focus(state, events, Some(target)).await;
+    }
     if button == Some(0) {
         state.pointer_down_target = Some(target);
     }
@@ -9797,7 +9908,12 @@ async fn handle_pointer_up(
         // Record 171: a `javascript:` link in a no-JS view does
         // nothing — no execution (there is no realm) and no
         // error-page navigation either.
-        if state.scripting || !url.trim_start().to_ascii_lowercase().starts_with("javascript:") {
+        if state.scripting
+            || !url
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("javascript:")
+        {
             start_navigation(state, url);
         }
     } else if let Some(js) = state.tab_js.as_mut() {
@@ -9901,10 +10017,7 @@ async fn scroll_rects_into_view(
         return;
     }
     let (max_x, max_y) = page_max_scroll(state).await;
-    let clamped = (
-        target_x.clamp(0.0, max_x),
-        target_y.clamp(0.0, max_y),
-    );
+    let clamped = (target_x.clamp(0.0, max_x), target_y.clamp(0.0, max_y));
     if clamped != state.viewport_scroll {
         let (dx, dy) = (clamped.0 - vx, clamped.1 - vy);
         state.viewport_scroll = clamped;
@@ -9942,6 +10055,9 @@ async fn apply_viewport_scroll(
     state: &mut TabState,
     events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
 ) -> bool {
+    if let Some(js) = state.tab_js.as_mut() {
+        js.dispatch_window_event("scroll");
+    }
     let started = std::time::Instant::now();
     let (canvas_live, canvas_new, svg_images) = collect_canvas_state(state);
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -10233,17 +10349,18 @@ async fn handle_key(
     if !pressed {
         // A real `keyup` on the focused element (Stage 13 Rec 2).
         if let Some(focused) = state.focused
-            && let Some(js) = state.tab_js.as_mut() {
-                let _ = js.dispatch_typed_event_sync(
-                    focused,
-                    "keyup",
-                    true,
-                    TypedEventKind::Keyboard {
-                        key: key.to_string(),
-                        code: key_code(key),
-                    },
-                );
-            }
+            && let Some(js) = state.tab_js.as_mut()
+        {
+            let _ = js.dispatch_typed_event_sync(
+                focused,
+                "keyup",
+                true,
+                TypedEventKind::Keyboard {
+                    key: key.to_string(),
+                    code: key_code(key),
+                },
+            );
+        }
         return;
     }
     // Cancelable `keydown` on the focused element: a prevented
@@ -10276,10 +10393,10 @@ async fn handle_key(
     // Enter on a focused control submits / resets its form.
     if key == "Enter"
         && let Some(focused) = state.focused
-            && submit_on_enter(state, events, focused).await
-        {
-            return;
-        }
+        && submit_on_enter(state, events, focused).await
+    {
+        return;
+    }
     match key {
         "Tab" => move_focus(state, events, !modifiers.shift).await,
         "Enter" | " " => activate_focused(state, events, key).await,
@@ -10287,12 +10404,8 @@ async fn handle_key(
         "ArrowUp" => scroll_focused_or_viewport(state, events, 0.0, -40.0).await,
         "ArrowRight" => scroll_focused_or_viewport(state, events, 40.0, 0.0).await,
         "ArrowLeft" => scroll_focused_or_viewport(state, events, -40.0, 0.0).await,
-        "PageDown" => {
-            scroll_focused_or_viewport(state, events, 0.0, state.css_viewport().1).await
-        }
-        "PageUp" => {
-            scroll_focused_or_viewport(state, events, 0.0, -state.css_viewport().1).await
-        }
+        "PageDown" => scroll_focused_or_viewport(state, events, 0.0, state.css_viewport().1).await,
+        "PageUp" => scroll_focused_or_viewport(state, events, 0.0, -state.css_viewport().1).await,
         // `Home` and `End` jump to the ends of the page: a huge
         // delta is "scroll to the top / bottom" — `emit_scroll_viewport`
         // clamps it at the page maximum (zero at the top), so the
@@ -10463,10 +10576,7 @@ async fn scroll_focused_or_viewport(
             // nothing, so it falls through to the viewport below —
             // keyboard scroll has no `overscroll-behavior` stop.
             let (max_x, max_y) = container_max_scroll(state, focused).await;
-            let (nx, ny) = (
-                (ox + dx).clamp(0.0, max_x),
-                (oy + dy).clamp(0.0, max_y),
-            );
+            let (nx, ny) = ((ox + dx).clamp(0.0, max_x), (oy + dy).clamp(0.0, max_y));
             if (nx, ny) != (ox, oy) {
                 apply_scrolls(state, events, vec![(focused, nx, ny)]).await;
                 run_intersection_observer_step(state).await;
@@ -10507,6 +10617,7 @@ async fn resize(
     // already matches `state.viewport`'s initial value.
     if let Some(js) = state.tab_js.as_mut() {
         js.set_viewport(css.0, css.1);
+        js.dispatch_window_event("resize");
     }
     // M6 Phase 3 (Rec 11): the engine resolves viewport units
     // against the current viewport.
@@ -10729,7 +10840,11 @@ mod tests {
         unsafe {
             std::env::set_var("HOME", &dir);
         }
-        WorkerHomeGuard { old, dir, _lock: lock }
+        WorkerHomeGuard {
+            old,
+            dir,
+            _lock: lock,
+        }
     }
 
     /// Drive the worker directly (no iced): send commands in, read
@@ -10781,14 +10896,12 @@ mod tests {
         // `invalid_url` and rendered the error page).
         let mut committed = false;
         let bytes = loop {
-            let msg = tokio::time::timeout(
-                Duration::from_secs(20),
-                recv_renderer_message(&mut browser),
-            )
-            .await
-            .expect("first reply arrives in time")
-            .expect("recv succeeds")
-            .expect("a message arrives");
+            let msg =
+                tokio::time::timeout(Duration::from_secs(20), recv_renderer_message(&mut browser))
+                    .await
+                    .expect("first reply arrives in time")
+                    .expect("recv succeeds")
+                    .expect("a message arrives");
             match msg {
                 RendererToBrowser::SubmitDisplayList { bytes, .. } => break bytes,
                 RendererToBrowser::DidCommit { url, .. } => {
@@ -10801,7 +10914,9 @@ mod tests {
                 RendererToBrowser::Heartbeat
                 | RendererToBrowser::SandboxReport { .. }
                 | RendererToBrowser::RendererMode { .. } => {}
-                other => panic!("unexpected renderer message before the display list, got {other:?}"),
+                other => {
+                    panic!("unexpected renderer message before the display list, got {other:?}")
+                }
             }
         };
         assert!(committed, "DidCommit arrived for the blank page");
@@ -10862,6 +10977,7 @@ mod tests {
             Some(Duration::from_secs(WATCHDOG_SECS_DEFAULT)),
             &[],
             true,
+            TabEngineKind::QuickJs,
         ));
         let event = tokio::time::timeout(Duration::from_secs(20), next_event(&mut output_rx))
             .await
@@ -10922,6 +11038,7 @@ mod tests {
             Some(Duration::from_secs(WATCHDOG_SECS_DEFAULT)),
             &[],
             true,
+            TabEngineKind::QuickJs,
         ));
         cmd_tx
             .send(BrowserToRenderer::CommitNavigation {
@@ -10940,8 +11057,7 @@ mod tests {
         assert!(
             matches!(
                 event,
-                RendererToBrowser::DidCommit { .. }
-                    | RendererToBrowser::SubmitDisplayList { .. }
+                RendererToBrowser::DidCommit { .. } | RendererToBrowser::SubmitDisplayList { .. }
             ),
             "fallback worker emits a navigation event, got {event:?}"
         );
@@ -11232,13 +11348,18 @@ mod tests {
                         return Some(list);
                     }
                 }
-                other => panic!("expected SubmitDisplayList while waiting for a colour, got {other:?}"),
+                other => {
+                    panic!("expected SubmitDisplayList while waiting for a colour, got {other:?}")
+                }
             }
         }
     }
 
     /// True when no event arrives within `timeout`.
-    async fn no_event_within(rx: &mut mpsc::Receiver<crate::EngineMessage>, timeout: Duration) -> bool {
+    async fn no_event_within(
+        rx: &mut mpsc::Receiver<crate::EngineMessage>,
+        timeout: Duration,
+    ) -> bool {
         tokio::time::timeout(timeout, next_event(rx)).await.is_err()
     }
 
@@ -11502,10 +11623,7 @@ mod tests {
         match next_event(&mut event_rx).await {
             RendererToBrowser::ScrollViewport { dx, dy } => {
                 assert_eq!(dx, 0.0);
-                assert!(
-                    (dy - (-100.0)).abs() < 0.01,
-                    "correction is -100, got {dy}"
-                );
+                assert!((dy - (-100.0)).abs() < 0.01, "correction is -100, got {dy}");
             }
             other => panic!("expected ScrollViewport correction after resize, got {other:?}"),
         }
@@ -11640,9 +11758,7 @@ mod tests {
         let mut first_titled = false;
         for _ in 0..50 {
             match next_renderer_event(&mut event_rx).await {
-                Some(RendererToBrowser::TitleChanged { title, .. })
-                    if title == "Other Page" =>
-                {
+                Some(RendererToBrowser::TitleChanged { title, .. }) if title == "Other Page" => {
                     first_titled = true;
                     break;
                 }
@@ -11653,7 +11769,9 @@ mod tests {
         assert!(first_titled, "the first page's title arrives");
         // Start the slow navigation (500 ms), then resize
         // mid-fetch — the stall's layout is the stale read.
-        cmd_tx.send(nav(slow.clone())).expect("worker takes the command");
+        cmd_tx
+            .send(nav(slow.clone()))
+            .expect("worker takes the command");
         tokio::time::sleep(Duration::from_millis(50)).await;
         cmd_tx
             .send(BrowserToRenderer::Resize {
@@ -11676,9 +11794,7 @@ mod tests {
                 RendererToBrowser::TitleChanged { title, .. } if title == "Other Page" => {
                     saw_old_title = true;
                 }
-                RendererToBrowser::TitleChanged { title, .. }
-                    if title == "Example Domain" =>
-                {
+                RendererToBrowser::TitleChanged { title, .. } if title == "Example Domain" => {
                     new_titled = true;
                 }
                 RendererToBrowser::DidCommit { url, .. } if url == slow => committed = true,
@@ -11745,7 +11861,6 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
-
     /// Mutable server state for the record-166 service worker
     /// proof: flip `offline` to simulate the server going
     /// away, change `data` / `sw_version` for the update flow.
@@ -11780,11 +11895,10 @@ mod tests {
                     .unwrap_or("/")
                     .to_string();
                 let snapshot = state.lock().unwrap().clone();
-                let (status, content_type, body): (u16, &str, String) =
-                    if snapshot.offline {
-                        (500, "text/plain", "server offline".to_string())
-                    } else if path == "/sw-page" {
-                        (
+                let (status, content_type, body): (u16, &str, String) = if snapshot.offline {
+                    (500, "text/plain", "server offline".to_string())
+                } else if path == "/sw-page" {
+                    (
                             200,
                             "text/html",
                             "<!doctype html><html><head><title>SW Page</title></head><body>\
@@ -11807,11 +11921,11 @@ mod tests {
                              </script></body></html>"
                                 .to_string(),
                         )
-                    } else if path == "/sw.js" && snapshot.sw_version == 1 {
-                        (
-                            200,
-                            "text/javascript",
-                            "self.addEventListener('install', (e) => { \
+                } else if path == "/sw.js" && snapshot.sw_version == 1 {
+                    (
+                        200,
+                        "text/javascript",
+                        "self.addEventListener('install', (e) => { \
                                e.waitUntil(caches.open('v1').then((c) => \
                                  c.addAll(['/sw-page', '/data.txt']))); \
                              }); \
@@ -11826,13 +11940,13 @@ mod tests {
                                    hit || fetch(e.request))); \
                                } \
                              });"
-                                .to_string(),
-                        )
-                    } else if path == "/sw.js" && snapshot.sw_version == 2 {
-                        (
-                            200,
-                            "text/javascript",
-                            "self.addEventListener('install', (e) => { \
+                        .to_string(),
+                    )
+                } else if path == "/sw.js" && snapshot.sw_version == 2 {
+                    (
+                        200,
+                        "text/javascript",
+                        "self.addEventListener('install', (e) => { \
                                self.skipWaiting(); \
                                e.waitUntil(caches.open('v2').then((c) => \
                                  c.addAll(['/sw-page', '/data.txt']))); \
@@ -11852,15 +11966,15 @@ mod tests {
                                    hit || fetch(e.request))); \
                                } \
                              });"
-                                .to_string(),
-                        )
-                    } else if path == "/data.txt" {
-                        (200, "text/plain", snapshot.data.clone())
-                    } else if path == "/api" {
-                        (200, "text/plain", "network-api".to_string())
-                    } else {
-                        (404, "text/plain", "not found".to_string())
-                    };
+                        .to_string(),
+                    )
+                } else if path == "/data.txt" {
+                    (200, "text/plain", snapshot.data.clone())
+                } else if path == "/api" {
+                    (200, "text/plain", "network-api".to_string())
+                } else {
+                    (404, "text/plain", "not found".to_string())
+                };
                 let reason = if status == 200 { "OK" } else { "Error" };
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n\
@@ -11875,10 +11989,7 @@ mod tests {
 
     /// Wait for a `sw:` title, panicking with the last titles
     /// seen on timeout.
-    async fn wait_sw_title(
-        event_rx: &mut mpsc::Receiver<crate::EngineMessage>,
-        want: &str,
-    ) {
+    async fn wait_sw_title(event_rx: &mut mpsc::Receiver<crate::EngineMessage>, want: &str) {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut seen: Vec<String> = Vec::new();
         while std::time::Instant::now() < deadline {
@@ -12031,7 +12142,6 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
-
     /// Record 169 functional proof over real HTTP: a page
     /// opens a database (upgrade creates store + index),
     /// writes records, queries by index and cursor; a reload
@@ -12051,11 +12161,7 @@ mod tests {
         navigate_to(&cmd_tx, page.clone());
         wait_sw_title(&mut event_rx, "idb:written:alpha,beta:2").await;
         // State persisted in the profile, per origin.
-        let idb_dir = home
-            .dir
-            .join(".config")
-            .join("pluto")
-            .join("indexeddb");
+        let idb_dir = home.dir.join(".config").join("pluto").join("indexeddb");
         let files: Vec<String> = std::fs::read_dir(&idb_dir)
             .expect("indexeddb profile dir exists")
             .filter_map(|entry| entry.ok())
@@ -12463,7 +12569,9 @@ mod tests {
         assert!(!sels.is_empty(), "the drag paints a highlight");
         for item in &sels {
             match item {
-                DisplayItem::SelectionRect { x, width, color, .. } => {
+                DisplayItem::SelectionRect {
+                    x, width, color, ..
+                } => {
                     assert_eq!(*color, pluto_paint::TEXT_SELECTION_COLOR);
                     assert!(
                         *x <= glyphs[0].0 + 0.5 && x + width >= glyphs[4].0,
@@ -12649,7 +12757,14 @@ mod tests {
         // inheritance moved the link row to ~y=99..118, the text
         // starts at x=48): navigates to the probe page.
         assert!(
-            click_navigates(&cmd_tx, &mut event_rx, 130.0, 108.0, Duration::from_secs(10)).await,
+            click_navigates(
+                &cmd_tx,
+                &mut event_rx,
+                130.0,
+                108.0,
+                Duration::from_secs(10)
+            )
+            .await,
             "click on the inline link text must navigate"
         );
         // The click's commit is followed by the probe page's
@@ -12990,11 +13105,7 @@ mod tests {
         // before the hash-scroll frame lands, so a
         // `SubmitDisplayList` may legitimately follow it.
         loop {
-            match tokio::time::timeout(
-                Duration::from_millis(200),
-                next_event(&mut event_rx),
-            )
-            .await
+            match tokio::time::timeout(Duration::from_millis(200), next_event(&mut event_rx)).await
             {
                 Err(_) => break,
                 Ok(
@@ -13470,10 +13581,10 @@ mod tests {
     async fn record159_favicon_failure_retries_and_ready_icon_is_adopted() {
         // 2x2 red PNG.
         const PNG: &[u8] = &[
-            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0,
-            0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156,
-            99, 252, 207, 192, 240, 159, 129, 129, 129, 129, 137, 1, 10, 0, 31, 23, 2, 2,
-            79, 148, 206, 190, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2,
+            8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 252, 207,
+            192, 240, 159, 129, 129, 129, 129, 137, 1, 10, 0, 31, 23, 2, 2, 79, 148, 206, 190, 0,
+            0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
         ];
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -13592,7 +13703,10 @@ mod tests {
                 break;
             }
         }
-        assert!(delivered, "favicon retry on reload did not deliver the icon");
+        assert!(
+            delivered,
+            "favicon retry on reload did not deliver the icon"
+        );
         assert!(
             icon_hits.load(std::sync::atomic::Ordering::SeqCst) >= 3,
             "icon was actually re-fetched"
@@ -13624,8 +13738,7 @@ mod tests {
         assert_eq!(batch.len(), 128);
         assert_eq!(dropped.len(), 72);
         assert_eq!(dropped[0], "http://example.com/sheet128.css");
-        let (batch, dropped) =
-            late_stylesheet_batch(vec!["http://example.com/a.css".to_string()]);
+        let (batch, dropped) = late_stylesheet_batch(vec!["http://example.com/a.css".to_string()]);
         assert_eq!(batch.len(), 1);
         assert!(dropped.is_empty());
     }
@@ -13659,6 +13772,7 @@ mod tests {
             None,
             tokio::sync::mpsc::channel(100).0,
             true,
+            TabEngineKind::QuickJs,
         );
         let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         let mut doc = page::parse_document(
@@ -13748,7 +13862,10 @@ mod tests {
             match next_event(&mut event_rx).await {
                 RendererToBrowser::ScrollViewport { dx, dy } => {
                     assert_eq!(dx, 0.0);
-                    assert!((dy - (-52.0)).abs() < 0.01, "leftover delta is -52, got {dy}");
+                    assert!(
+                        (dy - (-52.0)).abs() < 0.01,
+                        "leftover delta is -52, got {dy}"
+                    );
                 }
                 other => panic!("expected ScrollViewport with the leftover, got {other:?}"),
             }
@@ -14041,15 +14158,11 @@ mod tests {
         assert_eq!(load_and_count(&cmd_tx, &mut event_rx, url).await, 1);
         let no_modifiers = pluto_ipc::Modifiers::default();
         send_click(&cmd_tx, 150.0, 20.0);
-        let has_caret = wait_for_list(
-            &mut event_rx,
-            Duration::from_secs(5),
-            |list| {
-                list.0
-                    .iter()
-                    .any(|i| matches!(i, DisplayItem::Caret { .. }))
-            },
-        )
+        let has_caret = wait_for_list(&mut event_rx, Duration::from_secs(5), |list| {
+            list.0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::Caret { .. }))
+        })
         .await
         .is_some();
         assert!(has_caret, "click did not focus the textarea (no caret)");
@@ -14064,7 +14177,6 @@ mod tests {
             .expect("worker takes Shutdown");
         handle.await.expect("worker task ends cleanly");
     }
-
 
     /// Google search on-box 2026-11-29: after hitting Enter the
     /// results page's leading `<noscript>` block painted as raw
@@ -14099,7 +14211,6 @@ mod tests {
             .expect("worker takes Shutdown");
         handle.await.expect("worker task ends cleanly");
     }
-
 
     /// Round 1 (site-compat): a page shaped like the Facebook
     /// login page — `application/json` + `application/ld+json`
@@ -14153,11 +14264,7 @@ mod tests {
             eprintln!("SKIP: /tmp/google.html fixture absent");
             return;
         };
-        let routes = std::sync::Arc::new(vec![(
-            "/".to_string(),
-            "text/html".to_string(),
-            html,
-        )]);
+        let routes = std::sync::Arc::new(vec![("/".to_string(), "text/html".to_string(), html)]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(serve_routes(listener, routes));
@@ -14176,10 +14283,7 @@ mod tests {
         let mut textareas: Vec<u64> = Vec::new();
         while let Some(node) = frontier.pop_front() {
             cmd_tx
-                .send(BrowserToRenderer::DevToolsDomChildren {
-                    node,
-                    epoch: 1,
-                })
+                .send(BrowserToRenderer::DevToolsDomChildren { node, epoch: 1 })
                 .expect("worker takes DevToolsDomChildren");
             let (_epoch, children) = wait_for_children(&mut event_rx, node).await;
             for child in children {
@@ -14195,15 +14299,10 @@ mod tests {
         let mut geometry = None;
         for id in textareas {
             cmd_tx
-                .send(BrowserToRenderer::DevToolsInspectNode {
-                    node: id,
-                    epoch: 1,
-                })
+                .send(BrowserToRenderer::DevToolsInspectNode { node: id, epoch: 1 })
                 .expect("worker takes DevToolsInspectNode");
             let (tag, g) = match wait_for_node(&mut event_rx, id).await {
-                RendererToBrowser::DevToolsNode {
-                    tag, geometry, ..
-                } => (tag, geometry),
+                RendererToBrowser::DevToolsNode { tag, geometry, .. } => (tag, geometry),
                 other => panic!("expected DevToolsNode, got {other:?}"),
             };
             let _ = tag;
@@ -14219,18 +14318,17 @@ mod tests {
         );
         let no_modifiers = pluto_ipc::Modifiers::default();
         send_click(&cmd_tx, cx, cy);
-        let has_caret = wait_for_list(
-            &mut event_rx,
-            Duration::from_secs(5),
-            |list| {
-                list.0
-                    .iter()
-                    .any(|i| matches!(i, DisplayItem::Caret { .. }))
-            },
-        )
+        let has_caret = wait_for_list(&mut event_rx, Duration::from_secs(5), |list| {
+            list.0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::Caret { .. }))
+        })
         .await
         .is_some();
-        assert!(has_caret, "click did not focus the real textarea (no caret)");
+        assert!(
+            has_caret,
+            "click did not focus the real textarea (no caret)"
+        );
         send_key(&cmd_tx, "h", "KeyH", no_modifiers);
         send_key(&cmd_tx, "i", "KeyI", no_modifiers);
         assert!(
@@ -14266,13 +14364,10 @@ mod tests {
         // Tab: focus lands on the first button — its glyphs turn
         // red. Record their height: the second button sits lower.
         send_key(&cmd_tx, "Tab", "Tab", no_modifiers);
-        let first_list = wait_for_glyph_color(
-            &mut event_rx,
-            [1.0, 0.0, 0.0, 1.0],
-            Duration::from_secs(5),
-        )
-        .await
-        .expect("Tab did not focus the first button");
+        let first_list =
+            wait_for_glyph_color(&mut event_rx, [1.0, 0.0, 0.0, 1.0], Duration::from_secs(5))
+                .await
+                .expect("Tab did not focus the first button");
         let first_red_y = glyph_colors(&first_list)
             .iter()
             .filter(|(c, _, _)| *c == [1.0, 0.0, 0.0, 1.0])
@@ -14288,13 +14383,10 @@ mod tests {
         // Tab again: focus moves to the second button — the red
         // glyphs sit lower on the page than the first button's.
         send_key(&cmd_tx, "Tab", "Tab", no_modifiers);
-        let second_list = wait_for_glyph_color(
-            &mut event_rx,
-            [1.0, 0.0, 0.0, 1.0],
-            Duration::from_secs(5),
-        )
-        .await
-        .expect("second Tab did not focus the second button");
+        let second_list =
+            wait_for_glyph_color(&mut event_rx, [1.0, 0.0, 0.0, 1.0], Duration::from_secs(5))
+                .await
+                .expect("second Tab did not focus the second button");
         let second_red_y = glyph_colors(&second_list)
             .iter()
             .filter(|(c, _, _)| *c == [1.0, 0.0, 0.0, 1.0])
@@ -14442,7 +14534,9 @@ mod tests {
                         return true;
                     }
                 }
-                other => panic!("expected SubmitDisplayList while waiting for glyphs, got {other:?}"),
+                other => {
+                    panic!("expected SubmitDisplayList while waiting for glyphs, got {other:?}")
+                }
             }
         }
     }
@@ -14787,9 +14881,7 @@ mod tests {
                     .iter()
                     .find(|(p, _, _)| *p == path)
                     .map(|(_, ct, b)| (ct.clone(), b.clone()))
-                    .unwrap_or_else(|| {
-                        ("text/plain".to_string(), b"not found".to_vec())
-                    });
+                    .unwrap_or_else(|| ("text/plain".to_string(), b"not found".to_vec()));
                 let status = if body == b"not found" {
                     "404 Not Found"
                 } else {
@@ -14828,7 +14920,11 @@ mod tests {
     async fn worker_js_image_load_event_fires() {
         let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body>            <span id=\"out\">?</span>            <script>const img = new Image();            img.onload = () => { document.getElementById('out').textContent = 'loaded'; };            img.onerror = () => { document.getElementById('out').textContent = 'failed'; };            img.src = '/pic.png';</script>            </body></html>";
         let routes = std::sync::Arc::new(vec![
-            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
             (
                 "/pic.png".to_string(),
                 "image/png".to_string(),
@@ -15010,8 +15106,7 @@ mod tests {
             .any(|t| t.contains("Uncaught (in promise)"));
         let console_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < console_deadline && !saw_unhandled {
-            let remaining =
-                console_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = console_deadline.saturating_duration_since(tokio::time::Instant::now());
             let msg = tokio::time::timeout(remaining, event_rx.next()).await;
             let Ok(Some(msg)) = msg else { break };
             if let crate::EngineMessage::RendererEvent(
@@ -15084,8 +15179,7 @@ mod tests {
         let mut listed = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         while tokio::time::Instant::now() < deadline {
-            let remaining =
-                deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let msg = tokio::time::timeout(remaining, event_rx.next()).await;
             let Ok(Some(msg)) = msg else { break };
             let crate::EngineMessage::RendererEvent(_, event) = msg else {
@@ -15109,9 +15203,7 @@ mod tests {
             "a 404 error body must never be executed as a script, console: {console_seen:?}"
         );
         assert!(
-            console_seen
-                .iter()
-                .any(|t| t.contains("not pre-fetched")),
+            console_seen.iter().any(|t| t.contains("not pre-fetched")),
             "a 404 module import must fail cleanly at link time, console: {console_seen:?}"
         );
         // Positive control: the inline module importing a GOOD
@@ -15174,10 +15266,7 @@ mod tests {
         for (source, want) in [
             ("window.__flipped", "$~"),
             ("window.__rbLen", "2"),
-            (
-                "document.getElementById('B:0').previousSibling.data",
-                "$~",
-            ),
+            ("document.getElementById('B:0').previousSibling.data", "$~"),
         ] {
             cmd_tx
                 .send(BrowserToRenderer::DevToolsEval {
@@ -15197,11 +15286,7 @@ mod tests {
                 }
             })
             .await;
-            assert_eq!(
-                got.expect("eval answers in time"),
-                want,
-                "for {source}"
-            );
+            assert_eq!(got.expect("eval answers in time"), want, "for {source}");
         }
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
@@ -15264,7 +15349,10 @@ mod tests {
             ("document.querySelectorAll('p')[0].lang === 'en'", "true"),
             ("document.querySelectorAll('p')[1].lang === 'ar'", "true"),
             ("document.querySelectorAll('p')[5].lang === 'es'", "true"),
-            ("document.querySelector('a[href*=\"iana.org\"]') !== null", "true"),
+            (
+                "document.querySelector('a[href*=\"iana.org\"]') !== null",
+                "true",
+            ),
             ("document.querySelector('svg') !== null", "true"),
             (
                 "document.querySelector('svg').namespaceURI",
@@ -15429,7 +15517,6 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
-
     /// M4: a throwing script does not kill later scripts or the
     /// loop — the script after the throw runs, and a timer set by
     /// it still fires.
@@ -15505,10 +15592,7 @@ mod tests {
                             saw_console = true;
                         }
                     }
-                    crate::EngineMessage::RendererEvent(
-                        _,
-                        RendererToBrowser::DidCommit { .. },
-                    ) => {
+                    crate::EngineMessage::RendererEvent(_, RendererToBrowser::DidCommit { .. }) => {
                         committed = true;
                     }
                     crate::EngineMessage::RendererEvent(_, _) => {}
@@ -15619,9 +15703,10 @@ mod tests {
                         _,
                         RendererToBrowser::ConsoleLines { lines },
                     ) => {
-                        if lines.iter().any(|(level, message)| {
-                            level == "error" && message.contains("img-src")
-                        }) {
+                        if lines
+                            .iter()
+                            .any(|(level, message)| level == "error" && message.contains("img-src"))
+                        {
                             return;
                         }
                     }
@@ -15761,11 +15846,7 @@ mod tests {
     async fn record124_meta_csp_blocks_external_script() {
         let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><script src=\"/blocked.js\"></script></body></html>";
         let routes = std::sync::Arc::new(vec![
-            (
-                "/".to_string(),
-                "text/html".to_string(),
-                page.to_string(),
-            ),
+            ("/".to_string(), "text/html".to_string(), page.to_string()),
             (
                 "/blocked.js".to_string(),
                 "text/javascript".to_string(),
@@ -15869,13 +15950,7 @@ mod tests {
             })
             .expect("worker takes the command");
         assert!(
-            wait_for_console_line(
-                &mut event_rx,
-                "data-ran",
-                None,
-                Duration::from_secs(20)
-            )
-            .await,
+            wait_for_console_line(&mut event_rx, "data-ran", None, Duration::from_secs(20)).await,
             "timed out waiting for the data: script's log"
         );
         cmd_tx
@@ -16081,13 +16156,8 @@ mod tests {
             "timed out waiting for the page to commit"
         );
         assert!(
-            !wait_for_console_line(
-                &mut event_rx,
-                "sandbox-ran",
-                None,
-                Duration::from_secs(5)
-            )
-            .await,
+            !wait_for_console_line(&mut event_rx, "sandbox-ran", None, Duration::from_secs(5))
+                .await,
             "sandboxed script ran despite the sandbox directive"
         );
         cmd_tx
@@ -16122,13 +16192,8 @@ mod tests {
             })
             .expect("worker takes the command");
         assert!(
-            wait_for_console_line(
-                &mut event_rx,
-                "sandbox-ran",
-                None,
-                Duration::from_secs(20)
-            )
-            .await,
+            wait_for_console_line(&mut event_rx, "sandbox-ran", None, Duration::from_secs(20))
+                .await,
             "timed out waiting for the allowed script's log"
         );
         cmd_tx
@@ -16241,11 +16306,7 @@ mod tests {
         let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'\"><script src=\"/listener.js\"></script><script>console.log('blocked-ran');</script></body></html>";
         let listener_js = "document.addEventListener('securitypolicyviolation', function(e) { console.log('VIOLATION:' + e.blockedURI + '|' + e.effectiveDirective + '|' + e.disposition); });";
         let routes = std::sync::Arc::new(vec![
-            (
-                "/".to_string(),
-                "text/html".to_string(),
-                page.to_string(),
-            ),
+            ("/".to_string(), "text/html".to_string(), page.to_string()),
             (
                 "/listener.js".to_string(),
                 "text/javascript".to_string(),
@@ -16312,13 +16373,7 @@ mod tests {
             "timed out waiting for the page to commit"
         );
         assert!(
-            !wait_for_console_line(
-                &mut event_rx,
-                "module-ran",
-                None,
-                Duration::from_secs(5)
-            )
-            .await,
+            !wait_for_console_line(&mut event_rx, "module-ran", None, Duration::from_secs(5)).await,
             "inline module ran despite script-src 'none'"
         );
         cmd_tx
@@ -16352,13 +16407,7 @@ mod tests {
             })
             .expect("worker takes the command");
         assert!(
-            wait_for_console_line(
-                &mut event_rx,
-                "module-ran",
-                None,
-                Duration::from_secs(20)
-            )
-            .await,
+            wait_for_console_line(&mut event_rx, "module-ran", None, Duration::from_secs(20)).await,
             "timed out waiting for the inline module's log"
         );
         cmd_tx
@@ -16568,10 +16617,7 @@ mod tests {
                     "computed has width: {computed:?}"
                 );
                 assert!(
-                    computed.contains(&(
-                        "background-color".to_string(),
-                        "#eeeeee".to_string()
-                    )),
+                    computed.contains(&("background-color".to_string(), "#eeeeee".to_string())),
                     "computed has background: {computed:?}"
                 );
                 let b = geometry.expect("the div has a box");
@@ -16601,16 +16647,18 @@ mod tests {
             })
             .expect("worker takes DevToolsHighlight");
         let list = wait_for_list(&mut event_rx, Duration::from_secs(20), |list| {
-            list.0.iter().any(|i| matches!(
-                i,
-                DisplayItem::Highlight {
-                    x,
-                    y,
-                    width,
-                    height,
-                    ..
-                } if (*x, *y, *width, *height) == (0.0, 0.0, 200.0, 100.0)
-            ))
+            list.0.iter().any(|i| {
+                matches!(
+                    i,
+                    DisplayItem::Highlight {
+                        x,
+                        y,
+                        width,
+                        height,
+                        ..
+                    } if (*x, *y, *width, *height) == (0.0, 0.0, 200.0, 100.0)
+                )
+            })
         })
         .await
         .expect("a submit carrying the highlight arrives");
@@ -16634,7 +16682,10 @@ mod tests {
         .await
         .expect("a submit without the highlight arrives");
         assert!(
-            !list.0.iter().any(|i| matches!(i, DisplayItem::Highlight { .. })),
+            !list
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::Highlight { .. })),
             "the highlight is gone after clearing"
         );
         // A stale-epoch ask answers empty with the current epoch.
@@ -16729,10 +16780,7 @@ mod tests {
             .id;
         // Inspect: the author rule wins red.
         cmd_tx
-            .send(BrowserToRenderer::DevToolsInspectNode {
-                node: p,
-                epoch: 1,
-            })
+            .send(BrowserToRenderer::DevToolsInspectNode { node: p, epoch: 1 })
             .expect("worker takes DevToolsInspectNode");
         match wait_for_node(&mut event_rx, p).await {
             RendererToBrowser::DevToolsNode {
@@ -16744,7 +16792,9 @@ mod tests {
                 );
                 let author = matched
                     .iter()
-                    .find(|r| r.selector == "p" && r.origin == pluto_ipc::DevToolsRuleOrigin::Author)
+                    .find(|r| {
+                        r.selector == "p" && r.origin == pluto_ipc::DevToolsRuleOrigin::Author
+                    })
                     .expect("the author p rule is retained");
                 let color = author
                     .declarations
@@ -16767,10 +16817,7 @@ mod tests {
             })
             .expect("worker takes DevToolsStyleOverride");
         cmd_tx
-            .send(BrowserToRenderer::DevToolsInspectNode {
-                node: p,
-                epoch: 1,
-            })
+            .send(BrowserToRenderer::DevToolsInspectNode { node: p, epoch: 1 })
             .expect("worker takes DevToolsInspectNode");
         match wait_for_node(&mut event_rx, p).await {
             RendererToBrowser::DevToolsNode {
@@ -16793,7 +16840,9 @@ mod tests {
                 assert!(color.winning, "the override wins its property");
                 let author = matched
                     .iter()
-                    .find(|r| r.selector == "p" && r.origin == pluto_ipc::DevToolsRuleOrigin::Author)
+                    .find(|r| {
+                        r.selector == "p" && r.origin == pluto_ipc::DevToolsRuleOrigin::Author
+                    })
                     .expect("the author p rule is still retained");
                 assert!(
                     !author
@@ -16818,10 +16867,7 @@ mod tests {
             })
             .expect("worker takes DevToolsStyleOverride");
         cmd_tx
-            .send(BrowserToRenderer::DevToolsInspectNode {
-                node: p,
-                epoch: 1,
-            })
+            .send(BrowserToRenderer::DevToolsInspectNode { node: p, epoch: 1 })
             .expect("worker takes DevToolsInspectNode");
         match wait_for_node(&mut event_rx, p).await {
             RendererToBrowser::DevToolsNode { computed, .. } => {
@@ -16844,10 +16890,7 @@ mod tests {
             })
             .expect("worker takes DevToolsStyleOverride");
         cmd_tx
-            .send(BrowserToRenderer::DevToolsInspectNode {
-                node: p,
-                epoch: 1,
-            })
+            .send(BrowserToRenderer::DevToolsInspectNode { node: p, epoch: 1 })
             .expect("worker takes DevToolsInspectNode");
         match wait_for_node(&mut event_rx, p).await {
             RendererToBrowser::DevToolsNode {
@@ -16865,7 +16908,9 @@ mod tests {
                 );
                 let author = matched
                     .iter()
-                    .find(|r| r.selector == "p" && r.origin == pluto_ipc::DevToolsRuleOrigin::Author)
+                    .find(|r| {
+                        r.selector == "p" && r.origin == pluto_ipc::DevToolsRuleOrigin::Author
+                    })
                     .expect("the author p rule is retained");
                 assert!(
                     author
@@ -16906,10 +16951,7 @@ mod tests {
         let page1_url = format!("http://127.0.0.1:{}/", addr.port());
         let page2_url = format!("http://127.0.0.1:{}/page2", addr.port());
         // "page-one" (8).
-        assert_eq!(
-            load_and_count(&cmd_tx, &mut event_rx, page1_url).await,
-            8
-        );
+        assert_eq!(load_and_count(&cmd_tx, &mut event_rx, page1_url).await, 8);
         // Navigate away well before the 500 ms timer fires.
         cmd_tx
             .send(BrowserToRenderer::CommitNavigation {
@@ -17057,11 +17099,18 @@ mod tests {
         // A real tab: `TabState::new` reads the security profile,
         // `tab_js()` builds the tab backends, loading permissions.
         let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
-        let mut state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0, true);
-        state.tab_js();
-        let backends = std::sync::Arc::new(
-            state.tab_backends.take().expect("tab backends built"),
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+            true,
+            TabEngineKind::QuickJs,
         );
+        state.tab_js();
+        let backends = std::sync::Arc::new(state.tab_backends.take().expect("tab backends built"));
         let dir = crate::security::profile_dir().expect("profile dir resolves");
         for round in 0..10 {
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
@@ -17076,10 +17125,7 @@ mod tests {
                             "https://race{round}-{w}-{i}.example/"
                         ));
                         let mut store = crate::js_host::permissions::load_permissions();
-                        store.grant_persistent_storage_at(
-                            &origin,
-                            std::time::SystemTime::now(),
-                        );
+                        store.grant_persistent_storage_at(&origin, std::time::SystemTime::now());
                         crate::js_host::permissions::save_permissions(&mut store);
                         // Every published state must parse: a
                         // corrupt publication is the race.
@@ -17104,10 +17150,9 @@ mod tests {
             for h in handles {
                 h.join().unwrap();
             }
-            let text = std::fs::read_to_string(
-                dir.join(crate::js_host::permissions::PERMISSIONS_FILE),
-            )
-            .expect("permissions file exists");
+            let text =
+                std::fs::read_to_string(dir.join(crate::js_host::permissions::PERMISSIONS_FILE))
+                    .expect("permissions file exists");
             crate::js_host::storage::parse_json(&text)
                 .expect("permissions file parses after the round");
         }
@@ -17129,6 +17174,7 @@ mod tests {
             None,
             events_tx,
             true,
+            TabEngineKind::QuickJs,
         );
         let js = state.tab_js();
         js.eval_script(
@@ -17183,6 +17229,7 @@ mod tests {
             None,
             events_tx,
             true,
+            TabEngineKind::QuickJs,
         );
         let events = state.events.clone();
         assert_eq!(state.host.lock().unwrap().opener_tab_id(), None);
@@ -17238,6 +17285,7 @@ mod tests {
             None,
             events_tx,
             true,
+            TabEngineKind::QuickJs,
         );
         let events = state.events.clone();
         let js = state.tab_js();
@@ -17288,9 +17336,18 @@ mod tests {
 
     #[test]
     fn visited_key_strips_fragment() {
-        assert_eq!(visited_key("https://example.com/a#b"), "https://example.com/a");
-        assert_eq!(visited_key("https://example.com/a"), "https://example.com/a");
-        assert_eq!(visited_key("https://example.com/a#"), "https://example.com/a");
+        assert_eq!(
+            visited_key("https://example.com/a#b"),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            visited_key("https://example.com/a"),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            visited_key("https://example.com/a#"),
+            "https://example.com/a"
+        );
         assert_eq!(visited_key("about:blank"), "about:blank");
     }
 
@@ -17306,13 +17363,19 @@ mod tests {
             let mut store = crate::history::HistoryStore::load();
             store.record_visit("https://example.com/a");
             store.record_visit("https://example.com/b#frag");
-            store.record_title(
-                "https://example.com/b#frag",
-                Some("B Page".to_string()),
-            );
+            store.record_title("https://example.com/b#frag", Some("B Page".to_string()));
         }
         let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
-        let state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0, true);
+        let state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+            true,
+            TabEngineKind::QuickJs,
+        );
         assert!(state.visited_urls.contains("https://example.com/a"));
         // The fragment is stripped on seed, as on commit.
         assert!(state.visited_urls.contains("https://example.com/b"));
@@ -17325,7 +17388,16 @@ mod tests {
                 .join(crate::history::HISTORY_FILE),
         );
         let (layout_tx, _layout_rx) = std::sync::mpsc::channel::<LayoutJob>();
-        let fresh = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0, true);
+        let fresh = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+            true,
+            TabEngineKind::QuickJs,
+        );
         assert!(fresh.visited_urls.is_empty());
     }
 
@@ -17587,9 +17659,17 @@ mod tests {
             .name("pluto-layout".to_string())
             .spawn(move || layout_thread(layout_rx))
             .expect("layout actor thread spawns");
-        let mut state = TabState::new(layout_tx, tokio::runtime::Handle::current(), 0, &SharedLoader::new(), None, tokio::sync::mpsc::channel(100).0, true);
-        let (events_tx, mut events_rx) =
-            tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        let mut state = TabState::new(
+            layout_tx,
+            tokio::runtime::Handle::current(),
+            0,
+            &SharedLoader::new(),
+            None,
+            tokio::sync::mpsc::channel(100).0,
+            true,
+            TabEngineKind::QuickJs,
+        );
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         let doc = page::parse_document(EXAMPLE_COM);
         let submitted = layout_and_submit(
             &mut state,
@@ -17614,7 +17694,9 @@ mod tests {
         // retained tree), and the recorded kind says so — not a
         // fallback, so the fallback rate stays undefined.
         assert_eq!(
-            state.frame_times().layout_kind_count(RelayoutKind::ColdBuild),
+            state
+                .frame_times()
+                .layout_kind_count(RelayoutKind::ColdBuild),
             1
         );
         assert_eq!(state.frame_times().fallback_rate(), None);
@@ -17622,7 +17704,10 @@ mod tests {
             .frame_times()
             .p50(FramePhase::Total)
             .expect("one recorded frame has a p50");
-        assert!(p50.is_finite() && p50 > 0.0, "p50 total is a real time: {p50}");
+        assert!(
+            p50.is_finite() && p50 > 0.0,
+            "p50 total is a real time: {p50}"
+        );
         assert!(
             state.frame_times().p50(FramePhase::Layout).is_some(),
             "the layout phase was attributed"
@@ -17638,7 +17723,9 @@ mod tests {
         // Stage 12 Rec 3: the scroll frame records NothingToDo
         // (no layout ran), and the summary carries the kinds.
         assert_eq!(
-            state.frame_times().layout_kind_count(RelayoutKind::NothingToDo),
+            state
+                .frame_times()
+                .layout_kind_count(RelayoutKind::NothingToDo),
             1
         );
         assert!(
@@ -17667,13 +17754,8 @@ mod tests {
         );
         let selectors = pluto_css::parse_selectors(".ad-banner, #sponsor");
         assert_eq!(selectors.len(), 2);
-        let (hidden, styled) = cosmetic_matched_nodes(
-            &dom,
-            &selectors,
-            &[],
-            &[],
-            &ElementState::default(),
-        );
+        let (hidden, styled) =
+            cosmetic_matched_nodes(&dom, &selectors, &[], &[], &ElementState::default());
         assert_eq!(hidden.len(), 2);
         assert!(styled.is_empty(), "no :style( rules, no styles");
         let ad = dom
@@ -17711,9 +17793,9 @@ mod tests {
             None,
             tokio::sync::mpsc::channel(100).0,
             true,
+            TabEngineKind::QuickJs,
         );
-        let (events_tx, mut events_rx) =
-            tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         // A user list with one domain-anchored hide rule.
         state.loader.blocker().lock().unwrap().load_list(
             pluto_net::blocker::ListSource::User,
@@ -17816,10 +17898,7 @@ mod tests {
             &dom,
             &[],
             &[(upward_sel, UpwardParsed::Matching(wrapper_sel))],
-            &[(
-                ad_sel,
-                vec![("color".to_string(), "red".to_string())],
-            )],
+            &[(ad_sel, vec![("color".to_string(), "red".to_string())])],
             &ElementState::default(),
         );
         assert_eq!(hidden.len(), 1, "only the wrapper hides");
@@ -17854,9 +17933,9 @@ mod tests {
             None,
             tokio::sync::mpsc::channel(100).0,
             true,
+            TabEngineKind::QuickJs,
         );
-        let (events_tx, mut events_rx) =
-            tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         // A user list with one domain-anchored `:style(` rule.
         state.loader.blocker().lock().unwrap().load_list(
             pluto_net::blocker::ListSource::User,
@@ -17945,9 +18024,9 @@ mod tests {
             None,
             tokio::sync::mpsc::channel(100).0,
             true,
+            TabEngineKind::QuickJs,
         );
-        let (events_tx, mut events_rx) =
-            tokio::sync::mpsc::channel::<RendererToBrowser>(100);
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         // A user list with one domain-anchored `:upward()` rule.
         state.loader.blocker().lock().unwrap().load_list(
             pluto_net::blocker::ListSource::User,
@@ -18042,15 +18121,20 @@ mod tests {
             None,
             tokio::sync::mpsc::channel(100).0,
             true,
+            TabEngineKind::QuickJs,
         );
         let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         // Page A: committed, three text divs in the body.
         let doc_a = page::parse_document(
             "<!doctype html><html><head><title>A</title></head><body><div>one</div><div>two</div><div>three</div></body></html>",
         );
-        state.host.lock().unwrap().set_dom(std::sync::Arc::new(
-            std::sync::Mutex::new(doc_a.dom().clone()),
-        ));
+        state
+            .host
+            .lock()
+            .unwrap()
+            .set_dom(std::sync::Arc::new(std::sync::Mutex::new(
+                doc_a.dom().clone(),
+            )));
         state.host.lock().unwrap().set_document(&doc_a);
         let submitted = layout_and_submit(
             &mut state,
@@ -18090,9 +18174,13 @@ mod tests {
             }
             found.expect("B has a #log div")
         };
-        state.host.lock().unwrap().set_dom(std::sync::Arc::new(
-            std::sync::Mutex::new(doc_b.dom().clone()),
-        ));
+        state
+            .host
+            .lock()
+            .unwrap()
+            .set_dom(std::sync::Arc::new(std::sync::Mutex::new(
+                doc_b.dom().clone(),
+            )));
         state.host.lock().unwrap().set_document(&doc_b);
         state.host.lock().unwrap().mark_dirty(&[log_id]);
         // The mid-navigation tick: pre-fix this ran the
@@ -18107,12 +18195,16 @@ mod tests {
             "the mid-navigation tick records a frame"
         );
         assert_eq!(
-            state.frame_times().layout_kind_count(RelayoutKind::FullLayout),
+            state
+                .frame_times()
+                .layout_kind_count(RelayoutKind::FullLayout),
             1,
             "the mid-navigation tick takes the full-build path"
         );
         assert_eq!(
-            state.frame_times().layout_kind_count(RelayoutKind::SubtreeLayout),
+            state
+                .frame_times()
+                .layout_kind_count(RelayoutKind::SubtreeLayout),
             0,
             "no subtree layout runs against the previous page's tree"
         );
@@ -18141,6 +18233,7 @@ mod tests {
             None,
             tokio::sync::mpsc::channel(100).0,
             true,
+            TabEngineKind::QuickJs,
         );
         let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         let doc = page::parse_document(
@@ -18151,9 +18244,13 @@ mod tests {
         // its live Dom (and sheet) at this document, or the
         // restyle-triggered rebuilds during the drag re-lay out an
         // empty Dom and the glyphs vanish mid-drag.
-        state.host.lock().unwrap().set_dom(std::sync::Arc::new(
-            std::sync::Mutex::new(doc.dom().clone()),
-        ));
+        state
+            .host
+            .lock()
+            .unwrap()
+            .set_dom(std::sync::Arc::new(std::sync::Mutex::new(
+                doc.dom().clone(),
+            )));
         state.host.lock().unwrap().set_document(&doc);
         let submitted = layout_and_submit(
             &mut state,
@@ -18238,10 +18335,9 @@ mod tests {
         .await
         .expect("typing did not paint 'hi' + counts + caret");
         assert!(
-            list.0.iter().any(|item| matches!(
-                item,
-                DisplayItem::Caret { .. }
-            )),
+            list.0
+                .iter()
+                .any(|item| matches!(item, DisplayItem::Caret { .. })),
             "caret bar is painted while focused"
         );
         cmd_tx
@@ -18433,7 +18529,6 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
-
     /// Stage 13 Rec 12b: the bridge watchdog kills a hung renderer.
     /// The child hangs after its handshake (the hang hook, set on
     /// the child only), so it never sends a heartbeat or any event;
@@ -18476,6 +18571,7 @@ mod tests {
                 Some(Duration::from_secs(2)),
                 &[(crate::renderer_process::TEST_HANG_ENV, "1")],
                 true,
+                TabEngineKind::QuickJs,
             )
             .await
         });
@@ -18565,6 +18661,7 @@ mod tests {
                 Some(Duration::from_secs(WATCHDOG_SECS_DEFAULT)),
                 &[],
                 true,
+                TabEngineKind::QuickJs,
             )
             .await
         });
@@ -18635,11 +18732,7 @@ mod tests {
         let mut saw_facebook_after_reload = false;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while std::time::Instant::now() < deadline {
-            let msg = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                out_rx.recv(),
-            )
-            .await;
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv()).await;
             let Ok(Ok(crate::EngineMessage::RendererEvent(_, event))) = msg else {
                 continue;
             };
@@ -18749,8 +18842,11 @@ mod tests {
             "https://example.com/fonts/a.woff2"
         );
         assert_eq!(
-            resolve_font_url("https://example.com/css/main.css", "https://cdn.example.com/a.woff2")
-                .unwrap(),
+            resolve_font_url(
+                "https://example.com/css/main.css",
+                "https://cdn.example.com/a.woff2"
+            )
+            .unwrap(),
             "https://cdn.example.com/a.woff2"
         );
         assert_eq!(
@@ -18759,7 +18855,6 @@ mod tests {
         );
         assert!(resolve_font_url("not a url", "fonts/a.woff2").is_err());
     }
-
 
     /// Record 91, Bug A: a classic external script runs before the
     /// inline script that follows it, so the inline script sees the
@@ -18771,7 +18866,11 @@ mod tests {
     async fn classic_script_defines_dollar_before_inline_runs() {
         let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span id=\"out\">?</span><script src=\"/jq.js\"></script><script>document.getElementById('out').textContent = (typeof $ === 'function') ? 'dollar-ok' : 'dollar-missing';</script></body></html>";
         let routes = std::sync::Arc::new(vec![
-            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
             (
                 "/jq.js".to_string(),
                 "text/javascript".to_string(),
@@ -18788,7 +18887,10 @@ mod tests {
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");
         handle.await.expect("worker task ends cleanly");
-        assert_eq!(n, 9, "inline script must see $ defined by the classic script");
+        assert_eq!(
+            n, 9,
+            "inline script must see $ defined by the classic script"
+        );
     }
 
     /// Record 91, Bug A: per the HTML spec, a deferred script runs
@@ -18805,7 +18907,11 @@ mod tests {
     async fn inline_classic_runs_before_deferred_script_per_spec() {
         let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span id=\"out\">?</span><script defer src=\"/jq.js\"></script><script>document.getElementById('out').textContent = (typeof $ === 'function') ? 'dollar-ok' : 'dollar-missing';</script></body></html>";
         let routes = std::sync::Arc::new(vec![
-            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
             (
                 "/jq.js".to_string(),
                 "text/javascript".to_string(),
@@ -18861,7 +18967,11 @@ mod tests {
         })();"#;
         let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span id=\"out\">?</span><script src=\"/jq.js\"></script><script>document.getElementById('out').textContent = (typeof $ === 'function') ? 'dollar-ok' : 'dollar-missing';</script></body></html>";
         let routes = std::sync::Arc::new(vec![
-            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
             (
                 "/jq.js".to_string(),
                 "text/javascript".to_string(),
@@ -18899,7 +19009,11 @@ mod tests {
                 .unwrap_or_else(|e| panic!("record92 probe needs {dir}/{name}: {e}"))
         };
         let routes = std::sync::Arc::new(vec![
-            ("/".to_string(), "text/html".to_string(), read("wikipedia.html")),
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                read("wikipedia.html"),
+            ),
             (
                 "/portal/wikipedia.org/assets/img/Wikipedia-logo-v2.png".to_string(),
                 "image/png".to_string(),
@@ -18958,12 +19072,20 @@ mod tests {
                         .0
                         .iter()
                         .filter_map(|i| match i {
-                            DisplayItem::Image { x, y, width, height, .. }
-                            | DisplayItem::Blob { x, y, width, height, .. }
-                                if *width == 200.0 && *height == 183.0 =>
-                            {
-                                Some((*x, *y))
+                            DisplayItem::Image {
+                                x,
+                                y,
+                                width,
+                                height,
+                                ..
                             }
+                            | DisplayItem::Blob {
+                                x,
+                                y,
+                                width,
+                                height,
+                                ..
+                            } if *width == 200.0 && *height == 183.0 => Some((*x, *y)),
                             _ => None,
                         })
                         .collect();
@@ -18972,8 +19094,20 @@ mod tests {
                     let mut rasters: Vec<String> = Vec::new();
                     for item in &list.0 {
                         match item {
-                            DisplayItem::Image { resource, x, y, width, height }
-                            | DisplayItem::Blob { resource, x, y, width, height } => {
+                            DisplayItem::Image {
+                                resource,
+                                x,
+                                y,
+                                width,
+                                height,
+                            }
+                            | DisplayItem::Blob {
+                                resource,
+                                x,
+                                y,
+                                width,
+                                height,
+                            } => {
                                 rasters.push(format!(
                                     "{resource:?} x={x:.0} y={y:.0} w={width:.0} h={height:.0}"
                                 ));
@@ -18986,24 +19120,42 @@ mod tests {
                     let mut search_items: Vec<String> = Vec::new();
                     for item in &list.0 {
                         match item {
-                            DisplayItem::FillRect { x, y, width, height, color }
-                                if *y >= 540.0 && *y < 720.0 =>
-                            {
+                            DisplayItem::FillRect {
+                                x,
+                                y,
+                                width,
+                                height,
+                                color,
+                            } if *y >= 540.0 && *y < 720.0 => {
                                 search_items.push(format!(
                                     "FillRect x={x:.0} y={y:.0} w={width:.0} h={height:.0} color={color:?}"
                                 ));
                             }
-                            DisplayItem::RoundedRect { x, y, width, height, .. }
-                                if *y >= 540.0 && *y < 720.0 =>
-                            {
+                            DisplayItem::RoundedRect {
+                                x,
+                                y,
+                                width,
+                                height,
+                                ..
+                            } if *y >= 540.0 && *y < 720.0 => {
                                 search_items.push(format!(
                                     "RoundedRect x={x:.0} y={y:.0} w={width:.0} h={height:.0}"
                                 ));
                             }
-                            DisplayItem::Image { x, y, width, height, .. }
-                            | DisplayItem::Blob { x, y, width, height, .. }
-                                if *y >= 540.0 && *y < 720.0 =>
-                            {
+                            DisplayItem::Image {
+                                x,
+                                y,
+                                width,
+                                height,
+                                ..
+                            }
+                            | DisplayItem::Blob {
+                                x,
+                                y,
+                                width,
+                                height,
+                                ..
+                            } if *y >= 540.0 && *y < 720.0 => {
                                 search_items.push(format!(
                                     "Image x={x:.0} y={y:.0} w={width:.0} h={height:.0}"
                                 ));
@@ -19024,7 +19176,11 @@ mod tests {
                         eprintln!("[probe] console {level}: {msg}");
                     }
                 }
-                RendererToBrowser::ResourceReady { resource_id, resource, .. } => {
+                RendererToBrowser::ResourceReady {
+                    resource_id,
+                    resource,
+                    ..
+                } => {
                     // `Resource` has a single variant; match it
                     // directly (a `_` arm here is unreachable).
                     let pluto_paint::Resource::Image { width, height, .. } = &resource;
@@ -19050,10 +19206,13 @@ mod tests {
     #[ignore]
     async fn record92_title_second_navigation_probe() {
         let google = "<!doctype html><html><head><title>Google</title></head><body><p>google</p></body></html>";
-        let facebook =
-            "<!doctype html><html><head><title>Facebook</title></head><body><p>facebook</p></body></html>";
+        let facebook = "<!doctype html><html><head><title>Facebook</title></head><body><p>facebook</p></body></html>";
         let routes = std::sync::Arc::new(vec![
-            ("/".to_string(), "text/html".to_string(), google.as_bytes().to_vec()),
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                google.as_bytes().to_vec(),
+            ),
             (
                 "/fb".to_string(),
                 "text/html".to_string(),
@@ -19079,9 +19238,7 @@ mod tests {
         let mut first_titled = false;
         while std::time::Instant::now() < deadline && !first_titled {
             match next_renderer_event(&mut event_rx).await {
-                Some(RendererToBrowser::TitleChanged { title, epoch })
-                    if title == "Google" =>
-                {
+                Some(RendererToBrowser::TitleChanged { title, epoch }) if title == "Google" => {
                     eprintln!("[probe] first TitleChanged epoch={epoch} title={title:?}");
                     first_titled = true;
                 }
@@ -19211,9 +19368,7 @@ mod tests {
         let mut first_titled = false;
         while std::time::Instant::now() < deadline && !first_titled {
             match next_renderer_event(&mut event_rx).await {
-                Some(RendererToBrowser::TitleChanged { title, epoch })
-                    if title == "Google" =>
-                {
+                Some(RendererToBrowser::TitleChanged { title, epoch }) if title == "Google" => {
                     eprintln!("[probe] first TitleChanged epoch={epoch} title={title:?}");
                     first_titled = true;
                 }
@@ -19338,7 +19493,10 @@ mod tests {
                 None => break,
             }
         }
-        eprintln!("[probe] load phase: commits={commits} submits={submits} console_lines={}", console.len());
+        eprintln!(
+            "[probe] load phase: commits={commits} submits={submits} console_lines={}",
+            console.len()
+        );
         // Phase 2: realm diagnostics via the DevTools REPL path.
         let checks = [
             "typeof indexedDB",
@@ -19466,7 +19624,11 @@ mod tests {
                     .find(|(p, _, _)| *p == path)
                     .map(|(_, ct, b)| (ct.clone(), b.clone()))
                     .unwrap_or_else(|| ("text/plain".to_string(), b"not found".to_vec()));
-                let status = if body == b"not found" { "404 Not Found" } else { "200 OK" };
+                let status = if body == b"not found" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -19494,7 +19656,12 @@ mod tests {
         // URLs — the store dedups by URL, so each fetches once).
         let mut png = Vec::new();
         PngEncoder::new(&mut png)
-            .write_image(&[255u8, 0, 0, 255].repeat(4), 2, 2, ExtendedColorType::Rgba8)
+            .write_image(
+                &[255u8, 0, 0, 255].repeat(4),
+                2,
+                2,
+                ExtendedColorType::Rgba8,
+            )
             .expect("test PNG encodes");
         let page = "<!doctype html><html><head><title>lazy</title></head><body>\
             <img src=\"/above.png\" loading=\"lazy\" width=\"10\" height=\"10\">\
@@ -19502,8 +19669,16 @@ mod tests {
             <img src=\"/below.png\" loading=\"lazy\" width=\"10\" height=\"10\">\
             </body></html>";
         let routes = std::sync::Arc::new(vec![
-            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
-            ("/above.png".to_string(), "image/png".to_string(), png.clone()),
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
+            (
+                "/above.png".to_string(),
+                "image/png".to_string(),
+                png.clone(),
+            ),
             ("/below.png".to_string(), "image/png".to_string(), png),
         ]);
         let hits: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
@@ -19539,10 +19714,12 @@ mod tests {
                             .iter()
                             .find(|(p, _, _)| *p == path)
                             .map(|(_, ct, b)| (ct.clone(), b.clone()))
-                            .unwrap_or_else(|| {
-                                ("text/plain".to_string(), b"not found".to_vec())
-                            });
-                        let status = if body == b"not found" { "404 Not Found" } else { "200 OK" };
+                            .unwrap_or_else(|| ("text/plain".to_string(), b"not found".to_vec()));
+                        let status = if body == b"not found" {
+                            "404 Not Found"
+                        } else {
+                            "200 OK"
+                        };
                         let response = format!(
                             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
@@ -19571,7 +19748,9 @@ mod tests {
                 let _ = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
             }
         }
-        cmd_tx.send(nav((0.0, 0.0))).expect("worker takes the command");
+        cmd_tx
+            .send(nav((0.0, 0.0)))
+            .expect("worker takes the command");
         drain(&mut event_rx, 12).await;
         let hits_now = hits.lock().unwrap().clone();
         eprintln!("[probe] phase 1 hits={hits_now:?}");
@@ -19586,7 +19765,9 @@ mod tests {
         // A fresh navigation restoring scroll 5000 puts the far
         // image in view: the lazy check (backstop cadence) must
         // fetch it now.
-        cmd_tx.send(nav((0.0, 5000.0))).expect("worker takes the command");
+        cmd_tx
+            .send(nav((0.0, 5000.0)))
+            .expect("worker takes the command");
         drain(&mut event_rx, 12).await;
         let hits_now = hits.lock().unwrap().clone();
         eprintln!("[probe] phase 2 hits={hits_now:?}");
@@ -19613,7 +19794,12 @@ mod tests {
         use image::{ExtendedColorType, ImageEncoder};
         let mut png = Vec::new();
         PngEncoder::new(&mut png)
-            .write_image(&[255u8, 0, 0, 255].repeat(4), 2, 2, ExtendedColorType::Rgba8)
+            .write_image(
+                &[255u8, 0, 0, 255].repeat(4),
+                2,
+                2,
+                ExtendedColorType::Rgba8,
+            )
             .expect("test PNG encodes");
         let page = "<!doctype html><html><head><title>lazy-js</title></head><body>\
             <div style=\"height:5000px\"></div>\
@@ -19629,7 +19815,11 @@ mod tests {
             </script>\
             </body></html>";
         let routes = std::sync::Arc::new(vec![
-            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
             ("/a.png".to_string(), "image/png".to_string(), png.clone()),
             ("/b.png".to_string(), "image/png".to_string(), png),
         ]);
@@ -19653,7 +19843,9 @@ mod tests {
                 let _ = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
             }
         }
-        cmd_tx.send(nav((0.0, 0.0))).expect("worker takes the command");
+        cmd_tx
+            .send(nav((0.0, 0.0)))
+            .expect("worker takes the command");
         drain(&mut event_rx, 10).await;
         let hits_now = hits.lock().unwrap().clone();
         eprintln!("[probe] phase 1 hits={hits_now:?}");
@@ -19667,7 +19859,9 @@ mod tests {
         );
         // A fresh navigation restoring scroll 5000 puts both
         // images in view: the lazy sweep must fetch them now.
-        cmd_tx.send(nav((0.0, 5000.0))).expect("worker takes the command");
+        cmd_tx
+            .send(nav((0.0, 5000.0)))
+            .expect("worker takes the command");
         drain(&mut event_rx, 10).await;
         let hits_now = hits.lock().unwrap().clone();
         eprintln!("[probe] phase 2 hits={hits_now:?}");
@@ -19699,7 +19893,12 @@ mod tests {
         use image::{ExtendedColorType, ImageEncoder};
         let mut png = Vec::new();
         PngEncoder::new(&mut png)
-            .write_image(&[255u8, 0, 0, 255].repeat(4), 2, 2, ExtendedColorType::Rgba8)
+            .write_image(
+                &[255u8, 0, 0, 255].repeat(4),
+                2,
+                2,
+                ExtendedColorType::Rgba8,
+            )
             .expect("test PNG encodes");
         let page = "<!doctype html><html><head><title>lazy-nested</title></head><body>\
             <div id=\"c\" style=\"height:200px;overflow:auto\">\
@@ -19707,7 +19906,11 @@ mod tests {
             <img src=\"/in.png\" loading=\"lazy\" width=\"10\" height=\"10\">\
             </div></body></html>";
         let routes = std::sync::Arc::new(vec![
-            ("/".to_string(), "text/html".to_string(), page.as_bytes().to_vec()),
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                page.as_bytes().to_vec(),
+            ),
             ("/in.png".to_string(), "image/png".to_string(), png),
         ]);
         let hits: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
@@ -19778,7 +19981,12 @@ mod tests {
         use image::{ExtendedColorType, ImageEncoder};
         let mut png = Vec::new();
         PngEncoder::new(&mut png)
-            .write_image(&[255u8, 0, 0, 255].repeat(4), 2, 2, ExtendedColorType::Rgba8)
+            .write_image(
+                &[255u8, 0, 0, 255].repeat(4),
+                2,
+                2,
+                ExtendedColorType::Rgba8,
+            )
             .expect("test PNG encodes");
         let page = "<!doctype html><html><head><title>sheet-urls</title>\
             <link rel=\"stylesheet\" href=\"/css/main.css\">\
@@ -19985,11 +20193,11 @@ mod tests {
     // with PIL; the delay bytes are the two `1, 0` pairs in the
     // graphic control extensions.
     const ANIM_GIF_2FRAME: &[u8] = &[
-        71, 73, 70, 56, 57, 97, 4, 0, 4, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 255,
-        11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 33, 249, 4, 0, 1, 0, 0, 0, 44, 0,
-        0, 0, 0, 4, 0, 4, 0, 0, 8, 9, 0, 1, 8, 28, 72, 176, 32, 128, 128, 0, 33, 249, 4, 1, 1, 0, 1,
-        0, 44, 0, 0, 0, 0, 4, 0, 4, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 9, 0, 1,
-        8, 28, 72, 176, 32, 128, 128, 0, 59,
+        71, 73, 70, 56, 57, 97, 4, 0, 4, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33,
+        255, 11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 33, 249, 4, 0, 1, 0, 0,
+        0, 44, 0, 0, 0, 0, 4, 0, 4, 0, 0, 8, 9, 0, 1, 8, 28, 72, 176, 32, 128, 128, 0, 33, 249, 4,
+        1, 1, 0, 1, 0, 44, 0, 0, 0, 0, 4, 0, 4, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 9,
+        0, 1, 8, 28, 72, 176, 32, 128, 128, 0, 59,
     ];
 
     /// Like [`serve_routes`], but bodies are raw bytes — the
@@ -20131,8 +20339,7 @@ mod tests {
         let mut submits = 0;
         let mut resources = 0;
         loop {
-            let remaining =
-                deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
@@ -20180,8 +20387,7 @@ mod tests {
         // Let the GIF arrive, decode, and enter the visible set
         // (the visibility check runs every ~30 ticks).
         tokio::time::sleep(Duration::from_millis(700)).await;
-        let (submits, resources) =
-            count_frames(&mut event_rx, Duration::from_secs(2)).await;
+        let (submits, resources) = count_frames(&mut event_rx, Duration::from_secs(2)).await;
         assert!(
             submits <= 3,
             "an unchanged display list must not re-submit per GIF frame: {submits} submits in 2 s"
@@ -20225,8 +20431,7 @@ mod tests {
         // themselves instead of sleeping a fixed 700 ms and
         // counting a fixed 500 ms window — on CI that window
         // could close before a slow worker got going.
-        let resources =
-            wait_for_resources(&mut event_rx, 5, Duration::from_secs(15)).await;
+        let resources = wait_for_resources(&mut event_rx, 5, Duration::from_secs(15)).await;
         assert!(
             resources >= 5,
             "GIF pixels must flow while visible: {resources}"
@@ -20254,8 +20459,7 @@ mod tests {
              ({flushed_submits} submits, {flushed_resources} resources)"
         );
         // And it stays stopped: nothing at all for 1.2 s.
-        let (submits, resources) =
-            count_frames(&mut event_rx, Duration::from_millis(1200)).await;
+        let (submits, resources) = count_frames(&mut event_rx, Duration::from_millis(1200)).await;
         assert_eq!(submits, 0, "a hidden tab must submit nothing: {submits}");
         assert_eq!(
             resources, 0,
@@ -20270,8 +20474,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let mut resumed = false;
         while tokio::time::Instant::now() < deadline {
-            let remaining =
-                deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             match tokio::time::timeout(remaining, event_rx.next()).await {
                 Ok(Some(crate::EngineMessage::RendererEvent(
                     _,
@@ -20395,6 +20598,7 @@ mod tests {
             None,
             tokio::sync::mpsc::channel(100).0,
             true,
+            TabEngineKind::QuickJs,
         );
         let (events_tx, _events_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
         let mut doc = page::parse_document(
@@ -20404,9 +20608,13 @@ mod tests {
             .map(|i| format!("http://example.com/sheet{i}.css"))
             .collect();
         doc.pending_stylesheets = urls.clone();
-        state.host.lock().unwrap().set_dom(std::sync::Arc::new(
-            std::sync::Mutex::new(doc.dom().clone()),
-        ));
+        state
+            .host
+            .lock()
+            .unwrap()
+            .set_dom(std::sync::Arc::new(std::sync::Mutex::new(
+                doc.dom().clone(),
+            )));
         state.host.lock().unwrap().set_document(&doc);
         state.document = Some(doc.clone());
         state.document_epoch = Some(0);
@@ -20578,10 +20786,7 @@ mod tests {
         ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve_delayed_routes(
-            listener,
-            std::sync::Arc::new(routes),
-        ));
+        tokio::spawn(serve_delayed_routes(listener, std::sync::Arc::new(routes)));
         let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
         let url = format!("http://127.0.0.1:{}/", addr.port());
         let started = std::time::Instant::now();
@@ -20728,6 +20933,7 @@ mod tests {
             None,
             tokio::sync::mpsc::channel(100).0,
             true,
+            TabEngineKind::QuickJs,
         );
         let mut doc = page::parse_document(
             "<!doctype html><html><head><title>S</title>\

@@ -3707,6 +3707,44 @@
       return fireHostEvent(target, String(type), init);
     }
   });
+  // Production sync dispatch: same fire, returns
+  // ran * 2 + (default not prevented ? 1 : 0) so the shell
+  // input path can honour preventDefault inline (QuickJS
+  // dispatch_*_sync shape).
+  Object.defineProperty(globalThis, "__plutoFireEventResult", {
+    writable: true, configurable: true,
+    value: function (target, type, init) {
+      var obj;
+      if (target === "document") obj = documentObj;
+      else if (typeof target === "number") obj = wrap(target);
+      else obj = globalThis;
+      if (!obj) return 1;
+      var effective = {};
+      if (init && typeof init === "object") {
+        Object.keys(init).forEach(function (k) { effective[k] = init[k]; });
+      }
+      if (effective.bubbles === undefined) effective.bubbles = false;
+      if (effective.cancelable === undefined) effective.cancelable = true;
+      if (effective.composed === undefined) {
+        effective.composed = externalComposed(type);
+      }
+      var ctorName = effective.ctor || "Event";
+      var Ctor = globalThis[ctorName];
+      if (typeof Ctor !== "function") Ctor = EventCtor;
+      var event = new Ctor(type, effective);
+      Object.keys(effective).forEach(function (k) {
+        if (["ctor", "bubbles", "cancelable", "composed", "type",
+             "target", "currentTarget", "eventPhase",
+             "defaultPrevented", "isTrusted", "timeStamp",
+             "srcElement"].indexOf(k) < 0) {
+          event[k] = effective[k];
+        }
+      });
+      var counter = { n: 0 };
+      dispatchCore(obj, event, String(type), counter);
+      return counter.n * 2 + (event.defaultPrevented ? 0 : 1);
+    }
+  });
   Object.defineProperty(globalThis, "__plutoTakeEventErrors", {
     writable: true, configurable: true,
     value: function () {
@@ -16327,7 +16365,14 @@ S.b64Decode = b64Decode;
     });
   }
   if (!("userAgentData" in M.nav)) {
+    // Getter, not a frozen value: the startup snapshot
+    // restores prelude state across navigations/processes,
+    // and per-site UA overrides must re-derive brands.
+    var uadCacheUa = null;
+    var uadCache = null;
+    var buildUad = function () {
     var ua = String(M.nav.userAgent || "");
+    if (ua === uadCacheUa && uadCache) return uadCache;
     var chrome = /Chrome\/(\d+)/.exec(ua);
     var brands = chrome
       ? [{ brand: "Chromium", version: chrome[1] },
@@ -16366,8 +16411,12 @@ S.b64Decode = b64Decode;
           platform: "Linux" };
       }
     };
+    uadCacheUa = ua;
+    uadCache = uad;
+    return uad;
+    };
     Object.defineProperty(M.nav, "userAgentData", {
-      value: uad, configurable: true, enumerable: true
+      get: buildUad, configurable: true, enumerable: true
     });
   }
   if (!("locks" in M.nav)) {

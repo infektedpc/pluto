@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Pluto's Web Platform Tests runner (M10 Rec 13)"
 
+[features]
+tok-js = ["pluto-engine/tok-js"]
+
 [lib]
 name = "pluto_wpt"
 path = "src/lib.rs"
@@ -15,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 pluto-engine = { path = "../pluto-engine" }
+pluto-embed = { path = "../pluto-embed" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

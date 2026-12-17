@@ -59,6 +59,50 @@ use pluto_ipc::RendererToBrowser;
 use pluto_paint::renderer::PaintRenderer;
 use std::sync::Arc;
 
+/// Which JavaScript engine a view's tab runs (production
+/// wiring for tok-js, 2026-12-16). `QuickJs` is the default
+/// and stays the default: `TokJs` is explicit opt-in only,
+/// requires the `tok-js` cargo feature in the engine build,
+/// and falls back to QuickJS (logged) when the feature is
+/// absent or the realm cannot be claimed. Fixed at spawn,
+/// like `javascript`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JsEngineKind {
+    #[default]
+    QuickJs,
+    TokJs,
+}
+
+impl JsEngineKind {
+    /// Parse the `PLUTO_JS_ENGINE` env value (`tok-js` /
+    /// `tokjs` / `tok` select tok-js; anything else, including
+    /// unset, is QuickJS — the default never changes by
+    /// accident).
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value {
+            Some("tok-js") | Some("tokjs") | Some("tok") => Self::TokJs,
+            _ => Self::QuickJs,
+        }
+    }
+
+    /// Resolve selection: an explicit config choice wins;
+    /// the default config defers to `PLUTO_JS_ENGINE` so the
+    /// shell/WPT can select without a settings UI yet.
+    pub fn resolve(configured: Self) -> Self {
+        if configured == Self::TokJs {
+            return Self::TokJs;
+        }
+        Self::from_env_value(std::env::var("PLUTO_JS_ENGINE").ok().as_deref())
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::QuickJs => "quickjs",
+            Self::TokJs => "tok-js",
+        }
+    }
+}
+
 /// Initial geometry for a new view, in CSS px. The engine
 /// lays out at this size until the host reports a resize.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,6 +128,10 @@ pub struct EmbedConfig {
     /// desktop widgets, docs viewers, kiosk pages. Fixed at
     /// spawn: a view does not switch modes mid-life.
     pub javascript: bool,
+    /// JS engine for this view (see [`JsEngineKind`]).
+    /// Default QuickJS; tok-js is explicit opt-in behind the
+    /// `tok-js` cargo feature, with logged QuickJS fallback.
+    pub js_engine: JsEngineKind,
 }
 
 impl Default for EmbedConfig {
@@ -94,6 +142,7 @@ impl Default for EmbedConfig {
             visible: true,
             dark_theme: true,
             javascript: true,
+            js_engine: JsEngineKind::QuickJs,
         }
     }
 }

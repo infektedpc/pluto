@@ -55,6 +55,10 @@ enum Cmd {
         /// Only list the subset, don't run it.
         #[arg(long)]
         list_only: bool,
+        /// JS engine: quickjs (default) or tok-js (needs the
+        /// tok-js cargo feature; logged QuickJS fallback).
+        #[arg(long, default_value = "quickjs")]
+        engine: String,
     },
 }
 
@@ -127,7 +131,9 @@ async fn main() {
         per_test_timeout,
         limit,
         list_only,
+        engine,
     } = args.cmd;
+    let js_engine = pluto_embed::JsEngineKind::from_env_value(Some(engine.as_str()));
 
     let wpt_root = wpt_root.unwrap_or_else(default_wpt_root);
     if !wpt_root.join("resources").join("testharness.js").is_file() {
@@ -194,6 +200,10 @@ async fn main() {
         )),
     );
     run_info.insert(
+        "js_engine".to_string(),
+        serde_json::Value::String(js_engine.name().to_string()),
+    );
+    run_info.insert(
         "wpt_revision".to_string(),
         serde_json::Value::String(wpt_revision(&wpt_root)),
     );
@@ -210,6 +220,7 @@ async fn main() {
         per_test_timeout: Duration::from_secs(per_test_timeout),
         poll_interval: Duration::from_millis(250),
         port,
+        js_engine,
         run_info,
     };
     let report = run_subset(config, |i, total, path, outcome| {

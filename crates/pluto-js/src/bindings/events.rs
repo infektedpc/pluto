@@ -23,9 +23,9 @@ use rquickjs::function::{Opt, This};
 use rquickjs::{Array, Coerced, Ctx, FromJs, Function, Object, Value};
 
 use crate::bindings::{
-    BindingState, TARGET_ID_SYMBOL, WINDOW_TARGET_ID, dom_key_of_this, js, js_null,
-    map_delete_str, map_get_str, map_set_str, registry_map, throw_dom, throw_type_error,
-    to_dom_string, wrapper_id_of,
+    BindingState, TARGET_ID_SYMBOL, WINDOW_TARGET_ID, dom_key_of_this, js, js_null, map_delete_str,
+    map_get_str, map_set_str, registry_map, throw_dom, throw_type_error, to_dom_string,
+    wrapper_id_of,
 };
 use crate::host::DomKey;
 
@@ -437,7 +437,12 @@ fn make_listener_functions<'js>(
     let b = Rc::clone(bindings);
     let add = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Value<'js>>, ty: Coerced<String>, listener: Value<'js>, options: Opt<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Value<'js>>,
+              ty: Coerced<String>,
+              listener: Value<'js>,
+              options: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
             add_event_listener(&ctx, &b, this, &ty, listener, options.0)
         },
     )
@@ -445,7 +450,12 @@ fn make_listener_functions<'js>(
     let b = Rc::clone(bindings);
     let remove = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Value<'js>>, ty: Coerced<String>, listener: Value<'js>, options: Opt<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Value<'js>>,
+              ty: Coerced<String>,
+              listener: Value<'js>,
+              options: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
             remove_event_listener(&ctx, &b, this, &ty, listener, options.0)
         },
     )
@@ -453,9 +463,10 @@ fn make_listener_functions<'js>(
     let b = Rc::clone(bindings);
     let dispatch = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Value<'js>>, event: Value<'js>| -> rquickjs::Result<bool> {
-            dispatch_event(&ctx, &b, this, event)
-        },
+        move |ctx: Ctx<'js>,
+              This(this): This<Value<'js>>,
+              event: Value<'js>|
+              -> rquickjs::Result<bool> { dispatch_event(&ctx, &b, this, event) },
     )
     .map_err(|e| format!("dispatchEvent: {e}"))?;
     Ok((add, remove, dispatch))
@@ -553,10 +564,7 @@ fn listeners_key(target: u64, ty: &str) -> String {
 }
 
 /// Read the listener array for a key, if any.
-fn listener_array<'js>(
-    ctx: &Ctx<'js>,
-    key: &str,
-) -> rquickjs::Result<Option<Array<'js>>> {
+fn listener_array<'js>(ctx: &Ctx<'js>, key: &str) -> rquickjs::Result<Option<Array<'js>>> {
     let map = registry_map(ctx, "listeners")?;
     let value = map_get_str(ctx, &map, key)?;
     if value.is_undefined() || value.is_null() {
@@ -631,11 +639,7 @@ fn parse_options<'js>(
 /// on the window, the document, the document element, and the
 /// body — and nowhere else (a `div`, a standalone `EventTarget`,
 /// `performance` are all non-passive by default).
-fn default_passive(
-    state: &Rc<RefCell<BindingState>>,
-    target: u64,
-    ty: &str,
-) -> bool {
+fn default_passive(state: &Rc<RefCell<BindingState>>, target: u64, ty: &str) -> bool {
     if !matches!(ty, "touchstart" | "touchmove" | "wheel" | "mousewheel") {
         return false;
     }
@@ -792,14 +796,14 @@ fn remove_event_listener<'js>(
 /// `Event`-shaped object.
 fn event_type<'js>(ctx: &Ctx<'js>, event: &Value<'js>) -> rquickjs::Result<String> {
     let Some(obj) = event.as_object() else {
-        return Err(throw_type_error(ctx, "dispatchEvent: argument is not an Event"));
+        return Err(throw_type_error(
+            ctx,
+            "dispatchEvent: argument is not an Event",
+        ));
     };
     let ty: Value = obj.get("type").unwrap_or_else(|_| js(ctx, ()));
     if ty.is_undefined() || ty.is_null() {
-        return Err(throw_type_error(
-            ctx,
-            "dispatchEvent: event has no type",
-        ));
+        return Err(throw_type_error(ctx, "dispatchEvent: event has no type"));
     }
     to_dom_string(ctx, &ty)
 }
@@ -814,7 +818,10 @@ fn dispatch_event<'js>(
 ) -> rquickjs::Result<bool> {
     let ty = event_type(ctx, &event)?;
     let Some(event_obj) = event.as_object() else {
-        return Err(throw_type_error(ctx, "dispatchEvent: argument is not an Event"));
+        return Err(throw_type_error(
+            ctx,
+            "dispatchEvent: argument is not an Event",
+        ));
     };
     if event_obj
         .get::<_, bool>("__pluto_dispatching")
@@ -872,8 +879,7 @@ pub fn dispatch_to_target<'js>(
     // value is unset or already an event object.
     let globals = ctx.globals();
     let prev_window_event: Value = globals.get("event").unwrap_or_else(|_| js(ctx, ()));
-    let take_over = prev_window_event.is_undefined()
-        || is_event_object(ctx, &prev_window_event);
+    let take_over = prev_window_event.is_undefined() || is_event_object(ctx, &prev_window_event);
     let _guard = if take_over {
         let _ = globals.set("event", Value::from(event_obj.clone()));
         Some(RestoreWindowEvent {
@@ -903,7 +909,9 @@ pub fn dispatch_to_target<'js>(
     // is never reached). The pre-click state is snapshotted so a
     // canceled click can undo it below.
     let pre_click = if ty == "click"
-        && event_obj.get::<_, bool>("__pluto_mouse_event").unwrap_or(false)
+        && event_obj
+            .get::<_, bool>("__pluto_mouse_event")
+            .unwrap_or(false)
     {
         pre_click_activation(state, &path, bubbles)?
     } else {
@@ -916,9 +924,7 @@ pub fn dispatch_to_target<'js>(
     // `cancelBubble` was set directly) means no listener runs
     // at all — the walk is skipped, but the cleanup below still
     // runs (flags cleared, `window.event` restored).
-    let stopped_before = event_obj
-        .get::<_, bool>("cancelBubble")
-        .unwrap_or(false)
+    let stopped_before = event_obj.get::<_, bool>("cancelBubble").unwrap_or(false)
         || event_obj
             .get::<_, bool>("__pluto_stop_immediate")
             .unwrap_or(false);
@@ -931,10 +937,7 @@ pub fn dispatch_to_target<'js>(
         let at_target = i + 1 == path.len();
         let phase: u32 = if at_target { 2 } else { 1 };
         event_obj.set("eventPhase", phase)?;
-        event_obj.set(
-            "currentTarget",
-            target_object(ctx, state, node)?,
-        )?;
+        event_obj.set("currentTarget", target_object(ctx, state, node)?)?;
         // Record 160: retarget — a listener outside the target's
         // shadow tree sees the host as `target`.
         let seen = retargeted_target(state, target, node);
@@ -1106,10 +1109,7 @@ fn pre_click_activation(
                 })
                 .collect()
         } else {
-            vec![(
-                id,
-                host.borrow().form_checked(key).unwrap_or(false),
-            )]
+            vec![(id, host.borrow().form_checked(key).unwrap_or(false))]
         };
         {
             let mut host = host.borrow_mut();
@@ -1138,17 +1138,11 @@ fn pre_click_activation(
 /// `name` in the same document tree and the same form owner,
 /// as `(DomKey, registry id)` pairs. A disconnected control's
 /// group is itself alone.
-fn radio_group_members(
-    state: &Rc<RefCell<BindingState>>,
-    key: DomKey,
-) -> Vec<(DomKey, u64)> {
+fn radio_group_members(state: &Rc<RefCell<BindingState>>, key: DomKey) -> Vec<(DomKey, u64)> {
     let Some(host) = state.borrow().host.clone() else {
         return Vec::new();
     };
-    let name = host
-        .borrow()
-        .get_attribute(key, "name")
-        .unwrap_or_default();
+    let name = host.borrow().get_attribute(key, "name").unwrap_or_default();
     let owner = host.borrow().form_owner(key);
     let mut members: Vec<(DomKey, u64)> = Vec::new();
     if let Some(doc) = host.borrow().document_node() {
@@ -1167,14 +1161,13 @@ fn radio_group_members(
                 let tag = host.tag_name(cur);
                 let is_radio = tag.as_deref() == Some("input")
                     && host.input_type(cur).as_deref() == Some("radio");
-                let same_name = host
-                    .get_attribute(cur, "name")
-                    .unwrap_or_default()
-                    == name;
+                let same_name = host.get_attribute(cur, "name").unwrap_or_default() == name;
                 let same_owner = host.form_owner(cur) == owner;
                 (is_radio, same_name, same_owner)
             };
-            if is_radio && same_name && same_owner
+            if is_radio
+                && same_name
+                && same_owner
                 && let Some(id) = state.borrow().wrapper_ids.get(&cur).copied()
             {
                 members.push((cur, id));
@@ -1234,10 +1227,7 @@ fn target_object<'js>(
 
 /// The standalone `EventTarget` object for `id`, if one is
 /// registered (Stage 16 Phase 3, Rec 11/12).
-fn standalone_target<'js>(
-    ctx: &Ctx<'js>,
-    id: u64,
-) -> rquickjs::Result<Option<Object<'js>>> {
+fn standalone_target<'js>(ctx: &Ctx<'js>, id: u64) -> rquickjs::Result<Option<Object<'js>>> {
     let map = registry_map(ctx, "standaloneTargets")?;
     let value = crate::bindings::map_get(ctx, &map, id)?;
     Ok(value.as_object().cloned())
@@ -1364,11 +1354,7 @@ fn propagation_path(
 /// the target's tree is the listener's tree. A window/document
 /// listener sees the outermost host; a listener inside the same
 /// shadow tree sees the real target.
-fn retargeted_target(
-    state: &Rc<RefCell<BindingState>>,
-    target: u64,
-    current: u64,
-) -> u64 {
+fn retargeted_target(state: &Rc<RefCell<BindingState>>, target: u64, current: u64) -> u64 {
     let Some(target_key) = state.borrow().wrapper_keys.get(&target).copied() else {
         return target;
     };
@@ -1660,7 +1646,8 @@ pub fn dispatch_external<'js>(
         }
     };
     let event: Object = ctx.eval::<Object, _>(format!(
-        "new Event({ty:?}, {{ bubbles: {bubbles}, cancelable: true, composed: {} }})", external_composed(ty)
+        "new Event({ty:?}, {{ bubbles: {bubbles}, cancelable: true, composed: {} }})",
+        external_composed(ty)
     ))?;
     dispatch_to_target(ctx, state, id, &event, ty)?;
     Ok(())
@@ -1693,18 +1680,11 @@ pub fn dispatch_security_policy_violation<'js>(
             id
         }
     };
-    let event: Object = ctx.eval::<Object, _>(
-        "new SecurityPolicyViolationEvent('securitypolicyviolation', {})",
-    )?;
+    let event: Object =
+        ctx.eval::<Object, _>("new SecurityPolicyViolationEvent('securitypolicyviolation', {})")?;
     event.set("blockedURI", violation.blocked_url.clone())?;
-    event.set(
-        "violatedDirective",
-        violation.effective_directive.clone(),
-    )?;
-    event.set(
-        "effectiveDirective",
-        violation.effective_directive.clone(),
-    )?;
+    event.set("violatedDirective", violation.effective_directive.clone())?;
+    event.set("effectiveDirective", violation.effective_directive.clone())?;
     event.set("originalPolicy", violation.original_policy.clone())?;
     event.set("documentURI", violation.document_url.clone())?;
     event.set("disposition", violation.disposition.as_str())?;
@@ -1743,7 +1723,8 @@ pub fn dispatch_external_bool<'js>(
         }
     };
     let event: Object = ctx.eval::<Object, _>(format!(
-        "new Event({ty:?}, {{ bubbles: {bubbles}, cancelable: true, composed: {} }})", external_composed(ty)
+        "new Event({ty:?}, {{ bubbles: {bubbles}, cancelable: true, composed: {} }})",
+        external_composed(ty)
     ))?;
     dispatch_to_target(ctx, state, id, &event, ty)
 }
@@ -1806,9 +1787,8 @@ pub fn dispatch_storage_event<'js>(
     new_value: Option<&str>,
     url: &str,
 ) -> rquickjs::Result<()> {
-    let event: Object = ctx.eval::<Object, _>(
-        "new Event('storage', { bubbles: false, cancelable: false })",
-    )?;
+    let event: Object =
+        ctx.eval::<Object, _>("new Event('storage', { bubbles: false, cancelable: false })")?;
     // `Option<&str>` converts to a JS string or `null`.
     event.set("key", key)?;
     event.set("oldValue", old_value)?;
@@ -1832,18 +1812,72 @@ pub fn dispatch_storage_event<'js>(
 /// e.g. `el.onclick = fn` registers a listener under the same
 /// `"<target-id>:<type>"` key `addEventListener` uses.
 pub const GLOBAL_EVENT_HANDLER_NAMES: &[&str] = &[
-    "abort", "auxclick", "beforeinput", "blur", "cancel", "canplay",
-    "canplaythrough", "change", "click", "close", "contextmenu",
-    "cuechange", "dblclick", "drag", "dragend", "dragenter",
-    "dragleave", "dragover", "dragstart", "drop", "durationchange",
-    "emptied", "ended", "error", "focus", "focusin", "focusout",
-    "formdata", "input", "invalid", "keydown", "keypress", "keyup",
-    "load", "loadeddata", "loadedmetadata", "loadstart", "message",
-    "mousedown", "mouseenter", "mouseleave", "mousemove", "mouseout",
-    "mouseover", "mouseup", "mousewheel", "pause", "play", "playing",
-    "progress", "ratechange", "reset", "resize", "scroll", "seeked",
-    "seeking", "select", "slotchange", "stalled", "submit", "suspend",
-    "timeupdate", "toggle", "volumechange", "waiting", "wheel",
+    "abort",
+    "auxclick",
+    "beforeinput",
+    "blur",
+    "cancel",
+    "canplay",
+    "canplaythrough",
+    "change",
+    "click",
+    "close",
+    "contextmenu",
+    "cuechange",
+    "dblclick",
+    "drag",
+    "dragend",
+    "dragenter",
+    "dragleave",
+    "dragover",
+    "dragstart",
+    "drop",
+    "durationchange",
+    "emptied",
+    "ended",
+    "error",
+    "focus",
+    "focusin",
+    "focusout",
+    "formdata",
+    "input",
+    "invalid",
+    "keydown",
+    "keypress",
+    "keyup",
+    "load",
+    "loadeddata",
+    "loadedmetadata",
+    "loadstart",
+    "message",
+    "mousedown",
+    "mouseenter",
+    "mouseleave",
+    "mousemove",
+    "mouseout",
+    "mouseover",
+    "mouseup",
+    "mousewheel",
+    "pause",
+    "play",
+    "playing",
+    "progress",
+    "ratechange",
+    "reset",
+    "resize",
+    "scroll",
+    "seeked",
+    "seeking",
+    "select",
+    "slotchange",
+    "stalled",
+    "submit",
+    "suspend",
+    "timeupdate",
+    "toggle",
+    "volumechange",
+    "waiting",
+    "wheel",
 ];
 
 /// An `on*` handler property on a shared prototype (record 129):
@@ -1877,7 +1911,10 @@ pub fn install_element_event_handler_property<'js>(
     };
     let b = Rc::clone(bindings);
     let name_set = name.to_string();
-    let set = move |ctx: Ctx<'js>, This(this): This<Value<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set = move |ctx: Ctx<'js>,
+                    This(this): This<Value<'js>>,
+                    value: Value<'js>|
+          -> rquickjs::Result<()> {
         let Ok(id) = target_id_of_this(&ctx, &b, &this) else {
             return Ok(());
         };
@@ -1928,7 +1965,10 @@ pub fn install_event_handler_property<'js>(
     let b = Rc::clone(bindings);
     let key_set = key.clone();
     let name_set = name.to_string();
-    let set = move |ctx: Ctx<'js>, This(_this): This<Value<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set = move |ctx: Ctx<'js>,
+                    This(_this): This<Value<'js>>,
+                    value: Value<'js>|
+          -> rquickjs::Result<()> {
         let _ = &b;
         let handlers = registry_map(&ctx, "onhandlers")?;
         let old = map_get_str(&ctx, &handlers, &key_set)?;
@@ -2033,6 +2073,22 @@ fn remove_listener_record<'js>(
 /// a plain non-bubbling, non-cancelable `Event('load')`, like the
 /// storage/popstate window events. Fired by the script host when
 /// the parse finishes (see `ScriptHooks::finish_page`).
+/// Dispatch a plain `Event` of `event_type` on the window
+/// (resize / scroll shell driving; production wiring
+/// 2026-12-16 — the renderer updated the viewport but never
+/// fired the event, on either engine).
+pub fn dispatch_window_event<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<BindingState>>,
+    event_type: &str,
+) -> rquickjs::Result<()> {
+    let event: Object = ctx.eval(format!(
+        "new Event({event_type:?}, {{ bubbles: false, cancelable: false }})"
+    ))?;
+    dispatch_to_target(ctx, state, WINDOW_TARGET_ID, &event, event_type)?;
+    Ok(())
+}
+
 pub fn dispatch_window_load_event<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<BindingState>>,
@@ -2093,10 +2149,7 @@ pub fn dispatch_hashchange_event<'js>(
 pub enum TypedEventKind {
     /// `KeyboardEvent`: `key` (e.g. `"a"`, `"Enter"`) and `code`
     /// (e.g. `"KeyA"`).
-    Keyboard {
-        key: String,
-        code: String,
-    },
+    Keyboard { key: String, code: String },
     /// `MouseEvent`: viewport coordinates and the button pressed.
     Mouse {
         client_x: f64,

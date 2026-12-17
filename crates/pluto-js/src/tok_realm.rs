@@ -74,11 +74,14 @@
 //!
 //! # Constraints (honest list)
 //!
-//! * **One realm per process.** tok-js keeps global state; Pluto's
-//!   renderer-process-per-tab shape fits, but two live
-//!   [`TokJsRealm`]s would share one JS global. Enforced: the
-//!   second `new()` errors. Dropping and recreating reuses the
-//!   same engine state (globals persist) — there is no reset yet.
+//! * **One live realm per process.** tok-js keeps global state;
+//!   Pluto's renderer-process-per-tab shape fits (each tab's
+//!   renderer child owns its realm), but two live
+//!   [`TokJsRealm`]s in one process would share one JS global.
+//!   Enforced: the second `new()` errors. [`TokJsRealm::reset`]
+//!   gives fresh-realm semantics in-process (navigation):
+//!   engine pools rewind, JIT code frees, prelude reinstalls,
+//!   host JS-visible state clears, backends/storage persist.
 //! * Arena exhaustion / internal invariants in tok-js still exit
 //!   the process (`die()`); the memory limit is a coarse estimate
 //!   checked on VM ticks, not an allocator cap.
@@ -97,7 +100,7 @@ use std::time::Duration;
 use crate::engine::{EvalKind, JsEngine, JsValue};
 use crate::error::JsError;
 use crate::module_loader::ModuleSources;
-use crate::realm::RealmConfig;
+use crate::realm::{RealmConfig, TabRealm};
 use crate::tok_host::TokDomState;
 
 // FFI to the Tok wrapper (tok/tokjs.tok.in, compiled by build.rs
@@ -105,7 +108,9 @@ use crate::tok_host::TokDomState;
 // matching Tok's export ABI exactly.
 unsafe extern "C" {
     fn tokjs_init() -> i64;
-    fn tokjs_install_lazy(which: i64) -> i64;
+    fn tokjs_reset() -> i64;
+    fn tokjs_snapshot_save() -> i64;
+    fn tokjs_snapshot_restore() -> i64;
     fn tokjs_eval(src: *const u8, len: i64) -> i64;
     fn tokjs_eval_expr(src: *const u8, len: i64) -> i64;
     fn tokjs_last_tag() -> i64;
@@ -130,6 +135,25 @@ unsafe extern "C" {
     fn tokjs_module_start(entry: *const u8, len: i64) -> i64;
     fn tokjs_module_poll(entry: *const u8, len: i64) -> i64;
     fn tokjs_module_missing(buf: *mut u8, cap: i64) -> i64;
+    fn tokjs_resolve(name: *const u8, len: i64) -> i64;
+    fn tokjs_call_begin(sweep: i64, handle: i64) -> i64;
+    fn tokjs_call_arg(kind: i64, num: f64, str: *const u8, len: i64);
+    fn tokjs_call_invoke(argc: i64, stringify: i64) -> i64;
+    fn tokjs_pool_stat(which: i64) -> i64;
+}
+
+/// One typed host-callback argument (stage 2-4 A). `Str` is
+/// interned in the engine -- repeated short strings only
+/// (event type/target); distinct/large strings cross as
+/// `Json` (a JSON string literal parsed in place, never
+/// copied into the byte pool).
+enum HostArg<'a> {
+    Num(f64),
+    Str(&'a str),
+    Bool(bool),
+    Null,
+    Undef,
+    Json(&'a str),
 }
 
 // tokjs_eval status codes (wrapper / jsLastErrorKind).
@@ -151,6 +175,10 @@ const T_FN: i64 = 7;
 const T_BUILTIN: i64 = 8;
 
 static REALM_CLAIMED: AtomicBool = AtomicBool::new(false);
+/// A realm existed before in this process: the next claim
+/// resets the engine first, so sequential realms (headless
+/// tabs, tests) never inherit the previous document's state.
+static REALM_EVER_CREATED: AtomicBool = AtomicBool::new(false);
 
 /// One tok-js realm (the process's only one; see module docs).
 pub struct TokJsRealm {
@@ -172,8 +200,9 @@ pub struct TokJsRealm {
     /// Import-map alias last installed per specifier.
     synced_aliases: HashMap<String, String>,
     /// Loop-driven modules started by id (`start_module`), for
-    /// `poll_module`'s `&self` signature (TabRealm parity).
-    started_modules: RefCell<HashMap<u64, String>>,
+    /// `poll_module`'s `&self` signature (TabRealm parity):
+    /// `(url, source)`.
+    started_modules: RefCell<HashMap<u64, (String, String)>>,
     /// Uncaught timer/idle/rAF/microtask errors recorded by
     /// the stage-D turn pump (TabJs::script_errors shape).
     script_errors: Vec<String>,
@@ -181,6 +210,109 @@ pub struct TokJsRealm {
     /// whose delivery task has not run yet (the QuickJS
     /// DomManipulation delivery task).
     intersection_queued: bool,
+    /// Resolved host-callback handles by prelude entry name
+    /// (stage 2-4 A). Realm-scoped: cleared on reset, when
+    /// the engine rewinds its root table.
+    host_handles: HashMap<&'static str, i64>,
+}
+
+/// Save the post-init+prelude snapshot blob (startup snapshot,
+/// flip blocker 1). Failure is logged, never fatal: restore
+/// then falls back to full reinstall.
+fn save_snapshot() {
+    // SAFETY: realm claim held by caller; engine quiescent.
+    let n = unsafe { tokjs_snapshot_save() };
+    if n <= 0 || crate::tok_host::snapshot_finish_save().is_none() {
+        eprintln!(
+            "[pluto] tok-js snapshot save failed ({n}); \
+                   resets will reinstall the prelude"
+        );
+        return;
+    }
+    if crate::tok_host::snapshot_file_path().is_some() {
+        if let Err(e) = crate::tok_host::snapshot_save_file() {
+            eprintln!("[pluto] tok-js snapshot file save failed: {e}");
+        }
+    }
+}
+
+/// First realm in this process: restore the cross-process
+/// snapshot file when it validates (per-tab renderer
+/// processes would otherwise each pay prelude install),
+/// else init + install + save.
+fn first_engine_realm() -> i64 {
+    if crate::tok_host::snapshot_file_path().is_some() {
+        match crate::tok_host::snapshot_load_file() {
+            Ok(_) => {
+                // SAFETY: realm claim held; blob validated.
+                let n = unsafe { tokjs_snapshot_restore() };
+                if n >= 0 {
+                    crate::tok_host::snapshot_note_restore();
+                    return 0;
+                }
+                eprintln!(
+                    "[pluto] tok-js snapshot file restore \
+                           short-read; installing prelude"
+                );
+            }
+            Err(reason) => {
+                eprintln!(
+                    "[pluto] tok-js snapshot file unavailable \
+                           ({reason}); installing prelude"
+                );
+            }
+        }
+        crate::tok_host::snapshot_note_fallback();
+    }
+    // SAFETY: realm claim held by caller.
+    let rc = unsafe { tokjs_init() };
+    if rc == 0 {
+        save_snapshot();
+    }
+    rc
+}
+
+/// Fresh engine realm: snapshot restore when a valid blob
+/// exists, else full reset + prelude reinstall (logged) and
+/// re-save. Returns 0 on success. Caller resets host state.
+fn fresh_engine_realm() -> i64 {
+    let timing = std::env::var_os("PLUTO_SNAP_TIMING").is_some();
+    let t0 = std::time::Instant::now();
+    let validated = crate::tok_host::snapshot_validate();
+    if timing {
+        eprintln!("[snap] validate {:?}", t0.elapsed());
+    }
+    match validated {
+        Ok(_) => {
+            // SAFETY: realm claim held by caller; blob
+            // validated (magic/version/build/checksum) above.
+            let n = unsafe { tokjs_snapshot_restore() };
+            if timing {
+                eprintln!("[snap] restore total {:?}", t0.elapsed());
+            }
+            if n >= 0 {
+                crate::tok_host::snapshot_note_restore();
+                return 0;
+            }
+            eprintln!(
+                "[pluto] tok-js snapshot restore short-read; \
+                       falling back to full reinstall"
+            );
+        }
+        Err(reason) => {
+            eprintln!(
+                "[pluto] tok-js snapshot unavailable \
+                       ({reason}); full prelude reinstall"
+            );
+        }
+    }
+    crate::tok_host::snapshot_note_fallback();
+    // SAFETY: realm claim held by caller.
+    let rc = unsafe { tokjs_reset() };
+    if rc == 0 {
+        save_snapshot();
+    }
+    rc
 }
 
 impl TokJsRealm {
@@ -202,12 +334,22 @@ impl TokJsRealm {
                     .into(),
             ));
         }
-        // SAFETY: tokjs_init is idempotent; the claim above makes
-        // this the only live realm entering the engine.
-        let rc = unsafe { tokjs_init() };
+        // SAFETY: the claim above makes this the only live
+        // realm entering the engine. First claim initialises;
+        // later claims reset to a fresh realm (sequential tabs
+        // in one process must not inherit globals/modules).
+        let rc = if REALM_EVER_CREATED.swap(true, Ordering::SeqCst) {
+            let rc = fresh_engine_realm();
+            if rc == 0 {
+                crate::tok_host::reset_realm_host_state();
+            }
+            rc
+        } else {
+            first_engine_realm()
+        };
         if rc != 0 {
             REALM_CLAIMED.store(false, Ordering::SeqCst);
-            return Err(JsError::Internal(format!("tokjs_init returned {rc}")));
+            return Err(JsError::Internal(format!("tokjs_init/reset returned {rc}")));
         }
         let realm = Self {
             _thread: PhantomData,
@@ -220,6 +362,7 @@ impl TokJsRealm {
             started_modules: RefCell::new(HashMap::new()),
             script_errors: Vec::new(),
             intersection_queued: false,
+            host_handles: HashMap::new(),
         };
         realm.apply_budgets();
         Ok(realm)
@@ -235,6 +378,37 @@ impl TokJsRealm {
             tokjs_set_deadline_ms(self.script_budget.as_millis() as i64);
             tokjs_set_memory_limit(self.memory_limit_bytes as i64);
         }
+    }
+
+    /// Fresh realm in the same process (navigation reset,
+    /// flip blocker 1): engine state rewinds to pre-init and
+    /// re-initialises (globals incl. non-configurable,
+    /// prototype pollution, evaluated-module dedup, symbols
+    /// all fresh; JIT native code freed), the DOM prelude
+    /// reinstalls, and JS-visible host state clears (timers,
+    /// in-flight fetch cancelled, WS/SW queues, decoders,
+    /// media/image, console, current script) while shell/
+    /// profile backends and storage contents persist.
+    /// Module-loader sync state clears so the host graph
+    /// re-defines into the fresh engine. Budgets reapply.
+    pub fn reset(&mut self) -> Result<(), JsError> {
+        // Snapshot restore when valid (memcpy, no prelude
+        // reinstall); full reset + reinstall fallback is
+        // logged inside fresh_engine_realm.
+        let rc = fresh_engine_realm();
+        if rc != 0 {
+            return Err(JsError::Internal(format!("tokjs_reset returned {rc}")));
+        }
+        crate::tok_host::reset_realm_host_state();
+        self.synced_generation = None;
+        self.synced_sources.clear();
+        self.synced_aliases.clear();
+        self.started_modules.borrow_mut().clear();
+        self.script_errors.clear();
+        self.intersection_queued = false;
+        self.host_handles.clear();
+        self.apply_budgets();
+        Ok(())
     }
 
     /// Override the per-eval/drain budget (tests, host policy).
@@ -368,16 +542,21 @@ impl TokJsRealm {
                 "tok-js: host event target must be window or document, got {target:?}"
             )));
         }
-        // JSON literals are valid JS literals here (serde_json
-        // escapes quotes/backslashes/control chars).
-        let source = format!(
-            "__plutoFireEvent({}, {}, {})",
-            serde_json::to_string(target).unwrap_or_else(|_| "\"window\"".into()),
-            serde_json::to_string(event_type).unwrap_or_else(|_| "\"\"".into()),
-            init.map(|v| v.to_string())
-                .unwrap_or_else(|| "undefined".into()),
+        let init_json = init.map(|v| v.to_string());
+        let result = self.call_host(
+            "__plutoFireEvent",
+            &[
+                HostArg::Str(target),
+                HostArg::Str(event_type),
+                match &init_json {
+                    Some(json) => HostArg::Json(json),
+                    None => HostArg::Undef,
+                },
+            ],
+            false,
+            false,
         );
-        self.host_event_count(&source)
+        self.host_event_count(result)
     }
 
     /// Fire a host event at a DOM node (stage B): the element
@@ -393,18 +572,56 @@ impl TokJsRealm {
         event_type: &str,
         init: Option<&serde_json::Value>,
     ) -> Result<usize, JsError> {
-        let source = format!(
-            "__plutoFireEvent({}, {}, {})",
-            crate::tok_host::encode_dom_key(target),
-            serde_json::to_string(event_type).unwrap_or_else(|_| "\"\"".into()),
-            init.map(|v| v.to_string())
-                .unwrap_or_else(|| "undefined".into()),
+        let init_json = init.map(|v| v.to_string());
+        let result = self.call_host(
+            "__plutoFireEvent",
+            &[
+                HostArg::Num(crate::tok_host::encode_dom_key(target) as f64),
+                HostArg::Str(event_type),
+                match &init_json {
+                    Some(json) => HostArg::Json(json),
+                    None => HostArg::Undef,
+                },
+            ],
+            false,
+            false,
         );
-        self.host_event_count(&source)
+        self.host_event_count(result)
     }
 
-    fn host_event_count(&mut self, source: &str) -> Result<usize, JsError> {
-        match self.run(source, false)? {
+    /// Fire a host event at a DOM node synchronously and
+    /// report whether the default action was NOT prevented
+    /// (production shell input path; QuickJS
+    /// `dispatch_event_sync` shape).
+    pub fn dispatch_host_event_at_result(
+        &mut self,
+        target: crate::host::DomKey,
+        event_type: &str,
+        init: Option<&serde_json::Value>,
+    ) -> Result<bool, JsError> {
+        let init_json = init.map(|v| v.to_string());
+        match self.call_host(
+            "__plutoFireEventResult",
+            &[
+                HostArg::Num(crate::tok_host::encode_dom_key(target) as f64),
+                HostArg::Str(event_type),
+                match &init_json {
+                    Some(json) => HostArg::Json(json),
+                    None => HostArg::Undef,
+                },
+            ],
+            false,
+            false,
+        )? {
+            JsValue::Number(n) if n >= 0.0 => Ok((n as i64) % 2 == 1),
+            other => Err(JsError::Internal(format!(
+                "tok-js: host event dispatch returned {other:?}"
+            ))),
+        }
+    }
+
+    fn host_event_count(&mut self, result: Result<JsValue, JsError>) -> Result<usize, JsError> {
+        match result? {
             JsValue::Number(n) if n >= 0.0 => Ok(n as usize),
             other => Err(JsError::Internal(format!(
                 "tok-js: host event dispatch returned {other:?}"
@@ -418,7 +635,7 @@ impl TokJsRealm {
     /// stop dispatch and never throw to the dispatcher, on
     /// either engine.
     pub fn take_event_errors(&mut self) -> Vec<String> {
-        match self.run("JSON.stringify(__plutoTakeEventErrors())", false) {
+        match self.call_host("__plutoTakeEventErrors", &[], false, true) {
             Ok(JsValue::String(json)) => serde_json::from_str(&json).unwrap_or_default(),
             _ => Vec::new(),
         }
@@ -577,6 +794,20 @@ impl TokJsRealm {
         crate::tok_host::history_state().state_json
     }
 
+    /// The mirrored session-history `(length, index)`
+    /// (`TabJs::history_length_index`; deopt routing reads
+    /// it back at an engine swap).
+    pub fn history_length_index(&self) -> (usize, usize) {
+        let state = crate::tok_host::history_state();
+        (state.length, state.index)
+    }
+
+    /// Set `window.name` (deopt routing carry-over; the
+    /// getter reads the same family-1 state).
+    pub fn set_window_name(&mut self, name: &str) {
+        crate::tok_host::set_window_name(name);
+    }
+
     /// Drain recorded `history.back/forward/go` traversal
     /// deltas for the shell (each crosses once; the host
     /// `DomHost::request_history_traversal` also fires when a
@@ -636,16 +867,33 @@ impl TokJsRealm {
         url: &str,
     ) -> Result<usize, JsError> {
         // storageArea identity cannot cross as JSON; the
-        // prelude entry point resolves it.
-        let source = format!(
-            "__plutoFireStorageEvent({}, {}, {}, {}, {})",
-            if local { "true" } else { "false" },
-            serde_json::to_string(&key).unwrap_or_else(|_| "null".into()),
-            serde_json::to_string(&old_value).unwrap_or_else(|_| "null".into()),
-            serde_json::to_string(&new_value).unwrap_or_else(|_| "null".into()),
-            serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into()),
+        // prelude entry point resolves it. Strings cross as
+        // JSON literals (distinct values must not intern).
+        let key_json = key.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+        let old_json =
+            old_value.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+        let new_json =
+            new_value.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+        let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
+        fn opt_arg(json: &Option<String>) -> HostArg<'_> {
+            match json {
+                Some(json) => HostArg::Json(json),
+                None => HostArg::Null,
+            }
+        }
+        let result = self.call_host(
+            "__plutoFireStorageEvent",
+            &[
+                HostArg::Bool(local),
+                opt_arg(&key_json),
+                opt_arg(&old_json),
+                opt_arg(&new_json),
+                HostArg::Json(&url_json),
+            ],
+            false,
+            false,
         );
-        self.host_event_count(&source)
+        self.host_event_count(result)
     }
 
     // --- DOM stage C/D: viewport, visibility, loop pump ---
@@ -730,11 +978,95 @@ impl TokJsRealm {
     /// wiring lands). Callback Maps in the prelude clear too.
     pub fn reset_timers(&mut self) {
         crate::tok_host::with_loop_state(|state| state.clear_scheduled());
-        let _ = self.run("__plutoResetTimers()", false);
+        let _ = self.call_host("__plutoResetTimers", &[], false, false);
     }
 
-    fn run_loop_callback(&mut self, source: &str) -> Result<(), JsError> {
-        match self.run(source, false) {
+    /// Resolve (once per realm) a prelude host entry point to
+    /// its GC-rooted handle. The captured function value is
+    /// what dispatch calls, so page code overwriting the
+    /// `__pluto*` global cannot hijack host dispatch.
+    fn host_handle(&mut self, name: &'static str) -> Result<i64, JsError> {
+        if let Some(&handle) = self.host_handles.get(name) {
+            return Ok(handle);
+        }
+        // SAFETY: valid UTF-8 slice; sole realm entry.
+        let handle = unsafe { tokjs_resolve(name.as_ptr(), name.len() as i64) };
+        if handle < 0 {
+            // Internal, never Deopt: a missing host entry is a
+            // host/prelude bug, and it can surface after page
+            // code already ran (checkpoint/dispatch), where a
+            // verbatim re-run on QuickJS would double-execute.
+            return Err(JsError::Internal(format!(
+                "tok-js: host entry {name} unresolved"
+            )));
+        }
+        self.host_handles.insert(name, handle);
+        Ok(handle)
+    }
+
+    /// Call a prelude host entry point by handle (stage 2-4
+    /// A): no eval snippet, so timers/rAF/events/fetch burn
+    /// no fn/code/consts pool space per callback. With
+    /// `sweep`, `__plutoCeSweep` runs first in the same task
+    /// (the old `"__plutoCeSweep(); __plutoTask(...)"` shape).
+    /// Completion value returns like `run`; microtasks drain
+    /// before return, as with eval.
+    fn call_host(
+        &mut self,
+        name: &'static str,
+        args: &[HostArg<'_>],
+        sweep: bool,
+        stringify: bool,
+    ) -> Result<JsValue, JsError> {
+        self.apply_budgets();
+        self.sync_module_sources();
+        let handle = self.host_handle(name)?;
+        let sweep_handle = if sweep {
+            self.host_handle("__plutoCeSweep")?
+        } else {
+            -1
+        };
+        // SAFETY: slices valid for the calls; sole realm
+        // entry. Staged ABI (Tok export register limit):
+        // begin, one arg per call, invoke.
+        let status = unsafe {
+            let begin = tokjs_call_begin(sweep_handle, handle);
+            if begin != STATUS_OK {
+                begin
+            } else {
+                for arg in args {
+                    let (kind, num, text): (i64, f64, &str) = match arg {
+                        HostArg::Num(n) => (0, *n, ""),
+                        HostArg::Str(v) => (1, 0.0, v),
+                        HostArg::Bool(b) => (2, if *b { 1.0 } else { 0.0 }, ""),
+                        HostArg::Null => (3, 0.0, ""),
+                        HostArg::Undef => (4, 0.0, ""),
+                        HostArg::Json(v) => (5, 0.0, v),
+                    };
+                    tokjs_call_arg(kind, num, text.as_ptr(), text.len() as i64);
+                }
+                tokjs_call_invoke(args.len() as i64, if stringify { 1 } else { 0 })
+            }
+        };
+        if status != STATUS_OK {
+            return Err(self.status_error(status));
+        }
+        Ok(self.last_value())
+    }
+
+    /// Engine pool high-water stat (proof tests; codes in
+    /// tok/tokjs.tok.in `tokjs_pool_stat`).
+    pub fn pool_stat(&self, which: i64) -> i64 {
+        // SAFETY: plain read of engine globals; sole realm.
+        unsafe { tokjs_pool_stat(which) }
+    }
+
+    fn run_loop_callback(
+        &mut self,
+        name: &'static str,
+        args: &[HostArg<'_>],
+    ) -> Result<(), JsError> {
+        match self.call_host(name, args, true, false) {
             Ok(JsValue::String(message)) if !message.is_empty() => {
                 self.script_errors.push(message);
                 Ok(())
@@ -787,7 +1119,7 @@ impl TokJsRealm {
     /// (stage I). Returns whether anything was delivered;
     /// callback errors are recorded, never fatal.
     fn deliver_mutations(&mut self) -> Result<bool, JsError> {
-        match self.run("__plutoCheckpoint()", false) {
+        match self.call_host("__plutoCheckpoint", &[], false, false) {
             Ok(JsValue::String(json)) => {
                 let value: serde_json::Value =
                     serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
@@ -819,7 +1151,9 @@ impl TokJsRealm {
     /// this from its rendering step; tests drive it directly.
     pub fn run_resize_observers(&mut self) -> crate::observers::ResizeStepOutcome {
         let mut outcome = crate::observers::ResizeStepOutcome::default();
-        if let Ok(JsValue::String(json)) = self.run("__plutoRunResizeObservers()", false) {
+        if let Ok(JsValue::String(json)) =
+            self.call_host("__plutoRunResizeObservers", &[], false, false)
+        {
             let value: serde_json::Value =
                 serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
             outcome.delivered = value
@@ -830,10 +1164,7 @@ impl TokJsRealm {
                 .get("loopError")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            outcome.rounds = value
-                .get("rounds")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
+            outcome.rounds = value.get("rounds").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             if let Some(errors) = value.get("errors").and_then(|e| e.as_array()) {
                 for error in errors {
                     if let Some(message) = error.as_str() {
@@ -851,7 +1182,7 @@ impl TokJsRealm {
     /// gather/deliver split). Returns whether entries queued.
     /// The shell calls this from its rendering step.
     pub fn run_intersection_observers(&mut self) -> bool {
-        match self.run("__plutoGatherIntersection()", false) {
+        match self.call_host("__plutoGatherIntersection", &[], false, false) {
             Ok(JsValue::Bool(true)) => {
                 self.intersection_queued = true;
                 true
@@ -865,7 +1196,9 @@ impl TokJsRealm {
     /// errors are recorded, never fatal.
     pub fn deliver_pending_intersection_entries(&mut self) {
         self.intersection_queued = false;
-        if let Ok(JsValue::String(json)) = self.run("__plutoCeSweep(); __plutoDeliverIntersection()", false) {
+        if let Ok(JsValue::String(json)) =
+            self.call_host("__plutoDeliverIntersection", &[], true, false)
+        {
             if let Ok(errors) = serde_json::from_str::<Vec<String>>(&json) {
                 self.script_errors.extend(errors);
             }
@@ -881,19 +1214,25 @@ impl TokJsRealm {
         anchor: (crate::host::DomKey, u32),
         focus: (crate::host::DomKey, u32),
     ) -> bool {
-        let source = format!(
-            "__plutoSetSelection({}, {}, {}, {})",
-            crate::tok_host::encode_dom_key(anchor.0),
-            anchor.1,
-            crate::tok_host::encode_dom_key(focus.0),
-            focus.1,
-        );
-        matches!(self.run(&source, false), Ok(JsValue::Bool(true)))
+        matches!(
+            self.call_host(
+                "__plutoSetSelection",
+                &[
+                    HostArg::Num(crate::tok_host::encode_dom_key(anchor.0) as f64),
+                    HostArg::Num(anchor.1 as f64),
+                    HostArg::Num(crate::tok_host::encode_dom_key(focus.0) as f64),
+                    HostArg::Num(focus.1 as f64),
+                ],
+                false,
+                false,
+            ),
+            Ok(JsValue::Bool(true))
+        )
     }
 
     /// Clear the selection (host drag cancel / navigation).
     pub fn clear_selection(&mut self) {
-        let _ = self.run("__plutoClearSelection()", false);
+        let _ = self.call_host("__plutoClearSelection", &[], false, false);
     }
 
     /// Reset stage I/J/K JS state: observer registries (host
@@ -905,11 +1244,9 @@ impl TokJsRealm {
     pub fn reset_observers_custom_elements_selection(&mut self) {
         self.intersection_queued = false;
         crate::tok_host::with_loop_state(|state| state.clear_scheduled());
-        let _ = self.run(
-            "__plutoResetTimers(); __plutoResetObserversCe(); \
-             __plutoResetSelection();",
-            false,
-        );
+        let _ = self.call_host("__plutoResetTimers", &[], false, false);
+        let _ = self.call_host("__plutoResetObserversCe", &[], false, false);
+        let _ = self.call_host("__plutoResetSelection", &[], false, false);
     }
 
     /// One turn of the host event loop (stage D), mirroring
@@ -933,7 +1270,7 @@ impl TokJsRealm {
         // rendering opportunity follow, like any task.
         if let Some(event) = crate::tok_host::next_fetch_event() {
             let json = crate::tok_host::fetch_event_json(&event);
-            self.run_loop_callback(&format!("__plutoCeSweep(); __plutoFetchEvent({json})"))?;
+            self.run_loop_callback("__plutoFetchEvent", &[HostArg::Json(&json)])?;
             self.microtask_checkpoint()?;
             self.maybe_render()?;
             return Ok(crate::tab::TurnOutcome::RanTask);
@@ -943,7 +1280,7 @@ impl TokJsRealm {
         // shape; an open-but-quiet socket is not work).
         if let Some(event) = crate::tok_host::next_ws_event() {
             let json = crate::tok_host::ws_event_json(&event);
-            self.run_loop_callback(&format!("__plutoCeSweep(); __plutoWsEvent({json})"))?;
+            self.run_loop_callback("__plutoWsEvent", &[HostArg::Json(&json)])?;
             self.microtask_checkpoint()?;
             self.maybe_render()?;
             return Ok(crate::tab::TurnOutcome::RanTask);
@@ -953,7 +1290,7 @@ impl TokJsRealm {
         // QuickJS drain_sw_events shape).
         if let Some(json) = crate::tok_host::next_sw_event_json() {
             self.ensure_lazy_parts("serviceWorker");
-            self.run_loop_callback(&format!("__plutoCeSweep(); __plutoSwEvent({json})"))?;
+            self.run_loop_callback("__plutoSwEvent", &[HostArg::Json(&json)])?;
             self.microtask_checkpoint()?;
             self.maybe_render()?;
             return Ok(crate::tab::TurnOutcome::RanTask);
@@ -986,13 +1323,15 @@ impl TokJsRealm {
                  __plutoWorkerCapture({id}, onmessage, onerror); \
                  }})();"
             );
-            match self.run(&wrapped, false) {
+            match self.run(&wrapped, false, "worker.js", false) {
                 Ok(_) => {}
                 Err(JsError::Exception(message)) => {
                     let quoted = serde_json::to_string(&format!("Error: {message}"))
                         .unwrap_or_else(|_| "\"Error\"".to_string());
-                    let _ = self.run(
-                        &format!("__plutoWorkerError({id}, {quoted})"),
+                    let _ = self.call_host(
+                        "__plutoWorkerError",
+                        &[HostArg::Num(id as f64), HostArg::Json(&quoted)],
+                        false,
                         false,
                     );
                 }
@@ -1019,10 +1358,10 @@ impl TokJsRealm {
                 repeats,
             }) => {
                 crate::tok_host::with_loop_state(|state| state.set_current_nesting(nesting));
-                let result = self.run_loop_callback(&format!(
-                    "__plutoCeSweep(); __plutoRunTimer({id}, {})",
-                    if repeats { "true" } else { "false" }
-                ));
+                let result = self.run_loop_callback(
+                    "__plutoRunTimer",
+                    &[HostArg::Num(id as f64), HostArg::Bool(repeats)],
+                );
                 crate::tok_host::with_loop_state(|state| state.set_current_nesting(0));
                 result?;
                 crate::tab::TurnOutcome::RanTask
@@ -1030,9 +1369,14 @@ impl TokJsRealm {
             Some(crate::tok_host::TokTimerTask::Idle { id }) => {
                 let remaining =
                     crate::tok_host::with_loop_state(|state| state.idle_time_remaining_ms());
-                self.run_loop_callback(&format!(
-                    "__plutoCeSweep(); __plutoRunIdle({id}, false, {remaining})"
-                ))?;
+                self.run_loop_callback(
+                    "__plutoRunIdle",
+                    &[
+                        HostArg::Num(id as f64),
+                        HostArg::Bool(false),
+                        HostArg::Num(remaining),
+                    ],
+                )?;
                 crate::tab::TurnOutcome::RanTask
             }
             None => crate::tab::TurnOutcome::Idle,
@@ -1050,7 +1394,10 @@ impl TokJsRealm {
             crate::tok_host::with_loop_state(|state| state.take_raf_frame())
         {
             for id in frame {
-                self.run_loop_callback(&format!("__plutoRunRaf({id}, {timestamp})"))?;
+                self.run_loop_callback(
+                    "__plutoRunRaf",
+                    &[HostArg::Num(id as f64), HostArg::Num(timestamp)],
+                )?;
                 self.microtask_checkpoint()?;
             }
         }
@@ -1104,7 +1451,13 @@ impl TokJsRealm {
             let ws_pending = crate::tok_host::has_pending_ws();
             let sw_pending = crate::tok_host::has_pending_sw();
             let worker_pending = crate::tok_host::has_pending_worker_eval();
-            if !loop_work && !fetch_pending && !ws_pending && !sw_pending && !worker_pending && !self.intersection_queued {
+            if !loop_work
+                && !fetch_pending
+                && !ws_pending
+                && !sw_pending
+                && !worker_pending
+                && !self.intersection_queued
+            {
                 return Ok(());
             }
             if outcome == crate::tab::TurnOutcome::Idle {
@@ -1259,20 +1612,31 @@ impl TokJsRealm {
         // SAFETY: valid UTF-8 slice; sole realm entry.
         let r = unsafe { tokjs_module_start(url.as_ptr(), url.len() as i64) };
         if r < 0 {
-            return Err(self.status_error(-r));
+            // Parse failure in the entry or a dependency,
+            // before any of the graph evaluated (link /
+            // instantiate): classified against the entry
+            // source (see `classify_parse`); a Deopt here is
+            // safe to re-run verbatim on QuickJS.
+            return Err(self.status_error_for(-r, source, url, true, true));
         }
         self.started_modules
             .borrow_mut()
-            .insert(id, url.to_string());
+            .insert(id, (url.to_string(), source.to_string()));
         Ok(())
     }
 
     /// Poll one loop-driven module (`TabRealm::poll_module`
     /// shape): `None` while pending, `Some(Ok(()))` once
-    /// evaluated, `Some(Err(reason))` once errored. The entry
-    /// is removed on settlement. An unknown id is `None`.
-    pub fn poll_module(&self, id: u64) -> Option<Result<(), String>> {
-        let url = self.started_modules.borrow().get(&id)?.clone();
+    /// evaluated, `Some(Err(error))` once errored. Never a
+    /// [`JsError::Deopt`]: a parse failure surfacing only at
+    /// poll time (a dynamic `import()` of a module tok-js
+    /// cannot parse, after the entry already ran) cannot
+    /// re-run verbatim on QuickJS, so it records as the
+    /// page's SyntaxError and the tab stays on tok-js
+    /// (documented deopt bound). The entry is removed on
+    /// settlement. An unknown id is `None`.
+    pub fn poll_module(&self, id: u64) -> Option<Result<(), JsError>> {
+        let (url, source) = self.started_modules.borrow().get(&id)?.clone();
         // SAFETY: valid UTF-8 slice; sole realm entry (the
         // realm is !Send and entered only on its owning thread).
         let r = unsafe { tokjs_module_poll(url.as_ptr(), url.len() as i64) };
@@ -1284,7 +1648,7 @@ impl TokJsRealm {
             1 => None,
             neg => {
                 self.started_modules.borrow_mut().remove(&id);
-                Some(Err(self.status_error(-neg).to_string()))
+                Some(Err(self.status_error_for(-neg, &source, &url, true, false)))
             }
         }
     }
@@ -1335,135 +1699,39 @@ impl TokJsRealm {
         // SAFETY: valid UTF-8 slice; sole realm entry.
         let status = unsafe { tokjs_eval_await(source.as_ptr(), source.len() as i64) };
         if status != STATUS_OK {
-            return Err(self.status_error(status));
+            return Err(self.status_error_for(status, source, "classic-await.js", false, true));
         }
         Ok(JsValue::Undefined)
     }
 
     /// Evaluate an expression source and return its value
     /// (stage-1 completion-value path; see module docs).
+    /// Host reads never deopt: a parse gap here is reported,
+    /// not routed (deopt routing covers page scripts and
+    /// entry modules only).
     pub fn eval_expr(&mut self, source: &str) -> Result<JsValue, JsError> {
-        self.run(source, true)
+        self.run(source, true, "host-read.js", false)
     }
 
-    /// Stage M lazy prelude parts (pool caps): part 9
-    /// (indexed_db.js shim) and part 10 (api178 remainder)
-    /// install before the first script that names their
-    /// surface. Word-boundary keyword scan; dynamic-name
-    /// access before any naming script is the documented
-    /// divergence (TOK-JS-EMBEDDING.md stage M).
-    fn ensure_lazy_parts(&mut self, source: &str) {
-        const IDB_KEYWORDS: &[&str] = &[
-            "indexedDB", "IDBFactory", "IDBDatabase",
-            "IDBTransaction", "IDBObjectStore", "IDBIndex",
-            "IDBRequest", "IDBOpenDBRequest", "IDBCursor",
-            "IDBCursorWithValue", "IDBKeyRange",
-        ];
-        const API178_KEYWORDS: &[&str] = &[
-            "Intl", "DOMParser", "XMLSerializer",
-            "CSSStyleSheet", "CSSStyleValue", "scheduler",
-            "DataTransfer", "KeyframeEffect",
-            "DocumentTimeline", "TaskController",
-            "TaskPriorityChangeEvent", "styleSheets",
-            "adoptedStyleSheets", "showPopover",
-            "hidePopover", "togglePopover", "attachInternals",
-            "checkVisibility", "requestFullscreen",
-            "requestPointerLock", "setPointerCapture",
-            "releasePointerCapture", "hasPointerCapture",
-            "execCommand", "queryCommandSupported",
-            "importNode", "adoptNode", "reportError",
-            "Animation", "AnimationTimeline", "CSSAnimation",
-            "CSSTransition", "CSSRule", "CSSStyleRule",
-            "StyleSheet", "StyleSheetList", "MediaList",
-            "ElementInternals", "CustomStateSet",
-            "SVGElement", "MathMLElement", "NamedNodeMap",
-            "DocumentType", "CDATASection",
-            "ProcessingInstruction", "VisualViewport",
-            "ScreenOrientation", "PerformanceEntry",
-            "PerformanceMark", "PerformanceMeasure",
-            "PerformanceNavigationTiming",
-            "PerformanceResourceTiming", "PerformanceObserver",
-            "RadioNodeList", "WheelEvent", "TouchEvent",
-            "FocusEvent", "InputEvent", "CompositionEvent",
-            "ClipboardEvent", "DragEvent", "BeforeUnloadEvent",
-            "PromiseRejectionEvent", "AnimationEvent",
-            "TransitionEvent", "DeviceMotionEvent",
-            "DeviceOrientationEvent", "GamepadEvent",
-            "SecurityPolicyViolationEvent",
-            "PageTransitionEvent", "DOMPoint", "DOMMatrix",
-            "DOMRectReadOnly", "DOMPointReadOnly",
-            "DOMMatrixReadOnly", "implementation",
-            "showModal", "getClientRects", "Option",
-        ];
-        fn names(source: &str, keywords: &[&str]) -> bool {
-            let bytes = source.as_bytes();
-            keywords.iter().any(|keyword| {
-                let mut start = 0;
-                while let Some(at) =
-                    source[start..].find(keyword)
-                {
-                    let at = start + at;
-                    let before_ok = at == 0
-                        || !(bytes[at - 1].is_ascii_alphanumeric()
-                            || bytes[at - 1] == b'_'
-                            || bytes[at - 1] == b'$');
-                    let end = at + keyword.len();
-                    let after_ok = end >= bytes.len()
-                        || !(bytes[end].is_ascii_alphanumeric()
-                            || bytes[end] == b'_'
-                            || bytes[end] == b'$');
-                    if before_ok && after_ok {
-                        return true;
-                    }
-                    start = at + 1;
-                }
-                false
-            })
-        }
-        const STAGE_M_KEYWORDS: &[&str] = &[
-            "Worker", "serviceWorker", "caches", "Cache",
-            "CacheStorage", "subtle", "FontFace", "fonts",
-            "MessageChannel", "MessagePort",
-            "BroadcastChannel", "sendBeacon", "userAgentData",
-            "locks", "ServiceWorker",
-            "ServiceWorkerRegistration",
-            "ServiceWorkerContainer", "CryptoKey",
-            "SubtleCrypto", "getRegistration",
-            "getRegistrations",
-        ];
-        const WEBGL_KEYWORDS: &[&str] = &[
-            "WebGLRenderingContext", "WebGLBuffer",
-            "WebGLShader", "WebGLProgram", "WebGLTexture",
-            "WebGLUniformLocation", "WebGLActiveInfo",
-            "WebGLFramebuffer", "WebGLRenderbuffer",
-            "experimental-webgl", "HTMLMediaElement",
-            "HTMLVideoElement", "HTMLAudioElement",
-            "HTMLImageElement", "Audio", "Image",
-            "canPlayType", "currentSrc", "naturalWidth",
-            "naturalHeight", "decode", "videoWidth",
-            "videoHeight", "textTracks", "poster",
-            "readyState", "networkState", "currentTime",
-            "playbackRate",
-        ];
-        // SAFETY: sole realm entry; the wrapper installs at
-        // most once per part and reports an error kind.
-        unsafe {
-            if names(source, STAGE_M_KEYWORDS) {
-                tokjs_install_lazy(11);
-            }
-            if names(source, IDB_KEYWORDS) {
-                tokjs_install_lazy(9);
-            }
-            if names(source, API178_KEYWORDS) {
-                tokjs_install_lazy(10);
-            }
-            if names(source, WEBGL_KEYWORDS) {
-                tokjs_install_lazy(12);
-            }
-        }
-    }
+    /// All DOM prelude parts install eagerly at realm init
+    /// (stage 2-4: raised pool caps + source-slice lexing).
+    /// The old keyword-scan lazy install is gone, dynamic-name
+    /// access included; call sites keep this no-op so the
+    /// shape stays greppable.
+    fn ensure_lazy_parts(&mut self, _source: &str) {}
 
-    fn run(&mut self, source: &str, expr: bool) -> Result<JsValue, JsError> {
+    /// `classify` enables deopt classification of parse
+    /// failures — page classic scripts only. Expression
+    /// reads and the in-realm worker-script wrapper pass
+    /// false: their parse failures are reported, never
+    /// routed (no verbatim re-run exists for them).
+    fn run(
+        &mut self,
+        source: &str,
+        expr: bool,
+        url: &str,
+        classify: bool,
+    ) -> Result<JsValue, JsError> {
         self.ensure_lazy_parts(source);
         self.apply_budgets();
         self.sync_module_sources();
@@ -1478,7 +1746,11 @@ impl TokJsRealm {
             }
         };
         if status != STATUS_OK {
-            return Err(self.status_error(status));
+            return Err(if classify {
+                self.status_error_for(status, source, url, false, true)
+            } else {
+                self.status_error(status)
+            });
         }
         Ok(self.last_value())
     }
@@ -1526,6 +1798,13 @@ impl TokJsRealm {
                     format!("tok-js: {msg}")
                 })
             }
+            // Compile-time pool exhaustion (stage 2-4 F) is a
+            // STATUS_PARSE here like any parse failure. It only
+            // becomes a Deopt at an entry point that owns page
+            // source and can re-run it verbatim
+            // (`status_error_for`); on this plain path (host
+            // callbacks, drains, expression reads) page code
+            // may already have run, so it stays an Exception.
             STATUS_EXCEPTION | STATUS_PARSE | STATUS_UNHANDLED => {
                 let msg = self.last_error_message();
                 JsError::Exception(if msg.is_empty() {
@@ -1539,7 +1818,99 @@ impl TokJsRealm {
     }
 
     fn unsupported(what: &str) -> JsError {
-        JsError::Internal(format!("tok-js: {what} unsupported — deopt to QuickJS"))
+        JsError::Deopt(format!("tok-js: {what} unsupported"))
+    }
+
+    /// Classify a `STATUS_PARSE` failure at an eval entry
+    /// point (deopt routing): tok-js rejected the source
+    /// before executing anything, so the only question is
+    /// whether the source is valid JS tok-js cannot parse
+    /// yet (deopt: QuickJS re-runs it verbatim) or a genuine
+    /// syntax error (stay: the page sees its SyntaxError).
+    /// QuickJS is the oracle — a scratch realm compile-checks
+    /// the same source (`compile_script` is compile-only;
+    /// `compile_module` declares without evaluating or
+    /// resolving imports, so a missing dependency cannot
+    /// mask a parse gap in the entry, and a gap in a
+    /// dependency still deopts via the entry accepting).
+    /// Syntax QuickJS also lacks (decorators, Temporal-era
+    /// grammar) correctly stays a page SyntaxError on tok.
+    /// Pool-cap failures never reach here (`status_error_for`
+    /// maps them straight to `Deopt`). The scratch realm is
+    /// fresh per classification: parse failures are rare,
+    /// and a reused realm could reject a module declare for
+    /// duplicate-name reasons unrelated to syntax.
+    fn classify_parse(&self, source: &str, url: &str, module: bool) -> JsError {
+        let msg = self.last_error_message();
+        let genuine = |msg: String| {
+            JsError::Exception(if msg.is_empty() {
+                "tok-js exception (no message captured)".into()
+            } else {
+                msg
+            })
+        };
+        let mut oracle = match TabRealm::new(&RealmConfig::default()) {
+            Ok(realm) => realm,
+            Err(e) => {
+                // Oracle unavailable (near-impossible: realm
+                // creation OOM). Stay on tok and report the
+                // parse error rather than swapping the whole
+                // tab on a guess.
+                eprintln!("[pluto] tok-js deopt oracle unavailable ({e}); staying on tok-js");
+                return genuine(msg);
+            }
+        };
+        let compiled = if module {
+            oracle.compile_module(url, source)
+        } else {
+            oracle.compile_script(url, source)
+        };
+        match compiled {
+            Ok(_) => JsError::Deopt(format!("tok-js parse gap at {url}: {msg}")),
+            // QuickJS rejects it too: genuine syntax error.
+            Err(JsError::Exception(_)) => genuine(msg),
+            // QuickJS compile itself hit budget/memory limits
+            // on a source tok-js already refused: let the
+            // real QuickJS tab try with its own budgets and
+            // interrupt handler rather than showing a
+            // SyntaxError for what may be valid JS.
+            Err(other) => JsError::Deopt(format!(
+                "tok-js parse gap at {url}: {msg} (oracle: {other})"
+            )),
+        }
+    }
+
+    /// `status_error`, except a parse failure is classified
+    /// against the source that produced it. Entry points
+    /// that own page source and have not executed any of it
+    /// yet (classic eval, classic-await, module eval/start)
+    /// pass `deopt_allowed`: a pool-cap failure deopts
+    /// outright (a tok-js limit by construction, whatever
+    /// the source — no oracle needed), any other parse
+    /// failure goes through the QuickJS compile-oracle.
+    /// Host callbacks, drains, expression reads and module
+    /// *poll* keep plain `status_error` semantics via
+    /// `deopt_allowed: false`: their parse failures are page
+    /// `eval()` SyntaxErrors, host bugs, or (poll) a dynamic
+    /// import failing after the entry module already ran —
+    /// none of those may re-run verbatim on QuickJS.
+    fn status_error_for(
+        &self,
+        status: i64,
+        source: &str,
+        url: &str,
+        module: bool,
+        deopt_allowed: bool,
+    ) -> JsError {
+        if status == STATUS_PARSE && deopt_allowed {
+            if self.last_error_message().contains("(tok-js pool cap)") {
+                JsError::Deopt(format!("tok-js: {}", self.last_error_message()))
+            } else {
+                self.classify_parse(source, url, module)
+            }
+        } else {
+            self.status_error(status)
+        }
     }
 }
 
@@ -1554,7 +1925,7 @@ impl Drop for TokJsRealm {
 impl JsEngine for TokJsRealm {
     fn eval(&mut self, kind: EvalKind, source: &str, filename: &str) -> Result<JsValue, JsError> {
         match kind {
-            EvalKind::Classic => self.run(source, false),
+            EvalKind::Classic => self.run(source, false, filename, true),
             EvalKind::ClassicAwait => self.eval_await(source),
             EvalKind::Module => self.eval_module(filename, source),
         }
@@ -1575,7 +1946,7 @@ impl JsEngine for TokJsRealm {
             )
         };
         if status != STATUS_OK {
-            return Err(self.status_error(status));
+            return Err(self.status_error_for(status, source, url, true, true));
         }
         Ok(JsValue::Undefined)
     }
@@ -2134,6 +2505,244 @@ mod tests {
         assert!(TokJsRealm::new().is_err());
     }
 
+    #[test]
+    fn reset_gives_fresh_realm_and_long_session() {
+        let (_g, mut r) = realm();
+        r.reset_dom_state();
+        r.reset_storage();
+        r.set_dom_state(TokDomState {
+            url: DIFF_ORIGIN.to_string(),
+            ..TokDomState::default()
+        });
+        r.set_fetch_backend(std::sync::Arc::new(MockFetchBackend::new(DIFF_ORIGIN)));
+        // Document A: every leak class the bounded reset had.
+        r.eval(
+            EvalKind::Classic,
+            "globalThis.__leak = 1; var leakVar = 2;              Object.defineProperty(globalThis, '__nc', {value: 3});              Object.prototype.__polluted = 4;              localStorage.setItem('k', 'v1');              setTimeout(() => { globalThis.__timerRan = true; }, 0);              function hot(n) { var s = 0; for (var i = 0; i < n; i++) s += i; return s; }              globalThis.__hot = hot(1000000);",
+            "a.js",
+        )
+        .unwrap();
+        let sources = crate::ModuleSources::new();
+        sources.insert(
+            "https://x.test/m.mjs",
+            "globalThis.__modRuns = (globalThis.__modRuns || 0) + 1; export const n = 7;"
+                .to_string(),
+        );
+        r.install_module_loader(sources.clone()).unwrap();
+        r.eval(
+            EvalKind::Module,
+            "globalThis.__modRuns = (globalThis.__modRuns || 0) + 1; export const n = 7;",
+            "https://x.test/m.mjs",
+        )
+        .unwrap();
+        assert_eq!(r.eval_expr("__modRuns").unwrap(), JsValue::Number(1.0));
+        let used_a = r.memory_usage_bytes();
+        // Navigate: fresh realm, storage persists. (Shell sets
+        // the new document URL, as in production.)
+        r.reset().unwrap();
+        r.set_dom_state(TokDomState {
+            url: DIFF_ORIGIN.to_string(),
+            ..TokDomState::default()
+        });
+        assert_eq!(
+            r.eval_expr(
+                "typeof globalThis.__leak + '/' + typeof leakVar + '/' +                  typeof globalThis.__nc + '/' + String(({}).__polluted) + '/' +                  localStorage.getItem('k') + '/' + typeof globalThis.__timerRan"
+            )
+            .unwrap(),
+            JsValue::String("undefined/undefined/undefined/undefined/v1/undefined".into())
+        );
+        // Prelude reinstalled, __tokHost not page-visible.
+        assert_eq!(
+            r.eval_expr("typeof document + '/' + typeof globalThis.__tokHost")
+                .unwrap(),
+            JsValue::String("object/undefined".into())
+        );
+        // Module re-defines and re-evaluates (dedup gone).
+        r.install_module_loader(sources).unwrap();
+        r.eval(
+            EvalKind::Module,
+            "globalThis.__modRuns = (globalThis.__modRuns || 0) + 1; export const n = 7;",
+            "https://x.test/m.mjs",
+        )
+        .unwrap();
+        assert_eq!(r.eval_expr("__modRuns").unwrap(), JsValue::Number(1.0));
+        // JIT recompiles after native code was freed.
+        assert_eq!(
+            r.eval_expr(
+                "(function hot(n) { var s = 0; for (var i = 0; i < n; i++) s += i; return s; })(1000000)"
+            )
+            .unwrap(),
+            JsValue::Number(499999500000.0)
+        );
+        let used_b = r.memory_usage_bytes();
+        // Long session: 100 navigations, each allocating +
+        // JIT-compiling; pools rewind, no exhaustion.
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            r.reset().unwrap();
+            r.eval(
+                EvalKind::Classic,
+                "var a = []; for (var i = 0; i < 2000; i++) a.push({x: i, s: 'str' + i});                  function f(n) { var s = 0; for (var i = 0; i < n; i++) s += i * 2; return s; }                  globalThis.__sum = f(200000);",
+                "nav.js",
+            )
+            .unwrap();
+            assert_eq!(
+                r.eval_expr("__sum === 39999800000 && typeof __leak === 'undefined'")
+                    .unwrap(),
+                JsValue::Bool(true)
+            );
+        }
+        eprintln!(
+            "reset: memory A {used_a} -> B {used_b}; 100 navigations in {:?}",
+            t.elapsed()
+        );
+        r.clear_fetch_backend();
+        r.reset_dom_state();
+        r.reset_storage();
+    }
+
+    /// Startup snapshot: reset restores the validated blob
+    /// (no prelude reinstall); a corrupted blob falls back to
+    /// full reinstall, realm fresh either way, and the
+    /// snapshot is re-saved so the next reset restores again.
+    #[test]
+    fn snapshot_restore_and_corruption_fallback() {
+        let (_g, mut r) = realm();
+        r.eval(EvalKind::Classic, "globalThis.__snapJunk = 1;", "a.js")
+            .unwrap();
+        let (bytes, _saves, restores0, fallbacks0) = crate::tok_host::snapshot_stats();
+        assert!(bytes > 1_000_000, "snapshot blob {bytes} bytes");
+        r.reset().unwrap();
+        assert_eq!(
+            r.eval_expr("typeof globalThis.__snapJunk + '/' + typeof document")
+                .unwrap(),
+            JsValue::String("undefined/object".into())
+        );
+        let (_, _, restores1, fallbacks1) = crate::tok_host::snapshot_stats();
+        assert_eq!(restores1, restores0 + 1, "reset restored snapshot");
+        assert_eq!(fallbacks1, fallbacks0, "no fallback on valid blob");
+        // Corrupt the blob: validation must reject, fallback
+        // reinstalls, realm still fresh, snapshot re-saved.
+        r.eval(EvalKind::Classic, "globalThis.__snapJunk = 2;", "b.js")
+            .unwrap();
+        crate::tok_host::snapshot_corrupt_for_test();
+        assert!(crate::tok_host::snapshot_validate().is_err());
+        r.reset().unwrap();
+        assert_eq!(
+            r.eval_expr("typeof globalThis.__snapJunk + '/' + typeof document")
+                .unwrap(),
+            JsValue::String("undefined/object".into())
+        );
+        let (_, _, restores2, fallbacks2) = crate::tok_host::snapshot_stats();
+        assert_eq!(fallbacks2, fallbacks1 + 1, "corrupt blob fell back");
+        assert_eq!(restores2, restores1, "corrupt blob not restored");
+        assert!(
+            crate::tok_host::snapshot_validate().is_ok(),
+            "snapshot re-saved after fallback"
+        );
+        r.reset().unwrap();
+        let (_, _, restores3, _) = crate::tok_host::snapshot_stats();
+        assert_eq!(restores3, restores2 + 1, "re-saved snapshot restores");
+    }
+
+    /// Stage 2-4 A/C/F proof: host callbacks by handle burn
+    /// no fn/code/consts pool space (eval snippets burned
+    /// +1 fn/+10 code/+2 consts each; 60 fps rAF exhausted
+    /// CAP_FN in ~30-43 s), the full DOM prelude is eager,
+    /// compile-time pool caps deopt, and 100 navigations with
+    /// timer+rAF work keep pools bounded.
+    #[test]
+    fn host_callbacks_burn_no_pools_eager_prelude_and_deopt() {
+        let (_g, mut r) = realm();
+        r.reset().unwrap();
+        // Eager surface: no naming script ran first (the old
+        // lazy keyword scan would not have installed these
+        // for a dynamic-name access).
+        assert_eq!(
+            r.eval_expr(
+                "typeof globalThis['index' + 'edDB'] + '/' +                  typeof Intl + '/' + typeof Worker + '/' +                  typeof crypto.subtle + '/' +                  typeof WebGLRenderingContext"
+            )
+            .unwrap(),
+            JsValue::String("object/object/function/object/function".into())
+        );
+        // 10k timer + rAF callbacks on the virtual clock.
+        r.set_virtual_clock(true);
+        r.eval(
+            EvalKind::Classic,
+            "globalThis.__ticks = 0; globalThis.__frames = 0;              setInterval(() => { __ticks += 1; }, 16);              (function frame() { __frames += 1;                requestAnimationFrame(frame); })();",
+            "cb.js",
+        )
+        .unwrap();
+        // Warm up (first callbacks resolve handles / intern
+        // event strings), then snapshot pools.
+        r.advance_time(1600.0).unwrap();
+        let (fn0, code0, bp0, consts0) = (
+            r.pool_stat(0),
+            r.pool_stat(1),
+            r.pool_stat(2),
+            r.pool_stat(4),
+        );
+        let t = std::time::Instant::now();
+        // 160 s of virtual time at 60 fps: ~10k frames and
+        // ~10k interval ticks (the old eval-snippet dispatch
+        // died on CAP_FN inside this window).
+        r.advance_time(160_000.0).unwrap();
+        let (fn1, code1, bp1, consts1) = (
+            r.pool_stat(0),
+            r.pool_stat(1),
+            r.pool_stat(2),
+            r.pool_stat(4),
+        );
+        eprintln!(
+            "10k callbacks: fn {fn0}->{fn1} code {code0}->{code1}              bp {bp0}->{bp1} consts {consts0}->{consts1} in {:?}",
+            t.elapsed()
+        );
+        assert_eq!(fn1, fn0, "fn pool burn per callback");
+        assert_eq!(code1, code0, "code pool burn per callback");
+        assert_eq!(consts1, consts0, "consts pool burn per callback");
+        assert!(bp1 - bp0 < 262_144, "bp growth bounded by GC threshold");
+        assert_eq!(
+            r.eval_expr("__ticks > 9000 && __frames > 9000").unwrap(),
+            JsValue::Bool(true)
+        );
+        r.set_virtual_clock(false);
+        // Compile-time pool cap: structured deopt signal,
+        // realm survives (40k tokens > CAP_TOK).
+        let big = "1;".repeat(20_000);
+        let err = r.eval(EvalKind::Classic, &big, "big.js").unwrap_err();
+        assert!(
+            matches!(&err, JsError::Deopt(m) if m.contains("pool cap")),
+            "pool-cap deopt signal, got {err:?}"
+        );
+        assert_eq!(r.eval_expr("6 * 7").unwrap(), JsValue::Number(42.0));
+        // 100 navigations, each with script + timer + rAF;
+        // pools rewind and stay bounded vs the first document.
+        let mut first = None;
+        for i in 0..100 {
+            r.reset().unwrap();
+            r.set_virtual_clock(true);
+            r.eval(
+                EvalKind::Classic,
+                "globalThis.__n = 0;                  setTimeout(() => { __n += 1; }, 0);                  requestAnimationFrame(() => { __n += 2; });                  var a = []; for (var i = 0; i < 500; i++)                    a.push({x: i, s: 's' + i});",
+                "nav.js",
+            )
+            .unwrap();
+            r.advance_time(100.0).unwrap();
+            assert_eq!(r.eval_expr("__n").unwrap(), JsValue::Number(3.0));
+            let pools = (r.pool_stat(0), r.pool_stat(1), r.pool_stat(2));
+            match first {
+                None => first = Some(pools),
+                Some((f0, c0, b0)) => {
+                    assert!(pools.0 <= f0 + 8, "nav {i} fn pools bounded");
+                    assert!(pools.1 <= c0 + 64, "nav {i} code pools bounded");
+                    assert!(pools.2 <= b0 + 65_536, "nav {i} bp bounded");
+                }
+            }
+        }
+        r.set_virtual_clock(false);
+        r.reset().unwrap();
+    }
+
     // ---- DOM family 1 (C11) ----
 
     fn dom_realm() -> (std::sync::MutexGuard<'static, ()>, TokJsRealm) {
@@ -2535,7 +3144,6 @@ mod tests {
         )
         .unwrap();
     }
-
 
     // --- DOM stage A differential harness ---
     //

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+tok-js = ["pluto-engine/tok-js"]
+
 [dependencies]
 libcosmic.workspace = true
 wgpu.workspace = true

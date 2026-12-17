@@ -21,11 +21,11 @@ use std::time::Duration;
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 use pluto_embed::{EmbedConfig, EmbedEvent, EmbedView, InputEvent, NavigateOptions};
-use pluto_ipc::{command_channel, BrowserToRenderer, CommandSender, RendererToBrowser};
+use pluto_ipc::{BrowserToRenderer, CommandSender, RendererToBrowser, command_channel};
 use tokio::task::JoinHandle;
 
-use crate::renderer::run_worker_with_scripting;
 use crate::EngineMessage;
+use crate::renderer::{engine_kind, resolve_js_engine, run_worker_with_engine};
 
 /// What one [`HeadlessTab::eval_outcome`] call observed.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,8 +58,8 @@ impl HomeGuard {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir()
-            .join(format!("pluto-headless-home-{}-{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pluto-headless-home-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("headless home dir");
         let old = std::env::var_os("HOME");
@@ -127,11 +127,13 @@ impl HeadlessTab {
         let home = HomeGuard::temp();
         let (cmd_tx, cmd_rx) = command_channel();
         let (event_tx, event_rx) = mpsc::channel(100);
-        let handle = tokio::spawn(run_worker_with_scripting(
+        let js_engine = resolve_js_engine(engine_kind(config.js_engine));
+        let handle = tokio::spawn(run_worker_with_engine(
             0,
             cmd_rx,
             event_tx,
             config.javascript,
+            js_engine,
         ));
         let mut tab = Self {
             cmd_tx,
@@ -261,10 +263,8 @@ impl HeadlessTab {
         &mut self,
         timeout: Duration,
     ) -> Result<pluto_ipc::CapturedPage, String> {
-        static NEXT_ID: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        let request_id =
-            NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request_id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self
             .cmd_tx
             .send(BrowserToRenderer::CaptureSnapshot { request_id })
@@ -334,15 +334,11 @@ impl EmbedView for HeadlessTab {
         let _ = self
             .cmd_tx
             .send(BrowserToRenderer::SetTabVisible { visible });
-        let _ = self
-            .cmd_tx
-            .send(BrowserToRenderer::SetVisible { visible });
+        let _ = self.cmd_tx.send(BrowserToRenderer::SetVisible { visible });
     }
 
     fn set_focused(&mut self, focused: bool) {
-        let _ = self
-            .cmd_tx
-            .send(BrowserToRenderer::SetFocused { focused });
+        let _ = self.cmd_tx.send(BrowserToRenderer::SetFocused { focused });
     }
 
     fn set_dark_theme(&mut self, dark: bool) {
@@ -404,9 +400,7 @@ mod tests {
             let listener = tab
                 .eval("window.__load_listener", Duration::from_secs(5))
                 .await;
-            let prop = tab
-                .eval("window.__load_prop", Duration::from_secs(5))
-                .await;
+            let prop = tab.eval("window.__load_prop", Duration::from_secs(5)).await;
             if listener.as_deref() == Some("true") && prop.as_deref() == Some("true") {
                 break;
             }
@@ -955,11 +949,7 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let path = request
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("/")
-                        .to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                     let (content_type, body) = match path.as_str() {
                         "/react.js" => (
                             "text/javascript",

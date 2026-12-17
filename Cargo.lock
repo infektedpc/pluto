@@ -5383,6 +5383,7 @@ name = "pluto-wpt"
 version = "0.10.46"
 dependencies = [
  "clap",
+ "pluto-embed",
  "pluto-engine",
  "serde",
  "serde_json",
