@@ -42,9 +42,9 @@ pub struct RunConfig {
     pub port: u16,
     /// JS engine for the tab (QuickJS default; tok-js opt-in
     /// behind the tok-js feature, logged QuickJS fallback).
-    /// NOTE: the tab is reused across files; tok-js has no
-    /// realm reset yet, so a tok WPT run measures a leaking
-    /// realm — attribution in run_info, not a clean A/B.
+    /// The tab is reused across files; navigation resets the
+    /// realm on both engines (tok-js: snapshot restore), so
+    /// a tok run is a clean A/B against QuickJS.
     pub js_engine: JsEngineKind,
     pub run_info: std::collections::BTreeMap<String, serde_json::Value>,
 }

@@ -1536,6 +1536,11 @@
       });
       mutationMaybe();
     });
+  // innerText (op 1092): rendered text, same host walk as
+  // the QuickJS getter; no host/stale reads "".
+  defGetter(ElementProto, "innerText", function () {
+    return hStr(1092, handleOf(this)) || "";
+  });
   defGetter(NodeProto, "parentNode", function () {
     return wrap(parentHandle(handleOf(this)));
   });
@@ -2096,6 +2101,25 @@
         ceRemovedHook(wrap(kid));
       });
       ceSubtreeHook(this, false);
+      mutationMaybe();
+    });
+  // insertAdjacentHTML (op 1096): QuickJS bindings/dom.rs
+  // parity — invalid position SyntaxError, stale element
+  // TypeError, CE sync from parent scope.
+  defMethod(ElementProto, "insertAdjacentHTML",
+    function (position, html) {
+      var pos = domString(position).toLowerCase();
+      if (pos !== "beforebegin" && pos !== "afterbegin" &&
+          pos !== "beforeend" && pos !== "afterend") {
+        throw new DOMException(
+          "invalid insertAdjacentHTML position", "SyntaxError");
+      }
+      var h = handleOf(this);
+      if (hNum(1096, h, pos, domString(html)) !== 1) {
+        throw new TypeError("the element is no longer in the document");
+      }
+      var parent = parentHandle(h);
+      ceSubtreeHook(parent ? wrap(parent) : this, false);
       mutationMaybe();
     });
   installQueries(ElementProto, true);
@@ -10068,6 +10092,7 @@ S.b64Decode = b64Decode;
 
   // --- ArrayBuffer + TypedArrays + DataView (engine gap) ---
   var bufferState = new WeakMap(); // ArrayBuffer -> [bytes]
+  var detachedBuffers = new WeakSet();
   var ArrayBufferProto = {};
   Object.defineProperty(ArrayBufferProto, Symbol.toStringTag,
     { value: "ArrayBuffer", configurable: true });
@@ -10106,8 +10131,18 @@ S.b64Decode = b64Decode;
     return bytes ? bytes.length : 0;
   });
   defGetter(ArrayBufferProto, "detached", function () {
-    return false;
+    return !!(this && typeof this === "object" &&
+      detachedBuffers.has(this));
   });
+  // Detach (worker/SW postMessage transfer): empty the byte
+  // array in place so views over it read detached too.
+  function detachArrayBuffer(value) {
+    var bytes = bufferBytesOf(value);
+    if (!bytes) return false;
+    bytes.length = 0;
+    detachedBuffers.add(value);
+    return true;
+  }
   defMethod(ArrayBufferProto, "slice", function (begin, end) {
     var bytes = bufferBytesOf(this);
     if (!bytes) {
@@ -12595,6 +12630,9 @@ S.b64Decode = b64Decode;
     return e;
   }
   function structuredCloneFn(value, options) {
+    // QuickJS parity (dom.rs install_clone_helpers):
+    // structuredClone/window transfer is rejected; only
+    // worker/SW postMessage detaches (detachTransfers).
     if (options && options.transfer &&
         options.transfer.length) {
       throw dataCloneError("Transfer is not supported");
@@ -12747,11 +12785,9 @@ S.b64Decode = b64Decode;
   defineGlobal("crypto", cryptoObj);
 
   // --- navigator extras (permissions.rs + api178.js) ---
-  // Cheap deterministic surface only: permissions.query
-  // over an in-realm store (the MemoryPermissionsBackend
-  // shape; origin read from the document URL here where
-  // QuickJS reads the fetch backend's tracked origin --
-  // production wiring owed), storage persist/persisted/
+  // permissions.query over op 1093 (real PermissionsBackend,
+  // fetch-backend origin -- the QuickJS model), storage
+  // persist/persisted/
   // estimate, the deferred-device stubs, userActivation,
   // and the api178 identity getters. Locks/userAgentData/
   // sendBeacon/share-targets stay stage M.
@@ -12793,8 +12829,14 @@ S.b64Decode = b64Decode;
   navGetter("scheduling", function () {
     return { isInputPending: function () { return false; } };
   });
-  var permissionStates = new Map(); // origin|name|sysex -> state
   var permissionStatuses = [];
+  // Op 1093: real PermissionsBackend (profile store in
+  // production, memory default), origin from the fetch
+  // backend -- the QuickJS permissions.rs model.
+  function permissionState(name, sysex) {
+    return hStr(1093, 0, sysex ? "querySysex" : "query", name) ||
+      "prompt";
+  }
   function documentOriginText() {
     var docUrl = hStr(OP_MISC, 0, "documentUrl") || "";
     if (!docUrl) return "null";
@@ -12817,15 +12859,10 @@ S.b64Decode = b64Decode;
           name + "'");
       }
       var sysex = descriptor.sysex === true;
-      var origin = documentOriginText();
       var status = { onchange: null };
       Object.defineProperty(status, "state", {
         enumerable: true, configurable: true,
-        get: function () {
-          if (origin === "null") return "prompt";
-          return permissionStates.get(
-            origin + "|" + name + "|" + sysex) || "prompt";
-        }
+        get: function () { return permissionState(name, sysex); }
       });
       permissionStatuses.push({
         status: status, name: name, sysex: sysex
@@ -12835,10 +12872,9 @@ S.b64Decode = b64Decode;
   });
   navValue("storage", {
     persist: function () {
-      var origin = documentOriginText();
-      if (origin === "null") return Promise.resolve(false);
-      permissionStates.set(
-        origin + "|persistent-storage|false", "granted");
+      if (hStr(1093, 0, "persist", "") !== "1") {
+        return Promise.resolve(false);
+      }
       permissionStatuses.forEach(function (entry) {
         if (entry.name === "persistent-storage" &&
             !entry.sysex &&
@@ -12850,11 +12886,8 @@ S.b64Decode = b64Decode;
       return Promise.resolve(true);
     },
     persisted: function () {
-      var origin = documentOriginText();
-      return Promise.resolve(origin !== "null" &&
-        permissionStates.get(
-          origin + "|persistent-storage|false") ===
-          "granted");
+      return Promise.resolve(
+        hStr(1093, 0, "persisted", "") === "1");
     },
     estimate: function () {
       return Promise.resolve({ usage: 0, quota: 0 });
@@ -13035,6 +13068,9 @@ S.b64Decode = b64Decode;
       get: function () { return location.origin; } },
     postMessage: { writable: true, configurable: true,
       value: function (data, targetOrigin, transfer) {
+        // QuickJS parity (post_message_to_self): a
+        // non-empty transfer list throws before the
+        // target-origin check.
         if (transfer && transfer.length) {
           throw dataCloneError("Transfer is not supported");
         }
@@ -13102,7 +13138,6 @@ S.b64Decode = b64Decode;
     value: function () {
       wsById.clear();
       blobUrls.clear();
-      permissionStates.clear();
       permissionStatuses.length = 0;
     }
   });
@@ -13111,6 +13146,7 @@ S.b64Decode = b64Decode;
   S.stageM = {
     makeArrayBuffer: makeArrayBuffer,
     bufferBytesOf: bufferBytesOf,
+    detachArrayBuffer: detachArrayBuffer,
     bytesOfBufferSource: bytesOfBufferSource,
     bytesToUint8: bytesToUint8,
     blobState: blobState,
@@ -13157,16 +13193,17 @@ S.b64Decode = b64Decode;
   // webgl.js shims verbatim, the same text QuickJS evals) --
   // Semantics mirror the QuickJS bindings, including
   // departures noted inline. Worker/SW realm execution is
-  // the honest deopt: a tok-js realm cannot host a second
-  // realm in-process, so a dedicated Worker's script runs
-  // in a closure with shadowed globals (no isolation,
-  // terminate stops delivery) and SW workers run in the
-  // SwManager's own realm thread (the same manager QuickJS
-  // page code drives). Production wiring owed: a tok
-  // worker process/realm.
+  // child-process based (op 1094/1095, tok_worker.rs):
+  // tok-js is one realm per process, so a dedicated
+  // worker / service worker runs in a re-exec'd
+  // `--tok-worker` child with the worker overlay
+  // (tok/worker_prelude.js). Spawn failure / parse gap
+  // falls back logged to the closure deopt below
+  // (dedicated) or the SwManager QuickJS thread (SW).
   var OP_IDB = 1084, OP_SUBTLE = 1085, OP_MEDIA = 1086,
       OP_WEBGL = 1087, OP_SW = 1088, OP_IMAGE = 1089,
       OP_FONTS = 1090, OP_WORKER_EVAL = 1091,
+      OP_WORKER = 1094, OP_WORKER_RPC = 1095,
       OP_GET_ATTRIBUTE = 1016,
       OP_SET_ATTRIBUTE = 1017, OP_REMOVE_ATTRIBUTE = 1018,
       OP_TAG_NAME = 1010, OP_COLLECTION = 1032,
@@ -13426,6 +13463,7 @@ S.b64Decode = b64Decode;
         OP_MEDIA: OP_MEDIA, OP_WEBGL: OP_WEBGL,
         OP_SW: OP_SW, OP_IMAGE: OP_IMAGE,
         OP_FONTS: OP_FONTS, OP_WORKER_EVAL: OP_WORKER_EVAL,
+        OP_WORKER: OP_WORKER, OP_WORKER_RPC: OP_WORKER_RPC,
         OP_RESOLVE_URL: OP_RESOLVE_URL, OP_MISC: OP_MISC
       }
     }
@@ -14776,6 +14814,8 @@ S.b64Decode = b64Decode;
   var OP_SW = S.ops.OP_SW, OP_IMAGE = S.ops.OP_IMAGE;
   var OP_FONTS = S.ops.OP_FONTS;
   var OP_WORKER_EVAL = S.ops.OP_WORKER_EVAL;
+  var OP_WORKER = S.ops.OP_WORKER;
+  var OP_WORKER_RPC = S.ops.OP_WORKER_RPC;
   var OP_RESOLVE_URL = S.ops.OP_RESOLVE_URL;
   var OP_MISC = S.ops.OP_MISC;
 
@@ -14790,7 +14830,21 @@ S.b64Decode = b64Decode;
     if (value === null) return { t: "null" };
     var kind = typeof value;
     if (kind === "boolean") return { t: "bool", v: value };
-    if (kind === "number") return { t: "number", v: value };
+    if (kind === "number") {
+      // JSON.stringify would null NaN/Infinity and lose -0;
+      // tag them as strings (tok_host clone codec mirrors).
+      if (value !== value) return { t: "number", v: "NaN" };
+      if (value === Infinity) {
+        return { t: "number", v: "Infinity" };
+      }
+      if (value === -Infinity) {
+        return { t: "number", v: "-Infinity" };
+      }
+      if (value === 0 && 1 / value < 0) {
+        return { t: "number", v: "-0" };
+      }
+      return { t: "number", v: value };
+    }
     if (kind === "string") return { t: "string", v: value };
     if (kind === "bigint") return { t: "bigint", v: String(value) };
     if (kind !== "object") {
@@ -14799,7 +14853,9 @@ S.b64Decode = b64Decode;
     }
     var bytes = M.bytesOfBufferSource(value);
     if (bytes) {
-      if (value instanceof ArrayBuffer) {
+      // bufferBytesOf, not instanceof: a typed-array view
+      // also satisfies instanceof ArrayBuffer here.
+      if (M.bufferBytesOf(value)) {
         return { t: "buffer", v: b64Encode(bytes) };
       }
       var name = value.constructor && value.constructor.name;
@@ -14810,7 +14866,8 @@ S.b64Decode = b64Decode;
         b64Encode(bytes)] };
     }
     if (value instanceof Date) {
-      return { t: "date", v: value.getTime() };
+      var ms = value.getTime();
+      return { t: "date", v: ms !== ms ? "NaN" : ms };
     }
     if (value instanceof RegExp) {
       return { t: "regexp", v: [value.source, value.flags] };
@@ -14857,9 +14914,15 @@ S.b64Decode = b64Decode;
     switch (tagged.t) {
       case "undefined": return undefined;
       case "null": return null;
-      case "bool": case "number": case "string": return v;
+      case "bool": case "string": return v;
+      case "number":
+        if (v === "NaN") return NaN;
+        if (v === "Infinity") return Infinity;
+        if (v === "-Infinity") return -Infinity;
+        if (v === "-0") return -0;
+        return v;
       case "bigint": return BigInt(v);
-      case "date": return new Date(v);
+      case "date": return new Date(v === "NaN" ? NaN : v);
       case "regexp": return new RegExp(v[0], v[1]);
       case "array": return v.map(reviveClone);
       case "object": {
@@ -15437,14 +15500,65 @@ S.b64Decode = b64Decode;
     return fontFaceSet;
   });
 
-  // --- Worker (worker.rs page shapes; script execution
-  // is the closure deopt in the header). Validation,
+  // --- Worker (worker.rs page shapes). The script runs
+  // in a child process realm (op 1094 worker control in
+  // tok_host / tok_worker.rs): tok-js is one realm per
+  // process, so a dedicated worker is a re-exec'd
+  // `--tok-worker` child (direct spawn headless, shell
+  // helper in production where the renderer is
+  // seccomp-sandboxed). Spawn failure / parse gap falls
+  // back to the shadowed-globals closure deopt below --
+  // logged host-side, never a dead page. Validation,
   // same-origin, blob/data, error events and message
-  // origin mirror worker_new/worker_main. ---
+  // origin mirror worker_new/worker_main. --
   var WorkerProto = Object.create(EventTargetProto);
   Object.defineProperty(WorkerProto, Symbol.toStringTag,
     { value: "Worker", configurable: true });
   var workerStates = new WeakMap();
+  var workersById = new Map(); // host id -> Worker object
+  var workerSeq = 0;
+  // Transfer validation + detach, shared with the SW
+  // worker postMessage and the child overlay (exposed
+  // below): only ArrayBuffers transfer (worker.rs
+  // detach_transfers); the clone is taken first, so a
+  // failed validation leaves every buffer intact.
+  function detachTransfers(transfer) {
+    if (transfer === undefined || transfer === null) return;
+    if (!Array.isArray(transfer)) {
+      throw domError("DataCloneError",
+        "transfer must be an array of transferable objects");
+    }
+    transfer.forEach(function (item) {
+      if (!M.bufferBytesOf(item)) {
+        throw domError("DataCloneError",
+          "only ArrayBuffer transferables are supported");
+      }
+    });
+    transfer.forEach(function (item) {
+      M.detachArrayBuffer(item);
+    });
+  }
+  // Host entry points for the worker child overlay
+  // (tok/worker_prelude.js runs in the child realm after
+  // this prelude): the tagged-clone codec + transfer
+  // detach. Non-enumerable, writable/configurable like
+  // the other __pluto* entries.
+  Object.defineProperties(globalThis, {
+    __plutoEncodeClone: { writable: true,
+      configurable: true, value: encodeClone },
+    __plutoReviveClone: { writable: true,
+      configurable: true, value: reviveClone },
+    __plutoDetachTransfers: { writable: true,
+      configurable: true, value: detachTransfers },
+    // Op 1095 bridge for the child overlay: kind +
+    // payload JSON -> answer JSON string (sync RPC to
+    // the parent process; see tok_worker.rs).
+    __plutoWorkerRpc: { writable: true,
+      configurable: true,
+      value: function (kind, payloadJson) {
+        return hStr(OP_WORKER_RPC, 0, kind, payloadJson);
+      } }
+  });
   function workerError(worker, message, filename) {
     var state = workerStates.get(worker);
     if (!state || state.terminated) return;
@@ -15457,7 +15571,7 @@ S.b64Decode = b64Decode;
     var state = workerStates.get(worker);
     if (!state || state.terminated) return;
     var event = new MessageEventCtor("message");
-    event.data = M.structuredCloneFn(data);
+    event.data = data;
     event.origin = state.origin;
     event.source = worker;
     dispatchCore(worker, event, "message", null);
@@ -15469,50 +15583,73 @@ S.b64Decode = b64Decode;
         throw new TypeError(
           "postMessage called on a non-Worker");
       }
-      var cloned = M.structuredCloneFn(data);
-      if (transfer && transfer.length) {
-        throw domError("DataCloneError",
-          "Transfer is not supported");
-      }
+      // Clone first (DataCloneError on functions/cycles),
+      // then detach transfers, then hand the tagged clone
+      // to the host (op 1094): the host queues it until
+      // the child is ready, the child queues it until a
+      // handler exists. In the closure fallback the same
+      // queue flushes through postMessage itself.
+      var encoded = encodeClone(data);
+      detachTransfers(transfer);
       if (state.terminated) return;
-      if (!state.ready) {
-        state.queue.push(cloned);
+      if (state.fallback) {
+        if (!state.ready) {
+          state.queue.push(reviveClone(encoded));
+          return;
+        }
+        var worker = this;
+        var cloned = reviveClone(encoded);
+        setTimeoutFn(function () {
+          if (state.terminated) return;
+          var handler = fallbackHandler(state);
+          if (!handler && state.listeners.length === 0) {
+            // Queue until a handler exists (it may be
+            // installed later, e.g. in a timer).
+            state.queue.push(cloned);
+            pollFallbackQueue(worker, state);
+            return;
+          }
+          if (handler) {
+            var event = new MessageEventCtor("message");
+            event.data = cloned;
+            event.origin = state.origin;
+            try {
+              handler.call(state.self, event);
+            } catch (e) {
+              workerError(worker,
+                "Error: " + (e && e.message || e));
+            }
+          }
+          state.listeners.forEach(function (fn) {
+            var event = new MessageEventCtor("message");
+            event.data = cloned;
+            event.origin = state.origin;
+            try {
+              fn.call(state.self, event);
+            } catch (e) {
+              workerError(worker,
+                "Error: " + (e && e.message || e));
+            }
+          });
+        }, 0);
         return;
       }
-      var worker = this;
-      setTimeoutFn(function () {
-        if (state.terminated) return;
-        if (typeof state.onmessage === "function") {
-          var event = new MessageEventCtor("message");
-          event.data = cloned;
-          event.origin = state.origin;
-          try {
-            state.onmessage.call(state.self, event);
-          } catch (e) {
-            workerError(worker,
-              "Error: " + (e && e.message || e));
-          }
-        }
-        state.listeners.forEach(function (fn) {
-          var event = new MessageEventCtor("message");
-          event.data = cloned;
-          event.origin = state.origin;
-          try {
-            fn.call(state.self, event);
-          } catch (e) {
-            workerError(worker,
-              "Error: " + (e && e.message || e));
-          }
-        });
-      }, 0);
+      hostJson(OP_WORKER, 0, "post",
+        { id: state.id, data: encoded });
     });
   defMethod(WorkerProto, "terminate", function () {
     var state = workerStates.get(this);
     if (!state) {
       throw new TypeError("terminate called on a non-Worker");
     }
+    if (state.terminated) return;
     state.terminated = true;
     state.queue.length = 0;
+    workersById.delete(state.id);
+    // Kill + reap the child (helper terminate in
+    // production): a busy-loop worker dies here, the tab
+    // never joins it (worker.rs terminate shape).
+    hostJson(OP_WORKER, 0, "terminate", { id: state.id });
   });
   function parseDataUrl(url) {
     var rest = url.slice(5);
@@ -15533,16 +15670,22 @@ S.b64Decode = b64Decode;
       return data;
     }
   }
+  // Closure deopt fallback (spawn failure / parse gap):
+  // shadowed-globals scope in the page realm, the stage-M
+  // behaviour. self/postMessage/onmessage/
+  // addEventListener/importScripts/location/navigator/
+  // close are the worker's; everything else is the page
+  // realm's -- no isolation, importScripts unavailable,
+  // module workers run as classic (imports fail). The
+  // host logs the fallback reason.
   function runWorkerScript(worker, state, source) {
-    // Shadowed-globals closure: self/postMessage/onmessage/
-    // addEventListener/importScripts/location/navigator/
-    // close are the worker's; everything else (fetch,
-    // timers, crypto, indexedDB, caches) is the page
-    // realm's -- the stated deopt.
+    state.fallback = true;
     var self = {
-      postMessage: function (data) {
+      postMessage: function (data, transfer) {
+        var encoded = encodeClone(data);
+        detachTransfers(transfer);
         setTimeoutFn(function () {
-          workerDeliver(worker, data);
+          workerDeliver(worker, reviveClone(encoded));
         }, 0);
       },
       addEventListener: function (type, fn) {
@@ -15574,7 +15717,11 @@ S.b64Decode = b64Decode;
     // tok-js has no eval/Function: the host queues the
     // script (op 1091) and TokJsRealm evals it next turn
     // wrapped in this scope; __plutoWorkerCapture then
-    // marks ready and flushes queued messages.
+    // marks ready and flushes queued messages. Messages
+    // posted before the fallback engaged were queued
+    // host-side; the host replays them as worker events
+    // and __plutoWorkerEvent queues them here until
+    // capture.
     var id = ++workerEvalSeq;
     workerScopes.set(id, { worker: worker, state: state,
       self: self });
@@ -15588,6 +15735,44 @@ S.b64Decode = b64Decode;
   }
   var workerScopes = new Map();
   var workerEvalSeq = 0;
+  function fallbackHandler(state) {
+    if (typeof state.onmessage === "function") {
+      return state.onmessage;
+    }
+    if (typeof state.onmessageGetter === "function") {
+      var handler = state.onmessageGetter();
+      if (typeof handler === "function") return handler;
+    }
+    return null;
+  }
+  function pollFallbackQueue(worker, state) {
+    if (state.polling || state.terminated) return;
+    state.polling = true;
+    var tries = 0;
+    var tick = function () {
+      if (state.terminated || state.queue.length === 0) {
+        state.polling = false;
+        return;
+      }
+      if (fallbackHandler(state) ||
+          state.listeners.length > 0) {
+        state.polling = false;
+        var queued = state.queue.splice(0);
+        queued.forEach(function (data) {
+          worker.postMessage(data);
+        });
+        return;
+      }
+      if (++tries > 1000) {
+        // ~10s with no handler: keep the queue parked
+        // (a later post re-polls); do not spin the loop.
+        state.polling = false;
+        return;
+      }
+      setTimeoutFn(tick, 10);
+    };
+    setTimeoutFn(tick, 10);
+  }
   Object.defineProperty(globalThis, "__plutoWorkerScope", {
     writable: true, configurable: true,
     value: function (id) {
@@ -15600,17 +15785,31 @@ S.b64Decode = b64Decode;
     value: function (id, onmessage, onerror) {
       var scope = workerScopes.get(id);
       if (!scope) return;
+      // The eval wrapper passes zero-arg getters so a
+      // handler installed later (timer) is visible.
       if (typeof onmessage === "function") {
-        scope.state.onmessage = onmessage;
+        if (onmessage.length === 0) {
+          scope.state.onmessageGetter = onmessage;
+        } else {
+          scope.state.onmessage = onmessage;
+        }
       }
-      if (typeof onerror === "function") {
+      if (typeof onerror === "function" &&
+          onerror.length > 0) {
         scope.state.onerror = onerror;
       }
       scope.state.ready = true;
-      var queued = scope.state.queue.splice(0);
-      queued.forEach(function (data) {
-        scope.worker.postMessage(data);
-      });
+      if (scope.state.queue.length > 0) {
+        if (fallbackHandler(scope.state) ||
+            scope.state.listeners.length > 0) {
+          var queued = scope.state.queue.splice(0);
+          queued.forEach(function (data) {
+            scope.worker.postMessage(data);
+          });
+        } else {
+          pollFallbackQueue(scope.worker, scope.state);
+        }
+      }
     }
   });
   Object.defineProperty(globalThis, "__plutoWorkerError", {
@@ -15618,6 +15817,44 @@ S.b64Decode = b64Decode;
     value: function (id, message) {
       var scope = workerScopes.get(id);
       if (scope) workerError(scope.worker, message);
+    }
+  });
+  // One child-worker event from the realm pump
+  // (Networking priority, one per turn): message (tagged
+  // clone), error, fallback (run the closure deopt with
+  // this source; queued host messages replay after), or
+  // closed (child exited on its own: drop the registry
+  // entry, no event -- QuickJS close() shape).
+  Object.defineProperty(globalThis, "__plutoWorkerEvent", {
+    writable: true, configurable: true,
+    value: function (event) {
+      try {
+        var worker = workersById.get(event.id);
+        if (!worker) return "";
+        var state = workerStates.get(worker);
+        if (!state || state.terminated) return "";
+        if (event.kind === "message") {
+          workerDeliver(worker, reviveClone(event.data));
+        } else if (event.kind === "error") {
+          workerError(worker, event.message,
+            event.filename);
+        } else if (event.kind === "fallback") {
+          runWorkerScript(worker, state, event.source);
+        } else if (event.kind === "fallbackPost") {
+          // Page->worker post that raced the fallback:
+          // queue into the closure scope until capture.
+          if (state.ready) worker.postMessage(
+            reviveClone(event.data));
+          else state.queue.push(reviveClone(event.data));
+        } else if (event.kind === "closed") {
+          state.terminated = true;
+          workersById.delete(state.id);
+        }
+        return "";
+      } catch (e) {
+        return e && e.message ? String(e.message)
+          : String(e);
+      }
     }
   });
   var WorkerCtor = function Worker(url, options) {
@@ -15678,44 +15915,25 @@ S.b64Decode = b64Decode;
     }
     var worker = Object.create(WorkerProto);
     var state = {
+      id: ++workerSeq,
       url: parsed.href, origin: docOrigin, name: name,
       module: module, terminated: false, ready: false,
+      fallback: false,
       queue: [], listeners: [], onmessage: null, self: null
     };
     workerStates.set(worker, state);
+    workersById.set(state.id, worker);
     wireHandlers(worker, ["message", "messageerror", "error"]);
-    if (source !== null) {
-      setTimeoutFn(function () {
-        if (!state.terminated) {
-          runWorkerScript(worker, state, source);
-        }
-      }, 0);
-    } else if (typeof globalThis.fetch !== "function") {
-      setTimeoutFn(function () {
-        workerError(worker,
-          "Worker: no fetch backend attached; script " +
-          "cannot load");
-      }, 0);
-    } else {
-      globalThis.fetch(parsed.href).then(function (r) {
-        if (!(r.status >= 200 && r.status < 300)) {
-          workerError(worker,
-            "Worker: script failed to load: HTTP " +
-            r.status);
-          return null;
-        }
-        return r.text();
-      }).then(function (text) {
-        if (text !== null && text !== undefined &&
-            !state.terminated) {
-          runWorkerScript(worker, state, text);
-        }
-      }, function (e) {
-        workerError(worker,
-          "Worker: script failed to load: " +
-          (e && e.message || e));
-      });
-    }
+    // Host side (op 1094): fetch the script same-origin
+    // through the tab fetch backend (http/https; blob/
+    // data source rides along), prefetch the module
+    // graph for module workers, spawn the child, queue
+    // posts until ready. Every failure lands as an
+    // error event or the logged closure fallback.
+    hostJson(OP_WORKER, 0, "spawn", {
+      id: state.id, url: parsed.href, name: name,
+      module: module, source: source, origin: docOrigin
+    });
     return worker;
   };
   WorkerCtor.prototype = WorkerProto;
@@ -15884,13 +16102,11 @@ S.b64Decode = b64Decode;
         scriptURL: info.scriptURL, state: info.state,
         _scope: scope,
         postMessage: function (data, transfer) {
-          if (transfer && transfer.length) {
-            throw domError("DataCloneError",
-              "Transfer is not supported");
-          }
+          var encoded = encodeClone(data);
+          detachTransfers(transfer);
           swCall("workerPostMessage", {
             scope: scope, state: worker.state,
-            data: encodeClone(data)
+            data: encoded
           });
         }
       };
@@ -16539,6 +16755,7 @@ S.b64Decode = b64Decode;
         fontSetState.removed.clear();
         broadcastChannels.clear();
         workerScopes.clear();
+        workersById.clear();
       }
     });
 })();
