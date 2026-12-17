@@ -6,7 +6,11 @@
 //! next to the tab thread — the same model as dedicated
 //! workers (record 165): its own [`TabRealm`] (own QuickJS
 //! runtime + global) on its own thread, inheriting the tab
-//! renderer's sandbox. One [`SwManager`] per process owns the
+//! renderer's sandbox. Tok-js tabs instead run the worker
+//! as a child process (one tok realm per process; see
+//! `tok_worker.rs` and [`SwManager::set_worker_engine`]),
+//! behind the same handle interface, with logged QuickJS
+//! deopt on spawn/parse failure. One [`SwManager`] per process owns the
 //! registrations, the client (tab) registry, and the worker
 //! threads; in broker mode each renderer child process has its
 //! own manager, in-process tabs share one.
@@ -81,11 +85,12 @@ use rquickjs::function::Opt;
 use rquickjs::{Array, ArrayBuffer, Ctx, FromJs, Function, Object, Value};
 
 use crate::bindings::dom::host_of;
-use crate::bindings::fetch::{FetchBackend, FetchCompletion, FetchRequest, FetchResponse, ResponseType};
+use crate::bindings::fetch::{
+    FetchBackend, FetchCompletion, FetchRequest, FetchResponse, ResponseType,
+};
 use crate::bindings::worker::{
     CloneValue, clone_from_js, clone_to_js, detach_transfers, fetch_blocking,
-    fetch_blocking_with_headers,
-    install_message_event_globals,
+    fetch_blocking_with_headers, install_message_event_globals,
 };
 use crate::bindings::{
     BindingState, js, js_null, map_delete, map_get, map_set, registry, registry_map, throw_dom,
@@ -179,13 +184,7 @@ pub trait SwBackend: Send + Sync {
         url: Option<&str>,
         ignore_search: bool,
     ) -> Vec<CachedResponseData>;
-    fn cache_delete_entry(
-        &self,
-        origin: &str,
-        name: &str,
-        url: &str,
-        ignore_search: bool,
-    ) -> bool;
+    fn cache_delete_entry(&self, origin: &str, name: &str, url: &str, ignore_search: bool) -> bool;
     fn cache_keys(&self, origin: &str, name: &str) -> Vec<String>;
 }
 
@@ -364,20 +363,12 @@ impl SwBackend for MemorySwBackend {
         };
         entries
             .iter()
-            .filter(|e| {
-                url.is_none_or(|u| cache_url_matches(&e.url, u, ignore_search))
-            })
+            .filter(|e| url.is_none_or(|u| cache_url_matches(&e.url, u, ignore_search)))
             .cloned()
             .collect()
     }
 
-    fn cache_delete_entry(
-        &self,
-        origin: &str,
-        name: &str,
-        url: &str,
-        ignore_search: bool,
-    ) -> bool {
+    fn cache_delete_entry(&self, origin: &str, name: &str, url: &str, ignore_search: bool) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let Some(caches) = inner.caches.get_mut(origin) else {
             return false;
@@ -507,11 +498,7 @@ pub enum SwClientEvent {
     /// A register/update/unregister/bypass-fetch operation the
     /// page started has finished. `payload` is JSON the page
     /// shim parses (registration info, boolean, response data).
-    OpResult {
-        id: u64,
-        ok: bool,
-        payload: String,
-    },
+    OpResult { id: u64, ok: bool, payload: String },
     /// The client's controller changed (claim, activation of a
     /// new version, unregister). The shim re-reads the
     /// controller through the host function and fires
@@ -620,8 +607,21 @@ impl Registration {
     }
 }
 
+/// Which engine runs service worker realms. QuickJS
+/// (default) is the in-process worker thread; Tok is a
+/// child-process realm per worker (tok_worker.rs, feature
+/// `tok-js`), with logged deopt to QuickJS on spawn
+/// failure or a parse gap before execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwWorkerEngine {
+    #[default]
+    Quick,
+    Tok,
+}
+
 struct ManagerInner {
     backend: Arc<dyn SwBackend>,
+    worker_engine: SwWorkerEngine,
     /// Registrations loaded from the backend at least once.
     loaded: bool,
     registrations: HashMap<String, Registration>,
@@ -647,6 +647,7 @@ impl SwManager {
         Arc::new(Self {
             inner: Mutex::new(ManagerInner {
                 backend,
+                worker_engine: SwWorkerEngine::Quick,
                 loaded: false,
                 registrations: HashMap::new(),
                 clients: HashMap::new(),
@@ -662,9 +663,9 @@ impl SwManager {
     /// [`SwManager::set_backend`].
     pub fn global() -> Arc<Self> {
         static GLOBAL: OnceLock<Arc<SwManager>> = OnceLock::new();
-        Arc::clone(GLOBAL.get_or_init(|| {
-            SwManager::new(MemorySwBackend::shared() as Arc<dyn SwBackend>)
-        }))
+        Arc::clone(
+            GLOBAL.get_or_init(|| SwManager::new(MemorySwBackend::shared() as Arc<dyn SwBackend>)),
+        )
     }
 
     /// Attach the persistence backend (engine, at first tab
@@ -693,6 +694,19 @@ impl SwManager {
         self.inner.lock().unwrap().fetch_backend = Some(backend);
     }
 
+    /// Select the service worker realm engine (renderer:
+    /// Tok when the resolved tab engine is tok-js; tests
+    /// set it explicitly). Default QuickJS; existing live
+    /// handles keep their engine, new spawns use the new
+    /// one.
+    pub fn set_worker_engine(&self, engine: SwWorkerEngine) {
+        self.inner.lock().unwrap().worker_engine = engine;
+    }
+
+    pub fn worker_engine(&self) -> SwWorkerEngine {
+        self.inner.lock().unwrap().worker_engine
+    }
+
     /// Load persisted registrations once (caller holds lock).
     fn ensure_loaded(inner: &mut ManagerInner) {
         if inner.loaded {
@@ -718,8 +732,11 @@ impl SwManager {
     }
 
     fn persist(inner: &ManagerInner) {
-        let persisted: Vec<PersistedRegistration> =
-            inner.registrations.values().map(|r| r.persisted()).collect();
+        let persisted: Vec<PersistedRegistration> = inner
+            .registrations
+            .values()
+            .map(|r| r.persisted())
+            .collect();
         inner.backend.save_registrations(&persisted);
     }
 
@@ -781,9 +798,7 @@ impl SwManager {
                 Some(scope) => {
                     let reg = inner.registrations.get_mut(&scope);
                     match reg {
-                        Some(reg)
-                            if reg.active_source.is_some() && !reg.update_in_flight =>
-                        {
+                        Some(reg) if reg.active_source.is_some() && !reg.update_in_flight => {
                             reg.update_in_flight = true;
                             if fetch_backend.is_some() {
                                 reg.fetch_backend = fetch_backend;
@@ -802,13 +817,7 @@ impl SwManager {
                 .name("pluto-sw-update".to_string())
                 .spawn(move || {
                     let _ = manager.update(&scope, None);
-                    if let Some(reg) = manager
-                        .inner
-                        .lock()
-                        .unwrap()
-                        .registrations
-                        .get_mut(&scope)
-                    {
+                    if let Some(reg) = manager.inner.lock().unwrap().registrations.get_mut(&scope) {
                         reg.update_in_flight = false;
                     }
                 })
@@ -874,11 +883,7 @@ impl SwManager {
     /// Clients under `scope` (plus same-origin uncontrolled
     /// ones when `include_uncontrolled`), for
     /// `clients.matchAll()`. Ids are the tab ids as strings.
-    pub fn match_clients(
-        &self,
-        scope: &str,
-        include_uncontrolled: bool,
-    ) -> Vec<(String, String)> {
+    pub fn match_clients(&self, scope: &str, include_uncontrolled: bool) -> Vec<(String, String)> {
         let inner = self.inner.lock().unwrap();
         let scope_origin = Origin::from_url(scope);
         inner
@@ -942,13 +947,7 @@ impl SwManager {
                 ),
             ));
         }
-        self.install_version(
-            fetch_backend,
-            &scope,
-            script_url,
-            fetched.source,
-            true,
-        )
+        self.install_version(fetch_backend, &scope, script_url, fetched.source, true)
     }
 
     /// `registration.update()` / navigation update check —
@@ -969,9 +968,7 @@ impl SwManager {
                 .cloned()
                 .or_else(|| reg.fetch_backend.clone())
                 .or_else(|| inner.fetch_backend.clone())
-                .ok_or_else(|| {
-                    SwError::new("TypeError", "no fetch backend for update check")
-                })?;
+                .ok_or_else(|| SwError::new("TypeError", "no fetch backend for update check"))?;
             (reg.script_url.clone(), backend)
         };
         let fetched = fetch_script(&backend, &script_url)?;
@@ -1011,6 +1008,7 @@ impl SwManager {
             script_url.to_string(),
             source.clone(),
             Some(Arc::clone(fetch_backend)),
+            self.worker_engine(),
         );
         {
             let mut inner = self.inner.lock().unwrap();
@@ -1380,12 +1378,16 @@ impl SwManager {
             .fetch_backend
             .clone()
             .or_else(|| inner.fetch_backend.clone());
+        // Caller holds the manager lock: pass the engine
+        // from `inner` — spawn must not re-lock it.
+        let engine = inner.worker_engine;
         let handle = SwWorkerHandle::spawn(
             Arc::clone(self),
             scope.to_string(),
             reg.script_url.clone(),
             source,
             backend,
+            engine,
         );
         *handle.state.lock().unwrap() = WorkerState::Activated;
         reg.active = Some(Arc::clone(&handle));
@@ -1404,13 +1406,7 @@ impl SwManager {
             .collect()
     }
 
-    fn notify_state_id(
-        &self,
-        scope: &str,
-        worker_id: u64,
-        script_url: &str,
-        state: WorkerState,
-    ) {
+    fn notify_state_id(&self, scope: &str, worker_id: u64, script_url: &str, state: WorkerState) {
         for tx in self.client_txs_under(scope) {
             let _ = tx.send(SwClientEvent::StateChange {
                 scope: scope.to_string(),
@@ -1487,8 +1483,7 @@ fn max_scope_for(script_url: &str, headers: &[(String, String)]) -> String {
         if name.eq_ignore_ascii_case("service-worker-allowed")
             && let Ok(base) = url::Url::parse(script_url)
             && let Ok(allowed) = base.join(value.trim())
-            && Origin::from_url(allowed.as_str())
-                .is_same_origin(&Origin::from_url(script_url))
+            && Origin::from_url(allowed.as_str()).is_same_origin(&Origin::from_url(script_url))
         {
             return allowed.to_string();
         }
@@ -1512,8 +1507,7 @@ fn fetch_script(
     // workers' ids in the backend token map; the sequence is
     // a process counter so concurrent script fetches never
     // collide in the backend token map.
-    static SCRIPT_SEQ: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(1);
+    static SCRIPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed);
     let (status, _, headers, body) = fetch_blocking_with_headers(
         backend,
@@ -1552,15 +1546,10 @@ fn fetch_script(
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        if !mime.is_empty()
-            && !mime.contains("javascript")
-            && !mime.contains("ecmascript")
-        {
+        if !mime.is_empty() && !mime.contains("javascript") && !mime.contains("ecmascript") {
             return Err(SwError::new(
                 "TypeError",
-                format!(
-                    "service worker script has an unsupported MIME type: {mime}"
-                ),
+                format!("service worker script has an unsupported MIME type: {mime}"),
             ));
         }
     }
@@ -1593,14 +1582,33 @@ enum SwCommand {
 }
 
 /// Manager-side handle for one service worker version.
+/// The backend is the QuickJS worker thread (default) or
+/// a tok-js child process; a tok parse gap before
+/// execution swaps the backend to QuickJS in place
+/// (logged deopt), so manager logic above the handle
+/// never sees the engine.
+#[cfg_attr(not(feature = "tok-js"), allow(dead_code))]
 pub struct SwWorkerHandle {
     pub id: u64,
-    tx: mpsc::Sender<SwCommand>,
-    terminate: Arc<AtomicBool>,
-    alive: Arc<AtomicBool>,
+    backend: Mutex<SwHandleBackend>,
+    /// Spawn context retained for the tok->QuickJS deopt
+    /// swap and respawn.
+    manager: Arc<SwManager>,
+    source: String,
+    fetch_backend: Option<Arc<dyn FetchBackend>>,
     pub scope: String,
     pub script_url: String,
     pub state: Mutex<WorkerState>,
+}
+
+enum SwHandleBackend {
+    Quick {
+        tx: mpsc::Sender<SwCommand>,
+        terminate: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
+    },
+    #[cfg(feature = "tok-js")]
+    Tok(Arc<crate::tok_worker::TokSwWorker>),
 }
 
 impl SwWorkerHandle {
@@ -1610,16 +1618,87 @@ impl SwWorkerHandle {
         script_url: String,
         source: String,
         fetch_backend: Option<Arc<dyn FetchBackend>>,
+        engine: SwWorkerEngine,
     ) -> Arc<Self> {
+        static NEXT_WORKER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let backend = Self::spawn_backend(
+            &manager,
+            &scope,
+            &script_url,
+            &source,
+            &fetch_backend,
+            engine,
+        );
+        Arc::new(Self {
+            id: NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed),
+            backend: Mutex::new(backend),
+            manager,
+            source,
+            fetch_backend,
+            scope,
+            script_url,
+            state: Mutex::new(WorkerState::Installing),
+        })
+    }
+
+    fn spawn_backend(
+        manager: &Arc<SwManager>,
+        scope: &str,
+        script_url: &str,
+        source: &str,
+        fetch_backend: &Option<Arc<dyn FetchBackend>>,
+        engine: SwWorkerEngine,
+    ) -> SwHandleBackend {
+        #[cfg(feature = "tok-js")]
+        if engine == SwWorkerEngine::Tok {
+            match crate::tok_worker::TokSwWorker::spawn(
+                Arc::clone(manager),
+                scope.to_string(),
+                script_url.to_string(),
+                source.to_string(),
+                fetch_backend.clone(),
+            ) {
+                Ok(worker) => return SwHandleBackend::Tok(worker),
+                Err(message) => {
+                    tracing::warn!(
+                        target: "pluto_sw",
+                        "tok service worker spawn failed for {script_url}: {message}; \
+                         deopting to QuickJS worker thread"
+                    );
+                    eprintln!(
+                        "[pluto] tok-js service worker spawn failed for {script_url}: \
+                         {message}; deopting to QuickJS"
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "tok-js"))]
+        if engine == SwWorkerEngine::Tok {
+            tracing::warn!(
+                target: "pluto_sw",
+                "tok service worker engine selected without the tok-js feature; \
+                 using QuickJS worker thread"
+            );
+        }
+        Self::spawn_quick(manager, scope, script_url, source, fetch_backend)
+    }
+
+    fn spawn_quick(
+        manager: &Arc<SwManager>,
+        scope: &str,
+        script_url: &str,
+        source: &str,
+        fetch_backend: &Option<Arc<dyn FetchBackend>>,
+    ) -> SwHandleBackend {
         let (tx, rx) = mpsc::channel::<SwCommand>();
         let terminate = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let start = SwStart {
-            manager,
-            scope: scope.clone(),
-            script_url: script_url.clone(),
-            source,
-            fetch_backend,
+            manager: Arc::clone(manager),
+            scope: scope.to_string(),
+            script_url: script_url.to_string(),
+            source: source.to_string(),
+            fetch_backend: fetch_backend.clone(),
             terminate: Arc::clone(&terminate),
             alive: Arc::clone(&alive),
         };
@@ -1629,72 +1708,273 @@ impl SwWorkerHandle {
         if spawn.is_err() {
             alive.store(false, Ordering::SeqCst);
         }
-        static NEXT_WORKER_ID: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        Arc::new(Self {
-            id: NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed),
+        SwHandleBackend::Quick {
             tx,
             terminate,
             alive,
-            scope,
-            script_url,
-            state: Mutex::new(WorkerState::Installing),
-        })
+        }
+    }
+
+    /// Swap a tok backend that parse-deopted to QuickJS
+    /// (script never executed in the child). Returns the
+    /// live backend kind after any swap.
+    #[cfg(feature = "tok-js")]
+    fn deopt_to_quick(&self, reason: &str) {
+        tracing::warn!(
+            target: "pluto_sw",
+            "tok service worker {} parse deopt: {reason}; \
+             re-running on QuickJS worker thread",
+            self.script_url
+        );
+        eprintln!(
+            "[pluto] tok-js service worker {} parse deopt: {reason}; \
+             re-running on QuickJS",
+            self.script_url
+        );
+        let quick = Self::spawn_quick(
+            &self.manager,
+            &self.scope,
+            &self.script_url,
+            &self.source,
+            &self.fetch_backend,
+        );
+        let old = std::mem::replace(&mut *self.backend.lock().unwrap(), quick);
+        if let SwHandleBackend::Tok(worker) = old {
+            worker.terminate();
+        }
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        match &*self.backend.lock().unwrap() {
+            SwHandleBackend::Quick { alive, .. } => alive.load(Ordering::SeqCst),
+            #[cfg(feature = "tok-js")]
+            SwHandleBackend::Tok(worker) => worker.is_alive(),
+        }
     }
 
     pub fn terminate(&self) {
-        self.terminate.store(true, Ordering::SeqCst);
-        let _ = self.tx.send(SwCommand::Terminate);
+        match &*self.backend.lock().unwrap() {
+            SwHandleBackend::Quick { tx, terminate, .. } => {
+                terminate.store(true, Ordering::SeqCst);
+                let _ = tx.send(SwCommand::Terminate);
+            }
+            #[cfg(feature = "tok-js")]
+            SwHandleBackend::Tok(worker) => worker.terminate(),
+        }
     }
 
     /// Fire `install`, wait for `waitUntil` to settle.
     /// Returns whether the worker called `skipWaiting()`.
     fn install(&self) -> Result<bool, String> {
-        let (tx, rx) = mpsc::channel();
-        self.tx
-            .send(SwCommand::Install { reply: tx })
-            .map_err(|_| "service worker thread is gone".to_string())?;
+        #[cfg(feature = "tok-js")]
+        {
+            let tok = match &*self.backend.lock().unwrap() {
+                SwHandleBackend::Tok(worker) => Some(Arc::clone(worker)),
+                _ => None,
+            };
+            if let Some(worker) = tok {
+                return match worker.install() {
+                    Ok(skip) => Ok(skip),
+                    Err(crate::tok_worker::TokSwFailure::ParseDeopt(reason)) => {
+                        self.deopt_to_quick(&reason);
+                        self.install()
+                    }
+                    Err(crate::tok_worker::TokSwFailure::Failed(message)) => Err(message),
+                };
+            }
+        }
+        let (tx, rx) = {
+            let backend = self.backend.lock().unwrap();
+            match &*backend {
+                SwHandleBackend::Quick { tx, .. } => {
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    tx.send(SwCommand::Install { reply: reply_tx })
+                        .map_err(|_| "service worker thread is gone".to_string())?;
+                    ((), reply_rx)
+                }
+                #[cfg(feature = "tok-js")]
+                SwHandleBackend::Tok(_) => unreachable!("tok handled above"),
+            }
+        };
+        let _ = tx;
         rx.recv_timeout(LIFECYCLE_TIMEOUT + Duration::from_secs(5))
             .map_err(|_| "service worker install timed out".to_string())?
     }
 
     /// Fire `activate`, wait for `waitUntil` to settle.
     fn activate(&self) -> Result<(), String> {
-        let (tx, rx) = mpsc::channel();
-        self.tx
-            .send(SwCommand::Activate { reply: tx })
-            .map_err(|_| "service worker thread is gone".to_string())?;
+        #[cfg(feature = "tok-js")]
+        {
+            let tok = match &*self.backend.lock().unwrap() {
+                SwHandleBackend::Tok(worker) => Some(Arc::clone(worker)),
+                _ => None,
+            };
+            if let Some(worker) = tok {
+                return match worker.activate() {
+                    Ok(()) => Ok(()),
+                    Err(crate::tok_worker::TokSwFailure::ParseDeopt(reason)) => {
+                        self.deopt_to_quick(&reason);
+                        self.activate()
+                    }
+                    Err(crate::tok_worker::TokSwFailure::Failed(message)) => Err(message),
+                };
+            }
+        }
+        let rx = {
+            let backend = self.backend.lock().unwrap();
+            match &*backend {
+                SwHandleBackend::Quick { tx, .. } => {
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    tx.send(SwCommand::Activate { reply: reply_tx })
+                        .map_err(|_| "service worker thread is gone".to_string())?;
+                    reply_rx
+                }
+                #[cfg(feature = "tok-js")]
+                SwHandleBackend::Tok(_) => unreachable!("tok handled above"),
+            }
+        };
         rx.recv_timeout(LIFECYCLE_TIMEOUT + Duration::from_secs(5))
             .map_err(|_| "service worker activation timed out".to_string())?
     }
 
     fn dispatch_fetch(
-        &self,
+        self: &Arc<Self>,
         request: &ResourceRequest,
         reply: Box<dyn FnOnce(SwFetchOutcome) + Send>,
     ) -> bool {
         if !self.is_alive() {
             return false;
         }
+        #[cfg(feature = "tok-js")]
+        {
+            let tok = match &*self.backend.lock().unwrap() {
+                SwHandleBackend::Tok(worker) => Some(Arc::clone(worker)),
+                _ => None,
+            };
+            if let Some(worker) = tok {
+                match worker.ready_outcome() {
+                    Some(crate::tok_worker::ReadyOutcome::Ready) => {
+                        return worker.dispatch_fetch(request, reply);
+                    }
+                    Some(crate::tok_worker::ReadyOutcome::ParseError(reason)) => {
+                        self.deopt_to_quick(&reason);
+                    }
+                    Some(crate::tok_worker::ReadyOutcome::Exited(_)) => {
+                        return false;
+                    }
+                    None => {
+                        // Respawn still starting: queue behind
+                        // the startup verdict so a parse gap
+                        // deopts instead of erroring the fetch.
+                        let handle = Arc::clone(self);
+                        let request = request.clone();
+                        std::thread::Builder::new()
+                            .name("pluto-tok-sw-fetch-queue".to_string())
+                            .spawn(move || {
+                                // Exactly-once reply cell:
+                                // dispatch_fetch consumes its
+                                // reply even when it returns
+                                // false (not dispatched).
+                                let cell = Arc::new(Mutex::new(Some(reply)));
+                                let settle = {
+                                    let cell = Arc::clone(&cell);
+                                    move |outcome: SwFetchOutcome| {
+                                        if let Some(reply) = cell.lock().unwrap().take() {
+                                            reply(outcome);
+                                        }
+                                    }
+                                };
+                                match worker.wait_ready(Duration::from_secs(15)) {
+                                    crate::tok_worker::ReadyOutcome::Ready => {
+                                        if !worker
+                                            .dispatch_fetch(&request, Box::new(settle.clone()))
+                                        {
+                                            settle(SwFetchOutcome::Error(
+                                                "service worker unavailable".to_string(),
+                                            ));
+                                        }
+                                    }
+                                    crate::tok_worker::ReadyOutcome::ParseError(reason) => {
+                                        handle.deopt_to_quick(&reason);
+                                        if !handle
+                                            .dispatch_fetch(&request, Box::new(settle.clone()))
+                                        {
+                                            settle(SwFetchOutcome::Error(
+                                                "service worker unavailable".to_string(),
+                                            ));
+                                        }
+                                    }
+                                    crate::tok_worker::ReadyOutcome::Exited(message) => {
+                                        settle(SwFetchOutcome::Error(message));
+                                    }
+                                }
+                            })
+                            .ok();
+                        return true;
+                    }
+                }
+            }
+        }
         let client_id = request.tab_id.to_string();
-        self.tx
-            .send(SwCommand::Fetch {
-                request: Box::new(request.clone()),
-                client_id,
-                reply,
-            })
-            .is_ok()
+        let backend = self.backend.lock().unwrap();
+        match &*backend {
+            SwHandleBackend::Quick { tx, .. } => tx
+                .send(SwCommand::Fetch {
+                    request: Box::new(request.clone()),
+                    client_id,
+                    reply,
+                })
+                .is_ok(),
+            #[cfg(feature = "tok-js")]
+            SwHandleBackend::Tok(_) => false,
+        }
     }
 
-    fn post_message(&self, tab_id: Option<u64>, data: CloneValue) {
-        let _ = self.tx.send(SwCommand::Message {
-            client_id: tab_id.map(|id| id.to_string()),
-            data,
-        });
+    fn post_message(self: &Arc<Self>, tab_id: Option<u64>, data: CloneValue) {
+        #[cfg(feature = "tok-js")]
+        {
+            let tok = match &*self.backend.lock().unwrap() {
+                SwHandleBackend::Tok(worker) => Some(Arc::clone(worker)),
+                _ => None,
+            };
+            if let Some(worker) = tok {
+                match worker.ready_outcome() {
+                    Some(crate::tok_worker::ReadyOutcome::Ready) => {
+                        worker.post_message(tab_id, data);
+                        return;
+                    }
+                    Some(crate::tok_worker::ReadyOutcome::ParseError(reason)) => {
+                        self.deopt_to_quick(&reason);
+                    }
+                    Some(crate::tok_worker::ReadyOutcome::Exited(_)) => return,
+                    None => {
+                        let handle = Arc::clone(self);
+                        std::thread::Builder::new()
+                            .name("pluto-tok-sw-message-queue".to_string())
+                            .spawn(move || match worker.wait_ready(Duration::from_secs(15)) {
+                                crate::tok_worker::ReadyOutcome::Ready => {
+                                    worker.post_message(tab_id, data);
+                                }
+                                crate::tok_worker::ReadyOutcome::ParseError(reason) => {
+                                    handle.deopt_to_quick(&reason);
+                                    handle.post_message(tab_id, data);
+                                }
+                                crate::tok_worker::ReadyOutcome::Exited(_) => {}
+                            })
+                            .ok();
+                        return;
+                    }
+                }
+            }
+        }
+        let backend = self.backend.lock().unwrap();
+        #[allow(irrefutable_let_patterns)]
+        if let SwHandleBackend::Quick { tx, .. } = &*backend {
+            let _ = tx.send(SwCommand::Message {
+                client_id: tab_id.map(|id| id.to_string()),
+                data,
+            });
+        }
     }
 }
 
@@ -1855,15 +2135,13 @@ fn sw_main(start: SwStart, cmd_rx: mpsc::Receiver<SwCommand>) {
                         request,
                         client_id,
                         reply,
-                    } => {
-                        match begin_fetch(&mut realm, &request, &client_id, reply) {
-                            BeginFetch::Pending(op) => {
-                                pending = Some(op);
-                                break;
-                            }
-                            BeginFetch::Done => continue,
+                    } => match begin_fetch(&mut realm, &request, &client_id, reply) {
+                        BeginFetch::Pending(op) => {
+                            pending = Some(op);
+                            break;
                         }
-                    }
+                        BeginFetch::Done => continue,
+                    },
                     SwCommand::Message { client_id, data } => {
                         dispatch_sw_message(&mut realm, &start, client_id, data);
                         let _ = realm.drain_jobs();
@@ -1908,8 +2186,7 @@ fn sw_main(start: SwStart, cmd_rx: mpsc::Receiver<SwCommand>) {
         while let Ok((id, ok, payload)) = op_rx.try_recv() {
             realm.with_ctx(|ctx| {
                 if let Ok(f) = ctx.globals().get::<_, Function>("__pluto_sw_op_result") {
-                    let _: rquickjs::Result<Value> =
-                        f.call((id as f64, ok, payload));
+                    let _: rquickjs::Result<Value> = f.call((id as f64, ok, payload));
                 }
             });
             let _ = realm.drain_jobs();
@@ -2105,9 +2382,7 @@ fn poll_pending(
             Some(v) => SlotValue {
                 status: v.get::<_, f64>("status").unwrap_or(200.0) as u16,
                 status_text: v.get::<_, String>("statusText").unwrap_or_default(),
-                headers: parse_headers_json(
-                    &v.get::<_, String>("headersJson").unwrap_or_default(),
-                ),
+                headers: parse_headers_json(&v.get::<_, String>("headersJson").unwrap_or_default()),
                 body: v
                     .get::<_, Value>("bodyBuffer")
                     .ok()
@@ -2161,19 +2436,13 @@ fn poll_pending(
             if Instant::now() >= deadline {
                 match op {
                     PendingOp::Install { reply, .. } => {
-                        let _ = reply.send(Err(
-                            "install waitUntil timed out".to_string(),
-                        ));
+                        let _ = reply.send(Err("install waitUntil timed out".to_string()));
                     }
                     PendingOp::Activate { reply, .. } => {
-                        let _ = reply.send(Err(
-                            "activate waitUntil timed out".to_string(),
-                        ));
+                        let _ = reply.send(Err("activate waitUntil timed out".to_string()));
                     }
                     PendingOp::Fetch { reply, .. } => {
-                        reply(SwFetchOutcome::Error(
-                            "respondWith timed out".to_string(),
-                        ));
+                        reply(SwFetchOutcome::Error("respondWith timed out".to_string()));
                     }
                 }
                 None
@@ -2250,10 +2519,7 @@ fn dispatch_sw_message(
             .set("data", clone_to_js(&ctx, &data).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         event_obj
-            .set(
-                "origin",
-                Origin::from_url(&start.script_url).serialize(),
-            )
+            .set("origin", Origin::from_url(&start.script_url).serialize())
             .map_err(|e| e.to_string())?;
         // `source` is the client object (with postMessage
         // back to the page), built by the shim.
@@ -2326,8 +2592,7 @@ fn resolve_sw_fetch(
                 };
                 let headers_json =
                     serde_json::to_string(&resp.headers).unwrap_or_else(|_| "[]".into());
-                let Ok(body) = ArrayBuffer::new_copy(ctx.clone(), resp.body.as_slice())
-                else {
+                let Ok(body) = ArrayBuffer::new_copy(ctx.clone(), resp.body.as_slice()) else {
                     return;
                 };
                 if let Ok(make) = ctx.globals().get::<_, Function>("__pluto_sw_make_response")
@@ -2347,8 +2612,7 @@ fn resolve_sw_fetch(
                     return;
                 };
                 let message = error.to_string();
-                if let Ok(err) = ctx.eval::<Value, _>(format!("new TypeError({message:?})"))
-                {
+                if let Ok(err) = ctx.eval::<Value, _>(format!("new TypeError({message:?})")) {
                     let _: rquickjs::Result<Value> = reject.call((err,));
                 }
             }
@@ -2536,9 +2800,7 @@ impl CacheOrigin {
                     .unwrap_or_default();
                 (Origin::from_url(&doc_url).serialize(), doc_url)
             }
-            CacheOrigin::Fixed { origin, base_url } => {
-                (origin.clone(), base_url.clone())
-            }
+            CacheOrigin::Fixed { origin, base_url } => (origin.clone(), base_url.clone()),
         }
     }
 }
@@ -2570,9 +2832,7 @@ fn install_caches<'js>(
     ctx: &Ctx<'js>,
     manager: ManagerSource,
     origin: CacheOrigin,
-    make_response: impl Fn(&Ctx<'js>, &CachedResponseData) -> rquickjs::Result<Value<'js>>
-        + Clone
-        + 'js,
+    make_response: impl Fn(&Ctx<'js>, &CachedResponseData) -> rquickjs::Result<Value<'js>> + Clone + 'js,
     bypass_fetch: Function<'js>,
     make_request: Function<'js>,
 ) -> Result<(), String> {
@@ -2591,9 +2851,7 @@ fn install_caches<'js>(
 
     {
         let origin = Rc::clone(&origin);
-        host_fn!("baseUrl", move || -> String {
-            origin.origin_and_base().1
-        });
+        host_fn!("baseUrl", move || -> String { origin.origin_and_base().1 });
     }
     {
         let manager = manager.clone();
@@ -2631,105 +2889,98 @@ fn install_caches<'js>(
     {
         let manager = manager.clone();
         let origin = Rc::clone(&origin);
-        host_fn!(
-            "put",
-            move |ctx: Ctx<'js>,
-                  name: String,
-                  url: String,
-                  status: f64,
-                  status_text: String,
-                  headers_json: String,
-                  body: Value<'js>|
-                  -> bool {
-                let (origin, _) = origin.origin_and_base();
-                let bytes = ArrayBuffer::from_js(&ctx, body)
-                    .ok()
-                    .and_then(|buf| {
-                        // SAFETY: synchronous copy.
-                        unsafe { buf.as_bytes() }.map(|b| b.to_vec())
-                    })
-                    .unwrap_or_default();
-                manager.manager()
-                    .backend()
-                    .cache_put(
-                        &origin,
-                        &name,
-                        CachedResponseData {
-                            url,
-                            status: status as u16,
-                            status_text,
-                            headers: parse_headers_json(&headers_json),
-                            body: bytes,
-                        },
-                    )
-                    .is_ok()
-            }
-        );
-    }
-    {
-        let manager = manager.clone();
-        let origin = Rc::clone(&origin);
-        let make_response = make_response.clone();
-        host_fn!(
-            "match",
-            move |ctx: Ctx<'js>,
-                  name: Value<'js>,
-                  url: String,
-                  ignore_search: bool|
-                  -> rquickjs::Result<Value<'js>> {
-                let (origin, _) = origin.origin_and_base();
-                let name = name.as_string().and_then(|s| s.to_string().ok());
-                match manager.manager().backend().cache_match(
-                    &origin,
-                    name.as_deref(),
-                    &url,
-                    ignore_search,
-                ) {
-                    Some(entry) => make_response(&ctx, &entry),
-                    None => Ok(js_null(&ctx)),
-                }
-            }
-        );
-    }
-    {
-        let manager = manager.clone();
-        let origin = Rc::clone(&origin);
-        let make_response = make_response.clone();
-        host_fn!(
-            "matchAll",
-            move |ctx: Ctx<'js>,
-                  name: String,
-                  url: Value<'js>,
-                  ignore_search: bool|
-                  -> rquickjs::Result<Value<'js>> {
-                let (origin, _) = origin.origin_and_base();
-                let url = url.as_string().and_then(|s| s.to_string().ok());
-                let entries = manager.manager().backend().cache_match_all(
+        host_fn!("put", move |ctx: Ctx<'js>,
+                              name: String,
+                              url: String,
+                              status: f64,
+                              status_text: String,
+                              headers_json: String,
+                              body: Value<'js>|
+              -> bool {
+            let (origin, _) = origin.origin_and_base();
+            let bytes = ArrayBuffer::from_js(&ctx, body)
+                .ok()
+                .and_then(|buf| {
+                    // SAFETY: synchronous copy.
+                    unsafe { buf.as_bytes() }.map(|b| b.to_vec())
+                })
+                .unwrap_or_default();
+            manager
+                .manager()
+                .backend()
+                .cache_put(
                     &origin,
                     &name,
-                    url.as_deref(),
-                    ignore_search,
-                );
-                let arr = Array::new(ctx.clone())?;
-                for (i, entry) in entries.iter().enumerate() {
-                    arr.set(i, make_response(&ctx, entry)?)?;
-                }
-                Ok(Value::from(arr))
-            }
-        );
+                    CachedResponseData {
+                        url,
+                        status: status as u16,
+                        status_text,
+                        headers: parse_headers_json(&headers_json),
+                        body: bytes,
+                    },
+                )
+                .is_ok()
+        });
     }
     {
         let manager = manager.clone();
         let origin = Rc::clone(&origin);
-        host_fn!(
-            "deleteEntry",
-            move |name: String, url: String, ignore_search: bool| -> bool {
-                let (origin, _) = origin.origin_and_base();
-                manager.manager()
-                    .backend()
-                    .cache_delete_entry(&origin, &name, &url, ignore_search)
+        let make_response = make_response.clone();
+        host_fn!("match", move |ctx: Ctx<'js>,
+                                name: Value<'js>,
+                                url: String,
+                                ignore_search: bool|
+              -> rquickjs::Result<Value<'js>> {
+            let (origin, _) = origin.origin_and_base();
+            let name = name.as_string().and_then(|s| s.to_string().ok());
+            match manager.manager().backend().cache_match(
+                &origin,
+                name.as_deref(),
+                &url,
+                ignore_search,
+            ) {
+                Some(entry) => make_response(&ctx, &entry),
+                None => Ok(js_null(&ctx)),
             }
-        );
+        });
+    }
+    {
+        let manager = manager.clone();
+        let origin = Rc::clone(&origin);
+        let make_response = make_response.clone();
+        host_fn!("matchAll", move |ctx: Ctx<'js>,
+                                   name: String,
+                                   url: Value<'js>,
+                                   ignore_search: bool|
+              -> rquickjs::Result<Value<'js>> {
+            let (origin, _) = origin.origin_and_base();
+            let url = url.as_string().and_then(|s| s.to_string().ok());
+            let entries = manager.manager().backend().cache_match_all(
+                &origin,
+                &name,
+                url.as_deref(),
+                ignore_search,
+            );
+            let arr = Array::new(ctx.clone())?;
+            for (i, entry) in entries.iter().enumerate() {
+                arr.set(i, make_response(&ctx, entry)?)?;
+            }
+            Ok(Value::from(arr))
+        });
+    }
+    {
+        let manager = manager.clone();
+        let origin = Rc::clone(&origin);
+        host_fn!("deleteEntry", move |name: String,
+                                      url: String,
+                                      ignore_search: bool|
+              -> bool {
+            let (origin, _) = origin.origin_and_base();
+            manager
+                .manager()
+                .backend()
+                .cache_delete_entry(&origin, &name, &url, ignore_search)
+        });
     }
     {
         let manager = manager.clone();
@@ -3244,12 +3495,10 @@ fn install_sw_globals_in<'js>(
     install_message_event_globals(&ctx)?;
     crate::bindings::blob::install_blob(&ctx, &bindings)
         .map_err(|e| format!("install Blob: {e}"))?;
-    crate::bindings::dom::install_url(&ctx, &bindings)
-        .map_err(|e| format!("install URL: {e}"))?;
+    crate::bindings::dom::install_url(&ctx, &bindings).map_err(|e| format!("install URL: {e}"))?;
     crate::bindings::dom::install_clone_helpers(&ctx, &bindings)
         .map_err(|e| format!("install structuredClone: {e}"))?;
-    crate::bindings::dom::install_crypto(&ctx)
-        .map_err(|e| format!("install crypto: {e}"))?;
+    crate::bindings::dom::install_crypto(&ctx).map_err(|e| format!("install crypto: {e}"))?;
     crate::bindings::text_encoding::install_text_encoding(&ctx)
         .map_err(|e| format!("install TextEncoder/TextDecoder: {e}"))?;
     // Record 169: IndexedDB, keyed by the script origin,
@@ -3257,17 +3506,14 @@ fn install_sw_globals_in<'js>(
     crate::bindings::indexed_db::install_indexed_db(
         &ctx,
         &bindings,
-        crate::bindings::indexed_db::IdbOrigin::Fixed(
-            Origin::from_url(&script_url).serialize(),
-        ),
+        crate::bindings::indexed_db::IdbOrigin::Fixed(Origin::from_url(&script_url).serialize()),
     )
     .map_err(|e| format!("install indexedDB: {e}"))?;
 
     // --- scope shape shim (self/location/navigator/console) ---
     let parsed = url::Url::parse(&script_url).ok();
-    let loc = |f: &dyn Fn(&url::Url) -> String| -> String {
-        parsed.as_ref().map(f).unwrap_or_default()
-    };
+    let loc =
+        |f: &dyn Fn(&url::Url) -> String| -> String { parsed.as_ref().map(f).unwrap_or_default() };
     let origin = Origin::from_url(&script_url).serialize();
     let location_json = serde_json::json!({
         "href": script_url,
@@ -3404,20 +3650,16 @@ globalThis.btoa = function (input) {{
         let scope = scope.clone();
         let f = Function::new(ctx.clone(), move || -> bool { manager.claim(&scope) })
             .map_err(|e| format!("swHost.claim: {e}"))?;
-        host.set("claim", f).map_err(|e| format!("swHost.claim: {e}"))?;
+        host.set("claim", f)
+            .map_err(|e| format!("swHost.claim: {e}"))?;
     }
     {
         let manager = Arc::clone(&manager);
         let scope = scope.clone();
-        let f = Function::new(
-            ctx.clone(),
-            move |include_uncontrolled: bool| -> String {
-                serde_json::to_string(
-                    &manager.match_clients(&scope, include_uncontrolled),
-                )
+        let f = Function::new(ctx.clone(), move |include_uncontrolled: bool| -> String {
+            serde_json::to_string(&manager.match_clients(&scope, include_uncontrolled))
                 .unwrap_or_else(|_| "[]".to_string())
-            },
-        )
+        })
         .map_err(|e| format!("swHost.matchAll: {e}"))?;
         host.set("matchAll", f)
             .map_err(|e| format!("swHost.matchAll: {e}"))?;
@@ -3479,8 +3721,7 @@ globalThis.btoa = function (input) {{
                         Ok(info) => (true, info.to_json().to_string()),
                         Err(e) => (
                             false,
-                            serde_json::json!({"name": e.name, "message": e.message})
-                                .to_string(),
+                            serde_json::json!({"name": e.name, "message": e.message}).to_string(),
                         ),
                     };
                     let _ = op_tx.send((id, ok, payload));
@@ -3694,8 +3935,7 @@ globalThis.btoa = function (input) {{
                     Ok(json) => json,
                     Err(e) => return reject_with(&ctx, &caught_text(&ctx, e)),
                 };
-                let info: serde_json::Value =
-                    serde_json::from_str(&info_json).unwrap_or_default();
+                let info: serde_json::Value = serde_json::from_str(&info_json).unwrap_or_default();
                 let url = info["url"].as_str().unwrap_or_default().to_string();
                 let method = info["method"].as_str().unwrap_or("GET").to_string();
                 let headers: Vec<(String, String)> =
@@ -3754,9 +3994,7 @@ globalThis.btoa = function (input) {{
         // Cache add/addAll fetches bypass the HTTP cache
         // (spec: cache mode "reload" for the fill fetch).
         let fetch_global: Function = ctx
-            .eval(
-                "(url) => fetch(url, { headers: { 'cache-control': 'no-cache' } })",
-            )
+            .eval("(url) => fetch(url, { headers: { 'cache-control': 'no-cache' } })")
             .map_err(|e| format!("sw fetch global: {e}"))?;
         let make_request: Function = ctx
             .eval("(url) => new Request(url)")
@@ -3774,8 +4012,7 @@ globalThis.btoa = function (input) {{
                 make.call((
                     entry.status as f64,
                     entry.status_text.clone(),
-                    serde_json::to_string(&entry.headers)
-                        .unwrap_or_else(|_| "[]".to_string()),
+                    serde_json::to_string(&entry.headers).unwrap_or_else(|_| "[]".to_string()),
                     body.into_value(),
                     entry.url.clone(),
                 ))
@@ -4060,16 +4297,14 @@ pub fn install_service_worker<'js>(
                   -> rquickjs::Result<Value<'js>> {
                 let scope = scope.as_string().and_then(|s| s.to_string().ok());
                 let (promise, resolve, reject) = ctx.promise()?;
-                let reject_with = |ctx: &Ctx<'js>,
-                                   name: &str,
-                                   msg: &str|
-                 -> rquickjs::Result<Value<'js>> {
-                    let err: Value = ctx.eval(format!(
+                let reject_with =
+                    |ctx: &Ctx<'js>, name: &str, msg: &str| -> rquickjs::Result<Value<'js>> {
+                        let err: Value = ctx.eval(format!(
                         "(() => {{ const e = new Error({msg:?}); e.name = {name:?}; return e; }})()"
                     ))?;
-                    let _: Value = reject.call((err,))?;
-                    Ok(promise.clone().into_value())
-                };
+                        let _: Value = reject.call((err,))?;
+                        Ok(promise.clone().into_value())
+                    };
                 let (doc_url, base) = document_urls(&b);
                 let Some(script) = resolve_against(&base, &script_url) else {
                     return reject_with(
@@ -4085,9 +4320,7 @@ pub fn install_service_worker<'js>(
                         "service worker script URL must be http(s)",
                     );
                 }
-                if !Origin::from_url(&script)
-                    .is_same_origin(&Origin::from_url(&doc_url))
-                {
+                if !Origin::from_url(&script).is_same_origin(&Origin::from_url(&doc_url)) {
                     return reject_with(
                         &ctx,
                         "SecurityError",
@@ -4170,17 +4403,16 @@ pub fn install_service_worker<'js>(
                 std::thread::Builder::new()
                     .name("pluto-sw-update".to_string())
                     .spawn(move || {
-                        let (ok, payload) =
-                            match manager.update(&scope, backend.as_ref()) {
-                                Ok(info) => (true, info.to_json().to_string()),
-                                Err(e) => (
-                                    false,
-                                    serde_json::json!({
-                                        "name": e.name, "message": e.message
-                                    })
-                                    .to_string(),
-                                ),
-                            };
+                        let (ok, payload) = match manager.update(&scope, backend.as_ref()) {
+                            Ok(info) => (true, info.to_json().to_string()),
+                            Err(e) => (
+                                false,
+                                serde_json::json!({
+                                    "name": e.name, "message": e.message
+                                })
+                                .to_string(),
+                            ),
+                        };
                         let _ = sw_tx.send(SwClientEvent::OpResult { id, ok, payload });
                     })
                     .ok();
@@ -4188,7 +4420,8 @@ pub fn install_service_worker<'js>(
             },
         )
         .map_err(|e| format!("swHost.update: {e}"))?;
-        host.set("update", f).map_err(|e| format!("swHost.update: {e}"))?;
+        host.set("update", f)
+            .map_err(|e| format!("swHost.update: {e}"))?;
     }
 
     // unregister(scope) -> Promise<boolean>
@@ -4220,22 +4453,19 @@ pub fn install_service_worker<'js>(
     // where the spec is async).
     {
         let b = Rc::clone(bindings);
-        let f = Function::new(
-            ctx.clone(),
-            move |url: Value<'js>| -> String {
-                let (doc_url, base) = document_urls(&b);
-                let target = url
-                    .as_string()
-                    .and_then(|s| s.to_string().ok())
-                    .and_then(|u| resolve_against(&base, &u))
-                    .unwrap_or(doc_url);
-                let manager = Arc::clone(&b.borrow().sw_manager);
-                match manager.registration_for_url(&target) {
-                    Some(info) => info.to_json().to_string(),
-                    None => "null".to_string(),
-                }
-            },
-        )
+        let f = Function::new(ctx.clone(), move |url: Value<'js>| -> String {
+            let (doc_url, base) = document_urls(&b);
+            let target = url
+                .as_string()
+                .and_then(|s| s.to_string().ok())
+                .and_then(|u| resolve_against(&base, &u))
+                .unwrap_or(doc_url);
+            let manager = Arc::clone(&b.borrow().sw_manager);
+            match manager.registration_for_url(&target) {
+                Some(info) => info.to_json().to_string(),
+                None => "null".to_string(),
+            }
+        })
         .map_err(|e| format!("swHost.getRegistration: {e}"))?;
         host.set("getRegistration", f)
             .map_err(|e| format!("swHost.getRegistration: {e}"))?;
@@ -4380,10 +4610,7 @@ pub fn install_service_worker<'js>(
                             &url,
                             RequestMode::Cors,
                             &terminate,
-                            vec![(
-                                "cache-control".to_string(),
-                                "no-cache".to_string(),
-                            )],
+                            vec![("cache-control".to_string(), "no-cache".to_string())],
                         )
                         .map(|(status, status_text, headers, body)| FetchResponse {
                             status,
@@ -4431,9 +4658,7 @@ fn document_urls(bindings: &Rc<RefCell<BindingState>>) -> (String, String) {
         Ok(host) => {
             let host = host.borrow();
             let doc = host.document_url().unwrap_or_default();
-            let base = host
-                .effective_base_url()
-                .unwrap_or_else(|| doc.clone());
+            let base = host.effective_base_url().unwrap_or_else(|| doc.clone());
             (doc, base)
         }
         Err(_) => (String::new(), String::new()),
@@ -4444,7 +4669,11 @@ fn resolve_against(base: &str, url: &str) -> Option<String> {
     if let Ok(parsed) = url::Url::parse(url) {
         return Some(parsed.to_string());
     }
-    url::Url::parse(base).ok()?.join(url).ok().map(|u| u.to_string())
+    url::Url::parse(base)
+        .ok()?
+        .join(url)
+        .ok()
+        .map(|u| u.to_string())
 }
 
 /// The backend service-worker-internal fetches ride: the
@@ -4509,8 +4738,7 @@ pub fn dispatch_sw_client_event<'js>(
                 let resolve: Function = entry.get("resolve")?;
                 let value: Value = match kind.as_str() {
                     "register" | "update" => {
-                        let make: Function =
-                            ctx.globals().get("__pluto_sw_make_registration")?;
+                        let make: Function = ctx.globals().get("__pluto_sw_make_registration")?;
                         make.call((payload,))?
                     }
                     "unregister" => js(ctx, payload == "true"),
@@ -4519,8 +4747,7 @@ pub fn dispatch_sw_client_event<'js>(
                 let _: Value = resolve.call((value,))?;
             } else {
                 let reject: Function = entry.get("reject")?;
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&payload).unwrap_or_default();
+                let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
                 let name = parsed["name"].as_str().unwrap_or("TypeError");
                 let message = parsed["message"]
                     .as_str()
@@ -4554,8 +4781,7 @@ pub fn dispatch_sw_client_event<'js>(
                 }
                 Err(message) => {
                     let reject: Function = entry.get("reject")?;
-                    let err: Value =
-                        ctx.eval(format!("new TypeError({message:?})"))?;
+                    let err: Value = ctx.eval(format!("new TypeError({message:?})"))?;
                     let _: Value = reject.call((err,))?;
                 }
             }
@@ -4600,9 +4826,7 @@ pub fn dispatch_sw_client_event<'js>(
             call_client_event(
                 ctx,
                 "message",
-                Some(
-                    serde_json::json!({ "scope": scope, "origin": origin }).to_string(),
-                ),
+                Some(serde_json::json!({ "scope": scope, "origin": origin }).to_string()),
                 clone_to_js(ctx, &data)?,
             )
         }

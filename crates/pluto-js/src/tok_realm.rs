@@ -82,9 +82,11 @@
 //!   gives fresh-realm semantics in-process (navigation):
 //!   engine pools rewind, JIT code frees, prelude reinstalls,
 //!   host JS-visible state clears, backends/storage persist.
-//! * Arena exhaustion / internal invariants in tok-js still exit
-//!   the process (`die()`); the memory limit is a coarse estimate
-//!   checked on VM ticks, not an allocator cap.
+//! * Live-set pool exhaustion in tok-js is a catchable
+//!   RangeError (reserved OOM object; uncaught at a page entry
+//!   point it deopts the tab to QuickJS). Internal invariants
+//!   still exit the process (`die()`); the memory limit is a
+//!   coarse estimate checked on VM ticks, not an allocator cap.
 //! * Not `Send`: the realm is entered only on its owning thread,
 //!   like [`crate::TabRealm`].
 
@@ -1295,6 +1297,18 @@ impl TokJsRealm {
             self.maybe_render()?;
             return Ok(crate::tab::TurnOutcome::RanTask);
         }
+        // Worker child processes: one queued child event
+        // (message/error/fallback/closed) per turn,
+        // Networking priority like fetch/WS/SW. The
+        // fallback kind runs the closure deopt below via
+        // op 1091 on a later turn.
+        if let Some(json) = crate::tok_host::next_worker_event_json() {
+            self.ensure_lazy_parts("Worker");
+            self.run_loop_callback("__plutoWorkerEvent", &[HostArg::Json(&json)])?;
+            self.microtask_checkpoint()?;
+            self.maybe_render()?;
+            return Ok(crate::tab::TurnOutcome::RanTask);
+        }
         // Stage M: one queued dedicated-Worker script eval
         // per turn (op 1091; tok-js has no eval/Function, so
         // the worker script runs as a classic script in this
@@ -1320,7 +1334,7 @@ impl TokJsRealm {
                  try {{\n{source}\n}} catch (e) {{ \
                  __plutoWorkerError({id}, \
                  'Error: ' + (e && e.message || e)); return; }} \
-                 __plutoWorkerCapture({id}, onmessage, onerror); \
+                 __plutoWorkerCapture({id}, function () {{ return onmessage; }}, function () {{ return onerror; }}); \
                  }})();"
             );
             match self.run(&wrapped, false, "worker.js", false) {
@@ -1450,7 +1464,8 @@ impl TokJsRealm {
             let fetch_pending = crate::tok_host::has_pending_fetch();
             let ws_pending = crate::tok_host::has_pending_ws();
             let sw_pending = crate::tok_host::has_pending_sw();
-            let worker_pending = crate::tok_host::has_pending_worker_eval();
+            let worker_pending = crate::tok_host::has_pending_worker_eval()
+                || crate::tok_host::has_pending_worker_event();
             if !loop_work
                 && !fetch_pending
                 && !ws_pending
@@ -1461,7 +1476,7 @@ impl TokJsRealm {
                 return Ok(());
             }
             if outcome == crate::tab::TurnOutcome::Idle {
-                if (fetch_pending || sw_pending) && !loop_work {
+                if (fetch_pending || sw_pending || worker_pending) && !loop_work {
                     // Only network work remains: block on the
                     // channel (wall clock even when timers are
                     // virtual — the network is real time).
@@ -1713,6 +1728,54 @@ impl TokJsRealm {
         self.run(source, true, "host-read.js", false)
     }
 
+    /// Worker child realm: evaluate the worker script as a
+    /// classic script with deopt classification. A
+    /// [`JsError::Deopt`] means tok-js rejected the source
+    /// before executing it (parse gap / pool cap) and the
+    /// parent may re-run it on QuickJS (SW) or the closure
+    /// fallback (dedicated); any other error is the
+    /// worker's top-level throw, reported as its error
+    /// event while the realm stays live for queued
+    /// messages (worker.rs worker_main shape).
+    pub(crate) fn eval_worker_classic(&mut self, source: &str, url: &str) -> Result<(), JsError> {
+        self.run(source, false, url, true).map(|_| ())
+    }
+
+    /// Worker child realm: evaluate a host script (the
+    /// worker overlay / config) without deopt
+    /// classification -- a failure here is a host bug,
+    /// never page source.
+    pub(crate) fn eval_host_script(&mut self, source: &str, url: &str) -> Result<(), JsError> {
+        self.run(source, false, url, false).map(|_| ())
+    }
+
+    /// Worker child realm: call an overlay host entry
+    /// point with one JSON argument; the string result
+    /// ("" = ok, otherwise the handler error message, or
+    /// a JSON payload for slot polls).
+    pub(crate) fn call_worker_host(
+        &mut self,
+        name: &'static str,
+        payload_json: &str,
+    ) -> Result<String, JsError> {
+        match self.call_host(name, &[HostArg::Json(payload_json)], false, false)? {
+            JsValue::String(text) => Ok(text),
+            JsValue::Number(n) => Ok(format!("{}", n as i64)),
+            JsValue::Bool(b) => Ok(b.to_string()),
+            _ => Ok(String::new()),
+        }
+    }
+
+    /// Worker child realm: a message handler exists
+    /// (onmessage or a message listener), so queued
+    /// messages may deliver (handler-queue semantics).
+    pub(crate) fn worker_has_message_handler(&mut self) -> bool {
+        matches!(
+            self.call_host("__plutoWorkerHasHandler", &[], false, false),
+            Ok(JsValue::Bool(true))
+        )
+    }
+
     /// All DOM prelude parts install eagerly at realm init
     /// (stage 2-4: raised pool caps + source-slice lexing).
     /// The old keyword-scan lazy install is gone, dynamic-name
@@ -1908,6 +1971,16 @@ impl TokJsRealm {
             } else {
                 self.classify_parse(source, url, module)
             }
+        } else if status == STATUS_EXCEPTION
+            && deopt_allowed
+            && self.last_error_message().contains("(tok-js pool cap)")
+        {
+            // Live-set OOM (reserved RangeError, uncaught):
+            // a tok-js ceiling by construction. Deopt the
+            // whole tab; the reload re-runs on QuickJS, so
+            // partial side effects of this script do not
+            // carry over. Page-caught OOM never reaches here.
+            JsError::Deopt(format!("tok-js: {}", self.last_error_message()))
         } else {
             self.status_error(status)
         }
@@ -1916,6 +1989,12 @@ impl TokJsRealm {
 
 impl Drop for TokJsRealm {
     fn drop(&mut self) {
+        // Dedicated worker children belong to this realm's
+        // document; dropping the realm (tab close, deopt
+        // swap) terminates them, the QuickJS WorkerHandle
+        // drop shape. In a worker child this registry is
+        // empty (nested Worker is deleted by the overlay).
+        crate::tok_host::terminate_all_workers();
         // Engine state persists (no reset in tok-js yet); releasing
         // the claim lets a later realm reuse the same global.
         REALM_CLAIMED.store(false, Ordering::SeqCst);
@@ -2707,8 +2786,8 @@ mod tests {
         );
         r.set_virtual_clock(false);
         // Compile-time pool cap: structured deopt signal,
-        // realm survives (40k tokens > CAP_TOK).
-        let big = "1;".repeat(20_000);
+        // realm survives (160k tokens > CAP_TOK).
+        let big = "1;".repeat(80_000);
         let err = r.eval(EvalKind::Classic, &big, "big.js").unwrap_err();
         assert!(
             matches!(&err, JsError::Deopt(m) if m.contains("pool cap")),
@@ -2741,6 +2820,47 @@ mod tests {
         }
         r.set_virtual_clock(false);
         r.reset().unwrap();
+    }
+
+    /// Live-set caps: heavy-page shapes run (100k objects,
+    /// 50k Map, 1M packed doubles -- all died or O(n^2) at
+    /// the 32k-object ceiling), OOM is catchable, and
+    /// uncaught OOM at a page entry deopts instead of
+    /// exiting the renderer process.
+    #[test]
+    fn live_set_heavy_and_oom_deopt() {
+        let (_g, mut r) = realm();
+        r.reset().unwrap();
+        assert_eq!(
+            r.eval_expr(
+                "(() => { const a = []; for (let i = 0; i < 100000; i++) a.push({x: i, s: 'k' + i}); const m = new Map(); for (let i = 0; i < 50000; i++) m.set('key' + i, i); const big = []; for (let i = 0; i < 1000000; i++) big.push(i * 1.5); return a.length + '/' + a[99999].s + '/' + m.get('key49999') + '/' + big[999999]; })()"
+            )
+            .unwrap(),
+            JsValue::String("100000/k99999/49999/1499998.5".into())
+        );
+        // Catchable OOM + recovery after freeing.
+        assert_eq!(
+            r.eval_expr(
+                "(() => { let fill = []; let caught = ''; try { for (let i = 0;; i++) fill.push({x: i, y: i}); } catch (e) { caught = e.name; } const n = fill.length; fill = null; const again = []; for (let i = 0; i < 50000; i++) again.push({x: i}); return caught + '/' + (n > 200000) + '/' + again.length; })()"
+            )
+            .unwrap(),
+            JsValue::String("RangeError/true/50000".into())
+        );
+        // Uncaught OOM in a page classic script deopts.
+        r.reset().unwrap();
+        let err = r
+            .eval(
+                EvalKind::Classic,
+                "globalThis.__fill = []; for (let i = 0;; i++) __fill.push({x: i, y: i});",
+                "oom.js",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, JsError::Deopt(m) if m.contains("pool cap")),
+            "uncaught OOM deopt signal, got {err:?}"
+        );
+        r.reset().unwrap();
+        assert_eq!(r.eval_expr("6 * 7").unwrap(), JsValue::Number(42.0));
     }
 
     // ---- DOM family 1 (C11) ----
@@ -3370,6 +3490,10 @@ mod tests {
         (
             "normalize",
             "var div = document.createElement('div'); div.appendChild(document.createTextNode('a')); div.appendChild(document.createTextNode('')); div.appendChild(document.createTextNode('b')); var before = div.childNodes.length; div.normalize(); return [before, div.childNodes.length, div.textContent].join(',');",
+        ),
+        (
+            "insert-adjacent-html",
+            "var app = document.getElementById('app'); var para = document.getElementById('para'); para.insertAdjacentHTML('beforebegin', '<span id=\"bb\">bb</span>'); para.insertAdjacentHTML('afterend', '<span id=\"ae\">ae</span>'); app.insertAdjacentHTML('afterbegin', '<span id=\"ab\">ab</span>'); app.insertAdjacentHTML('beforeend', '<span id=\"be\">be</span>'); var bad; try { app.insertAdjacentHTML('sideways', '<b>x</b>'); bad = 'no-throw'; } catch (e) { bad = e.name; } return [app.innerHTML, bad].join(',');",
         ),
         (
             "move-node",

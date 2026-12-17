@@ -5,7 +5,7 @@
 //! retries tok-js on the next navigation. Genuine syntax
 //! errors and host expression reads never deopt.
 //!
-//! Deterministic trigger: `"1;".repeat(40_000)` exceeds the
+//! Deterministic trigger: `"1;".repeat(80_000)` exceeds the
 //! tok-js token pool cap pre-execution (STATUS_PARSE, atomic)
 //! and is valid JS QuickJS accepts. Own process: tok-js
 //! claims its one realm here; the phases run sequentially in
@@ -100,7 +100,7 @@ fn deopt_swap_and_navigation_retry() {
 
     // Control: host expression reads never deopt, even on a
     // pool-cap source.
-    let big = "1;".repeat(40_000);
+    let big = "1;".repeat(80_000);
     assert!(tab.eval_value(&big).is_err(), "pool-cap eval_value errors");
     assert!(
         tab.eval_to_string(&big).is_err(),

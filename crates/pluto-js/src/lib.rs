@@ -52,6 +52,8 @@ pub mod tab_engine;
 pub mod tok_host;
 #[cfg(feature = "tok-js")]
 pub mod tok_realm;
+#[cfg(feature = "tok-js")]
+pub mod tok_worker;
 
 pub use bindings::{
     FetchBackend, FetchCompletion, FetchError, FetchRequest, FetchResponse, ResponseType,

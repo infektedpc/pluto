@@ -1470,6 +1470,15 @@ pub fn fetch_document_origin() -> Option<pluto_ipc::Origin> {
     })
 }
 
+/// The installed fetch backend, for the worker parent
+/// RPC host (`tok_worker`): dedicated-worker fetches and
+/// script loads execute on the tab backend exactly like
+/// page fetches (CSP/CORS gates included).
+#[cfg(feature = "tok-js")]
+pub(crate) fn installed_fetch_backend() -> Option<Arc<dyn FetchBackend>> {
+    with_fetch_state(|state| state.backend.clone())
+}
+
 /// Op 1062: start one fetch/XHR request from its JSON shape.
 /// Returns the pending id (> 0), or 0 when no backend is
 /// installed (the prelude rejects/fails exactly like QuickJS)
@@ -2252,11 +2261,11 @@ fn text_decode_op(kind: &str, request_json: &str) -> String {
 /// the prelude throws the install_crypto TypeError shape).
 fn random_op(count: &str) -> String {
     use base64::Engine as _;
-    use std::io::Read as _;
     let n = count.parse::<usize>().unwrap_or(0).min(65_536);
     let mut buf = vec![0u8; n];
-    let read = std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut buf));
-    match read {
+    // getrandom(2), not /dev/urandom: sandboxed realms
+    // (renderer chroot, tok worker child) have no /dev.
+    match crate::bindings::subtle::os_random_bytes(&mut buf) {
         Ok(()) => base64::engine::general_purpose::STANDARD.encode(&buf),
         Err(_) => String::new(),
     }
@@ -2515,27 +2524,28 @@ fn misc_op(kind: &str) -> String {
 //        image load state + DomHost::request_image (the
 //        bindings/dom.rs image_states shape)
 //   1090 fonts_op S JSON -- DomHost::fonts_state
-// Worker/SW *realm execution* is the honest deopt: a tok-js
-// realm cannot host a second realm in-process. SW workers
-// still run in the manager's own (QuickJS) realm thread --
-// the production seam QuickJS page code uses -- while a
-// dedicated Worker's script runs in a prelude closure with
-// shadowed globals (no isolation) until a tok worker
-// process/realm exists. See TOK-JS-EMBEDDING.md stage M.
+// Worker/SW *realm execution* is child-process based
+// (tok_worker.rs): tok-js is one realm per process, so a
+// dedicated worker / service worker is a re-exec'd
+// `--tok-worker` child (op 1094 worker control, op 1095
+// child RPC; shell helper spawn in production). Spawn
+// failure / parse gap falls back logged: dedicated to the
+// prelude closure deopt (op 1091), SW to the manager's
+// QuickJS realm thread. See TOK-JS-EMBEDDING.md.
 
-fn b64_encode(bytes: &[u8]) -> String {
+pub(crate) fn b64_encode(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn b64_decode(text: &str) -> Vec<u8> {
+pub(crate) fn b64_decode(text: &str) -> Vec<u8> {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD
         .decode(text)
         .unwrap_or_default()
 }
 
-fn json_text(value: &serde_json::Value, name: &str) -> String {
+pub(crate) fn json_text(value: &serde_json::Value, name: &str) -> String {
     value
         .get(name)
         .and_then(|v| v.as_str())
@@ -2696,6 +2706,10 @@ pub fn reset_media_image_state() {
 /// by pending membership. The engine itself resets via
 /// `tokjs_reset`; the prelude reinstalls fresh.
 pub fn reset_realm_host_state() {
+    // Navigation terminates dedicated workers (worker.rs
+    // navigate shape); service workers are profile state
+    // and persist in the manager.
+    terminate_all_workers();
     CONSOLE_LINES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3396,6 +3410,20 @@ pub fn set_sw_bypass_backend(backend: Arc<dyn FetchBackend>) {
     with_sw_state(|state| state.bypass_backend = Some(backend));
 }
 
+/// The installed SW manager + bypass backend + tab id,
+/// for the worker parent RPC host (`tok_worker`): caches
+/// route to `manager.backend()` at the script origin,
+/// SW fetches to the bypass backend.
+#[cfg(feature = "tok-js")]
+pub(crate) fn sw_host_state() -> (
+    Arc<crate::bindings::service_worker::SwManager>,
+    Option<Arc<dyn FetchBackend>>,
+    Option<u64>,
+) {
+    let (manager, tab_id) = with_sw_state(|state| (Arc::clone(&state.manager), state.tab_id));
+    (manager, sw_bypass_backend(), tab_id)
+}
+
 fn sw_bypass_backend() -> Option<Arc<dyn FetchBackend>> {
     let installed = with_sw_state(|state| state.bypass_backend.clone());
     installed.or_else(|| with_fetch_state(|state| state.backend.clone()))
@@ -3500,14 +3528,30 @@ pub fn next_sw_event_json() -> Option<String> {
 }
 
 /// CloneValue -> tagged JSON (prelude `reviveClone`).
-fn clone_value_json(value: &crate::bindings::worker::CloneValue) -> serde_json::Value {
+pub(crate) fn clone_value_json(value: &crate::bindings::worker::CloneValue) -> serde_json::Value {
     use crate::bindings::worker::CloneValue;
     match value {
         CloneValue::Undefined => serde_json::json!({ "t": "undefined" }),
         CloneValue::Null => serde_json::json!({ "t": "null" }),
         CloneValue::Bool(b) => serde_json::json!({ "t": "bool", "v": b }),
         CloneValue::Number(n) => {
-            serde_json::json!({ "t": "number", "v": n })
+            // NaN/Infinity would serialise as JSON null and
+            // -0 loses its sign; tag them as strings (the
+            // prelude encodeClone/reviveClone mirror).
+            let v = if n.is_nan() {
+                serde_json::json!("NaN")
+            } else if n.is_infinite() {
+                serde_json::json!(if n.is_sign_positive() {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                })
+            } else if *n == 0.0 && n.is_sign_negative() {
+                serde_json::json!("-0")
+            } else {
+                serde_json::json!(n)
+            };
+            serde_json::json!({ "t": "number", "v": v })
         }
         CloneValue::String(s) => {
             serde_json::json!({ "t": "string", "v": s })
@@ -3515,7 +3559,14 @@ fn clone_value_json(value: &crate::bindings::worker::CloneValue) -> serde_json::
         CloneValue::BigInt(s) => {
             serde_json::json!({ "t": "bigint", "v": s })
         }
-        CloneValue::Date(ms) => serde_json::json!({ "t": "date", "v": ms }),
+        CloneValue::Date(ms) => {
+            let v = if ms.is_nan() {
+                serde_json::json!("NaN")
+            } else {
+                serde_json::json!(ms)
+            };
+            serde_json::json!({ "t": "date", "v": v })
+        }
         CloneValue::RegExp { source, flags } => {
             serde_json::json!({ "t": "regexp", "v": [source, flags] })
         }
@@ -3555,17 +3606,28 @@ fn clone_value_json(value: &crate::bindings::worker::CloneValue) -> serde_json::
 }
 
 /// Tagged JSON -> CloneValue (prelude `encodeClone`).
-fn clone_value_from_json(value: &serde_json::Value) -> crate::bindings::worker::CloneValue {
+pub(crate) fn clone_value_from_json(
+    value: &serde_json::Value,
+) -> crate::bindings::worker::CloneValue {
     use crate::bindings::worker::CloneValue;
     let tag = value.get("t").and_then(|v| v.as_str()).unwrap_or("null");
     let v = value.get("v").cloned().unwrap_or(serde_json::Value::Null);
     match tag {
         "undefined" => CloneValue::Undefined,
         "bool" => CloneValue::Bool(v.as_bool().unwrap_or(false)),
-        "number" => CloneValue::Number(v.as_f64().unwrap_or(f64::NAN)),
+        "number" => CloneValue::Number(match v.as_str() {
+            Some("NaN") => f64::NAN,
+            Some("Infinity") => f64::INFINITY,
+            Some("-Infinity") => f64::NEG_INFINITY,
+            Some("-0") => -0.0,
+            _ => v.as_f64().unwrap_or(f64::NAN),
+        }),
         "string" => CloneValue::String(v.as_str().unwrap_or_default().to_string()),
         "bigint" => CloneValue::BigInt(v.as_str().unwrap_or_default().to_string()),
-        "date" => CloneValue::Date(v.as_f64().unwrap_or(f64::NAN)),
+        "date" => CloneValue::Date(match v.as_str() {
+            Some("NaN") => f64::NAN,
+            _ => v.as_f64().unwrap_or(f64::NAN),
+        }),
         "regexp" => CloneValue::RegExp {
             source: v
                 .get(0)
@@ -3655,6 +3717,80 @@ fn clone_value_from_json(value: &serde_json::Value) -> crate::bindings::worker::
 /// Validation/error messages are install_service_worker's.
 fn sw_op(kind: &str, request_json: &str) -> String {
     use crate::bindings::service_worker::{CachedResponseData, SwClientEvent};
+    // Worker child realm: caches live in the parent
+    // process (manager.backend() at the script origin),
+    // so cache kinds RPC over op 1095's bridge instead of
+    // reading this process's (absent) manager state.
+    // cacheBypassFetch keeps its async shape: a thread
+    // blocks on the RPC, then queues the BypassFetch
+    // event the prelude's cache addAll awaits.
+    if kind.starts_with("cache") {
+        if let Some(hook) = child_rpc_hook() {
+            if kind == "cacheBypassFetch" {
+                let value: serde_json::Value =
+                    serde_json::from_str(request_json).unwrap_or(serde_json::Value::Null);
+                let url = json_text(&value, "url");
+                let (id, tx) = with_sw_state(|state| {
+                    let id = state.next_op_id;
+                    state.next_op_id += 1;
+                    state.ops_pending += 1;
+                    (id, state.tx.clone())
+                });
+                std::thread::Builder::new()
+                    .name("pluto-worker-cache-add".to_string())
+                    .spawn(move || {
+                        let answer = hook(
+                            "cache",
+                            &serde_json::json!({
+                                "kind": "cacheBypassFetch",
+                                "request": { "url": url },
+                            })
+                            .to_string(),
+                        );
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&answer).unwrap_or(serde_json::Value::Null);
+                        let result = if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                            Ok(crate::bindings::fetch::FetchResponse {
+                                status: parsed.get("status").and_then(|v| v.as_u64()).unwrap_or(0)
+                                    as u16,
+                                status_text: json_text(&parsed, "statusText"),
+                                headers: parsed
+                                    .get("headers")
+                                    .and_then(|v| v.as_array())
+                                    .map(|pairs| {
+                                        pairs
+                                            .iter()
+                                            .filter_map(|pair| {
+                                                Some((
+                                                    pair.get(0)?.as_str()?.to_string(),
+                                                    pair.get(1)?.as_str()?.to_string(),
+                                                ))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                                body: b64_decode(&json_text(&parsed, "bodyB64")),
+                                response_type: crate::bindings::fetch::ResponseType::Basic,
+                            })
+                        } else {
+                            Err(json_text(&parsed, "message"))
+                        };
+                        let _ = tx.send(SwClientEvent::BypassFetch { id, result });
+                    })
+                    .ok();
+                return serde_json::json!({ "ok": true, "id": id }).to_string();
+            }
+            return hook(
+                "cache",
+                &serde_json::json!({
+                    "kind": kind,
+                    "request": serde_json::from_str::<serde_json::Value>(request_json)
+                        .unwrap_or(serde_json::Value::Null),
+                })
+                .to_string(),
+            );
+        }
+    }
     let value: serde_json::Value =
         serde_json::from_str(request_json).unwrap_or(serde_json::Value::Null);
     let manager = with_sw_state(|state| Arc::clone(&state.manager));
@@ -4028,6 +4164,185 @@ pub fn next_worker_eval() -> Option<(u64, String)> {
 /// work accounting).
 pub fn has_pending_worker_eval() -> bool {
     WORKER_EVALS.with(|queue| !queue.borrow().is_empty())
+}
+
+// --- worker child processes (ops 1094/1095) ---
+//
+// Dedicated workers and service workers run in child
+// processes (tok-js is one realm per process; see
+// tok_worker.rs). Op 1094 is the page side: the prelude
+// Worker constructor/postMessage/terminate drive spawn/
+// post/terminate, child events queue for the realm pump
+// (`__plutoWorkerEvent`, one per turn). Op 1095 is the
+// child side: the worker overlay's sync RPC bridge to
+// the parent (importScripts, caches, clients,
+// registration, skipWaiting) plus fire-and-forget event
+// kinds (post/close/clientPostMessage/regUpdate/
+// regUnregister). The bridge itself is installed by the
+// child main loop; in a page realm op 1095 answers
+// unavailable.
+
+/// The child-process RPC bridge: (kind, payload JSON) ->
+/// answer JSON (`{"ok":true,"value":...}` or
+/// `{"ok":false,"name":...,"message":...}`).
+pub type ChildRpcHook = Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
+
+static CHILD_RPC_HOOK: Mutex<Option<ChildRpcHook>> = Mutex::new(None);
+
+/// Install the worker-child RPC bridge (child main loop
+/// only; one realm per process).
+pub fn set_child_rpc_hook(hook: ChildRpcHook) {
+    *CHILD_RPC_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+fn child_rpc_hook() -> Option<ChildRpcHook> {
+    CHILD_RPC_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+static WORKER_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Worker child `close()` (overlay op 1095): the child
+/// main loop polls and exits after the current task.
+pub fn queue_worker_close() {
+    WORKER_CLOSE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Take the worker-child close flag.
+pub fn take_worker_close() -> bool {
+    WORKER_CLOSE.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// True in a worker child realm (the overlay is live).
+pub fn in_worker_child() -> bool {
+    CHILD_RPC_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+/// Op 1094: dedicated-worker control from the page
+/// prelude (`spawn`/`post`/`terminate`).
+fn worker_control_op(kind: &str, request_json: &str) -> String {
+    #[cfg(feature = "tok-js")]
+    {
+        crate::tok_worker::worker_control_op(kind, request_json)
+    }
+    #[cfg(not(feature = "tok-js"))]
+    {
+        let _ = (kind, request_json);
+        serde_json::json!({ "ok": false }).to_string()
+    }
+}
+
+/// Op 1095: worker-child RPC bridge (overlay -> parent).
+fn worker_rpc_op(kind: &str, request_json: &str) -> String {
+    match child_rpc_hook() {
+        Some(hook) => hook(kind, request_json),
+        None => serde_json::json!({
+            "ok": false, "name": "InvalidStateError",
+            "message": "worker host unavailable",
+        })
+        .to_string(),
+    }
+}
+
+/// Next queued child-worker event as the JSON the
+/// prelude's `__plutoWorkerEvent` consumes (realm pump,
+/// Networking priority, one per turn).
+pub fn next_worker_event_json() -> Option<String> {
+    #[cfg(feature = "tok-js")]
+    {
+        crate::tok_worker::next_worker_event_json()
+    }
+    #[cfg(not(feature = "tok-js"))]
+    {
+        None
+    }
+}
+
+/// True while a child-worker event is queued or a spawn
+/// is in flight (run_until_idle work accounting).
+pub fn has_pending_worker_event() -> bool {
+    #[cfg(feature = "tok-js")]
+    {
+        crate::tok_worker::has_pending_worker_event()
+    }
+    #[cfg(not(feature = "tok-js"))]
+    {
+        false
+    }
+}
+
+/// Terminate every dedicated worker child (navigation /
+/// realm reset / deopt teardown): the QuickJS
+/// `WorkerHandle` drop shape, process-wide because the
+/// registry is.
+pub fn terminate_all_workers() {
+    #[cfg(feature = "tok-js")]
+    crate::tok_worker::terminate_all_workers();
+}
+
+/// Op 1093: navigator.permissions / storage.persist over the
+/// installed profile PermissionsBackend (the same trait +
+/// origin source QuickJS bindings/permissions.rs uses: the
+/// fetch backend's document origin). Kinds: "query" (c=name,
+/// answer state text), "querySysex", "persist" (grant
+/// persistent-storage, answer "1"/"0"), "persisted".
+/// No backend installed: a process-wide MemoryPermissionsBackend
+/// (the QuickJS default), so states still round-trip.
+fn permissions_op(kind: &str, name: &str) -> String {
+    use crate::bindings::permissions::{
+        MemoryPermissionsBackend, PermissionName, PermissionState, PermissionsBackend,
+    };
+    static FALLBACK: Mutex<Option<Arc<MemoryPermissionsBackend>>> = Mutex::new(None);
+    let backend: Arc<dyn PermissionsBackend> = {
+        let installed = PERMISSIONS_BACKEND
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match installed {
+            Some(b) => b,
+            None => {
+                let mut slot = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+                let b = slot
+                    .get_or_insert_with(|| Arc::new(MemoryPermissionsBackend::new()))
+                    .clone();
+                b as Arc<dyn PermissionsBackend>
+            }
+        }
+    };
+    let origin = fetch_document_origin().unwrap_or_else(pluto_ipc::Origin::opaque);
+    match kind {
+        "query" | "querySysex" => {
+            let Some(perm) = PermissionName::parse(name) else {
+                return "prompt".to_string();
+            };
+            backend
+                .query(&origin, perm, kind == "querySysex")
+                .as_str()
+                .to_string()
+        }
+        "persist" => {
+            if backend.grant_persistent_storage(&origin) {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            }
+        }
+        "persisted" => {
+            if backend.query(&origin, PermissionName::PersistentStorage, false)
+                == PermissionState::Granted
+            {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            }
+        }
+        _ => String::new(),
+    }
 }
 
 fn fonts_op() -> String {
@@ -4912,6 +5227,9 @@ fn dispatch(host: &mut (dyn DomHost + Send), op: i64, a: i64, b: &str, c: &str) 
         }
         1033 => HostOut::Str(host.inner_html(need_key!())),
         1034 => HostOut::Num(i64::from(host.set_inner_html(need_key!(), b))),
+        // 1096 insert_adjacent_html(a,b=position,c=html) 1/0
+        // (real-site corpus: example.com s.js; QuickJS parity).
+        1096 => HostOut::Num(i64::from(host.insert_adjacent_html(need_key!(), b, c))),
         1035 => HostOut::Num(encode_key(host.clone_node(need_key!(), b == "1"))),
         1036 => {
             let key = need_key!();
@@ -4994,6 +5312,13 @@ fn dispatch(host: &mut (dyn DomHost + Send), op: i64, a: i64, b: &str, c: &str) 
         1075 => HostOut::Num(encode_key(host.assigned_slot(need_key!()))),
         1076 => HostOut::Num(i64::from(host.is_shadow_root(need_key!()))),
         1077 => HostOut::Str(Some(shadow_op(host, need_key!(), b, c))),
+        // 1092: innerText -- same walk as the QuickJS getter
+        // (bindings::dom::inner_text_of_host); stale/no host
+        // reads "" in the prelude, QuickJS shape.
+        1092 => HostOut::Str(Some(crate::bindings::dom::inner_text_of_host(
+            host,
+            need_key!(),
+        ))),
         _ => HostOut::Num(-1),
     }
 }
@@ -5120,6 +5445,11 @@ pub extern "C" fn pluto_host_call(
         1089 => Some(HostOut::Str(Some(image_op(a, &b, &c)))),
         1090 => Some(HostOut::Str(Some(fonts_op()))),
         1091 => Some(HostOut::Str(Some(worker_eval_op(&b, &c)))),
+        1093 => Some(HostOut::Str(Some(permissions_op(&b, &c)))),
+        // Worker child processes: 1094 page-side control,
+        // 1095 child-side RPC bridge (tok_worker.rs).
+        1094 => Some(HostOut::Str(Some(worker_control_op(&b, &c)))),
+        1095 => Some(HostOut::Str(Some(worker_rpc_op(&b, &c)))),
         _ => None,
     };
     if let Some(out_value) = realm_out {
@@ -5168,10 +5498,8 @@ static PERMISSIONS_BACKEND: Mutex<
     Option<Arc<dyn crate::bindings::permissions::PermissionsBackend>>,
 > = Mutex::new(None);
 
-/// Install the profile permissions backend. The prelude's
-/// `navigator.permissions.query` is still the deterministic
-/// stage-M stub; the backend is held for the query wiring
-/// (documented gap, not a silent bypass).
+/// Install the profile permissions backend; op 1093
+/// (`permissions_op`) serves query/persist/persisted from it.
 pub fn set_permissions_backend(backend: Arc<dyn crate::bindings::permissions::PermissionsBackend>) {
     *PERMISSIONS_BACKEND
         .lock()
@@ -5205,15 +5533,23 @@ pub fn has_pending_work() -> bool {
         || has_pending_ws()
         || has_pending_sw()
         || has_pending_worker_eval()
+        || has_pending_worker_event()
         || with_loop_state(|state| state.has_work())
 }
 
-/// Live dedicated workers (in-realm shadowed scopes; count
-/// from the stage-M registry op state).
+/// Live dedicated workers: child processes not yet
+/// terminated/closed (the QuickJS `live_worker_count`
+/// shape; closure-fallback workers count while their
+/// scope is live).
 pub fn live_worker_count() -> usize {
-    // Worker registry is prelude-side (shadowed scopes);
-    // no host count export yet — diagnostics only.
-    0
+    #[cfg(feature = "tok-js")]
+    {
+        crate::tok_worker::live_worker_count()
+    }
+    #[cfg(not(feature = "tok-js"))]
+    {
+        0
+    }
 }
 
 /// Image load outcome from the shell image store: mark

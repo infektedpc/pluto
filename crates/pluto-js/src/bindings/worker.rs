@@ -61,9 +61,7 @@ use crate::bindings::{
 };
 use crate::engine::{EvalKind, JsEngine};
 use crate::error::JsError;
-use crate::module_loader::{
-    ModuleSources, resolve_module_specifier, scan_module_imports,
-};
+use crate::module_loader::{ModuleSources, resolve_module_specifier, scan_module_imports};
 use crate::realm::{RealmConfig, TabRealm};
 use pluto_ipc::{CredentialsMode, Origin, RequestMode};
 
@@ -217,10 +215,7 @@ fn clone_tag<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> String {
 /// Clone a JS value into [`CloneValue`]. `Err` is the
 /// `DataCloneError` message. Cycles throw (named limit);
 /// functions, symbols, DOM nodes, and host objects throw.
-pub fn clone_from_js<'js>(
-    ctx: &Ctx<'js>,
-    value: &Value<'js>,
-) -> Result<CloneValue, String> {
+pub fn clone_from_js<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<CloneValue, String> {
     let mut stack: Vec<Value<'js>> = Vec::new();
     clone_inner(ctx, value, &mut stack, 0)
 }
@@ -403,12 +398,8 @@ fn clone_inner<'js>(
                 message: obj.get("message").unwrap_or_default(),
             }),
             "Object" => {
-                let keys_fn: Function = ctx
-                    .eval("Object.keys")
-                    .map_err(|e| e.to_string())?;
-                let keys_val: Value = keys_fn
-                    .call((value.clone(),))
-                    .map_err(|e| e.to_string())?;
+                let keys_fn: Function = ctx.eval("Object.keys").map_err(|e| e.to_string())?;
+                let keys_val: Value = keys_fn.call((value.clone(),)).map_err(|e| e.to_string())?;
                 let keys = keys_val
                     .as_object()
                     .and_then(|o| o.clone().into_array())
@@ -561,7 +552,11 @@ pub(crate) fn detach_transfers<'js>(
     if transfer.is_undefined() || transfer.is_null() {
         return Ok(());
     }
-    let list: Value = if transfer.as_object().and_then(|o| o.clone().into_array()).is_some() {
+    let list: Value = if transfer
+        .as_object()
+        .and_then(|o| o.clone().into_array())
+        .is_some()
+    {
         transfer.clone()
     } else if let Some(obj) = transfer.as_object() {
         match obj.get::<_, Value>("transfer") {
@@ -616,7 +611,10 @@ pub fn install_worker<'js>(
     let b = Rc::clone(bindings);
     let factory = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, url: Value<'js>, options: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              url: Value<'js>,
+              options: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             worker_new(&ctx, &b, &worker_tx, url, options.0)
         },
     )
@@ -700,8 +698,8 @@ fn install_worker_prototype<'js>(
               -> rquickjs::Result<()> {
             let id = worker_id_of(&ctx, &this)
                 .ok_or_else(|| throw_type_error(&ctx, "postMessage called on a non-Worker"))?;
-            let cloned = clone_from_js(&ctx, &data)
-                .map_err(|m| throw_dom(&ctx, "DataCloneError", &m))?;
+            let cloned =
+                clone_from_js(&ctx, &data).map_err(|m| throw_dom(&ctx, "DataCloneError", &m))?;
             detach_transfers(&ctx, transfer.0.as_ref())?;
             if let Some(handle) = b.borrow().workers.get(&id) {
                 handle.post(cloned);
@@ -822,13 +820,8 @@ fn worker_new<'js>(
         }
         "blob" => {
             let blob_id = bindings.borrow().blob_urls.get(parsed.as_str()).copied();
-            let bytes = blob_id.and_then(|bid| {
-                bindings
-                    .borrow()
-                    .blobs
-                    .get(&bid)
-                    .map(|d| d.bytes.clone())
-            });
+            let bytes =
+                blob_id.and_then(|bid| bindings.borrow().blobs.get(&bid).map(|d| d.bytes.clone()));
             match bytes {
                 Some(bytes) => (
                     parsed.to_string(),
@@ -844,9 +837,8 @@ fn worker_new<'js>(
             }
         }
         "data" => {
-            let text = parse_data_url(parsed.as_str()).ok_or_else(|| {
-                throw_dom(ctx, "SyntaxError", "Worker: malformed data: URL")
-            })?;
+            let text = parse_data_url(parsed.as_str())
+                .ok_or_else(|| throw_dom(ctx, "SyntaxError", "Worker: malformed data: URL"))?;
             (parsed.to_string(), Some(text))
         }
         scheme => {
@@ -971,8 +963,7 @@ pub fn dispatch_worker_event<'js>(
 ) -> rquickjs::Result<()> {
     match event {
         WorkerEvent::Message { id, data, origin } => {
-            let Some(target_id) = bindings.borrow().workers.get(&id).map(|h| h.target_id)
-            else {
+            let Some(target_id) = bindings.borrow().workers.get(&id).map(|h| h.target_id) else {
                 return Ok(());
             };
             let workers_map = registry_map(ctx, "workers")?;
@@ -989,8 +980,7 @@ pub fn dispatch_worker_event<'js>(
             message,
             filename,
         } => {
-            let Some(target_id) = bindings.borrow().workers.get(&id).map(|h| h.target_id)
-            else {
+            let Some(target_id) = bindings.borrow().workers.get(&id).map(|h| h.target_id) else {
                 return Ok(());
             };
             let event_obj: Object = ctx.eval("new ErrorEvent('error')")?;
@@ -1018,10 +1008,7 @@ pub fn any_worker_alive(bindings: &Rc<RefCell<BindingState>>) -> bool {
 
 /// True while a live worker spawned within `window` — the tab
 /// loop's idle grace before the first event drains.
-pub fn any_worker_recently_spawned(
-    bindings: &Rc<RefCell<BindingState>>,
-    window: Duration,
-) -> bool {
+pub fn any_worker_recently_spawned(bindings: &Rc<RefCell<BindingState>>, window: Duration) -> bool {
     bindings
         .borrow()
         .workers
@@ -1218,13 +1205,7 @@ fn worker_main(start: WorkerStart, cmd_rx: mpsc::Receiver<WorkerCommand>) {
     // structuredClone): its maps are this realm's alone.
     let bindings = Rc::new(RefCell::new(BindingState::new()));
     let (fetch_tx, fetch_rx) = mpsc::channel::<FetchCompletion>();
-    if let Err(e) = install_worker_globals(
-        &mut realm,
-        &start,
-        &loop_state,
-        &bindings,
-        &fetch_tx,
-    ) {
+    if let Err(e) = install_worker_globals(&mut realm, &start, &loop_state, &bindings, &fetch_tx) {
         report_error(&start, format!("Worker: globals failed to install: {e}"));
         return;
     }
@@ -1235,7 +1216,14 @@ fn worker_main(start: WorkerStart, cmd_rx: mpsc::Receiver<WorkerCommand>) {
     // top-level await settles across loop turns.
     let mut pending_module: Option<u64> = None;
     if start.module {
-        match prefetch_module_graph(&start, &source) {
+        match prefetch_module_graph(
+            &start.url,
+            &start.creator_origin,
+            start.backend.as_ref(),
+            start.id,
+            &start.terminate,
+            &source,
+        ) {
             Ok(sources) => {
                 if let Err(e) = realm.install_module_loader(sources) {
                     report_error(&start, format!("Worker: module loader failed: {e}"));
@@ -1289,9 +1277,7 @@ fn worker_main(start: WorkerStart, cmd_rx: mpsc::Receiver<WorkerCommand>) {
         if !queued.is_empty() && worker_has_message_handler(&mut realm) {
             while let Some(data) = queued.pop_front() {
                 dispatch_worker_message(&mut realm, &start, data);
-                if start.terminate.load(Ordering::SeqCst)
-                    || loop_state.borrow().closed.get()
-                {
+                if start.terminate.load(Ordering::SeqCst) || loop_state.borrow().closed.get() {
                     return;
                 }
                 let _ = realm.drain_jobs();
@@ -1378,12 +1364,22 @@ fn worker_main(start: WorkerStart, cmd_rx: mpsc::Receiver<WorkerCommand>) {
 
 /// Prefetch a module worker's import graph (recursive,
 /// same-origin only) into [`ModuleSources`] for the loader.
-fn prefetch_module_graph(start: &WorkerStart, entry_source: &str) -> Result<ModuleSources, String> {
+/// Prefetch a module worker's import graph (shared with
+/// the tok-js child-process parent in tok_worker.rs, which
+/// passes the sources to the child realm).
+pub(crate) fn prefetch_module_graph(
+    url: &str,
+    creator_origin: &str,
+    backend: Option<&Arc<dyn FetchBackend>>,
+    worker_id: u64,
+    terminate: &AtomicBool,
+    entry_source: &str,
+) -> Result<ModuleSources, String> {
     let sources = ModuleSources::new();
-    sources.insert(&start.url, entry_source.to_string());
-    let mut queue: Vec<(String, String)> = vec![(start.url.clone(), entry_source.to_string())];
+    sources.insert(url, entry_source.to_string());
+    let mut queue: Vec<(String, String)> = vec![(url.to_string(), entry_source.to_string())];
     let mut seen: std::collections::HashSet<String> =
-        std::collections::HashSet::from([start.url.clone()]);
+        std::collections::HashSet::from([url.to_string()]);
     let mut seq = 1u64;
     while let Some((base, source)) = queue.pop() {
         for spec in scan_module_imports(&source) {
@@ -1392,8 +1388,7 @@ fn prefetch_module_graph(start: &WorkerStart, entry_source: &str) -> Result<Modu
             if !seen.insert(resolved.clone()) {
                 continue;
             }
-            if !Origin::from_url(&resolved)
-                .is_same_origin(&Origin::from_url(&start.creator_origin))
+            if !Origin::from_url(&resolved).is_same_origin(&Origin::from_url(creator_origin))
                 && !resolved.starts_with("data:")
             {
                 return Err(format!(
@@ -1405,19 +1400,19 @@ fn prefetch_module_graph(start: &WorkerStart, entry_source: &str) -> Result<Modu
                 parse_data_url(&resolved)
                     .ok_or_else(|| format!("Worker: malformed data: import {resolved}"))?
             } else {
-                let Some(backend) = &start.backend else {
+                let Some(backend) = backend else {
                     return Err(
-                        "Worker: no fetch backend attached; imports cannot load".to_string(),
+                        "Worker: no fetch backend attached; imports cannot load".to_string()
                     );
                 };
                 seq += 1;
                 let (status, _, _, body) = fetch_blocking(
                     backend,
-                    start.id,
+                    worker_id,
                     seq,
                     &resolved,
                     RequestMode::SameOrigin,
-                    &start.terminate,
+                    terminate,
                 )
                 .map_err(|e| format!("Worker: import failed to load: {e}"))?;
                 if !(200..300).contains(&status) {
@@ -1449,8 +1444,10 @@ fn error_text(err: &JsError) -> String {
 /// (`onmessage` or `addEventListener('message')`).
 fn worker_has_message_handler(realm: &mut TabRealm) -> bool {
     realm.with_ctx(|ctx| {
-        ctx.eval::<bool, _>("!!globalThis.__pluto_worker_has_handler && globalThis.__pluto_worker_has_handler()")
-            .unwrap_or(false)
+        ctx.eval::<bool, _>(
+            "!!globalThis.__pluto_worker_has_handler && globalThis.__pluto_worker_has_handler()",
+        )
+        .unwrap_or(false)
     })
 }
 
@@ -1536,8 +1533,8 @@ fn resolve_worker_fetch(
                 let Ok(resolve) = entry.get::<_, Function>("resolve") else {
                     return;
                 };
-                let headers_json = serde_json::to_string(&resp.headers)
-                    .unwrap_or_else(|_| "[]".to_string());
+                let headers_json =
+                    serde_json::to_string(&resp.headers).unwrap_or_else(|_| "[]".to_string());
                 let body = match ArrayBuffer::new_copy(ctx.clone(), resp.body.as_slice()) {
                     Ok(buf) => buf.into_value(),
                     Err(_) => return,
@@ -1641,10 +1638,7 @@ struct WorkerGlobals {
     terminate: Arc<AtomicBool>,
 }
 
-fn install_worker_globals_in<'js>(
-    ctx: Ctx<'js>,
-    params: WorkerGlobals,
-) -> Result<(), String> {
+fn install_worker_globals_in<'js>(ctx: Ctx<'js>, params: WorkerGlobals) -> Result<(), String> {
     let WorkerGlobals {
         loop_state,
         bindings,
@@ -1658,77 +1652,74 @@ fn install_worker_globals_in<'js>(
         event_tx,
         terminate,
     } = params;
-        let globals = ctx.globals();
-        let _ = registry(&ctx).map_err(|e| format!("registry: {e}"))?;
-        // performance first: install_events wires its listener
-        // methods when present.
-        let started = loop_state.borrow().started;
-        let now_fn = Function::new(ctx.clone(), move || -> f64 {
-            started.elapsed().as_secs_f64() * 1000.0
-        })
+    let globals = ctx.globals();
+    let _ = registry(&ctx).map_err(|e| format!("registry: {e}"))?;
+    // performance first: install_events wires its listener
+    // methods when present.
+    let started = loop_state.borrow().started;
+    let now_fn = Function::new(ctx.clone(), move || -> f64 {
+        started.elapsed().as_secs_f64() * 1000.0
+    })
+    .map_err(|e| format!("performance.now: {e}"))?;
+    let performance = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
+    performance
+        .set("now", now_fn)
         .map_err(|e| format!("performance.now: {e}"))?;
-        let performance = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
-        performance
-            .set("now", now_fn)
-            .map_err(|e| format!("performance.now: {e}"))?;
-        performance
-            .set(
-                "timeOrigin",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64() * 1000.0)
-                    .unwrap_or(0.0),
-            )
-            .map_err(|e| format!("performance.timeOrigin: {e}"))?;
-        globals
-            .set("performance", performance)
-            .map_err(|e| format!("install performance: {e}"))?;
-
-        crate::bindings::events::install_events(&ctx, &bindings)
-            .map_err(|e| format!("install events: {e}"))?;
-        crate::bindings::performance::install_performance(&ctx)
-            .map_err(|e| format!("install performance timeline: {e}"))?;
-        install_message_event_globals(&ctx)?;
-        crate::bindings::blob::install_blob(&ctx, &bindings)
-            .map_err(|e| format!("install Blob: {e}"))?;
-        crate::bindings::dom::install_url(&ctx, &bindings)
-            .map_err(|e| format!("install URL: {e}"))?;
-        crate::bindings::dom::install_clone_helpers(&ctx, &bindings)
-            .map_err(|e| format!("install structuredClone: {e}"))?;
-        crate::bindings::dom::install_crypto(&ctx)
-            .map_err(|e| format!("install crypto: {e}"))?;
-        crate::bindings::text_encoding::install_text_encoding(&ctx)
-            .map_err(|e| format!("install TextEncoder/TextDecoder: {e}"))?;
-        // Record 169: IndexedDB, keyed by the creator origin,
-        // sharing the process-global backend with the page.
-        crate::bindings::indexed_db::install_indexed_db(
-            &ctx,
-            &bindings,
-            crate::bindings::indexed_db::IdbOrigin::Fixed(creator_origin.clone()),
+    performance
+        .set(
+            "timeOrigin",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0),
         )
-        .map_err(|e| format!("install indexedDB: {e}"))?;
+        .map_err(|e| format!("performance.timeOrigin: {e}"))?;
+    globals
+        .set("performance", performance)
+        .map_err(|e| format!("install performance: {e}"))?;
 
-        // --- JS shim: scope shape, listeners, console, atob/btoa ---
-        let parsed = url::Url::parse(&script_url).ok();
-        let loc = |f: &dyn Fn(&url::Url) -> String| -> String {
-            parsed.as_ref().map(f).unwrap_or_default()
-        };
-        let location_json = serde_json::json!({
-            "href": script_url,
-            "origin": creator_origin,
-            "protocol": loc(&|u| format!("{}:", u.scheme())),
-            "host": loc(&|u| u.host_str().map(|h| match u.port() {
-                Some(p) => format!("{h}:{p}"),
-                None => h.to_string(),
-            }).unwrap_or_default()),
-            "hostname": loc(&|u| u.host_str().unwrap_or_default().to_string()),
-            "port": loc(&|u| u.port().map(|p| p.to_string()).unwrap_or_default()),
-            "pathname": loc(&|u| u.path().to_string()),
-            "search": loc(&|u| u.query().map(|q| format!("?{q}")).unwrap_or_default()),
-            "hash": loc(&|u| u.fragment().map(|f| format!("#{f}")).unwrap_or_default()),
-        });
-        let shim = format!(
-            r#"
+    crate::bindings::events::install_events(&ctx, &bindings)
+        .map_err(|e| format!("install events: {e}"))?;
+    crate::bindings::performance::install_performance(&ctx)
+        .map_err(|e| format!("install performance timeline: {e}"))?;
+    install_message_event_globals(&ctx)?;
+    crate::bindings::blob::install_blob(&ctx, &bindings)
+        .map_err(|e| format!("install Blob: {e}"))?;
+    crate::bindings::dom::install_url(&ctx, &bindings).map_err(|e| format!("install URL: {e}"))?;
+    crate::bindings::dom::install_clone_helpers(&ctx, &bindings)
+        .map_err(|e| format!("install structuredClone: {e}"))?;
+    crate::bindings::dom::install_crypto(&ctx).map_err(|e| format!("install crypto: {e}"))?;
+    crate::bindings::text_encoding::install_text_encoding(&ctx)
+        .map_err(|e| format!("install TextEncoder/TextDecoder: {e}"))?;
+    // Record 169: IndexedDB, keyed by the creator origin,
+    // sharing the process-global backend with the page.
+    crate::bindings::indexed_db::install_indexed_db(
+        &ctx,
+        &bindings,
+        crate::bindings::indexed_db::IdbOrigin::Fixed(creator_origin.clone()),
+    )
+    .map_err(|e| format!("install indexedDB: {e}"))?;
+
+    // --- JS shim: scope shape, listeners, console, atob/btoa ---
+    let parsed = url::Url::parse(&script_url).ok();
+    let loc =
+        |f: &dyn Fn(&url::Url) -> String| -> String { parsed.as_ref().map(f).unwrap_or_default() };
+    let location_json = serde_json::json!({
+        "href": script_url,
+        "origin": creator_origin,
+        "protocol": loc(&|u| format!("{}:", u.scheme())),
+        "host": loc(&|u| u.host_str().map(|h| match u.port() {
+            Some(p) => format!("{h}:{p}"),
+            None => h.to_string(),
+        }).unwrap_or_default()),
+        "hostname": loc(&|u| u.host_str().unwrap_or_default().to_string()),
+        "port": loc(&|u| u.port().map(|p| p.to_string()).unwrap_or_default()),
+        "pathname": loc(&|u| u.path().to_string()),
+        "search": loc(&|u| u.query().map(|q| format!("?{q}")).unwrap_or_default()),
+        "hash": loc(&|u| u.fragment().map(|f| format!("#{f}")).unwrap_or_default()),
+    });
+    let shim = format!(
+        r#"
 globalThis.self = globalThis;
 globalThis.name = {name:?};
 globalThis.location = Object.assign({location}, {{
@@ -1872,338 +1863,335 @@ globalThis.btoa = function (input) {{
   return out;
 }};
 "#,
-            name = name,
-            location = location_json,
-            ua = pluto_net::user_agent_for_url(&script_url),
-            cores = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1),
-        );
-        ctx.eval::<(), _>(shim.as_str())
-            .map_err(|e| format!("worker shim: {e}"))?;
-        crate::bindings::api178::install_api178(&ctx, "worker")
-            .map_err(|e| format!("install record-178 API surface: {e}"))?;
+        name = name,
+        location = location_json,
+        ua = pluto_net::user_agent_for_url(&script_url),
+        cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    );
+    ctx.eval::<(), _>(shim.as_str())
+        .map_err(|e| format!("worker shim: {e}"))?;
+    crate::bindings::api178::install_api178(&ctx, "worker")
+        .map_err(|e| format!("install record-178 API surface: {e}"))?;
 
-        let reg = registry(&ctx).map_err(|e| format!("registry: {e}"))?;
-        // workerFetches promise halves, by sequence id.
-        let fetches_map: Object = ctx.eval("new Map()").map_err(|e| e.to_string())?;
-        reg.set("workerFetches", fetches_map)
-            .map_err(|e| format!("workerFetches map: {e}"))?;
+    let reg = registry(&ctx).map_err(|e| format!("registry: {e}"))?;
+    // workerFetches promise halves, by sequence id.
+    let fetches_map: Object = ctx.eval("new Map()").map_err(|e| e.to_string())?;
+    reg.set("workerFetches", fetches_map)
+        .map_err(|e| format!("workerFetches map: {e}"))?;
 
-        // console sink
-        let console_name = name.clone();
-        let console_fn = Function::new(
+    // console sink
+    let console_name = name.clone();
+    let console_fn = Function::new(ctx.clone(), move |level: String, text: String| {
+        tracing::info!(target: "pluto_worker", worker = %console_name, "[{level}] {text}");
+    })
+    .map_err(|e| format!("worker console: {e}"))?;
+    reg.set("workerConsole", console_fn)
+        .map_err(|e| format!("worker console: {e}"))?;
+
+    // postMessage(data, transfer?)
+    {
+        let event_tx = event_tx.clone();
+        let origin = creator_origin.clone();
+        let closed_state = Rc::clone(&loop_state);
+        let post = Function::new(
             ctx.clone(),
-            move |level: String, text: String| {
-                tracing::info!(target: "pluto_worker", worker = %console_name, "[{level}] {text}");
+            move |ctx: Ctx<'js>,
+                  data: Value<'js>,
+                  transfer: Opt<Value<'js>>|
+                  -> rquickjs::Result<()> {
+                if closed_state.borrow().closed.get() {
+                    return Ok(());
+                }
+                let cloned = clone_from_js(&ctx, &data)
+                    .map_err(|m| throw_dom(&ctx, "DataCloneError", &m))?;
+                detach_transfers(&ctx, transfer.0.as_ref())?;
+                let _ = event_tx.send(WorkerEvent::Message {
+                    id: worker_id,
+                    data: cloned,
+                    origin: origin.clone(),
+                });
+                Ok(())
             },
         )
-        .map_err(|e| format!("worker console: {e}"))?;
-        reg.set("workerConsole", console_fn)
-            .map_err(|e| format!("worker console: {e}"))?;
-
-        // postMessage(data, transfer?)
-        {
-            let event_tx = event_tx.clone();
-            let origin = creator_origin.clone();
-            let closed_state = Rc::clone(&loop_state);
-            let post = Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, data: Value<'js>, transfer: Opt<Value<'js>>| -> rquickjs::Result<()> {
-                    if closed_state.borrow().closed.get() {
-                        return Ok(());
-                    }
-                    let cloned = clone_from_js(&ctx, &data)
-                        .map_err(|m| throw_dom(&ctx, "DataCloneError", &m))?;
-                    detach_transfers(&ctx, transfer.0.as_ref())?;
-                    let _ = event_tx.send(WorkerEvent::Message {
-                        id: worker_id,
-                        data: cloned,
-                        origin: origin.clone(),
-                    });
-                    Ok(())
-                },
-            )
+        .map_err(|e| format!("worker postMessage: {e}"))?;
+        globals
+            .set("postMessage", post)
             .map_err(|e| format!("worker postMessage: {e}"))?;
-            globals
-                .set("postMessage", post)
-                .map_err(|e| format!("worker postMessage: {e}"))?;
-        }
+    }
 
-        // close()
-        {
-            let closed_state = Rc::clone(&loop_state);
-            let close = Function::new(ctx.clone(), move || {
-                closed_state.borrow().closed.set(true);
-            })
+    // close()
+    {
+        let closed_state = Rc::clone(&loop_state);
+        let close = Function::new(ctx.clone(), move || {
+            closed_state.borrow().closed.set(true);
+        })
+        .map_err(|e| format!("worker close: {e}"))?;
+        globals
+            .set("close", close)
             .map_err(|e| format!("worker close: {e}"))?;
-            globals
-                .set("close", close)
-                .map_err(|e| format!("worker close: {e}"))?;
-        }
+    }
 
-        // Timers: callbacks + args live JS-side in the registry
-        // timers map; Rust holds only (id, deadline, interval).
-        for (global_name, repeat) in [("setTimeout", false), ("setInterval", true)] {
-            let state = Rc::clone(&loop_state);
-            let set_timer = Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      cb: Value<'js>,
-                      delay: Opt<rquickjs::Coerced<f64>>,
-                      args: rquickjs::function::Rest<Value<'js>>|
-                      -> rquickjs::Result<f64> {
-                    if !cb.is_function() {
-                        return Err(throw_type_error(
-                            &ctx,
-                            "timer callback is not a function",
-                        ));
-                    }
-                    let ms = delay.0.map(|c| c.0).unwrap_or(0.0);
-                    let duration = if ms.is_finite() && ms > 0.0 {
-                        Duration::from_millis(ms.min(2_147_483_647.0) as u64)
-                    } else {
-                        Duration::ZERO
-                    };
-                    let id = {
-                        let mut s = state.borrow_mut();
-                        let id = s.next_timer_id;
-                        s.next_timer_id += 1;
-                        s.timers.push(WorkerTimer {
-                            id,
-                            deadline: Instant::now() + duration,
-                            interval: if repeat {
-                                Some(duration.max(Duration::from_millis(1)))
-                            } else {
-                                None
-                            },
-                        });
-                        id
-                    };
-                    let entry = Object::new(ctx.clone())?;
-                    entry.set("cb", cb)?;
-                    entry.set("repeat", repeat)?;
-                    let args_arr = Array::new(ctx.clone())?;
-                    for (i, arg) in args.0.into_iter().enumerate() {
-                        args_arr.set(i, arg)?;
-                    }
-                    entry.set("args", args_arr)?;
-                    let map = registry_map(&ctx, "timers")?;
-                    map_set(&ctx, &map, id, Value::from(entry))?;
-                    Ok(id as f64)
-                },
-            )
+    // Timers: callbacks + args live JS-side in the registry
+    // timers map; Rust holds only (id, deadline, interval).
+    for (global_name, repeat) in [("setTimeout", false), ("setInterval", true)] {
+        let state = Rc::clone(&loop_state);
+        let set_timer = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  cb: Value<'js>,
+                  delay: Opt<rquickjs::Coerced<f64>>,
+                  args: rquickjs::function::Rest<Value<'js>>|
+                  -> rquickjs::Result<f64> {
+                if !cb.is_function() {
+                    return Err(throw_type_error(&ctx, "timer callback is not a function"));
+                }
+                let ms = delay.0.map(|c| c.0).unwrap_or(0.0);
+                let duration = if ms.is_finite() && ms > 0.0 {
+                    Duration::from_millis(ms.min(2_147_483_647.0) as u64)
+                } else {
+                    Duration::ZERO
+                };
+                let id = {
+                    let mut s = state.borrow_mut();
+                    let id = s.next_timer_id;
+                    s.next_timer_id += 1;
+                    s.timers.push(WorkerTimer {
+                        id,
+                        deadline: Instant::now() + duration,
+                        interval: if repeat {
+                            Some(duration.max(Duration::from_millis(1)))
+                        } else {
+                            None
+                        },
+                    });
+                    id
+                };
+                let entry = Object::new(ctx.clone())?;
+                entry.set("cb", cb)?;
+                entry.set("repeat", repeat)?;
+                let args_arr = Array::new(ctx.clone())?;
+                for (i, arg) in args.0.into_iter().enumerate() {
+                    args_arr.set(i, arg)?;
+                }
+                entry.set("args", args_arr)?;
+                let map = registry_map(&ctx, "timers")?;
+                map_set(&ctx, &map, id, Value::from(entry))?;
+                Ok(id as f64)
+            },
+        )
+        .map_err(|e| format!("worker {global_name}: {e}"))?;
+        globals
+            .set(global_name, set_timer)
             .map_err(|e| format!("worker {global_name}: {e}"))?;
-            globals
-                .set(global_name, set_timer)
-                .map_err(|e| format!("worker {global_name}: {e}"))?;
-        }
-        for global_name in ["clearTimeout", "clearInterval"] {
-            let state = Rc::clone(&loop_state);
-            let clear = Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, id: rquickjs::Coerced<f64>| -> rquickjs::Result<()> {
-                    let id = id.0 as u64;
-                    state.borrow_mut().timers.retain(|t| t.id != id);
-                    if let Ok(map) = registry_map(&ctx, "timers") {
-                        crate::bindings::map_delete(&ctx, &map, id);
-                    }
-                    Ok(())
-                },
-            )
+    }
+    for global_name in ["clearTimeout", "clearInterval"] {
+        let state = Rc::clone(&loop_state);
+        let clear = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, id: rquickjs::Coerced<f64>| -> rquickjs::Result<()> {
+                let id = id.0 as u64;
+                state.borrow_mut().timers.retain(|t| t.id != id);
+                if let Ok(map) = registry_map(&ctx, "timers") {
+                    crate::bindings::map_delete(&ctx, &map, id);
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| format!("worker {global_name}: {e}"))?;
+        globals
+            .set(global_name, clear)
             .map_err(|e| format!("worker {global_name}: {e}"))?;
-            globals
-                .set(global_name, clear)
-                .map_err(|e| format!("worker {global_name}: {e}"))?;
-        }
+    }
 
-        // importScripts(...urls) — classic workers only.
-        {
-            let backend = backend.clone();
-            let script_url = script_url.clone();
-            let creator_origin = creator_origin.clone();
-            let terminate = Arc::clone(&terminate);
-            let import_scripts = Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      urls: rquickjs::function::Rest<Value<'js>>|
-                      -> rquickjs::Result<()> {
-                    if module {
-                        return Err(throw_type_error(
-                            &ctx,
-                            "importScripts is not available in module workers",
-                        ));
-                    }
-                    let Some(backend) = &backend else {
-                        return Err(throw_type_error(
-                            &ctx,
-                            "importScripts: no fetch backend attached",
-                        ));
-                    };
-                    for (i, url_value) in urls.0.into_iter().enumerate() {
-                        let text = to_dom_string(&ctx, &url_value)?;
-                        let resolved = url::Url::parse(&script_url)
-                            .ok()
-                            .and_then(|base| base.join(&text).ok())
-                            .ok_or_else(|| {
-                                throw_dom(
-                                    &ctx,
-                                    "SyntaxError",
-                                    "importScripts: the URL could not be parsed",
-                                )
-                            })?;
-                        if !Origin::from_url(resolved.as_str())
-                            .is_same_origin(&Origin::from_url(&creator_origin))
-                        {
-                            return Err(throw_dom(
-                                &ctx,
-                                "SecurityError",
-                                "importScripts: script is not same-origin with the worker",
-                            ));
-                        }
-                        let (status, _, _, body) = fetch_blocking(
-                            backend,
-                            worker_id,
-                            0xf000 + i as u64,
-                            resolved.as_str(),
-                            RequestMode::SameOrigin,
-                            &terminate,
-                        )
-                        .map_err(|e| {
+    // importScripts(...urls) — classic workers only.
+    {
+        let backend = backend.clone();
+        let script_url = script_url.clone();
+        let creator_origin = creator_origin.clone();
+        let terminate = Arc::clone(&terminate);
+        let import_scripts = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  urls: rquickjs::function::Rest<Value<'js>>|
+                  -> rquickjs::Result<()> {
+                if module {
+                    return Err(throw_type_error(
+                        &ctx,
+                        "importScripts is not available in module workers",
+                    ));
+                }
+                let Some(backend) = &backend else {
+                    return Err(throw_type_error(
+                        &ctx,
+                        "importScripts: no fetch backend attached",
+                    ));
+                };
+                for (i, url_value) in urls.0.into_iter().enumerate() {
+                    let text = to_dom_string(&ctx, &url_value)?;
+                    let resolved = url::Url::parse(&script_url)
+                        .ok()
+                        .and_then(|base| base.join(&text).ok())
+                        .ok_or_else(|| {
                             throw_dom(
                                 &ctx,
-                                "NetworkError",
-                                &format!("importScripts: failed to load: {e}"),
+                                "SyntaxError",
+                                "importScripts: the URL could not be parsed",
                             )
                         })?;
-                        if !(200..300).contains(&status) {
-                            return Err(throw_dom(
-                                &ctx,
-                                "NetworkError",
-                                &format!("importScripts: failed to load: HTTP {status}"),
-                            ));
-                        }
-                        let source = String::from_utf8_lossy(&body).into_owned();
-                        let mut opts = rquickjs::context::EvalOptions::default();
-                        opts.strict = false;
-                        ctx.eval_with_options::<Value, _>(source.as_str(), opts)
-                            .map_err(|e| {
-                                let _ = e;
-                                ctx.catch()
-                            })
-                            .map(|_| ())
-                            .map_err(|caught| ctx.throw(caught))?;
-                    }
-                    Ok(())
-                },
-            )
-            .map_err(|e| format!("worker importScripts: {e}"))?;
-            globals
-                .set("importScripts", import_scripts)
-                .map_err(|e| format!("worker importScripts: {e}"))?;
-        }
-
-        // fetch(url, init?) — minimal Response (status/ok/
-        // headers.get/text/json/arrayBuffer), through the same
-        // backend (and its CORS gate) as page fetch.
-        {
-            let backend = backend.clone();
-            let script_url = script_url.clone();
-            let state = Rc::clone(&loop_state);
-            let fetch_tx = fetch_tx.clone();
-            let fetch_fn = Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      input: Value<'js>,
-                      init: Opt<Value<'js>>|
-                      -> rquickjs::Result<Value<'js>> {
-                    let (promise, resolve, reject) = ctx.promise()?;
-                    let reject_with = |ctx: &Ctx<'js>, msg: &str| -> rquickjs::Result<Value<'js>> {
-                        let err: Value = ctx.eval(format!("new TypeError({msg:?})"))?;
-                        let _: Value = reject.call((err,))?;
-                        Ok(promise.clone().into_value())
-                    };
-                    let Some(backend) = &backend else {
-                        return reject_with(&ctx, "fetch: no fetch backend attached");
-                    };
-                    let url_text = to_dom_string(&ctx, &input)?;
-                    let resolved = match url::Url::parse(&script_url)
-                        .ok()
-                        .and_then(|base| base.join(&url_text).ok())
+                    if !Origin::from_url(resolved.as_str())
+                        .is_same_origin(&Origin::from_url(&creator_origin))
                     {
-                        Some(u) => u.to_string(),
-                        None => return reject_with(&ctx, "fetch: invalid URL"),
-                    };
-                    let mut method = "GET".to_string();
-                    let mut headers: Vec<(String, String)> = Vec::new();
-                    let mut body: Option<Vec<u8>> = None;
-                    if let Some(init_obj) = init.0.as_ref().and_then(|v| v.as_object()) {
-                        if let Ok(m) = init_obj.get::<_, String>("method") {
-                            method = m.to_ascii_uppercase();
-                        }
-                        if let Ok(h) = init_obj.get::<_, Value>("headers")
-                            && let Some(hobj) = h.as_object()
-                            && let Ok(keys_fn) = ctx.eval::<Function, _>("Object.keys")
-                            && let Ok(keys_val) = keys_fn.call::<_, Value>((h.clone(),))
-                            && let Some(keys) =
-                                keys_val.as_object().and_then(|o| o.clone().into_array())
-                        {
-                                for i in 0..keys.len() {
-                                    if let Ok(key) = keys.get::<String>(i)
-                                        && let Ok(val) = hobj.get::<_, String>(key.as_str())
-                                    {
-                                        headers.push((key, val));
-                                    }
-                                }
-                        }
-                        if let Ok(b) = init_obj.get::<_, Value>("body")
-                            && !b.is_undefined()
-                            && !b.is_null()
-                        {
-                            if let Some(s) = b.as_string() {
-                                body = Some(s.to_string().unwrap_or_default().into_bytes());
-                            } else if let Ok(cloned) = clone_from_js(&ctx, &b) {
-                                body = match cloned {
-                                    CloneValue::ArrayBuffer(bytes)
-                                    | CloneValue::TypedArray { bytes, .. }
-                                    | CloneValue::DataView(bytes) => Some(bytes),
-                                    _ => None,
-                                };
+                        return Err(throw_dom(
+                            &ctx,
+                            "SecurityError",
+                            "importScripts: script is not same-origin with the worker",
+                        ));
+                    }
+                    let (status, _, _, body) = fetch_blocking(
+                        backend,
+                        worker_id,
+                        0xf000 + i as u64,
+                        resolved.as_str(),
+                        RequestMode::SameOrigin,
+                        &terminate,
+                    )
+                    .map_err(|e| {
+                        throw_dom(
+                            &ctx,
+                            "NetworkError",
+                            &format!("importScripts: failed to load: {e}"),
+                        )
+                    })?;
+                    if !(200..300).contains(&status) {
+                        return Err(throw_dom(
+                            &ctx,
+                            "NetworkError",
+                            &format!("importScripts: failed to load: HTTP {status}"),
+                        ));
+                    }
+                    let source = String::from_utf8_lossy(&body).into_owned();
+                    let mut opts = rquickjs::context::EvalOptions::default();
+                    opts.strict = false;
+                    ctx.eval_with_options::<Value, _>(source.as_str(), opts)
+                        .map_err(|e| {
+                            let _ = e;
+                            ctx.catch()
+                        })
+                        .map(|_| ())
+                        .map_err(|caught| ctx.throw(caught))?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| format!("worker importScripts: {e}"))?;
+        globals
+            .set("importScripts", import_scripts)
+            .map_err(|e| format!("worker importScripts: {e}"))?;
+    }
+
+    // fetch(url, init?) — minimal Response (status/ok/
+    // headers.get/text/json/arrayBuffer), through the same
+    // backend (and its CORS gate) as page fetch.
+    {
+        let backend = backend.clone();
+        let script_url = script_url.clone();
+        let state = Rc::clone(&loop_state);
+        let fetch_tx = fetch_tx.clone();
+        let fetch_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  input: Value<'js>,
+                  init: Opt<Value<'js>>|
+                  -> rquickjs::Result<Value<'js>> {
+                let (promise, resolve, reject) = ctx.promise()?;
+                let reject_with = |ctx: &Ctx<'js>, msg: &str| -> rquickjs::Result<Value<'js>> {
+                    let err: Value = ctx.eval(format!("new TypeError({msg:?})"))?;
+                    let _: Value = reject.call((err,))?;
+                    Ok(promise.clone().into_value())
+                };
+                let Some(backend) = &backend else {
+                    return reject_with(&ctx, "fetch: no fetch backend attached");
+                };
+                let url_text = to_dom_string(&ctx, &input)?;
+                let resolved = match url::Url::parse(&script_url)
+                    .ok()
+                    .and_then(|base| base.join(&url_text).ok())
+                {
+                    Some(u) => u.to_string(),
+                    None => return reject_with(&ctx, "fetch: invalid URL"),
+                };
+                let mut method = "GET".to_string();
+                let mut headers: Vec<(String, String)> = Vec::new();
+                let mut body: Option<Vec<u8>> = None;
+                if let Some(init_obj) = init.0.as_ref().and_then(|v| v.as_object()) {
+                    if let Ok(m) = init_obj.get::<_, String>("method") {
+                        method = m.to_ascii_uppercase();
+                    }
+                    if let Ok(h) = init_obj.get::<_, Value>("headers")
+                        && let Some(hobj) = h.as_object()
+                        && let Ok(keys_fn) = ctx.eval::<Function, _>("Object.keys")
+                        && let Ok(keys_val) = keys_fn.call::<_, Value>((h.clone(),))
+                        && let Some(keys) =
+                            keys_val.as_object().and_then(|o| o.clone().into_array())
+                    {
+                        for i in 0..keys.len() {
+                            if let Ok(key) = keys.get::<String>(i)
+                                && let Ok(val) = hobj.get::<_, String>(key.as_str())
+                            {
+                                headers.push((key, val));
                             }
                         }
                     }
-                    let seq = {
-                        let mut s = state.borrow_mut();
-                        let seq = s.next_fetch_seq;
-                        s.next_fetch_seq += 1;
-                        s.pending_fetches.insert(seq);
-                        seq
-                    };
-                    let entry = Object::new(ctx.clone())?;
-                    entry.set("resolve", resolve)?;
-                    entry.set("reject", reject)?;
-                    let map = registry_map(&ctx, "workerFetches")?;
-                    map_set(&ctx, &map, seq, Value::from(entry))?;
-                    let id = 0x8000_0000_0000_0000u64 | (worker_id << 32) | seq;
-                    backend.start_fetch(
-                        FetchRequest {
-                            id,
-                            url: resolved,
-                            method,
-                            headers,
-                            body,
-                            mode: RequestMode::Cors,
-                            credentials: CredentialsMode::SameOrigin,
-                        },
-                        fetch_tx.clone(),
-                    );
-                    Ok(promise.into_value())
-                },
-            )
+                    if let Ok(b) = init_obj.get::<_, Value>("body")
+                        && !b.is_undefined()
+                        && !b.is_null()
+                    {
+                        if let Some(s) = b.as_string() {
+                            body = Some(s.to_string().unwrap_or_default().into_bytes());
+                        } else if let Ok(cloned) = clone_from_js(&ctx, &b) {
+                            body = match cloned {
+                                CloneValue::ArrayBuffer(bytes)
+                                | CloneValue::TypedArray { bytes, .. }
+                                | CloneValue::DataView(bytes) => Some(bytes),
+                                _ => None,
+                            };
+                        }
+                    }
+                }
+                let seq = {
+                    let mut s = state.borrow_mut();
+                    let seq = s.next_fetch_seq;
+                    s.next_fetch_seq += 1;
+                    s.pending_fetches.insert(seq);
+                    seq
+                };
+                let entry = Object::new(ctx.clone())?;
+                entry.set("resolve", resolve)?;
+                entry.set("reject", reject)?;
+                let map = registry_map(&ctx, "workerFetches")?;
+                map_set(&ctx, &map, seq, Value::from(entry))?;
+                let id = 0x8000_0000_0000_0000u64 | (worker_id << 32) | seq;
+                backend.start_fetch(
+                    FetchRequest {
+                        id,
+                        url: resolved,
+                        method,
+                        headers,
+                        body,
+                        mode: RequestMode::Cors,
+                        credentials: CredentialsMode::SameOrigin,
+                    },
+                    fetch_tx.clone(),
+                );
+                Ok(promise.into_value())
+            },
+        )
+        .map_err(|e| format!("worker fetch: {e}"))?;
+        globals
+            .set("fetch", fetch_fn)
             .map_err(|e| format!("worker fetch: {e}"))?;
-            globals
-                .set("fetch", fetch_fn)
-                .map_err(|e| format!("worker fetch: {e}"))?;
-        }
-        Ok(())
+    }
+    Ok(())
 }

@@ -155,14 +155,43 @@ fn digest_bytes(hash: &str, data: &[u8]) -> Vec<u8> {
     }
 }
 
+/// OS randomness via `getrandom(2)` -- no `/dev/urandom`
+/// open, so sandboxed realms (renderer chroot has no
+/// `/dev`; tok worker children likewise) keep working
+/// crypto. Shared by subtle, `getRandomValues`, and the
+/// tok host random op.
+pub(crate) fn os_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let ret = unsafe {
+            libc::getrandom(
+                buf[filled..].as_mut_ptr() as *mut libc::c_void,
+                buf.len() - filled,
+                0,
+            )
+        };
+        if ret < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if ret == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "getrandom returned 0",
+            ));
+        }
+        filled += ret as usize;
+    }
+    Ok(())
+}
+
 /// OS randomness, same source as `getRandomValues`.
 fn random_bytes(n: usize) -> CryptoResult<Vec<u8>> {
-    use std::io::Read as _;
     let mut buf = vec![0u8; n];
-    let mut file = std::fs::File::open("/dev/urandom")
-        .map_err(|e| op_err(format!("crypto: OS RNG unavailable: {e}")))?;
-    file.read_exact(&mut buf)
-        .map_err(|e| op_err(format!("crypto: OS RNG read failed: {e}")))?;
+    os_random_bytes(&mut buf).map_err(|e| op_err(format!("crypto: OS RNG unavailable: {e}")))?;
     Ok(buf)
 }
 
@@ -292,11 +321,7 @@ enum Outcome {
 }
 
 /// Insert a key and describe it for the shim.
-fn store_key(
-    store: &KeyStore,
-    next_id: &Cell<u64>,
-    key: StoredKey,
-) -> Outcome {
+fn store_key(store: &KeyStore, next_id: &Cell<u64>, key: StoredKey) -> Outcome {
     let id = next_id.get();
     next_id.set(id + 1);
     let meta = json!({
@@ -340,11 +365,7 @@ fn op_digest(req: &Req, data: &[u8]) -> CryptoResult<Outcome> {
     Ok(Outcome::Bytes(digest_bytes(hash, data)))
 }
 
-fn op_generate_key(
-    store: &KeyStore,
-    next_id: &Cell<u64>,
-    req: &Req,
-) -> CryptoResult<Outcome> {
+fn op_generate_key(store: &KeyStore, next_id: &Cell<u64>, req: &Req) -> CryptoResult<Outcome> {
     let alg = req.str_field("alg").unwrap_or("");
     let usages = req.usages();
     validate_usages(alg, &usages)?;
@@ -357,7 +378,11 @@ fn op_generate_key(
                 as usize;
             check_aes_length(bits)?;
             StoredKey {
-                alg: if alg == "AES-GCM" { "AES-GCM" } else { "AES-CBC" },
+                alg: if alg == "AES-GCM" {
+                    "AES-GCM"
+                } else {
+                    "AES-CBC"
+                },
                 hash: None,
                 material: random_bytes(bits / 8)?,
                 extractable,
@@ -366,9 +391,9 @@ fn op_generate_key(
         }
         "HMAC" => {
             let hash_name = req.str_field("hash").unwrap_or("");
-            let hash = canonical_hash(hash_name).filter(|h| *h != "SHA-1").ok_or_else(|| {
-                not_supported(format!("unsupported HMAC hash: {hash_name}"))
-            })?;
+            let hash = canonical_hash(hash_name)
+                .filter(|h| *h != "SHA-1")
+                .ok_or_else(|| not_supported(format!("unsupported HMAC hash: {hash_name}")))?;
             let bits = req
                 .u64_field("length")
                 .map(|n| n as usize)
@@ -410,7 +435,11 @@ fn key_from_material(
             check_aes_length(material.len() * 8)
                 .map_err(|_| data_err("AES key data must be 16, 24 or 32 bytes"))?;
             Ok(StoredKey {
-                alg: if alg == "AES-GCM" { "AES-GCM" } else { "AES-CBC" },
+                alg: if alg == "AES-GCM" {
+                    "AES-GCM"
+                } else {
+                    "AES-CBC"
+                },
                 hash: None,
                 material,
                 extractable,
@@ -419,9 +448,9 @@ fn key_from_material(
         }
         "HMAC" => {
             let hash_name = hash.unwrap_or("");
-            let hash = canonical_hash(hash_name).filter(|h| *h != "SHA-1").ok_or_else(|| {
-                not_supported(format!("unsupported HMAC hash: {hash_name}"))
-            })?;
+            let hash = canonical_hash(hash_name)
+                .filter(|h| *h != "SHA-1")
+                .ok_or_else(|| not_supported(format!("unsupported HMAC hash: {hash_name}")))?;
             if material.is_empty() {
                 return Err(data_err("HMAC key data must not be empty"));
             }
@@ -643,8 +672,9 @@ fn cbc_crypt(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> CryptoResult<
     }
     macro_rules! run {
         ($aes:ty, $size:literal) => {{
-            let key_arr: &[u8; $size] =
-                key.try_into().map_err(|_| op_err("invalid AES key length"))?;
+            let key_arr: &[u8; $size] = key
+                .try_into()
+                .map_err(|_| op_err("invalid AES key length"))?;
             let iv_arr: &[u8; 16] = iv.try_into().expect("iv length checked");
             if encrypt {
                 let mut buf = vec![0u8; data.len() + 16];
@@ -710,8 +740,8 @@ fn op_crypt(
 fn hmac_sign(hash: &str, key: &[u8], data: &[u8]) -> CryptoResult<Vec<u8>> {
     macro_rules! run {
         ($digest:ty) => {{
-            let mut mac = Hmac::<$digest>::new_from_slice(key)
-                .map_err(|_| op_err("invalid HMAC key"))?;
+            let mut mac =
+                Hmac::<$digest>::new_from_slice(key).map_err(|_| op_err("invalid HMAC key"))?;
             mac.update(data);
             Ok(mac.finalize().into_bytes().to_vec())
         }};
@@ -730,8 +760,8 @@ fn hmac_verify(hash: &str, key: &[u8], signature: &[u8], data: &[u8]) -> CryptoR
     }
     macro_rules! run {
         ($digest:ty) => {{
-            let mut mac = Hmac::<$digest>::new_from_slice(key)
-                .map_err(|_| op_err("invalid HMAC key"))?;
+            let mut mac =
+                Hmac::<$digest>::new_from_slice(key).map_err(|_| op_err("invalid HMAC key"))?;
             mac.update(data);
             Ok(mac.verify_slice(signature).is_ok())
         }};
@@ -782,11 +812,7 @@ fn op_sign_verify(
 /// HKDF/PBKDF2 derivation shared by deriveBits/deriveKey.
 /// `salt`/`info` arrive as byte arrays in the JSON (small);
 /// the base key material never leaves the store.
-fn derive_bytes(
-    store: &KeyStore,
-    req: &Req,
-    length_bits: usize,
-) -> CryptoResult<Vec<u8>> {
+fn derive_bytes(store: &KeyStore, req: &Req, length_bits: usize) -> CryptoResult<Vec<u8>> {
     let alg = req.str_field("alg").unwrap_or("");
     let usage = req.str_field("requiredUsage").unwrap_or("deriveBits");
     let borrowed = store.borrow();
@@ -864,11 +890,7 @@ fn op_derive_bits(store: &KeyStore, req: &Req) -> CryptoResult<Outcome> {
     Ok(Outcome::Bytes(derive_bytes(store, req, bits)?))
 }
 
-fn op_derive_key(
-    store: &KeyStore,
-    next_id: &Cell<u64>,
-    req: &Req,
-) -> CryptoResult<Outcome> {
+fn op_derive_key(store: &KeyStore, next_id: &Cell<u64>, req: &Req) -> CryptoResult<Outcome> {
     let target_alg = req.str_field("targetAlg").unwrap_or("");
     let target_hash = req.str_field("targetHash");
     let bits = match target_alg {
@@ -882,9 +904,9 @@ fn op_derive_key(
         }
         "HMAC" => {
             let hash_name = target_hash.unwrap_or("");
-            let hash = canonical_hash(hash_name).filter(|h| *h != "SHA-1").ok_or_else(|| {
-                not_supported(format!("unsupported HMAC hash: {hash_name}"))
-            })?;
+            let hash = canonical_hash(hash_name)
+                .filter(|h| *h != "SHA-1")
+                .ok_or_else(|| not_supported(format!("unsupported HMAC hash: {hash_name}")))?;
             req.u64_field("targetLength")
                 .map(|n| n as usize)
                 .unwrap_or_else(|| hash_block_bits(hash))
@@ -931,10 +953,11 @@ fn dispatch(
         "verify" => op_sign_verify(store, &req, data2, data, false),
         "deriveBits" => op_derive_bits(store, &req),
         "deriveKey" => op_derive_key(store, next_id, &req),
-        other => Err(not_supported(format!("unsupported subtle operation: {other}"))),
+        other => Err(not_supported(format!(
+            "unsupported subtle operation: {other}"
+        ))),
     }
 }
-
 
 /// The key store as one value, for the tok-js host op
 /// (stage M): the same `dispatch` the QuickJS `subtleCall`
@@ -957,12 +980,7 @@ impl SubtleStore {
     /// One request: `{ok:true, bytesB64|json|bool}` or
     /// `{ok:false, name, message}` (the subtleCall outcome
     /// shapes).
-    pub(crate) fn call_json(
-        &self,
-        req_json: &str,
-        data: &[u8],
-        data2: &[u8],
-    ) -> String {
+    pub(crate) fn call_json(&self, req_json: &str, data: &[u8], data2: &[u8]) -> String {
         use base64::Engine as _;
         let answer = match dispatch(&self.store, &self.next_id, req_json, data, data2) {
             Ok(Outcome::Bytes(bytes)) => serde_json::json!({
