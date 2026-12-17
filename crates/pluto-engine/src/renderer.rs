@@ -296,8 +296,12 @@ async fn run_renderer_bridge(
     // Consume the immediate first tick: the first real check is
     // one second in.
     watchdog_tick.tick().await;
-    let mut renderer = match crate::renderer_process::RendererProcess::spawn_with_options(
-        exe, child_env, tab_id, scripting,
+    let mut renderer = match crate::renderer_process::RendererProcess::spawn_with_engine(
+        exe,
+        child_env,
+        tab_id,
+        scripting,
+        js_engine == TabEngineKind::TokJs,
     )
     .await
     {
@@ -379,8 +383,12 @@ async fn run_renderer_bridge(
                             "[pluto] renderer IPC send failed on navigation; respawning renderer"
                         );
                         renderer.take();
-                        match crate::renderer_process::RendererProcess::spawn_with_options(
-                            exe, child_env, tab_id, scripting,
+                        match crate::renderer_process::RendererProcess::spawn_with_engine(
+                            exe,
+                            child_env,
+                            tab_id,
+                            scripting,
+                            js_engine == TabEngineKind::TokJs,
                         )
                         .await
                         {
@@ -424,8 +432,12 @@ async fn run_renderer_bridge(
                 } else if matches!(cmd, BrowserToRenderer::CommitNavigation { .. }) {
                     // No renderer alive: a navigation revives it —
                     // a fresh child for a fresh page.
-                    match crate::renderer_process::RendererProcess::spawn_with_options(
-                        exe, child_env, tab_id, scripting,
+                    match crate::renderer_process::RendererProcess::spawn_with_engine(
+                        exe,
+                        child_env,
+                        tab_id,
+                        scripting,
+                        js_engine == TabEngineKind::TokJs,
                     )
                     .await
                     {
@@ -3371,6 +3383,18 @@ impl TabState {
                 manager
                     .set_fetch_backend(std::sync::Arc::clone(&bypass)
                         as std::sync::Arc<dyn pluto_js::FetchBackend>);
+                // tok-js tabs run service workers as child
+                // processes (spawned via the per-tab helper
+                // in production, directly headless); QuickJS
+                // tabs keep the worker thread. Keyed on the
+                // engine actually created, so a tok-js
+                // fallback realm keeps QuickJS SWs.
+                #[cfg(feature = "tok-js")]
+                manager.set_worker_engine(if actual == TabEngineKind::TokJs {
+                    pluto_js::bindings::service_worker::SwWorkerEngine::Tok
+                } else {
+                    pluto_js::bindings::service_worker::SwWorkerEngine::Quick
+                });
             }
             // Record 169: IndexedDB profile backend, shared
             // by page/worker/service-worker realms through
