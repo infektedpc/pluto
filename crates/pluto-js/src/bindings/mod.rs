@@ -116,7 +116,9 @@ use crate::host::{DomHost, DomKey};
 use crate::observers::{IntersectionObserverRegistry, ResizeObserverRegistry};
 use crate::realm::TabRealm;
 
-pub use fetch::{FetchBackend, FetchCompletion, FetchError, FetchRequest, FetchResponse, ResponseType};
+pub use fetch::{
+    FetchBackend, FetchCompletion, FetchError, FetchRequest, FetchResponse, ResponseType,
+};
 
 /// `Symbol.for("pluto.registry")` — the registry key. Reconstructed
 /// on every entry (a global symbol), so Rust never has to store it.
@@ -734,10 +736,7 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     reg.set("wrappers", wrappers)?;
     // Non-enumerable, non-writable, non-configurable: the Maps are
     // reachable only through the symbol, never by name.
-    globals.prop(
-        atom,
-        rquickjs::object::Property::from(reg.clone()),
-    )?;
+    globals.prop(atom, rquickjs::object::Property::from(reg.clone()))?;
     Ok(reg)
 }
 
@@ -748,11 +747,7 @@ pub fn registry_map<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Object<
 }
 
 /// Get a value out of a registry `Map` by numeric id.
-pub fn map_get<'js>(
-    _ctx: &Ctx<'js>,
-    map: &Object<'js>,
-    id: u64,
-) -> rquickjs::Result<Value<'js>> {
+pub fn map_get<'js>(_ctx: &Ctx<'js>, map: &Object<'js>, id: u64) -> rquickjs::Result<Value<'js>> {
     let get: Function = map.get("get")?;
     get.call((This(map.clone()), id as f64))
 }
@@ -982,20 +977,18 @@ pub fn throw_dom(ctx: &Ctx<'_>, name: &str, msg: &str) -> rquickjs::Error {
 pub fn throw_host_error(ctx: &Ctx<'_>, err: crate::host::DomHostError) -> rquickjs::Error {
     use crate::host::DomHostError;
     match err {
-        DomHostError::StaleKey => {
-            throw_type_error(ctx, "the node is no longer in the document")
-        }
+        DomHostError::StaleKey => throw_type_error(ctx, "the node is no longer in the document"),
         DomHostError::Hierarchy => throw_dom(
             ctx,
             "HierarchyRequestError",
             "the node cannot be inserted at the specified point in the hierarchy",
         ),
-        DomHostError::NotFound => {
-            throw_dom(ctx, "NotFoundError", "the node was not found")
-        }
-        DomHostError::InvalidState => {
-            throw_dom(ctx, "InvalidStateError", "the document is in an invalid state")
-        }
+        DomHostError::NotFound => throw_dom(ctx, "NotFoundError", "the node was not found"),
+        DomHostError::InvalidState => throw_dom(
+            ctx,
+            "InvalidStateError",
+            "the document is in an invalid state",
+        ),
         DomHostError::NotSupported => {
             throw_dom(ctx, "NotSupportedError", "the operation is not supported")
         }
@@ -1064,7 +1057,11 @@ pub fn install_bindings(
     let bindings = Rc::clone(bindings);
     let state = Rc::clone(state);
     realm
-        .with_ctx(|ctx| install_bindings_in(ctx, &state, &bindings, fetch_tx, stream_tx, ws_tx, worker_tx, sw_tx))
+        .with_ctx(|ctx| {
+            install_bindings_in(
+                ctx, &state, &bindings, fetch_tx, stream_tx, ws_tx, worker_tx, sw_tx,
+            )
+        })
         .map_err(JsError::Internal)
 }
 
@@ -1084,12 +1081,12 @@ fn install_bindings_in<'js>(
     events::install_events(&ctx, bindings).map_err(|e| format!("install events: {e}"))?;
     blob::install_blob(&ctx, bindings).map_err(|e| format!("install Blob: {e}"))?;
     dom::install_prototypes(&ctx, bindings).map_err(|e| format!("install prototypes: {e}"))?;
-    dom::install_dom_constructors(&ctx, bindings).map_err(|e| format!("install DOM constructors: {e}"))?;
+    dom::install_dom_constructors(&ctx, bindings)
+        .map_err(|e| format!("install DOM constructors: {e}"))?;
     dom::install_window(&ctx, bindings).map_err(|e| format!("install window: {e}"))?;
     custom_elements::install_custom_elements(&ctx, bindings)
         .map_err(|e| format!("install customElements: {e}"))?;
-    fonts::install_fonts(&ctx, bindings)
-        .map_err(|e| format!("install document.fonts: {e}"))?;
+    fonts::install_fonts(&ctx, bindings).map_err(|e| format!("install document.fonts: {e}"))?;
     dom::install_console(&ctx, bindings).map_err(|e| format!("install console: {e}"))?;
     dom::install_url(&ctx, bindings).map_err(|e| format!("install URL: {e}"))?;
     dom::install_clone_helpers(&ctx, bindings)
@@ -1108,13 +1105,14 @@ fn install_bindings_in<'js>(
         .map_err(|e| format!("install websocket: {e}"))?;
     eventsource::install_event_source(&ctx, bindings, stream_tx.clone())
         .map_err(|e| format!("install eventsource: {e}"))?;
-    xhr::install_xhr(&ctx, state, bindings, stream_tx)
-        .map_err(|e| format!("install xhr: {e}"))?;
+    xhr::install_xhr(&ctx, state, bindings, stream_tx).map_err(|e| format!("install xhr: {e}"))?;
     forms::install_form_data(&ctx, bindings).map_err(|e| format!("install FormData: {e}"))?;
     storage::install_storage(&ctx, bindings).map_err(|e| format!("install storage: {e}"))?;
-    permissions::install_permissions(&ctx, bindings).map_err(|e| format!("install permissions: {e}"))?;
+    permissions::install_permissions(&ctx, bindings)
+        .map_err(|e| format!("install permissions: {e}"))?;
     observers::install_observers(&ctx, bindings).map_err(|e| format!("install observers: {e}"))?;
-    performance::install_performance(&ctx).map_err(|e| format!("install performance timeline: {e}"))?;
+    performance::install_performance(&ctx)
+        .map_err(|e| format!("install performance timeline: {e}"))?;
     worker::install_worker(&ctx, bindings, worker_tx)
         .map_err(|e| format!("install Worker: {e}"))?;
     service_worker::install_service_worker(&ctx, bindings, sw_tx)
@@ -1138,10 +1136,7 @@ fn install_bindings_in<'js>(
 /// `entries` throws `TypeError: not a function` on the first step.
 /// This wrapper closes over the entries array and hands out one
 /// `{ value, done }` pair per step.
-pub fn install_entries_iterator<'js>(
-    ctx: &Ctx<'js>,
-    proto: &Object<'js>,
-) -> rquickjs::Result<()> {
+pub fn install_entries_iterator<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> rquickjs::Result<()> {
     // Pure-JS install (no Rust closure capturing a JS value):
     // a Rust `Function::new` closure holding a `Function<'js>` is a
     // GC-invisible root — the captured object survives to

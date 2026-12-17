@@ -91,7 +91,7 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use pluto_ipc::transport::{recv_renderer_message, SocketTransport, Transport};
+use pluto_ipc::transport::{SocketTransport, Transport, recv_renderer_message};
 use pluto_ipc::{BrowserToRenderer, RendererToBrowser};
 
 /// The child-mode flag: `pluto-browser --renderer <fd>`, where
@@ -157,6 +157,25 @@ pub const NO_SANDBOX_ARG: &str = "--no-sandbox";
 /// the view's config, never by a page.
 pub const NO_JS_ARG: &str = "--no-js";
 
+/// tok-js worker realms: `--tok-worker-helper-fd <fd>` hands
+/// the renderer child the socketpair end of its per-tab
+/// worker-spawn helper (the same binary re-executed with
+/// `--tok-worker-helper <fd>` by the shell side). The
+/// sandboxed renderer cannot exec/fork (seccomp
+/// KILL_PROCESS), so dedicated-worker / service-worker
+/// child processes are spawned by the helper on request
+/// over this socket; the fd is a socket, so the sandbox
+/// FD-close layer keeps it. Absent for QuickJS tabs (no
+/// helper is spawned) and when the helper spawn failed —
+/// the renderer then installs the unavailable spawner and
+/// worker creation falls back (closure deopt / QuickJS SW
+/// thread), logged, never a dead page.
+pub const TOK_WORKER_HELPER_FD_ARG: &str = "--tok-worker-helper-fd";
+/// The helper child-mode flag: `<exe> --tok-worker-helper
+/// <fd>`, dispatched by
+/// `pluto_embed::run_tok_worker_child_if_requested`.
+pub const TOK_WORKER_HELPER_ARG: &str = "--tok-worker-helper";
+
 /// Dev-only diagnostic (child only, never set in production):
 /// install the seccomp filter with `SECCOMP_RET_TRAP` instead of
 /// `KILL_PROCESS`, plus a `SIGSYS` handler that prints the blocked
@@ -189,14 +208,34 @@ pub fn parse_renderer_args() -> Option<(RawFd, u64, bool)> {
     parse_renderer_args_from(std::env::args().skip(1))
 }
 
+/// The full `--renderer` child arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RendererArgs {
+    pub fd: RawFd,
+    pub tab_id: u64,
+    pub scripting: bool,
+    /// Inherited tok-js worker-spawn helper socket fd, when
+    /// the shell spawned a helper for this tab (tok-js
+    /// tabs only; see [`TOK_WORKER_HELPER_FD_ARG`]).
+    pub tok_worker_helper_fd: Option<RawFd>,
+}
+
+/// [`parse_renderer_args`] with the helper fd.
+pub fn parse_renderer_args_full() -> Option<RendererArgs> {
+    parse_renderer_args_full_from(std::env::args().skip(1))
+}
+
 /// Pure half of [`parse_renderer_args`], for tests.
-fn parse_renderer_args_from(
-    args: impl IntoIterator<Item = String>,
-) -> Option<(RawFd, u64, bool)> {
+fn parse_renderer_args_from(args: impl IntoIterator<Item = String>) -> Option<(RawFd, u64, bool)> {
+    parse_renderer_args_full_from(args).map(|args| (args.fd, args.tab_id, args.scripting))
+}
+
+fn parse_renderer_args_full_from(args: impl IntoIterator<Item = String>) -> Option<RendererArgs> {
     let mut args = args.into_iter();
     let mut fd: Option<RawFd> = None;
     let mut tab_id: u64 = 0;
     let mut scripting = true;
+    let mut tok_worker_helper_fd: Option<RawFd> = None;
     while let Some(arg) = args.next() {
         if arg == RENDERER_ARG {
             fd = args.next().and_then(|fd| fd.parse().ok());
@@ -204,17 +243,23 @@ fn parse_renderer_args_from(
             tab_id = args.next().and_then(|id| id.parse().ok()).unwrap_or(0);
         } else if arg == NO_JS_ARG {
             scripting = false;
+        } else if arg == TOK_WORKER_HELPER_FD_ARG {
+            tok_worker_helper_fd = args.next().and_then(|fd| fd.parse().ok());
         }
     }
-    fd.map(|fd| (fd, tab_id, scripting))
+    fd.map(|fd| RendererArgs {
+        fd,
+        tab_id,
+        scripting,
+        tok_worker_helper_fd,
+    })
 }
 
 /// Whether the sandbox escape hatch is set: `PLUTO_NO_SANDBOX`
 /// to anything but `"0"`, or a `--no-sandbox` argument. UNSAFE —
 /// the renderer then runs unconfined; for debugging only.
 pub fn sandbox_disabled() -> bool {
-    env_flag_on(NO_SANDBOX_ENV)
-        || args_disable_sandbox(std::env::args().map(|arg| arg.to_string()))
+    env_flag_on(NO_SANDBOX_ENV) || args_disable_sandbox(std::env::args().map(|arg| arg.to_string()))
 }
 
 /// Pure half of [`sandbox_disabled`], for tests: does this argv
@@ -528,9 +573,9 @@ fn run_sandbox_self_test(program: &SeccompProgram) -> Vec<(String, bool)> {
                 "self-test: grandchild seccomp install failed: {}",
                 io::Error::from_raw_os_error(errno)
             )),
-            None => sandbox_warn(
-                "self-test: grandchild seccomp install failed (no errno reported)",
-            ),
+            None => {
+                sandbox_warn("self-test: grandchild seccomp install failed (no errno reported)")
+            }
         }
     }
     finalised
@@ -546,7 +591,13 @@ fn run_sandbox_self_test(program: &SeccompProgram) -> Vec<(String, bool)> {
 /// [`parse_install_errno`]).
 /// (probe lines, died-to-seccomp, install errno, seccomp mode,
 /// ptrace errno) — record 179 added the last two diagnostics.
-type SelfTestDrain = (Vec<(String, bool)>, bool, Option<i32>, Option<i32>, Option<i32>);
+type SelfTestDrain = (
+    Vec<(String, bool)>,
+    bool,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+);
 
 fn drain_self_test_pipe(read_fd: RawFd, pid: libc::pid_t) -> SelfTestDrain {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -741,12 +792,7 @@ fn self_test_write_value(fd: RawFd, name: &str, value: i32) {
 /// A file the sandbox must NOT let the child open (the chroot
 /// hides it): pass when `open` fails, fail when it succeeds.
 fn probe_open_must_fail(path: &[u8]) -> bool {
-    let fd = unsafe {
-        libc::open(
-            path.as_ptr() as *const libc::c_char,
-            libc::O_RDONLY,
-        )
-    };
+    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
     if fd < 0 {
         return true;
     }
@@ -779,9 +825,7 @@ fn probe_loopback_down() -> bool {
             std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
         )
     };
-    let errno = std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(0);
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     unsafe {
         libc::close(fd);
     }
@@ -972,9 +1016,7 @@ fn install_namespaces() -> io::Result<()> {
     if any_ok {
         Ok(())
     } else {
-        Err(first_err.unwrap_or_else(|| {
-            io::Error::other("all namespace unshares failed")
-        }))
+        Err(first_err.unwrap_or_else(|| io::Error::other("all namespace unshares failed")))
     }
 }
 
@@ -1086,38 +1128,43 @@ fn install_chroot() -> io::Result<()> {
     bind_mount_ro("/etc/fonts", &format!("{root}/etc/fonts"))?;
     for dir in ["/usr/local/share/fonts", "/usr/share/fontconfig"] {
         if Path::new(dir).is_dir()
-            && let Err(e) = bind_mount_ro(dir, &format!("{root}{dir}")) {
-                sandbox_warn(&format!("optional font bind-mount failed: {dir}: {e}"));
-            }
+            && let Err(e) = bind_mount_ro(dir, &format!("{root}{dir}"))
+        {
+            sandbox_warn(&format!("optional font bind-mount failed: {dir}: {e}"));
+        }
     }
     if let Ok(home) = std::env::var("HOME") {
         for rel in [".fonts", ".local/share/fonts", ".config/fontconfig"] {
             let src = format!("{home}/{rel}");
             if Path::new(&src).is_dir()
-                && let Err(e) = bind_mount_ro(&src, &format!("{root}{src}")) {
-                    sandbox_warn(&format!("optional home font bind-mount failed: {src}: {e}"));
-                }
+                && let Err(e) = bind_mount_ro(&src, &format!("{root}{src}"))
+            {
+                sandbox_warn(&format!("optional home font bind-mount failed: {src}: {e}"));
+            }
         }
     }
     // DNS files (glibc resolver; files, not dirs).
     for file in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
         if Path::new(file).exists()
-            && let Err(e) = bind_mount_file_ro(file, &format!("{root}{file}")) {
-                sandbox_warn(&format!("optional DNS bind-mount failed: {file}: {e}"));
-            }
+            && let Err(e) = bind_mount_file_ro(file, &format!("{root}{file}"))
+        {
+            sandbox_warn(&format!("optional DNS bind-mount failed: {file}: {e}"));
+        }
     }
     // Shared-library dirs + loader cache: glibc dlopens NSS
     // modules lazily on first DNS lookup (see the doc above).
     for dir in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
         if Path::new(dir).is_dir()
-            && let Err(e) = bind_mount_ro(dir, &format!("{root}{dir}")) {
-                sandbox_warn(&format!("optional lib bind-mount failed: {dir}: {e}"));
-            }
+            && let Err(e) = bind_mount_ro(dir, &format!("{root}{dir}"))
+        {
+            sandbox_warn(&format!("optional lib bind-mount failed: {dir}: {e}"));
+        }
     }
     if Path::new("/etc/ld.so.cache").exists()
-        && let Err(e) = bind_mount_file_ro("/etc/ld.so.cache", &format!("{root}/etc/ld.so.cache")) {
-            sandbox_warn(&format!("optional ld.so.cache bind-mount failed: {e}"));
-        }
+        && let Err(e) = bind_mount_file_ro("/etc/ld.so.cache", &format!("{root}/etc/ld.so.cache"))
+    {
+        sandbox_warn(&format!("optional ld.so.cache bind-mount failed: {e}"));
+    }
     // chroot, then move the cwd inside (a cwd outside the new root
     // would be unreachable afterwards).
     let root_c = cstr(&root)?;
@@ -1258,15 +1305,7 @@ fn make_empty_root() -> io::Result<String> {
 /// truth (degraded, not sandboxed).
 fn drop_capabilities() -> io::Result<()> {
     for cap in 0..=40 {
-        let ret = unsafe {
-            libc::prctl(
-                libc::PR_CAPBSET_DROP,
-                cap as libc::c_ulong,
-                0,
-                0,
-                0,
-            )
-        };
+        let ret = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) };
         if ret != 0 {
             let err = io::Error::last_os_error();
             if cap_unknown_on_kernel(err.raw_os_error().unwrap_or(0)) {
@@ -1848,6 +1887,12 @@ pub enum Closed {
 /// `close` is the clean tab-close path.
 pub struct RendererProcess {
     child: Child,
+    /// The per-tab tok-js worker-spawn helper, when one was
+    /// spawned for this renderer (tok-js tabs only). Owned
+    /// here so tab close / crash / drop kills it — its
+    /// worker children die with it (helper EOF + explicit
+    /// kill). `None` for QuickJS tabs.
+    helper: Option<Child>,
     transport: SocketTransport,
     /// Set once a malformed message has been treated as a
     /// compromise (see [`RendererProcess::recv`]). A compromised
@@ -1897,7 +1942,35 @@ impl RendererProcess {
         scripting: bool,
     ) -> io::Result<Self> {
         let extra: &[&str] = if scripting { &[] } else { &[NO_JS_ARG] };
-        Self::spawn_inner(exe, envs, extra, tab_id).await
+        Self::spawn_inner(exe, envs, extra, tab_id, None).await
+    }
+
+    /// [`RendererProcess::spawn_with_options`] with the tab's
+    /// JS engine: a tok-js tab also gets a per-tab
+    /// worker-spawn helper (same binary,
+    /// `--tok-worker-helper <fd>`), because the sandboxed
+    /// renderer cannot spawn its dedicated-worker /
+    /// service-worker child processes itself. The renderer
+    /// inherits the helper socketpair end as
+    /// `--tok-worker-helper-fd <fd>` before the sandbox
+    /// installs. Helper spawn failure is logged and the
+    /// renderer starts without one (worker creation then
+    /// falls back in-renderer). QuickJS tabs spawn no
+    /// helper — the default path is unchanged.
+    pub async fn spawn_with_engine(
+        exe: &Path,
+        envs: &[(&str, &str)],
+        tab_id: u64,
+        scripting: bool,
+        tok_workers: bool,
+    ) -> io::Result<Self> {
+        let extra: &[&str] = if scripting { &[] } else { &[NO_JS_ARG] };
+        let helper = if tok_workers && scripting {
+            spawn_tok_worker_helper(exe, envs)
+        } else {
+            None
+        };
+        Self::spawn_inner(exe, envs, extra, tab_id, helper).await
     }
 
     /// Spawn with the `--no-sandbox` escape hatch: the child
@@ -1905,7 +1978,7 @@ impl RendererProcess {
     /// debugging only — see [`NO_SANDBOX_ARG`]. Never used by
     /// production callers; tests prove the hatch works.
     pub async fn spawn_unsandboxed(exe: &Path, tab_id: u64) -> io::Result<Self> {
-        Self::spawn_inner(exe, &[], &[NO_SANDBOX_ARG], tab_id).await
+        Self::spawn_inner(exe, &[], &[NO_SANDBOX_ARG], tab_id, None).await
     }
 
     /// The shared spawn implementation: `extra_args` are appended
@@ -1915,7 +1988,22 @@ impl RendererProcess {
         envs: &[(&str, &str)],
         extra_args: &[&str],
         tab_id: u64,
+        helper: Option<(Child, StdUnixStream)>,
     ) -> io::Result<Self> {
+        let (mut helper_child, helper_renderer_end) = match helper {
+            Some((child, end)) => (Some(child), Some(end)),
+            None => (None, None),
+        };
+        // Kill + reap the helper on every failure path below.
+        macro_rules! fail {
+            ($err:expr) => {{
+                if let Some(mut helper) = helper_child.take() {
+                    let _ = helper.kill();
+                    let _ = helper.wait();
+                }
+                return Err($err);
+            }};
+        }
         let (parent_end, child_end) = StdUnixStream::pair()?;
         let child_fd = child_end.as_raw_fd();
         // The pair is created CLOEXEC: clear the flag on the child
@@ -1931,6 +2019,11 @@ impl RendererProcess {
         for arg in extra_args {
             command.arg(arg);
         }
+        if let Some(end) = &helper_renderer_end {
+            command
+                .arg(TOK_WORKER_HELPER_FD_ARG)
+                .arg(end.as_raw_fd().to_string());
+        }
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -1940,36 +2033,42 @@ impl RendererProcess {
             Ok(child) => child,
             Err(e) => {
                 drop(child_end);
-                return Err(e);
+                drop(helper_renderer_end);
+                fail!(e);
             }
         };
         drop(child_end);
+        // The renderer holds its own copy of the helper
+        // socket end after fork; the parent's copy closes so
+        // helper EOF tracks renderer death.
+        drop(helper_renderer_end);
         let mut transport = match SocketTransport::from_std(parent_end) {
             Ok(transport) => transport,
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(e);
+                fail!(e);
             }
         };
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, transport.handshake()).await {
             Ok(Ok(())) => Ok(Self {
                 child,
+                helper: helper_child,
                 transport,
                 compromised: false,
             }),
             Ok(Err(e)) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                Err(e)
+                fail!(e);
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                Err(io::Error::new(
+                fail!(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "renderer handshake timed out — child killed",
-                ))
+                ));
             }
         }
     }
@@ -2039,8 +2138,18 @@ impl RendererProcess {
     /// Killing an already-dead child is an error from `Child::kill`;
     /// callers that do not care should ignore it (see `close`).
     pub fn kill(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.kill_helper();
         self.child.kill()?;
         self.child.wait()
+    }
+
+    /// Kill + reap the tok-js worker-spawn helper, if any.
+    /// Its worker children die with it.
+    fn kill_helper(&mut self) {
+        if let Some(mut helper) = self.helper.take() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+        }
     }
 
     /// Close the tab: ask the renderer to shut down, wait up to
@@ -2058,11 +2167,18 @@ impl RendererProcess {
         // Ask politely first. A hung renderer never reads the
         // socket, so the send may sit in the socket buffer — that
         // is fine, it still counts as asked.
-        let _ = tokio::time::timeout(Duration::from_secs(1), self.send(&BrowserToRenderer::Shutdown)).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.send(&BrowserToRenderer::Shutdown),
+        )
+        .await;
         let deadline = tokio::time::Instant::now() + grace;
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return Closed::Clean,
+                Ok(Some(_)) => {
+                    self.kill_helper();
+                    return Closed::Clean;
+                }
                 Ok(None) => {
                     if tokio::time::Instant::now() >= deadline {
                         break;
@@ -2097,6 +2213,59 @@ impl Drop for RendererProcess {
     fn drop(&mut self) {
         if self.is_alive() {
             let _ = self.kill();
+        } else {
+            self.kill_helper();
+        }
+    }
+}
+
+/// Spawn the per-tab tok-js worker-spawn helper: same
+/// binary, `--tok-worker-helper <fd>` over a socketpair
+/// whose other end the renderer inherits. `None` (logged)
+/// on any failure — the renderer then runs without worker
+/// child processes and falls back in-renderer.
+fn spawn_tok_worker_helper(exe: &Path, envs: &[(&str, &str)]) -> Option<(Child, StdUnixStream)> {
+    let (renderer_end, helper_end) = match StdUnixStream::pair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!(
+                "[pluto] tok-js worker helper socketpair failed ({e}); workers will fall back"
+            );
+            return None;
+        }
+    };
+    if let Err(e) =
+        clear_cloexec(renderer_end.as_raw_fd()).and_then(|()| clear_cloexec(helper_end.as_raw_fd()))
+    {
+        eprintln!("[pluto] tok-js worker helper fd setup failed ({e}); workers will fall back");
+        return None;
+    }
+    let mut command = Command::new(exe);
+    command
+        .arg(TOK_WORKER_HELPER_ARG)
+        .arg(helper_end.as_raw_fd().to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    // Helper hardening (env scrub, parent-death kill,
+    // no-new-privs, rlimits) lives with the worker code;
+    // feature-off builds never spawn a helper in anger
+    // (the binary has no --tok-worker dispatch), so the
+    // plain env pass-through suffices there.
+    #[cfg(feature = "tok-js")]
+    pluto_js::tok_worker::harden_helper_command(&mut command, envs);
+    #[cfg(not(feature = "tok-js"))]
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    match command.spawn() {
+        Ok(child) => {
+            drop(helper_end);
+            eprintln!("[pluto] tok-js worker helper pid {} spawned", child.id());
+            Some((child, renderer_end))
+        }
+        Err(e) => {
+            eprintln!("[pluto] tok-js worker helper spawn failed ({e}); workers will fall back");
+            None
         }
     }
 }
@@ -2124,7 +2293,53 @@ fn clear_cloexec(fd: RawFd) -> io::Result<()> {
 /// touches libcosmic. It only parses, lays out, runs JS, and builds
 /// display lists, exactly like the in-process worker thread, with
 /// the socket transport in place of the iced command channel.
-pub fn run_renderer_child(fd: RawFd, tab_id: u64, scripting: bool) -> i32 {
+pub fn run_renderer_child(
+    fd: RawFd,
+    tab_id: u64,
+    scripting: bool,
+    tok_worker_helper_fd: Option<RawFd>,
+) -> i32 {
+    // tok-js worker realms: install the spawn seam before
+    // the sandbox. With a helper fd, worker/service-worker
+    // child processes spawn through the shell-side helper
+    // (this process cannot exec under seccomp). Without
+    // one, a tok-js tab gets the unavailable spawner so
+    // worker creation falls back logged instead of dying
+    // on execve. QuickJS tabs install nothing.
+    #[cfg(feature = "tok-js")]
+    {
+        match tok_worker_helper_fd {
+            Some(helper_fd) => {
+                if let Err(e) = pluto_js::tok_worker::install_helper_spawner(helper_fd) {
+                    eprintln!(
+                        "[pluto-renderer] tok-js worker helper install failed ({e}); workers will fall back"
+                    );
+                    pluto_js::tok_worker::install_unavailable_spawner(
+                        "tok-worker helper fd could not be installed",
+                    );
+                }
+            }
+            None => {
+                let tok_selected = matches!(
+                    std::env::var("PLUTO_JS_ENGINE").ok().as_deref(),
+                    Some("tok-js") | Some("tokjs") | Some("tok")
+                );
+                if tok_selected {
+                    pluto_js::tok_worker::install_unavailable_spawner(
+                        "renderer has no tok-worker helper (sandboxed renderer cannot spawn)",
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "tok-js"))]
+    {
+        if let Some(helper_fd) = tok_worker_helper_fd {
+            // No tok-js in this build: close the helper
+            // socket so the helper exits instead of idling.
+            unsafe { libc::close(helper_fd) };
+        }
+    }
     let stream = unsafe { StdUnixStream::from_raw_fd(fd) };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2241,7 +2456,10 @@ mod tests {
         let prog = build_seccomp_filter(libc::SECCOMP_RET_KILL_PROCESS);
         assert!(prog.len() > 8, "filter is non-trivial");
         // First instruction loads seccomp_data.arch (offset 4).
-        assert_eq!(prog[0].code, libc::BPF_LD as u16 | libc::BPF_W as u16 | libc::BPF_ABS as u16);
+        assert_eq!(
+            prog[0].code,
+            libc::BPF_LD as u16 | libc::BPF_W as u16 | libc::BPF_ABS as u16
+        );
         assert_eq!(prog[0].k, 4);
         // Arch mismatch returns KILL_PROCESS (third instruction).
         assert_eq!(prog[2].code, libc::BPF_RET as u16 | libc::BPF_K as u16);
@@ -2366,16 +2584,36 @@ mod tests {
             Some((3, 7, false))
         );
         assert_eq!(parse_renderer_args_from(["--no-js".to_string()]), None);
+        // tok-js helper fd rides the child command line.
+        assert_eq!(
+            parse_renderer_args_full_from([
+                "--renderer".to_string(),
+                "3".to_string(),
+                "--tok-worker-helper-fd".to_string(),
+                "9".to_string(),
+            ]),
+            Some(RendererArgs {
+                fd: 3,
+                tab_id: 0,
+                scripting: true,
+                tok_worker_helper_fd: Some(9),
+            })
+        );
     }
 
     #[test]
     fn no_sandbox_arg_detection() {
-        assert!(args_disable_sandbox(
-            ["pluto-browser".to_string(), "--renderer".to_string(), "3".to_string(), "--no-sandbox".to_string()]
-        ));
-        assert!(!args_disable_sandbox(
-            ["pluto-browser".to_string(), "--renderer".to_string(), "3".to_string()]
-        ));
+        assert!(args_disable_sandbox([
+            "pluto-browser".to_string(),
+            "--renderer".to_string(),
+            "3".to_string(),
+            "--no-sandbox".to_string()
+        ]));
+        assert!(!args_disable_sandbox([
+            "pluto-browser".to_string(),
+            "--renderer".to_string(),
+            "3".to_string()
+        ]));
         assert!(!args_disable_sandbox(["pluto-browser".to_string()]));
     }
 
@@ -2384,7 +2622,10 @@ mod tests {
     // assertions-on-constants lint is silenced deliberately.
     #[allow(clippy::assertions_on_constants)]
     fn sandbox_rlimits_are_generous() {
-        assert!(SANDBOX_RLIMIT_AS >= 1 << 30, "address-space cap is generous");
+        assert!(
+            SANDBOX_RLIMIT_AS >= 1 << 30,
+            "address-space cap is generous"
+        );
         assert!(SANDBOX_RLIMIT_CPU_SECS >= 60, "CPU cap is generous");
         assert!(SANDBOX_RLIMIT_NOFILE >= 1024, "fd cap is generous");
         assert!(SANDBOX_RLIMIT_NPROC >= 1024, "process cap is generous");
@@ -2427,7 +2668,8 @@ mod tests {
 
     #[test]
     fn self_test_lines_parse_and_ignore_garbage() {
-        let parsed = parse_self_test_lines(b"fs-etc-passwd=1\ncaps-dropped=0\njunk\nseccomp-ptrace=1\n");
+        let parsed =
+            parse_self_test_lines(b"fs-etc-passwd=1\ncaps-dropped=0\njunk\nseccomp-ptrace=1\n");
         assert_eq!(
             parsed,
             vec![

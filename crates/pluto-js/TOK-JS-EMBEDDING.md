@@ -2587,3 +2587,475 @@ are done; live-set caps are next. Default stays QuickJS;
 tok-js opt-in only. Push order when Erin says so: tok-js
 first, then Pluto (the whole wiring/reset/pools/snapshot/
 parse/deopt stack).
+
+## Live-set caps — landed locally 2026-12-16, unpushed
+
+Arena funding via a new Tok compiler flag: `tokc --arena-mib N`
+(default 64, both compilers, bootstrap fixpoint preserved;
+tok-lang gates run_tests 345/0, selfhost 106/0, differential
+281/0). Pluto `build.rs` and tok-js `build.sh` pass
+`--arena-mib 256` — the host sets the budget; a default-arena
+build traps at global init, honestly. Pools ~247 MiB, arena
+scratch headroom ~9 MiB (host ABI asserts >= 8 MiB).
+
+Caps raised: objects 32k -> 262144, values 262k -> 1.31M,
+prop/element slots 262k -> 2M each, packed doubles 512k ->
+4M, strings 65k -> 262144 (symbol-key base moved to CAP_STR;
+intern table 524288 keeps load <= 50%), string bytes
+12.5 -> 24 MiB, cells/envs/env-cells x8, shapes 16k -> 65536
+(transition hash 131072), symbols 65536, coroutines 16384,
+reactions 131072, functions 16384, bytecode 229376 -> 393216,
+tokens/AST per program 32k -> 131072, consts 262144.
+Region allocators reserve dummy tails (256k entries; bp
+4 MiB) and pressure-GC triggers use the usable limit.
+
+Exhaustion is structured everywhere: allocators GC under
+pressure, then throw a reserved RangeError
+`out of memory (tok-js pool cap)` and return dummy ids /
+reserved tail regions — no `die()`/exit on any live-set pool
+(objects/values/cells/envs/strings/bytes/props/elements/
+doubles/symbols/reactions/coroutines/microtask queue).
+Page-caught OOM recovers after freeing; uncaught OOM at a
+page entry point deopts the whole tab to QuickJS (same
+marker routing as compile-time caps). Allocating inside a
+catch block while pools are still full re-throws OOM.
+Periodic GC on alloc volume at VM ticks (64k) bounds churn
+sweep growth under the bigger pools.
+
+Map/Set lookup is now an open-addressing hash index
+(epoch-invalidated, lazily rebuilt per map, compact
+invalidates + reinserts; linear fallback only if the table
+is completely full): 50k-entry Map set loop 68 s -> ~0.15 s.
+Heavy shapes proven identical to Node/QuickJS: 100k objects
+with strings, 50k Map + 50k Set, 1M packed doubles, 200k
+general elements, 10k-deep linked list
+(`tests/27-live-set.js`, Pluto `live_set_heavy_and_oom_deopt`).
+
+Proof: tok-js differential vs Node **38/38**; host ABI
+**142 checks HOST ALL PASS** (heavy, catchable OOM, oomFlag,
+recovery, arena headroom, snapshot/reset stability);
+generators `--check` clean (731 reset assignments, snapshot
+134 pools, 718 int + 11 float scalars). Pluto feature-on
+pluto-js lib **456/0/2** (one dom_stage_h flake under
+parallel load, passes isolated 16/16), integration 15/15
+incl. deopt (trigger scaled to 80k statements), production
+headless 1/1, page proof 1/1; feature-off lib **418/0/2**.
+Bench (box contended, medians): gc wall 671 ms vs Node
+107 ms, arrays 353 vs 175 ms, geomean wall 0.76x — no
+regression claimed beyond contention; Map/Set is the
+structural win.
+
+### Re-ranked remaining work to flip
+
+1. **Real worker/SW realms**, permissions.query,
+   `innerText` gap.
+2. **WPT A/B + real-site corpus.**
+3. **Simultaneous in-process multi-realm** (headless only).
+4. Snapshot file is x86-64-Linux/build-hash pinned by
+   design; other targets reinstall (feature already
+   x86-64-Linux only).
+5. Live-set ceiling is now 262k objects / 24 MiB string
+   bytes with clean OOM + deopt, not a process exit;
+   raising further is an arena-budget call for Erin
+   (`--arena-mib` is host-set).
+
+Verdict unchanged: not yet — live-set caps are done;
+worker/SW realms are next. Default stays QuickJS; tok-js
+opt-in only. Push order when Erin says so: tok-lang
+(`--arena-mib`) first, then tok-js, then Pluto.
+
+## Worker + service-worker child-process realms — landed locally 2026-12-16, unpushed
+
+Real dedicated-worker and service-worker realms for tok-js
+tabs. tok-js is one realm per process, so each worker is a
+child process of the host binary re-executed with
+`--tok-worker [fd]`, speaking length-prefixed JSON frames
+(u32 LE length, 64 MiB cap) over stdin/stdout (direct
+spawn) or a socketpair fd (helper spawn). Default stays
+QuickJS; QuickJS worker/SW paths are behaviour-identical
+(one deadlock found and fixed in the handle refactor:
+respawn under the manager lock must not re-lock it for the
+engine — `record166_registration_persists_and_respawns`
+pins it).
+
+### Spawn seam + production helper (seccomp)
+
+The production renderer is seccomp-sandboxed
+(execve/fork/vfork are KILL_PROCESS), so it cannot spawn
+worker children. Spawn therefore sits behind an
+installable seam (`tok_worker::WorkerSpawner`):
+
+- **Direct** (default, headless/tests/in-process):
+  `PLUTO_TOK_WORKER_EXE` else `current_exe`, `--tok-worker`
+  over pipes, terminate = kill + reap.
+- **Helper** (production): the shell side
+  (`RendererProcess::spawn_with_engine`, tok-js tabs only)
+  spawns a per-tab helper — same binary
+  `--tok-worker-helper <fd>` over a socketpair — and the
+  renderer inherits the other end as
+  `--tok-worker-helper-fd <fd>` before the sandbox (a
+  socket fd survives the FD-close layer). The renderer
+  asks the helper to spawn; the helper creates a
+  socketpair, spawns `--tok-worker <fd>`, and passes the
+  renderer end back via SCM_RIGHTS. Terminate is a helper
+  request (helper kills + reaps); helper EOF kills all
+  its workers; `RendererProcess` owns the helper and
+  kills it on close/crash/drop. The spawn frame carries
+  no exe/path/args — the helper only ever runs its own
+  binary (or `PLUTO_TOK_WORKER_EXE`) with `--tok-worker`.
+- **Unavailable**: a tok-js renderer with no helper fd
+  (helper spawn failed, logged) installs this spawner so
+  worker creation falls back instead of dying on execve.
+
+Entry dispatch: `pluto_embed::run_tok_worker_child_if_requested`
+(optional `tok-js` feature on pluto-embed forwarding
+pluto-js; without the feature the flags still exit 1
+rather than launching a GUI), re-exported from
+pluto-engine, checked first in the shell's `run()` before
+the renderer child. Hosts using the process model must
+call it first in `main`, like the renderer dispatch.
+`crates/pluto-js/examples/tok_worker_host.rs` is the test
+host (`PLUTO_TOK_WORKER_EXE` points at it in tests).
+
+**Security bound (superseded below): worker children
+were unsandboxed in this stage.** Sandboxing landed
+2026-12-16 (see "Worker-child sandbox hardening" at the
+end of this file); the bound recorded here is history.
+
+### Child realm + overlay
+
+Child: fresh `TokJsRealm` (snapshot restore via env as
+page realms), proxy `FetchBackend` + `IdbBackend` over
+frames (parent executes the real backend: dedicated =
+tab fetch backend, SW = bypass backend so SW fetch never
+re-enters interception; IDB = global backend), then
+`tok/worker_prelude.js` overlay (include_str, evaluated
+after realm init): `self = globalThis`, window/document/
+Worker/`navigator.serviceWorker` etc deleted, worker
+`location`/`navigator` (name, onLine, …),
+postMessage/onmessage/addEventListener, `close()`,
+`importScripts` (sync RPC fetch + indirect eval,
+same-origin, QuickJS error texts), timers/fetch/crypto/
+IDB/caches from the DOM prelude. SW overlay adds
+registration {scope, update, unregister},
+clients {matchAll, get, claim}, skipWaiting,
+ExtendableEvent/FetchEvent, install/activate/fetch/
+message dispatch + slot poll mirroring `SW_SCOPE_SHIM_JS`
+semantics (waitUntil tracked live, respondWith may land
+in a microtask, throw-before-respondWith falls through,
+rejected respondWith errors, 30 s slot deadlines),
+caches via RPC to the parent manager backend at script
+origin (op 1088 cache-kind shapes; child op 1095 is the
+RPC bridge), client postMessage RPC. Parent RPC runs on
+reader/helper threads: fetch stream events, IDB
+load/begin/commit/abort, cache kinds, SW
+claim/matchAll/clientGet/clientPostMessage/skipWaiting/
+regUpdate/regUnregister, importScripts fetch. Origin for
+caches/IDB/importScripts is fixed parent-side from the
+spawn context, never child-supplied.
+
+### Dedicated workers (page side)
+
+Prelude `Worker` keeps validation/blob/data/same-origin;
+op 1094 worker control {spawn, post, terminate} replaces
+closure execution. Parent fetches the script through the
+tab fetch backend (same-origin; QuickJS error texts),
+prefetches module graphs parent-side (shared
+`prefetch_module_graph`) and passes sources to the child.
+Child events queue parent-side; `run_turn` delivers
+`__plutoWorkerEvent` one per turn at Networking priority;
+`run_until_idle` counts pending worker work (1.5 s idle
+grace for child startup). Messages queue until a handler
+exists — including a handler installed later in a timer —
+and after a top-level throw queued messages still deliver
+to a pre-registered handler (error event first).
+Terminate kills the child, so `while (true) {}` is safe.
+Error events: top-level, handler, timer, unhandled
+rejection. Navigation/reset/drop terminates all
+dedicated workers; `live_worker_count` is real.
+Transfer `ArrayBuffer` detaches (prelude primitive:
+byte array emptied in place, `detached` getter real) for
+worker/SW postMessage; structuredClone/window transfer
+still throws `Transfer is not supported`, matching
+QuickJS. Clone codec tags NaN/Infinity/-Infinity/-0 and
+invalid Date (both directions).
+
+Fallbacks, always logged, never a dead page: spawn
+failure or a parse gap before execution replays into the
+existing closure deopt (queued posts replayed; module
+workers run as classic there, so imports fail — child
+path is the module path). A child that exits after
+partial execution does not re-run in the closure (side
+effects would double); it surfaces one error event.
+
+### Service workers
+
+`SwManager::set_worker_engine(Quick|Tok)` (default
+Quick); the renderer sets Tok when the tab engine
+actually created is tok-js (near `set_backend` in
+`tab_js`), tests set it explicitly. `SwWorkerHandle`
+backend enum (Quick thread | tok child) sits behind
+install/activate/dispatch_fetch/post_message/terminate/
+is_alive; manager logic above the handle is unchanged.
+Parse failure in the child before execution deopts by
+swapping the handle backend to QuickJS in place (logged)
+and retrying — including fetch/message dispatched while
+the ready verdict is still in flight (queued behind it).
+Spawn failure deopts immediately. Crash/EOF/terminate
+settles pending install/activate/fetch exactly once,
+`is_alive` goes false, and respawn from persisted source
+works (`ensure_active_handle`).
+
+### Proof
+
+`crates/pluto-js/tests/tok_worker_sw.rs` (own process,
+feature-on, `PLUTO_TOK_WORKER_EXE` = built example):
+differential QuickJS vs tok, identical result strings —
+dedicated echo/clone/isolation (Map/Set/Date/ArrayBuffer
+transfer+detach/view/RegExp/BigInt/NaN/Infinity/-0,
+`typeof document/window/Worker` undefined, page global
+invisible, name/location/onLine), handler-queue +
+top-level-throw delivery + handler error, importScripts
++ fetch in worker, module worker, terminate busy loop;
+SW register/install/activate, fetch intercept synthetic
++ cache-first, rejected respondWith, SW fetch bypass,
+whoami isolation (`typeof document` undefined),
+message/clients.matchAll+get/claim, caches shared
+page<->SW, update + skipWaiting, unregister, fallthrough
+after unregister. Tok-only: navigation terminates
+workers, spawn-failure closure fallback, helper mode
+(SCM_RIGHTS spawn + busy terminate), SW parse-gap deopt
+to QuickJS (`with` script), terminate-during-pending-
+fetch settles exactly once, SW respawn from persisted
+source in a fresh manager.
+
+Gates (2026-12-16, sandbox): pluto-js feature-on lib
+**456/0/2**, integration **16/16** (4+3+4+1 page_proof
++2+1 deopt+1 worker/SW differential); feature-off lib
+**418/0/2**; `tok_production` **1/1**; page_proof and
+deopt inside the integration count above. Embed/engine/
+browser check feature-off and feature-on; renderer-args
+parse test covers the helper fd. The built
+`pluto-browser --features tok-js` binary was also smoked
+directly: `--tok-worker` frame round-trip (isolation +
+echo), `--tok-worker-helper` SCM_RIGHTS spawn + child
+round-trip + clean EOF exit, EOF-without-init exits 1
+(no GUI).
+
+### Honest bounds
+
+- Worker children unsandboxed — closed by the sandbox
+  hardening stage below.
+- Production helper wiring is landed in code
+  (shell spawn + renderer fd + seam install) and the
+  helper protocol is proven headless via the example
+  host and the built browser binary; a full
+  shell->renderer->helper->worker run (sandboxed
+  renderer tab creating a worker) on Joel's box is still
+  owed. Do not claim on-box proof.
+- Dedicated child has `caches` (prelude surface) where
+  QuickJS dedicated workers do not; extra surface, not
+  asserted absent. `registration.installing/waiting/
+  active` in the SW child are null placeholders;
+  `clients.openWindow` rejects NotSupportedError;
+  scope constructors are illegal-constructor stubs, not
+  the global's prototype chain.
+- Relative-URL `Request` reconstruction in the overlay
+  fetch wrapper can drop a body; frame cap 64 MiB;
+  detached-buffer clone encodes empty instead of
+  DataCloneError.
+- One realm per process still: simultaneous in-process
+  multi-realm is headless-only; each worker pays process
+  + realm startup (snapshot restore when configured).
+
+### Re-ranked remaining work to flip
+
+1. **WPT A/B + real-site corpus.**
+2. **Worker-child sandboxing** (above) + on-box
+   shell/helper proof.
+3. **Simultaneous in-process multi-realm** (headless only).
+4. Snapshot file is x86-64-Linux/build-hash pinned by
+   design; other targets reinstall (feature already
+   x86-64-Linux only).
+5. Live-set ceiling is 262k objects / 24 MiB string
+   bytes with clean OOM + deopt, not a process exit;
+   raising further is an arena-budget call for Erin
+   (`--arena-mib` is host-set).
+
+Verdict unchanged: not yet — worker/SW realms are done
+(permissions.query op 1093 and innerText op 1092 landed
+with the live-set stack); WPT is next. Default stays
+QuickJS; tok-js opt-in only.
+
+## Real-site corpus (2026-12-16) + WPT status
+
+Corpus tool: `crates/pluto-engine/examples/tok_live_smoke.rs`
+now emits one `CORPUS {json}` line per site (commit
+url/status, title, DOM nodes, body text length, last
+display-list bytes, console lines/errors), one process
+per site per engine (a shared crash must not eat the
+corpus). Raw lines:
+`~/workspace/pluto-archives/wpt/corpus-{quickjs,tok-js}.txt`.
+Headless sandbox, debug build, commit + 6 s settle.
+
+| site | QuickJS | tok-js | verdict |
+|---|---|---|---|
+| example.com | 22 nodes, 911 text, 26826 B | initially 10/156/3766, `insertAdjacentHTML is not a function`; after fix 22/911/26826 | tok-only, **fixed** (op 1096 + prelude, differential 35/35 stage A) |
+| Wikipedia Rust | process died | process died | shared: lyon `edge operation before begin()` panic (SVG) aborts; Pluto paint bug, not engine |
+| google.com | 371 nodes, 219 text | 370/219 + 1 tok SyntaxError in gstatic og script | near-parity; tok parse gap in one script, page intact |
+| facebook.com | 375/550, CSP data: errors | 377/550, same CSP errors | parity |
+| cookies.com/password | 278/361, JS errors | 308/499, partly different JS errors (`protect` read-only, invalid number) | tok renders more; error sets differ, classify later |
+| atom.com/name/Goodies | Cloudflare "Just a moment...", body read failed | Cloudflare, committed, 16 nodes | shared bot-wall, no verdict |
+| dippindots.com | 587/3141 | 587/3141 identical | parity |
+| yahoo.com | 2179/10373 | 2179/10367 | parity (was blank on-box 2026-12-15; headless loads both) |
+| bing.com | committed, 212/194 | no commit in 45 s, 218/194, readyState loading, CSP strict-dynamic refusals | tok-only slow/commit gap; page DOM present. Was renderer crash on-box |
+| right.com | 415/2688, 1 JS error | 415/2688, same error | parity (was blank on-box) |
+
+WPT: sparse checkout obtained at `~/workspace/wpt`
+(138 MB, rev 65ff08ea; resources/dom/html/fetch/
+workers/service-workers/css/cssom/webstorage/
+IndexedDB/common/interfaces). Driver stale comment
+fixed: tab reuse is now clean A/B (realm reset/snapshot).
+**Execution blocked**: the checkout was flagged by an
+execution-risk check; running its test code needs
+Erin's explicit go-ahead. No WPT numbers claimed.
+Subset plan on approval: ~150 testharness files
+(dom/html/fetch/workers/service-workers/cssom/
+webstorage/IndexedDB), same subset both engines,
+per-test timeout, classify tok-only vs shared.
+
+Gates after insertAdjacentHTML fix: pluto-js
+feature-on lib **456/0/2** (record177 flake once,
+passes isolated), integration **16/16** (page_proof,
+deopt, worker/SW inside), feature-off lib **418/0/2**,
+`tok_production` **1/1**.
+
+### Re-ranked remaining work to flip
+
+1. **Worker-child sandboxing** + on-box shell/helper proof.
+2. **WPT A/B** — checkout ready, awaiting Erin go-ahead
+   to execute; then subset run + tok-only fixes.
+3. Bing commit/strict-dynamic gap + Google gstatic
+   parse gap (real-site tok-only, from corpus above).
+4. Simultaneous in-process multi-realm (headless only).
+5. Snapshot x86-64/build-hash pinned by design.
+6. Live-set ceiling 262k objects / 24 MiB strings,
+   clean OOM + deopt; arena budget is Erin's call.
+
+Verdict unchanged: not yet. Default stays QuickJS;
+tok-js opt-in only. Nothing pushed.
+
+## Worker-child sandbox hardening — landed locally 2026-12-16, unpushed
+
+Worker/SW children are now sandboxed at least as tight
+as the renderer — tighter where the worker needs less
+(no network, fonts, GPU, or profile: fetch/IDB/caches
+RPC to the parent, origin fixed parent-side).
+
+Spawn hardening, both paths (direct headless + helper
+production): environment scrubbed to a whitelist
+(snapshot path, TZ/locale), cwd `/`, `setsid`,
+`PR_SET_NO_NEW_PRIVS`, rlimits (AS 4 GiB, CPU 600 s,
+NOFILE 256, NPROC lowered toward 1024, FSIZE 64 MiB —
+not 0, stderr may be a file and FSIZE 0 SIGXFSZ-kills
+on first log; CORE 0; SIGXFSZ ignored) in `pre_exec`;
+spawn failure deopts logged. Helper-spawned workers
+also carry `PR_SET_PDEATHSIG=SIGKILL` (helper main
+thread is the spawner and lives the helper's whole
+life). Direct spawns deliberately do not: pdeathsig
+fires on spawner-*thread* death and direct spawns come
+from transient threads (verified: healthy worker
+killed at spawner return); there, parent death closes
+the RPC pipes and reader EOF exits the child. The
+helper itself is hardened the same way minus
+pdeathsig (shell spawner thread transient; renderer
+socket EOF is its parent-death signal, and helper EOF
+kills its workers). Helper is trusted broker code: no
+page JS, spawn frame carries no exe/args, so it keeps
+exec/clone; documented bound.
+
+Child self-sandbox, after realm+overlay init (trusted
+code; snapshot file already read) and before the
+worker script, single-threaded (reader thread spawns
+after — `unshare(CLONE_NEWUSER)` is EINVAL
+multi-threaded): user namespace, mount/net/ipc/uts
+namespaces (empty net ns — renderer still allows
+socket/connect, worker does not), fd close (stdio +
+both RPC transport fds + anon runtime fds only),
+no-new-privs, chroot to empty tmpfs (only
+`/etc/localtime` + `/usr/share/zoneinfo` bind-mounted
+ro so `Date` stays honest), landlock denying every
+fs right except tz reads (carries confinement when
+chroot is unavailable), capability drop (bounding +
+effective/permitted/inheritable + ambient), rlimits
+re-applied, seccomp-bpf errno allow-list with arch
+check and TSYNC. Seccomp default is `ERRNO(EPERM)`,
+not renderer `KILL_PROCESS`: confinement identical,
+libc fallback paths (tzfile stat) fail soft. Denied
+by omission: socket/connect/bind/listen/accept,
+execve(at), fork/vfork, ptrace, kill/tgkill,
+mount/umount/chroot/unshare/setns, bpf, io_uring,
+keyctl, process_vm_*, setrlimit/prlimit,
+mkdir/rename/unlink/truncate/chmod/chown/link/symlink,
+sendmsg/recvmsg (no fd passing). `clone` is
+arg-filtered to `CLONE_THREAD`; clone3 unchecked (a
+process clone stays in the same chroot/landlock/
+seccomp with no exec — documented bound). Read-only
+file syscalls stay for the tz binds; path confinement
+is chroot+landlock. Rust UnixStream I/O is
+recvfrom/sendto — both allowed on the pre-opened RPC
+socket (found by strace: helper path died without
+them, direct pipes masked it).
+
+Gate, never silent unsandboxed: child probes escapes
+(`/etc/passwd` open, socket, execve, fork, ptrace,
+process-clone — all must fail) and reports layers +
+probes + pdeathsig + NOFILE in a `sandboxReport`
+frame before the script. Required: seccomp,
+no-new-privs, rlimits, close-fds, chroot-or-landlock,
+all probes denied. Failure exits pre-execution with
+`sandboxError`; parent deopts logged (dedicated
+closure / SW QuickJS thread). Parent re-validates the
+report at `ready` and kills + deopts a child that
+reports ready without a passing sandbox. No
+`--no-sandbox` hatch on this path (renderer escape
+hatch does not extend to workers). Crypto RNG moved
+from `/dev/urandom` open to `getrandom(2)` in all
+three sites (tok host op, QuickJS getRandomValues,
+subtle) so sandboxed realms keep crypto.
+
+Proof: `tok_worker_sw` differential **1/1** including
+new sandbox phase (importScripts/fetch `file://`
+denied parent-side, crypto/JIT live inside, report
+required-gate + probes + NOFILE 256; helper phase
+asserts pdeathsig=9 + gate). Manual helper smoke:
+all 12 layers ok, 6/6 probes denied. Gates:
+pluto-js feature-on lib **456/0/2**, integration
+**16/16** (page_proof, deopt, worker/SW inside);
+feature-off lib **418/0/2** (one 417/1 run, record177
+flake class, passes rerun); `tok_production` **1/1**;
+engine/browser/embed check feature-on and feature-off.
+
+Honest bounds: on-box shell→renderer→helper→worker
+run still owed (sandbox layers on Joel's box unproven;
+userns may degrade there — gate then rests on
+landlock+seccomp, still confined, reported). Clone3
+process-clone bound above. Helper keeps exec (trusted
+broker). Snapshot file read happens pre-sandbox in
+trusted init; a corrupt snapshot is validated before
+restore as before.
+
+### Re-ranked remaining work to flip
+
+1. **WPT A/B** — checkout ready, awaiting Erin
+   go-ahead to execute; then subset + tok-only fixes.
+2. Bing commit/strict-dynamic gap + Google gstatic
+   parse gap (real-site tok-only, from corpus).
+3. On-box shell/helper/worker sandbox proof.
+4. Simultaneous in-process multi-realm (headless only).
+5. Snapshot x86-64/build-hash pinned by design.
+6. Live-set ceiling 262k objects / 24 MiB strings,
+   clean OOM + deopt; arena budget is Erin's call.
+
+Verdict unchanged: not yet. Default stays QuickJS;
+tok-js opt-in only. Nothing pushed.

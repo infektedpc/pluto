@@ -46,6 +46,9 @@ url.workspace = true
 encoding_rs = "0.8"
 regex = "1"
 base64 = "0.22"
+# Worker child processes: SCM_RIGHTS helper fd passing
+# (tok_worker.rs); already in the lockfile via pluto-engine.
+libc.workspace = true
 
 [dev-dependencies]
 # Stage 15 (M7 Phase 3, Rec 8/9): the test host implements the
@@ -85,4 +88,12 @@ required-features = ["tok-js"]
 
 [[example]]
 name = "tok_install_cost"
+required-features = ["tok-js"]
+
+[[example]]
+name = "tok_worker_host"
+required-features = ["tok-js"]
+
+[[test]]
+name = "tok_worker_sw"
 required-features = ["tok-js"]

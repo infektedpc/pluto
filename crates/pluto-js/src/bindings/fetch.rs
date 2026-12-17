@@ -159,6 +159,19 @@ impl ResponseType {
             ResponseType::Default => "default",
         }
     }
+
+    /// Inverse of [`ResponseType::as_str`] (worker child
+    /// fetch-event frames).
+    #[cfg(feature = "tok-js")]
+    pub(crate) fn from_str(text: &str) -> Self {
+        match text {
+            "cors" => ResponseType::Cors,
+            "opaque" => ResponseType::Opaque,
+            "opaqueredirect" => ResponseType::OpaqueRedirect,
+            "default" => ResponseType::Default,
+            _ => ResponseType::Basic,
+        }
+    }
 }
 
 /// One fetch response, as the backend hands it back.
@@ -274,11 +287,7 @@ pub trait FetchBackend: Send + Sync {
     /// headers even for backends that buffer — the chunk is the
     /// whole body, and the stream closes at once). Backends with
     /// a real chunk channel override this.
-    fn start_stream_fetch(
-        &self,
-        request: FetchRequest,
-        stream_tx: mpsc::Sender<FetchStreamEvent>,
-    ) {
+    fn start_stream_fetch(&self, request: FetchRequest, stream_tx: mpsc::Sender<FetchStreamEvent>) {
         let (tx, rx) = mpsc::channel::<FetchCompletion>();
         let id = request.id;
         std::thread::spawn(move || {
@@ -295,7 +304,10 @@ pub trait FetchBackend: Send + Sync {
                         response_type: resp.response_type,
                     });
                     if !resp.body.is_empty() {
-                        let _ = stream_tx.send(FetchStreamEvent::Chunk { id, bytes: resp.body });
+                        let _ = stream_tx.send(FetchStreamEvent::Chunk {
+                            id,
+                            bytes: resp.body,
+                        });
                     }
                     let _ = stream_tx.send(FetchStreamEvent::Done { id });
                 }
@@ -348,7 +360,10 @@ pub fn install_fetch<'js>(
     let b = Rc::clone(bindings);
     let fetch_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, input: Value<'js>, init: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              input: Value<'js>,
+              init: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             fetch_impl(&ctx, &b, &stream_tx, input, init.0)
         },
     )
@@ -369,7 +384,10 @@ pub fn install_fetch<'js>(
 /// resolve against the document base browser-side. A fetch with no
 /// backend attached is rejected by the caller, not here.
 /// TODO(M10): CSP — check `connect-src` here.
-pub(crate) fn check_fetch_allowed(_url: &str, _document_origin: Option<&Origin>) -> Result<(), String> {
+pub(crate) fn check_fetch_allowed(
+    _url: &str,
+    _document_origin: Option<&Origin>,
+) -> Result<(), String> {
     // Stage 9 Rec 2: the realm-side gate is intentionally a
     // pass-through. The browser-side backend (`PlutoFetchBackend`
     // in pluto-browser) + the CORS engine in `pluto-net` are
@@ -479,57 +497,56 @@ fn fetch_impl<'js>(
     let mut mode = RequestMode::Cors;
     let mut credentials = CredentialsMode::SameOrigin;
     if let Some(init) = init
-        && let Some(obj) = init.as_object() {
-            if let Ok(m) = obj.get::<_, String>("method") {
-                method = m.to_ascii_uppercase();
-            }
-            if let Ok(h) = obj.get::<_, Value>("headers") {
-                headers = parse_headers_init(ctx, bindings, &h)?;
-            }
-            if let Ok(b) = obj.get::<_, Value>("body")
-                && !b.is_null() && !b.is_undefined() {
-                    body = Some(to_dom_string(ctx, &b)?.into_bytes());
-                }
-            if let Ok(m) = obj.get::<_, String>("mode") {
-                mode = match m.as_str() {
-                    "navigate" => RequestMode::Navigate,
-                    "same-origin" => RequestMode::SameOrigin,
-                    "no-cors" => RequestMode::NoCors,
-                    "cors" => RequestMode::Cors,
-                    other => {
-                        reject_with(
-                            ctx,
-                            &format!("fetch: invalid mode {other:?}"),
-                        )?;
-                        return Ok(promise.into_value());
-                    }
-                };
-            }
-            if let Ok(c) = obj.get::<_, String>("credentials") {
-                credentials = match c.as_str() {
-                    "omit" => CredentialsMode::Omit,
-                    "same-origin" => CredentialsMode::SameOrigin,
-                    "include" => CredentialsMode::Include,
-                    other => {
-                        reject_with(
-                            ctx,
-                            &format!("fetch: invalid credentials {other:?}"),
-                        )?;
-                        return Ok(promise.into_value());
-                    }
-                };
-            }
-            if let Ok(s) = obj.get::<_, Value>("signal")
-                && !s.is_null() && !s.is_undefined() {
-                    match s.as_object().and_then(|o| abort_signal_id_of(ctx, o)) {
-                        Some(id) => signal_id = Some(id),
-                        None => {
-                            reject_with(ctx, "fetch: signal is not an AbortSignal")?;
-                            return Ok(promise.into_value());
-                        }
-                    }
-                }
+        && let Some(obj) = init.as_object()
+    {
+        if let Ok(m) = obj.get::<_, String>("method") {
+            method = m.to_ascii_uppercase();
         }
+        if let Ok(h) = obj.get::<_, Value>("headers") {
+            headers = parse_headers_init(ctx, bindings, &h)?;
+        }
+        if let Ok(b) = obj.get::<_, Value>("body")
+            && !b.is_null()
+            && !b.is_undefined()
+        {
+            body = Some(to_dom_string(ctx, &b)?.into_bytes());
+        }
+        if let Ok(m) = obj.get::<_, String>("mode") {
+            mode = match m.as_str() {
+                "navigate" => RequestMode::Navigate,
+                "same-origin" => RequestMode::SameOrigin,
+                "no-cors" => RequestMode::NoCors,
+                "cors" => RequestMode::Cors,
+                other => {
+                    reject_with(ctx, &format!("fetch: invalid mode {other:?}"))?;
+                    return Ok(promise.into_value());
+                }
+            };
+        }
+        if let Ok(c) = obj.get::<_, String>("credentials") {
+            credentials = match c.as_str() {
+                "omit" => CredentialsMode::Omit,
+                "same-origin" => CredentialsMode::SameOrigin,
+                "include" => CredentialsMode::Include,
+                other => {
+                    reject_with(ctx, &format!("fetch: invalid credentials {other:?}"))?;
+                    return Ok(promise.into_value());
+                }
+            };
+        }
+        if let Ok(s) = obj.get::<_, Value>("signal")
+            && !s.is_null()
+            && !s.is_undefined()
+        {
+            match s.as_object().and_then(|o| abort_signal_id_of(ctx, o)) {
+                Some(id) => signal_id = Some(id),
+                None => {
+                    reject_with(ctx, "fetch: signal is not an AbortSignal")?;
+                    return Ok(promise.into_value());
+                }
+            }
+        }
+    }
     // An already-aborted signal rejects at once, without starting
     // the backend (Fetch §4.1: "if signal is aborted, reject").
     if let Some(id) = signal_id
@@ -565,7 +582,10 @@ fn fetch_impl<'js>(
         mode,
         credentials,
     };
-    bindings.borrow_mut().pending_fetches.insert(id, request.clone());
+    bindings
+        .borrow_mut()
+        .pending_fetches
+        .insert(id, request.clone());
     bindings
         .borrow_mut()
         .fetch_started
@@ -594,11 +614,11 @@ fn fetch_impl<'js>(
             let fetches = registry_map(ctx, "fetches")?;
             if let Ok(entry) = map_get(ctx, &fetches, id)
                 && let Some(obj) = entry.as_object()
-                    && let Ok(reject_fn) = obj.get::<_, Function>("reject") {
-                        let err: Value =
-                            ctx.eval("new TypeError('fetch: no fetch backend installed')")?;
-                        let _: rquickjs::Result<Value> = reject_fn.call((err,));
-                    }
+                && let Ok(reject_fn) = obj.get::<_, Function>("reject")
+            {
+                let err: Value = ctx.eval("new TypeError('fetch: no fetch backend installed')")?;
+                let _: rquickjs::Result<Value> = reject_fn.call((err,));
+            }
             map_delete(ctx, &fetches, id);
             bindings.borrow_mut().pending_fetches.remove(&id);
         }
@@ -629,15 +649,13 @@ fn parse_headers_init<'js>(
             for i in 0..len {
                 if let Ok(pair) = arr.get::<Value>(i)
                     && let Some(pair_obj) = pair.as_object()
-                        && let Some(pair_arr) = pair_obj.clone().into_array()
-                            && pair_arr.len() >= 2 {
-                                let n: Value = pair_arr.get(0)?;
-                                let v: Value = pair_arr.get(1)?;
-                                out.push((
-                                    to_dom_string(ctx, &n)?,
-                                    to_dom_string(ctx, &v)?,
-                                ));
-                            }
+                    && let Some(pair_arr) = pair_obj.clone().into_array()
+                    && pair_arr.len() >= 2
+                {
+                    let n: Value = pair_arr.get(0)?;
+                    let v: Value = pair_arr.get(1)?;
+                    out.push((to_dom_string(ctx, &n)?, to_dom_string(ctx, &v)?));
+                }
             }
             return Ok(out);
         }
@@ -741,8 +759,7 @@ pub fn resolve_fetch<'js>(
             );
             let response_obj = make_response(ctx, bindings, &response, &url, false)?;
             let resolve: Function = entry_obj.get("resolve")?;
-            let result: rquickjs::Result<Value> =
-                resolve.call((Value::from(response_obj),));
+            let result: rquickjs::Result<Value> = resolve.call((Value::from(response_obj),));
             if let Err(e) = result {
                 bindings
                     .borrow_mut()
@@ -824,8 +841,7 @@ pub fn resolve_stream_event<'js>(
             if let Some(entry_obj) = entry.as_object()
                 && let Ok(resolve) = entry_obj.get::<_, Function>("resolve")
             {
-                let result: rquickjs::Result<Value> =
-                    resolve.call((Value::from(response_obj),));
+                let result: rquickjs::Result<Value> = resolve.call((Value::from(response_obj),));
                 if let Err(e) = result {
                     bindings
                         .borrow_mut()
@@ -1189,13 +1205,14 @@ fn body_value<'js>(
                 })
                 .unwrap_or_default();
             let blob = Object::new(ctx.clone()).map_err(|_| js_null(ctx))?;
-            blob.set("size", bytes.len() as f64).map_err(|_| js_null(ctx))?;
+            blob.set("size", bytes.len() as f64)
+                .map_err(|_| js_null(ctx))?;
             blob.set("type", ty).map_err(|_| js_null(ctx))?;
             Ok(Value::from(blob))
         }
         "arrayBuffer" => {
-            let buffer = ArrayBuffer::new_copy(ctx.clone(), bytes.as_slice())
-                .map_err(|_| js_null(ctx))?;
+            let buffer =
+                ArrayBuffer::new_copy(ctx.clone(), bytes.as_slice()).map_err(|_| js_null(ctx))?;
             buffer.into_js(ctx).map_err(|_| js_null(ctx))
         }
         _ => Ok(js(ctx, String::from_utf8_lossy(&bytes).into_owned())),
@@ -1289,12 +1306,7 @@ pub fn abort_signal<'js>(
                         "The user aborted a request.",
                     );
                 }
-                let _ = reject_body_waiters(
-                    ctx,
-                    bindings,
-                    bid,
-                    "The user aborted a request.",
-                );
+                let _ = reject_body_waiters(ctx, bindings, bid, "The user aborted a request.");
                 bindings.borrow_mut().body_tees.remove(&bid);
             }
             bindings.borrow_mut().fetch_bodies.remove(&fetch_id);
@@ -1326,10 +1338,7 @@ pub fn abort_signal<'js>(
     {
         let func = Function::from_js(ctx, handler)?;
         let event: Object = ctx.eval("new Event('abort')")?;
-        let _: Value = func.call((
-            This(Value::from(signal_obj.clone())),
-            Value::from(event),
-        ))?;
+        let _: Value = func.call((This(Value::from(signal_obj.clone())), Value::from(event)))?;
     }
     Ok(())
 }
@@ -1370,8 +1379,7 @@ pub fn make_response_live<'js>(
         s.next_body_id += 1;
         s.response_bodies.insert(id, response.body.clone());
         s.response_headers.insert(id, response.headers.clone());
-        s.response_urls
-            .insert(id, (url.to_string(), redirected));
+        s.response_urls.insert(id, (url.to_string(), redirected));
         id
     };
     let status_text = if response.status_text.is_empty() {
@@ -1514,7 +1522,9 @@ fn install_response_prototype<'js>(
         .prop(
             "status",
             Accessor::from(
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      This(this): This<Object<'js>>|
+                      -> rquickjs::Result<Value<'js>> {
                     let _ = ctx;
                     this.get("status")
                 },
@@ -1525,7 +1535,9 @@ fn install_response_prototype<'js>(
         .prop(
             "statusText",
             Accessor::from(
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      This(this): This<Object<'js>>|
+                      -> rquickjs::Result<Value<'js>> {
                     let _ = ctx;
                     this.get("statusText")
                 },
@@ -1541,7 +1553,9 @@ fn install_response_prototype<'js>(
         .prop(
             "type",
             Accessor::from(
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      This(this): This<Object<'js>>|
+                      -> rquickjs::Result<Value<'js>> {
                     let _ = ctx;
                     this.get("type")
                 },
@@ -1619,8 +1633,7 @@ fn install_response_prototype<'js>(
                         .as_object()
                         .and_then(|o| o.get::<_, String>("message").ok())
                         .unwrap_or_else(|| "JSON parse error".to_string());
-                    let reason: Value =
-                        ctx.eval(format!("new SyntaxError({msg:?})"))?;
+                    let reason: Value = ctx.eval(format!("new SyntaxError({msg:?})"))?;
                     let _: Value = reject.call((reason,))?;
                 }
             }
@@ -1641,7 +1654,9 @@ fn install_response_prototype<'js>(
             .prop(
                 prop,
                 Accessor::from(
-                    move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                    move |ctx: Ctx<'js>,
+                          This(this): This<Object<'js>>|
+                          -> rquickjs::Result<Value<'js>> {
                         let _ = ctx;
                         this.get(prop)
                     },
@@ -1672,7 +1687,11 @@ fn install_response_prototype<'js>(
             }
             let (size, ty) = {
                 let s = b.borrow();
-                let size = s.response_bodies.get(&body_id).map(|v| v.len()).unwrap_or(0);
+                let size = s
+                    .response_bodies
+                    .get(&body_id)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
                 let ty = s
                     .response_headers
                     .get(&body_id)
@@ -1747,19 +1766,12 @@ fn install_response_prototype<'js>(
                 Some(id) => {
                     let s = b.borrow();
                     let status = this.get::<_, f64>("status").unwrap_or(200.0) as u16;
-                    let status_text = this
-                        .get::<_, String>("statusText")
-                        .unwrap_or_default();
-                    let ty = response_type_from_str(
-                        &this.get::<_, String>("type").unwrap_or_default(),
-                    );
+                    let status_text = this.get::<_, String>("statusText").unwrap_or_default();
+                    let ty =
+                        response_type_from_str(&this.get::<_, String>("type").unwrap_or_default());
                     let headers = s.response_headers.get(&id).cloned().unwrap_or_default();
                     let body = s.response_bodies.get(&id).cloned().unwrap_or_default();
-                    let (url, redirected) = s
-                        .response_urls
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_default();
+                    let (url, redirected) = s.response_urls.get(&id).cloned().unwrap_or_default();
                     (status, status_text, ty, headers, body, url, redirected)
                 }
                 None => (
@@ -1782,21 +1794,18 @@ fn install_response_prototype<'js>(
             // A clone of a still-streaming body gets a LIVE stream
             // (see `make_response_live`) and registers as a tee of
             // the source, so later chunks fan out to it.
-            let live = body_id
-                .is_some_and(|id| !b.borrow().response_complete.contains(&id));
-            let clone_obj =
-                make_response_live(&ctx, &b, &response, &url, redirected, live)?;
+            let live = body_id.is_some_and(|id| !b.borrow().response_complete.contains(&id));
+            let clone_obj = make_response_live(&ctx, &b, &response, &url, redirected, live)?;
             if live
-                && let (Some(source_id), Some(clone_id)) = (
-                    body_id,
-                    body_id_of(&ctx, &clone_obj, RESPONSE_SYMBOL),
-                ) {
-                    b.borrow_mut()
-                        .body_tees
-                        .entry(source_id)
-                        .or_default()
-                        .push(clone_id);
-                }
+                && let (Some(source_id), Some(clone_id)) =
+                    (body_id, body_id_of(&ctx, &clone_obj, RESPONSE_SYMBOL))
+            {
+                b.borrow_mut()
+                    .body_tees
+                    .entry(source_id)
+                    .or_default()
+                    .push(clone_id);
+            }
             Ok(Value::from(clone_obj))
         },
     )
@@ -1818,7 +1827,10 @@ fn install_response_prototype<'js>(
     let b = Rc::clone(bindings);
     let factory = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, body: Opt<Value<'js>>, init: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              body: Opt<Value<'js>>,
+              init: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             let bytes = match body.0 {
                 Some(v) if !v.is_null() && !v.is_undefined() => {
                     to_dom_string(&ctx, &v)?.into_bytes()
@@ -1829,17 +1841,18 @@ fn install_response_prototype<'js>(
             let mut status_text = String::new();
             let mut headers: Vec<(String, String)> = Vec::new();
             if let Some(init) = init.0
-                && let Some(obj) = init.as_object() {
-                    if let Ok(s) = obj.get::<_, f64>("status") {
-                        status = s as u16;
-                    }
-                    if let Ok(t) = obj.get::<_, String>("statusText") {
-                        status_text = t;
-                    }
-                    if let Ok(h) = obj.get::<_, Value>("headers") {
-                        headers = parse_headers_init(&ctx, &b, &h)?;
-                    }
+                && let Some(obj) = init.as_object()
+            {
+                if let Ok(s) = obj.get::<_, f64>("status") {
+                    status = s as u16;
                 }
+                if let Ok(t) = obj.get::<_, String>("statusText") {
+                    status_text = t;
+                }
+                if let Ok(h) = obj.get::<_, Value>("headers") {
+                    headers = parse_headers_init(&ctx, &b, &h)?;
+                }
+            }
             let response = FetchResponse {
                 status,
                 status_text,
@@ -1865,7 +1878,12 @@ fn install_response_prototype<'js>(
     let globals = ctx.globals();
     let response_ctor: Object = globals.get("Response").map_err(|e| e.to_string())?;
     response_ctor
-        .set("prototype", protos.get::<_, Object>("response").map_err(|e| e.to_string())?)
+        .set(
+            "prototype",
+            protos
+                .get::<_, Object>("response")
+                .map_err(|e| e.to_string())?,
+        )
         .map_err(|e| format!("Response.prototype: {e}"))?;
     Ok(())
 }
@@ -1880,11 +1898,19 @@ fn install_headers_prototype<'js>(
     let b = Rc::clone(bindings);
     let get_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
                 return Ok(js_null(&ctx));
             };
-            let headers = b.borrow().response_headers.get(&id).cloned().unwrap_or_default();
+            let headers = b
+                .borrow()
+                .response_headers
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             let want = name.to_ascii_lowercase();
             // `get` returns the values for the name combined with
             // `", "` (Fetch §5.2.6) — a single value reads unchanged.
@@ -1908,11 +1934,19 @@ fn install_headers_prototype<'js>(
     let b = Rc::clone(bindings);
     let has_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<bool> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<bool> {
             let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
                 return Ok(false);
             };
-            let headers = b.borrow().response_headers.get(&id).cloned().unwrap_or_default();
+            let headers = b
+                .borrow()
+                .response_headers
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             let want = name.to_ascii_lowercase();
             Ok(headers.iter().any(|(n, _)| n.to_ascii_lowercase() == want))
         },
@@ -1925,11 +1959,20 @@ fn install_headers_prototype<'js>(
     let b = Rc::clone(bindings);
     let set_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>, value: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>,
+              value: Coerced<String>|
+              -> rquickjs::Result<()> {
             let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
                 return Err(throw_type_error(&ctx, "called on a non-Headers object"));
             };
-            let mut headers = b.borrow().response_headers.get(&id).cloned().unwrap_or_default();
+            let mut headers = b
+                .borrow()
+                .response_headers
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             let want = name.to_ascii_lowercase();
             // `set` replaces *all* values for the name with one.
             headers.retain(|(n, _)| n.to_ascii_lowercase() != want);
@@ -1946,11 +1989,20 @@ fn install_headers_prototype<'js>(
     let b = Rc::clone(bindings);
     let append_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>, value: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>,
+              value: Coerced<String>|
+              -> rquickjs::Result<()> {
             let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
                 return Err(throw_type_error(&ctx, "called on a non-Headers object"));
             };
-            let mut headers = b.borrow().response_headers.get(&id).cloned().unwrap_or_default();
+            let mut headers = b
+                .borrow()
+                .response_headers
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             headers.push((name.to_string(), value.to_string()));
             b.borrow_mut().response_headers.insert(id, headers);
             Ok(())
@@ -1965,11 +2017,19 @@ fn install_headers_prototype<'js>(
     let b = Rc::clone(bindings);
     let delete_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<()> {
             let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
                 return Err(throw_type_error(&ctx, "called on a non-Headers object"));
             };
-            let mut headers = b.borrow().response_headers.get(&id).cloned().unwrap_or_default();
+            let mut headers = b
+                .borrow()
+                .response_headers
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             let want = name.to_ascii_lowercase();
             headers.retain(|(n, _)| n.to_ascii_lowercase() != want);
             b.borrow_mut().response_headers.insert(id, headers);
@@ -1994,7 +2054,12 @@ fn install_headers_prototype<'js>(
                 let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
                     return Ok(Value::from(Array::new(ctx.clone())?));
                 };
-                let headers = b.borrow().response_headers.get(&id).cloned().unwrap_or_default();
+                let headers = b
+                    .borrow()
+                    .response_headers
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_default();
                 let arr = Array::new(ctx.clone())?;
                 for (i, (n, v)) in normalized_headers(&headers).into_iter().enumerate() {
                     let item = match which {
@@ -2013,18 +2078,29 @@ fn install_headers_prototype<'js>(
             },
         )
         .map_err(|e| format!("Headers.{name}: {e}"))?;
-        proto.set(name, f).map_err(|e| format!("Headers.{name}: {e}"))?;
+        proto
+            .set(name, f)
+            .map_err(|e| format!("Headers.{name}: {e}"))?;
     }
 
     // `forEach(callback, thisArg?)`: `callback(value, key, headers)`.
     let b = Rc::clone(bindings);
     let for_each_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, callback: Function<'js>, this_arg: Opt<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              callback: Function<'js>,
+              this_arg: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
             let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
                 return Ok(());
             };
-            let headers = b.borrow().response_headers.get(&id).cloned().unwrap_or_default();
+            let headers = b
+                .borrow()
+                .response_headers
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             let this_value = this_arg.0.unwrap_or_else(|| Value::from(this.clone()));
             for (n, v) in normalized_headers(&headers) {
                 let _: Value = callback.call((
@@ -2045,8 +2121,7 @@ fn install_headers_prototype<'js>(
     // `for (const [k, v] of headers)`: the default iterator is
     // `entries` (via a real `{ next() }` iterator — see
     // `install_entries_iterator`).
-    super::install_entries_iterator(ctx, &proto)
-        .map_err(|e| format!("Headers iterator: {e}"))?;
+    super::install_entries_iterator(ctx, &proto).map_err(|e| format!("Headers iterator: {e}"))?;
 
     protos
         .set("headers", proto)
@@ -2086,7 +2161,12 @@ fn install_headers_prototype<'js>(
     let globals = ctx.globals();
     let headers_ctor: Object = globals.get("Headers").map_err(|e| e.to_string())?;
     headers_ctor
-        .set("prototype", protos.get::<_, Object>("headers").map_err(|e| e.to_string())?)
+        .set(
+            "prototype",
+            protos
+                .get::<_, Object>("headers")
+                .map_err(|e| e.to_string())?,
+        )
         .map_err(|e| format!("Headers.prototype: {e}"))?;
     Ok(())
 }
@@ -2153,25 +2233,26 @@ fn install_request_prototype<'js>(
     // `url` / `method`: read the stored request.
     for prop in ["url", "method"] {
         let b = Rc::clone(bindings);
-        let get = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-            let Some(id) = request_id_of(&ctx, &this) else {
-                return Ok(js(&ctx, ""));
+        let get =
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                let Some(id) = request_id_of(&ctx, &this) else {
+                    return Ok(js(&ctx, ""));
+                };
+                Ok(js(
+                    &ctx,
+                    b.borrow()
+                        .requests
+                        .get(&id)
+                        .map(|r| {
+                            if prop == "url" {
+                                r.url.clone()
+                            } else {
+                                r.method.clone()
+                            }
+                        })
+                        .unwrap_or_default(),
+                ))
             };
-            Ok(js(
-                &ctx,
-                b.borrow()
-                    .requests
-                    .get(&id)
-                    .map(|r| {
-                        if prop == "url" {
-                            r.url.clone()
-                        } else {
-                            r.method.clone()
-                        }
-                    })
-                    .unwrap_or_default(),
-            ))
-        };
         proto
             .prop(prop, Accessor::from(get))
             .map_err(|e| format!("Request.{prop}: {e}"))?;
@@ -2180,44 +2261,46 @@ fn install_request_prototype<'js>(
     // `headers`: the `Headers` object sharing the stored list
     // (cached per request, so `req.headers === req.headers`).
     let b = Rc::clone(bindings);
-    let get_headers = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(id) = request_id_of(&ctx, &this) else {
-            return Err(throw_type_error(&ctx, "called on a non-Request object"));
+    let get_headers =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(id) = request_id_of(&ctx, &this) else {
+                return Err(throw_type_error(&ctx, "called on a non-Request object"));
+            };
+            let headers_id = b
+                .borrow()
+                .requests
+                .get(&id)
+                .map(|r| r.headers_id)
+                .unwrap_or(0);
+            let map = registry_map(&ctx, "headers")?;
+            let existing = map_get(&ctx, &map, headers_id)?;
+            if let Some(obj) = existing.as_object() {
+                return Ok(obj.clone().into_value());
+            }
+            let headers_obj = make_headers_object(&ctx, &b, headers_id)?;
+            map_set(&ctx, &map, headers_id, Value::from(headers_obj.clone()))?;
+            Ok(Value::from(headers_obj))
         };
-        let headers_id = b
-            .borrow()
-            .requests
-            .get(&id)
-            .map(|r| r.headers_id)
-            .unwrap_or(0);
-        let map = registry_map(&ctx, "headers")?;
-        let existing = map_get(&ctx, &map, headers_id)?;
-        if let Some(obj) = existing.as_object() {
-            return Ok(obj.clone().into_value());
-        }
-        let headers_obj = make_headers_object(&ctx, &b, headers_id)?;
-        map_set(&ctx, &map, headers_id, Value::from(headers_obj.clone()))?;
-        Ok(Value::from(headers_obj))
-    };
     proto
         .prop("headers", Accessor::from(get_headers))
         .map_err(|e| format!("Request.headers: {e}"))?;
 
     // `signal`: the attached `AbortSignal` object (`null` when none).
     let b = Rc::clone(bindings);
-    let get_signal = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(id) = request_id_of(&ctx, &this) else {
-            return Ok(js_null(&ctx));
-        };
-        let signal_id = b.borrow().requests.get(&id).and_then(|r| r.signal_id);
-        match signal_id {
-            Some(signal_id) => {
-                let signals = registry_map(&ctx, "abortSignals")?;
-                map_get(&ctx, &signals, signal_id)
+    let get_signal =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(id) = request_id_of(&ctx, &this) else {
+                return Ok(js_null(&ctx));
+            };
+            let signal_id = b.borrow().requests.get(&id).and_then(|r| r.signal_id);
+            match signal_id {
+                Some(signal_id) => {
+                    let signals = registry_map(&ctx, "abortSignals")?;
+                    map_get(&ctx, &signals, signal_id)
+                }
+                None => Ok(js_null(&ctx)),
             }
-            None => Ok(js_null(&ctx)),
-        }
-    };
+        };
     proto
         .prop("signal", Accessor::from(get_signal))
         .map_err(|e| format!("Request.signal: {e}"))?;
@@ -2232,7 +2315,10 @@ fn install_request_prototype<'js>(
     let b = Rc::clone(bindings);
     let factory = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, input: Value<'js>, init: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              input: Value<'js>,
+              init: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             let mut stored = if let Some(s) = input.as_string() {
                 StoredRequest {
                     url: s.to_string().unwrap_or_default(),
@@ -2286,12 +2372,14 @@ fn install_request_prototype<'js>(
                     b.borrow_mut().response_headers.insert(headers_id, headers);
                 }
                 if let Ok(body) = obj.get::<_, Value>("body")
-                    && !body.is_null() && !body.is_undefined()
+                    && !body.is_null()
+                    && !body.is_undefined()
                 {
                     stored.body = Some(to_dom_string(&ctx, &body)?.into_bytes());
                 }
                 if let Ok(s) = obj.get::<_, Value>("signal")
-                    && !s.is_null() && !s.is_undefined()
+                    && !s.is_null()
+                    && !s.is_undefined()
                 {
                     match s.as_object().and_then(|o| abort_signal_id_of(&ctx, o)) {
                         Some(id) => stored.signal_id = Some(id),
@@ -2334,7 +2422,12 @@ fn install_request_prototype<'js>(
     let globals = ctx.globals();
     let request_ctor: Object = globals.get("Request").map_err(|e| e.to_string())?;
     request_ctor
-        .set("prototype", protos.get::<_, Object>("request").map_err(|e| e.to_string())?)
+        .set(
+            "prototype",
+            protos
+                .get::<_, Object>("request")
+                .map_err(|e| e.to_string())?,
+        )
         .map_err(|e| format!("Request.prototype: {e}"))?;
     Ok(())
 }
@@ -2349,19 +2442,18 @@ fn install_abort_prototypes<'js>(
     bindings: &Rc<RefCell<BindingState>>,
 ) -> Result<(), String> {
     let protos = registry_map(ctx, "prototypes").map_err(|e| format!("prototypes map: {e}"))?;
-    let signal_proto = Object::new(ctx.clone()).map_err(|e| format!("AbortSignal prototype: {e}"))?;
+    let signal_proto =
+        Object::new(ctx.clone()).map_err(|e| format!("AbortSignal prototype: {e}"))?;
 
     // `aborted`: read the signal state.
     let b = Rc::clone(bindings);
-    let get_aborted = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
-        let Some(id) = abort_signal_id_of(&ctx, &this) else {
-            return Ok(false);
+    let get_aborted =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
+            let Some(id) = abort_signal_id_of(&ctx, &this) else {
+                return Ok(false);
+            };
+            Ok(b.borrow().abort_signals.get(&id).is_some_and(|s| s.aborted))
         };
-        Ok(b.borrow()
-            .abort_signals
-            .get(&id)
-            .is_some_and(|s| s.aborted))
-    };
     signal_proto
         .prop("aborted", Accessor::from(get_aborted))
         .map_err(|e| format!("AbortSignal.aborted: {e}"))?;
@@ -2374,11 +2466,7 @@ fn install_abort_prototypes<'js>(
             let Some(id) = abort_signal_id_of(&ctx, &this) else {
                 return Ok(());
             };
-            if b.borrow()
-                .abort_signals
-                .get(&id)
-                .is_some_and(|s| s.aborted)
-            {
+            if b.borrow().abort_signals.get(&id).is_some_and(|s| s.aborted) {
                 let err = make_dom_error(&ctx, "AbortError", "The user aborted a request.")?;
                 return Err(ctx.throw(err));
             }
@@ -2448,16 +2536,14 @@ fn install_abort_prototypes<'js>(
     )
     .map_err(|e| format!("install AbortController: {e}"))?;
     let globals = ctx.globals();
-    let controller_ctor: Object = globals
-        .get("AbortController")
-        .map_err(|e| e.to_string())?;
+    let controller_ctor: Object = globals.get("AbortController").map_err(|e| e.to_string())?;
     // `AbortController.prototype` is a plain object (only `abort`
     // lives on the instance); `AbortSignal` is exposed as a
     // constructor-shaped object whose prototype is the signal
     // prototype, so `signal instanceof AbortSignal` holds — but
     // `new AbortSignal()` itself throws (spec: no public constructor).
-    let controller_proto = Object::new(ctx.clone())
-        .map_err(|e| format!("AbortController prototype: {e}"))?;
+    let controller_proto =
+        Object::new(ctx.clone()).map_err(|e| format!("AbortController prototype: {e}"))?;
     controller_ctor
         .set("prototype", controller_proto)
         .map_err(|e| format!("AbortController.prototype: {e}"))?;
@@ -2471,7 +2557,9 @@ fn install_abort_prototypes<'js>(
     signal_ctor
         .set(
             "prototype",
-            protos.get::<_, Object>("abortSignal").map_err(|e| e.to_string())?,
+            protos
+                .get::<_, Object>("abortSignal")
+                .map_err(|e| e.to_string())?,
         )
         .map_err(|e| format!("AbortSignal.prototype: {e}"))?;
     Ok(())

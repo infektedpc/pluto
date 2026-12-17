@@ -28,24 +28,23 @@ use rquickjs::object::{Accessor, Property};
 use rquickjs::{Array, Coerced, Ctx, FromJs, Function, Object, Symbol, Value};
 use url::Url;
 
-use crate::bindings::events::{
-    dispatch_to_target, install_element_event_handler_property,
-    install_event_handler_property, install_window_listeners,
-    GLOBAL_EVENT_HANDLER_NAMES,
-};
 use crate::bindings::blob;
 use crate::bindings::custom_elements::{
     ce_attribute, ce_created, ce_removed, ce_subtree, key_is_connected,
 };
+use crate::bindings::events::{
+    GLOBAL_EVENT_HANDLER_NAMES, dispatch_to_target, install_element_event_handler_property,
+    install_event_handler_property, install_window_listeners,
+};
 use crate::bindings::media;
 use crate::bindings::range;
-use crate::event_loop::{TaskKind, TaskSource};
 use crate::bindings::{
     BindingState, CANVAS_GRADIENT_SYMBOL, DOMKEY_SYMBOL, URL_SYMBOL, WINDOW_TARGET_ID,
-    dom_key_of_this, dom_key_of_this_opt, format_console_arg, js, js_null, map_get,
-    map_set, registry, registry_map, throw_dom, throw_host_error, throw_named,
-    throw_type_error, to_dom_string, wrapper_delete, wrapper_get, wrapper_id_of, wrapper_set,
+    dom_key_of_this, dom_key_of_this_opt, format_console_arg, js, js_null, map_get, map_set,
+    registry, registry_map, throw_dom, throw_host_error, throw_named, throw_type_error,
+    to_dom_string, wrapper_delete, wrapper_get, wrapper_id_of, wrapper_set,
 };
+use crate::event_loop::{TaskKind, TaskSource};
 use crate::host::{
     AnimateSpec, AnimationInfo, BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasGradientSpec,
     CanvasOutcome, CanvasPaintSpec, DomHost, DomKey, WaapiOp, WaapiStep,
@@ -246,7 +245,13 @@ fn set_scroll_axis<'js>(
         let other = host
             .document_element()
             .and_then(|d| host.box_metrics(d))
-            .map(|dm| if is_top { dm.scroll_left } else { dm.scroll_top })
+            .map(|dm| {
+                if is_top {
+                    dm.scroll_left
+                } else {
+                    dm.scroll_top
+                }
+            })
             .unwrap_or(if is_top { m.scroll_left } else { m.scroll_top });
         let (x, y) = if is_top { (other, v) } else { (v, other) };
         host.request_viewport_scroll(x, y);
@@ -278,14 +283,8 @@ fn parse_scroll_args<'js>(
         f64::from_js(ctx, v.clone()).ok().filter(|n| n.is_finite())
     };
     if let Some(obj) = arg0.as_object() {
-        let left = obj
-            .get::<_, Value<'js>>("left")
-            .ok()
-            .and_then(|v| num(&v));
-        let top = obj
-            .get::<_, Value<'js>>("top")
-            .ok()
-            .and_then(|v| num(&v));
+        let left = obj.get::<_, Value<'js>>("left").ok().and_then(|v| num(&v));
+        let top = obj.get::<_, Value<'js>>("top").ok().and_then(|v| num(&v));
         (left, top)
     } else {
         (num(arg0), arg1.and_then(num))
@@ -488,8 +487,7 @@ fn inner_text_walk(host: &mut dyn DomHost, key: DomKey, in_pre: bool, out: &mut 
                 || host
                     .computed_style(key, "white-space")
                     .map(|w| {
-                        w.eq_ignore_ascii_case("pre")
-                            || w.to_ascii_lowercase().starts_with("pre-")
+                        w.eq_ignore_ascii_case("pre") || w.to_ascii_lowercase().starts_with("pre-")
                     })
                     .unwrap_or(false);
             // Record 116: a `<select>` shows only its selected
@@ -536,8 +534,14 @@ fn inner_text_walk(host: &mut dyn DomHost, key: DomKey, in_pre: bool, out: &mut 
 /// option concatenated.
 fn inner_text_of(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) -> String {
     let mut host = host.borrow_mut();
+    inner_text_of_host(&mut **host, key)
+}
+
+/// `innerText` over a bare host (tok-js op 1092 shares this
+/// exact computation with the QuickJS getter).
+pub(crate) fn inner_text_of_host(host: &mut dyn DomHost, key: DomKey) -> String {
     let mut out = String::new();
-    inner_text_walk(&mut **host, key, false, &mut out);
+    inner_text_walk(host, key, false, &mut out);
     let mut result = String::new();
     let mut prev_nl = true;
     for ch in out.chars() {
@@ -565,7 +569,8 @@ pub fn wrap_node<'js>(
     state: &Rc<RefCell<BindingState>>,
     key: DomKey,
 ) -> rquickjs::Result<Object<'js>> {
-    let host = host_of(state).map_err(|e| rquickjs::Error::new_from_js_message("DomKey", "Object", e))?;
+    let host =
+        host_of(state).map_err(|e| rquickjs::Error::new_from_js_message("DomKey", "Object", e))?;
     if !host.borrow().validate(key) {
         return Err(rquickjs::Error::new_from_js_message(
             "DomKey",
@@ -650,7 +655,8 @@ pub fn document_wrapper<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<BindingState>>,
 ) -> rquickjs::Result<Object<'js>> {
-    let host = host_of(state).map_err(|e| rquickjs::Error::new_from_js_message("DomKey", "Object", e))?;
+    let host =
+        host_of(state).map_err(|e| rquickjs::Error::new_from_js_message("DomKey", "Object", e))?;
     let Some(root) = host.borrow().document_node() else {
         return Err(rquickjs::Error::new_from_js_message(
             "DomKey",
@@ -745,7 +751,9 @@ pub fn sync_named_properties(ctx: &Ctx<'_>, state: &Rc<RefCell<BindingState>>) {
         }
         if let Some(k) = key
             && let Ok(current) = globals.get::<_, Value>(name.as_str())
-            && sym.as_ref().and_then(|s| wrapper_key_with_symbol(state, &current, s))
+            && sym
+                .as_ref()
+                .and_then(|s| wrapper_key_with_symbol(state, &current, s))
                 != Some(*k)
         {
             // The page assigned its own value over ours.
@@ -759,16 +767,16 @@ pub fn sync_named_properties(ctx: &Ctx<'_>, state: &Rc<RefCell<BindingState>>) {
             continue;
         }
         let was_installed = previous_by_name.get(name.as_str()).map(|k| (name, k));
-        if was_installed.is_none()
-            && globals.contains_key(name.as_str()).unwrap_or(false)
-        {
+        if was_installed.is_none() && globals.contains_key(name.as_str()).unwrap_or(false) {
             // An own (or inherited) property already answers to
             // this name — it shadows the named property.
             continue;
         }
         if let Some((_, Some(old_key))) = was_installed
             && let Ok(current) = globals.get::<_, Value>(name.as_str())
-            && sym.as_ref().and_then(|s| wrapper_key_with_symbol(state, &current, s))
+            && sym
+                .as_ref()
+                .and_then(|s| wrapper_key_with_symbol(state, &current, s))
                 != Some(*old_key)
         {
             state.borrow_mut().named_shadowed.push(name.clone());
@@ -952,8 +960,7 @@ pub fn install_prototypes<'js>(
     protos
         .set("canvasElement", canvas)
         .map_err(|e| format!("prototypes canvasElement: {e}"))?;
-    install_image_constructor(ctx, bindings)
-        .map_err(|e| format!("install Image: {e}"))?;
+    install_image_constructor(ctx, bindings).map_err(|e| format!("install Image: {e}"))?;
 
     // --- HTMLMediaElement.prototype (proto: Element.prototype) ---
     // Only `<video>` / `<audio>` wrappers chain here (via the
@@ -1006,8 +1013,8 @@ pub fn install_prototypes<'js>(
     }
 
     // --- Text.prototype (proto: Node.prototype) ---
-    let text = Object::new_proto(ctx.clone(), Some(&node))
-        .map_err(|e| format!("Text prototype: {e}"))?;
+    let text =
+        Object::new_proto(ctx.clone(), Some(&node)).map_err(|e| format!("Text prototype: {e}"))?;
     install_text_methods(ctx, bindings, &text)?;
     protos
         .set("text", text)
@@ -1019,8 +1026,8 @@ pub fn install_prototypes<'js>(
     // `Attr.prototype instanceof Node` hold. Attrs are NOT host
     // nodes — they carry no DomKey — so tree surgery rejects
     // them (see `is_attr_value`).
-    let attr = Object::new_proto(ctx.clone(), Some(&node))
-        .map_err(|e| format!("Attr prototype: {e}"))?;
+    let attr =
+        Object::new_proto(ctx.clone(), Some(&node)).map_err(|e| format!("Attr prototype: {e}"))?;
     protos
         .set("attr", attr)
         .map_err(|e| format!("prototypes attr: {e}"))?;
@@ -1067,7 +1074,8 @@ pub fn install_prototypes<'js>(
         .map_err(|e| format!("prototypes range: {e}"))?;
 
     // --- Selection.prototype (plain object, same) ---
-    let selection_proto = Object::new(ctx.clone()).map_err(|e| format!("Selection prototype: {e}"))?;
+    let selection_proto =
+        Object::new(ctx.clone()).map_err(|e| format!("Selection prototype: {e}"))?;
     range::install_selection_methods(ctx, bindings, &selection_proto)?;
     protos
         .set("selection", selection_proto)
@@ -1221,8 +1229,7 @@ pub fn install_dom_constructors<'js>(
         )
         .map(|f| f.with_constructor(true))
         .map_err(|e| format!("{global_name} constructor: {e}"))?;
-        let protos = registry_map(ctx, "prototypes")
-            .map_err(|e| format!("prototypes map: {e}"))?;
+        let protos = registry_map(ctx, "prototypes").map_err(|e| format!("prototypes map: {e}"))?;
         let proto: Object = protos
             .get("text")
             .map_err(|e| format!("prototype text: {e}"))?;
@@ -1277,15 +1284,10 @@ pub(crate) fn def_accessor<'js, G, S>(
     set: S,
 ) -> Result<(), String>
 where
-    G: rquickjs::function::IntoJsFunc<'js, (Ctx<'js>, rquickjs::function::This<Object<'js>>)>
-        + 'js,
+    G: rquickjs::function::IntoJsFunc<'js, (Ctx<'js>, rquickjs::function::This<Object<'js>>)> + 'js,
     S: rquickjs::function::IntoJsFunc<
             'js,
-            (
-                Ctx<'js>,
-                rquickjs::function::This<Object<'js>>,
-                Value<'js>,
-            ),
+            (Ctx<'js>, rquickjs::function::This<Object<'js>>, Value<'js>),
         > + 'js,
 {
     let _ = ctx;
@@ -1302,8 +1304,7 @@ pub(crate) fn def_getter<'js, G>(
     get: G,
 ) -> Result<(), String>
 where
-    G: rquickjs::function::IntoJsFunc<'js, (Ctx<'js>, rquickjs::function::This<Object<'js>>)>
-        + 'js,
+    G: rquickjs::function::IntoJsFunc<'js, (Ctx<'js>, rquickjs::function::This<Object<'js>>)> + 'js,
 {
     let _ = ctx;
     proto
@@ -1348,7 +1349,10 @@ fn sibling_value<'js>(
     let neighbour = match which {
         SiblingWhich::First => host.borrow().children(key).into_iter().next(),
         SiblingWhich::Last => host.borrow().children(key).into_iter().last(),
-        SiblingWhich::Previous | SiblingWhich::Next | SiblingWhich::PreviousElement | SiblingWhich::NextElement => {
+        SiblingWhich::Previous
+        | SiblingWhich::Next
+        | SiblingWhich::PreviousElement
+        | SiblingWhich::NextElement => {
             let Some(parent) = host.borrow().parent(key) else {
                 return Ok(js_null(ctx));
             };
@@ -1359,8 +1363,12 @@ fn sibling_value<'js>(
             match which {
                 SiblingWhich::Previous => pos.checked_sub(1).and_then(|i| kids.get(i).copied()),
                 SiblingWhich::Next => kids.get(pos + 1).copied(),
-                SiblingWhich::PreviousElement => kids[..pos].iter().rev().copied().find(|k| is_element(*k)),
-                SiblingWhich::NextElement => kids[pos + 1..].iter().copied().find(|k| is_element(*k)),
+                SiblingWhich::PreviousElement => {
+                    kids[..pos].iter().rev().copied().find(|k| is_element(*k))
+                }
+                SiblingWhich::NextElement => {
+                    kids[pos + 1..].iter().copied().find(|k| is_element(*k))
+                }
                 _ => unreachable!(),
             }
         }
@@ -1394,10 +1402,7 @@ pub(crate) fn ancestor_chain(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) 
 
 /// Parent in the flattened tree (record 160): an assigned node's
 /// slot, a shadow root's host, otherwise the light parent.
-pub(crate) fn composed_parent(
-    host: &Rc<RefCell<Box<dyn DomHost>>>,
-    key: DomKey,
-) -> Option<DomKey> {
+pub(crate) fn composed_parent(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) -> Option<DomKey> {
     if let Some(h) = host.borrow().shadow_host(key) {
         return Some(h);
     }
@@ -1408,10 +1413,7 @@ pub(crate) fn composed_parent(
 }
 
 /// Ancestor chain in the flattened tree, self first (record 160).
-pub(crate) fn composed_chain(
-    host: &Rc<RefCell<Box<dyn DomHost>>>,
-    key: DomKey,
-) -> Vec<DomKey> {
+pub(crate) fn composed_chain(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) -> Vec<DomKey> {
     let mut chain = vec![key];
     let mut cur = key;
     while let Some(p) = composed_parent(host, cur) {
@@ -1500,7 +1502,10 @@ fn normalize_subtree(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) {
                     break;
                 }
                 if i + 1 < kids.len() && host.borrow().node_type(kids[i + 1]) == Some(3) {
-                    let next = host.borrow().character_data(kids[i + 1]).unwrap_or_default();
+                    let next = host
+                        .borrow()
+                        .character_data(kids[i + 1])
+                        .unwrap_or_default();
                     let merged = format!("{data}{next}");
                     if host.borrow_mut().set_character_data(kid, &merged)
                         && host.borrow_mut().remove_child(key, kids[i + 1]).is_ok()
@@ -1528,37 +1533,47 @@ fn install_node_methods<'js>(
 ) -> Result<(), String> {
     // textContent (getter + setter).
     let b = Rc::clone(bindings);
-    let get_text = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
+    let get_text =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            if !host.borrow().validate(key) {
+                evict_wrapper(&ctx, &b, key);
+                return Ok(js_null(&ctx));
+            }
+            Ok(match host.borrow().text_content(key) {
+                Some(t) => js(&ctx, t),
+                None => js_null(&ctx),
+            })
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        if !host.borrow().validate(key) {
-            evict_wrapper(&ctx, &b, key);
-            return Ok(js_null(&ctx));
-        }
-        Ok(match host.borrow().text_content(key) {
-            Some(t) => js(&ctx, t),
-            None => js_null(&ctx),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_text = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_text = move |ctx: Ctx<'js>,
+                         This(this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
         if !host.borrow().validate(key) {
             evict_wrapper(&ctx, &b, key);
-            return Err(throw_type_error(&ctx, "the node is no longer in the document"));
+            return Err(throw_type_error(
+                &ctx,
+                "the node is no longer in the document",
+            ));
         }
         let text = to_dom_string(&ctx, &value)?;
         // Record 156: the old children are about to be removed;
         // upgraded custom elements among them disconnect.
         let old_children = host.borrow().children(key);
         if !host.borrow_mut().set_text_content(key, &text) {
-            return Err(throw_type_error(&ctx, "the node is no longer in the document"));
+            return Err(throw_type_error(
+                &ctx,
+                "the node is no longer in the document",
+            ));
         }
         for child in old_children {
             ce_removed(&ctx, &b, child);
@@ -1569,20 +1584,25 @@ fn install_node_methods<'js>(
 
     // parentNode.
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "parentNode", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        if !host.borrow().validate(key) {
-            evict_wrapper(&ctx, &b, key);
-            return Ok(js_null(&ctx));
-        }
-        wrap_or_null(&ctx, &b, host.borrow().parent(key))
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "parentNode",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            if !host.borrow().validate(key) {
+                evict_wrapper(&ctx, &b, key);
+                return Ok(js_null(&ctx));
+            }
+            wrap_or_null(&ctx, &b, host.borrow().parent(key))
+        },
+    )?;
 
     // parentElement (record 126): the parent, but only when it is
     // an Element — `null` for a Document / DocumentFragment parent.
@@ -1592,50 +1612,58 @@ fn install_node_methods<'js>(
     // setup threw, zero tests registered, and `all_done()` stayed
     // false forever.
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "parentElement", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        if !host.borrow().validate(key) {
-            evict_wrapper(&ctx, &b, key);
-            return Ok(js_null(&ctx));
-        }
-        let parent = host.borrow().parent(key);
-        match parent {
-            Some(p) if host.borrow().node_type(p) == Some(1) => {
-                wrap_or_null(&ctx, &b, Some(p))
+    def_getter(
+        ctx,
+        node,
+        "parentElement",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            if !host.borrow().validate(key) {
+                evict_wrapper(&ctx, &b, key);
+                return Ok(js_null(&ctx));
             }
-            _ => Ok(js_null(&ctx)),
-        }
-    })?;
+            let parent = host.borrow().parent(key);
+            match parent {
+                Some(p) if host.borrow().node_type(p) == Some(1) => wrap_or_null(&ctx, &b, Some(p)),
+                _ => Ok(js_null(&ctx)),
+            }
+        },
+    )?;
 
     // childNodes (a plain JS Array in M4, not a live NodeList).
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "childNodes", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-        };
-        if !host.borrow().validate(key) {
-            evict_wrapper(&ctx, &b, key);
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        }
-        let kids = host.borrow().children(key);
-        let arr = Array::new(ctx.clone())?;
-        for (i, kid) in kids.into_iter().enumerate() {
-            if let Ok(w) = wrap_node(&ctx, &b, kid) {
-                arr.set(i, Value::from(w))?;
+    def_getter(
+        ctx,
+        node,
+        "childNodes",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
+            };
+            if !host.borrow().validate(key) {
+                evict_wrapper(&ctx, &b, key);
+                return Ok(Value::from(Array::new(ctx.clone())?));
             }
-        }
-        Ok(Value::from(arr))
-    })?;
+            let kids = host.borrow().children(key);
+            let arr = Array::new(ctx.clone())?;
+            for (i, kid) in kids.into_iter().enumerate() {
+                if let Ok(w) = wrap_node(&ctx, &b, kid) {
+                    arr.set(i, Value::from(w))?;
+                }
+            }
+            Ok(Value::from(arr))
+        },
+    )?;
 
     // Sibling / child navigation (compat round 1: Yahoo's React
     // flight loader walks `previousSibling` to find its
@@ -1646,80 +1674,124 @@ fn install_node_methods<'js>(
     // non-elements (`nodeType` 1). A missing neighbour is `null`
     // per spec; a stale key evicts the wrapper and reads `null`.
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "previousSibling", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        sibling_value(&ctx, &b, &this, SiblingWhich::Previous)
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "previousSibling",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            sibling_value(&ctx, &b, &this, SiblingWhich::Previous)
+        },
+    )?;
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "nextSibling", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        sibling_value(&ctx, &b, &this, SiblingWhich::Next)
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "nextSibling",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            sibling_value(&ctx, &b, &this, SiblingWhich::Next)
+        },
+    )?;
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "firstChild", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        sibling_value(&ctx, &b, &this, SiblingWhich::First)
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "firstChild",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            sibling_value(&ctx, &b, &this, SiblingWhich::First)
+        },
+    )?;
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "lastChild", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        sibling_value(&ctx, &b, &this, SiblingWhich::Last)
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "lastChild",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            sibling_value(&ctx, &b, &this, SiblingWhich::Last)
+        },
+    )?;
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "previousElementSibling", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        sibling_value(&ctx, &b, &this, SiblingWhich::PreviousElement)
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "previousElementSibling",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            sibling_value(&ctx, &b, &this, SiblingWhich::PreviousElement)
+        },
+    )?;
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "nextElementSibling", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        sibling_value(&ctx, &b, &this, SiblingWhich::NextElement)
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "nextElementSibling",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            sibling_value(&ctx, &b, &this, SiblingWhich::NextElement)
+        },
+    )?;
 
     // nodeType / nodeName.
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "nodeType", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        Ok(match host.borrow().node_type(key) {
-            Some(t) => js(&ctx, t as f64),
-            None => js_null(&ctx),
-        })
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "nodeType",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            Ok(match host.borrow().node_type(key) {
+                Some(t) => js(&ctx, t as f64),
+                None => js_null(&ctx),
+            })
+        },
+    )?;
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "nodeName", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        Ok(match host.borrow().node_name(key) {
-            Some(n) => js(&ctx, n),
-            None => js_null(&ctx),
-        })
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "nodeName",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            Ok(match host.borrow().node_name(key) {
+                Some(n) => js(&ctx, n),
+                None => js_null(&ctx),
+            })
+        },
+    )?;
 
     // namespaceURI (Stage 15, M7 Phase 1, Rec 1): the element's
     // namespace URI. The host stores "" for the HTML namespace
     // (the parser's convention); the DOM spec reports that as
     // "http://www.w3.org/1999/xhtml". Non-elements report null.
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "namespaceURI", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        Ok(match host.borrow().namespace_uri(key) {
-            Some(ns) if ns.is_empty() => js(&ctx, "http://www.w3.org/1999/xhtml".to_string()),
-            Some(ns) => js(&ctx, ns),
-            None => js_null(&ctx),
-        })
-    })?;
-
+    def_getter(
+        ctx,
+        node,
+        "namespaceURI",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            Ok(match host.borrow().namespace_uri(key) {
+                Some(ns) if ns.is_empty() => js(&ctx, "http://www.w3.org/1999/xhtml".to_string()),
+                Some(ns) => js(&ctx, ns),
+                None => js_null(&ctx),
+            })
+        },
+    )?;
 
     // ownerDocument (record 155): null for a Document itself;
     // otherwise the document at the root of the node's tree, or
@@ -1728,39 +1800,47 @@ fn install_node_methods<'js>(
     // (It did not exist at all — reads were `undefined`, which
     // feature tests and jQuery treat as a broken DOM.)
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "ownerDocument", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        if host.borrow().node_type(key) == Some(9) {
-            return Ok(js_null(&ctx));
-        }
-        // Walk to the composed root (record 160: shadow-internal
-        // nodes are owned by the host's document); a Document
-        // root is the owner.
-        let mut cur = key;
-        while let Some(parent) = composed_parent(&host, cur) {
-            cur = parent;
-        }
-        if host.borrow().node_type(cur) == Some(9) {
-            return wrap_or_null(&ctx, &b, Some(cur));
-        }
-        if let Some(doc) = b.borrow().owner_documents.get(&key).copied() {
-            return wrap_or_null(&ctx, &b, Some(doc));
-        }
-        wrap_or_null(&ctx, &b, host.borrow().document_node())
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "ownerDocument",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            if host.borrow().node_type(key) == Some(9) {
+                return Ok(js_null(&ctx));
+            }
+            // Walk to the composed root (record 160: shadow-internal
+            // nodes are owned by the host's document); a Document
+            // root is the owner.
+            let mut cur = key;
+            while let Some(parent) = composed_parent(&host, cur) {
+                cur = parent;
+            }
+            if host.borrow().node_type(cur) == Some(9) {
+                return wrap_or_null(&ctx, &b, Some(cur));
+            }
+            if let Some(doc) = b.borrow().owner_documents.get(&key).copied() {
+                return wrap_or_null(&ctx, &b, Some(doc));
+            }
+            wrap_or_null(&ctx, &b, host.borrow().document_node())
+        },
+    )?;
 
     // Tree surgery. The child argument must be a wrapper object;
     // anything else is a WebIDL `TypeError` ("not a Node").
     let b = Rc::clone(bindings);
     let append = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, child: Value<'js>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              child: Value<'js>|
+              -> rquickjs::Result<Value<'js>> {
             let parent = dom_key_of_this(&ctx, &b, &this)?;
             if is_attr_value(&child) {
                 return Err(throw_dom(
@@ -1788,7 +1868,10 @@ fn install_node_methods<'js>(
     let b = Rc::clone(bindings);
     let remove = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, child: Value<'js>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              child: Value<'js>|
+              -> rquickjs::Result<Value<'js>> {
             let parent = dom_key_of_this(&ctx, &b, &this)?;
             let child_key = node_arg(&ctx, &b, &child)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -1805,7 +1888,11 @@ fn install_node_methods<'js>(
     let b = Rc::clone(bindings);
     let insert = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, child: Value<'js>, sibling: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              child: Value<'js>,
+              sibling: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             let parent = dom_key_of_this(&ctx, &b, &this)?;
             if is_attr_value(&child) {
                 return Err(throw_dom(
@@ -1834,7 +1921,11 @@ fn install_node_methods<'js>(
     let b = Rc::clone(bindings);
     let replace = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, new_node: Value<'js>, old_node: Value<'js>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              new_node: Value<'js>,
+              old_node: Value<'js>|
+              -> rquickjs::Result<Value<'js>> {
             let parent = dom_key_of_this(&ctx, &b, &this)?;
             if is_attr_value(&new_node) {
                 return Err(throw_dom(
@@ -1868,7 +1959,10 @@ fn install_node_methods<'js>(
     let b = Rc::clone(bindings);
     let clone = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, deep: Opt<bool>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              deep: Opt<bool>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             // Bind the clone first: the `borrow_mut()` guard must be
@@ -1917,7 +2011,10 @@ fn install_node_methods<'js>(
     let b = Rc::clone(bindings);
     let contains = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, other: Value<'js>| -> rquickjs::Result<bool> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              other: Value<'js>|
+              -> rquickjs::Result<bool> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             if other.is_null() || other.is_undefined() {
                 return Ok(false);
@@ -1942,7 +2039,10 @@ fn install_node_methods<'js>(
     let b = Rc::clone(bindings);
     let cdp = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, other: Value<'js>| -> rquickjs::Result<f64> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              other: Value<'js>|
+              -> rquickjs::Result<f64> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let other_key = node_arg(&ctx, &b, &other)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -1954,7 +2054,9 @@ fn install_node_methods<'js>(
             let self_root = *self_chain.last().unwrap();
             let other_root = *other_chain.last().unwrap();
             if self_root != other_root {
-                return Ok((DOC_POS_DISCONNECTED | DOC_POS_IMPLEMENTATION_SPECIFIC | DOC_POS_PRECEDING) as f64);
+                return Ok((DOC_POS_DISCONNECTED
+                    | DOC_POS_IMPLEMENTATION_SPECIFIC
+                    | DOC_POS_PRECEDING) as f64);
             }
             if other_chain.contains(&key) {
                 return Ok((DOC_POS_CONTAINED_BY | DOC_POS_FOLLOWING) as f64);
@@ -1973,7 +2075,10 @@ fn install_node_methods<'js>(
             // The child of `common` on each node's path: the
             // element just below `common` in its chain.
             let child_on_path = |chain: &[DomKey]| -> DomKey {
-                let pos = chain.iter().position(|k| *k == common).unwrap_or(chain.len() - 1);
+                let pos = chain
+                    .iter()
+                    .position(|k| *k == common)
+                    .unwrap_or(chain.len() - 1);
                 chain[pos.saturating_sub(1)]
             };
             let self_child = child_on_path(&self_chain);
@@ -1993,32 +2098,42 @@ fn install_node_methods<'js>(
     // Node.assignedSlot (record 160): the slot this node is
     // assigned to, or null.
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "assignedSlot", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        wrap_or_null(&ctx, &b, host.borrow().assigned_slot(key))
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "assignedSlot",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            wrap_or_null(&ctx, &b, host.borrow().assigned_slot(key))
+        },
+    )?;
 
     // Node.isConnected (Record 101; record 160: through shadow
     // boundaries — a shadow-internal node is connected iff its
     // host is).
     let b = Rc::clone(bindings);
-    def_getter(ctx, node, "isConnected", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(false);
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(false),
-        };
-        let root = composed_chain(&host, key).into_iter().last().unwrap();
-        Ok(host.borrow().node_type(root) == Some(9))
-    })?;
+    def_getter(
+        ctx,
+        node,
+        "isConnected",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(false);
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(false),
+            };
+            let root = composed_chain(&host, key).into_iter().last().unwrap();
+            Ok(host.borrow().node_type(root) == Some(9))
+        },
+    )?;
 
     // Node.getRootNode(options?) (Record 101; record 160): the
     // root of this node's tree — the shadow root for
@@ -2027,7 +2142,10 @@ fn install_node_methods<'js>(
     let b = Rc::clone(bindings);
     let root_node = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, options: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              options: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let composed = options
@@ -2158,12 +2276,7 @@ fn collection_items_for(
     arg: &str,
     arg2: &str,
 ) -> Vec<DomKey> {
-    let Some(key) = bindings
-        .borrow()
-        .wrapper_keys
-        .get(&(scope as u64))
-        .copied()
-    else {
+    let Some(key) = bindings.borrow().wrapper_keys.get(&(scope as u64)).copied() else {
         return Vec::new();
     };
     let Ok(host) = host_of(bindings) else {
@@ -2204,10 +2317,7 @@ fn collection_named_item(
 /// Every named property of the collection, in document order of
 /// first appearance, deduplicated, empty names excluded (record
 /// 129): the `id` then `name` of each HTML-namespace element.
-fn collection_names(
-    bindings: &Rc<RefCell<BindingState>>,
-    items: &[DomKey],
-) -> Vec<String> {
+fn collection_names(bindings: &Rc<RefCell<BindingState>>, items: &[DomKey]) -> Vec<String> {
     let Ok(host) = host_of(bindings) else {
         return Vec::new();
     };
@@ -2528,7 +2638,9 @@ fn matches_selector<'js>(
     let Some(root) = host.borrow().document_node() else {
         return false;
     };
-    host.borrow().query_selector_all(root, selector).contains(&key)
+    host.borrow()
+        .query_selector_all(root, selector)
+        .contains(&key)
 }
 
 /// Resolve `input` against the document base URL. Returns the
@@ -2639,7 +2751,10 @@ type KeyframeStep = (Option<f32>, Vec<(String, String)>);
 
 fn parse_keyframes(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<Vec<WaapiStep>> {
     let Some(arr) = value.as_object() else {
-        return Err(throw_type_error(ctx, "keyframes must be an array of objects"));
+        return Err(throw_type_error(
+            ctx,
+            "keyframes must be an array of objects",
+        ));
     };
     let len: u32 = arr
         .get("length")
@@ -2703,7 +2818,11 @@ fn parse_keyframes(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<Vec<Waa
             // No explicit offset at all: spread evenly (a single
             // step sits at 0 — the engine holds it for the duration).
             for (i, slot) in filled.iter_mut().enumerate().take(n) {
-                *slot = if n == 1 { 0.0 } else { i as f32 / (n - 1) as f32 };
+                *slot = if n == 1 {
+                    0.0
+                } else {
+                    i as f32 / (n - 1) as f32
+                };
             }
         }
         Some(last) => {
@@ -2748,24 +2867,37 @@ fn parse_animate_options(
         return Ok(spec);
     }
     let Some(obj) = value.as_object() else {
-        return Err(throw_type_error(ctx, "animate options must be a number or an object"));
+        return Err(throw_type_error(
+            ctx,
+            "animate options must be a number or an object",
+        ));
     };
     if let Ok(v) = obj.get::<_, Value>("duration")
-        && !v.is_undefined() && !v.is_null() {
-            spec.duration_ms = parse_duration_ms(ctx, &v)?;
-        }
+        && !v.is_undefined()
+        && !v.is_null()
+    {
+        spec.duration_ms = parse_duration_ms(ctx, &v)?;
+    }
     if let Ok(v) = obj.get::<_, Value>("delay")
-        && !v.is_undefined() && !v.is_null() {
-            spec.delay_ms = parse_duration_ms(ctx, &v)?;
-        }
+        && !v.is_undefined()
+        && !v.is_null()
+    {
+        spec.delay_ms = parse_duration_ms(ctx, &v)?;
+    }
     if let Ok(s) = obj.get::<_, String>("easing") {
         spec.easing = s;
     }
     if let Ok(v) = obj.get::<_, Value>("iterations")
-        && !v.is_undefined() && !v.is_null()
-            && let Some(n) = v.as_number() {
-                spec.iterations = if n.is_infinite() { None } else { Some(n as f32) };
-            }
+        && !v.is_undefined()
+        && !v.is_null()
+        && let Some(n) = v.as_number()
+    {
+        spec.iterations = if n.is_infinite() {
+            None
+        } else {
+            Some(n as f32)
+        };
+    }
     if let Ok(s) = obj.get::<_, String>("direction") {
         spec.direction = s;
     }
@@ -2792,22 +2924,24 @@ fn animation_object<'js>(
 ) -> rquickjs::Result<Object<'js>> {
     let animations = registry_map(ctx, "animations")?;
     if let Ok(existing) = map_get(ctx, &animations, reg_id)
-        && let Some(obj) = existing.as_object() {
-            return Ok(obj.clone());
-        }
+        && let Some(obj) = existing.as_object()
+    {
+        return Ok(obj.clone());
+    }
     let obj = Object::new(ctx.clone())?;
 
     // playState (live from the local bookkeeping).
     let b = Rc::clone(bindings);
-    let get_state = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let state = b
-            .borrow()
-            .animation_locals
-            .get(&reg_id)
-            .map(|l| l.play_state.clone())
-            .unwrap_or_else(|| "idle".to_string());
-        Ok(js(&ctx, state))
-    };
+    let get_state =
+        move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let state = b
+                .borrow()
+                .animation_locals
+                .get(&reg_id)
+                .map(|l| l.play_state.clone())
+                .unwrap_or_else(|| "idle".to_string());
+            Ok(js(&ctx, state))
+        };
     obj.prop("playState", Accessor::from(get_state))?;
 
     // currentTime (ms since start, less paused time; null for CSS).
@@ -2821,17 +2955,18 @@ fn animation_object<'js>(
     // clock moved and `getComputedStyle` stayed at the pre-seek
     // point.
     let b = Rc::clone(bindings);
-    let get_time = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let ms = b
-            .borrow()
-            .animation_locals
-            .get(&reg_id)
-            .and_then(|l| l.current_time_ms());
-        Ok(match ms {
-            Some(v) => js(&ctx, v),
-            None => js_null(&ctx),
-        })
-    };
+    let get_time =
+        move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let ms = b
+                .borrow()
+                .animation_locals
+                .get(&reg_id)
+                .and_then(|l| l.current_time_ms());
+            Ok(match ms {
+                Some(v) => js(&ctx, v),
+                None => js_null(&ctx),
+            })
+        };
     let b = Rc::clone(bindings);
     let set_time = move |ctx: Ctx<'js>,
                          This(_this): This<Object<'js>>,
@@ -2932,19 +3067,21 @@ fn animation_object<'js>(
                 match op {
                     WaapiOp::Pause => {
                         if let Some(l) = state.animation_locals.get_mut(&reg_id)
-                            && l.play_state == "running" {
-                                l.play_state = "paused".to_string();
-                                l.paused_at = Some(now);
-                            }
+                            && l.play_state == "running"
+                        {
+                            l.play_state = "paused".to_string();
+                            l.paused_at = Some(now);
+                        }
                     }
                     WaapiOp::Play => {
                         if let Some(l) = state.animation_locals.get_mut(&reg_id)
-                            && l.play_state == "paused" {
-                                if let Some(p) = l.paused_at.take() {
-                                    l.paused_total += now.duration_since(p);
-                                }
-                                l.play_state = "running".to_string();
+                            && l.play_state == "paused"
+                        {
+                            if let Some(p) = l.paused_at.take() {
+                                l.paused_total += now.duration_since(p);
                             }
+                            l.play_state = "running".to_string();
+                        }
                         // A finished WAAPI animation is gone from
                         // the engine, so `play()` restarts it with
                         // the same spec (a fresh host id; the
@@ -2958,26 +3095,24 @@ fn animation_object<'js>(
                                 .map(|l| l.play_state == "finished")
                                 .unwrap_or(false);
                             if finished
-                                && let Some(spec) = state.animation_specs.get(&reg_id).cloned() {
-                                    drop(state);
-                                    let new_id =
-                                        host.borrow_mut().request_animate(key, spec);
-                                    let mut state = b.borrow_mut();
-                                    if let Some(new_id) = new_id {
-                                        if let Some(old) = anim_id {
-                                            state.animation_objects.remove(&(key, old));
-                                        }
-                                        state.animation_objects.insert((key, new_id), reg_id);
-                                        if let Some(l) =
-                                            state.animation_locals.get_mut(&reg_id)
-                                        {
-                                            l.play_state = "running".to_string();
-                                            l.started = Instant::now();
-                                            l.paused_at = None;
-                                            l.paused_total = std::time::Duration::ZERO;
-                                        }
+                                && let Some(spec) = state.animation_specs.get(&reg_id).cloned()
+                            {
+                                drop(state);
+                                let new_id = host.borrow_mut().request_animate(key, spec);
+                                let mut state = b.borrow_mut();
+                                if let Some(new_id) = new_id {
+                                    if let Some(old) = anim_id {
+                                        state.animation_objects.remove(&(key, old));
+                                    }
+                                    state.animation_objects.insert((key, new_id), reg_id);
+                                    if let Some(l) = state.animation_locals.get_mut(&reg_id) {
+                                        l.play_state = "running".to_string();
+                                        l.started = Instant::now();
+                                        l.paused_at = None;
+                                        l.paused_total = std::time::Duration::ZERO;
                                     }
                                 }
+                            }
                         }
                     }
                     WaapiOp::Cancel => {
@@ -3004,9 +3139,8 @@ fn animation_object<'js>(
                 Ok(())
             },
         )?;
-        def_method(ctx, &obj, method, f).map_err(|e| {
-            rquickjs::Error::new_from_js_message("TypeError", "Animation", e)
-        })?;
+        def_method(ctx, &obj, method, f)
+            .map_err(|e| rquickjs::Error::new_from_js_message("TypeError", "Animation", e))?;
     }
 
     let _ = (is_css, duration_ms);
@@ -3053,7 +3187,16 @@ fn new_animation_object<'js>(
         }
         id
     };
-    animation_object(ctx, bindings, key, anim_id, name, reg_id, is_css, duration_ms)
+    animation_object(
+        ctx,
+        bindings,
+        key,
+        anim_id,
+        name,
+        reg_id,
+        is_css,
+        duration_ms,
+    )
 }
 
 fn install_element_methods<'js>(
@@ -3065,24 +3208,29 @@ fn install_element_methods<'js>(
     // as-is for foreign elements (Stage 15, M7 Phase 1, Rec 1:
     // case matters in SVG: `foreignObject`, not `FOREIGNOBJECT`).
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "tagName", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        let (tag, ns) = {
-            let h = host.borrow();
-            (h.tag_name(key), h.namespace_uri(key))
-        };
-        Ok(match tag {
-            Some(t) if ns.is_none_or(|n| n.is_empty()) => js(&ctx, t.to_ascii_uppercase()),
-            Some(t) => js(&ctx, t),
-            None => js_null(&ctx),
-        })
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "tagName",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            let (tag, ns) = {
+                let h = host.borrow();
+                (h.tag_name(key), h.namespace_uri(key))
+            };
+            Ok(match tag {
+                Some(t) if ns.is_none_or(|n| n.is_empty()) => js(&ctx, t.to_ascii_uppercase()),
+                Some(t) => js(&ctx, t),
+                None => js_null(&ctx),
+            })
+        },
+    )?;
 
     // id / className / lang / hreflang: live content-attribute
     // accessors. (`hreflang`: compat round 1 — Apple's locale
@@ -3097,22 +3245,27 @@ fn install_element_methods<'js>(
     // children: the element children only (a plain JS Array in
     // M4, like childNodes — not a live HTMLCollection).
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "children", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-        };
-        if !host.borrow().validate(key) {
-            evict_wrapper(&ctx, &b, key);
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        }
-        // Record 129: a live `HTMLCollection`, not a snapshot
-        // array.
-        make_collection(&ctx, &b, "children", key, "", "")
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "children",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
+            };
+            if !host.borrow().validate(key) {
+                evict_wrapper(&ctx, &b, key);
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            }
+            // Record 129: a live `HTMLCollection`, not a snapshot
+            // array.
+            make_collection(&ctx, &b, "children", key, "", "")
+        },
+    )?;
 
     // content: the <template> element's `content` DocumentFragment
     // (WHATWG HTML §4.12.3, fix round 3). Only <template> has
@@ -3120,24 +3273,34 @@ fn install_element_methods<'js>(
     // lives on the shared element prototype; a per-tag prototype
     // split is a later refinement).
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "content", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        if !host.borrow().validate(key) {
-            evict_wrapper(&ctx, &b, key);
-            return Ok(js_null(&ctx));
-        }
-        if host.borrow().tag_name(key).as_deref().is_some_and(|t| t.eq_ignore_ascii_case("template")) {
-            wrap_or_null(&ctx, &b, host.borrow().template_content(key))
-        } else {
-            Ok(js_null(&ctx))
-        }
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "content",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            if !host.borrow().validate(key) {
+                evict_wrapper(&ctx, &b, key);
+                return Ok(js_null(&ctx));
+            }
+            if host
+                .borrow()
+                .tag_name(key)
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+            {
+                wrap_or_null(&ctx, &b, host.borrow().template_content(key))
+            } else {
+                Ok(js_null(&ctx))
+            }
+        },
+    )?;
 
     // attachShadow / shadowRoot (record 160). Mode validation is
     // WebIDL: a missing/invalid mode is a TypeError; a second
@@ -3148,7 +3311,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let attach = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, options: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              options: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let Some(opts) = options.0.as_ref().and_then(|v| v.as_object()) else {
                 return Err(throw_type_error(
@@ -3196,35 +3362,46 @@ fn install_element_methods<'js>(
 
     // shadowRoot: the open root, or null (closed / none).
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "shadowRoot", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        let root = host.borrow().shadow_root(key).filter(|root| {
-            host.borrow().shadow_mode(*root).as_deref() == Some("open")
-        });
-        wrap_or_null(&ctx, &b, root)
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "shadowRoot",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            let root = host
+                .borrow()
+                .shadow_root(key)
+                .filter(|root| host.borrow().shadow_mode(*root).as_deref() == Some("open"));
+            wrap_or_null(&ctx, &b, root)
+        },
+    )?;
 
     // Attributes. M4: `getAttribute` returns `String|null`, no
     // namespace support.
     let b = Rc::clone(bindings);
     let get_attr = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
                 Err(_) => return Ok(js_null(&ctx)),
             };
-            Ok(match host.borrow().get_attribute(key, &name.to_ascii_lowercase()) {
-                Some(v) => js(&ctx, v),
-                None => js_null(&ctx),
-            })
+            Ok(
+                match host.borrow().get_attribute(key, &name.to_ascii_lowercase()) {
+                    Some(v) => js(&ctx, v),
+                    None => js_null(&ctx),
+                },
+            )
         },
     )
     .map_err(|e| format!("getAttribute: {e}"))?;
@@ -3233,14 +3410,21 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let set_attr = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>, value: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>,
+              value: Coerced<String>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             validate_attr_name(&ctx, &name)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let name = name.to_ascii_lowercase();
             let old = host.borrow().get_attribute(key, &name);
             if !host.borrow_mut().set_attribute(key, &name, &value) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
             }
             ce_attribute(&ctx, &b, key, &name, old.as_deref(), Some(&value));
             Ok(())
@@ -3252,14 +3436,20 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let remove_attr = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             validate_attr_name(&ctx, &name)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let name = name.to_ascii_lowercase();
             let old = host.borrow().get_attribute(key, &name);
             if !host.borrow_mut().remove_attribute(key, &name) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
             }
             ce_attribute(&ctx, &b, key, &name, old.as_deref(), None);
             Ok(())
@@ -3271,7 +3461,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let has_attr = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<bool> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<bool> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -3309,7 +3502,11 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let toggle_attr = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>, force: Opt<bool>| -> rquickjs::Result<bool> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>,
+              force: Opt<bool>|
+              -> rquickjs::Result<bool> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             validate_attr_name(&ctx, &name)?;
             let name = name.0.to_ascii_lowercase();
@@ -3319,12 +3516,18 @@ fn install_element_methods<'js>(
             let want = force.0.unwrap_or(!present);
             if want && !present {
                 if !host.borrow_mut().set_attribute(key, &name, "") {
-                    return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                    return Err(throw_type_error(
+                        &ctx,
+                        "the element is no longer in the document",
+                    ));
                 }
                 ce_attribute(&ctx, &b, key, &name, old.as_deref(), Some(""));
             } else if !want && present {
                 if !host.borrow_mut().remove_attribute(key, &name) {
-                    return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                    return Err(throw_type_error(
+                        &ctx,
+                        "the element is no longer in the document",
+                    ));
                 }
                 ce_attribute(&ctx, &b, key, &name, old.as_deref(), None);
             }
@@ -3339,7 +3542,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let qs = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, selector: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              selector: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -3354,7 +3560,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let qsa = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, selector: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              selector: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -3375,23 +3584,28 @@ fn install_element_methods<'js>(
 
     // classList (cached per element, so `el.classList === el.classList`).
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "classList", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let key = dom_key_of_this(&ctx, &b, &this)?;
-        let id = wrapper_id_of(&ctx, &this).unwrap_or(0);
-        let map = registry_map(&ctx, "classLists")?;
-        let existing = map_get(&ctx, &map, id)?;
-        if let Some(obj) = existing.as_object() {
-            return Ok(obj.clone().into_value());
-        }
-        let protos = registry_map(&ctx, "prototypes")?;
-        let proto: Object = protos.get("domTokenList")?;
-        let list = Object::new_proto(ctx.clone(), Some(&proto))?;
-        let sym = Symbol::new_global(ctx.clone(), DOMKEY_SYMBOL)?;
-        list.set(sym.as_atom(), id as f64)?;
-        map_set(&ctx, &map, id, Value::from(list.clone()))?;
-        let _ = key;
-        Ok(Value::from(list))
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "classList",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let id = wrapper_id_of(&ctx, &this).unwrap_or(0);
+            let map = registry_map(&ctx, "classLists")?;
+            let existing = map_get(&ctx, &map, id)?;
+            if let Some(obj) = existing.as_object() {
+                return Ok(obj.clone().into_value());
+            }
+            let protos = registry_map(&ctx, "prototypes")?;
+            let proto: Object = protos.get("domTokenList")?;
+            let list = Object::new_proto(ctx.clone(), Some(&proto))?;
+            let sym = Symbol::new_global(ctx.clone(), DOMKEY_SYMBOL)?;
+            list.set(sym.as_atom(), id as f64)?;
+            map_set(&ctx, &map, id, Value::from(list.clone()))?;
+            let _ = key;
+            Ok(Value::from(list))
+        },
+    )?;
 
     // attributes (record 91): a NamedNodeMap-shaped object built
     // fresh each access (like `childNodes`, which is a fresh
@@ -3405,108 +3619,128 @@ fn install_element_methods<'js>(
     // with `length` / `item` / `getNamedItem` loses to the
     // built-in below; real attribute names are not those words.
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "attributes", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(Value::from(Object::new(ctx.clone())?));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(Value::from(Object::new(ctx.clone())?)),
-        };
-        let names = host.borrow().attribute_names(key);
-        let map = Object::new(ctx.clone())?;
-        let mut attrs: Vec<(String, Object<'js>)> = Vec::new();
-        for (i, name) in names.iter().enumerate() {
-            let value = host.borrow().get_attribute(key, name).unwrap_or_default();
-            let attr = Object::new(ctx.clone())?;
-            attr.set("name", name.clone())?;
-            attr.set("value", value)?;
-            attr.set("specified", true)?;
-            attr.set("ownerElement", this.clone())?;
-            map.set(i.to_string(), attr.clone())?;
-            let _ = map.set(name.as_str(), attr.clone());
-            attrs.push((name.clone(), attr));
-        }
-        map.set("length", names.len())?;
-        let attrs = Rc::new(attrs);
-        let by_index = Rc::clone(&attrs);
-        let item = Function::new(
-            ctx.clone(),
-            move |_ctx: Ctx<'js>, This(_this): This<Object<'js>>, index: Coerced<i32>| -> rquickjs::Result<Value<'js>> {
-                let idx = index.0;
-                if idx < 0 {
-                    return Ok(js_null(&_ctx));
-                }
-                match by_index.get(idx as usize) {
-                    Some((_, attr)) => Ok(Value::from(attr.clone())),
-                    None => Ok(js_null(&_ctx)),
-                }
-            },
-        )?;
-        map.set("item", item)?;
-        let by_name = Rc::clone(&attrs);
-        let named = Function::new(
-            ctx.clone(),
-            move |_ctx: Ctx<'js>, This(_this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
-                let lower = name.to_ascii_lowercase();
-                match by_name
-                    .iter()
-                    .find(|(n, _)| n == &*name || n == &lower)
-                    .map(|(_, attr)| attr.clone())
-                {
-                    Some(attr) => Ok(Value::from(attr)),
-                    None => Ok(js_null(&_ctx)),
-                }
-            },
-        )?;
-        map.set("getNamedItem", named)?;
-        Ok(Value::from(map))
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "attributes",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(Value::from(Object::new(ctx.clone())?));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(Value::from(Object::new(ctx.clone())?)),
+            };
+            let names = host.borrow().attribute_names(key);
+            let map = Object::new(ctx.clone())?;
+            let mut attrs: Vec<(String, Object<'js>)> = Vec::new();
+            for (i, name) in names.iter().enumerate() {
+                let value = host.borrow().get_attribute(key, name).unwrap_or_default();
+                let attr = Object::new(ctx.clone())?;
+                attr.set("name", name.clone())?;
+                attr.set("value", value)?;
+                attr.set("specified", true)?;
+                attr.set("ownerElement", this.clone())?;
+                map.set(i.to_string(), attr.clone())?;
+                let _ = map.set(name.as_str(), attr.clone());
+                attrs.push((name.clone(), attr));
+            }
+            map.set("length", names.len())?;
+            let attrs = Rc::new(attrs);
+            let by_index = Rc::clone(&attrs);
+            let item = Function::new(
+                ctx.clone(),
+                move |_ctx: Ctx<'js>,
+                      This(_this): This<Object<'js>>,
+                      index: Coerced<i32>|
+                      -> rquickjs::Result<Value<'js>> {
+                    let idx = index.0;
+                    if idx < 0 {
+                        return Ok(js_null(&_ctx));
+                    }
+                    match by_index.get(idx as usize) {
+                        Some((_, attr)) => Ok(Value::from(attr.clone())),
+                        None => Ok(js_null(&_ctx)),
+                    }
+                },
+            )?;
+            map.set("item", item)?;
+            let by_name = Rc::clone(&attrs);
+            let named = Function::new(
+                ctx.clone(),
+                move |_ctx: Ctx<'js>,
+                      This(_this): This<Object<'js>>,
+                      name: Coerced<String>|
+                      -> rquickjs::Result<Value<'js>> {
+                    let lower = name.to_ascii_lowercase();
+                    match by_name
+                        .iter()
+                        .find(|(n, _)| n == &*name || n == &lower)
+                        .map(|(_, attr)| attr.clone())
+                    {
+                        Some(attr) => Ok(Value::from(attr)),
+                        None => Ok(js_null(&_ctx)),
+                    }
+                },
+            )?;
+            map.set("getNamedItem", named)?;
+            Ok(Value::from(map))
+        },
+    )?;
 
     // style (cached per element, like classList).
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "style", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let key = dom_key_of_this(&ctx, &b, &this)?;
-        let id = wrapper_id_of(&ctx, &this).unwrap_or(0);
-        let map = registry_map(&ctx, "styles")?;
-        let existing = map_get(&ctx, &map, id)?;
-        if let Some(obj) = existing.as_object() {
-            return Ok(obj.clone().into_value());
-        }
-        let protos = registry_map(&ctx, "prototypes")?;
-        let proto: Object = protos.get("styleDeclaration")?;
-        let decl = Object::new_proto(ctx.clone(), Some(&proto))?;
-        let sym = Symbol::new_global(ctx.clone(), DOMKEY_SYMBOL)?;
-        decl.set(sym.as_atom(), id as f64)?;
-        // Record 129: wrap the declaration in the style Proxy
-        // (`install_style_helpers`) so IDL attribute access
-        // (`style.color`, `style['background-blend-mode']`)
-        // routes through the host style text live.
-        let reg = registry(&ctx)?;
-        let factory: Function = reg.get("styleFactory")?;
-        let proxy: Object = factory.call((id as f64, decl.clone()))?;
-        map_set(&ctx, &map, id, Value::from(proxy.clone()))?;
-        let _ = key;
-        Ok(Value::from(proxy))
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "style",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let id = wrapper_id_of(&ctx, &this).unwrap_or(0);
+            let map = registry_map(&ctx, "styles")?;
+            let existing = map_get(&ctx, &map, id)?;
+            if let Some(obj) = existing.as_object() {
+                return Ok(obj.clone().into_value());
+            }
+            let protos = registry_map(&ctx, "prototypes")?;
+            let proto: Object = protos.get("styleDeclaration")?;
+            let decl = Object::new_proto(ctx.clone(), Some(&proto))?;
+            let sym = Symbol::new_global(ctx.clone(), DOMKEY_SYMBOL)?;
+            decl.set(sym.as_atom(), id as f64)?;
+            // Record 129: wrap the declaration in the style Proxy
+            // (`install_style_helpers`) so IDL attribute access
+            // (`style.color`, `style['background-blend-mode']`)
+            // routes through the host style text live.
+            let reg = registry(&ctx)?;
+            let factory: Function = reg.get("styleFactory")?;
+            let proxy: Object = factory.call((id as f64, decl.clone()))?;
+            map_set(&ctx, &map, id, Value::from(proxy.clone()))?;
+            let _ = key;
+            Ok(Value::from(proxy))
+        },
+    )?;
 
     // innerHTML (fragment parse, scripts inert — via the host).
     let b = Rc::clone(bindings);
-    let get_html = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
+    let get_html =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(match host.borrow().inner_html(key) {
+                Some(h) => js(&ctx, h),
+                None => js(&ctx, ""),
+            })
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(match host.borrow().inner_html(key) {
-            Some(h) => js(&ctx, h),
-            None => js(&ctx, ""),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_html = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_html = move |ctx: Ctx<'js>,
+                         This(this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let html = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -3514,7 +3748,10 @@ fn install_element_methods<'js>(
         // upgrade + connect.
         let old_children = host.borrow().children(key);
         if !host.borrow_mut().set_inner_html(key, &html) {
-            return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+            return Err(throw_type_error(
+                &ctx,
+                "the element is no longer in the document",
+            ));
         }
         for child in old_children {
             ce_removed(&ctx, &b, child);
@@ -3532,7 +3769,11 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let iah = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, position: Coerced<String>, html: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              position: Coerced<String>,
+              html: Coerced<String>|
+              -> rquickjs::Result<()> {
             let pos = position.to_ascii_lowercase();
             if !matches!(
                 pos.as_str(),
@@ -3572,7 +3813,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let prepend = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
             let parent = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let mut nodes: Vec<DomKey> = Vec::with_capacity(args.len());
@@ -3588,15 +3832,15 @@ fn install_element_methods<'js>(
                     let key = host
                         .borrow_mut()
                         .create_text_node(&text)
-                        .ok_or_else(|| {
-                            throw_type_error(&ctx, "could not create a text node")
-                        })?;
+                        .ok_or_else(|| throw_type_error(&ctx, "could not create a text node"))?;
                     nodes.push(key);
                 }
             }
             let first = host.borrow().children(parent).into_iter().next();
-            let moved: Vec<(DomKey, bool)> =
-                nodes.iter().map(|n| (*n, key_is_connected(&b, *n))).collect();
+            let moved: Vec<(DomKey, bool)> = nodes
+                .iter()
+                .map(|n| (*n, key_is_connected(&b, *n)))
+                .collect();
             for node in nodes {
                 host.borrow_mut()
                     .insert_before(parent, node, first)
@@ -3617,12 +3861,17 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let append = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
             let parent = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let nodes = nodes_from_args(&ctx, &b, &host, &args)?;
-            let moved: Vec<(DomKey, bool)> =
-                nodes.iter().map(|n| (*n, key_is_connected(&b, *n))).collect();
+            let moved: Vec<(DomKey, bool)> = nodes
+                .iter()
+                .map(|n| (*n, key_is_connected(&b, *n)))
+                .collect();
             for node in nodes {
                 host.borrow_mut()
                     .append_child(parent, node)
@@ -3644,7 +3893,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let before = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let Some(parent) = host.borrow().parent(key) else {
@@ -3679,7 +3931,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let after = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let Some(parent) = host.borrow().parent(key) else {
@@ -3719,7 +3974,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let replace_with = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let Some(parent) = host.borrow().parent(key) else {
@@ -3761,7 +4019,11 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let iae = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, position: Coerced<String>, element: Value<'js>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              position: Coerced<String>,
+              element: Value<'js>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let el_key = node_arg(&ctx, &b, &element)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -3819,7 +4081,11 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let iat = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, position: Coerced<String>, text: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              position: Coerced<String>,
+              text: Coerced<String>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let pos = position.0.as_str();
@@ -3920,12 +4186,15 @@ fn install_element_methods<'js>(
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Object<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let g = host.borrow_mut().geometry(key).unwrap_or(crate::host::Geometry {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-            });
+            let g = host
+                .borrow_mut()
+                .geometry(key)
+                .unwrap_or(crate::host::Geometry {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                });
             let out = Object::new(ctx.clone())?;
             out.set("x", g.x)?;
             out.set("y", g.y)?;
@@ -4035,7 +4304,10 @@ fn install_element_methods<'js>(
             Ok(if is_top { m.scroll_top } else { m.scroll_left })
         };
         let b = Rc::clone(bindings);
-        let set = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let set = move |ctx: Ctx<'js>,
+                        This(this): This<Object<'js>>,
+                        value: Value<'js>|
+              -> rquickjs::Result<()> {
             let v = f64::from_js(&ctx, value).unwrap_or(f64::NAN);
             set_scroll_axis(&ctx, &b, &this, v, is_top)
         };
@@ -4069,8 +4341,7 @@ fn install_element_methods<'js>(
                     .unwrap_or(m.scroll_top);
                 let x = new_x.clamp(0.0, (m.scroll_width - m.client_width).max(0.0));
                 let y = new_y.clamp(0.0, (m.scroll_height - m.client_height).max(0.0));
-                let is_root =
-                    host.document_element() == Some(key) || host.body() == Some(key);
+                let is_root = host.document_element() == Some(key) || host.body() == Some(key);
                 if is_root {
                     host.request_viewport_scroll(x, y);
                 } else {
@@ -4093,11 +4364,13 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let siv = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, options: Opt<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              options: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let (block, inline) =
-                parse_scroll_into_view_options(&ctx, options.0.as_ref());
+            let (block, inline) = parse_scroll_into_view_options(&ctx, options.0.as_ref());
             let mut host = host.borrow_mut();
             let Some(m0) = host.box_metrics(key) else {
                 return Ok(());
@@ -4119,10 +4392,8 @@ fn install_element_methods<'js>(
                 let Some(ma) = host.box_metrics(anc) else {
                     break;
                 };
-                let rel_top =
-                    (m0.y - ma.y - ma.border_top) + ma.scroll_top + sum_top;
-                let rel_left =
-                    (m0.x - ma.x - ma.border_left) + ma.scroll_left + sum_left;
+                let rel_top = (m0.y - ma.y - ma.border_top) + ma.scroll_top + sum_top;
+                let rel_left = (m0.x - ma.x - ma.border_left) + ma.scroll_left + sum_left;
                 let max_top = (ma.scroll_height - ma.client_height).max(0.0);
                 let max_left = (ma.scroll_width - ma.client_width).max(0.0);
                 let new_top = scroll_into_view_axis(
@@ -4159,14 +4430,8 @@ fn install_element_methods<'js>(
                 let doc_x = m0.x + sum_left + mh.scroll_left;
                 let max_y = (mh.scroll_height - mh.client_height).max(0.0);
                 let max_x = (mh.scroll_width - mh.client_width).max(0.0);
-                let new_y = scroll_into_view_axis(
-                    doc_y,
-                    m0.height,
-                    mh.scroll_top,
-                    vh as f64,
-                    max_y,
-                    block,
-                );
+                let new_y =
+                    scroll_into_view_axis(doc_y, m0.height, mh.scroll_top, vh as f64, max_y, block);
                 let new_x = scroll_into_view_axis(
                     doc_x,
                     m0.width,
@@ -4214,27 +4479,35 @@ fn install_element_methods<'js>(
     // `install_dataset_helpers`); reads/writes go through the
     // `data-*` attributes live.
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "dataset", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let key = dom_key_of_this(&ctx, &b, &this)?;
-        let id = wrapper_id_of(&ctx, &this).unwrap_or(0);
-        let map = registry_map(&ctx, "datasets")?;
-        let existing = map_get(&ctx, &map, id)?;
-        if let Some(obj) = existing.as_object() {
-            return Ok(obj.clone().into_value());
-        }
-        let reg = registry(&ctx)?;
-        let factory: Function = reg.get("datasetFactory")?;
-        let dataset: Value = factory.call((id as f64,))?;
-        map_set(&ctx, &map, id, dataset.clone())?;
-        let _ = key;
-        Ok(dataset)
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "dataset",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let id = wrapper_id_of(&ctx, &this).unwrap_or(0);
+            let map = registry_map(&ctx, "datasets")?;
+            let existing = map_get(&ctx, &map, id)?;
+            if let Some(obj) = existing.as_object() {
+                return Ok(obj.clone().into_value());
+            }
+            let reg = registry(&ctx)?;
+            let factory: Function = reg.get("datasetFactory")?;
+            let dataset: Value = factory.call((id as f64,))?;
+            map_set(&ctx, &map, id, dataset.clone())?;
+            let _ = key;
+            Ok(dataset)
+        },
+    )?;
 
     // matches(selector): host-side selector test over the document.
     let b = Rc::clone(bindings);
     let matches = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, selector: Coerced<String>| -> rquickjs::Result<bool> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              selector: Coerced<String>|
+              -> rquickjs::Result<bool> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             Ok(matches_selector(&ctx, &b, key, &selector))
         },
@@ -4248,7 +4521,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let closest = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, selector: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              selector: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let mut cur = Some(dom_key_of_this(&ctx, &b, &this)?);
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -4276,7 +4552,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let by_tag = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, tag: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              tag: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             // Record 129: a live `HTMLCollection` (the host walk
             // matches case-insensitively, so the raw tag goes in).
@@ -4289,7 +4568,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let by_class = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, classes: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              classes: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             if classes.split_ascii_whitespace().next().is_none() {
                 return Ok(Value::from(Array::new(ctx.clone())?));
@@ -4304,7 +4586,10 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let by_name = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -4324,7 +4609,11 @@ fn install_element_methods<'js>(
     let b = Rc::clone(bindings);
     let by_tag_ns = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, ns: Coerced<String>, local: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              ns: Coerced<String>,
+              local: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             // Record 129: a live `HTMLCollection`.
             make_collection(&ctx, &b, "tagNS", key, &local, &ns)
@@ -4352,7 +4641,10 @@ fn install_element_methods<'js>(
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             if !host.borrow().validate(key) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
             }
             let steps = parse_keyframes(&ctx, &keyframes)?;
             let mut spec = parse_animate_options(&ctx, &options.0)?;
@@ -4361,12 +4653,28 @@ fn install_element_methods<'js>(
             let anim_id = host.borrow_mut().request_animate(key, spec.clone());
             let obj = match anim_id {
                 Some(id) => new_animation_object(
-                    &ctx, &b, key, Some(id), None, false, duration_ms, Some(spec), None,
+                    &ctx,
+                    &b,
+                    key,
+                    Some(id),
+                    None,
+                    false,
+                    duration_ms,
+                    Some(spec),
+                    None,
                 )?,
                 // No host: a stillborn Animation whose playState
                 // is "idle" (it never runs anywhere).
                 None => new_animation_object(
-                    &ctx, &b, key, None, None, false, duration_ms, Some(spec), Some("idle"),
+                    &ctx,
+                    &b,
+                    key,
+                    None,
+                    None,
+                    false,
+                    duration_ms,
+                    Some(spec),
+                    Some("idle"),
                 )?,
             };
             Ok(Value::from(obj))
@@ -4393,9 +4701,10 @@ fn install_element_methods<'js>(
                 // — the tombstone keeps `getAnimations` from
                 // resurrecting it in between.
                 if let Some(id) = info.id
-                    && b.borrow().animation_tombstones.contains(&(key, id)) {
-                        continue;
-                    }
+                    && b.borrow().animation_tombstones.contains(&(key, id))
+                {
+                    continue;
+                }
                 let obj = match (info.id, info.name) {
                     (Some(id), _) => {
                         let reg_id = b.borrow().animation_objects.get(&(key, id)).copied();
@@ -4406,15 +4715,30 @@ fn install_element_methods<'js>(
                                 if info.finished
                                     && let Some(l) =
                                         b.borrow_mut().animation_locals.get_mut(&reg_id)
-                                    {
-                                        l.play_state = "finished".to_string();
-                                    }
+                                {
+                                    l.play_state = "finished".to_string();
+                                }
                                 animation_object(
-                                    &ctx, &b, key, Some(id), None, reg_id, false, f32::INFINITY,
+                                    &ctx,
+                                    &b,
+                                    key,
+                                    Some(id),
+                                    None,
+                                    reg_id,
+                                    false,
+                                    f32::INFINITY,
                                 )?
                             }
                             None => new_animation_object(
-                                &ctx, &b, key, Some(id), None, false, f32::INFINITY, None, None,
+                                &ctx,
+                                &b,
+                                key,
+                                Some(id),
+                                None,
+                                false,
+                                f32::INFINITY,
+                                None,
+                                None,
                             )?,
                         }
                     }
@@ -4426,10 +4750,25 @@ fn install_element_methods<'js>(
                             .copied();
                         match reg_id {
                             Some(reg_id) => animation_object(
-                                &ctx, &b, key, None, Some(name), reg_id, true, f32::INFINITY,
+                                &ctx,
+                                &b,
+                                key,
+                                None,
+                                Some(name),
+                                reg_id,
+                                true,
+                                f32::INFINITY,
                             )?,
                             None => new_animation_object(
-                                &ctx, &b, key, None, Some(name), true, f32::INFINITY, None, None,
+                                &ctx,
+                                &b,
+                                key,
+                                None,
+                                Some(name),
+                                true,
+                                f32::INFINITY,
+                                None,
+                                None,
                             )?,
                         }
                     }
@@ -4461,26 +4800,30 @@ fn install_image_methods<'js>(
     // src (getter: the resolved URL; setter: record + ask the host
     // to fetch/decode).
     let b = Rc::clone(bindings);
-    let get_src = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
+    let get_src =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            if let Some(state) = b.borrow().image_states.get(&key)
+                && !state.current_src.is_empty()
+            {
+                return Ok(js(&ctx, state.current_src.clone()));
+            }
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(match host.borrow().get_attribute(key, "src") {
+                Some(v) => js(&ctx, resolve_url(&b, &v)),
+                None => js(&ctx, ""),
+            })
         };
-        if let Some(state) = b.borrow().image_states.get(&key)
-            && !state.current_src.is_empty()
-        {
-            return Ok(js(&ctx, state.current_src.clone()));
-        }
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(match host.borrow().get_attribute(key, "src") {
-            Some(v) => js(&ctx, resolve_url(&b, &v)),
-            None => js(&ctx, ""),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_src = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_src = move |ctx: Ctx<'js>,
+                        This(this): This<Object<'js>>,
+                        value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let src = to_dom_string(&ctx, &value)?;
         set_image_src(&ctx, &b, key, &src)
@@ -4517,50 +4860,65 @@ fn install_image_methods<'js>(
             Ok(js(&ctx, value))
         };
     let b = Rc::clone(bindings);
-    let set_loading =
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
-            let key = dom_key_of_this(&ctx, &b, &this)?;
-            let text = to_dom_string(&ctx, &value)?;
-            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            if !host.borrow_mut().set_attribute(key, "loading", &text) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
-            }
-            Ok(())
-        };
+    let set_loading = move |ctx: Ctx<'js>,
+                            This(this): This<Object<'js>>,
+                            value: Value<'js>|
+          -> rquickjs::Result<()> {
+        let key = dom_key_of_this(&ctx, &b, &this)?;
+        let text = to_dom_string(&ctx, &value)?;
+        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+        if !host.borrow_mut().set_attribute(key, "loading", &text) {
+            return Err(throw_type_error(
+                &ctx,
+                "the element is no longer in the document",
+            ));
+        }
+        Ok(())
+    };
     def_accessor(ctx, image, "loading", get_loading, set_loading)?;
 
     // currentSrc (the resolved URL of the current request, "" if none).
     let b = Rc::clone(bindings);
-    def_getter(ctx, image, "currentSrc", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
-        };
-        if let Some(state) = b.borrow().image_states.get(&key) {
-            return Ok(js(&ctx, state.current_src.clone()));
-        }
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(match host.borrow().get_attribute(key, "src") {
-            Some(v) => js(&ctx, resolve_url(&b, &v)),
-            None => js(&ctx, ""),
-        })
-    })?;
+    def_getter(
+        ctx,
+        image,
+        "currentSrc",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            if let Some(state) = b.borrow().image_states.get(&key) {
+                return Ok(js(&ctx, state.current_src.clone()));
+            }
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(match host.borrow().get_attribute(key, "src") {
+                Some(v) => js(&ctx, resolve_url(&b, &v)),
+                None => js(&ctx, ""),
+            })
+        },
+    )?;
 
     // complete / naturalWidth / naturalHeight (from the load state
     // the shell reports; 0 / false until a load completes).
     let b = Rc::clone(bindings);
-    def_getter(ctx, image, "complete", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(false);
-        };
-        Ok(b.borrow()
-            .image_states
-            .get(&key)
-            .map(|s| s.complete)
-            .unwrap_or(false))
-    })?;
+    def_getter(
+        ctx,
+        image,
+        "complete",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(false);
+            };
+            Ok(b.borrow()
+                .image_states
+                .get(&key)
+                .map(|s| s.complete)
+                .unwrap_or(false))
+        },
+    )?;
     for (prop, is_width) in [("naturalWidth", true), ("naturalHeight", false)] {
         let b = Rc::clone(bindings);
         def_getter(
@@ -4614,17 +4972,21 @@ fn install_attr_int_accessor<'js>(
             .unwrap_or(0.0))
     };
     let b = Rc::clone(bindings);
-    let set = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set = move |ctx: Ctx<'js>,
+                    This(this): This<Object<'js>>,
+                    value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
-        let n = to_dom_string(&ctx, &value)?
-            .parse::<f64>()
-            .unwrap_or(0.0);
+        let n = to_dom_string(&ctx, &value)?.parse::<f64>().unwrap_or(0.0);
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
         if !host
             .borrow_mut()
             .set_attribute(key, &attr, &format!("{}", n as u64))
         {
-            return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+            return Err(throw_type_error(
+                &ctx,
+                "the element is no longer in the document",
+            ));
         }
         Ok(())
     };
@@ -4650,13 +5012,13 @@ fn set_image_src(
 ) -> rquickjs::Result<()> {
     let host = host_of(state).map_err(|e| throw_type_error(ctx, &e))?;
     if !host.borrow_mut().set_attribute(key, "src", src) {
-        return Err(throw_type_error(ctx, "the element is no longer in the document"));
+        return Err(throw_type_error(
+            ctx,
+            "the element is no longer in the document",
+        ));
     }
     let resolved = resolve_url(state, src);
-    let base = host
-        .borrow()
-        .document_url()
-        .unwrap_or_default();
+    let base = host.borrow().document_url().unwrap_or_default();
     let is_lazy = host
         .borrow()
         .get_attribute(key, "loading")
@@ -4743,7 +5105,10 @@ fn install_image_constructor<'js>(
         // `undefined` / `null` here mean "absent" (no attribute
         // set); anything else coerces the way `f64::from_js`
         // coerces it (so `new Image("100")` still works).
-        move |ctx: Ctx<'js>, width: Value<'js>, height: Value<'js>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              width: Value<'js>,
+              height: Value<'js>|
+              -> rquickjs::Result<Value<'js>> {
             let opt_number = |v: Value<'js>| -> rquickjs::Result<Option<f64>> {
                 if v.is_undefined() || v.is_null() {
                     Ok(None)
@@ -4841,7 +5206,10 @@ fn install_canvas_methods<'js>(
                 .unwrap_or(default))
         };
         let b = Rc::clone(bindings);
-        let set = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let set = move |ctx: Ctx<'js>,
+                        This(this): This<Object<'js>>,
+                        value: Value<'js>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let n = to_dom_string(&ctx, &value)?
                 .parse::<f64>()
@@ -4849,7 +5217,10 @@ fn install_canvas_methods<'js>(
                 .max(0.0) as u64;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             if !host.borrow().validate(key) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
             }
             // The sibling dimension comes from the live bitmap
             // (or the attribute default when there is none yet).
@@ -4864,13 +5235,18 @@ fn install_canvas_methods<'js>(
             };
             let attr = if is_width { "width" } else { "height" };
             if !host.borrow_mut().set_attribute(key, attr, &format!("{n}")) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
             }
             // A refused resize (over the raster cap) leaves the
             // bitmap as it was — the attribute still reads the
             // requested size (the spec sets the attribute; the
             // bitmap is what the host could allocate).
-            let _ = host.borrow_mut().canvas_call(key, CanvasCall::Resize(nw, nh));
+            let _ = host
+                .borrow_mut()
+                .canvas_call(key, CanvasCall::Resize(nw, nh));
             Ok(())
         };
         def_accessor(ctx, canvas, prop, get, set)?;
@@ -4882,7 +5258,11 @@ fn install_canvas_methods<'js>(
     // without support, or a canvas already owned by the other
     // context mode.
     let b = Rc::clone(bindings);
-    let get_context = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, kind: Value<'js>, attrs: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+    let get_context = move |ctx: Ctx<'js>,
+                            This(this): This<Object<'js>>,
+                            kind: Value<'js>,
+                            attrs: Opt<Value<'js>>|
+          -> rquickjs::Result<Value<'js>> {
         let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
             return Ok(js_null(&ctx));
         };
@@ -4895,9 +5275,7 @@ fn install_canvas_methods<'js>(
             },
             "webgl" | "experimental-webgl" => {
                 let attrs = attrs.0.unwrap_or_else(|| js_null(&ctx));
-                crate::bindings::webgl::get_or_create_webgl_context(
-                    &ctx, &b, key, &this, &attrs,
-                )
+                crate::bindings::webgl::get_or_create_webgl_context(&ctx, &b, key, &this, &attrs)
             }
             _ => Ok(js_null(&ctx)),
         }
@@ -4912,18 +5290,19 @@ fn install_canvas_methods<'js>(
     // toDataURL(): the bitmap as a PNG data URL — refused
     // (`SecurityError`) when the canvas is tainted (Rec 9).
     let b = Rc::clone(bindings);
-    let to_data_url = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let key = dom_key_of_this(&ctx, &b, &this)?;
-        match call_canvas(&ctx, &b, key, CanvasCall::ToDataUrl)? {
-            CanvasOutcome::Text(url) => Ok(js(&ctx, url)),
-            CanvasOutcome::Tainted => Err(throw_dom(
-                &ctx,
-                "SecurityError",
-                "toDataURL: the canvas is tainted by cross-origin data",
-            )),
-            _ => Ok(js(&ctx, "data:,")),
-        }
-    };
+    let to_data_url =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            match call_canvas(&ctx, &b, key, CanvasCall::ToDataUrl)? {
+                CanvasOutcome::Text(url) => Ok(js(&ctx, url)),
+                CanvasOutcome::Tainted => Err(throw_dom(
+                    &ctx,
+                    "SecurityError",
+                    "toDataURL: the canvas is tainted by cross-origin data",
+                )),
+                _ => Ok(js(&ctx, "data:,")),
+            }
+        };
     def_method(
         ctx,
         canvas,
@@ -4959,7 +5338,10 @@ fn call_canvas(
 ) -> rquickjs::Result<CanvasOutcome> {
     let host = host_of(state).map_err(|e| throw_type_error(ctx, &e))?;
     if !host.borrow().validate(key) {
-        return Err(throw_type_error(ctx, "the node is no longer in the document"));
+        return Err(throw_type_error(
+            ctx,
+            "the node is no longer in the document",
+        ));
     }
     Ok(host.borrow_mut().canvas_call(key, call))
 }
@@ -5118,7 +5500,12 @@ fn install_context_methods<'js>(
                         &ctx,
                         &b,
                         key,
-                        $call(carg(&ctx, a, 0), carg(&ctx, a, 1), carg(&ctx, a, 2), carg(&ctx, a, 3)),
+                        $call(
+                            carg(&ctx, a, 0),
+                            carg(&ctx, a, 1),
+                            carg(&ctx, a, 2),
+                            carg(&ctx, a, 3),
+                        ),
                     )?;
                     Ok(())
                 },
@@ -5472,24 +5859,32 @@ fn install_context_methods<'js>(
             move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<bool> {
                 let a = &args.0;
                 let Some(src_obj) = a.first().and_then(|v| v.as_object()) else {
-                    return Err(throw_type_error(&ctx, "drawImage: the source is not an image or canvas"));
+                    return Err(throw_type_error(
+                        &ctx,
+                        "drawImage: the source is not an image or canvas",
+                    ));
                 };
                 let Some(wid) = wrapper_id_of(&ctx, src_obj) else {
-                    return Err(throw_type_error(&ctx, "drawImage: the source is not an image or canvas"));
+                    return Err(throw_type_error(
+                        &ctx,
+                        "drawImage: the source is not an image or canvas",
+                    ));
                 };
                 let Some(src_key) = b.borrow().wrapper_keys.get(&wid).copied() else {
-                    return Err(throw_type_error(&ctx, "drawImage: the source is not an image or canvas"));
+                    return Err(throw_type_error(
+                        &ctx,
+                        "drawImage: the source is not an image or canvas",
+                    ));
                 };
                 let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
                 let tag = host.borrow().tag_name(src_key);
                 let (sw, sh) = match tag.as_deref() {
-                    Some("canvas") => match host
-                        .borrow_mut()
-                        .canvas_call(src_key, CanvasCall::Ensure)
-                    {
-                        CanvasOutcome::Size(w, h) => (w as f64, h as f64),
-                        _ => (0.0, 0.0),
-                    },
+                    Some("canvas") => {
+                        match host.borrow_mut().canvas_call(src_key, CanvasCall::Ensure) {
+                            CanvasOutcome::Size(w, h) => (w as f64, h as f64),
+                            _ => (0.0, 0.0),
+                        }
+                    }
                     Some("img") => {
                         let s = b.borrow();
                         match s.image_states.get(&src_key) {
@@ -5562,7 +5957,8 @@ fn install_context_methods<'js>(
             },
         )
         .map_err(|e| format!("drawImage: {e}"))?;
-        obj.set("drawImage", f).map_err(|e| format!("drawImage: {e}"))?;
+        obj.set("drawImage", f)
+            .map_err(|e| format!("drawImage: {e}"))?;
     }
 
     // getImageData(x, y, w, h) — SecurityError when tainted.
@@ -5670,19 +6066,23 @@ fn install_context_methods<'js>(
     // fillStyle / strokeStyle (colour string or gradient object).
     for (name, is_fill) in [("fillStyle", true), ("strokeStyle", false)] {
         let b = Rc::clone(bindings);
-        let get = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-            let call = if is_fill {
-                CanvasCall::FillStyle
-            } else {
-                CanvasCall::StrokeStyle
+        let get =
+            move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                let call = if is_fill {
+                    CanvasCall::FillStyle
+                } else {
+                    CanvasCall::StrokeStyle
+                };
+                match call_canvas(&ctx, &b, key, call)? {
+                    CanvasOutcome::Paint(p) => paint_to_js(&ctx, &b, &p),
+                    _ => Ok(js(&ctx, "#000000")),
+                }
             };
-            match call_canvas(&ctx, &b, key, call)? {
-                CanvasOutcome::Paint(p) => paint_to_js(&ctx, &b, &p),
-                _ => Ok(js(&ctx, "#000000")),
-            }
-        };
         let b = Rc::clone(bindings);
-        let set = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let set = move |ctx: Ctx<'js>,
+                        This(_this): This<Object<'js>>,
+                        value: Value<'js>|
+              -> rquickjs::Result<()> {
             if let Some(obj) = value.as_object()
                 && let Some(id) = gradient_id_of(&ctx, obj)?
             {
@@ -5716,7 +6116,10 @@ fn install_context_methods<'js>(
             }
         };
         let b = Rc::clone(bindings);
-        let set = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let set = move |ctx: Ctx<'js>,
+                        This(_this): This<Object<'js>>,
+                        value: Value<'js>|
+              -> rquickjs::Result<()> {
             let w = f64::from_js(&ctx, value).unwrap_or(1.0);
             let _ = call_canvas(&ctx, &b, key, CanvasCall::SetLineWidth(w))?;
             Ok(())
@@ -5754,14 +6157,18 @@ fn install_context_methods<'js>(
         ),
     ] {
         let b = Rc::clone(bindings);
-        let get = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-            match call_canvas(&ctx, &b, key, get_call.clone())? {
-                CanvasOutcome::Text(t) => Ok(js(&ctx, t)),
-                _ => Ok(js(&ctx, "")),
-            }
-        };
+        let get =
+            move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                match call_canvas(&ctx, &b, key, get_call.clone())? {
+                    CanvasOutcome::Text(t) => Ok(js(&ctx, t)),
+                    _ => Ok(js(&ctx, "")),
+                }
+            };
         let b = Rc::clone(bindings);
-        let set = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let set = move |ctx: Ctx<'js>,
+                        This(_this): This<Object<'js>>,
+                        value: Value<'js>|
+              -> rquickjs::Result<()> {
             let text = to_dom_string(&ctx, &value)?;
             let _ = call_canvas(&ctx, &b, key, set_call(text))?;
             Ok(())
@@ -5814,7 +6221,11 @@ pub fn install_dataset_helpers<'js>(
     let b = Rc::clone(bindings);
     let set = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, id: f64, prop: Coerced<String>, value: Coerced<String>| -> rquickjs::Result<bool> {
+        move |ctx: Ctx<'js>,
+              id: f64,
+              prop: Coerced<String>,
+              value: Coerced<String>|
+              -> rquickjs::Result<bool> {
             let Some(key) = b.borrow().wrapper_keys.get(&(id as u64)).copied() else {
                 return Ok(false);
             };
@@ -5970,13 +6381,12 @@ pub fn install_style_helpers<'js>(
             };
             let css = host.borrow().style_text(key).unwrap_or_default();
             let name = prop.to_ascii_lowercase();
-            Ok(match parse_style_text(&css)
-                .into_iter()
-                .find(|(n, _)| *n == name)
-            {
-                Some((_, v)) => js(&ctx, v),
-                None => js(&ctx, rquickjs::Undefined),
-            })
+            Ok(
+                match parse_style_text(&css).into_iter().find(|(n, _)| *n == name) {
+                    Some((_, v)) => js(&ctx, v),
+                    None => js(&ctx, rquickjs::Undefined),
+                },
+            )
         },
     )
     .map_err(|e| format!("styleGet: {e}"))?;
@@ -6118,21 +6528,25 @@ fn install_text_methods<'js>(
     text: &Object<'js>,
 ) -> Result<(), String> {
     let b = Rc::clone(bindings);
-    let get_data = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
+    let get_data =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            // The node's OWN character data (text or comment), not
+            // the subtree text: `textContent` of a comment is "" —
+            // the comment's data lives only in `character_data`.
+            Ok(match host.borrow().character_data(key) {
+                Some(t) => js(&ctx, t),
+                None => js_null(&ctx),
+            })
         };
-        let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-        // The node's OWN character data (text or comment), not
-        // the subtree text: `textContent` of a comment is "" —
-        // the comment's data lives only in `character_data`.
-        Ok(match host.borrow().character_data(key) {
-            Some(t) => js(&ctx, t),
-            None => js_null(&ctx),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_data = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_data = move |ctx: Ctx<'js>,
+                         This(this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
         let data = to_dom_string(&ctx, &value)?;
@@ -6172,13 +6586,19 @@ fn install_attr_accessor<'js>(
         })
     };
     let b = Rc::clone(bindings);
-    let set = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set = move |ctx: Ctx<'js>,
+                    This(this): This<Object<'js>>,
+                    value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let text = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
         let old = host.borrow().get_attribute(key, &attr);
         if !host.borrow_mut().set_attribute(key, &attr, &text) {
-            return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+            return Err(throw_type_error(
+                &ctx,
+                "the element is no longer in the document",
+            ));
         }
         ce_attribute(&ctx, &b, key, &attr, old.as_deref(), Some(&text));
         Ok(())
@@ -6221,20 +6641,27 @@ fn install_token_list_methods<'js>(
     list: &Object<'js>,
 ) -> Result<(), String> {
     // The element key behind a classList object (via its domkey id).
-    let key_of = |ctx: &Ctx<'js>, b: &Rc<RefCell<BindingState>>, this: &Object<'js>| -> rquickjs::Result<DomKey> {
-        dom_key_of_this(ctx, b, this)
-    };
+    let key_of = |ctx: &Ctx<'js>,
+                  b: &Rc<RefCell<BindingState>>,
+                  this: &Object<'js>|
+     -> rquickjs::Result<DomKey> { dom_key_of_this(ctx, b, this) };
     let b = Rc::clone(bindings);
     let contains = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, token: Coerced<String>| -> rquickjs::Result<bool> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              token: Coerced<String>|
+              -> rquickjs::Result<bool> {
             let key = key_of(&ctx, &b, &this)?;
             validate_token(&ctx, &token)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
                 Err(_) => return Ok(false),
             };
-            let class = host.borrow().get_attribute(key, "class").unwrap_or_default();
+            let class = host
+                .borrow()
+                .get_attribute(key, "class")
+                .unwrap_or_default();
             Ok(class_tokens(&class).iter().any(|t| t == token.as_str()))
         },
     )
@@ -6244,7 +6671,10 @@ fn install_token_list_methods<'js>(
     let b = Rc::clone(bindings);
     let add = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, tokens: Rest<Coerced<String>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              tokens: Rest<Coerced<String>>|
+              -> rquickjs::Result<()> {
             let key = key_of(&ctx, &b, &this)?;
             for t in &tokens.0 {
                 validate_token(&ctx, t)?;
@@ -6260,7 +6690,10 @@ fn install_token_list_methods<'js>(
             }
             let new_class = list.join(" ");
             if !host.borrow_mut().set_attribute(key, "class", &new_class) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
             }
             ce_attribute(&ctx, &b, key, "class", old.as_deref(), Some(&new_class));
             Ok(())
@@ -6272,7 +6705,10 @@ fn install_token_list_methods<'js>(
     let b = Rc::clone(bindings);
     let remove = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, tokens: Rest<Coerced<String>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              tokens: Rest<Coerced<String>>|
+              -> rquickjs::Result<()> {
             let key = key_of(&ctx, &b, &this)?;
             for t in &tokens.0 {
                 validate_token(&ctx, t)?;
@@ -6286,7 +6722,10 @@ fn install_token_list_methods<'js>(
             }
             let new_class = list.join(" ");
             if !host.borrow_mut().set_attribute(key, "class", &new_class) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
             }
             ce_attribute(&ctx, &b, key, "class", old.as_deref(), Some(&new_class));
             Ok(())
@@ -6298,7 +6737,11 @@ fn install_token_list_methods<'js>(
     let b = Rc::clone(bindings);
     let toggle = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, token: Coerced<String>, force: Opt<bool>| -> rquickjs::Result<bool> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              token: Coerced<String>,
+              force: Opt<bool>|
+              -> rquickjs::Result<bool> {
             let key = key_of(&ctx, &b, &this)?;
             validate_token(&ctx, &token)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -6314,7 +6757,10 @@ fn install_token_list_methods<'js>(
             }
             let new_class = list.join(" ");
             if !host.borrow_mut().set_attribute(key, "class", &new_class) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
             }
             ce_attribute(&ctx, &b, key, "class", old.as_deref(), Some(&new_class));
             Ok(want)
@@ -6325,14 +6771,24 @@ fn install_token_list_methods<'js>(
 
     // `value`: the serialized token list.
     let b = Rc::clone(bindings);
-    def_getter(ctx, list, "value", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let key = key_of(&ctx, &b, &this)?;
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(js(&ctx, host.borrow().get_attribute(key, "class").unwrap_or_default()))
-    })?;
+    def_getter(
+        ctx,
+        list,
+        "value",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let key = key_of(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(js(
+                &ctx,
+                host.borrow()
+                    .get_attribute(key, "class")
+                    .unwrap_or_default(),
+            ))
+        },
+    )?;
     Ok(())
 }
 
@@ -6383,26 +6839,34 @@ fn install_style_methods<'js>(
     bindings: &Rc<RefCell<BindingState>>,
     style: &Object<'js>,
 ) -> Result<(), String> {
-    let key_of = |ctx: &Ctx<'js>, b: &Rc<RefCell<BindingState>>, this: &Object<'js>| -> rquickjs::Result<DomKey> {
-        dom_key_of_this(ctx, b, this)
-    };
+    let key_of = |ctx: &Ctx<'js>,
+                  b: &Rc<RefCell<BindingState>>,
+                  this: &Object<'js>|
+     -> rquickjs::Result<DomKey> { dom_key_of_this(ctx, b, this) };
     // cssText accessor.
     let b = Rc::clone(bindings);
-    let get_css = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let key = key_of(&ctx, &b, &this)?;
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
+    let get_css =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let key = key_of(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(js(&ctx, host.borrow().style_text(key).unwrap_or_default()))
         };
-        Ok(js(&ctx, host.borrow().style_text(key).unwrap_or_default()))
-    };
     let b = Rc::clone(bindings);
-    let set_css = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_css = move |ctx: Ctx<'js>,
+                        This(this): This<Object<'js>>,
+                        value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = key_of(&ctx, &b, &this)?;
         let css = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
         if !host.borrow_mut().set_style_text(key, &css) {
-            return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+            return Err(throw_type_error(
+                &ctx,
+                "the element is no longer in the document",
+            ));
         }
         Ok(())
     };
@@ -6412,7 +6876,11 @@ fn install_style_methods<'js>(
     let b = Rc::clone(bindings);
     let set_prop = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>, value: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>,
+              value: Coerced<String>|
+              -> rquickjs::Result<()> {
             let key = key_of(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let name = name.to_ascii_lowercase();
@@ -6428,7 +6896,10 @@ fn install_style_methods<'js>(
                 true
             };
             if !stored {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
             }
             Ok(())
         },
@@ -6439,7 +6910,10 @@ fn install_style_methods<'js>(
     let b = Rc::clone(bindings);
     let get_prop = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = key_of(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -6447,10 +6921,12 @@ fn install_style_methods<'js>(
             };
             let css = host.borrow().style_text(key).unwrap_or_default();
             let name = name.to_ascii_lowercase();
-            Ok(match parse_style_text(&css).into_iter().find(|(n, _)| *n == name) {
-                Some((_, v)) => js(&ctx, v),
-                None => js(&ctx, ""),
-            })
+            Ok(
+                match parse_style_text(&css).into_iter().find(|(n, _)| *n == name) {
+                    Some((_, v)) => js(&ctx, v),
+                    None => js(&ctx, ""),
+                },
+            )
         },
     )
     .map_err(|e| format!("style.getPropertyValue: {e}"))?;
@@ -6459,7 +6935,10 @@ fn install_style_methods<'js>(
     let b = Rc::clone(bindings);
     let remove_prop = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = key_of(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let css = host.borrow().style_text(key).unwrap_or_default();
@@ -6469,7 +6948,10 @@ fn install_style_methods<'js>(
                 .find(|(n, _)| *n == name)
                 .map(|(_, v)| v);
             if !write_style_declaration(&host, key, &name, None) {
-                return Err(throw_type_error(&ctx, "the element is no longer in the document"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the element is no longer in the document",
+                ));
             }
             Ok(match old {
                 Some(v) => js(&ctx, v),
@@ -6499,28 +6981,36 @@ fn install_fragment_methods<'js>(
     // children: the element children only (a plain JS Array in
     // M4, like the element getter).
     let b = Rc::clone(bindings);
-    def_getter(ctx, fragment, "children", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-        };
-        if !host.borrow().validate(key) {
-            evict_wrapper(&ctx, &b, key);
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        }
-        // Record 129: a live `HTMLCollection`, not a snapshot
-        // array.
-        make_collection(&ctx, &b, "children", key, "", "")
-    })?;
+    def_getter(
+        ctx,
+        fragment,
+        "children",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
+            };
+            if !host.borrow().validate(key) {
+                evict_wrapper(&ctx, &b, key);
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            }
+            // Record 129: a live `HTMLCollection`, not a snapshot
+            // array.
+            make_collection(&ctx, &b, "children", key, "", "")
+        },
+    )?;
 
     // querySelector / querySelectorAll, scoped at the fragment.
     let b = Rc::clone(bindings);
     let qs = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, selector: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              selector: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -6535,7 +7025,10 @@ fn install_fragment_methods<'js>(
     let b = Rc::clone(bindings);
     let qsa = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, selector: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              selector: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -6556,7 +7049,6 @@ fn install_fragment_methods<'js>(
     Ok(())
 }
 
-
 /// ShadowRoot methods (record 160): `host`, `mode`, `innerHTML`,
 /// `getElementById`. The ParentNode surface (`children`,
 /// `querySelector`, …) inherits from DocumentFragment.prototype;
@@ -6567,54 +7059,71 @@ fn install_shadow_root_methods<'js>(
     shadow_root: &Object<'js>,
 ) -> Result<(), String> {
     let b = Rc::clone(bindings);
-    def_getter(ctx, shadow_root, "host", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        wrap_or_null(&ctx, &b, host.borrow().shadow_host(key))
-    })?;
+    def_getter(
+        ctx,
+        shadow_root,
+        "host",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            wrap_or_null(&ctx, &b, host.borrow().shadow_host(key))
+        },
+    )?;
     let b = Rc::clone(bindings);
-    def_getter(ctx, shadow_root, "mode", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        Ok(match host.borrow().shadow_mode(key) {
-            Some(m) => js(&ctx, m),
-            None => js_null(&ctx),
-        })
-    })?;
+    def_getter(
+        ctx,
+        shadow_root,
+        "mode",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            Ok(match host.borrow().shadow_mode(key) {
+                Some(m) => js(&ctx, m),
+                None => js_null(&ctx),
+            })
+        },
+    )?;
     // innerHTML on the shadow tree (fragment parse, scripts
     // inert — via the host, same path as Element.innerHTML).
     let b = Rc::clone(bindings);
-    let get_html = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
+    let get_html =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(match host.borrow().inner_html(key) {
+                Some(h) => js(&ctx, h),
+                None => js(&ctx, ""),
+            })
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(match host.borrow().inner_html(key) {
-            Some(h) => js(&ctx, h),
-            None => js(&ctx, ""),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_html = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_html = move |ctx: Ctx<'js>,
+                         This(this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let html = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
         let old_children = host.borrow().children(key);
         if !host.borrow_mut().set_inner_html(key, &html) {
-            return Err(throw_type_error(&ctx, "the shadow root is no longer in the document"));
+            return Err(throw_type_error(
+                &ctx,
+                "the shadow root is no longer in the document",
+            ));
         }
         for child in old_children {
             ce_removed(&ctx, &b, child);
@@ -6627,7 +7136,10 @@ fn install_shadow_root_methods<'js>(
     let b = Rc::clone(bindings);
     let by_id = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, id: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              id: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -6645,7 +7157,11 @@ fn install_shadow_root_methods<'js>(
     let b = Rc::clone(bindings);
     let efp = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, x: Coerced<f64>, y: Coerced<f64>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              x: Coerced<f64>,
+              y: Coerced<f64>|
+              -> rquickjs::Result<Value<'js>> {
             let root_key = dom_key_of_this(&ctx, &b, &this)?;
             if !x.is_finite() || !y.is_finite() {
                 return Ok(js_null(&ctx));
@@ -6662,28 +7178,33 @@ fn install_shadow_root_methods<'js>(
     .map_err(|e| format!("shadowRoot.elementFromPoint: {e}"))?;
     def_method(ctx, shadow_root, "elementFromPoint", efp)?;
     let b = Rc::clone(bindings);
-    def_getter(ctx, shadow_root, "activeElement", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let root_key = dom_key_of_this(&ctx, &b, &this)?;
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        let key = host.borrow().active_element().and_then(|k| {
-            let r = retarget_key(&host, k, Some(root_key));
-            // Only report focus inside this shadow tree.
-            let mut cur = r;
-            loop {
-                if cur == root_key {
-                    return Some(r);
+    def_getter(
+        ctx,
+        shadow_root,
+        "activeElement",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let root_key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            let key = host.borrow().active_element().and_then(|k| {
+                let r = retarget_key(&host, k, Some(root_key));
+                // Only report focus inside this shadow tree.
+                let mut cur = r;
+                loop {
+                    if cur == root_key {
+                        return Some(r);
+                    }
+                    match host.borrow().parent(cur) {
+                        Some(p) => cur = p,
+                        None => return None,
+                    }
                 }
-                match host.borrow().parent(cur) {
-                    Some(p) => cur = p,
-                    None => return None,
-                }
-            }
-        });
-        wrap_or_null(&ctx, &b, key)
-    })?;
+            });
+            wrap_or_null(&ctx, &b, key)
+        },
+    )?;
     Ok(())
 }
 
@@ -6700,7 +7221,10 @@ fn install_slot_methods<'js>(
         let b = Rc::clone(bindings);
         let f = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, This(this): This<Object<'js>>, options: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+            move |ctx: Ctx<'js>,
+                  This(this): This<Object<'js>>,
+                  options: Opt<Value<'js>>|
+                  -> rquickjs::Result<Value<'js>> {
                 let key = dom_key_of_this(&ctx, &b, &this)?;
                 let host = match host_of(&b) {
                     Ok(h) => h,
@@ -6796,56 +7320,61 @@ fn install_document_methods<'js>(
     document: &Object<'js>,
 ) -> Result<(), String> {
     // documentElement / body / head.
-    for (prop, getter) in [
-        ("documentElement", 0u8),
-        ("body", 1u8),
-        ("head", 2u8),
-    ] {
+    for (prop, getter) in [("documentElement", 0u8), ("body", 1u8), ("head", 2u8)] {
         let b = Rc::clone(bindings);
-        def_getter(ctx, document, prop, move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-            // `this` is the document wrapper; validate it, then read
-            // the part from THAT document (record 155: a detached
-            // `createHTMLDocument` tree reports its own
-            // html/body/head, never the tab's).
-            let this_key = dom_key_of_this(&ctx, &b, &this)?;
-            let host = match host_of(&b) {
-                Ok(h) => h,
-                Err(_) => return Ok(js_null(&ctx)),
-            };
-            let key = if is_main_document(&b, this_key) {
-                match getter {
-                    0 => host.borrow().document_element(),
-                    1 => host.borrow().body(),
-                    _ => host.borrow().head(),
-                }
-            } else {
-                detached_part(&**host.borrow(), this_key, getter)
-            };
-            wrap_or_null(&ctx, &b, key)
-        })?;
+        def_getter(
+            ctx,
+            document,
+            prop,
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                // `this` is the document wrapper; validate it, then read
+                // the part from THAT document (record 155: a detached
+                // `createHTMLDocument` tree reports its own
+                // html/body/head, never the tab's).
+                let this_key = dom_key_of_this(&ctx, &b, &this)?;
+                let host = match host_of(&b) {
+                    Ok(h) => h,
+                    Err(_) => return Ok(js_null(&ctx)),
+                };
+                let key = if is_main_document(&b, this_key) {
+                    match getter {
+                        0 => host.borrow().document_element(),
+                        1 => host.borrow().body(),
+                        _ => host.borrow().head(),
+                    }
+                } else {
+                    detached_part(&**host.borrow(), this_key, getter)
+                };
+                wrap_or_null(&ctx, &b, key)
+            },
+        )?;
     }
 
     // title.
     let b = Rc::clone(bindings);
-    let get_title = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let this_key = dom_key_of_this(&ctx, &b, &this)?;
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
+    let get_title =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let this_key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            if is_main_document(&b, this_key) {
+                return Ok(js(&ctx, host.borrow().title().unwrap_or_default()));
+            }
+            // Detached document (record 155): its own head > title.
+            let host = host.borrow();
+            let title = detached_part(&**host, this_key, 2)
+                .and_then(|head| child_element(&**host, head, "title"))
+                .and_then(|t| host.text_content(t))
+                .unwrap_or_default();
+            Ok(js(&ctx, title))
         };
-        if is_main_document(&b, this_key) {
-            return Ok(js(&ctx, host.borrow().title().unwrap_or_default()));
-        }
-        // Detached document (record 155): its own head > title.
-        let host = host.borrow();
-        let title = detached_part(&**host, this_key, 2)
-            .and_then(|head| child_element(&**host, head, "title"))
-            .and_then(|t| host.text_content(t))
-            .unwrap_or_default();
-        Ok(js(&ctx, title))
-    };
     let b = Rc::clone(bindings);
-    let set_title = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_title = move |ctx: Ctx<'js>,
+                          This(this): This<Object<'js>>,
+                          value: Value<'js>|
+          -> rquickjs::Result<()> {
         let this_key = dom_key_of_this(&ctx, &b, &this)?;
         let text = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -6880,17 +7409,22 @@ fn install_document_methods<'js>(
     // currentScript (record 177): the classic script element
     // whose code is executing right now, null otherwise.
     let b = Rc::clone(bindings);
-    def_getter(ctx, document, "currentScript", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        if host_of(&b).is_err() {
-            return Ok(js_null(&ctx));
-        }
-        let this_key = dom_key_of_this(&ctx, &b, &this)?;
-        if !is_main_document(&b, this_key) {
-            return Ok(js_null(&ctx));
-        }
-        let key = b.borrow().current_script;
-        wrap_or_null(&ctx, &b, key)
-    })?;
+    def_getter(
+        ctx,
+        document,
+        "currentScript",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            if host_of(&b).is_err() {
+                return Ok(js_null(&ctx));
+            }
+            let this_key = dom_key_of_this(&ctx, &b, &this)?;
+            if !is_main_document(&b, this_key) {
+                return Ok(js_null(&ctx));
+            }
+            let key = b.borrow().current_script;
+            wrap_or_null(&ctx, &b, key)
+        },
+    )?;
 
     // baseURI (record 106): the document's effective base URL —
     // the `<base href>` URL when one is present, else the
@@ -6898,23 +7432,31 @@ fn install_document_methods<'js>(
     // base edits the `<base>` element, and the next read sees it
     // (the production host computes it from the live DOM).
     let b = Rc::clone(bindings);
-    def_getter(ctx, document, "baseURI", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let _ = dom_key_of_this(&ctx, &b, &this)?;
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(js(
-            &ctx,
-            host.borrow().effective_base_url().unwrap_or_default(),
-        ))
-    })?;
+    def_getter(
+        ctx,
+        document,
+        "baseURI",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(js(
+                &ctx,
+                host.borrow().effective_base_url().unwrap_or_default(),
+            ))
+        },
+    )?;
 
     // getElementById.
     let b = Rc::clone(bindings);
     let by_id = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, id: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              id: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let this_key = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -6935,7 +7477,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let qs = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, selector: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              selector: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let scope = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -6950,7 +7495,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let qsa = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, selector: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              selector: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let scope = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -6975,7 +7523,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let doc_by_tag = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, tag: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              tag: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let scope = dom_key_of_this(&ctx, &b, &this)?;
             // Record 129: a live `HTMLCollection`.
             make_collection(&ctx, &b, "tag", scope, &tag, "")
@@ -6987,7 +7538,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let doc_by_class = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, classes: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              classes: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let scope = dom_key_of_this(&ctx, &b, &this)?;
             if classes.split_ascii_whitespace().next().is_none() {
                 return Ok(Value::from(Array::new(ctx.clone())?));
@@ -7002,7 +7556,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let doc_by_name = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let scope = dom_key_of_this(&ctx, &b, &this)?;
             let host = match host_of(&b) {
                 Ok(h) => h,
@@ -7019,62 +7576,84 @@ fn install_document_methods<'js>(
     // document.images: the `<img>` elements in document order
     // (fresh snapshot; each wrapper carries the image prototype).
     let b = Rc::clone(bindings);
-    def_getter(ctx, document, "images", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let scope = dom_key_of_this(&ctx, &b, &this)?;
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-        };
-        elements_array(&ctx, &b, host.borrow().query_selector_all(scope, "img"))
-    })?;
+    def_getter(
+        ctx,
+        document,
+        "images",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let scope = dom_key_of_this(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
+            };
+            elements_array(&ctx, &b, host.borrow().query_selector_all(scope, "img"))
+        },
+    )?;
 
     // document.forms: the `<form>` elements in document order.
     let b = Rc::clone(bindings);
-    def_getter(ctx, document, "forms", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let _ = dom_key_of_this(&ctx, &b, &this)?;
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-        };
-        elements_array(&ctx, &b, host.borrow().document_forms())
-    })?;
+    def_getter(
+        ctx,
+        document,
+        "forms",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
+            };
+            elements_array(&ctx, &b, host.borrow().document_forms())
+        },
+    )?;
 
     // document.activeElement: the focused element, or `<body>`
     // when nothing is focused (null when there is no body yet).
     let b = Rc::clone(bindings);
-    def_getter(ctx, document, "activeElement", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let doc_key = dom_key_of_this(&ctx, &b, &this)?;
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        // Record 160: focus inside a shadow tree reports the host.
-        let key = {
-            let h = host.borrow();
-            h.active_element()
-                .map(|k| retarget_key(&host, k, Some(doc_key)))
-                .or_else(|| h.body())
-        };
-        match key {
-            Some(key) => Ok(Value::from(wrap_node(&ctx, &b, key)?)),
-            None => Ok(js_null(&ctx)),
-        }
-    })?;
+    def_getter(
+        ctx,
+        document,
+        "activeElement",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let doc_key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            // Record 160: focus inside a shadow tree reports the host.
+            let key = {
+                let h = host.borrow();
+                h.active_element()
+                    .map(|k| retarget_key(&host, k, Some(doc_key)))
+                    .or_else(|| h.body())
+            };
+            match key {
+                Some(key) => Ok(Value::from(wrap_node(&ctx, &b, key)?)),
+                None => Ok(js_null(&ctx)),
+            }
+        },
+    )?;
 
     // document.cookie (Stage 13 Rec 10c): non-HttpOnly cookies
     // for the document origin; writes go through the jar's
     // `store_set_cookie` semantics in the host.
     let b = Rc::clone(bindings);
-    let get_cookie = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let _ = dom_key_of_this(&ctx, &b, &this)?;
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
+    let get_cookie =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(js(
+                &ctx,
+                host.borrow().document_cookie().unwrap_or_default(),
+            ))
         };
-        Ok(js(&ctx, host.borrow().document_cookie().unwrap_or_default()))
-    };
     let b = Rc::clone(bindings);
-    let set_cookie = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_cookie = move |ctx: Ctx<'js>,
+                           This(this): This<Object<'js>>,
+                           value: Value<'js>|
+          -> rquickjs::Result<()> {
         let _ = dom_key_of_this(&ctx, &b, &this)?;
         let text = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -7082,7 +7661,6 @@ fn install_document_methods<'js>(
         Ok(())
     };
     def_accessor(ctx, document, "cookie", get_cookie, set_cookie)?;
-
 
     // document.implementation (record 155): a DOMImplementation
     // whose createHTMLDocument builds a real detached document
@@ -7093,50 +7671,63 @@ fn install_document_methods<'js>(
     // `createDocument` / `createDocumentType` yet — XML documents
     // are a separate round, and a half-built one would be a fake.
     let b = Rc::clone(bindings);
-    def_getter(ctx, document, "implementation", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let _ = dom_key_of_this(&ctx, &b, &this)?;
-        let wid = wrapper_id_of(&ctx, &this).unwrap_or(0);
-        let map = registry_map(&ctx, "implementations")?;
-        let existing = map_get(&ctx, &map, wid)?;
-        if let Some(obj) = existing.as_object() {
-            return Ok(Value::from(obj.clone()));
-        }
-        let implementation = Object::new(ctx.clone())?;
-        let b2 = Rc::clone(&b);
-        let create_html = Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, _this: This<Object<'js>>, title: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-                let title = match title.0 {
-                    Some(v) if !v.is_undefined() => Some(to_dom_string(&ctx, &v)?),
-                    _ => None,
-                };
-                let host = host_of(&b2).map_err(|e| throw_type_error(&ctx, &e))?;
-                let Some(key) = host.borrow_mut().create_html_document(title.as_deref()) else {
-                    return Err(throw_type_error(&ctx, "could not create document"));
-                };
-                record_owner_tree(&b2, key);
-                wrap_node(&ctx, &b2, key).map(Value::from)
-            },
-        )
-        .map_err(|e| throw_type_error(&ctx, &format!("createHTMLDocument: {e}")))?;
-        implementation.set("createHTMLDocument", create_html)?;
-        let has_feature = Function::new(
-            ctx.clone(),
-            move |_ctx: Ctx<'js>, _this: This<Object<'js>>, _feature: Opt<Value<'js>>, _version: Opt<Value<'js>>| -> rquickjs::Result<bool> {
-                Ok(true)
-            },
-        )
-        .map_err(|e| throw_type_error(&ctx, &format!("hasFeature: {e}")))?;
-        implementation.set("hasFeature", has_feature)?;
-        map_set(&ctx, &map, wid, Value::from(implementation.clone()))?;
-        Ok(Value::from(implementation))
-    })?;
+    def_getter(
+        ctx,
+        document,
+        "implementation",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let _ = dom_key_of_this(&ctx, &b, &this)?;
+            let wid = wrapper_id_of(&ctx, &this).unwrap_or(0);
+            let map = registry_map(&ctx, "implementations")?;
+            let existing = map_get(&ctx, &map, wid)?;
+            if let Some(obj) = existing.as_object() {
+                return Ok(Value::from(obj.clone()));
+            }
+            let implementation = Object::new(ctx.clone())?;
+            let b2 = Rc::clone(&b);
+            let create_html = Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      _this: This<Object<'js>>,
+                      title: Opt<Value<'js>>|
+                      -> rquickjs::Result<Value<'js>> {
+                    let title = match title.0 {
+                        Some(v) if !v.is_undefined() => Some(to_dom_string(&ctx, &v)?),
+                        _ => None,
+                    };
+                    let host = host_of(&b2).map_err(|e| throw_type_error(&ctx, &e))?;
+                    let Some(key) = host.borrow_mut().create_html_document(title.as_deref()) else {
+                        return Err(throw_type_error(&ctx, "could not create document"));
+                    };
+                    record_owner_tree(&b2, key);
+                    wrap_node(&ctx, &b2, key).map(Value::from)
+                },
+            )
+            .map_err(|e| throw_type_error(&ctx, &format!("createHTMLDocument: {e}")))?;
+            implementation.set("createHTMLDocument", create_html)?;
+            let has_feature = Function::new(
+                ctx.clone(),
+                move |_ctx: Ctx<'js>,
+                      _this: This<Object<'js>>,
+                      _feature: Opt<Value<'js>>,
+                      _version: Opt<Value<'js>>|
+                      -> rquickjs::Result<bool> { Ok(true) },
+            )
+            .map_err(|e| throw_type_error(&ctx, &format!("hasFeature: {e}")))?;
+            implementation.set("hasFeature", has_feature)?;
+            map_set(&ctx, &map, wid, Value::from(implementation.clone()))?;
+            Ok(Value::from(implementation))
+        },
+    )?;
 
     // createElement / createTextNode.
     let b = Rc::clone(bindings);
     let create_el = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, tag: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              tag: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let this_key = dom_key_of_this(&ctx, &b, &this)?;
             let tag = tag.to_ascii_lowercase();
             if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -7197,7 +7788,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let create_ev = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, interface: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              interface: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let _ = dom_key_of_this(&ctx, &b, &this)?;
             let ctor: &str = match interface.0.as_str() {
                 "Event" | "Events" | "UIEvent" | "UIEvents" | "FocusEvent" | "WheelEvent"
@@ -7300,7 +7894,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let create_text = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, data: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              data: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let _ = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let Some(key) = host.borrow_mut().create_text_node(&data) else {
@@ -7318,7 +7915,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let create_comment = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, data: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              data: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let _ = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let Some(key) = host.borrow_mut().create_comment(&data) else {
@@ -7338,7 +7938,11 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let create_pi = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, target: Coerced<String>, data: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              target: Coerced<String>,
+              data: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let _ = dom_key_of_this(&ctx, &b, &this)?;
             if !is_valid_xml_name(&target)
                 || target.eq_ignore_ascii_case("xml")
@@ -7375,7 +7979,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let create_attr = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let _ = dom_key_of_this(&ctx, &b, &this)?;
             let name = name.to_ascii_lowercase();
             if !is_valid_xml_name(&name) {
@@ -7406,7 +8013,11 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let by_tag_ns = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, ns: Coerced<String>, local: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              ns: Coerced<String>,
+              local: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             // Record 129: a live `HTMLCollection`.
             make_collection(&ctx, &b, "tagNS", key, &local, &ns)
@@ -7424,7 +8035,11 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let element_from_point = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, x: Coerced<f64>, y: Coerced<f64>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              x: Coerced<f64>,
+              y: Coerced<f64>|
+              -> rquickjs::Result<Value<'js>> {
             let doc_key = dom_key_of_this(&ctx, &b, &this)?;
             if !x.is_finite() || !y.is_finite() {
                 return Ok(js_null(&ctx));
@@ -7452,7 +8067,11 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let elements_from_point = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, x: Coerced<f64>, y: Coerced<f64>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              x: Coerced<f64>,
+              y: Coerced<f64>|
+              -> rquickjs::Result<Value<'js>> {
             let doc_key = dom_key_of_this(&ctx, &b, &this)?;
             if !x.is_finite() || !y.is_finite() {
                 return Ok(Value::from(Array::new(ctx.clone())?));
@@ -7510,7 +8129,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let write = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
             let _ = dom_key_of_this(&ctx, &b, &this)?;
             let mut text = String::new();
             for arg in &args.0 {
@@ -7533,7 +8155,10 @@ fn install_document_methods<'js>(
     let b = Rc::clone(bindings);
     let writeln = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
             let _ = dom_key_of_this(&ctx, &b, &this)?;
             let mut text = String::new();
             for arg in &args.0 {
@@ -7684,9 +8309,8 @@ fn post_message_to_self<'js>(
     if let Some(t) = transfer {
         // A non-empty transfer list is rejected — no
         // transferable support yet.
-        let is_empty = t.is_null()
-            || t.is_undefined()
-            || t.as_array().map(|a| a.is_empty()).unwrap_or(true);
+        let is_empty =
+            t.is_null() || t.is_undefined() || t.as_array().map(|a| a.is_empty()).unwrap_or(true);
         if !is_empty {
             return Err(throw_dom(
                 ctx,
@@ -7719,9 +8343,7 @@ fn post_message_to_self<'js>(
         loop_state.borrow_mut().push_task(
             TaskSource::Networking,
             TaskKind::Host(Box::new(move |tab| {
-                let _ = tab.eval_value(&format!(
-                    "__pluto_dispatch_posted({id}, {origin:?})"
-                ));
+                let _ = tab.eval_value(&format!("__pluto_dispatch_posted({id}, {origin:?})"));
             })),
         );
     }
@@ -7745,8 +8367,13 @@ fn clone_to_json<'js>(ctx: &Ctx<'js>, data: Value<'js>) -> rquickjs::Result<Stri
     if text.is_undefined() || text.is_null() {
         return Ok("null".to_string());
     }
-    String::from_js(ctx, text)
-        .map_err(|_| throw_dom(ctx, "DataCloneError", "postMessage payload is not JSON-serialisable"))
+    String::from_js(ctx, text).map_err(|_| {
+        throw_dom(
+            ctx,
+            "DataCloneError",
+            "postMessage payload is not JSON-serialisable",
+        )
+    })
 }
 
 /// What a `WindowProxy` (record 107) addresses: a resolved tab
@@ -7819,15 +8446,12 @@ fn make_window_proxy<'js>(
               target_origin: Coerced<String>|
               -> rquickjs::Result<()> {
             match target {
-                ProxyTarget::Own => {
-                    post_message_to_self(&ctx, &b, data, target_origin.0, None)
-                }
+                ProxyTarget::Own => post_message_to_self(&ctx, &b, data, target_origin.0, None),
                 ProxyTarget::Tab(id) => {
                     let data_json = clone_to_json(&ctx, data)?;
                     let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
                     let source_origin = {
-                        let doc_url =
-                            host.borrow().document_url().unwrap_or_default();
+                        let doc_url = host.borrow().document_url().unwrap_or_default();
                         blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string())
                     };
                     host.borrow_mut().request_cross_tab_message(
@@ -7842,8 +8466,7 @@ fn make_window_proxy<'js>(
                     let data_json = clone_to_json(&ctx, data)?;
                     let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
                     let source_origin = {
-                        let doc_url =
-                            host.borrow().document_url().unwrap_or_default();
+                        let doc_url = host.borrow().document_url().unwrap_or_default();
                         blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string())
                     };
                     host.borrow_mut().request_open_message(
@@ -7898,13 +8521,10 @@ pub fn install_crypto<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     let random_bytes = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, n: f64| -> rquickjs::Result<Value<'js>> {
-            use std::io::Read as _;
             let n = n.clamp(0.0, 65_536.0) as usize;
             let mut buf = vec![0u8; n];
-            let mut file = std::fs::File::open("/dev/urandom")
+            crate::bindings::subtle::os_random_bytes(&mut buf)
                 .map_err(|e| throw_type_error(&ctx, &format!("crypto: OS RNG unavailable: {e}")))?;
-            file.read_exact(&mut buf)
-                .map_err(|e| throw_type_error(&ctx, &format!("crypto: OS RNG read failed: {e}")))?;
             let arr = rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), buf.as_slice())?;
             Ok(arr.into_value())
         },
@@ -8006,14 +8626,12 @@ pub fn install_window<'js>(
     // `document`: an accessor that wraps the host's document node on
     // first access (the host is attached after realm creation).
     let b = Rc::clone(bindings);
-    let get_document = move |ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-        document_wrapper(&ctx, &b).map(Value::from)
-    };
+    let get_document =
+        move |ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+            document_wrapper(&ctx, &b).map(Value::from)
+        };
     globals
-        .prop(
-            "document",
-            Accessor::from(get_document).enumerable(),
-        )
+        .prop("document", Accessor::from(get_document).enumerable())
         .map_err(|e| format!("install document: {e}"))?;
 
     // `window.onerror`: a plain writable property, initially `null`.
@@ -8021,7 +8639,10 @@ pub fn install_window<'js>(
     // it to a function. (M4: no accessor indirection is needed —
     // assignment is the registration.)
     globals
-        .prop("onerror", Property::from(rquickjs::Null).writable().enumerable())
+        .prop(
+            "onerror",
+            Property::from(rquickjs::Null).writable().enumerable(),
+        )
         .map_err(|e| format!("install onerror: {e}"))?;
 
     // `window.onpopstate` / `window.onhashchange` / `window.onmessage`
@@ -8156,9 +8777,9 @@ pub fn install_window<'js>(
                 .map(|f| parse_window_features(&f.0))
                 .unwrap_or((false, false));
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let open_id =
-                host.borrow_mut()
-                    .request_window_open(&url, &target, noopener, noreferrer);
+            let open_id = host
+                .borrow_mut()
+                .request_window_open(&url, &target, noopener, noreferrer);
             make_window_proxy(&ctx, &b, ProxyTarget::Open(open_id))
         },
     )
@@ -8286,16 +8907,14 @@ pub fn install_window<'js>(
     // `getBreakpoint` does exactly that) always read the
     // current value.
     let b = Rc::clone(bindings);
-    let get_inner_width = move |_ctx: Ctx<'js>| -> rquickjs::Result<f64> {
-        Ok(b.borrow().viewport.get().0 as f64)
-    };
+    let get_inner_width =
+        move |_ctx: Ctx<'js>| -> rquickjs::Result<f64> { Ok(b.borrow().viewport.get().0 as f64) };
     globals
         .prop("innerWidth", Accessor::from(get_inner_width).enumerable())
         .map_err(|e| format!("install innerWidth: {e}"))?;
     let b = Rc::clone(bindings);
-    let get_inner_height = move |_ctx: Ctx<'js>| -> rquickjs::Result<f64> {
-        Ok(b.borrow().viewport.get().1 as f64)
-    };
+    let get_inner_height =
+        move |_ctx: Ctx<'js>| -> rquickjs::Result<f64> { Ok(b.borrow().viewport.get().1 as f64) };
     globals
         .prop("innerHeight", Accessor::from(get_inner_height).enumerable())
         .map_err(|e| format!("install innerHeight: {e}"))?;
@@ -8352,7 +8971,12 @@ pub fn install_window<'js>(
     // a non-maximised window understates the display). Depth
     // is 24-bit, the usual desktop value.
     let screen = Object::new(ctx.clone()).map_err(|e| format!("install screen: {e}"))?;
-    for (name, idx) in [("width", 0usize), ("height", 1usize), ("availWidth", 0usize), ("availHeight", 1usize)] {
+    for (name, idx) in [
+        ("width", 0usize),
+        ("height", 1usize),
+        ("availWidth", 0usize),
+        ("availHeight", 1usize),
+    ] {
         let b = Rc::clone(bindings);
         let get_dim = move |_ctx: Ctx<'js>| -> rquickjs::Result<f64> {
             let v = b.borrow().viewport.get();
@@ -8386,7 +9010,10 @@ pub fn install_window<'js>(
     let b = Rc::clone(bindings);
     let gcs = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, el: Value<'js>, _pseudo: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              el: Value<'js>,
+              _pseudo: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             let key = node_arg(&ctx, &b, &el)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let pairs = host.borrow_mut().computed_styles(key);
@@ -8401,15 +9028,23 @@ pub fn install_window<'js>(
             let b2 = Rc::clone(&b);
             let get_prop = Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, This(_this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      This(_this): This<Object<'js>>,
+                      name: Coerced<String>|
+                      -> rquickjs::Result<Value<'js>> {
                     let host = match host_of(&b2) {
                         Ok(h) => h,
                         Err(_) => return Ok(js(&ctx, "")),
                     };
-                    Ok(match host.borrow_mut().computed_style(key, &name.to_ascii_lowercase()) {
-                        Some(v) => js(&ctx, v),
-                        None => js(&ctx, ""),
-                    })
+                    Ok(
+                        match host
+                            .borrow_mut()
+                            .computed_style(key, &name.to_ascii_lowercase())
+                        {
+                            Some(v) => js(&ctx, v),
+                            None => js(&ctx, ""),
+                        },
+                    )
                 },
             )?;
             obj.set("getPropertyValue", get_prop)?;
@@ -8457,11 +9092,15 @@ fn install_location<'js>(
 
     // href (getter + setter: setting `href` navigates, like assign).
     let b = Rc::clone(bindings);
-    let get_href = move |ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-        Ok(js(&ctx, current_url(&b).to_string()))
-    };
+    let get_href =
+        move |ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+            Ok(js(&ctx, current_url(&b).to_string()))
+        };
     let b = Rc::clone(bindings);
-    let set_href = move |ctx: Ctx<'js>, This(_this): This<Value<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_href = move |ctx: Ctx<'js>,
+                         This(_this): This<Value<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
         navigate_to(&ctx, &b, &to_dom_string(&ctx, &value)?, false);
         Ok(())
     };
@@ -8481,31 +9120,33 @@ fn install_location<'js>(
         ("origin", 7u8),
     ] {
         let b = Rc::clone(bindings);
-        let get = move |ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-            let url = current_url(&b);
-            let value = match part {
-                0 => url.scheme().to_string() + ":",
-                1 => url.host_str().map(|h| {
-                    match url.port() {
-                        Some(p) => format!("{h}:{p}"),
-                        None => h.to_string(),
-                    }
-                }).unwrap_or_default(),
-                2 => url.host_str().unwrap_or_default().to_string(),
-                3 => url.port().map(|p| p.to_string()).unwrap_or_default(),
-                4 => url.path().to_string(),
-                5 => match url.query() {
-                    Some(q) => format!("?{q}"),
-                    None => String::new(),
-                },
-                6 => match url.fragment() {
-                    Some(f) => format!("#{f}"),
-                    None => String::new(),
-                },
-                _ => url.origin().ascii_serialization(),
+        let get =
+            move |ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                let url = current_url(&b);
+                let value = match part {
+                    0 => url.scheme().to_string() + ":",
+                    1 => url
+                        .host_str()
+                        .map(|h| match url.port() {
+                            Some(p) => format!("{h}:{p}"),
+                            None => h.to_string(),
+                        })
+                        .unwrap_or_default(),
+                    2 => url.host_str().unwrap_or_default().to_string(),
+                    3 => url.port().map(|p| p.to_string()).unwrap_or_default(),
+                    4 => url.path().to_string(),
+                    5 => match url.query() {
+                        Some(q) => format!("?{q}"),
+                        None => String::new(),
+                    },
+                    6 => match url.fragment() {
+                        Some(f) => format!("#{f}"),
+                        None => String::new(),
+                    },
+                    _ => url.origin().ascii_serialization(),
+                };
+                Ok(js(&ctx, value))
             };
-            Ok(js(&ctx, value))
-        };
         if !matches!(part, 4..=6) {
             location
                 .prop(prop, Accessor::from(get))
@@ -8523,7 +9164,10 @@ fn install_location<'js>(
         // a no-op (and a setter that changes nothing — e.g. on a
         // cannot-be-a-base URL — records nothing).
         let b = Rc::clone(bindings);
-        let set = move |ctx: Ctx<'js>, This(_this): This<Value<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let set = move |ctx: Ctx<'js>,
+                        This(_this): This<Value<'js>>,
+                        value: Value<'js>|
+              -> rquickjs::Result<()> {
             let v = to_dom_string(&ctx, &value)?;
             let mut url = location_url(&b);
             match part {
@@ -8586,16 +9230,13 @@ fn install_location<'js>(
     // request as a reload (no new history entry is implied here —
     // the history itself is M8).
     let b = Rc::clone(bindings);
-    let reload = Function::new(
-        ctx.clone(),
-        move |_ctx: Ctx<'js>| -> rquickjs::Result<()> {
-            let href = current_url(&b).to_string();
-            if let Ok(host) = host_of(&b) {
-                host.borrow_mut().request_navigation(&href, false);
-            }
-            Ok(())
-        },
-    )
+    let reload = Function::new(ctx.clone(), move |_ctx: Ctx<'js>| -> rquickjs::Result<()> {
+        let href = current_url(&b).to_string();
+        if let Ok(host) = host_of(&b) {
+            host.borrow_mut().request_navigation(&href, false);
+        }
+        Ok(())
+    })
     .map_err(|e| format!("location.reload: {e}"))?;
     location
         .set("reload", reload)
@@ -8687,8 +9328,7 @@ pub fn install_console<'js>(
     let trace = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
-            let parts: Vec<String> =
-                args.0.iter().map(|v| format_console_arg(&ctx, v)).collect();
+            let parts: Vec<String> = args.0.iter().map(|v| format_console_arg(&ctx, v)).collect();
             let message = parts.join(" ");
             let stack: String = ctx
                 .eval::<String, _>("new Error().stack")
@@ -8703,13 +9343,18 @@ pub fn install_console<'js>(
         },
     )
     .map_err(|e| format!("console.trace: {e}"))?;
-    console.set("trace", trace).map_err(|e| format!("console.trace: {e}"))?;
+    console
+        .set("trace", trace)
+        .map_err(|e| format!("console.trace: {e}"))?;
 
     // assert(condition, ...args): logs only when false.
     let b = Rc::clone(bindings);
     let assert_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, condition: Value<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              condition: Value<'js>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
             let ok = condition.as_bool().unwrap_or(false);
             if !ok {
                 let parts: Vec<String> =
@@ -8726,7 +9371,9 @@ pub fn install_console<'js>(
         },
     )
     .map_err(|e| format!("console.assert: {e}"))?;
-    console.set("assert", assert_fn).map_err(|e| format!("console.assert: {e}"))?;
+    console
+        .set("assert", assert_fn)
+        .map_err(|e| format!("console.assert: {e}"))?;
 
     // count(label?) / countReset(label?): per-label counters.
     let b = Rc::clone(bindings);
@@ -8748,7 +9395,9 @@ pub fn install_console<'js>(
         },
     )
     .map_err(|e| format!("console.count: {e}"))?;
-    console.set("count", count).map_err(|e| format!("console.count: {e}"))?;
+    console
+        .set("count", count)
+        .map_err(|e| format!("console.count: {e}"))?;
 
     let b = Rc::clone(bindings);
     let count_reset = Function::new(
@@ -8778,14 +9427,14 @@ pub fn install_console<'js>(
                 Some(v) if !v.is_undefined() => to_dom_string(&ctx, &v)?,
                 _ => "default".to_string(),
             };
-            b.borrow_mut()
-                .console_timers
-                .insert(label, Instant::now());
+            b.borrow_mut().console_timers.insert(label, Instant::now());
             Ok(())
         },
     )
     .map_err(|e| format!("console.time: {e}"))?;
-    console.set("time", time).map_err(|e| format!("console.time: {e}"))?;
+    console
+        .set("time", time)
+        .map_err(|e| format!("console.time: {e}"))?;
 
     let b = Rc::clone(bindings);
     let time_end = Function::new(
@@ -8812,12 +9461,17 @@ pub fn install_console<'js>(
         },
     )
     .map_err(|e| format!("console.timeEnd: {e}"))?;
-    console.set("timeEnd", time_end).map_err(|e| format!("console.timeEnd: {e}"))?;
+    console
+        .set("timeEnd", time_end)
+        .map_err(|e| format!("console.timeEnd: {e}"))?;
 
     let b = Rc::clone(bindings);
     let time_log = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, label: Opt<Value<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              label: Opt<Value<'js>>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
             let label = match label.0 {
                 Some(v) if !v.is_undefined() => to_dom_string(&ctx, &v)?,
                 _ => "default".to_string(),
@@ -8827,11 +9481,8 @@ pub fn install_console<'js>(
             match start {
                 Some(start) => {
                     let ms = start.elapsed().as_secs_f64() * 1000.0;
-                    let extra: Vec<String> = args
-                        .0
-                        .iter()
-                        .map(|v| format_console_arg(&ctx, v))
-                        .collect();
+                    let extra: Vec<String> =
+                        args.0.iter().map(|v| format_console_arg(&ctx, v)).collect();
                     let line = if extra.is_empty() {
                         format!("{label}: {ms:.3} ms")
                     } else {
@@ -8847,7 +9498,9 @@ pub fn install_console<'js>(
         },
     )
     .map_err(|e| format!("console.timeLog: {e}"))?;
-    console.set("timeLog", time_log).map_err(|e| format!("console.timeLog: {e}"))?;
+    console
+        .set("timeLog", time_log)
+        .map_err(|e| format!("console.timeLog: {e}"))?;
 
     // dir(value): structured inspection via JSON (2-space indent),
     // falling back to `String(value)` when it is not stringifiable.
@@ -8855,14 +9508,16 @@ pub fn install_console<'js>(
     let dir = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, value: Value<'js>| -> rquickjs::Result<()> {
-            let rendered = stringify_pretty(&ctx, &value)
-                .unwrap_or_else(|| format_console_arg(&ctx, &value));
+            let rendered =
+                stringify_pretty(&ctx, &value).unwrap_or_else(|| format_console_arg(&ctx, &value));
             push_console_line(&b, "log", &rendered);
             Ok(())
         },
     )
     .map_err(|e| format!("console.dir: {e}"))?;
-    console.set("dir", dir).map_err(|e| format!("console.dir: {e}"))?;
+    console
+        .set("dir", dir)
+        .map_err(|e| format!("console.dir: {e}"))?;
 
     // table(data): a text table of an array / object, one row per
     // entry, columns aligned.
@@ -8876,7 +9531,9 @@ pub fn install_console<'js>(
         },
     )
     .map_err(|e| format!("console.table: {e}"))?;
-    console.set("table", table).map_err(|e| format!("console.table: {e}"))?;
+    console
+        .set("table", table)
+        .map_err(|e| format!("console.table: {e}"))?;
 
     // group(label?) / groupCollapsed(label?) / groupEnd(): indent
     // nesting for the captured lines.
@@ -8907,14 +9564,11 @@ pub fn install_console<'js>(
             .map_err(|e| format!("console.{name}: {e}"))?;
     }
     let b = Rc::clone(bindings);
-    let group_end = Function::new(
-        ctx.clone(),
-        move |_ctx: Ctx<'js>| -> rquickjs::Result<()> {
-            let mut s = b.borrow_mut();
-            s.console_group_depth = s.console_group_depth.saturating_sub(1);
-            Ok(())
-        },
-    )
+    let group_end = Function::new(ctx.clone(), move |_ctx: Ctx<'js>| -> rquickjs::Result<()> {
+        let mut s = b.borrow_mut();
+        s.console_group_depth = s.console_group_depth.saturating_sub(1);
+        Ok(())
+    })
     .map_err(|e| format!("console.groupEnd: {e}"))?;
     console
         .set("groupEnd", group_end)
@@ -9113,11 +9767,7 @@ fn make_url_object<'js>(
 
 /// Mutate the parsed URL behind `id` (a no-op when the entry is
 /// missing or is not a URL object).
-fn with_url(
-    bindings: &Rc<RefCell<BindingState>>,
-    id: u64,
-    f: impl FnOnce(&mut Url),
-) {
+fn with_url(bindings: &Rc<RefCell<BindingState>>, id: u64, f: impl FnOnce(&mut Url)) {
     let mut s = bindings.borrow_mut();
     let Some(entry) = s.url_entries.get_mut(&id) else {
         return;
@@ -9187,29 +9837,34 @@ pub fn install_url<'js>(
     let url_proto = Object::new(ctx.clone()).map_err(|e| format!("URL prototype: {e}"))?;
     // href (getter + setter: an invalid assignment is ignored).
     let b = Rc::clone(bindings);
-    let get_href = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(id) = url_id_of(&ctx, &this) else {
-            return Ok(js(&ctx, ""));
+    let get_href =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(id) = url_id_of(&ctx, &this) else {
+                return Ok(js(&ctx, ""));
+            };
+            Ok(js(
+                &ctx,
+                b.borrow()
+                    .url_entries
+                    .get(&id)
+                    .map(|e| e.text.clone())
+                    .unwrap_or_default(),
+            ))
         };
-        Ok(js(
-            &ctx,
-            b.borrow()
-                .url_entries
-                .get(&id)
-                .map(|e| e.text.clone())
-                .unwrap_or_default(),
-        ))
-    };
     let b = Rc::clone(bindings);
-    let set_href = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_href = move |ctx: Ctx<'js>,
+                         This(this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
         let Some(id) = url_id_of(&ctx, &this) else {
             return Ok(());
         };
         let href = to_dom_string(&ctx, &value)?;
         if Url::parse(&href).is_ok()
-            && let Some(entry) = b.borrow_mut().url_entries.get_mut(&id) {
-                entry.text = href;
-            }
+            && let Some(entry) = b.borrow_mut().url_entries.get_mut(&id)
+        {
+            entry.text = href;
+        }
         Ok(())
     };
     url_proto
@@ -9230,7 +9885,9 @@ pub fn install_url<'js>(
     ] {
         let b = Rc::clone(bindings);
         if part == 7 {
-            let get = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let get = move |ctx: Ctx<'js>,
+                            This(this): This<Object<'js>>|
+                  -> rquickjs::Result<Value<'js>> {
                 let Some(id) = url_id_of(&ctx, &this) else {
                     return Ok(js(&ctx, ""));
                 };
@@ -9241,15 +9898,19 @@ pub fn install_url<'js>(
                 .map_err(|e| format!("URL.{prop}: {e}"))?;
             continue;
         }
-        let get = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-            let Some(id) = url_id_of(&ctx, &this) else {
-                return Ok(js(&ctx, ""));
+        let get =
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                let Some(id) = url_id_of(&ctx, &this) else {
+                    return Ok(js(&ctx, ""));
+                };
+                let b2 = Rc::clone(&b);
+                Ok(js(&ctx, url_part(&b2, id, part)))
             };
-            let b2 = Rc::clone(&b);
-            Ok(js(&ctx, url_part(&b2, id, part)))
-        };
         let b = Rc::clone(bindings);
-        let set = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let set = move |ctx: Ctx<'js>,
+                        This(this): This<Object<'js>>,
+                        value: Value<'js>|
+              -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
                 return Ok(());
             };
@@ -9289,19 +9950,20 @@ pub fn install_url<'js>(
 
     // searchParams (cached per URL, `===`-stable).
     let b = Rc::clone(bindings);
-    let get_params = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(id) = url_id_of(&ctx, &this) else {
-            return Err(throw_type_error(&ctx, "called on a non-URL object"));
+    let get_params =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(id) = url_id_of(&ctx, &this) else {
+                return Err(throw_type_error(&ctx, "called on a non-URL object"));
+            };
+            let map = registry_map(&ctx, "urlSearchParams")?;
+            let existing = map_get(&ctx, &map, id)?;
+            if let Some(obj) = existing.as_object() {
+                return Ok(obj.clone().into_value());
+            }
+            let obj = make_url_object(&ctx, &b, "urlSearchParams", id)?;
+            map_set(&ctx, &map, id, Value::from(obj.clone()))?;
+            Ok(Value::from(obj))
         };
-        let map = registry_map(&ctx, "urlSearchParams")?;
-        let existing = map_get(&ctx, &map, id)?;
-        if let Some(obj) = existing.as_object() {
-            return Ok(obj.clone().into_value());
-        }
-        let obj = make_url_object(&ctx, &b, "urlSearchParams", id)?;
-        map_set(&ctx, &map, id, Value::from(obj.clone()))?;
-        Ok(Value::from(obj))
-    };
     url_proto
         .prop("searchParams", Accessor::from(get_params))
         .map_err(|e| format!("URL.searchParams: {e}"))?;
@@ -9338,16 +10000,16 @@ pub fn install_url<'js>(
     let b = Rc::clone(bindings);
     let factory = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, input: Coerced<String>, base: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              input: Coerced<String>,
+              base: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             let base_url: Option<String> = match base.0 {
                 Some(v) if !v.is_null() && !v.is_undefined() => {
                     if let Some(obj) = v.as_object()
                         && let Some(id) = url_id_of(&ctx, obj)
                     {
-                        b.borrow()
-                            .url_entries
-                            .get(&id)
-                            .map(|e| e.text.clone())
+                        b.borrow().url_entries.get(&id).map(|e| e.text.clone())
                     } else {
                         Some(to_dom_string(&ctx, &v)?)
                     }
@@ -9357,9 +10019,7 @@ pub fn install_url<'js>(
             let parsed = match Url::parse(&input) {
                 Ok(u) => Some(u),
                 Err(_) => match base_url.as_deref() {
-                    Some(base) => Url::parse(base)
-                        .ok()
-                        .and_then(|b| b.join(&input).ok()),
+                    Some(base) => Url::parse(base).ok().and_then(|b| b.join(&input).ok()),
                     None => None,
                 },
             };
@@ -9396,7 +10056,10 @@ pub fn install_url<'js>(
     let globals = ctx.globals();
     let url_ctor: Object = globals.get("URL").map_err(|e| e.to_string())?;
     url_ctor
-        .set("prototype", protos.get::<_, Object>("url").map_err(|e| e.to_string())?)
+        .set(
+            "prototype",
+            protos.get::<_, Object>("url").map_err(|e| e.to_string())?,
+        )
         .map_err(|e| format!("URL.prototype: {e}"))?;
 
     // `URL.createObjectURL` / `URL.revokeObjectURL` (record 102):
@@ -9473,8 +10136,8 @@ pub fn install_url<'js>(
                             for i in 0..len {
                                 if let Ok(pair) = arr.get::<Value>(i)
                                     && let Some(pair_obj) = pair.as_object()
-                                        && let Some(pair_arr) = pair_obj.clone().into_array()
-                                            && pair_arr.len() >= 2
+                                    && let Some(pair_arr) = pair_obj.clone().into_array()
+                                    && pair_arr.len() >= 2
                                 {
                                     let n: Value = pair_arr.get(0)?;
                                     let val: Value = pair_arr.get(1)?;
@@ -9493,7 +10156,9 @@ pub fn install_url<'js>(
                             for key in obj.keys::<String>() {
                                 let key = key?;
                                 let val: Value = obj.get(key.clone())?;
-                                if let Some(arr_obj) = val.as_object().and_then(|o| o.clone().into_array()) {
+                                if let Some(arr_obj) =
+                                    val.as_object().and_then(|o| o.clone().into_array())
+                                {
                                     let len: usize = arr_obj.len();
                                     for i in 0..len {
                                         let item: Value = arr_obj.get(i)?;
@@ -9539,9 +10204,7 @@ pub fn install_url<'js>(
          };",
     )
     .map_err(|e| format!("install URLSearchParams: {e}"))?;
-    let params_ctor: Object = globals
-        .get("URLSearchParams")
-        .map_err(|e| e.to_string())?;
+    let params_ctor: Object = globals.get("URLSearchParams").map_err(|e| e.to_string())?;
     params_ctor
         .set(
             "prototype",
@@ -9581,24 +10244,37 @@ fn install_search_params_prototype<'js>(
     let b = Rc::clone(bindings);
     let get = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let Some(id) = url_id_of(&ctx, &this) else {
                 return Ok(js_null(&ctx));
             };
-            Ok(match params_of(&b, id).into_iter().find(|(n, _)| *n == name.as_str()) {
-                Some((_, v)) => js(&ctx, v),
-                None => js_null(&ctx),
-            })
+            Ok(
+                match params_of(&b, id)
+                    .into_iter()
+                    .find(|(n, _)| *n == name.as_str())
+                {
+                    Some((_, v)) => js(&ctx, v),
+                    None => js_null(&ctx),
+                },
+            )
         },
     )
     .map_err(|e| format!("URLSearchParams.get: {e}"))?;
-    proto.set("get", get).map_err(|e| format!("URLSearchParams.get: {e}"))?;
+    proto
+        .set("get", get)
+        .map_err(|e| format!("URLSearchParams.get: {e}"))?;
 
     // getAll(name) -> [string].
     let b = Rc::clone(bindings);
     let get_all = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let Some(id) = url_id_of(&ctx, &this) else {
                 return Ok(Value::from(Array::new(ctx.clone())?));
             };
@@ -9614,13 +10290,18 @@ fn install_search_params_prototype<'js>(
         },
     )
     .map_err(|e| format!("URLSearchParams.getAll: {e}"))?;
-    proto.set("getAll", get_all).map_err(|e| format!("URLSearchParams.getAll: {e}"))?;
+    proto
+        .set("getAll", get_all)
+        .map_err(|e| format!("URLSearchParams.getAll: {e}"))?;
 
     // has(name).
     let b = Rc::clone(bindings);
     let has = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<bool> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<bool> {
             let Some(id) = url_id_of(&ctx, &this) else {
                 return Ok(false);
             };
@@ -9628,13 +10309,19 @@ fn install_search_params_prototype<'js>(
         },
     )
     .map_err(|e| format!("URLSearchParams.has: {e}"))?;
-    proto.set("has", has).map_err(|e| format!("URLSearchParams.has: {e}"))?;
+    proto
+        .set("has", has)
+        .map_err(|e| format!("URLSearchParams.has: {e}"))?;
 
     // set(name, value): drop all pairs with the name, append one.
     let b = Rc::clone(bindings);
     let set = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>, value: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>,
+              value: Coerced<String>|
+              -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
                 return Ok(());
             };
@@ -9646,13 +10333,19 @@ fn install_search_params_prototype<'js>(
         },
     )
     .map_err(|e| format!("URLSearchParams.set: {e}"))?;
-    proto.set("set", set).map_err(|e| format!("URLSearchParams.set: {e}"))?;
+    proto
+        .set("set", set)
+        .map_err(|e| format!("URLSearchParams.set: {e}"))?;
 
     // append(name, value).
     let b = Rc::clone(bindings);
     let append = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>, value: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>,
+              value: Coerced<String>|
+              -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
                 return Ok(());
             };
@@ -9663,13 +10356,18 @@ fn install_search_params_prototype<'js>(
         },
     )
     .map_err(|e| format!("URLSearchParams.append: {e}"))?;
-    proto.set("append", append).map_err(|e| format!("URLSearchParams.append: {e}"))?;
+    proto
+        .set("append", append)
+        .map_err(|e| format!("URLSearchParams.append: {e}"))?;
 
     // delete(name).
     let b = Rc::clone(bindings);
     let delete = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
                 return Ok(());
             };
@@ -9680,7 +10378,9 @@ fn install_search_params_prototype<'js>(
         },
     )
     .map_err(|e| format!("URLSearchParams.delete: {e}"))?;
-    proto.set("delete", delete).map_err(|e| format!("URLSearchParams.delete: {e}"))?;
+    proto
+        .set("delete", delete)
+        .map_err(|e| format!("URLSearchParams.delete: {e}"))?;
 
     // toString(): the serialised query (no leading `?`).
     let b = Rc::clone(bindings);
@@ -9708,7 +10408,9 @@ fn install_search_params_prototype<'js>(
         },
     )
     .map_err(|e| format!("URLSearchParams.toString: {e}"))?;
-    proto.set("toString", to_string).map_err(|e| format!("URLSearchParams.toString: {e}"))?;
+    proto
+        .set("toString", to_string)
+        .map_err(|e| format!("URLSearchParams.toString: {e}"))?;
 
     // keys() / values() / entries(): arrays, in insertion order.
     for (name, which) in [("keys", 0u8), ("values", 1u8), ("entries", 2u8)] {
@@ -9737,26 +10439,39 @@ fn install_search_params_prototype<'js>(
             },
         )
         .map_err(|e| format!("URLSearchParams.{name}: {e}"))?;
-        proto.set(name, f).map_err(|e| format!("URLSearchParams.{name}: {e}"))?;
+        proto
+            .set(name, f)
+            .map_err(|e| format!("URLSearchParams.{name}: {e}"))?;
     }
 
     // forEach(callback, thisArg?).
     let b = Rc::clone(bindings);
     let for_each = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, callback: Function<'js>, this_arg: Opt<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              callback: Function<'js>,
+              this_arg: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
                 return Ok(());
             };
             let this_value = this_arg.0.unwrap_or_else(|| Value::from(this.clone()));
             for (n, v) in params_of(&b, id) {
-                let _: Value = callback.call((This(this_value.clone()), js(&ctx, v), js(&ctx, n), Value::from(this.clone())))?;
+                let _: Value = callback.call((
+                    This(this_value.clone()),
+                    js(&ctx, v),
+                    js(&ctx, n),
+                    Value::from(this.clone()),
+                ))?;
             }
             Ok(())
         },
     )
     .map_err(|e| format!("URLSearchParams.forEach: {e}"))?;
-    proto.set("forEach", for_each).map_err(|e| format!("URLSearchParams.forEach: {e}"))?;
+    proto
+        .set("forEach", for_each)
+        .map_err(|e| format!("URLSearchParams.forEach: {e}"))?;
 
     protos
         .set("urlSearchParams", proto.clone())
