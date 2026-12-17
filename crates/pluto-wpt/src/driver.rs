@@ -40,8 +40,8 @@ pub struct RunConfig {
     pub per_test_timeout: Duration,
     pub poll_interval: Duration,
     pub port: u16,
-    /// JS engine for the tab (QuickJS default; tok-js opt-in
-    /// behind the tok-js feature, logged QuickJS fallback).
+    /// JS engine for the tab (tok-js default since the
+    /// 2026-12-16 flip; QuickJS deopt/fallback).
     /// The tab is reused across files; navigation resets the
     /// realm on both engines (tok-js: snapshot restore), so
     /// a tok run is a clean A/B against QuickJS.
@@ -57,7 +57,7 @@ impl Default for RunConfig {
             per_test_timeout: Duration::from_secs(20),
             poll_interval: Duration::from_millis(250),
             port: 0,
-            js_engine: JsEngineKind::QuickJs,
+            js_engine: JsEngineKind::TokJs,
             run_info: std::collections::BTreeMap::new(),
         }
     }

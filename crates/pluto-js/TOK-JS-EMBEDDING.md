@@ -3059,3 +3059,32 @@ restore as before.
 
 Verdict unchanged: not yet. Default stays QuickJS;
 tok-js opt-in only. Nothing pushed.
+
+## Flip: tok-js is the default engine (2026-12-16)
+
+Erin approved push + flip after the blocker programme
+(DOM parity, production wiring, realm reset, pools/GC,
+startup snapshot, parse gaps + deopt routing, live-set
+caps, worker/SW realms + sandbox hardening, real-site
+corpus parity). Selection now:
+
+- Default tab engine is tok-js (`EmbedConfig::default`,
+  `JsEngineKind::default`, `TabEngineKind::default`,
+  renderer/headless/WPT resolution).
+- `PLUTO_JS_ENGINE=quickjs` forces QuickJS (escape
+  hatch); `=tok-js` forces tok-js; unset = configured
+  default (tok-js).
+- QuickJS remains the deopt path (parse-gap / OOM /
+  spawn-or-sandbox failure swaps the tab, logged) and
+  the fallback when the `tok-js` cargo feature is absent
+  or the one-per-process realm is claimed.
+- `pluto-browser` builds with `tok-js` as a default
+  feature; `--no-default-features` builds without the
+  Tok toolchain and tabs fall back to QuickJS logged.
+  Building tok-js needs the tok-js + tok-lang checkouts
+  (`TOK_JS_DIR` / `TOKC` env, sibling defaults).
+
+Still open after the flip: WPT A/B execution (Erin
+go-ahead), Bing commit/strict-dynamic + Google gstatic
+parse gaps, on-box shell/helper/worker proof, in-process
+multi-realm, snapshot x86-64 pinning, live-set ceiling.

@@ -55,9 +55,9 @@ enum Cmd {
         /// Only list the subset, don't run it.
         #[arg(long)]
         list_only: bool,
-        /// JS engine: quickjs (default) or tok-js (needs the
-        /// tok-js cargo feature; logged QuickJS fallback).
-        #[arg(long, default_value = "quickjs")]
+        /// JS engine: tok-js (default) or quickjs (deopt/
+        /// fallback; needs the tok-js cargo feature for tok).
+        #[arg(long, default_value = "tok-js")]
         engine: String,
     },
 }

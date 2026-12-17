@@ -1,11 +1,11 @@
-//! Production engine selection (flip blocker 1, 2026-12-16):
-//! one tab-facing type over QuickJS [`TabJs`] (the default)
-//! and, behind the `tok-js` feature, [`TokTabJs`] over
-//! [`TokJsRealm`]. The renderer drives this type exactly as it
-//! drove `TabJs`; QuickJS stays default and deopt path, tok-js
-//! is explicit opt-in (`EmbedConfig::js_engine` /
-//! `PLUTO_JS_ENGINE=tok-js`) with logged fallback when the
-//! feature is absent or the one-per-process realm is claimed.
+//! Production engine selection: one tab-facing type over
+//! tok-js [`TokTabJs`] (the default since the 2026-12-16
+//! flip, behind the `tok-js` feature) and QuickJS [`TabJs`]
+//! (deopt/fallback, forceable with
+//! `PLUTO_JS_ENGINE=quickjs`). The renderer drives this type
+//! exactly as it drove `TabJs`; logged fallback to QuickJS
+//! when the feature is absent or the one-per-process realm
+//! is claimed.
 //!
 //! Deopt routing (2026-12-16): when a page classic script or
 //! entry module fails on tok-js with [`JsError::Deopt`] — a
@@ -52,8 +52,8 @@ use crate::tab::{TabJs, TurnOutcome};
 /// converts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TabEngineKind {
-    #[default]
     QuickJs,
+    #[default]
     TokJs,
 }
 
