@@ -4,7 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# tok-js worker/service-worker child realms: the host binary
+# re-executes itself as `--tok-worker` / `--tok-worker-helper`
+# (see run_tok_worker_child_if_requested). Optional so the
+# default embed graph stays light; QuickJS is the default
+# engine either way.
+tok-js = ["dep:pluto-js", "pluto-js/tok-js"]
+
 [dependencies]
+pluto-js = { workspace = true, optional = true }
 # Record 161 (embed split): the host-facing engine boundary.
 # Deliberately NO libcosmic/iced dependency — a host app brings
 # its own windowing/toolkit and hands Pluto a wgpu device +

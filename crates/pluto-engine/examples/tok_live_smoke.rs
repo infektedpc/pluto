@@ -1,9 +1,14 @@
-//! Live-site smoke through the production headless tab.
+//! Live-site corpus through the production headless tab.
 //! Engine from PLUTO_JS_ENGINE (quickjs default, tok-js
 //! opt-in; needs --features tok-js for tok). One process
-//! per engine (tok realm is one-per-process).
+//! per engine (tok realm is one-per-process). URLs from
+//! argv; default example + Wikipedia. Emits one
+//! `CORPUS {json}` line per site: commit url/status,
+//! title, DOM node count, body text length, last
+//! display-list byte size, console line/error counts.
 use pluto_engine::headless::HeadlessTab;
-use std::time::Duration;
+use pluto_ipc::RendererToBrowser;
+use std::time::{Duration, Instant};
 
 #[tokio::main]
 async fn main() {
@@ -16,19 +21,96 @@ async fn main() {
     } else {
         urls
     };
+    let engine = std::env::var("PLUTO_JS_ENGINE").unwrap_or_else(|_| "quickjs".into());
     let mut tab = HeadlessTab::spawn();
     for url in &urls {
+        let started = Instant::now();
         tab.navigate(url).await;
-        let committed = tab.wait_commit(url, Duration::from_secs(60)).await;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let title = tab.eval("document.title", Duration::from_secs(15)).await;
-        let text = tab
+        // Collect events for up to 45 s, or until 6 s after
+        // commit (scripts/subresources settle), whichever
+        // first. Redirects commit a different URL than asked.
+        let mut commit_url = String::new();
+        let mut status = String::new();
+        let mut failed = String::new();
+        let mut title_event = String::new();
+        let mut display_bytes = 0usize;
+        let mut frames = 0usize;
+        let mut console_lines = 0usize;
+        let mut console_errors: Vec<String> = Vec::new();
+        let mut commit_at: Option<Instant> = None;
+        loop {
+            let elapsed = started.elapsed();
+            if elapsed > Duration::from_secs(45) {
+                break;
+            }
+            if let Some(c) = commit_at {
+                if c.elapsed() > Duration::from_secs(6) {
+                    break;
+                }
+            }
+            match tokio::time::timeout(Duration::from_millis(500), tab.next_event()).await {
+                Ok(Some(RendererToBrowser::DidCommit {
+                    url: u, status: s, ..
+                })) => {
+                    commit_url = u;
+                    status = s;
+                    if commit_at.is_none() {
+                        commit_at = Some(Instant::now());
+                    }
+                }
+                Ok(Some(RendererToBrowser::LoadFailed { reason, .. })) => {
+                    failed = reason;
+                    if commit_at.is_none() {
+                        commit_at = Some(Instant::now());
+                    }
+                }
+                Ok(Some(RendererToBrowser::TitleChanged { title, .. })) => {
+                    title_event = title;
+                }
+                Ok(Some(RendererToBrowser::SubmitDisplayList { bytes, .. })) => {
+                    display_bytes = bytes.len();
+                    frames += 1;
+                }
+                Ok(Some(RendererToBrowser::ConsoleLines { lines })) => {
+                    for (level, text) in lines {
+                        console_lines += 1;
+                        if level == "error" && console_errors.len() < 5 {
+                            console_errors.push(text.chars().take(160).collect());
+                        }
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    failed = "worker died".into();
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        let obs = tab
             .eval(
-                "(document.body ? document.body.innerText.length : -1)",
+                "JSON.stringify({title:document.title,href:location.href,\
+                 nodes:document.getElementsByTagName('*').length,\
+                 text:(document.body?document.body.innerText.length:-1),\
+                 ready:document.readyState})",
                 Duration::from_secs(15),
             )
             .await;
-        println!("SMOKE url={url} committed={committed} title={title:?} body_text_len={text:?}");
+        let out = serde_json::json!({
+            "engine": engine,
+            "url": url,
+            "commit_url": commit_url,
+            "status": status,
+            "failed": failed,
+            "title_event": title_event,
+            "display_bytes": display_bytes,
+            "frames": frames,
+            "console_lines": console_lines,
+            "console_errors": console_errors,
+            "ms": started.elapsed().as_millis(),
+            "obs": obs,
+        });
+        println!("CORPUS {out}");
     }
     tab.shutdown().await;
 }

@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 # Production tok-js wiring: forward pluto-js/tok-js (off by
 # default; QuickJS stays default engine either way).
-tok-js = ["pluto-js/tok-js"]
+tok-js = ["pluto-js/tok-js", "pluto-embed/tok-js"]
 
 [dependencies]
 # Record 162 (worker extraction): the engine spawn — renderer

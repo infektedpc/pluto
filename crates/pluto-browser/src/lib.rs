@@ -12562,6 +12562,14 @@ pub fn run() -> cosmic::iced::Result {
     // window, no wgpu device, no libcosmic — so it is dispatched
     // before any GUI setup. The child only parses, lays out, runs
     // JS, and builds display lists over the inherited IPC socket.
+    // tok-js worker/service-worker child processes (and the
+    // per-tab spawn helper the sandboxed renderer asks to
+    // spawn them) dispatch before the renderer child and
+    // any GUI setup. No-op without the flags; an error exit
+    // with them in a build without the tok-js feature.
+    if let Some(code) = pluto_embed::run_tok_worker_child_if_requested() {
+        std::process::exit(code);
+    }
     if let Some(code) = pluto_engine::run_renderer_child_if_requested() {
         std::process::exit(code);
     }

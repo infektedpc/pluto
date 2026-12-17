@@ -103,6 +103,42 @@ impl JsEngineKind {
     }
 }
 
+/// If this process was invoked as a tok-js worker child
+/// (`--tok-worker [fd]`) or worker-spawn helper
+/// (`--tok-worker-helper <fd>`), run it and return its exit
+/// code; otherwise `None` and the host proceeds with its own
+/// startup. Call first in `main`, before
+/// `run_renderer_child_if_requested` and any GUI setup —
+/// exactly what the shell's `run()` does.
+///
+/// tok-js runs one realm per process, so dedicated workers
+/// and service workers are child processes of the host
+/// binary; the sandboxed renderer cannot spawn them
+/// (seccomp kills exec/fork), so the shell spawns the helper
+/// per tab and the renderer asks it over a socketpair.
+/// Without the `tok-js` feature the flags are still
+/// recognised and answered with an error exit — a worker
+/// child must never fall through into the host's GUI.
+pub fn run_tok_worker_child_if_requested() -> Option<i32> {
+    #[cfg(feature = "tok-js")]
+    {
+        pluto_js::tok_worker::run_child_if_requested()
+    }
+    #[cfg(not(feature = "tok-js"))]
+    {
+        let mut args = std::env::args().skip(1);
+        match args.next().as_deref() {
+            Some("--tok-worker") | Some("--tok-worker-helper") => {
+                eprintln!(
+                    "[pluto] tok-js worker child requested but this build has no tok-js feature"
+                );
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Initial geometry for a new view, in CSS px. The engine
 /// lays out at this size until the host reports a resize.
 #[derive(Debug, Clone, Copy, PartialEq)]

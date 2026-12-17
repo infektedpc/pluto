@@ -88,8 +88,25 @@ pub enum EngineMessage {
 /// `main`, before any GUI setup — the child is headless by
 /// design (no window, no GPU, no toolkit).
 pub fn run_renderer_child_if_requested() -> Option<i32> {
-    let (fd, tab_id, scripting) = renderer_process::parse_renderer_args()?;
-    Some(renderer_process::run_renderer_child(fd, tab_id, scripting))
+    let args = renderer_process::parse_renderer_args_full()?;
+    Some(renderer_process::run_renderer_child(
+        args.fd,
+        args.tab_id,
+        args.scripting,
+        args.tok_worker_helper_fd,
+    ))
+}
+
+/// If this process was invoked as a tok-js worker child
+/// (`--tok-worker [fd]`) or worker-spawn helper
+/// (`--tok-worker-helper <fd>`), run it and return its exit
+/// code; otherwise `None`. Call first in `main`, before
+/// [`run_renderer_child_if_requested`] — the shell does.
+/// (The implementation lives in `pluto-embed`, the
+/// host-facing boundary; this re-export keeps the engine's
+/// child-dispatch pair in one place.)
+pub fn run_tok_worker_child_if_requested() -> Option<i32> {
+    pluto_embed::run_tok_worker_child_if_requested()
 }
 
 /// How many history entries the panel shows / persistence
