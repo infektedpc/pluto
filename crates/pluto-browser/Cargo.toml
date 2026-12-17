@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-tok-js = ["pluto-engine/tok-js"]
+tok-js = ["pluto-engine/tok-js", "pluto-embed/tok-js"]
 
 [dependencies]
 libcosmic.workspace = true

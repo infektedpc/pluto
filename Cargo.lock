@@ -5183,6 +5183,7 @@ version = "0.10.46"
 dependencies = [
  "pluto-css",
  "pluto-ipc",
+ "pluto-js",
  "pluto-paint",
  "wgpu",
 ]
@@ -5278,6 +5279,7 @@ dependencies = [
  "encoding_rs",
  "hkdf",
  "hmac",
+ "libc",
  "pbkdf2",
  "pluto-css",
  "pluto-html",
