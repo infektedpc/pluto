@@ -3360,7 +3360,25 @@ mod tests {
             .eval_value(&diff_wrap(script))
             .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
         let console = tab.take_console_lines();
-        format!("{value:?}|{console:?}")
+        format!("{value:?}|{:?}", normalize_console(console))
+    }
+
+    /// Record 180: QuickJS listener errors carry a stack,
+    /// tok's do not yet; strip stack frames so the
+    /// differential compares the error, not the format.
+    fn normalize_console(
+        console: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        console
+            .into_iter()
+            .map(|(level, message)| {
+                let kept: Vec<&str> = message
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("at "))
+                    .collect();
+                (level, kept.join("\n"))
+            })
+            .collect()
     }
 
     fn diff_tok(realm: &mut TokJsRealm, script: &str) -> String {
@@ -3386,7 +3404,7 @@ mod tests {
         // reset drains them (and window.event/onerror).
         realm.reset_observers_custom_elements_selection();
         realm.clear_dom_host();
-        format!("{value:?}|{console:?}")
+        format!("{value:?}|{:?}", normalize_console(console))
     }
 
     /// Run every differential script on both engines; returns

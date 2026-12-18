@@ -4613,9 +4613,8 @@ fn sw_op(kind: &str, request_json: &str) -> String {
 
 // --- fonts (op 1090) ---
 
-/// Op 1090: DomHost::fonts_state as the FONTS_SHIM JSON
-/// (`{"settled":bool,"faces":[[family,status],…]}`); no host
-/// is settled-empty, the install_fonts answer.
+// Op 1090: DomHost::fonts_state as the FONTS_SHIM JSON;
+// no host is settled-empty, the install_fonts answer.
 thread_local! {
     static WORKER_EVALS: std::cell::RefCell<
         std::collections::VecDeque<(u64, String)>,
@@ -5767,6 +5766,57 @@ fn shadow_op(host: &mut (dyn DomHost + Send), key: DomKey, kind: &str, arg: &str
     answer.to_string()
 }
 
+/// Parse the JSON `AnimateSpec` the tok prelude sends for
+/// `Element.animate` (op 1105, record 180).
+fn parse_animate_spec(text: &str) -> Option<crate::host::AnimateSpec> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let steps = v
+        .get("steps")?
+        .as_array()?
+        .iter()
+        .map(|step| {
+            let offset = step.get(0)?.as_f64()? as f32;
+            let decls = step
+                .get(1)?
+                .as_array()?
+                .iter()
+                .filter_map(|pair| {
+                    Some((
+                        pair.get(0)?.as_str()?.to_string(),
+                        pair.get(1)?.as_str()?.to_string(),
+                    ))
+                })
+                .collect();
+            Some((offset, decls))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(crate::host::AnimateSpec {
+        steps,
+        duration_ms: v.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        delay_ms: v.get("delay").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        easing: v
+            .get("easing")
+            .and_then(|x| x.as_str())
+            .unwrap_or("linear")
+            .to_string(),
+        iterations: match v.get("iterations") {
+            Some(serde_json::Value::Null) => None,
+            None => Some(1.0),
+            Some(x) => x.as_f64().map(|n| n as f32),
+        },
+        direction: v
+            .get("direction")
+            .and_then(|x| x.as_str())
+            .unwrap_or("normal")
+            .to_string(),
+        fill: v
+            .get("fill")
+            .and_then(|x| x.as_str())
+            .unwrap_or("none")
+            .to_string(),
+    })
+}
+
 fn dispatch(host: &mut (dyn DomHost + Send), op: i64, a: i64, b: &str, c: &str) -> HostOut {
     let key = decode_key(a);
     // Most ops need a live key; a null handle is absent, not a
@@ -5875,6 +5925,48 @@ fn dispatch(host: &mut (dyn DomHost + Send), op: i64, a: i64, b: &str, c: &str) 
         }
         1033 => HostOut::Str(host.inner_html(need_key!())),
         1034 => HostOut::Num(i64::from(host.set_inner_html(need_key!(), b))),
+        // Record 180: Range.createContextualFragment — host
+        // parse with already-started reset on scripts.
+        1104 => HostOut::Num(encode_key(
+            host.parse_contextual_fragment(need_key!(), b),
+        )),
+        // Record 180: Element.animate (tok parity) —
+        // b = JSON AnimateSpec; returns animation id or -1.
+        1105 => {
+            let key = need_key!();
+            let spec = parse_animate_spec(b);
+            HostOut::Num(match spec {
+                Some(spec) => host
+                    .request_animate(key, spec)
+                    .map(|id| id as i64)
+                    .unwrap_or(-1),
+                None => -1,
+            })
+        }
+        // 1106 waapi_control(a=element, b=id, c=op[/seek ms])
+        1106 => {
+            let key = need_key!();
+            let id: u64 = b.parse().unwrap_or(0);
+            let (op_name, arg) = c.split_once(':').unwrap_or((c, ""));
+            let op = match op_name {
+                "pause" => Some(crate::host::WaapiOp::Pause),
+                "play" => Some(crate::host::WaapiOp::Play),
+                "cancel" => Some(crate::host::WaapiOp::Cancel),
+                "finish" => Some(crate::host::WaapiOp::Finish),
+                "seek" => arg.parse::<f32>().ok().map(crate::host::WaapiOp::Seek),
+                _ => None,
+            };
+            if let Some(op) = op {
+                host.waapi_control(key, id, op);
+            }
+            HostOut::Num(0)
+        }
+        // Record 180: document.write/open/close (tok had
+        // none — default-engine gap). 1107 write(b=text),
+        // 1108 open, 1109 close; 1/0.
+        1107 => HostOut::Num(i64::from(host.document_write(b))),
+        1108 => HostOut::Num(i64::from(host.document_open())),
+        1109 => HostOut::Num(i64::from(host.document_close())),
         // 1096 insert_adjacent_html(a,b=position,c=html) 1/0
         // (real-site corpus: example.com s.js; QuickJS parity).
         1096 => HostOut::Num(i64::from(host.insert_adjacent_html(need_key!(), b, c))),

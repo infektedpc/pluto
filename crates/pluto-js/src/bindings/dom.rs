@@ -573,17 +573,14 @@ pub fn wrap_node<'js>(
     state: &Rc<RefCell<BindingState>>,
     key: DomKey,
 ) -> rquickjs::Result<Object<'js>> {
-    let host =
-        host_of(state).map_err(|e| rquickjs::Error::new_from_js_message("DomKey", "Object", e))?;
-    if !host.borrow().validate(key) {
-        return Err(rquickjs::Error::new_from_js_message(
-            "DomKey",
-            "Object",
-            "stale DomKey",
-        ));
-    }
-    // Cached wrapper?
-    if let Some(id) = state.borrow().wrapper_ids.get(&key).copied() {
+    // Cached wrapper? (Record 180: cache first — YouTube's
+    // bundle walks childNodes millions of times, and every
+    // wrap paid a host validate (mutex + arena lookup) before
+    // the cache check. A cached key is generational: if the
+    // slot were reused the key would differ and miss here, so
+    // skipping validate on a hit cannot alias a new node.)
+    let cached_id = state.borrow().wrapper_ids.get(&key).copied();
+    if let Some(id) = cached_id {
         let wrappers = registry_map(ctx, "wrappers")?;
         let existing = wrapper_get(ctx, &wrappers, id)?;
         if let Some(obj) = existing.as_object() {
@@ -592,6 +589,15 @@ pub fn wrap_node<'js>(
         // The JS entry died without the Rust map knowing (it cannot
         // — nothing deletes wrappers except navigation, which drops
         // the whole state); fall through and recreate it.
+    }
+    let host =
+        host_of(state).map_err(|e| rquickjs::Error::new_from_js_message("DomKey", "Object", e))?;
+    if !host.borrow().validate(key) {
+        return Err(rquickjs::Error::new_from_js_message(
+            "DomKey",
+            "Object",
+            "stale DomKey",
+        ));
     }
     let node_type = host.borrow().node_type(key).unwrap_or(0);
     let proto_name = match node_type {
@@ -1047,8 +1053,12 @@ pub fn install_prototypes<'js>(
     }
 
     // --- CharacterData.prototype (proto: Node.prototype) ---
-    // Round R3: the intermediate Text/Comment inherit (the
-    // `data` accessor lives here).
+    // Round R3 + record 180 (YouTube): the `CharacterData`
+    // global did not exist at all, so webcomponents-all threw
+    // "CharacterData is not defined" and the app shell never
+    // upgraded past its skeleton. Text/Comment inherit this
+    // intermediate (the `data` accessor lives here), so
+    // `text instanceof CharacterData` / `instanceof Node` hold.
     let character_data = Object::new_proto(ctx.clone(), Some(&node))
         .map_err(|e| format!("CharacterData prototype: {e}"))?;
     install_text_methods(ctx, bindings, &character_data)?;
@@ -2857,16 +2867,93 @@ fn parse_duration_ms(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<f32> 
 /// offset plus the property declarations.
 type KeyframeStep = (Option<f32>, Vec<(String, String)>);
 
-fn parse_keyframes(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<Vec<WaapiStep>> {
+fn parse_keyframes<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<Vec<WaapiStep>> {
+    // Record 180 (YouTube): `animate(null)` / `animate([])` are
+    // legal — an animation with no effect — and the
+    // property-indexed form (`{opacity: [0, 1]}`) is the other
+    // spec shape. Pluto threw TypeError "no keyframes" for
+    // both; YouTube's web-animations polyfill feature-detects
+    // with exactly such a call and the throw killed its init.
+    if value.is_null() || value.is_undefined() {
+        return Ok(Vec::new());
+    }
     let Some(arr) = value.as_object() else {
         return Err(throw_type_error(
             ctx,
             "keyframes must be an array of objects",
         ));
     };
-    let len: u32 = arr
-        .get("length")
-        .map_err(|_| throw_type_error(ctx, "keyframes must be an array of objects"))?;
+    let len: Option<u32> = arr.get("length").ok().flatten();
+    let Some(len) = len else {
+        // Property-indexed keyframes: each property maps to a
+        // value or list of values; `offset` (number or list)
+        // positions them, otherwise they spread evenly.
+        let offsets: Vec<Option<f32>> = match arr.get::<_, Value>("offset") {
+            Ok(v) if v.is_number() => vec![v.as_number().map(|n| n as f32)],
+            Ok(v) => match v.as_object() {
+                Some(o) => {
+                    let n: u32 = o.get("length").unwrap_or(0);
+                    (0..n)
+                        .map(|i| {
+                            o.get::<_, Option<f64>>(i.to_string())
+                                .ok()
+                                .flatten()
+                                .map(|x| x as f32)
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        let mut per_prop: Vec<(String, Vec<String>)> = Vec::new();
+        for key in arr.keys::<String>().flatten() {
+            if key == "offset" || key == "easing" || key == "composite" {
+                continue;
+            }
+            let v: Value = arr.get(key.as_str())?;
+            let values: Vec<String> = match v.as_object() {
+                Some(o) if o.get::<_, Option<u32>>("length").ok().flatten().is_some() => {
+                    let n: u32 = o.get("length").unwrap_or(0);
+                    (0..n)
+                        .map(|i| {
+                            o.get::<_, Coerced<String>>(i.to_string())
+                                .map(|c| c.to_string())
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                }
+                _ => vec![
+                    Coerced::<String>::from_js(ctx, v)
+                        .map(|c| c.to_string())
+                        .unwrap_or_default(),
+                ],
+            };
+            let prop = match key.as_str() {
+                "cssFloat" => "float".to_string(),
+                "cssOffset" => "offset".to_string(),
+                _ => camel_to_kebab(&key),
+            };
+            per_prop.push((prop, values));
+        }
+        let count = per_prop
+            .iter()
+            .map(|(_, vs)| vs.len())
+            .max()
+            .unwrap_or(0)
+            .max(offsets.len());
+        let mut steps: Vec<KeyframeStep> = Vec::new();
+        for i in 0..count {
+            let mut decls = Vec::new();
+            for (prop, values) in &per_prop {
+                if let Some(v) = values.get(i).or_else(|| values.last()) {
+                    decls.push((prop.clone(), v.clone()));
+                }
+            }
+            steps.push((offsets.get(i).copied().flatten(), decls));
+        }
+        return Ok(distribute_offsets(steps));
+    };
     let mut steps: Vec<KeyframeStep> = Vec::new();
     for i in 0..len {
         let item: Value = arr
@@ -2899,10 +2986,13 @@ fn parse_keyframes(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<Vec<Waa
         }
         steps.push((offset.map(|o| o as f32), decls));
     }
-    if steps.is_empty() {
-        return Err(throw_type_error(ctx, "no keyframes"));
-    }
-    // Distribute missing offsets.
+    Ok(distribute_offsets(steps))
+}
+
+/// Distribute missing keyframe offsets (record 180: shared by
+/// the array and property-indexed forms; an empty step list —
+/// `animate([])` — distributes to nothing, not an error).
+fn distribute_offsets(steps: Vec<KeyframeStep>) -> Vec<WaapiStep> {
     let n = steps.len();
     let mut filled: Vec<f32> = vec![0.0; n];
     let mut prev_idx: Option<usize> = None;
@@ -2944,11 +3034,11 @@ fn parse_keyframes(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<Vec<Waa
             }
         }
     }
-    Ok(steps
+    steps
         .into_iter()
         .enumerate()
         .map(|(i, (_, decls))| (filled[i], decls))
-        .collect())
+        .collect()
 }
 
 /// Parse the `Element.animate` options argument: a number (duration

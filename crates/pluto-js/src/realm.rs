@@ -85,9 +85,13 @@ const BYTECODE_LOAD_FAILED: &str = "__pluto_bytecode_load_failed__";
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Default wall-clock budget for one script evaluation (sync or async).
-/// Long enough for any real page script, short enough that a hung tab
-/// is killed instead of spinning the worker thread forever.
-pub const DEFAULT_SCRIPT_BUDGET: Duration = Duration::from_secs(5);
+/// Record 180: 5 s was NOT long enough for a real page script —
+/// YouTube's 9.8 MB `late,app` bundle takes ~6.8 s to compile+run
+/// in a debug build and was killed mid-init, leaving the skeleton
+/// forever (browsers do not kill a script at 5 s; Chrome's
+/// unresponsive-page threshold is far higher). 30 s still bounds
+/// a hung tab instead of spinning the worker thread forever.
+pub const DEFAULT_SCRIPT_BUDGET: Duration = Duration::from_secs(30);
 
 /// Configuration for one [`TabRealm`]. The host (per-tab worker) builds
 /// this once per navigation.

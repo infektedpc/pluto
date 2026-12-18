@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.46** (record 179). Pluto is under active
+Current version: **0.10.54** (record 180). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -287,6 +287,24 @@ partial. Absent rather than faked:
   light-dismiss; no Notification, speechSynthesis,
   AudioContext, RTCPeerConnection, OffscreenCanvas,
   `createImageBitmap`, CompressionStream, or SharedWorker.
+- Record 180 (YouTube + script-insertion audit): script
+  already-started/parser-inserted flags are now explicit —
+  innerHTML scripts stay inert, `createContextualFragment`
+  scripts execute on insertion with inserter trust,
+  `cloneNode` copies the flags, and post-parse
+  `document.write` scripts execute parser-inserted
+  (nonce/hash-gated, no trust inheritance; execution drains
+  after the turn, not synchronously mid-parse). YouTube's
+  app shell now upgrades (`ytd-app` defined, DOM grows past
+  the skeleton) after `CharacterData`/`Window` globals,
+  legacy `performance.timing`, property-indexed
+  `Element.animate` keyframes, an Event-constructor closure
+  fix (ShadyDOM wraps `window.Event`), and a 30 s script
+  budget — but video content does not stamp yet: remaining
+  app TypeErrors and bundle execution cost in debug builds
+  (the 9.8 MB bundle takes seconds to tens of seconds) keep
+  the home feed empty. tok-js deopts YouTube to QuickJS on
+  a parse gap in an early inline script.
 - Google search submits, but Google answers Pluto with its bot-check
   page instead of results. Some sites will still render wrong, hang,
   or crash their renderer (the tab shows a crash state; the browser
@@ -305,8 +323,12 @@ partial. Absent rather than faked:
 
 ## Tests
 
-Full workspace suite: **2157 tests** (11 ignored), as of
-record 179. Run the gate the way that actually exercises the GPU code:
+Full workspace suite: **2256 tests** (11 ignored; one
+tok-js differential mismatch, `dom_stage_b_differential`
+document-window-dispatch, is open as of record 180 — the
+tok-js default gate also has pre-existing worker hangs, so
+record 180's gate numbers are from the QuickJS engine;
+WPT subset 319/329, borders 168/168). Run the gate the way that actually exercises the GPU code:
 
 ```sh
 scripts/run-gate.sh

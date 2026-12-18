@@ -462,6 +462,12 @@ pub struct BrowserDomHost {
     /// script turns — async-callback insertions are attributed
     /// as documented in `queue_dynamic_scripts_in_subtree`.
     executing_scripts: Vec<DomKey>,
+    /// Scripts that must NOT inherit strict-dynamic trust even
+    /// though they queue through the dynamic path (record
+    /// 180): post-parse `document.write` scripts are
+    /// parser-inserted by spec, so their own nonce/hash is
+    /// the only way in — the writer's trust does not transfer.
+    force_untrusted_scripts: std::collections::HashSet<DomKey>,
 }
 
 /// Pending JS history requests (Stage 16 Phase 3, Rec 8):
@@ -556,6 +562,7 @@ impl BrowserDomHost {
             started_scripts: std::collections::HashSet::new(),
             trusted_scripts: std::collections::HashSet::new(),
             executing_scripts: Vec::new(),
+            force_untrusted_scripts: std::collections::HashSet::new(),
         }
     }
 
@@ -597,6 +604,7 @@ impl BrowserDomHost {
         self.started_scripts.clear();
         self.trusted_scripts.clear();
         self.executing_scripts.clear();
+        self.force_untrusted_scripts.clear();
     }
 
     /// Update the viewport the forced-flush rebuilds use.
@@ -650,6 +658,7 @@ impl BrowserDomHost {
         self.started_scripts.clear();
         self.trusted_scripts.clear();
         self.executing_scripts.clear();
+        self.force_untrusted_scripts.clear();
     }
 
     /// Point the base URL at a navigation's requested URL (the
@@ -1186,12 +1195,15 @@ impl BrowserDomHost {
         // the limiting case: parser-inserted=false is trusted,
         // full stop, because untrusted code cannot run under
         // strict-dynamic to insert anything.)
-        let trusted = match self.executing_scripts.last() {
+        let inherited = match self.executing_scripts.last() {
             Some(node) => self.trusted_scripts.contains(node),
             None => !self.trusted_scripts.is_empty(),
         };
         for node in found {
             self.started_scripts.insert(node);
+            // Record 180: parser-inserted scripts queued here
+            // (post-parse document.write) never inherit trust.
+            let trusted = inherited && !self.force_untrusted_scripts.contains(&node);
             if trusted {
                 self.trusted_scripts.insert(node);
             }
@@ -1547,7 +1559,7 @@ impl BrowserDomHost {
     /// clone like any other element — they are inert, never
     /// executed. Unlike `clone_from` (fragment `Dom` → live
     /// `Dom`), both sides here are the one live arena.
-    fn clone_within(&self, dom: &mut Dom, key: DomKey, deep: bool) -> Option<DomKey> {
+    fn clone_within(&mut self, dom: &mut Dom, key: DomKey, deep: bool) -> Option<DomKey> {
         let (kind, attrs, ns) = {
             let n = dom.get(key)?;
             (n.kind.clone(), n.attrs.clone(), n.ns.clone())
@@ -1567,6 +1579,25 @@ impl BrowserDomHost {
             NodeKind::Document => dom.create_document(),
             NodeKind::DocumentFragment => dom.create_document_fragment(),
         };
+        // Record 180: cloneNode copies the script flags
+        // (HTML cloning steps: already-started and
+        // parser-inserted carry over). A clone of a
+        // JS-created, not-yet-started script prepares on
+        // insertion like the original would; a clone of a
+        // started/parser/fragment script stays inert. Trust
+        // does not copy — insertion-time attribution decides.
+        if dom.tag(new_key) == Some("script") {
+            if self.js_created_scripts.contains(&key)
+                && !self.started_scripts.contains(&key)
+            {
+                self.js_created_scripts.insert(new_key);
+                if self.force_untrusted_scripts.contains(&key) {
+                    self.force_untrusted_scripts.insert(new_key);
+                }
+            } else {
+                self.started_scripts.insert(new_key);
+            }
+        }
         if deep {
             let kids: Vec<NodeId> = dom.children(key).to_vec();
             for kid in kids {
@@ -1939,7 +1970,7 @@ impl BrowserDomHost {
     /// path and it laid out 416x0 instead of its 44x44
     /// width/height attributes (example.com's book icon never
     /// painted).
-    fn clone_from(&self, dom: &mut Dom, frag: &Dom, id: NodeId) -> Option<DomKey> {
+    fn clone_from(&mut self, dom: &mut Dom, frag: &Dom, id: NodeId) -> Option<DomKey> {
         let node = frag.get(id)?;
         let new_key = match &node.kind {
             NodeKind::Element { tag } => {
@@ -1958,6 +1989,17 @@ impl BrowserDomHost {
             // clones as a fragment, not a document.
             NodeKind::DocumentFragment => dom.create_document_fragment(),
         };
+        // Record 180: fragment-parsed scripts are
+        // already-started (HTML fragment parsing algorithm) —
+        // innerHTML/insertAdjacentHTML scripts never execute,
+        // even if JS later moves them or sets src/text.
+        // createContextualFragment and post-parse
+        // document.write explicitly un-mark theirs (their
+        // spec paths reset already-started / are
+        // parser-inserted into a live parse).
+        if dom.tag(new_key) == Some("script") {
+            self.started_scripts.insert(new_key);
+        }
         let kids: Vec<NodeId> = frag.children(id).to_vec();
         for kid in kids {
             if let Some(cloned) = self.clone_from(dom, frag, kid) {
@@ -1993,7 +2035,7 @@ impl BrowserDomHost {
     /// (`replace = false`, post-parse `document.write`) `key`'s
     /// children with the fragment parsed from `html` in `key`'s
     /// context. Fragment `<script>` elements are inert.
-    fn set_fragment(&self, dom: &mut Dom, key: DomKey, html: &str, replace: bool) -> bool {
+    fn set_fragment(&mut self, dom: &mut Dom, key: DomKey, html: &str, replace: bool) -> bool {
         let context_tag = dom.tag(key).unwrap_or("div").to_string();
         self.set_fragment_ctx(dom, key, html, replace, &context_tag)
     }
@@ -2004,7 +2046,7 @@ impl BrowserDomHost {
     /// no tag of its own, so the context cannot be derived from
     /// the key).
     fn set_fragment_ctx(
-        &self,
+        &mut self,
         dom: &mut Dom,
         key: DomKey,
         html: &str,
@@ -2037,7 +2079,7 @@ impl BrowserDomHost {
     /// when `before` is `None`. The `insertAdjacentHTML` seam;
     /// shares the parse+clone path with `set_fragment`.
     fn insert_fragment(
-        &self,
+        &mut self,
         dom: &mut Dom,
         context_key: DomKey,
         parent: DomKey,
@@ -2879,7 +2921,8 @@ impl DomHost for BrowserDomHost {
                 .is_some_and(|t| t.eq_ignore_ascii_case("template"))
                 && dom.template_content(key).is_some()
         };
-        let mut dom = self.dom.lock().unwrap();
+        let dom_arc = Arc::clone(&self.dom);
+        let mut dom = dom_arc.lock().unwrap();
         let ok = if target_is_template {
             let contents = dom.template_content(key).unwrap();
             self.set_fragment_ctx(&mut dom, contents, html, true, "template")
@@ -2893,7 +2936,8 @@ impl DomHost for BrowserDomHost {
     }
 
     fn insert_adjacent_html(&mut self, key: DomKey, position: &str, html: &str) -> bool {
-        let mut dom = self.dom.lock().unwrap();
+        let dom_arc = Arc::clone(&self.dom);
+        let mut dom = dom_arc.lock().unwrap();
         if dom.get(key).is_none() {
             return false;
         }
@@ -2930,6 +2974,42 @@ impl DomHost for BrowserDomHost {
             self.render_requested.set(true);
         }
         ok
+    }
+
+    fn parse_contextual_fragment(&mut self, context: DomKey, html: &str) -> Option<DomKey> {
+        let dom_arc = Arc::clone(&self.dom);
+        let mut dom = dom_arc.lock().unwrap();
+        dom.get(context)?;
+        let context_key = if dom.tag(context).is_some() {
+            context
+        } else {
+            dom.get(context).and_then(|n| n.parent).unwrap_or(context)
+        };
+        let context_tag = dom.tag(context_key).unwrap_or("div").to_string();
+        let (frag_dom, ctx) = parse_fragment(html, &context_tag, None);
+        let kids: Vec<NodeId> = frag_dom.children(ctx).to_vec();
+        let cloned: Vec<NodeId> = kids
+            .iter()
+            .filter_map(|&kid| self.clone_from(&mut dom, &frag_dom, kid))
+            .collect();
+        let fragment = dom.create_document_fragment();
+        for kid in &cloned {
+            dom.append_child(fragment, *kid);
+        }
+        // Record 180: createContextualFragment resets
+        // already-started on its scripts and they are
+        // non-parser-inserted — insertion prepares them with
+        // the inserter's strict-dynamic trust, unlike
+        // innerHTML scripts which stay inert forever.
+        let mut stack: Vec<NodeId> = cloned;
+        while let Some(node) = stack.pop() {
+            if dom.tag(node) == Some("script") {
+                self.started_scripts.remove(&node);
+                self.js_created_scripts.insert(node);
+            }
+            stack.extend(dom.children(node).iter().copied());
+        }
+        Some(fragment)
     }
 
     fn document_write(&mut self, text: &str) -> bool {
@@ -3536,7 +3616,8 @@ impl DomHost for BrowserDomHost {
     }
 
     fn clone_node(&mut self, key: DomKey, deep: bool) -> Option<DomKey> {
-        let mut dom = self.dom.lock().unwrap();
+        let dom_arc = Arc::clone(&self.dom);
+        let mut dom = dom_arc.lock().unwrap();
         dom.get(key)?;
         // The clone is detached: no dirty bits, no render
         // request — nothing lays out until it is inserted.
@@ -4631,8 +4712,9 @@ impl BrowserDomHost {
     /// as a fragment and appended to `<body>`. M4 departure: there
     /// is no streaming script-created parser behind this — a
     /// second write appends another fragment instead of streaming
-    /// into one parse, and `<script>` elements written this way
-    /// are inert (they are never executed).
+    /// into one parse. `<script>` elements written this way
+    /// execute as parser-inserted (record 180): queued after
+    /// the turn, nonce/hash-gated, no trust inheritance.
     fn write_after_parse(&mut self, text: &str) -> bool {
         if !self.implicit_open_done {
             self.clear_document();
@@ -4642,9 +4724,43 @@ impl BrowserDomHost {
         let Some(body) = body else {
             return false;
         };
-        let mut dom = self.dom.lock().unwrap();
+        let dom_arc = Arc::clone(&self.dom);
+        let mut dom = dom_arc.lock().unwrap();
+        let before: std::collections::HashSet<NodeId> =
+            dom.children(body).iter().copied().collect();
         let ok = self.set_fragment(&mut dom, body, text, false);
         if ok {
+            // Record 180: written scripts are parser-inserted
+            // into the implicit-open parse — they execute, but
+            // under their own nonce/hash only (no trust
+            // inheritance from the writer). Queue them through
+            // the dynamic path with force-untrusted marking;
+            // execution drains after this turn rather than
+            // synchronously mid-parse (known simplification,
+            // same shape as dynamic scripts).
+            let mut stack: Vec<NodeId> = dom
+                .children(body)
+                .iter()
+                .copied()
+                .filter(|kid| !before.contains(kid))
+                .collect();
+            let mut written = Vec::new();
+            while let Some(node) = stack.pop() {
+                if dom.tag(node) == Some("script")
+                    && self.started_scripts.contains(&node)
+                    && !self.js_created_scripts.contains(&node)
+                {
+                    written.push(node);
+                }
+                stack.extend(dom.children(node).iter().copied());
+            }
+            for node in &written {
+                self.started_scripts.remove(node);
+                self.js_created_scripts.insert(*node);
+                self.force_untrusted_scripts.insert(*node);
+            }
+            drop(dom);
+            self.queue_dynamic_scripts_in_subtree(body);
             self.render_requested.set(true);
         }
         ok
@@ -4666,6 +4782,14 @@ impl BrowserDomHost {
         for kid in kids {
             dom.remove_from_parent(kid);
         }
+        // Record 180: implicit open replaces the document but
+        // leaves the html/head/body skeleton — without a body
+        // the post-parse write path had nowhere to append and
+        // every post-parse document.write returned false.
+        let head = dom.create_element("head");
+        let body = dom.create_element("body");
+        dom.append_child(html, head);
+        dom.append_child(html, body);
         dom.mark_dirty(html);
     }
 
@@ -4976,6 +5100,12 @@ impl DomHost for SharedHost {
             .lock()
             .unwrap()
             .insert_adjacent_html(key, position, html)
+    }
+    fn parse_contextual_fragment(&mut self, context: DomKey, html: &str) -> Option<DomKey> {
+        self.0
+            .lock()
+            .unwrap()
+            .parse_contextual_fragment(context, html)
     }
     fn document_write(&mut self, text: &str) -> bool {
         self.0.lock().unwrap().document_write(text)
@@ -6362,7 +6492,10 @@ impl ScriptExecutor {
         // (console drain / event / report), not just logged.
         if inline && let Some(violation) = self.inline_script_violation(node, source) {
             self.host.lock().unwrap().push_csp_violation(violation);
-            eprintln!("[pluto] CSP blocked inline script ({url})");
+            eprintln!(
+                "[pluto] CSP blocked inline script ({url}) nonce={:?}",
+                self.host.lock().unwrap().node_attr(node, "nonce")
+            );
             return;
         }
         // CSP strict-dynamic record: while this script runs it
@@ -6374,7 +6507,19 @@ impl ScriptExecutor {
             .unwrap()
             .note_script_executing(node, trusted);
         tab.set_current_script(Some(node));
+        // Record 180 diagnostic: name slow scripts — a budget
+        // kill with no script identity is undebuggable (the
+        // YouTube skeleton hunt).
+        let started = std::time::Instant::now();
         let result = tab.eval_script(source, url);
+        let elapsed = started.elapsed();
+        if elapsed > std::time::Duration::from_secs(1) {
+            eprintln!(
+                "[pluto] slow script {url} ({} bytes) took {:.1}s",
+                source.len(),
+                elapsed.as_secs_f64()
+            );
+        }
         tab.set_current_script(None);
         self.host.lock().unwrap().script_finished_executing(node);
         if let Err(e) = result {

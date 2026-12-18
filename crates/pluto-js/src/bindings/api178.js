@@ -3779,6 +3779,22 @@
       G.IntersectionObserver = Wrapped;
     }
 
+    // Record 180 (YouTube): `Window` did not exist;
+    // webcomponents-all threw "Window is not defined" once
+    // CharacterData landed. Real chain: window instanceof
+    // Window, Window.prototype -> EventTarget.prototype, and
+    // the previous global prototype stays reachable below it.
+    if (!('Window' in G)) {
+      const WindowCtor = illegal('Window');
+      const prevProto = Object.getPrototypeOf(G);
+      const winProto = Object.create(
+        G.EventTarget ? G.EventTarget.prototype : prevProto);
+      Object.defineProperty(winProto, Symbol.toStringTag,
+        { value: 'Window', configurable: true });
+      WindowCtor.prototype = winProto;
+      try { Object.setPrototypeOf(G, winProto); } catch (e) {}
+      def(G, 'Window', WindowCtor);
+    }
     // Constructors sites feature-detect / instanceof against.
     def(G, 'SVGElement', illegal('SVGElement'));
     def(G, 'MathMLElement', illegal('MathMLElement'));

@@ -1137,6 +1137,19 @@ pub trait DomHost {
         false
     }
 
+    /// `Range.createContextualFragment(html)` (record 180):
+    /// parse `html` in `context`'s fragment context and return
+    /// a detached `DocumentFragment` holding the nodes. Unlike
+    /// `innerHTML`, scripts in the fragment are NOT
+    /// already-started: the spec resets that flag, so they
+    /// prepare (and execute, CSP-gated with inserter trust)
+    /// when the fragment is inserted into the document.
+    /// `None` = host cannot; the binding falls back to a
+    /// scratch-element parse (scripts inert there).
+    fn parse_contextual_fragment(&mut self, _context: DomKey, _html: &str) -> Option<DomKey> {
+        None
+    }
+
     /// `document.write(text)`: insert markup at the parser's insertion
     /// point (parser agent's stack), or — with no active parser — the
     /// implicit-`open()` path. Returns false when the document state

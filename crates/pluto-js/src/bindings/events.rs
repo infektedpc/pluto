@@ -125,8 +125,16 @@ pub fn install_events<'js>(
 
     // --- Event / CustomEvent (JS constructors; the objects are pure
     // JS, the dispatch walk in Rust reads/writes their properties) ---
+    // Record 180 (YouTube): the constructors close over LOCAL
+    // Event/UIEvent/MouseEvent references, never the globals.
+    // ShadyDOM wraps window.Event with a factory that returns a
+    // fresh event and ignores `this`; Pluto's CustomEvent doing
+    // `Event.call(this, ...)` through the global then never got
+    // its `type` set, and dispatchEvent(WebComponentsReady)
+    // threw "event has no type", stalling the app upgrade.
     ctx.eval::<(), _>(
-        "globalThis.Event = function Event(type, eventInit) { \
+        "(function () { \
+           var Event = globalThis.Event = function Event(type, eventInit) { \
            if (!(this instanceof Event)) throw new TypeError('Event constructor requires new'); \
            this.type = String(type); \
            this.bubbles = !!(eventInit && eventInit.bubbles); \
@@ -183,7 +191,7 @@ pub fn install_events<'js>(
            this.view = (view === undefined) ? null : view; \
            this.detail = (detail === undefined) ? 0 : Number(detail); \
          }; \
-         globalThis.CustomEvent = function CustomEvent(type, eventInit) { \
+         var CustomEvent = globalThis.CustomEvent = function CustomEvent(type, eventInit) { \
            Event.call(this, type, eventInit); \
            this.detail = (eventInit && 'detail' in eventInit) ? eventInit.detail : null; \
          }; \
@@ -194,7 +202,7 @@ pub fn install_events<'js>(
            this.initEvent(type, bubbles, cancelable); \
            this.detail = (detail === undefined) ? null : detail; \
          }; \
-         globalThis.UIEvent = function UIEvent(type, eventInit) { \
+         var UIEvent = globalThis.UIEvent = function UIEvent(type, eventInit) { \
            if (!(this instanceof UIEvent)) throw new TypeError('UIEvent constructor requires new'); \
            Event.call(this, type, eventInit); \
            var view = (eventInit && 'view' in eventInit) ? eventInit.view : null; \
@@ -211,7 +219,7 @@ pub fn install_events<'js>(
          }; \
          FocusEvent.prototype = Object.create(UIEvent.prototype); \
          FocusEvent.prototype.constructor = FocusEvent; \
-         globalThis.MouseEvent = function MouseEvent(type, eventInit) { \
+         var MouseEvent = globalThis.MouseEvent = function MouseEvent(type, eventInit) { \
            if (!(this instanceof MouseEvent)) throw new TypeError('MouseEvent constructor requires new'); \
            UIEvent.call(this, type, eventInit); \
            this.__pluto_mouse_event = true; \
@@ -363,7 +371,7 @@ pub fn install_events<'js>(
            this.referrer = (eventInit && 'referrer' in eventInit) ? String(eventInit.referrer) : ''; \
          }; \
          SecurityPolicyViolationEvent.prototype = Object.create(Event.prototype); \
-         SecurityPolicyViolationEvent.prototype.constructor = SecurityPolicyViolationEvent;",
+         SecurityPolicyViolationEvent.prototype.constructor = SecurityPolicyViolationEvent; })();",
     )
     .map_err(|e| format!("install Event: {e}"))?;
 
@@ -803,6 +811,18 @@ fn event_type<'js>(ctx: &Ctx<'js>, event: &Value<'js>) -> rquickjs::Result<Strin
     };
     let ty: Value = obj.get("type").unwrap_or_else(|_| js(ctx, ()));
     if ty.is_undefined() || ty.is_null() {
+        // Record 180: name the shape that arrived (a typeless
+        // event usually means a wrapped Event constructor —
+        // see the IIFE note at install).
+        let ctor: String = obj
+            .get::<_, Object>("constructor")
+            .ok()
+            .and_then(|c| c.get::<_, String>("name").ok())
+            .unwrap_or_else(|| "?".to_string());
+        let keys: Vec<String> = obj.keys::<String>().flatten().take(12).collect();
+        eprintln!(
+            "[pluto] dispatchEvent: event has no type (ctor={ctor}, keys={keys:?})"
+        );
         return Err(throw_type_error(ctx, "dispatchEvent: event has no type"));
     }
     to_dom_string(ctx, &ty)
@@ -1588,6 +1608,17 @@ fn invoke_listeners<'js>(
                     .as_object()
                     .and_then(|o| o.get::<_, String>("message").ok())
                     .unwrap_or_else(|| "listener threw".to_string());
+                // Record 180: keep the stack — a bare message
+                // from a minified bundle is undebuggable.
+                let msg = match caught
+                    .as_object()
+                    .and_then(|o| o.get::<_, String>("stack").ok())
+                {
+                    Some(stack) if !stack.is_empty() => {
+                        format!("{msg}\n{stack}")
+                    }
+                    _ => msg,
+                };
                 state
                     .borrow_mut()
                     .errors

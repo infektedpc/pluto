@@ -434,6 +434,88 @@
     ensureNavigation();
     return origGetEntries();
   };
+  // Record 180 (YouTube): getEntriesByType/ByName must also
+  // materialise the navigation entry — an early inline script
+  // reading getEntriesByType('navigation')[0].responseStart
+  // got undefined[0] before the microtask ran.
+  const origGetEntriesByType = perf.getEntriesByType;
+  perf.getEntriesByType = function getEntriesByType(type) {
+    ensureNavigation();
+    return origGetEntriesByType(type);
+  };
+  const origGetEntriesByName = perf.getEntriesByName;
+  perf.getEntriesByName = function getEntriesByName(name, type) {
+    ensureNavigation();
+    return origGetEntriesByName(name, type);
+  };
+
+  // Record 180 (YouTube): legacy `performance.timing` /
+  // `performance.navigation` did not exist; YouTube's first
+  // inline script read `performance.timing.responseStart`
+  // and threw. Fields are epoch-ms derived live from the
+  // navigation entry + timeOrigin (0 while unknown, per the
+  // legacy spec), never invented measurements.
+  if (!perf.timing) {
+    const epoch = (rel) =>
+      rel && rel > 0 ? Math.round(perf.timeOrigin + rel) : 0;
+    const timing = {};
+    const fields = {
+      navigationStart: () => Math.round(perf.timeOrigin),
+      unloadEventStart: () => epoch(navEntry && navEntry.unloadEventStart),
+      unloadEventEnd: () => epoch(navEntry && navEntry.unloadEventEnd),
+      redirectStart: () => epoch(navEntry && navEntry.redirectStart),
+      redirectEnd: () => epoch(navEntry && navEntry.redirectEnd),
+      fetchStart: () => Math.round(perf.timeOrigin),
+      domainLookupStart: () =>
+        epoch(navEntry && navEntry.domainLookupStart) ||
+        Math.round(perf.timeOrigin),
+      domainLookupEnd: () =>
+        epoch(navEntry && navEntry.domainLookupEnd) ||
+        Math.round(perf.timeOrigin),
+      connectStart: () =>
+        epoch(navEntry && navEntry.connectStart) ||
+        Math.round(perf.timeOrigin),
+      connectEnd: () =>
+        epoch(navEntry && navEntry.connectEnd) ||
+        Math.round(perf.timeOrigin),
+      secureConnectionStart: () =>
+        epoch(navEntry && navEntry.secureConnectionStart),
+      requestStart: () =>
+        epoch(navEntry && navEntry.requestStart) ||
+        Math.round(perf.timeOrigin),
+      responseStart: () =>
+        epoch(navEntry && navEntry.responseStart) ||
+        Math.round(perf.timeOrigin),
+      responseEnd: () => epoch(navEntry && navEntry.responseEnd),
+      domLoading: () => Math.round(perf.timeOrigin),
+      domInteractive: () => epoch(navEntry && navEntry.domInteractive),
+      domContentLoadedEventStart: () =>
+        epoch(navEntry && navEntry.domContentLoadedEventStart),
+      domContentLoadedEventEnd: () =>
+        epoch(navEntry && navEntry.domContentLoadedEventEnd),
+      domComplete: () => epoch(navEntry && navEntry.domComplete),
+      loadEventStart: () => epoch(navEntry && navEntry.loadEventStart),
+      loadEventEnd: () => epoch(navEntry && navEntry.loadEventEnd),
+    };
+    for (const [name, get] of Object.entries(fields)) {
+      Object.defineProperty(timing, name, { enumerable: true, get });
+    }
+    timing.toJSON = function toJSON() {
+      const out = {};
+      for (const name of Object.keys(fields)) out[name] = timing[name];
+      return out;
+    };
+    perf.timing = timing;
+  }
+  if (!perf.navigation) {
+    perf.navigation = {
+      type: 0,
+      redirectCount: 0,
+      toJSON() {
+        return { type: this.type, redirectCount: this.redirectCount };
+      },
+    };
+  }
 
   globalThis.PerformanceEntry = PerformanceEntry;
   globalThis.PerformanceMark = PerformanceMark;

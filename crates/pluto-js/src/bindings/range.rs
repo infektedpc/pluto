@@ -1041,6 +1041,48 @@ pub fn install_range_methods<'js>(
     .map_err(|e| format!("Range.insertNode: {e}"))?;
     def_method(ctx, proto, "insertNode", insert_node)?;
 
+    // createContextualFragment(html) (record 180): parse in
+    // the range start's context; fragment scripts are NOT
+    // already-started (host resets the flag), so they execute
+    // on insertion, CSP-gated with inserter trust — unlike
+    // innerHTML scripts. Fallback for hosts without the op:
+    // scratch-element innerHTML (scripts inert there).
+    let b = Rc::clone(bindings);
+    let create_contextual = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, html: Value<'js>| -> rquickjs::Result<Value<'js>> {
+            let id = range_id_of_this(&ctx, &this)?;
+            let Some(data) = range_data(&b, id) else {
+                return Err(throw_type_error(&ctx, "the range is no longer valid"));
+            };
+            let html = html
+                .as_string()
+                .map(|s| s.to_string().unwrap_or_default())
+                .unwrap_or_default();
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let parsed = host.borrow_mut().parse_contextual_fragment(data.start.0, &html);
+            if let Some(frag) = parsed {
+                return wrap_node(&ctx, &b, frag).map(Value::from);
+            }
+            let scratch = host
+                .borrow_mut()
+                .create_element("div")
+                .ok_or_else(|| throw_type_error(&ctx, "cannot create fragment"))?;
+            host.borrow_mut().set_inner_html(scratch, &html);
+            let frag = host
+                .borrow_mut()
+                .create_document_fragment()
+                .ok_or_else(|| throw_type_error(&ctx, "cannot create fragment"))?;
+            let kids = host.borrow().children(scratch);
+            for kid in kids {
+                let _ = host.borrow_mut().append_child(frag, kid);
+            }
+            wrap_node(&ctx, &b, frag).map(Value::from)
+        },
+    )
+    .map_err(|e| format!("Range.createContextualFragment: {e}"))?;
+    def_method(ctx, proto, "createContextualFragment", create_contextual)?;
+
     // surroundContents(newNode).
     let b = Rc::clone(bindings);
     let surround = Function::new(

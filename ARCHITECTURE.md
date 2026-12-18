@@ -3314,6 +3314,51 @@ privacy controls, and extensibility.
   never fills), book.com still no commit in 25 s
   headless, black-page family not root-caused beyond
   mapcrunch content-present.
+  Records 180's predecessors (wheel/menu, CSP
+  `'strict-dynamic'`, Mutation/ResizeObserver, Shadow DOM,
+  CSS 3D projection, MSE, BroadcastChannel + SVG
+  `<text>`/clipPath, v0.10.47–0.10.53) are documented in
+  their commit messages; this file was not updated per
+  record during that stack.
+  And record 180 (Joel: "yes lets get youtube content
+  showing" — script-insertion audit + YouTube): the host's
+  script flags (`js_created_scripts` = non-parser-inserted,
+  `started_scripts` = already-started, `trusted_scripts` =
+  strict-dynamic trust) are now explicit and complete —
+  fragment-parsed scripts are marked already-started at
+  clone time (innerHTML/insertAdjacentHTML inert even when
+  moved, cloned, or src-set); `cloneNode` copies the flags
+  (clone of unstarted JS-created script prepares on
+  insertion, clone of started stays inert, trust never
+  copies); `Range.createContextualFragment` exists on
+  QuickJS too and host-parses with already-started reset
+  (op 1104 on tok), so its scripts execute on insertion
+  with inserter trust; post-parse `document.write` scripts
+  execute parser-inserted via the dynamic queue with
+  force-untrusted marking (own nonce/hash only; drains
+  after the turn, external fetches async — not synchronous
+  mid-parse). YouTube: `CharacterData` prototype/global and
+  `Window` global (both engines), legacy
+  `performance.timing`/`navigation`, `Element.animate`
+  null/property-indexed keyframes (QuickJS) and a real
+  tok `Element.animate` over host ops 1105/1106, event
+  constructors capture local Event/UIEvent/MouseEvent/
+  CustomEvent references (ShadyDOM wraps `window.Event`
+  with a `this`-ignoring factory; `Event.call(this)` through
+  the global lost `type`, so `WebComponentsReady` dispatch
+  threw and app upgrade stalled), script budget 5 s → 30 s
+  (the 9.8 MB bundle needs ~7 s+ compile+run in debug),
+  wrapper-cache-first `wrap_node`, slow-script log line.
+  Headless before: skeleton, 581–598 nodes, text 0, four
+  console errors. After: `ytd-app` defined, 1137–1235
+  nodes, app children stamped, errors down to remaining
+  app TypeErrors (href/style/includes/no-setter) — but
+  innerText still 0 and no rich items: content does not
+  stamp yet, and bundle execution cost (seconds to tens of
+  seconds in debug, one `getComputedStyle` style-flush
+  measured at ~6–7 s) is a primary blocker. tok-js deopts
+  YouTube to QuickJS on a parse gap in an early inline
+  script, so both engines run the same effective path.
 - **Privacy & content blocking**: native Rust request/cosmetic filter
   engine (EasyList-compatible rules) inside pluto-net and pluto-css,
   built in stages over a few rounds, not all at once:

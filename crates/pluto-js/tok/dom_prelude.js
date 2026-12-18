@@ -1378,6 +1378,15 @@
   Object.defineProperty(EventTargetProto, "constructor",
     { value: EventTargetCtor, writable: true,
       configurable: true });
+  // Record 180: window instanceof EventTarget/Window
+  // without reparenting the global object (tok-js breaks
+  // dispatch/timers when the global's proto is replaced).
+  Object.defineProperty(EventTargetCtor, Symbol.hasInstance, {
+    value: function (obj) {
+      return obj === globalThis ||
+        (obj && typeof obj === "object" &&
+         chainIncludes(obj, EventTargetProto));
+    } });
 
   var NodeProto = Object.create(EventTargetProto);
   var ElementProto = Object.create(NodeProto);
@@ -1466,9 +1475,12 @@
     var gen = hNum(OP_GENERATION, 0);
     if (gen !== cacheGeneration) {
       // A host swap is a new document: drop window/document
-      // listeners registered against the previous host (the
-      // initial no-host state keeps family-1 listeners).
-      if (!(cacheGeneration === -1 && gen === 0)) {
+      // listeners registered against the previous host. The
+      // first sync (cacheGeneration -1) is not a swap: a page
+      // script may register window listeners before anything
+      // calls refreshGeneration, and clearing here would drop
+      // the current document's own listeners (record126 load).
+      if (cacheGeneration !== -1) {
         clearSingletonListeners();
       }
       cacheGeneration = gen;
@@ -2078,6 +2090,179 @@
         "the attribute name contains an invalid character");
     }
   }
+  // Record 180: Element.animate (tok parity with QuickJS
+  // WAAPI). Keyframes: array form, property-indexed form,
+  // null/undefined/[] = legal no-effect animation. The host
+  // queues the animation in the real animation engine
+  // (op 1105); controls go through op 1106. playState /
+  // currentTime are tracked JS-side (host has no finish
+  // event plumbed to JS yet — same limit as api178).
+  var liveAnimations180 = globalThis.__plutoLiveAnimations180 ||
+    (globalThis.__plutoLiveAnimations180 = new Set());
+  defMethod(ElementProto, "animate", function (keyframes, options) {
+    var handle = handleOf(this);
+    var steps = [];
+    function kebab(name) {
+      if (name === "cssFloat") return "float";
+      if (name === "cssOffset") return "offset";
+      return name.replace(/[A-Z]/g, function (ch) {
+        return "-" + ch.toLowerCase();
+      });
+    }
+    function distribute(list) {
+      var n = list.length, i, j;
+      for (i = 0; i < n; i++) {
+        if (list[i] === null || list[i] === undefined) {
+          var prev = i === 0 ? 0 : list[i - 1];
+          j = i;
+          while (j < n &&
+                 (list[j] === null || list[j] === undefined)) j++;
+          var next = j === n ? 1 : list[j];
+          var span = j - i + 1;
+          for (var k = i; k < j; k++) {
+            list[k] = prev + (next - prev) * (k - i + 1) / span;
+          }
+          i = j - 1;
+        }
+      }
+      return list;
+    }
+    if (Array.isArray(keyframes)) {
+      var offsets = distribute(keyframes.map(function (kf) {
+        return kf && kf.offset !== undefined && kf.offset !== null
+          ? Number(kf.offset) : null;
+      }));
+      keyframes.forEach(function (kf, i) {
+        var decls = [];
+        if (kf && typeof kf === "object") {
+          Object.keys(kf).forEach(function (name) {
+            if (name === "offset" || name === "easing" ||
+                name === "composite") return;
+            decls.push([kebab(name), String(kf[name])]);
+          });
+        }
+        steps.push([offsets[i], decls]);
+      });
+    } else if (keyframes && typeof keyframes === "object") {
+      var props = Object.keys(keyframes).filter(function (n) {
+        return n !== "offset" && n !== "easing" &&
+               n !== "composite";
+      });
+      var rawOffsets = keyframes.offset;
+      var count = 0;
+      props.forEach(function (name) {
+        var v = keyframes[name];
+        count = Math.max(count, Array.isArray(v) ? v.length : 1);
+      });
+      var offs = [];
+      for (var i2 = 0; i2 < count; i2++) {
+        offs.push(Array.isArray(rawOffsets)
+          ? (rawOffsets[i2] === undefined ? null
+             : Number(rawOffsets[i2]))
+          : (rawOffsets === undefined || rawOffsets === null
+             ? null : Number(rawOffsets)));
+      }
+      distribute(offs);
+      for (var i3 = 0; i3 < count; i3++) {
+        var decls2 = [];
+        props.forEach(function (name) {
+          var v = keyframes[name];
+          var val = Array.isArray(v)
+            ? v[Math.min(i3, v.length - 1)] : v;
+          decls2.push([kebab(name), String(val)]);
+        });
+        steps.push([offs[i3], decls2]);
+      }
+    }
+    var opts = typeof options === "number"
+      ? { duration: options } : (options || {});
+    var duration = Number(opts.duration) || 0;
+    var iterations = opts.iterations === undefined
+      ? 1 : Number(opts.iterations);
+    var spec = {
+      steps: steps,
+      duration: duration,
+      delay: Number(opts.delay) || 0,
+      easing: opts.easing ? String(opts.easing) : "linear",
+      iterations: isFinite(iterations) ? iterations : null,
+      direction: opts.direction ? String(opts.direction)
+                                 : "normal",
+      fill: opts.fill ? String(opts.fill) : "none"
+    };
+    var id = steps.length
+      ? hNum(1105, handle, JSON.stringify(spec)) : -1;
+    var start = performanceNow();
+    var anim = {
+      id: opts.id ? String(opts.id) : "",
+      playState: id >= 0 ? "running" : "idle",
+      startTime: start,
+      timeline: null,
+      effect: null
+    };
+    Object.defineProperty(anim, "currentTime", {
+      enumerable: true, configurable: true,
+      get: function () {
+        if (anim.playState === "idle") return null;
+        if (anim._frozen !== undefined) return anim._frozen;
+        var total = duration * (isFinite(iterations)
+                                ? iterations : 1);
+        return Math.min(performanceNow() - start, total);
+      },
+      set: function (t) {
+        anim._frozen = Number(t) || 0;
+        if (id >= 0) {
+          hNum(1106, handle, String(id), "seek:" + anim._frozen);
+        }
+      } });
+    var finishResolve, finishReject;
+    anim.finished = new Promise(function (res, rej) {
+      finishResolve = res; finishReject = rej;
+    });
+    anim.finished.catch(function () {});
+    anim.ready = Promise.resolve(anim);
+    anim.cancel = function () {
+      if (id >= 0) hNum(1106, handle, String(id), "cancel");
+      anim.playState = "idle";
+      anim._frozen = undefined;
+      liveAnimations180.delete(anim);
+      finishReject(new globalThis.DOMException(
+        "Animation cancelled", "AbortError"));
+    };
+    anim.finish = function () {
+      if (id >= 0) hNum(1106, handle, String(id), "finish");
+      anim.playState = "finished";
+      anim._frozen = duration *
+        (isFinite(iterations) ? iterations : 1);
+      liveAnimations180.delete(anim);
+      finishResolve(anim);
+    };
+    anim.pause = function () {
+      if (id >= 0) hNum(1106, handle, String(id), "pause");
+      anim._frozen = anim.currentTime;
+      anim.playState = "paused";
+    };
+    anim.play = function () {
+      if (id >= 0) hNum(1106, handle, String(id), "play");
+      start = performanceNow() - (anim._frozen || 0);
+      anim._frozen = undefined;
+      anim.playState = "running";
+      liveAnimations180.add(anim);
+    };
+    anim.reverse = function () { anim.play(); };
+    anim.commitStyles = function () {};
+    anim.persist = function () {};
+    anim.updatePlaybackRate = function () {};
+    anim.playbackRate = 1;
+    if (id >= 0) liveAnimations180.add(anim);
+    return anim;
+  });
+  defMethod(ElementProto, "getAnimations", function () {
+    return Array.from(liveAnimations180).filter(function (a) {
+      return a.playState === "running" ||
+             a.playState === "paused";
+    });
+  });
+
   defMethod(ElementProto, "getAttribute", function (name) {
     return hStr(OP_GET_ATTRIBUTE, handleOf(this),
                 domString(name).toLowerCase());
@@ -3436,6 +3621,46 @@
   performanceObj.toJSON = function toJSON() {
     return { timeOrigin: performanceObj.timeOrigin };
   };
+  // Record 180: legacy performance.timing/navigation
+  // (YouTube reads timing.responseStart in an early inline
+  // script). Tok has no navigation entry yet: epoch fields
+  // that are known (navigationStart/fetchStart =
+  // timeOrigin) report it; response milestones stay 0
+  // rather than invented.
+  var perfTiming = {};
+  ["navigationStart", "fetchStart", "domainLookupStart",
+   "domainLookupEnd", "connectStart", "connectEnd",
+   "secureConnectionStart", "requestStart"].forEach(
+    function (name) {
+      Object.defineProperty(perfTiming, name, {
+        enumerable: true, configurable: true,
+        get: function () {
+          return Math.round(performanceObj.timeOrigin);
+        } });
+    });
+  ["responseStart", "responseEnd", "domLoading",
+   "domInteractive", "domContentLoadedEventStart",
+   "domContentLoadedEventEnd", "domComplete",
+   "loadEventStart", "loadEventEnd", "unloadEventStart",
+   "unloadEventEnd", "redirectStart", "redirectEnd"].forEach(
+    function (name) {
+      Object.defineProperty(perfTiming, name, {
+        enumerable: true, configurable: true,
+        get: function () { return 0; } });
+    });
+  perfTiming.toJSON = function toJSON() {
+    var out = {};
+    Object.keys(perfTiming).forEach(function (k) {
+      if (k !== "toJSON") out[k] = perfTiming[k];
+    });
+    return out;
+  };
+  performanceObj.timing = perfTiming;
+  performanceObj.navigation = {
+    type: 0, redirectCount: 0,
+    toJSON: function toJSON() {
+      return { type: 0, redirectCount: 0 };
+    } };
 
   var timerCallbacks = new Map();
   var idleCallbacks = new Map();
@@ -3820,6 +4045,20 @@
     value: undefined, writable: true, enumerable: true,
     configurable: true
   });
+  // Record 180: Window interface global (YouTube's
+  // webcomponents bundle references it). Illegal ctor;
+  // window instanceof Window via Symbol.hasInstance (tok-js
+  // breaks dispatch when the global's proto is replaced).
+  if (!globalThis.Window) {
+    var WindowProto = Object.create(EventTargetProto);
+    Object.defineProperty(WindowProto, Symbol.toStringTag,
+      { value: "Window", configurable: true });
+    var WindowCtor = illegalCtor("Window", WindowProto);
+    Object.defineProperty(WindowCtor, Symbol.hasInstance, {
+      value: function (obj) { return obj === globalThis; } });
+    Object.defineProperty(globalThis, "Window", {
+      value: WindowCtor, writable: true, configurable: true });
+  }
   Object.defineProperties(globalThis, {
     window: { enumerable: true, configurable: true, value: globalThis },
     self: { enumerable: true, configurable: true, value: globalThis },
@@ -10155,6 +10394,12 @@ S.b64Decode = b64Decode;
       // the same tag so table/select contexts keep their
       // fragment-parsing rules host-side.
       var context = data.start.handle;
+      // Record 180: host parse (op 1104) resets
+      // already-started on fragment scripts so they execute
+      // on insertion, CSP-gated; scratch fallback below
+      // keeps scripts inert on hosts without the op.
+      var hostFrag = hNum(1104, context, text);
+      if (hostFrag) return wrap(hostFrag);
       if (nodeTypeOf(context) !== 1) {
         context = parentHandle(context) || context;
       }
@@ -14616,6 +14861,7 @@ S.b64Decode = b64Decode;
   var defMethod = S.defMethod, defGetter = S.defGetter;
   var defAccessor = S.defAccessor, domError = S.domError;
   var dispatchCore = S.dispatchCore;
+  var hNum = S.hNum, domString = S.domString;
   var standaloneTargets = S.standaloneTargets;
   var defineHandlerProperty = S.defineHandlerProperty;
   var setTimeoutFn = S.setTimeoutFn, location = S.location;
@@ -15484,7 +15730,41 @@ S.b64Decode = b64Decode;
       ? globalThis.performance.now() : 0 };
   });
   defMethod(DocumentProto, "getAnimations", function () {
-    return [];
+    var set = globalThis.__plutoLiveAnimations180;
+    return set ? Array.from(set).filter(function (a) {
+      return a.playState === "running" ||
+             a.playState === "paused";
+    }) : [];
+  });
+  // Record 180: document.write/writeln/open/close (tok
+  // had none). Host ops 1107/1108/1109; written scripts are
+  // parser-inserted host-side.
+  defMethod(DocumentProto, "write", function () {
+    var text = "";
+    for (var i = 0; i < arguments.length; i++) {
+      text += domString(arguments[i]);
+    }
+    if (!hNum(1107, 0, text)) {
+      throw domError("InvalidStateError",
+        "document.write is not allowed now");
+    }
+  });
+  defMethod(DocumentProto, "writeln", function () {
+    var text = "";
+    for (var i = 0; i < arguments.length; i++) {
+      text += domString(arguments[i]);
+    }
+    if (!hNum(1107, 0, text + "\n")) {
+      throw domError("InvalidStateError",
+        "document.write is not allowed now");
+    }
+  });
+  defMethod(DocumentProto, "open", function () {
+    hNum(1108, 0);
+    return this;
+  });
+  defMethod(DocumentProto, "close", function () {
+    hNum(1109, 0);
   });
   defMethod(DocumentProto, "importNode", function (node, deep) {
     return node.cloneNode(!!deep);

@@ -495,18 +495,27 @@ async fn run_renderer_bridge(
                     }
                     Ok(None) => {
                         // Clean EOF: the renderer exited on its
-                        // own. After `Shutdown` that is orderly;
-                        // otherwise it is a crash.
-                        if !shutting_down {
-                            let _ = output
-                                .send(crate::EngineMessage::RendererEvent(
-                                    tab_id,
-                                    RendererToBrowser::RendererCrashed {
-                                        reason: "renderer exited".to_string(),
-                                    },
-                                ))
-                                .await;
+                        // own. After `Shutdown` that is orderly
+                        // and the bridge's work is done — return
+                        // instead of waiting for a next command
+                        // that revival semantics would only honour
+                        // for a navigation (a shell holding the
+                        // command channel open after Shutdown
+                        // otherwise hangs the bridge forever;
+                        // connect-src CI hang). Otherwise it is
+                        // a crash: report and stay alive so a
+                        // navigation can respawn.
+                        if shutting_down {
+                            return;
                         }
+                        let _ = output
+                            .send(crate::EngineMessage::RendererEvent(
+                                tab_id,
+                                RendererToBrowser::RendererCrashed {
+                                    reason: "renderer exited".to_string(),
+                                },
+                            ))
+                            .await;
                         renderer = None;
                     }
                     Err(e) => {
@@ -5418,6 +5427,7 @@ pub async fn run_worker_with_engine(
     let threads = spawn_tab_threads(tab_id, false, scripting, js_engine);
     let tab_cmd_tx = threads.tab_cmd_tx;
     let mut tab_event_rx = threads.tab_event_rx;
+    let tab_join = threads.tab_join;
     loop {
         tokio::select! {
             cmd = commands.recv() => {
@@ -5441,6 +5451,41 @@ pub async fn run_worker_with_engine(
                             },
                         )
                         .await;
+                        break;
+                    }
+                    Some(BrowserToRenderer::Shutdown) => {
+                        // Forward, then wait for the tab thread
+                        // itself to end (bounded), draining its
+                        // final events. Waiting for the event
+                        // channel to close is not enough:
+                        // process-global tok-js backend slots
+                        // retain event-sender clones past tab
+                        // teardown, so the channel may never
+                        // close and this worker would hang
+                        // forever (connect-src CI hang).
+                        let _ = tab_cmd_tx
+                            .send(BrowserToRenderer::Shutdown)
+                            .await;
+                        let deadline =
+                            tokio::time::Instant::now() + CHILD_SHUTDOWN_DRAIN;
+                        while !tab_join.is_finished()
+                            && tokio::time::Instant::now() < deadline
+                        {
+                            match tokio::time::timeout(
+                                Duration::from_millis(10),
+                                tab_event_rx.recv(),
+                            )
+                            .await
+                            {
+                                Ok(Some(event)) => {
+                                    if !emit(tab_id, &mut events, event).await {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(_) => {}
+                            }
+                        }
                         break;
                     }
                     Some(cmd) => {
@@ -5483,6 +5528,12 @@ pub async fn run_worker_with_engine(
 struct TabThreads {
     tab_cmd_tx: tokio::sync::mpsc::Sender<BrowserToRenderer>,
     tab_event_rx: tokio::sync::mpsc::Receiver<RendererToBrowser>,
+    /// Join handle for the tab thread: the authoritative
+    /// "tab ended" signal. The event channel alone is not —
+    /// process-global tok-js backend slots (fetch/websocket)
+    /// retain event-sender clones past tab teardown, so
+    /// `tab_event_rx` may never close (connect-src CI hang).
+    tab_join: std::thread::JoinHandle<()>,
 }
 
 /// Spawn the layout-actor thread and the tab thread for one tab,
@@ -5510,7 +5561,7 @@ fn spawn_tab_threads(
     let (tab_event_tx, tab_event_rx) = tokio::sync::mpsc::channel::<RendererToBrowser>(100);
     let layout_tx2 = layout_tx.clone();
     let shared = SharedLoader::new();
-    std::thread::Builder::new()
+    let tab_join = std::thread::Builder::new()
         .name("pluto-tab".to_string())
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
@@ -5529,6 +5580,7 @@ fn spawn_tab_threads(
     TabThreads {
         tab_cmd_tx,
         tab_event_rx,
+        tab_join,
     }
 }
 
@@ -5584,6 +5636,7 @@ pub async fn run_worker_transport_with_engine<T: Transport>(
     let threads = spawn_tab_threads(tab_id, true, scripting, js_engine);
     let tab_cmd_tx = threads.tab_cmd_tx;
     let mut tab_event_rx = threads.tab_event_rx;
+    let tab_join = threads.tab_join;
     loop {
         tokio::select! {
             cmd = recv_browser_message(&mut transport) => {
@@ -5594,17 +5647,30 @@ pub async fn run_worker_transport_with_engine<T: Transport>(
                         // thread that will not die cannot hold the
                         // process open) before exiting cleanly.
                         let _ = tab_cmd_tx.send(BrowserToRenderer::Shutdown).await;
-                        let _ = tokio::time::timeout(
-                            CHILD_SHUTDOWN_DRAIN,
-                            async {
-                                while let Some(event) = tab_event_rx.recv().await {
+                        // Drain until the tab thread itself ends
+                        // (bounded): the event channel may never
+                        // close while process-global tok-js
+                        // backend slots retain sender clones.
+                        let deadline =
+                            tokio::time::Instant::now() + CHILD_SHUTDOWN_DRAIN;
+                        while !tab_join.is_finished()
+                            && tokio::time::Instant::now() < deadline
+                        {
+                            match tokio::time::timeout(
+                                Duration::from_millis(10),
+                                tab_event_rx.recv(),
+                            )
+                            .await
+                            {
+                                Ok(Some(event)) => {
                                     if transport.send_message(&event).await.is_err() {
                                         break;
                                     }
                                 }
-                            },
-                        )
-                        .await;
+                                Ok(None) => break,
+                                Err(_) => {}
+                            }
+                        }
                         return 0;
                     }
                     Ok(Some(cmd)) => {
@@ -16036,6 +16102,40 @@ mod tests {
         found.is_ok()
     }
 
+    /// Record 180: collect every console line until `needle`
+    /// appears (inclusive) or the timeout expires.
+    async fn collect_console_until(
+        rx: &mut mpsc::Receiver<crate::EngineMessage>,
+        needle: &str,
+        timeout: Duration,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let found = tokio::time::timeout(timeout, async {
+            loop {
+                match rx.next().await.expect("worker emits an event") {
+                    crate::EngineMessage::RendererEvent(
+                        _,
+                        RendererToBrowser::ConsoleLines { lines },
+                    ) => {
+                        let mut done = false;
+                        for (_, message) in lines {
+                            done |= message.contains(needle);
+                            out.push(message);
+                        }
+                        if done {
+                            return;
+                        }
+                    }
+                    crate::EngineMessage::RendererEvent(_, _) => {}
+                    other => panic!("expected a RendererEvent, got {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert!(found.is_ok(), "timed out waiting for {needle}; got {out:?}");
+        out
+    }
+
     /// Record 124 (M10 Rec 2): wait up to `timeout` for a
     /// `DidCommit` to `url`. Returns true when it arrives —
     /// used to prove a form submit navigated (or, with
@@ -16657,6 +16757,125 @@ mod tests {
             .await,
             "dynamic external/inline script did not run / load did not fire"
         );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 180 script-insertion flags, no CSP:
+    /// innerHTML scripts are already-started (inert, even
+    /// moved/cloned/src-set); a clone of an unstarted
+    /// createElement script executes on insertion while a
+    /// clone of a started one does not;
+    /// createContextualFragment scripts execute on insertion.
+    #[tokio::test]
+    async fn record180_script_insertion_flags() {
+        let page = r#"<!doctype html><html><head><style>body{margin:0}</style></head><body><div id="host"></div><script>
+var host = document.getElementById('host');
+host.innerHTML = "<script>console.log('innerhtml-ran')<\/script>";
+var inert = host.querySelector('script');
+document.body.appendChild(inert);
+var inertClone = inert.cloneNode(true);
+document.body.appendChild(inertClone);
+var fresh = document.createElement('script');
+fresh.textContent = "console.log('clone-ran')";
+var freshClone = fresh.cloneNode(true);
+document.body.appendChild(freshClone);
+var startedClone = freshClone.cloneNode(true);
+document.body.appendChild(startedClone);
+var range = document.createRange();
+range.selectNodeContents(document.body);
+var frag = range.createContextualFragment("<script>console.log('contextual-ran')<\/script>");
+document.body.appendChild(frag);
+setTimeout(function(){ console.log('flags-done'); }, 50);
+</script></body></html>"#;
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            String::new(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        let lines =
+            collect_console_until(&mut event_rx, "flags-done", Duration::from_secs(20)).await;
+        let count = |needle: &str| lines.iter().filter(|l| l.contains(needle)).count();
+        assert_eq!(count("innerhtml-ran"), 0, "innerHTML script ran: {lines:?}");
+        assert_eq!(count("clone-ran"), 1, "clone of unstarted/started: {lines:?}");
+        assert_eq!(
+            count("contextual-ran"),
+            1,
+            "contextual fragment script: {lines:?}"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// Record 180: document.write during parse is
+    /// parser-inserted (runs, nonce-gated under
+    /// strict-dynamic); post-parse document.write scripts
+    /// execute but do NOT inherit the writer's trust — a
+    /// nonce'd one runs, an un-nonced one is refused.
+    /// createContextualFragment scripts DO inherit trust.
+    #[tokio::test]
+    async fn record180_document_write_and_contextual_trust() {
+        let page = r#"<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script nonce="abc123">
+document.write("<script nonce='abc123'>console.log('write-parse-ran')<\/script>");
+document.write("<script>console.log('write-parse-nononce-ran')<\/script>");
+var range = document.createRange();
+range.selectNodeContents(document.body);
+document.body.appendChild(range.createContextualFragment("<script>console.log('contextual-trusted-ran')<\/script>"));
+setTimeout(function() {
+  document.write("<script nonce='abc123'>console.log('write-post-nonce-ran')<\/script>");
+  document.write("<script>console.log('write-post-nononce-ran')<\/script>");
+  setTimeout(function(){ console.log('write-done'); }, 500);
+  setTimeout(function(){ console.log('write-done2'); }, 900);
+}, 50);
+</script></body></html>"#;
+        let routes = std::sync::Arc::new(vec![(
+            "/".to_string(),
+            "text/html".to_string(),
+            "Content-Security-Policy: script-src 'nonce-abc123' 'strict-dynamic'\r\n"
+                .to_string(),
+            page.to_string(),
+        )]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        let lines =
+            collect_console_until(&mut event_rx, "write-done2", Duration::from_secs(20)).await;
+        let count = |needle: &str| lines.iter().filter(|l| l.contains(needle)).count();
+        assert_eq!(count("write-parse-ran"), 1, "{lines:?}");
+        assert_eq!(count("write-parse-nononce-ran"), 0, "{lines:?}");
+        assert_eq!(count("contextual-trusted-ran"), 1, "{lines:?}");
+        assert_eq!(count("write-post-nonce-ran"), 1, "{lines:?}");
+        assert_eq!(count("write-post-nononce-ran"), 0, "{lines:?}");
         cmd_tx
             .send(BrowserToRenderer::Shutdown)
             .expect("worker takes Shutdown");
