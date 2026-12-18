@@ -464,7 +464,7 @@ fn make_storage_object<'js>(
         };
         Ok(b.borrow().storage_backend.len(kind, &key) as f64)
     };
-    obj.prop("length", Accessor::from(get_length))
+    obj.prop("length", Accessor::from(get_length).enumerable().configurable())
         .map_err(|e| format!("Storage.length: {e}"))?;
 
     // `getItem(name)`: `null` when absent (or when storage is

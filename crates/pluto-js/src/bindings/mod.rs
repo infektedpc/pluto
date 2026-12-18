@@ -249,6 +249,9 @@ pub struct BindingState {
     /// Record 177: fetch start instants, for the resource
     /// timing entry reported when the fetch settles.
     pub fetch_started: HashMap<u64, std::time::Instant>,
+    /// Response status by fetch id, stashed at Headers so
+    /// the resource entry at Done carries it (R4).
+    pub fetch_status: HashMap<u64, u16>,
     /// `document.currentScript` (record 177): the classic
     /// script element currently executing, set by the host
     /// around script execution, `None` at all other times
@@ -430,6 +433,8 @@ pub struct BindingState {
     /// `.arrayBuffer()` read the buffer directly then; before that
     /// they wait via the registry's `bodyWaiters` Map.
     pub response_complete: std::collections::HashSet<u64>,
+    /// Body ids disturbed by a read (REST round R1 bodyUsed).
+    pub body_disturbed: std::collections::HashSet<u64>,
     /// Body id → the `ReadableStream` id behind `Response.body`
     /// (Stage 16 Phase 3, Rec 12): `abort()` errors the live
     /// stream through this, and `clone()` leaves the stream
@@ -545,6 +550,7 @@ impl BindingState {
             next_body_id: 1,
             pending_fetches: HashMap::new(),
             fetch_started: HashMap::new(),
+            fetch_status: HashMap::new(),
             current_script: None,
             response_bodies: HashMap::new(),
             response_headers: HashMap::new(),
@@ -596,6 +602,7 @@ impl BindingState {
             next_stream_id: 1,
             stream_states: HashMap::new(),
             response_complete: std::collections::HashSet::new(),
+            body_disturbed: std::collections::HashSet::new(),
             response_streams: HashMap::new(),
             fetch_bodies: HashMap::new(),
             body_tees: HashMap::new(),
@@ -727,6 +734,13 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         // `resolve_xhr_stream_event` / `fire_xhr_timeout` look the
         // object up here (same shape as `webSockets` above).
         "xmlHttpRequests",
+        "xhrUploads",
+        // Round R2: parsed XHR document responses
+        // (responseXML / responseType=document), by XHR id,
+        // so identity is stable across accesses.
+        "xhrXmlDocs",
+        "requestBodies",
+        "responseBodyStreams",
         // Record 165: live dedicated `Worker` objects, by
         // worker id — message/error dispatch looks the object
         // up here (same shape as `webSockets` above).

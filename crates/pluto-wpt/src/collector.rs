@@ -28,6 +28,13 @@ pub const COLLECTOR_PATH: &str = "/resources/pluto-wpt-collector.js";
 pub const COLLECTOR_JS: &str = r#"(function () {
   // Pluto WPT collector (record 126). Injected by the pluto-wpt
   // runner immediately after the testharness.js script tag.
+  // Output rendering off (testharnessreport.js does the
+  // same for automated runs): results come via callback.
+  // (The tmp-root overflow once blamed on show_results was
+  // obj[undefined] recursing in tok-js keyToKeyAt, hit by
+  // testharness assert-message substitution; fixed in tok-js
+  // 2026-12-18, tests/31-property-key-primitive.js.)
+  try { setup({ output: false }); } catch (e) {}
   window.__pluto_wpt_done = false;
   window.__pluto_wpt_results = null;
   var TEST_STATUS = ["PASS", "FAIL", "TIMEOUT", "NOTRUN", "PRECONDITION_FAILED"];

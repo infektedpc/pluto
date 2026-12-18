@@ -209,6 +209,7 @@ const TEXT_ENCODING_SHIM: &str = r##"
 (() => {
   const reg = globalThis[Symbol.for('pluto.registry')];
   const decoderIds = new WeakMap();
+  const decoderMeta = new WeakMap();
 
   function call(op, id, label, fatal, ignoreBOM, stream, data) {
     const out = reg.textEncodingCall(
@@ -234,11 +235,15 @@ const TEXT_ENCODING_SHIM: &str = r##"
         0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
   }
 
+  const encoderBrand = new WeakSet();
   class TextEncoder {
-    constructor() {
-      Object.defineProperty(this, 'encoding', { value: 'utf-8', enumerable: true });
+    constructor() { encoderBrand.add(this); }
+    get encoding() {
+      if (!encoderBrand.has(this)) throw new TypeError('called on a non-TextEncoder object');
+      return 'utf-8';
     }
     encode(input) {
+      if (!encoderBrand.has(this)) throw new TypeError('called on a non-TextEncoder object');
       const str = input === undefined ? '' : String(input);
       const bytes = [];
       for (let i = 0; i < str.length; i++) {
@@ -250,6 +255,7 @@ const TEXT_ENCODING_SHIM: &str = r##"
       return new Uint8Array(bytes);
     }
     encodeInto(source, destination) {
+      if (!encoderBrand.has(this)) throw new TypeError('called on a non-TextEncoder object');
       if (!(destination instanceof Uint8Array))
         throw new TypeError('encodeInto: destination must be a Uint8Array');
       const str = String(source);
@@ -279,12 +285,11 @@ const TEXT_ENCODING_SHIM: &str = r##"
       const ignoreBOM = !!(options && options.ignoreBOM);
       const out = call('new', 0, name, fatal, ignoreBOM, false, null);
       decoderIds.set(this, out.id);
-      Object.defineProperties(this, {
-        encoding: { value: out.name, enumerable: true },
-        fatal: { value: fatal, enumerable: true },
-        ignoreBOM: { value: ignoreBOM, enumerable: true },
-      });
+      decoderMeta.set(this, { encoding: out.name, fatal, ignoreBOM });
     }
+    get encoding() { const m = decoderMeta.get(this); if (!m) throw new TypeError('called on a non-TextDecoder object'); return m.encoding; }
+    get fatal() { const m = decoderMeta.get(this); if (!m) throw new TypeError('called on a non-TextDecoder object'); return m.fatal; }
+    get ignoreBOM() { const m = decoderMeta.get(this); if (!m) throw new TypeError('called on a non-TextDecoder object'); return m.ignoreBOM; }
     decode(input, options) {
       const id = decoderIds.get(this);
       if (id === undefined) throw new TypeError('argument is not a TextDecoder');

@@ -3088,3 +3088,55 @@ Still open after the flip: WPT A/B execution (Erin
 go-ahead), Bing commit/strict-dynamic + Google gstatic
 parse gaps, on-box shell/helper/worker proof, in-process
 multi-realm, snapshot x86-64 pinning, live-set ceiling.
+
+## WPT A/B (2026-12-16, Erin approved execution)
+
+Subset: 150 testharness files (dom 30, html 30, fetch 20,
+workers 15, service-workers 15, css/cssom 15, webstorage
+10, IndexedDB 15; deterministic sample, rev 65ff08ea),
+same subset both engines, per-test timeout 15s, collector
+output rendering off. Reports/subset in
+`~/workspace/pluto-archives/wpt/` (report-ab-*.json).
+
+| dir | tok-js | QuickJS |
+|---|---|---|
+| IndexedDB | 4/15 OK, 29/78 | 4/15, 29/78 |
+| css/cssom | 14/15, 21/74 | 14/15, 21/74 |
+| dom | 21/30, 45/314 | 22/30, 45/316 |
+| fetch | 8/20, 3/142 | 8/20, 3/142 |
+| html | 19/30, 17/134 | 18/30, 17/133 |
+| service-workers | 10/15, 2/21 | 10/15, 2/21 |
+| webstorage | 0/10, 0/9 | 0/10, 0/9 |
+| workers | 8/15, 14/23 | 8/15, 14/23 |
+| total | 84 OK/8 ERROR/57 TIMEOUT/1 CRASH, 131/795 pass | 84/9/57/0, 131/796 |
+
+148/150 files identical; 131 subtests pass on both, 0
+tok-only, 0 QuickJS-only passes. 65 files not OK on both
+(shared Pluto gaps: https/multi-origin, headers, missing
+APIs). Differing: scrollend smooth-scroll CRASH on tok
+(tmp-root overflow, subtests FAIL on QuickJS) and
+scroll-to-fragid ERROR on QuickJS / OK on tok.
+
+Bugs found+fixed by the run (local, unpushed):
+- tok-js `for (p in obj)` existing-target parse gap ate
+  `in` as binary operator — testharness.js deopted every
+  WPT document to QuickJS (147 deopts). Fixed in js.tok
+  (probe+rewind), differential test 28 added.
+- `document.createElementNS` missing in tok prelude
+  (op 1097 added, QuickJS-mirrored).
+- Window load listeners cleared by lazy host-generation
+  refresh after snapshot restore (cacheGeneration from
+  another process): host syncs generation after reset /
+  host install (`__plutoRefreshGeneration`); finish_page
+  drives the loop after dispatching load.
+- pluto-wpt built without tok-js by default and
+  `--engine quickjs` spawned default (tok) tab: both
+  fixed; A/B engine attribution now real (verified in
+  logs, 0 deopts in final tok run).
+
+Known remaining tok bug: testharness show_results
+template rendering tmp-root overflows (collector disables
+output, as testharnessreport does); scrollend crash same
+overflow family. Gates after fixes: pluto-js feature-on
+456/0/2, feature-off 418/0/2, tok_production 1/1,
+tok-js differential ALL PASS (40 PASS lines).

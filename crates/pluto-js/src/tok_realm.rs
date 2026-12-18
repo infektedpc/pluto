@@ -402,6 +402,7 @@ impl TokJsRealm {
             return Err(JsError::Internal(format!("tokjs_reset returned {rc}")));
         }
         crate::tok_host::reset_realm_host_state();
+        self.sync_host_generation();
         self.synced_generation = None;
         self.synced_sources.clear();
         self.synced_aliases.clear();
@@ -490,7 +491,17 @@ impl TokJsRealm {
         &mut self,
         host: Box<dyn crate::host::DomHost + Send>,
     ) -> Option<Box<dyn crate::host::DomHost + Send>> {
-        crate::tok_host::set_dom_host(host)
+        let prev = crate::tok_host::set_dom_host(host);
+        self.sync_host_generation();
+        prev
+    }
+
+    /// Sync the prelude's cached host generation now, before
+    /// page scripts register listeners a lazy refresh would
+    /// clear (snapshot restore carries another process's
+    /// cacheGeneration; WPT A/B load-listener find).
+    fn sync_host_generation(&mut self) {
+        let _ = self.call_host("__plutoRefreshGeneration", &[], false, true);
     }
 
     /// Remove the installed `DomHost`, returning it. The DOM
@@ -1063,6 +1074,28 @@ impl TokJsRealm {
         unsafe { tokjs_pool_stat(which) }
     }
 
+    /// Record a loop/microtask script error, giving the
+    /// page `window.onerror` first refusal (RT2 WinterTC:
+    /// the QuickJS host calls onerror from
+    /// `record_or_propagate`; tok-js loop callbacks never
+    /// did). Handler returning true suppresses the report.
+    /// Unhandled rejections are not onerror material (they
+    /// fire unhandledrejection instead), and a handler that
+    /// itself throws keeps the original report.
+    fn record_script_error(&mut self, message: String) {
+        if !message.starts_with("UnhandledPromiseRejection:") {
+            if let Ok(JsValue::Bool(true)) = self.call_host(
+                "__plutoCallOnerror",
+                &[HostArg::Str(&message)],
+                false,
+                false,
+            ) {
+                return;
+            }
+        }
+        self.script_errors.push(message);
+    }
+
     fn run_loop_callback(
         &mut self,
         name: &'static str,
@@ -1070,14 +1103,14 @@ impl TokJsRealm {
     ) -> Result<(), JsError> {
         match self.call_host(name, args, true, false) {
             Ok(JsValue::String(message)) if !message.is_empty() => {
-                self.script_errors.push(message);
+                self.record_script_error(message);
                 Ok(())
             }
             Ok(_) => Ok(()),
             // A callback whose microtasks reject unhandled:
             // recorded, loop continues (TabJs checkpoint).
             Err(JsError::Exception(message)) => {
-                self.script_errors.push(message);
+                self.record_script_error(message);
                 Ok(())
             }
             Err(e) => Err(e),
@@ -1105,7 +1138,7 @@ impl TokJsRealm {
             let ran = match <Self as JsEngine>::drain_jobs(self) {
                 Ok(n) => n,
                 Err(JsError::Exception(message)) => {
-                    self.script_errors.push(message);
+                    self.record_script_error(message);
                     1
                 }
                 Err(e) => return Err(e),
@@ -2797,8 +2830,8 @@ mod tests {
         );
         r.set_virtual_clock(false);
         // Compile-time pool cap: structured deopt signal,
-        // realm survives (160k tokens > CAP_TOK).
-        let big = "1;".repeat(80_000);
+        // realm survives (320k tokens > CAP_TOK 262144).
+        let big = "1;".repeat(160_000);
         let err = r.eval(EvalKind::Classic, &big, "big.js").unwrap_err();
         assert!(
             matches!(&err, JsError::Deopt(m) if m.contains("pool cap")),
@@ -5397,7 +5430,7 @@ mod tests {
                 .unwrap(),
             JsValue::String(
                 "2,color,width,true,color,width,true,0|1,true,true,true,0,0,\
-                 important,color: blue; width: 10px;,true,20,30,\
+                 important,color: blue !important; width: 10px;,true,20,30,\
                  TypeError:Illegal constructor"
                     .into()
             )
@@ -6198,7 +6231,8 @@ mod tests {
             "fetch-binary-arraybuffer-blob",
             r##"
           fetch('/binary').then(function (r) {
-            return Promise.all([r.arrayBuffer(), r.blob(), r.text()]);
+            return Promise.all([r.clone().arrayBuffer(),
+              r.clone().blob(), r.text()]);
           }).then(function (parts) {
             out.push(parts[0].byteLength, parts[1].size,
                      parts[1].type, parts[2].length,
@@ -8542,7 +8576,9 @@ mod tests {
                 )
                 .unwrap(),
             JsValue::String(
-                "true,true,1,0.5,0.5,2,3,24,0,true,2,3,2,16,srgb,\
+                // R5: ImageData.data is a real
+                // Uint8ClampedArray now (Array.isArray false).
+                "true,true,1,0.5,0.5,2,3,24,0,false,2,3,2,16,srgb,\
                  true,true,"
                     .into()
             )
@@ -8577,7 +8613,15 @@ mod tests {
         realm.run_until_idle().unwrap();
         assert_eq!(
             realm.eval_expr("__gh.join('|')").unwrap(),
-            JsValue::String("a=hello+world&b=2|q=x+y".into())
+            JsValue::String(
+                "------plutoFormBoundary7MA4YWxkTrZu0gW\r\n\
+                 Content-Disposition: form-data; name=\"a\"\r\n\r\n\
+                 hello world\r\n\
+                 ------plutoFormBoundary7MA4YWxkTrZu0gW\r\n\
+                 Content-Disposition: form-data; name=\"b\"\r\n\r\n2\r\n\
+                 ------plutoFormBoundary7MA4YWxkTrZu0gW--\r\n|q=x+y"
+                    .into(),
+            )
         );
         assert_eq!(log.lock().unwrap().len(), 2);
 

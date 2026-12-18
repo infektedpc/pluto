@@ -1242,10 +1242,10 @@ const SUBTLE_SHIM: &str = r##"
     return req;
   }
 
-  Object.defineProperty(subtle, Symbol.toStringTag, { value: 'SubtleCrypto' });
+  Object.defineProperty(subtle, Symbol.toStringTag, { value: 'SubtleCrypto', configurable: true });
   globalThis.SubtleCrypto = class SubtleCrypto {
     constructor() { throw new TypeError('Illegal constructor'); }
   };
-  Object.defineProperty(globalThis.crypto, 'subtle', { value: subtle, enumerable: true });
+  Object.defineProperty(globalThis.crypto, 'subtle', { value: subtle, enumerable: true, configurable: true });
 })();
 "##;

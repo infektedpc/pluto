@@ -119,7 +119,8 @@
   try { parsed = new URL(scriptUrl); } catch (e) {}
   var workerLocation = {
     href: scriptUrl,
-    origin: parsed ? parsed.origin : origin,
+    origin: parsed && parsed.origin &&
+      parsed.origin !== "null" ? parsed.origin : origin,
     protocol: parsed ? parsed.protocol : "",
     host: parsed ? parsed.host : "",
     hostname: parsed ? parsed.hostname : "",
@@ -720,7 +721,7 @@
           var event = new MessageEventCtor("message");
           event.data = reviveClone(payload.data);
           event.origin = payload.origin || origin;
-          event.source = null;
+          event.source = globalThis;
           dispatch("message", event);
           return "";
         } catch (e) {
@@ -757,5 +758,24 @@
           { clientId: id, data: encoded });
       }
     };
+  }
+
+  // Round R5 worker-realm shape (worker_canvas_family.js
+  // prelude part 16): DedicatedWorkerGlobalScope /
+  // WorkerGlobalScope chain, WorkerNavigator /
+  // WorkerLocation adoption, page-only canvas globals
+  // removed. Performance/console/MessageEvent were
+  // already shaped in the page phase.
+  if (typeof globalThis.__plutoWorkerCanvasApply ===
+      "function") {
+    globalThis.__plutoWorkerCanvasApply();
+  }
+  // Round RT2 WinterTC tail (wintertc_family.js prelude
+  // part 17): re-apply handler props/reportError over the
+  // worker registry installed above (onerror stays the
+  // overlay's listener-backed accessor).
+  if (typeof globalThis.__plutoWintertcApply ===
+      "function") {
+    globalThis.__plutoWintertcApply();
   }
 })();

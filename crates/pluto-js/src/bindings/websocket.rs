@@ -239,6 +239,20 @@ fn websocket_new<'js>(
             ));
         }
     }
+    for proto_name in &subprotocols {
+        let valid = !proto_name.is_empty()
+            && proto_name.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+            });
+        if !valid {
+            return Err(throw_dom(
+                ctx,
+                "SyntaxError",
+                "WebSocket: invalid subprotocol",
+            ));
+        }
+    }
     let backend = bindings
         .borrow()
         .ws_backend
@@ -321,7 +335,7 @@ fn install_websocket_prototype<'js>(
                         .and_then(|id| b.borrow().ws_states.get(&id).map(|s| s.ready_state as f64))
                         .unwrap_or(WS_CLOSED as f64))
                 },
-            ),
+            ).enumerable().configurable(),
         )
         .map_err(|e| format!("WebSocket.readyState: {e}"))?;
 
@@ -349,7 +363,7 @@ fn install_websocket_prototype<'js>(
                     }
                     Ok(())
                 },
-            ),
+            ).enumerable().configurable(),
         )
         .map_err(|e| format!("WebSocket.binaryType: {e}"))?;
 
@@ -363,7 +377,7 @@ fn install_websocket_prototype<'js>(
                     let _ = ctx;
                     Ok(0.0)
                 },
-            ),
+            ).enumerable().configurable(),
         )
         .map_err(|e| format!("WebSocket.bufferedAmount: {e}"))?;
 
@@ -378,7 +392,7 @@ fn install_websocket_prototype<'js>(
                         .and_then(|id| b.borrow().ws_states.get(&id).map(|s| s.protocol.clone()))
                         .unwrap_or_default())
                 },
-            ),
+            ).enumerable().configurable(),
         )
         .map_err(|e| format!("WebSocket.protocol: {e}"))?;
 
@@ -391,7 +405,7 @@ fn install_websocket_prototype<'js>(
                     let _ = ctx;
                     Ok(String::new())
                 },
-            ),
+            ).enumerable().configurable(),
         )
         .map_err(|e| format!("WebSocket.extensions: {e}"))?;
 
@@ -423,7 +437,7 @@ fn install_websocket_prototype<'js>(
             if ready != WS_OPEN {
                 return Ok(());
             }
-            let (bytes, is_binary) = ws_message_bytes(&ctx, &data)?;
+            let (bytes, is_binary) = ws_message_bytes(&ctx, &b, &data)?;
             if let Some(backend) = b.borrow().ws_backend.clone() {
                 backend.send(id, bytes, is_binary);
             }
@@ -484,6 +498,16 @@ fn install_websocket_prototype<'js>(
         .set("close", close_fn)
         .map_err(|e| format!("WebSocket.close: {e}"))?;
 
+    for (name, value) in [
+        ("CONNECTING", WS_CONNECTING),
+        ("OPEN", WS_OPEN),
+        ("CLOSING", WS_CLOSING),
+        ("CLOSED", WS_CLOSED),
+    ] {
+        proto
+            .set(name, value as f64)
+            .map_err(|e| format!("WebSocket.prototype.{name}: {e}"))?;
+    }
     protos
         .set("webSocket", proto)
         .map_err(|e| format!("prototypes webSocket: {e}"))?;
@@ -499,7 +523,16 @@ fn ws_id_of<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Option<u64> {
 
 /// Encode `send()` data: a string is text (UTF-8), an
 /// `ArrayBuffer` / typed-array view is binary.
-fn ws_message_bytes<'js>(ctx: &Ctx<'js>, data: &Value<'js>) -> rquickjs::Result<(Vec<u8>, bool)> {
+fn ws_message_bytes<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    data: &Value<'js>,
+) -> rquickjs::Result<(Vec<u8>, bool)> {
+    if let Some(id) = super::blob::blob_id_of(ctx, data)
+        && let Some(blob) = bindings.borrow().blobs.get(&id)
+    {
+        return Ok((blob.bytes.clone(), true));
+    }
     if let Some(s) = data.as_string() {
         return Ok((s.to_string().unwrap_or_default().into_bytes(), false));
     }
@@ -557,15 +590,11 @@ pub fn resolve_ws_event<'js>(
             let event_obj: Object = ctx.eval("new Event('message', {})")?;
             let payload: Value = if is_binary {
                 if binary_type == "blob" {
-                    // The Blob-shaped stand-in (see the module
-                    // docs): `{ size, type }`, no real `Blob`.
-                    let blob = Object::new(ctx.clone())?;
-                    blob.set("size", data.len() as f64)?;
-                    blob.set("type", "")?;
-                    Value::from(blob)
+                    crate::bindings::fetch::make_blob_value(ctx, &data, "")?
                 } else {
-                    let uint8 = TypedArray::<u8>::new_copy(ctx.clone(), data.as_slice())?;
-                    uint8.into_value()
+                    let buffer =
+                        rquickjs::ArrayBuffer::new_copy(ctx.clone(), data.as_slice())?;
+                    rquickjs::IntoJs::into_js(buffer, ctx)?
                 }
             } else {
                 js(ctx, String::from_utf8_lossy(&data).into_owned())

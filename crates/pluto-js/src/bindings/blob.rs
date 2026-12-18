@@ -16,8 +16,7 @@
 //!
 //! Known gaps (record 102 scope): `fetch(blob:…)` does not read
 //! the mapping yet (`URL.createObjectURL` is the bookkeeping;
-//! the fetch side is a follow-up), and `Blob.stream()` is not
-//! implemented.
+//! the fetch side is a follow-up), and `Blob.stream()` is one chunk.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -74,12 +73,12 @@ fn make_blob_object<'js>(
     Ok(obj)
 }
 
-/// Normalise a Blob `type` option per spec: lowercased, no
-/// parameters, ASCII token chars around one `/` — anything else
-/// is the empty string.
+/// Normalise a Blob `type` option per spec: lowercased ASCII
+/// token chars around one `/`, parameters kept when the media
+/// type itself is valid — anything else is the empty string.
 fn normalize_mime(raw: &str) -> String {
-    let base = raw.trim().to_ascii_lowercase();
-    let base = base.split(';').next().unwrap_or("").trim();
+    let full = raw.trim().to_ascii_lowercase();
+    let base = full.split(';').next().unwrap_or("").trim();
     let mut slash = false;
     let valid = !base.is_empty()
         && base.chars().all(|c| {
@@ -96,7 +95,7 @@ fn normalize_mime(raw: &str) -> String {
         })
         && slash;
     if valid {
-        base.to_string()
+        full
     } else {
         String::new()
     }
@@ -145,6 +144,25 @@ fn part_bytes<'js>(
             let end = offset.saturating_add(len).min(bytes.len());
             return Ok(bytes[start..end].to_vec());
         }
+    }
+    // Everything else stringifies per WebIDL (numbers, null,
+    // undefined, plain objects via toString).
+    if part.is_null() {
+        return Ok(b"null".to_vec());
+    }
+    if part.is_undefined() {
+        return Ok(b"undefined".to_vec());
+    }
+    if let Some(b) = part.as_bool() {
+        return Ok(if b { b"true".to_vec() } else { b"false".to_vec() });
+    }
+    if let Some(n) = part.as_number() {
+        let text = if n == n.trunc() && n.abs() < 1e21 {
+            format!("{}", n as i64)
+        } else {
+            format!("{n}")
+        };
+        return Ok(text.into_bytes());
     }
     let s = String::from_js(ctx, part.clone())
         .map_err(|e| rquickjs::Error::new_from_js_message("TypeError", "BlobPart", &e.to_string()))?;
@@ -257,7 +275,7 @@ pub fn install_blob<'js>(
         "size",
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
             let Some(id) = blob_id_of(&ctx, &Value::from(this)) else {
-                return Ok(0.0);
+                return Err(throw_type_error(&ctx, "called on a non-Blob object"));
             };
             Ok(b.borrow()
                 .blobs
@@ -275,7 +293,7 @@ pub fn install_blob<'js>(
         "type",
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
             let Some(id) = blob_id_of(&ctx, &Value::from(this)) else {
-                return Ok(js(&ctx, ""));
+                return Err(throw_type_error(&ctx, "called on a non-Blob object"));
             };
             Ok(js(
                 &ctx,
@@ -316,10 +334,11 @@ pub fn install_blob<'js>(
             } else {
                 Vec::new()
             };
+            let _ = mime;
             let new_mime = content_type
                 .0
                 .map(|c| normalize_mime(&c.0))
-                .unwrap_or(mime);
+                .unwrap_or_default();
             let new_id = {
                 let mut s = b.borrow_mut();
                 let new_id = s.next_blob_id;
@@ -374,6 +393,30 @@ pub fn install_blob<'js>(
         .map_err(|e| format!("Blob.{name}: {e}"))?;
         def_method(ctx, &blob_proto, name, f)?;
     }
+    // stream(): a ReadableStream over the bytes (one chunk).
+    let b = Rc::clone(bindings);
+    let stream_fn = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(id) = blob_id_of(&ctx, &Value::from(this)) else {
+                return Err(throw_type_error(&ctx, "called on a non-Blob object"));
+            };
+            let bytes = b
+                .borrow()
+                .blobs
+                .get(&id)
+                .map(|d| d.bytes.clone())
+                .unwrap_or_default();
+            let (obj, stream_id) = super::streams::new_stream(&ctx, &b, None)?;
+            if !bytes.is_empty() {
+                super::streams::stream_push_chunk(&ctx, &b, stream_id, bytes)?;
+            }
+            super::streams::stream_close(&ctx, &b, stream_id)?;
+            Ok(Value::from(obj))
+        },
+    )
+    .map_err(|e| format!("Blob.stream: {e}"))?;
+    def_method(ctx, &blob_proto, "stream", stream_fn)?;
     protos
         .set("blob", blob_proto)
         .map_err(|e| format!("prototypes blob: {e}"))?;

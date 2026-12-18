@@ -1850,11 +1850,10 @@ pub fn dispatch_typed_external_bool<'js>(
 }
 
 /// Dispatch a `storage` event to the window (Stage 13 Rec 10d):
-/// `key` / `oldValue` / `newValue` / `url` as event properties.
-/// `storage` does not bubble and is not cancelable; the event is
-/// constructed as a plain `Event` with the StorageEvent fields
-/// attached (there is no `StorageEvent` constructor in the realm
-/// yet — a dedicated class is Stage 14 work).
+/// a real `StorageEvent` (round R4) with `key` / `oldValue` /
+/// `newValue` / `url` / `storageArea` (the cross-tab store is
+/// `localStorage`; session storage never crosses tabs).
+/// `storage` does not bubble and is not cancelable.
 pub fn dispatch_storage_event<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<BindingState>>,
@@ -1863,8 +1862,10 @@ pub fn dispatch_storage_event<'js>(
     new_value: Option<&str>,
     url: &str,
 ) -> rquickjs::Result<()> {
-    let event: Object =
-        ctx.eval::<Object, _>("new Event('storage', { bubbles: false, cancelable: false })")?;
+    let event: Object = ctx.eval::<Object, _>(
+        "new StorageEvent('storage', { bubbles: false, \
+         cancelable: false, storageArea: localStorage })",
+    )?;
     // `Option<&str>` converts to a JS string or `null`.
     event.set("key", key)?;
     event.set("oldValue", old_value)?;

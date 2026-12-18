@@ -17,7 +17,11 @@
 //!   / `removeProperty`; direct named access (`el.style.color = …`)
 //!   is a TODO (Proxy-based named properties, later wave).
 //! * `getAttribute` returns `String|null`, no namespace support.
-//! * `childNodes` returns a plain JS `Array`, not a live `NodeList`.
+//! * `childNodes` returns a plain JS `Array` here; round R3's
+//!   shared `dom_core_family.js` wraps it into a live
+//!   `NodeList` (and finishes Window/Navigator/Location/
+//!   History/collection/event interface shape) in both
+//!   engines.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -591,7 +595,7 @@ pub fn wrap_node<'js>(
     }
     let node_type = host.borrow().node_type(key).unwrap_or(0);
     let proto_name = match node_type {
-        9 => "document",
+        9 => "htmlDocument",
         // WHATWG fix round 3: a <template>'s `content` fragment
         // (DOM nodeType 11) gets the fragment prototype, not the
         // document one — it has `children` / `querySelector` but
@@ -605,14 +609,32 @@ pub fn wrap_node<'js>(
         // `toDataURL`); `<video>` / `<audio>` get the media
         // prototypes (HTMLMediaElement + video/audio extras);
         // every other element gets the plain element prototype.
-        1 => element_proto_key(host.borrow().tag_name(key).as_deref().unwrap_or("")),
+        1 => {
+            let tag = host.borrow().tag_name(key).unwrap_or_default();
+            let key_name = element_proto_key(&tag);
+            if key_name == "element" {
+                // Unknown tag: HTML-namespace elements are
+                // HTMLElements, other namespaces plain Elements
+                // (round R3; "" is the host's HTML convention).
+                match host.borrow().namespace_uri(key) {
+                    Some(ref ns)
+                        if !ns.is_empty()
+                            && ns != "http://www.w3.org/1999/xhtml" =>
+                    {
+                        "element"
+                    }
+                    _ => "htmlElement",
+                }
+            } else {
+                key_name
+            }
+        }
         3 => "text",
-        // Comment nodes are CharacterData too: they get the text
-        // prototype so `data` reads/writes the comment (React's
+        // Comment nodes are CharacterData (round R3: distinct
+        // Comment.prototype inheriting CharacterData, whose
+        // `data` accessor reads/writes the comment — React's
         // flight loader flips `<!--$?-->` markers that way).
-        // Before this they fell through to the plain node
-        // prototype, which has no `data` accessor at all.
-        8 => "text",
+        8 => "comment",
         _ => "node",
     };
     let protos = registry_map(ctx, "prototypes")?;
@@ -942,19 +964,31 @@ pub fn install_prototypes<'js>(
         .set("element", element.clone())
         .map_err(|e| format!("prototypes element: {e}"))?;
 
-    // --- HTMLImageElement.prototype (proto: Element.prototype) ---
+    // --- HTMLElement.prototype (proto: Element.prototype) ---
+    // Round R3: a distinct prototype (was Element.prototype
+    // itself, so SVG elements were HTMLElements). Tag
+    // prototypes and unknown HTML-namespace elements chain
+    // here; the custom-elements shim adopts it via
+    // `HTMLElement.prototype`.
+    let html_element = Object::new_proto(ctx.clone(), Some(&element))
+        .map_err(|e| format!("HTMLElement prototype: {e}"))?;
+    protos
+        .set("htmlElement", html_element.clone())
+        .map_err(|e| format!("prototypes htmlElement: {e}"))?;
+
+    // --- HTMLImageElement.prototype (proto: HTMLElement.prototype) ---
     // Only `<img>` wrappers chain here (see `wrap_node`); the
     // methods read the tag so a non-`img` can never reach them.
-    let image = Object::new_proto(ctx.clone(), Some(&element))
+    let image = Object::new_proto(ctx.clone(), Some(&html_element))
         .map_err(|e| format!("HTMLImageElement prototype: {e}"))?;
     install_image_methods(ctx, bindings, &image)?;
     protos
         .set("imageElement", image)
         .map_err(|e| format!("prototypes imageElement: {e}"))?;
-    // --- HTMLCanvasElement.prototype (proto: Element.prototype) ---
+    // --- HTMLCanvasElement.prototype (proto: HTMLElement.prototype) ---
     // Only `<canvas>` wrappers chain here (see `wrap_node`); the
     // methods read the tag so a non-`canvas` can never reach them.
-    let canvas = Object::new_proto(ctx.clone(), Some(&element))
+    let canvas = Object::new_proto(ctx.clone(), Some(&html_element))
         .map_err(|e| format!("HTMLCanvasElement prototype: {e}"))?;
     install_canvas_methods(ctx, bindings, &canvas)?;
     protos
@@ -962,11 +996,11 @@ pub fn install_prototypes<'js>(
         .map_err(|e| format!("prototypes canvasElement: {e}"))?;
     install_image_constructor(ctx, bindings).map_err(|e| format!("install Image: {e}"))?;
 
-    // --- HTMLMediaElement.prototype (proto: Element.prototype) ---
+    // --- HTMLMediaElement.prototype (proto: HTMLElement.prototype) ---
     // Only `<video>` / `<audio>` wrappers chain here (via the
     // video/audio prototypes below); the methods read the state
     // map, so a non-media element can never reach them.
-    let media_proto = Object::new_proto(ctx.clone(), Some(&element))
+    let media_proto = Object::new_proto(ctx.clone(), Some(&html_element))
         .map_err(|e| format!("HTMLMediaElement prototype: {e}"))?;
     media::install_media_methods(ctx, bindings, &media_proto)?;
     protos
@@ -987,9 +1021,9 @@ pub fn install_prototypes<'js>(
         .set("audioElement", audio)
         .map_err(|e| format!("prototypes audioElement: {e}"))?;
 
-    // --- HTMLSlotElement.prototype (proto: Element.prototype) ---
+    // --- HTMLSlotElement.prototype (proto: HTMLElement.prototype) ---
     // Record 160: only `<slot>` wrappers chain here.
-    let slot = Object::new_proto(ctx.clone(), Some(&element))
+    let slot = Object::new_proto(ctx.clone(), Some(&html_element))
         .map_err(|e| format!("HTMLSlotElement prototype: {e}"))?;
     install_slot_methods(ctx, bindings, &slot)?;
     protos
@@ -997,7 +1031,7 @@ pub fn install_prototypes<'js>(
         .map_err(|e| format!("prototypes slotElement: {e}"))?;
 
     // --- Per-tag element prototypes (record 177) ---
-    // Plain child objects of Element.prototype, one per
+    // Plain child objects of HTMLElement.prototype, one per
     // interface in TAG_ELEMENT_INTERFACES; wrappers chain
     // here via `element_proto_key`, constructors are
     // installed in `install_dom_constructors`.
@@ -1005,20 +1039,34 @@ pub fn install_prototypes<'js>(
         if protos.get::<_, Object>(*name).is_ok() {
             continue;
         }
-        let proto = Object::new_proto(ctx.clone(), Some(&element))
+        let proto = Object::new_proto(ctx.clone(), Some(&html_element))
             .map_err(|e| format!("{name} prototype: {e}"))?;
         protos
             .set(*name, proto)
             .map_err(|e| format!("prototypes {name}: {e}"))?;
     }
 
-    // --- Text.prototype (proto: Node.prototype) ---
-    let text =
-        Object::new_proto(ctx.clone(), Some(&node)).map_err(|e| format!("Text prototype: {e}"))?;
-    install_text_methods(ctx, bindings, &text)?;
+    // --- CharacterData.prototype (proto: Node.prototype) ---
+    // Round R3: the intermediate Text/Comment inherit (the
+    // `data` accessor lives here).
+    let character_data = Object::new_proto(ctx.clone(), Some(&node))
+        .map_err(|e| format!("CharacterData prototype: {e}"))?;
+    install_text_methods(ctx, bindings, &character_data)?;
+    protos
+        .set("characterData", character_data.clone())
+        .map_err(|e| format!("prototypes characterData: {e}"))?;
+
+    // --- Text.prototype / Comment.prototype ---
+    let text = Object::new_proto(ctx.clone(), Some(&character_data))
+        .map_err(|e| format!("Text prototype: {e}"))?;
     protos
         .set("text", text)
         .map_err(|e| format!("prototypes text: {e}"))?;
+    let comment = Object::new_proto(ctx.clone(), Some(&character_data))
+        .map_err(|e| format!("Comment prototype: {e}"))?;
+    protos
+        .set("comment", comment)
+        .map_err(|e| format!("prototypes comment: {e}"))?;
 
     // --- Attr.prototype (proto: Node.prototype) (record 129) ---
     // `document.createAttribute` returns a plain object chained
@@ -1041,8 +1089,18 @@ pub fn install_prototypes<'js>(
             .map_err(|e| format!("install document.on{name}: {e}"))?;
     }
     protos
-        .set("document", document)
+        .set("document", document.clone())
         .map_err(|e| format!("prototypes document: {e}"))?;
+
+    // --- HTMLDocument.prototype (proto: Document.prototype) ---
+    // Round R3: the host document wrapper chains here, so
+    // `document instanceof HTMLDocument` holds; xml_family.js
+    // adopts this constructor instead of minting its own.
+    let html_document = Object::new_proto(ctx.clone(), Some(&document))
+        .map_err(|e| format!("HTMLDocument prototype: {e}"))?;
+    protos
+        .set("htmlDocument", html_document)
+        .map_err(|e| format!("prototypes htmlDocument: {e}"))?;
 
     // --- DocumentFragment.prototype (proto: Node.prototype) ---
     // WHATWG fix round 3: a <template>'s `content` fragment.
@@ -1117,15 +1175,12 @@ pub fn install_prototypes<'js>(
 /// instantiation throws, as in a browser without a
 /// custom-elements definition).
 ///
-/// Deviations, documented: `HTMLElement.prototype` IS the
-/// element prototype object (there is no separate
-/// HTMLElement prototype), so an SVG element is also an
-/// `instanceof HTMLElement`, and `HTMLElement.prototype
-/// instanceof Element` is false. `NodeList` has no prototype
-/// object of its own — `querySelectorAll` returns a plain
-/// Array — so it is a bare class: the name resolves and
-/// `instanceof NodeList` evaluates (false for Pluto's Array
-/// results) instead of throwing `ReferenceError`.
+/// Round R3: `HTMLElement.prototype` is a distinct object
+/// inheriting Element (SVG elements are not HTMLElements),
+/// CharacterData/HTMLDocument intermediates exist, and the
+/// shared `dom_core_family.js` replaces the bare `NodeList`
+/// class below with the real illegal constructor + live
+/// collections in both engines.
 pub fn install_dom_constructors<'js>(
     ctx: &Ctx<'js>,
     bindings: &Rc<RefCell<BindingState>>,
@@ -1145,9 +1200,11 @@ pub fn install_dom_constructors<'js>(
     for (proto_name, global_name) in [
         ("node", "Node"),
         ("element", "Element"),
-        ("element", "HTMLElement"),
+        ("htmlElement", "HTMLElement"),
+        ("characterData", "CharacterData"),
         ("attr", "Attr"),
         ("document", "Document"),
+        ("htmlDocument", "HTMLDocument"),
         ("fragment", "DocumentFragment"),
         ("shadowRoot", "ShadowRoot"),
         ("slotElement", "HTMLSlotElement"),
@@ -1230,9 +1287,10 @@ pub fn install_dom_constructors<'js>(
         .map(|f| f.with_constructor(true))
         .map_err(|e| format!("{global_name} constructor: {e}"))?;
         let protos = registry_map(ctx, "prototypes").map_err(|e| format!("prototypes map: {e}"))?;
+        let proto_name = if is_comment { "comment" } else { "text" };
         let proto: Object = protos
-            .get("text")
-            .map_err(|e| format!("prototype text: {e}"))?;
+            .get(proto_name)
+            .map_err(|e| format!("prototype {proto_name}: {e}"))?;
         ctor.set("prototype", proto)
             .map_err(|e| format!("{global_name}.prototype: {e}"))?;
         globals
@@ -1292,7 +1350,7 @@ where
 {
     let _ = ctx;
     proto
-        .prop(name, Accessor::new(get, set))
+        .prop(name, Accessor::new(get, set).enumerable().configurable())
         .map_err(|e| format!("install accessor {name}: {e}"))
 }
 
@@ -1308,7 +1366,7 @@ where
 {
     let _ = ctx;
     proto
-        .prop(name, Accessor::from(get))
+        .prop(name, Accessor::from(get).enumerable().configurable())
         .map_err(|e| format!("install getter {name}: {e}"))
 }
 
@@ -1767,6 +1825,56 @@ fn install_node_methods<'js>(
             })
         },
     )?;
+
+    // nodeValue (RT6 React proof): character-data nodes
+    // (Text/CDATA/PI/Comment) read/write their data; every
+    // other node reads null and ignores writes. It was
+    // missing entirely, so React's commitTextUpdate
+    // (`textInstance.nodeValue = next`) set a plain expando
+    // and re-rendered text never reached the DOM. Mirrors
+    // the tok-js prelude accessor.
+    let b = Rc::clone(bindings);
+    let get_node_value =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            let host = host.borrow();
+            Ok(match host.node_type(key) {
+                Some(3 | 4 | 7 | 8) => match host.character_data(key) {
+                    Some(t) => js(&ctx, t),
+                    None => js_null(&ctx),
+                },
+                _ => js_null(&ctx),
+            })
+        };
+    let b = Rc::clone(bindings);
+    let set_node_value = move |ctx: Ctx<'js>,
+                               This(this): This<Object<'js>>,
+                               value: Value<'js>|
+          -> rquickjs::Result<()> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(());
+        };
+        let host = match host_of(&b) {
+            Ok(h) => h,
+            Err(_) => return Ok(()),
+        };
+        if matches!(host.borrow().node_type(key), Some(3 | 4 | 7 | 8)) {
+            let data = if value.is_null() {
+                String::new()
+            } else {
+                to_dom_string(&ctx, &value)?
+            };
+            host.borrow_mut().set_character_data(key, &data);
+        }
+        Ok(())
+    };
+    def_accessor(ctx, node, "nodeValue", get_node_value, set_node_value)?;
 
     // namespaceURI (Stage 15, M7 Phase 1, Rec 1): the element's
     // namespace URI. The host stores "" for the HTML namespace
@@ -2942,7 +3050,7 @@ fn animation_object<'js>(
                 .unwrap_or_else(|| "idle".to_string());
             Ok(js(&ctx, state))
         };
-    obj.prop("playState", Accessor::from(get_state))?;
+    obj.prop("playState", Accessor::from(get_state).enumerable().configurable())?;
 
     // currentTime (ms since start, less paused time; null for CSS).
     // Settable (record 126): `animation.currentTime = t` seeks the
@@ -3036,7 +3144,7 @@ fn animation_object<'js>(
     };
     obj.prop(
         "currentTime",
-        rquickjs::object::Accessor::new(get_time, set_time),
+        rquickjs::object::Accessor::new(get_time, set_time).enumerable().configurable(),
     )?;
 
     // pause / play / cancel / finish — each forwards to the host
@@ -8702,6 +8810,52 @@ pub fn install_crypto<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     )
     .map_err(|e| format!("install crypto: {e}"))?;
     crate::bindings::subtle::install_subtle(ctx)?;
+    ctx.eval::<(), _>(
+        "(function () { \
+           var c = globalThis.crypto; \
+           if (globalThis.Crypto && Object.getPrototypeOf(c) === globalThis.Crypto.prototype) return; \
+           var proto = {}; \
+           Object.defineProperty(proto, Symbol.toStringTag, { value: 'Crypto', configurable: true }); \
+           ['getRandomValues', 'randomUUID'].forEach(function (name) { \
+             var orig = c[name]; \
+             Object.defineProperty(proto, name, { \
+               value: function () { \
+                 if (this !== c) throw new TypeError('called on a non-Crypto object'); \
+                 return orig.apply(c, arguments); \
+               }, writable: true, enumerable: true, configurable: true }); \
+             delete c[name]; \
+           }); \
+           var subtle = c.subtle; \
+           Object.defineProperty(proto, 'subtle', { \
+             get: function () { \
+               if (this !== c) throw new TypeError('called on a non-Crypto object'); \
+               return subtle; \
+             }, enumerable: true, configurable: true }); \
+           delete c.subtle; \
+           Object.setPrototypeOf(c, proto); \
+           function Crypto() { throw new TypeError('Illegal constructor'); } \
+           Crypto.prototype = proto; \
+           Object.defineProperty(proto, 'constructor', { value: Crypto, writable: true, configurable: true }); \
+           globalThis.Crypto = Crypto; \
+           if (subtle) { \
+             var sproto = Object.getPrototypeOf(subtle); \
+             if (!sproto || sproto === Object.prototype) { \
+               sproto = {}; \
+               Object.getOwnPropertyNames(subtle).forEach(function (name) { \
+                 Object.defineProperty(sproto, name, Object.getOwnPropertyDescriptor(subtle, name)); \
+                 delete subtle[name]; \
+               }); \
+               Object.setPrototypeOf(subtle, sproto); \
+             } \
+             Object.defineProperty(sproto, Symbol.toStringTag, { value: 'SubtleCrypto', configurable: true }); \
+             function SubtleCrypto() { throw new TypeError('Illegal constructor'); } \
+             SubtleCrypto.prototype = sproto; \
+             Object.defineProperty(sproto, 'constructor', { value: SubtleCrypto, writable: true, configurable: true }); \
+             globalThis.SubtleCrypto = SubtleCrypto; \
+           } \
+         })();",
+    )
+    .map_err(|e| format!("install Crypto globals: {e}"))?;
     Ok(())
 }
 
@@ -8785,7 +8939,13 @@ pub fn install_window<'js>(
     globals
         .prop(
             "onerror",
-            Property::from(rquickjs::Null).writable().enumerable(),
+            // RT2: configurable so wintertc_family.js can
+            // replace it with the handler-registry accessor
+            // (tok-js prelude shape).
+            Property::from(rquickjs::Null)
+                .writable()
+                .enumerable()
+                .configurable(),
         )
         .map_err(|e| format!("install onerror: {e}"))?;
 
@@ -9011,7 +9171,7 @@ pub fn install_window<'js>(
     globals
         .prop(
             "name",
-            Accessor::new(get_name, set_name)
+            Accessor::new(get_name, set_name).enumerable().configurable()
                 .enumerable()
                 .configurable(),
         )
@@ -9249,7 +9409,7 @@ fn install_location<'js>(
         Ok(())
     };
     location
-        .prop("href", Accessor::new(get_href, set_href))
+        .prop("href", Accessor::new(get_href, set_href).enumerable().configurable())
         .map_err(|e| format!("location.href: {e}"))?;
 
     // Read-only parts.
@@ -9293,7 +9453,7 @@ fn install_location<'js>(
             };
         if !matches!(part, 4..=6) {
             location
-                .prop(prop, Accessor::from(get))
+                .prop(prop, Accessor::from(get).enumerable().configurable())
                 .map_err(|e| format!("location.{prop}: {e}"))?;
             continue;
         }
@@ -9347,7 +9507,7 @@ fn install_location<'js>(
             Ok(())
         };
         location
-            .prop(prop, Accessor::new(get, set))
+            .prop(prop, Accessor::new(get, set).enumerable().configurable())
             .map_err(|e| format!("location.{prop}: {e}"))?;
     }
 
@@ -10012,7 +10172,7 @@ pub fn install_url<'js>(
         Ok(())
     };
     url_proto
-        .prop("href", Accessor::new(get_href, set_href))
+        .prop("href", Accessor::new(get_href, set_href).enumerable().configurable())
         .map_err(|e| format!("URL.href: {e}"))?;
 
     // Read-only parts + their setters (invalid values ignored).
@@ -10038,7 +10198,7 @@ pub fn install_url<'js>(
                 Ok(js(&ctx, url_part(&b, id, part)))
             };
             url_proto
-                .prop(prop, Accessor::from(get))
+                .prop(prop, Accessor::from(get).enumerable().configurable())
                 .map_err(|e| format!("URL.{prop}: {e}"))?;
             continue;
         }
@@ -10088,7 +10248,7 @@ pub fn install_url<'js>(
             Ok(())
         };
         url_proto
-            .prop(prop, Accessor::new(get, set))
+            .prop(prop, Accessor::new(get, set).enumerable().configurable())
             .map_err(|e| format!("URL.{prop}: {e}"))?;
     }
 
@@ -10109,7 +10269,7 @@ pub fn install_url<'js>(
             Ok(Value::from(obj))
         };
     url_proto
-        .prop("searchParams", Accessor::from(get_params))
+        .prop("searchParams", Accessor::from(get_params).enumerable().configurable())
         .map_err(|e| format!("URL.searchParams: {e}"))?;
 
     // toString().
@@ -10413,7 +10573,7 @@ fn install_search_params_prototype<'js>(
               name: Coerced<String>|
               -> rquickjs::Result<Value<'js>> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Ok(js_null(&ctx));
+                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
             };
             Ok(
                 match params_of(&b, id)
@@ -10440,7 +10600,7 @@ fn install_search_params_prototype<'js>(
               name: Coerced<String>|
               -> rquickjs::Result<Value<'js>> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Ok(Value::from(Array::new(ctx.clone())?));
+                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
             };
             let arr = Array::new(ctx.clone())?;
             let mut i = 0;
@@ -10458,18 +10618,25 @@ fn install_search_params_prototype<'js>(
         .set("getAll", get_all)
         .map_err(|e| format!("URLSearchParams.getAll: {e}"))?;
 
-    // has(name).
+    // has(name, value?).
     let b = Rc::clone(bindings);
     let has = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>,
               This(this): This<Object<'js>>,
-              name: Coerced<String>|
+              name: Coerced<String>,
+              value: Opt<Value<'js>>|
               -> rquickjs::Result<bool> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Ok(false);
+                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
             };
-            Ok(params_of(&b, id).iter().any(|(n, _)| *n == name.as_str()))
+            let want = match value.0 {
+                Some(v) if !v.is_undefined() => Some(to_dom_string(&ctx, &v)?),
+                _ => None,
+            };
+            Ok(params_of(&b, id)
+                .iter()
+                .any(|(n, v)| *n == name.as_str() && want.as_ref().is_none_or(|w| v == w)))
         },
     )
     .map_err(|e| format!("URLSearchParams.has: {e}"))?;
@@ -10487,11 +10654,23 @@ fn install_search_params_prototype<'js>(
               value: Coerced<String>|
               -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Ok(());
+                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
             };
             let mut params = params_of(&b, id);
-            params.retain(|(n, _)| *n != name.as_str());
-            params.push((name.to_string(), value.to_string()));
+            match params.iter().position(|(n, _)| *n == name.as_str()) {
+                Some(first) => {
+                    params[first].1 = value.to_string();
+                    let mut i = first + 1;
+                    while i < params.len() {
+                        if params[i].0 == name.as_str() {
+                            params.remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                None => params.push((name.to_string(), value.to_string())),
+            }
             set_params(&b, id, &params);
             Ok(())
         },
@@ -10511,7 +10690,7 @@ fn install_search_params_prototype<'js>(
               value: Coerced<String>|
               -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Ok(());
+                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
             };
             let mut params = params_of(&b, id);
             params.push((name.to_string(), value.to_string()));
@@ -10524,19 +10703,26 @@ fn install_search_params_prototype<'js>(
         .set("append", append)
         .map_err(|e| format!("URLSearchParams.append: {e}"))?;
 
-    // delete(name).
+    // delete(name, value?).
     let b = Rc::clone(bindings);
     let delete = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>,
               This(this): This<Object<'js>>,
-              name: Coerced<String>|
+              name: Coerced<String>,
+              value: Opt<Value<'js>>|
               -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Ok(());
+                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
+            };
+            let want = match value.0 {
+                Some(v) if !v.is_undefined() => Some(to_dom_string(&ctx, &v)?),
+                _ => None,
             };
             let mut params = params_of(&b, id);
-            params.retain(|(n, _)| *n != name.as_str());
+            params.retain(|(n, v)| {
+                *n != name.as_str() || want.as_ref().is_some_and(|w| v != w)
+            });
             set_params(&b, id, &params);
             Ok(())
         },
@@ -10552,7 +10738,7 @@ fn install_search_params_prototype<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Ok(js(&ctx, ""));
+                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
             };
             let text = b
                 .borrow()
@@ -10618,7 +10804,7 @@ fn install_search_params_prototype<'js>(
               this_arg: Opt<Value<'js>>|
               -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Ok(());
+                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
             };
             let this_value = this_arg.0.unwrap_or_else(|| Value::from(this.clone()));
             for (n, v) in params_of(&b, id) {

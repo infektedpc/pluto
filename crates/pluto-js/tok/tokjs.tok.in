@@ -138,6 +138,41 @@ fn tokjsInstallDom() -> bool !io {
   if jsLastErrorKind() != 0 { ret false }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE8_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 13: SOAP family (xml_family.js, verbatim in
+  // QuickJS via api178.rs): DOMParser/XMLSerializer/
+  // XMLDocument/XPath over the host DOM surface.
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE13_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 14: DOM core + events shape (dom_core_family.js,
+  // verbatim in QuickJS via api178.rs).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE14_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 15: CSSOM/storage/observers/performance family
+  // (css_obs_family.js, verbatim in QuickJS via api178.rs).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE15_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 16: Worker/canvas/console family
+  // (worker_canvas_family.js, verbatim in QuickJS via
+  // api178.rs; the worker overlay re-invokes its worker
+  // section via __plutoWorkerCanvasApply).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE16_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 17: WinterTC tail family (wintertc_family.js,
+  // verbatim in QuickJS via api178.rs; the worker overlay
+  // re-invokes __plutoWintertcApply).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE17_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 18: WebAssembly family (wasm_family.js, verbatim
+  // in QuickJS via api178.rs; byte-identical to
+  // tok-js/runtime/wasm_family.js in the CLI prelude).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE18_JS@")
   ret jsLastErrorKind() == 0
 }
 

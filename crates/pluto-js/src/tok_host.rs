@@ -5878,6 +5878,11 @@ fn dispatch(host: &mut (dyn DomHost + Send), op: i64, a: i64, b: &str, c: &str) 
         // 1096 insert_adjacent_html(a,b=position,c=html) 1/0
         // (real-site corpus: example.com s.js; QuickJS parity).
         1096 => HostOut::Num(i64::from(host.insert_adjacent_html(need_key!(), b, c))),
+        // 1102 create_element_ns(b=namespace,c=tag) -> handle
+        // (renumbered from 1097 at merge: origin/main took
+        // 1097/1098 insert_nodes/replace_all_children, 1099
+        // MSE, 1100 BroadcastChannel, 1101 svg_geometry)
+        1102 => HostOut::Num(encode_key(host.create_element_ns(b, c))),
         // 1097 insert_nodes(a=parent,b=before handle|"",c=handles)
         // status; 1098 replace_all_children(a=parent,c=handles)
         // status (observer record: coalesced ParentNode ops).
