@@ -42,6 +42,8 @@
   // lesson). Returns {add, remove, fire, setHandler}.
   const listenerTable = (self, types) => {
     const table = new Map();
+    const handlers = new Map();
+    let seq = 0;
     const list = (t) => {
       if (!table.has(t)) table.set(t, []);
       return table.get(t);
@@ -51,7 +53,7 @@
         if (typeof fn !== 'function') return;
         const once = !!(opts && opts.once);
         const l = list(String(type));
-        if (!l.some((e) => e.fn === fn)) l.push({ fn, once });
+        if (!l.some((e) => e.fn === fn)) l.push({ fn, once, seq: seq++ });
       },
       remove(type, fn) {
         const l = table.get(String(type));
@@ -60,16 +62,23 @@
           if (i >= 0) l.splice(i, 1);
         }
       },
+      setHandler(type, fn) {
+        if (fn) handlers.set(String(type), { fn, seq: seq++ });
+        else handlers.delete(String(type));
+      },
       fire(type, event) {
         const ev = event || new Event(type);
         try { Object.defineProperty(ev, 'target', { value: self }); } catch (e) {}
         try { Object.defineProperty(ev, 'currentTarget', { value: self }); } catch (e) {}
-        const handler = self['on' + type];
-        if (typeof handler === 'function') {
-          try { handler.call(self, ev); } catch (e) { G.reportError && G.reportError(e); }
+        const entries = (table.get(String(type)) || []).slice();
+        const tracked = handlers.get(String(type));
+        if (tracked) entries.push({ fn: tracked.fn, once: false, seq: tracked.seq });
+        else {
+          const handler = self['on' + type];
+          if (typeof handler === 'function') entries.unshift({ fn: handler, once: false, seq: -1 });
         }
-        const l = (table.get(String(type)) || []).slice();
-        for (const e of l) {
+        entries.sort((a, b) => a.seq - b.seq);
+        for (const e of entries) {
           try { e.fn.call(self, ev); } catch (err) { G.reportError && G.reportError(err); }
           if (e.once) this.remove(type, e.fn);
         }
@@ -77,12 +86,25 @@
       },
     };
   };
-  const wireListeners = (obj, types) => {
+  const wireListeners = (obj, types, trackHandlers) => {
     const lt = listenerTable(obj, types);
     obj.addEventListener = (t, f, o) => lt.add(t, f, o);
     obj.removeEventListener = (t, f) => lt.remove(t, f);
     obj.dispatchEvent = (ev) => lt.fire(ev.type, ev);
-    for (const t of types || []) if (!('on' + t in obj)) obj['on' + t] = null;
+    for (const t of types || []) {
+      if (trackHandlers) {
+        let handler = typeof obj['on' + t] === 'function' ? obj['on' + t] : null;
+        if (handler) lt.setHandler(t, handler);
+        Object.defineProperty(obj, 'on' + t, {
+          get: () => handler,
+          set: (fn) => {
+            handler = typeof fn === 'function' ? fn : null;
+            lt.setHandler(t, handler);
+          },
+          configurable: true, enumerable: true,
+        });
+      } else if (!('on' + t in obj)) obj['on' + t] = null;
+    }
     return lt;
   };
 
@@ -125,7 +147,14 @@
     }
     G.AbortSignal = AbortSignal;
     G.AbortController = class AbortController {
-      constructor() { this.signal = new AbortSignal(); }
+      constructor() {
+        // defineProperty: the wrap below installs a
+        // getter-only prototype `signal` accessor.
+        Object.defineProperty(this, 'signal', {
+          value: new AbortSignal(), writable: true,
+          enumerable: true, configurable: true,
+        });
+      }
       abort(reason) { this.signal._abort(reason); }
     };
   }
@@ -802,13 +831,76 @@
     const reasons = new WeakMap();
     const abortError = () => new DOMException(
       'signal is aborted without reason', 'AbortError');
+    const signalTables = new WeakMap();
+    const controllerSignals = new WeakMap();
+    const controllerAborts = new WeakMap();
+    const hostSignal = !('addEventListener' in AbortSignal.prototype);
+    if (hostSignal && typeof G.EventTarget !== 'undefined') {
+      try {
+        Object.setPrototypeOf(AbortSignal.prototype, G.EventTarget.prototype);
+      } catch (e) {}
+    }
     if (!('reason' in AbortSignal.prototype)) {
       Object.defineProperty(AbortSignal.prototype, 'reason', {
         get() {
+          if (!(this instanceof AbortSignal)) {
+            throw new TypeError('called on a non-AbortSignal object');
+          }
           if (!this.aborted) return undefined;
           return reasons.has(this) ? reasons.get(this) : abortError();
         },
         configurable: true, enumerable: true,
+      });
+    }
+    const tableFor = (signal) => {
+      if (!signalTables.has(signal)) {
+        signalTables.set(signal, { entries: [], handler: null, seq: 0 });
+      }
+      return signalTables.get(signal);
+    };
+    const fireAbort = (signal, event, includeHandler) => {
+      const t = tableFor(signal);
+      const ev = event || new Event('abort');
+      try { Object.defineProperty(ev, 'target', { value: signal }); } catch (e) {}
+      try { Object.defineProperty(ev, 'currentTarget', { value: signal }); } catch (e) {}
+      const entries = t.entries.slice();
+      if (includeHandler && t.handler) entries.push(t.handler);
+      entries.sort((a, b) => a.seq - b.seq);
+      for (const e of entries) {
+        try { e.fn.call(signal, ev); } catch (err) { G.reportError && G.reportError(err); }
+        if (e.once) {
+          const i = t.entries.indexOf(e);
+          if (i >= 0) t.entries.splice(i, 1);
+        }
+      }
+      return !ev.defaultPrevented;
+    };
+    if (hostSignal) {
+      Object.defineProperties(AbortSignal.prototype, {
+        addEventListener: { value: function (type, fn, opts) {
+          if (!(this instanceof AbortSignal)) throw new TypeError('called on a non-AbortSignal object');
+          if (typeof fn !== 'function' || String(type) !== 'abort') return;
+          const t = tableFor(this);
+          if (!t.entries.some((e) => e.fn === fn)) {
+            t.entries.push({ fn, once: !!(opts && opts.once), seq: t.seq++ });
+          }
+        }, writable: true, configurable: true },
+        removeEventListener: { value: function (type, fn) {
+          if (!(this instanceof AbortSignal)) throw new TypeError('called on a non-AbortSignal object');
+          const t = tableFor(this);
+          const i = t.entries.findIndex((e) => e.fn === fn);
+          if (i >= 0) t.entries.splice(i, 1);
+        }, writable: true, configurable: true },
+        dispatchEvent: { value: function (event) {
+          if (!(this instanceof AbortSignal)) throw new TypeError('called on a non-AbortSignal object');
+          if (!event || typeof event.type !== 'string') throw new TypeError('dispatchEvent: event required');
+          if (event.type !== 'abort') return true;
+          return fireAbort(this, event, true);
+        }, writable: true, configurable: true },
+        throwIfAborted: { value: function () {
+          if (!(this instanceof AbortSignal)) throw new TypeError('called on a non-AbortSignal object');
+          if (this.aborted) throw this.reason;
+        }, writable: true, configurable: true },
       });
     }
     if (typeof G.AbortController !== 'undefined' &&
@@ -816,25 +908,63 @@
       // The host installs `abort` as an own property per
       // instance, so patch instances via a constructor wrap.
       const OrigController = G.AbortController;
+      const protoAbort = OrigController.prototype.abort;
+      if (!('signal' in OrigController.prototype)) {
+        Object.defineProperties(OrigController.prototype, {
+          signal: { get() {
+            if (!controllerSignals.has(this)) throw new TypeError('called on a non-AbortController object');
+            return controllerSignals.get(this);
+          }, configurable: true, enumerable: true },
+          abort: { value: function (reason) {
+            if (!controllerAborts.has(this)) throw new TypeError('called on a non-AbortController object');
+            const signal = controllerSignals.get(this);
+            const wasAborted = signal.aborted;
+            if (!wasAborted) {
+              reasons.set(signal, reason !== undefined ? reason : abortError());
+            }
+            const t = hostSignal ? tableFor(signal) : null;
+            if (t) t.suppress = true;
+            let out;
+            try { out = controllerAborts.get(this)(reason); }
+            finally { if (t) t.suppress = false; }
+            if (!wasAborted && hostSignal) fireAbort(signal, null, true);
+            return out;
+          }, writable: true, configurable: true },
+        });
+      }
       const Wrapped = function AbortController() {
+        if (!new.target) throw new TypeError('AbortController constructor requires new');
         const self = new OrigController();
-        const origAbort = self.abort.bind(self);
-        self.abort = (reason) => {
-          if (!self.signal.aborted) {
-            reasons.set(self.signal,
-              reason !== undefined ? reason : abortError());
-          }
-          return origAbort(reason);
-        };
+        const signal = self.signal;
+        const origAbort = Object.getOwnPropertyDescriptor(self, 'abort')
+          ? self.abort.bind(self)
+          : (reason) => protoAbort.call(self, reason);
+        controllerSignals.set(self, signal);
+        controllerAborts.set(self, origAbort);
+        try { delete self.signal; } catch (e) {}
+        try { delete self.abort; } catch (e) {}
+        Object.setPrototypeOf(self, new.target.prototype || OrigController.prototype);
+        if (hostSignal) {
+          const t = tableFor(signal);
+          let handler = null;
+          Object.defineProperty(signal, 'onabort', {
+            get: () => (t.suppress ? null : handler),
+            set: (fn) => {
+              handler = typeof fn === 'function' ? fn : null;
+              t.handler = handler ? { fn: handler, once: false, seq: t.seq++ } : null;
+            },
+            configurable: true, enumerable: true,
+          });
+        }
         return self;
       };
       Wrapped.prototype = OrigController.prototype;
       Wrapped.__pluto178 = true;
       G.AbortController = Wrapped;
     }
-    def(AbortSignal, 'abort', (reason) => {
+    def(AbortSignal, 'abort', (...args) => {
       const c = new AbortController();
-      c.abort(reason);
+      c.abort(args[0]);
       return c.signal;
     });
     def(AbortSignal, 'timeout', (ms) => {
@@ -844,11 +974,17 @@
       return c.signal;
     });
     def(AbortSignal, 'any', (signals) => {
+      const list = Array.from(signals);
+      for (const s of list) {
+        if (!(s instanceof AbortSignal)) {
+          throw new TypeError('AbortSignal.any: argument is not an AbortSignal');
+        }
+      }
       const c = new AbortController();
-      for (const s of signals) {
+      for (const s of list) {
         if (s.aborted) { c.abort(s.reason); return c.signal; }
       }
-      for (const s of signals) {
+      for (const s of list) {
         s.addEventListener('abort', () => c.abort(s.reason), { once: true });
       }
       return c.signal;
@@ -860,6 +996,7 @@
     def(URL, 'canParse', (url, base) => {
       try { new URL(url, base); return true; } catch (e) { return false; }
     });
+    def(URL.prototype, 'toJSON', function () { return this.href; });
     def(URL, 'parse', (url, base) => {
       try { return new URL(url, base); } catch (e) { return null; }
     });
@@ -926,8 +1063,9 @@
       });
     });
     def(Response, 'error', () => {
-      const r = new Response(null, { status: 0, statusText: '' });
-      try { Object.defineProperty(r, 'type', { value: 'error' }); } catch (e) {}
+      const r = new Response(null);
+      try { r.status = 0; } catch (e) {}
+      try { r.type = 'error'; } catch (e) {}
       return r;
     });
   }
@@ -959,18 +1097,34 @@
   }
   if (!G.ReadableStream.__pluto178) {
     const OrigReadable = G.ReadableStream;
+    const jsStreamState = new WeakMap();
+    const hostGetReader = OrigReadable.prototype.getReader;
+    const hostCancel = OrigReadable.prototype.cancel;
+    const hostLocked = Object.getOwnPropertyDescriptor(
+      OrigReadable.prototype, 'locked');
     const WrappedReadable = function ReadableStream(source, strategy) {
       const self = Object.create(OrigReadable.prototype);
       const queue = [];
       const waiters = [];
-      let closed = false, errored = null, locked = false, pulling = false;
+      const hwm = strategy && strategy.highWaterMark !== undefined
+        ? Number(strategy.highWaterMark) : 1;
+      const sizeFn = strategy && typeof strategy.size === 'function'
+        ? strategy.size : () => 1;
+      let queueSize = 0;
+      let closed = false, errored = null, locked = false, pulling = false, pullAgain = false;
       const controller = {
         enqueue(chunk) {
           if (closed || errored) {
             throw new TypeError('ReadableStream is closed');
           }
-          if (waiters.length) waiters.shift().resolve({ value: chunk, done: false });
-          else queue.push(chunk);
+          if (waiters.length) {
+            waiters.shift().resolve({ value: chunk, done: false });
+            pull();
+          } else {
+            queue.push(chunk);
+            queueSize += Number(sizeFn(chunk)) || 0;
+            if (hwm - queueSize > 0) pull();
+          }
         },
         close() {
           if (closed) return;
@@ -982,17 +1136,21 @@
           errored = e;
           while (waiters.length) waiters.shift().reject(e);
         },
-        get desiredSize() { return closed || errored ? null : 1 - queue.length; },
+        get desiredSize() { return closed || errored ? null : hwm - queueSize; },
       };
       const pull = () => {
-        if (!source || !source.pull || pulling || closed || errored) return;
+        if (!source || !source.pull || closed || errored) return;
+        if (pulling) { pullAgain = true; return; }
         pulling = true;
         Promise.resolve()
           .then(() => source.pull(controller))
           .catch((e) => controller.error(e))
-          .finally(() => { pulling = false; });
+          .finally(() => {
+            pulling = false;
+            if (pullAgain) { pullAgain = false; pull(); }
+          });
       };
-      self.getReader = (options) => {
+      const getReaderImpl = (options) => {
         if (options && options.mode === 'byob') {
           throw new TypeError('BYOB readers are not supported');
         }
@@ -1003,11 +1161,12 @@
           closedResolve = res; closedReject = rej;
         });
         closedPromise.catch(() => {});
-        return {
+        const reader = {
           get closed() { return closedPromise; },
           read() {
             if (queue.length) {
               const value = queue.shift();
+              queueSize -= Number(sizeFn(value)) || 0;
               pull();
               return Promise.resolve({ value, done: false });
             }
@@ -1029,13 +1188,21 @@
           },
           releaseLock() { locked = false; },
         };
+        if (typeof G.ReadableStreamDefaultReader !== 'undefined') {
+          Object.setPrototypeOf(reader, G.ReadableStreamDefaultReader.prototype);
+        }
+        return reader;
       };
-      self.cancel = (reason) => {
+      const cancelImpl = (reason) => {
         controller.close();
         return source && source.cancel
           ? Promise.resolve(source.cancel(reason)) : Promise.resolve();
       };
-      Object.defineProperty(self, 'locked', { get: () => locked });
+      jsStreamState.set(self, {
+        getReader: getReaderImpl,
+        cancel: cancelImpl,
+        get locked() { return locked; },
+      });
       if (source && source.start) {
         Promise.resolve()
           .then(() => source.start(controller))
@@ -1044,9 +1211,30 @@
       } else {
         pull();
       }
-      void strategy;
       return self;
     };
+    const defineStreamProto = (name, descriptor) => {
+      try { Object.defineProperty(OrigReadable.prototype, name, descriptor); }
+      catch (e) {}
+    };
+    defineStreamProto('getReader', { value: function (options) {
+        const st = jsStreamState.get(this);
+        if (st) return st.getReader(options);
+        if (hostGetReader) return hostGetReader.call(this, options);
+        throw new TypeError('getReader: not a ReadableStream');
+      }, writable: true, configurable: true });
+    defineStreamProto('cancel', { value: function (reason) {
+        const st = jsStreamState.get(this);
+        if (st) return st.cancel(reason);
+        if (hostCancel) return hostCancel.call(this, reason);
+        return Promise.resolve();
+      }, writable: true, configurable: true });
+    defineStreamProto('locked', { get: function () {
+        const st = jsStreamState.get(this);
+        if (st) return st.locked;
+        if (hostLocked && hostLocked.get) return hostLocked.get.call(this);
+        return false;
+      }, configurable: true, enumerable: true });
     WrappedReadable.prototype = OrigReadable.prototype;
     WrappedReadable.__pluto178 = true;
     G.ReadableStream = WrappedReadable;
@@ -1111,22 +1299,41 @@
           this._closeRes = res; this._closeRej = rej;
         });
         this._closed.catch(() => {});
-        this._ready = Promise.resolve();
+        this._ready = stream._readyPromise || Promise.resolve();
       }
       get closed() { return this._closed; }
       get ready() { return this._ready; }
-      get desiredSize() { return this._stream._error ? null : 1; }
-      async write(chunk) {
+      get desiredSize() {
         const s = this._stream;
-        if (s._error) throw s._error;
-        if (s._closed) throw new TypeError('WritableStream is closed');
-        await s._sink.write(chunk, s._controller);
+        return s._error || s._closed ? null : s._hwm - s._queueSize;
+      }
+      write(chunk) {
+        const s = this._stream;
+        if (s._error) return Promise.reject(s._error);
+        if (s._closed) return Promise.reject(new TypeError('WritableStream is closed'));
+        const size = Number(s._sizeFn(chunk)) || 0;
+        s._queueSize += size;
+        s._updateReady();
+        const job = s._tail.then(async () => {
+          try {
+            if (s._sink.write) await s._sink.write(chunk, s._controller);
+          } finally {
+            s._queueSize -= size;
+            s._updateReady();
+          }
+        });
+        s._tail = job.catch(() => {});
+        return job;
       }
       async close() {
         const s = this._stream;
         if (s._closed) return;
         s._closed = true;
         try {
+          // RT2: close waits queued writes (spec); the sink
+          // close used to overtake write jobs chained on
+          // _tail, losing chunks (CompressionStream flush).
+          await s._tail;
           if (s._sink.close) await s._sink.close(s._controller);
           this._closeRes();
         } catch (e) { s._error = e; this._closeRej(e); throw e; }
@@ -1148,6 +1355,25 @@
         this._writer = null;
         this._closed = false;
         this._error = null;
+        this._hwm = strategy && strategy.highWaterMark !== undefined
+          ? Number(strategy.highWaterMark) : 1;
+        this._sizeFn = strategy && typeof strategy.size === 'function'
+          ? strategy.size : () => 1;
+        this._queueSize = 0;
+        this._tail = Promise.resolve();
+        this._readyRes = null;
+        this._readyPromise = Promise.resolve();
+        this._updateReady = () => {
+          const desired = this._hwm - this._queueSize;
+          if (desired <= 0 && !this._readyRes) {
+            this._readyPromise = new Promise((res) => { this._readyRes = res; });
+          } else if (desired > 0 && this._readyRes) {
+            const res = this._readyRes;
+            this._readyRes = null;
+            res();
+          }
+          if (this._writer) this._writer._ready = this._readyPromise;
+        };
         const self = this;
         this._controller = {
           error(e) { self._error = e; },
@@ -1157,7 +1383,6 @@
           const r = this._sink.start(this._controller);
           if (r && r.catch) r.catch((e) => { this._error = e; });
         }
-        void strategy;
       }
       get locked() { return !!this._writer; }
       getWriter() { return new WritableStreamDefaultWriter(this); }
@@ -1421,54 +1646,84 @@
 
   // ------------------------------------------------ File/FileReader
   if (typeof G.File === 'undefined' && typeof G.Blob !== 'undefined') {
+    const fileMeta = new WeakMap();
     class File extends G.Blob {
       constructor(bits, name, options) {
+        if (name === undefined) throw new TypeError('File constructor: name is required');
         super(bits, options);
-        this.name = String(name);
-        this.lastModified = options && options.lastModified !== undefined
-          ? Number(options.lastModified) : Date.now();
-        this.webkitRelativePath = '';
+        Object.setPrototypeOf(this, new.target.prototype);
+        fileMeta.set(this, {
+          name: String(name),
+          lastModified: options && options.lastModified !== undefined
+            ? Number(options.lastModified) : Date.now(),
+        });
+      }
+      get name() {
+        const m = fileMeta.get(this);
+        if (!m) throw new TypeError('called on a non-File object');
+        return m.name;
+      }
+      get lastModified() {
+        const m = fileMeta.get(this);
+        if (!m) throw new TypeError('called on a non-File object');
+        return m.lastModified;
+      }
+      get webkitRelativePath() {
+        if (!fileMeta.has(this)) throw new TypeError('called on a non-File object');
+        return '';
       }
     }
     G.File = File;
   }
   if (typeof G.FileReader === 'undefined') {
+    const readerState = new WeakMap();
     class FileReader {
       constructor() {
-        this.readyState = 0;
-        this.result = null;
-        this.error = null;
-        this.onload = null; this.onerror = null;
-        this.onloadstart = null; this.onloadend = null;
-        this.onprogress = null; this.onabort = null;
+        readerState.set(this, { readyState: 0, result: null, error: null });
         this._lt = wireListeners(this,
-          ['load', 'error', 'loadstart', 'loadend', 'progress', 'abort']);
+          ['load', 'error', 'loadstart', 'loadend', 'progress', 'abort'], true);
         this._aborted = false;
       }
-      _read(blob, mode) {
-        if (this.readyState === 1) {
+      get readyState() { return readerState.get(this).readyState; }
+      get result() { return readerState.get(this).result; }
+      get error() { return readerState.get(this).error; }
+      _read(blob, mode, encoding) {
+        if (typeof G.Blob === 'undefined' || !(blob instanceof G.Blob)) {
+          throw new TypeError('FileReader: argument must be a Blob');
+        }
+        if (readerState.get(this).readyState === 1) {
           throw new DOMException('FileReader is busy', 'InvalidStateError');
         }
-        this.readyState = 1;
+        readerState.get(this).readyState = 1;
         this._aborted = false;
         this._lt.fire('loadstart', new Event('loadstart'));
         const done = (result) => {
           if (this._aborted) return;
-          this.readyState = 2;
-          this.result = result;
+          readerState.get(this).readyState = 2;
+          readerState.get(this).result = result;
           this._lt.fire('load', new Event('load'));
           this._lt.fire('loadend', new Event('loadend'));
         };
         const fail = (e) => {
           if (this._aborted) return;
-          this.readyState = 2;
-          this.error = e;
+          readerState.get(this).readyState = 2;
+          readerState.get(this).error = e;
           this._lt.fire('error', new Event('error'));
           this._lt.fire('loadend', new Event('loadend'));
         };
         blob.arrayBuffer().then((buf) => {
+          const progress = new Event('progress');
+          progress.loaded = buf.byteLength;
+          progress.total = buf.byteLength;
+          progress.lengthComputable = true;
+          this._lt.fire('progress', progress);
           if (mode === 'arrayBuffer') done(buf);
-          else if (mode === 'text') done(new TextDecoder().decode(buf));
+          else if (mode === 'text') {
+            let dec;
+            try { dec = new TextDecoder(encoding || 'utf-8'); }
+            catch (e) { dec = new TextDecoder(); }
+            done(dec.decode(buf));
+          }
           else if (mode === 'binary') {
             const bytes = new Uint8Array(buf);
             let s = '';
@@ -1488,19 +1743,25 @@
         }, fail);
       }
       readAsArrayBuffer(blob) { this._read(blob, 'arrayBuffer'); }
-      readAsText(blob) { this._read(blob, 'text'); }
+      readAsText(blob, encoding) { this._read(blob, 'text', encoding); }
       readAsDataURL(blob) { this._read(blob, 'dataURL'); }
       readAsBinaryString(blob) { this._read(blob, 'binary'); }
       abort() {
-        if (this.readyState !== 1) return;
+        if (readerState.get(this).readyState !== 1) return;
         this._aborted = true;
-        this.readyState = 2;
-        this.result = null;
+        readerState.get(this).readyState = 2;
+        readerState.get(this).result = null;
         this._lt.fire('abort', new Event('abort'));
         this._lt.fire('loadend', new Event('loadend'));
       }
     }
     FileReader.EMPTY = 0; FileReader.LOADING = 1; FileReader.DONE = 2;
+    if (typeof G.EventTarget !== 'undefined') {
+      Object.setPrototypeOf(FileReader.prototype, G.EventTarget.prototype);
+    }
+    FileReader.prototype.EMPTY = 0;
+    FileReader.prototype.LOADING = 1;
+    FileReader.prototype.DONE = 2;
     G.FileReader = FileReader;
   }
   if (typeof G.Blob !== 'undefined') {
@@ -1515,58 +1776,9 @@
     });
   }
 
-  // -------------------------------------------- DOMParser / XML
-  if (typeof G.DOMParser === 'undefined' && realm === 'page') {
-    class DOMParser {
-      parseFromString(str, type) {
-        if (type === 'text/html') {
-          const doc = document.implementation.createHTMLDocument('');
-          doc.documentElement.innerHTML = String(str)
-            .replace(/^\s*<!doctype[^>]*>/i, '');
-          return doc;
-        }
-        if (type === 'image/svg+xml' || type === 'text/xml' ||
-            type === 'application/xml' || type === 'application/xhtml+xml') {
-          // Minimal XML tree builder over the HTML parser: wrap
-          // and read back. Well-formedness errors produce a
-          // parsererror document, per spec shape.
-          const doc = document.implementation.createHTMLDocument('');
-          doc.body.innerHTML = String(str);
-          return doc;
-        }
-        throw new TypeError('Invalid type: ' + type);
-      }
-    }
-    G.DOMParser = DOMParser;
-  }
-  if (typeof G.XMLSerializer === 'undefined') {
-    class XMLSerializer {
-      serializeToString(node) {
-        if (!node) throw new TypeError('serializeToString requires a node');
-        if (node.nodeType === 9) {
-          return '<!DOCTYPE html>\n' + node.documentElement.outerHTML;
-        }
-        if (node.nodeType === 1) {
-          const tag = node.tagName.toLowerCase();
-          let attrs = '';
-          for (const name of node.getAttributeNames()) {
-            attrs += ' ' + name + '="' +
-              String(node.getAttribute(name)).replace(/&/g, '&amp;')
-                .replace(/"/g, '&quot;') + '"';
-          }
-          return '<' + tag + attrs + '>' + node.innerHTML + '</' + tag + '>';
-        }
-        if (node.outerHTML !== undefined) return node.outerHTML;
-        if (node.nodeType === 3) {
-          return String(node.textContent)
-            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        }
-        if (node.nodeType === 8) return '<!--' + node.textContent + '-->';
-        return String(node.textContent || '');
-      }
-    }
-    G.XMLSerializer = XMLSerializer;
-  }
+  // DOMParser / XMLSerializer / XMLDocument / XPath: the
+  // shared xml_family.js, installed right after this shim
+  // (api178.rs) and verbatim in tok-js as prelude part 13.
 
   // --------------------------------------------- DOM geometry
   if (typeof G.DOMRect === 'undefined') {
@@ -3381,15 +3593,24 @@
         // Host getter exists but returns the raw attribute
         // (probe: a.href === '/x'). Wrap it.
         const origGet = existing.get;
+        const origSet = existing.set;
         try {
           Object.defineProperty(C.prototype, prop, {
             get() {
               const raw = this.getAttribute(attr);
-              if (raw === null) return '';
+              if (raw === null) {
+                // form.action resolves the absent attribute
+                // to the document URL (round R3).
+                return prop === 'action'
+                  ? (doc.baseURI || G.location.href) : '';
+              }
               try { return new URL(raw, doc.baseURI).href; }
               catch (e) { return origGet.call(this); }
             },
-            set(v) { this.setAttribute(attr, String(v)); },
+            set(v) {
+              if (origSet) origSet.call(this, String(v));
+              else this.setAttribute(attr, String(v));
+            },
             configurable: true, enumerable: true,
           });
         } catch (e) {}
@@ -3397,7 +3618,10 @@
       }
       defGet(C.prototype, prop, function () {
         const raw = this.getAttribute(attr);
-        if (raw === null) return '';
+        if (raw === null) {
+          return prop === 'action'
+            ? (doc.baseURI || G.location.href) : '';
+        }
         try { return new URL(raw, doc.baseURI).href; }
         catch (e) { return raw; }
       }, function (v) { this.setAttribute(attr, String(v)); });
@@ -3594,6 +3818,236 @@
   if (realm === 'page') {
     G.__pluto_install_page178 = installPage178;
     installPage178();
+  }
+
+
+  // ------------------------------------------- REST round R1 shape
+  // Symbol.toStringTag on prototypes, illegal constructors for
+  // host-created interfaces, subclass-correct constructor wraps
+  // (factory constructors return objects whose prototype must
+  // become the subclass prototype), and the reader/controller
+  // globals. Runs last so it wraps the final constructors.
+  {
+    const tag = (name) => {
+      const ctor = G[name];
+      if (!ctor || !ctor.prototype) return;
+      try {
+        Object.defineProperty(ctor.prototype, Symbol.toStringTag, {
+          value: name, configurable: true,
+        });
+      } catch (e) {}
+    };
+    for (const name of [
+      'Headers', 'Request', 'Response', 'URL', 'URLSearchParams',
+      'FormData', 'Blob', 'File', 'FileReader', 'AbortController',
+      'AbortSignal', 'XMLHttpRequest', 'XMLHttpRequestUpload',
+      'WebSocket', 'EventSource', 'ReadableStream', 'WritableStream',
+      'TransformStream', 'TextEncoder', 'TextDecoder', 'Crypto',
+      'SubtleCrypto', 'CryptoKey', 'ByteLengthQueuingStrategy',
+      'CountQueuingStrategy', 'TextEncoderStream', 'TextDecoderStream',
+      'WritableStreamDefaultWriter', 'ReadableStreamDefaultReader',
+    ]) tag(name);
+
+    if (typeof G.ReadableStreamDefaultReader === 'undefined') {
+      G.ReadableStreamDefaultReader = class ReadableStreamDefaultReader {
+        constructor(stream) {
+          if (!stream || typeof stream.getReader !== 'function') {
+            throw new TypeError(
+              'ReadableStreamDefaultReader: argument must be a ReadableStream');
+          }
+          const reader = stream.getReader();
+          Object.setPrototypeOf(reader, new.target.prototype);
+          return reader;
+        }
+      };
+      tag('ReadableStreamDefaultReader');
+      const proto = G.ReadableStream && G.ReadableStream.prototype;
+      if (proto && typeof proto.getReader === 'function' && !proto.__plutoReaderWrap) {
+        const origGetReader = proto.getReader;
+        Object.defineProperty(proto, 'getReader', {
+          value: function (options) {
+            if (options && options.mode === 'byob') {
+              throw new TypeError('BYOB readers are not supported');
+            }
+            const reader = origGetReader.call(this, options);
+            Object.setPrototypeOf(reader, G.ReadableStreamDefaultReader.prototype);
+            return reader;
+          },
+          writable: true, configurable: true,
+        });
+        proto.__plutoReaderWrap = true;
+      }
+    }
+    def(G, 'ReadableStreamDefaultController',
+      illegal('ReadableStreamDefaultController'));
+    if (typeof G.XMLHttpRequestUpload === 'undefined' &&
+        typeof G.XMLHttpRequest !== 'undefined') {
+      try {
+        const uploadProto = Object.getPrototypeOf(new G.XMLHttpRequest().upload);
+        const Upload = illegal('XMLHttpRequestUpload');
+        Upload.prototype = uploadProto;
+        Object.defineProperty(uploadProto, 'constructor', {
+          value: Upload, writable: true, configurable: true,
+        });
+        G.XMLHttpRequestUpload = Upload;
+        tag('XMLHttpRequestUpload');
+      } catch (e) {}
+    }
+    if (typeof G.AbortSignal !== 'undefined' && !G.AbortSignal.__plutoIllegal) {
+      const OrigSignal = G.AbortSignal;
+      const Signal = function AbortSignal() {
+        throw new TypeError('Illegal constructor');
+      };
+      Signal.prototype = OrigSignal.prototype;
+      try {
+        Object.defineProperty(OrigSignal.prototype, 'constructor', {
+          value: Signal, writable: true, configurable: true,
+        });
+      } catch (e) {}
+      for (const name of ['abort', 'timeout', 'any']) {
+        if (OrigSignal[name]) Signal[name] = OrigSignal[name];
+      }
+      Signal.__plutoIllegal = true;
+      G.AbortSignal = Signal;
+    }
+    const wrapCtor = (name) => {
+      const orig = G[name];
+      if (typeof orig !== 'function' || orig.__plutoRestWrap) return;
+      const Wrapped = function (...args) {
+        if (!new.target) {
+          throw new TypeError(name + ' constructor requires new');
+        }
+        const self = new orig(...args);
+        if (self && (typeof self === 'object' || typeof self === 'function') &&
+            new.target !== Wrapped && new.target.prototype) {
+          Object.setPrototypeOf(self, new.target.prototype);
+        }
+        return self;
+      };
+      Wrapped.prototype = orig.prototype;
+      Object.setPrototypeOf(Wrapped, orig);
+      try {
+        Object.defineProperty(orig.prototype, 'constructor', {
+          value: Wrapped, writable: true, configurable: true,
+        });
+      } catch (e) {}
+      try {
+        Object.defineProperty(G, name, {
+          value: Wrapped, writable: true, enumerable: false, configurable: true,
+        });
+      } catch (e) { G[name] = Wrapped; }
+      try {
+        Object.defineProperty(Wrapped, 'name', { value: name, configurable: true });
+        Object.defineProperty(Wrapped, 'length', { value: orig.length, configurable: true });
+      } catch (e) {}
+      Wrapped.__plutoRestWrap = true;
+    };
+    for (const name of [
+      'Headers', 'Request', 'Response', 'URL', 'URLSearchParams',
+      'FormData', 'Blob', 'File', 'FileReader', 'XMLHttpRequest',
+      'WebSocket', 'EventSource', 'ReadableStream', 'WritableStream',
+      'TransformStream', 'TextEncoder', 'TextDecoder',
+      'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
+      'TextEncoderStream', 'TextDecoderStream', 'AbortController',
+    ]) wrapCtor(name);
+    for (const name of [
+      'Crypto', 'SubtleCrypto', 'CryptoKey', 'AbortSignal',
+      'ReadableStreamDefaultReader', 'WritableStreamDefaultWriter',
+      'XMLHttpRequestUpload', 'ReadableStreamDefaultController',
+      'WritableStreamDefaultController', 'TransformStreamDefaultController',
+    ]) {
+      if (typeof G[name] === 'function') {
+        try {
+          Object.defineProperty(G, name, {
+            value: G[name], writable: true, enumerable: false, configurable: true,
+          });
+        } catch (e) {}
+      }
+    }
+    if (typeof G.fetch === 'function') {
+      try {
+        Object.defineProperty(G.fetch, 'name', { value: 'fetch', configurable: true });
+        Object.defineProperty(G.fetch, 'length', { value: 1, configurable: true });
+      } catch (e) {}
+    }
+    if (typeof G.CryptoKey === 'function') {
+      try {
+        Object.defineProperty(G.CryptoKey, 'length', { value: 0, configurable: true });
+      } catch (e) {}
+    }
+    if (typeof G.WebSocket !== 'undefined' &&
+        !G.WebSocket.prototype.__plutoBuffered) {
+      const amounts = new WeakMap();
+      const origSend = G.WebSocket.prototype.send;
+      Object.defineProperties(G.WebSocket.prototype, {
+        bufferedAmount: { get: function () {
+          return amounts.get(this) || 0;
+        }, enumerable: true, configurable: true },
+        send: { value: function (data) {
+          let size = 0;
+          if (typeof data === 'string') size = new TextEncoder().encode(data).length;
+          else if (data instanceof Blob) size = data.size;
+          else if (data && typeof data.byteLength === 'number') size = data.byteLength;
+          const out = origSend.call(this, data);
+          amounts.set(this, (amounts.get(this) || 0) + size);
+          const self = this;
+          queueMicrotask(() => {
+            amounts.set(self, Math.max(0, (amounts.get(self) || 0) - size));
+          });
+          return out;
+        }, writable: true, configurable: true },
+      });
+      G.WebSocket.prototype.__plutoBuffered = true;
+    }
+    // WebIDL descriptor shape: methods writable/non-enumerable/
+    // configurable, accessors enumerable/configurable, constants
+    // enumerable/read-only, constructor prototype read-only.
+    const constants = {
+      XMLHttpRequest: ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE'],
+      WebSocket: ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'],
+      EventSource: ['CONNECTING', 'OPEN', 'CLOSED'],
+      FileReader: ['EMPTY', 'LOADING', 'DONE'],
+    };
+    for (const name of [
+      'Headers', 'Request', 'Response', 'URL', 'URLSearchParams',
+      'FormData', 'Blob', 'File', 'FileReader', 'AbortController',
+      'AbortSignal', 'XMLHttpRequest', 'XMLHttpRequestUpload',
+      'WebSocket', 'EventSource', 'ReadableStream', 'WritableStream',
+      'TransformStream', 'TextEncoder', 'TextDecoder', 'Crypto',
+      'SubtleCrypto', 'CryptoKey', 'ReadableStreamDefaultReader',
+      'WritableStreamDefaultWriter', 'CountQueuingStrategy',
+      'ByteLengthQueuingStrategy', 'TextEncoderStream',
+      'TextDecoderStream',
+    ]) {
+      const ctor = G[name];
+      if (typeof ctor !== 'function' || !ctor.prototype) continue;
+      const proto = ctor.prototype;
+      for (const key of Object.getOwnPropertyNames(proto)) {
+        if (key === 'constructor') continue;
+        const d = Object.getOwnPropertyDescriptor(proto, key);
+        if (!d) continue;
+        try {
+          if ((constants[name] || []).includes(key)) {
+            Object.defineProperty(proto, key, {
+              value: d.value, writable: false, enumerable: true, configurable: false,
+            });
+          } else if (d.get || d.set) {
+            Object.defineProperty(proto, key, {
+              get: d.get, set: d.set, enumerable: true, configurable: true,
+            });
+          } else {
+            Object.defineProperty(proto, key, {
+              value: d.value, writable: true, enumerable: false, configurable: true,
+            });
+          }
+        } catch (e) {}
+      }
+      try {
+        Object.defineProperty(ctor, 'prototype', {
+          value: proto, writable: false, enumerable: false, configurable: false,
+        });
+      } catch (e) {}
+    }
   }
 
   // ---------------------------------- worker / SW realm extras

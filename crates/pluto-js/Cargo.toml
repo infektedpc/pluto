@@ -79,6 +79,18 @@ name = "dom_stage_m"
 required-features = ["tok-js"]
 
 [[test]]
+name = "dom_stage_rest"
+required-features = ["tok-js"]
+
+[[test]]
+name = "dom_stage_soap"
+required-features = ["tok-js"]
+
+[[test]]
+name = "dom_stage_domcore"
+required-features = ["tok-js"]
+
+[[test]]
 name = "probe_table"
 required-features = ["tok-js"]
 
@@ -96,4 +108,16 @@ required-features = ["tok-js"]
 
 [[test]]
 name = "tok_worker_sw"
+required-features = ["tok-js"]
+
+[[test]]
+name = "dom_stage_wintertc"
+required-features = ["tok-js"]
+
+[[test]]
+name = "react_proof"
+required-features = ["tok-js"]
+
+[[test]]
+name = "dom_stage_wasm"
 required-features = ["tok-js"]

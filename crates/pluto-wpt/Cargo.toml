@@ -6,6 +6,10 @@ license.workspace = true
 description = "Pluto's Web Platform Tests runner (M10 Rec 13)"
 
 [features]
+# tok-js is Pluto default engine; WPT runner builds it by
+# default like pluto-browser so --engine tok-js is real.
+# --no-default-features for QuickJS-only build.
+default = ["tok-js"]
 tok-js = ["pluto-engine/tok-js"]
 
 [lib]

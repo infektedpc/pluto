@@ -402,7 +402,7 @@ fn make_permission_status<'js>(
             .as_str()
             .to_string())
     };
-    obj.prop("state", Accessor::from(get_state))?;
+    obj.prop("state", Accessor::from(get_state).enumerable().configurable())?;
     obj.prop("onchange", Property::from(rquickjs::Null).writable())?;
     let id = {
         let mut b = bindings.borrow_mut();
@@ -470,7 +470,7 @@ pub fn install_permissions<'js>(
                     .and_then(|h| h.borrow().document_url())
                     .unwrap_or_default();
                 Ok(pluto_net::user_agent_for_url(&url).to_string())
-            }),
+            }).enumerable().configurable(),
         )
         .map_err(|e| format!("navigator.userAgent: {e}"))?;
     navigator
@@ -517,13 +517,13 @@ fn install_user_activation_object<'js>(
     let get_active = move |_ctx: Ctx<'js>| -> rquickjs::Result<bool> {
         Ok(b.borrow().user_activation.borrow().is_active())
     };
-    ua.prop("isActive", Accessor::from(get_active))
+    ua.prop("isActive", Accessor::from(get_active).enumerable().configurable())
         .map_err(|e| format!("userActivation.isActive: {e}"))?;
     let b = Rc::clone(bindings);
     let get_been = move |_ctx: Ctx<'js>| -> rquickjs::Result<bool> {
         Ok(b.borrow().user_activation.borrow().has_been_active())
     };
-    ua.prop("hasBeenActive", Accessor::from(get_been))
+    ua.prop("hasBeenActive", Accessor::from(get_been).enumerable().configurable())
         .map_err(|e| format!("userActivation.hasBeenActive: {e}"))?;
     navigator
         .set("userActivation", ua)

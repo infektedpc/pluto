@@ -30,12 +30,16 @@
 // table there and in TOK-JS-EMBEDDING.md). Prototypes and the
 // handle->wrapper identity cache live here in JS; semantics
 // mirror the QuickJS bindings (bindings/dom.rs), including
-// their documented departures: childNodes/querySelectorAll are
-// plain Array snapshots, children/getElementsBy* are live
-// HTMLCollection proxies, an invalid selector reads as
-// null/[]/false instead of throwing, HTMLElement.prototype IS
-// Element.prototype, Text and Comment share one prototype, and
-// outerHTML does not exist (no DomHost support yet). With no
+// their documented departures: an invalid selector reads as
+// null/[]/false instead of throwing, and outerHTML does not
+// exist (no DomHost support yet). Round R3 (2026-12-18, DOM
+// core shape): HTMLElement/CharacterData/HTMLDocument are
+// real intermediate prototypes, Text/Comment are distinct,
+// and dom_core_family.js (prelude part 14, shared verbatim
+// with QuickJS) finishes the interface shape: Window/
+// Navigator/Location/History constructors, NodeList/
+// HTMLCollection/NamedNodeMap/Attr identity, event fields as
+// prototype accessors. With no
 // DomHost installed the getters read null/empty/false and the
 // mutators throw TypeError, like the QuickJS no-host answers;
 // family 1 keeps working from TokDomState.
@@ -1377,8 +1381,15 @@
 
   var NodeProto = Object.create(EventTargetProto);
   var ElementProto = Object.create(NodeProto);
-  var TextProto = Object.create(NodeProto); // Text + Comment share (QuickJS)
+  // R3: HTMLElement is a distinct prototype inheriting
+  // Element (tag prototypes + unknown HTML elements chain
+  // here; non-HTML-namespace elements stay on ElementProto).
+  var HTMLElementProto = Object.create(ElementProto);
+  var CharacterDataProto = Object.create(NodeProto);
+  var TextProto = Object.create(CharacterDataProto);
+  var CommentProto = Object.create(CharacterDataProto);
   var DocumentProto = Object.create(NodeProto);
+  var HTMLDocumentProto = Object.create(DocumentProto);
   var FragmentProto = Object.create(NodeProto);
   // ShadowRoot.prototype (proto: DocumentFragment, QuickJS
   // record 160); host/mode/innerHTML/getElementById methods
@@ -1386,8 +1397,12 @@
   var ShadowRootProto = Object.create(FragmentProto);
   var TokenListProto = {};
   [["Node", NodeProto], ["Element", ElementProto],
-   ["Text", TextProto], ["Comment", TextProto],
-   ["Document", DocumentProto], ["DocumentFragment", FragmentProto],
+   ["HTMLElement", HTMLElementProto],
+   ["CharacterData", CharacterDataProto],
+   ["Text", TextProto], ["Comment", CommentProto],
+   ["Document", DocumentProto],
+   ["HTMLDocument", HTMLDocumentProto],
+   ["DocumentFragment", FragmentProto],
    ["ShadowRoot", ShadowRootProto],
    ["DOMTokenList", TokenListProto]].forEach(function (pair) {
     Object.defineProperty(pair[1], Symbol.toStringTag,
@@ -1435,7 +1450,7 @@
   Object.keys(TAG_INTERFACES).forEach(function (tag) {
     var name = TAG_INTERFACES[tag];
     if (!tagProtos[name]) {
-      tagProtos[name] = Object.create(ElementProto);
+      tagProtos[name] = Object.create(HTMLElementProto);
       Object.defineProperty(tagProtos[name], Symbol.toStringTag,
         { value: name, configurable: true });
     }
@@ -1473,9 +1488,16 @@
     if (type === 1) {
       var tag = hStr(OP_TAG_NAME, handle);
       var iface = tag ? TAG_INTERFACES[tag.toLowerCase()] : null;
-      proto = iface ? tagProtos[iface] : ElementProto;
-    } else if (type === 3 || type === 8) proto = TextProto;
-    else if (type === 9) proto = DocumentProto;
+      if (iface) proto = tagProtos[iface];
+      else {
+        var ns = hStr(OP_NAMESPACE, handle);
+        proto = (ns === null || ns === "" ||
+                 ns === "http://www.w3.org/1999/xhtml")
+          ? HTMLElementProto : ElementProto;
+      }
+    } else if (type === 3) proto = TextProto;
+    else if (type === 8) proto = CommentProto;
+    else if (type === 9) proto = HTMLDocumentProto;
     else if (type === 11) {
       if (isShadowRootHandle(handle)) {
         proto = ShadowRootProto;
@@ -1627,6 +1649,29 @@
   defGetter(NodeProto, "nodeName", function () {
     return hStr(OP_NODE_NAME, handleOf(this));
   });
+  // nodeValue (RT6 React proof): character-data nodes
+  // (Text/CDATA/PI/Comment) read/write their data; every
+  // other node reads null and ignores writes. It was
+  // missing entirely, so React's commitTextUpdate
+  // (`textInstance.nodeValue = next`) set a plain expando
+  // and re-rendered text never reached the DOM.
+  defAccessor(NodeProto, "nodeValue",
+    function () {
+      var h = handleOf(this);
+      var t = hNum(OP_NODE_TYPE, h);
+      if (t === 3 || t === 4 || t === 7 || t === 8)
+        return hStr(OP_CHARACTER_DATA, h);
+      return null;
+    },
+    function (v) {
+      var h = handleOf(this);
+      var t = hNum(OP_NODE_TYPE, h);
+      if (t === 3 || t === 4 || t === 7 || t === 8) {
+        hNum(OP_SET_CHARACTER_DATA, h,
+          v === null ? "" : domString(v));
+        mutationMaybe();
+      }
+    });
   defGetter(NodeProto, "namespaceURI", function () {
     var ns = hStr(OP_NAMESPACE, handleOf(this));
     if (ns === null) return null;
@@ -1791,8 +1836,8 @@
     mutationMaybe();
   });
 
-  // CharacterData.data on the shared Text/Comment prototype.
-  defAccessor(TextProto, "data",
+  // CharacterData.data (Text/Comment inherit).
+  defAccessor(CharacterDataProto, "data",
     function () { return hStr(OP_CHARACTER_DATA, handleOf(this)); },
     function (v) {
       if (hNum(OP_SET_CHARACTER_DATA, handleOf(this), domString(v)) !== 1) {
@@ -3611,6 +3656,33 @@
     // keep the pre-upgrade reference identical; see part 4).
     return ceCreatedHook(el) || el;
   });
+  // createElementNS (op 1102; renumbered from 1097 at merge): mirror QuickJS bindings —
+  // null/undefined namespace = HTML, qualified name may carry
+  // one ':', lowercased only for no-namespace, CE upgrade only
+  // in HTML namespace. Missing this killed testharness.js
+  // output setup (WPT A/B find).
+  defMethod(DocumentProto, "createElementNS", function (ns, tag) {
+    handleOf(this);
+    var namespace = (ns === null || ns === undefined)
+      ? "" : domString(ns);
+    var text = domString(tag);
+    if (!text || !/^[a-zA-Z0-9-:]+$/.test(text) ||
+        text.charAt(0) === ":" ||
+        text.charAt(text.length - 1) === ":") {
+      throw domError("InvalidCharacterError",
+        "the qualified name contains an invalid character");
+    }
+    if (!namespace) text = text.toLowerCase();
+    requireHost();
+    var created = hNum(1102, 0, namespace, text);
+    if (created <= 0) throw new TypeError("could not create element");
+    var el = wrap(created);
+    if (!namespace ||
+        namespace === "http://www.w3.org/1999/xhtml") {
+      return ceCreatedHook(el) || el;
+    }
+    return el;
+  });
   defMethod(DocumentProto, "createTextNode", function (data) {
     handleOf(this);
     requireHost();
@@ -3636,10 +3708,11 @@
   });
 
   // --- constructors + globals ---
-  // HTMLElement.prototype IS Element.prototype (QuickJS
-  // deviation, mirrored); Text/Comment are real constructors
-  // creating detached nodes through the host.
-  function characterDataCtor(name, op) {
+  // Text/Comment are real constructors creating detached
+  // nodes through the host; the rest are illegal ctors
+  // (HTMLElement is replaced by the construction-aware shim
+  // in part 4, keeping HTMLElementProto).
+  function characterDataCtor(name, op, proto) {
     var ctor = function (data) {
       if (!this || this === globalThis ||
           typeof this !== "object") {
@@ -3654,7 +3727,7 @@
       return wrap(created);
     };
     Object.defineProperty(ctor, "name", { value: name });
-    ctor.prototype = TextProto;
+    ctor.prototype = proto;
     return ctor;
   }
   var NodeListCtor = function NodeList() {};
@@ -3662,10 +3735,14 @@
     EventTarget: EventTargetCtor,
     Node: illegalCtor("Node", NodeProto),
     Element: illegalCtor("Element", ElementProto),
-    HTMLElement: illegalCtor("HTMLElement", ElementProto),
-    Text: characterDataCtor("Text", OP_CREATE_TEXT),
-    Comment: characterDataCtor("Comment", OP_CREATE_COMMENT),
+    HTMLElement: illegalCtor("HTMLElement", HTMLElementProto),
+    CharacterData: illegalCtor("CharacterData",
+                               CharacterDataProto),
+    Text: characterDataCtor("Text", OP_CREATE_TEXT, TextProto),
+    Comment: characterDataCtor("Comment", OP_CREATE_COMMENT,
+                               CommentProto),
     Document: illegalCtor("Document", DocumentProto),
+    HTMLDocument: illegalCtor("HTMLDocument", HTMLDocumentProto),
     DocumentFragment: illegalCtor("DocumentFragment", FragmentProto),
     ShadowRoot: illegalCtor("ShadowRoot", ShadowRootProto),
     DOMTokenList: illegalCtor("DOMTokenList", TokenListProto),
@@ -3695,10 +3772,8 @@
     });
   });
   // --- document ---
-  var document = Object.create(DocumentProto);
+  var document = Object.create(HTMLDocumentProto);
   documentObj = document;
-  Object.defineProperty(document, Symbol.toStringTag,
-    { value: "HTMLDocument", configurable: true });
   Object.defineProperties(document, {
     title: { enumerable: true, configurable: true,
       get: function () { return host(OP_TITLE); },
@@ -3810,6 +3885,15 @@
   // external-event defaults — see fireHostEvent). Returns how
   // many listeners ran; listener errors are recorded, not
   // thrown, and drained via __plutoTakeEventErrors.
+  // Host syncs the generation right after realm reset /
+  // host install, before page scripts: snapshot restore can
+  // carry a cacheGeneration from another process, and the
+  // first lazy refresh would otherwise clear window/document
+  // listeners the page already registered (load never fired).
+  Object.defineProperty(globalThis, "__plutoRefreshGeneration", {
+    writable: true, configurable: true,
+    value: function () { return refreshGeneration(); }
+  });
   Object.defineProperty(globalThis, "__plutoFireEvent", {
     writable: true, configurable: true,
     value: function (target, type, init) {
@@ -3914,7 +3998,8 @@
       cancelTimer: cancelTimer, handleOf: handleOf,
       // Stage G/H (part 3): element/tag prototypes, wrapper
       // identity, live collections, tree walks.
-      ElementProto: ElementProto, tagProtos: tagProtos,
+      ElementProto: ElementProto,
+      HTMLElementProto: HTMLElementProto, tagProtos: tagProtos,
       wrap: wrap, makeCollection: makeCollection,
       parentHandle: parentHandle,
       childrenHandles: childrenHandles,
@@ -3965,16 +4050,11 @@
 // __plutoFetchEvent (Networking priority), so fetch()
 // resolves at headers, chunks feed the body, done/error
 // finish it -- the bindings/fetch.rs + xhr.rs shapes,
-// including their departures: no formData()/bodyUsed on
-// Response, repeated text() reads the same buffer, clone
-// tees a live body, blob() is a plain {size,type} object,
-// XHR responseType arraybuffer/blob/document throw
-// TypeError at set time, no XHR upload object, progress
-// events are plain Events with loaded/total. tok-js has no
-// ArrayBuffer/TypedArrays yet, so arrayBuffer() resolves a
-// {byteLength} object and body reader chunks are
-// {byteLength} objects (documented divergence; stage L
-// streams + engine TypedArrays close it). Storage/history
+// REST round R1 (2026-12-18) brought both engines to spec
+// here: formData()/bytes()/bodyUsed/disturbed/clone, real
+// Blob from blob(), all XHR responseTypes (document/
+// responseXML null until the R2 XML parser), XHR upload
+// object+events, multipart/form-data bodies. Storage/history
 // mirror bindings/storage.rs + history.rs over ops
 // 1064-1070; Storage prototype + named access and
 // AbortSignal addEventListener/reason statics are spec
@@ -3994,9 +4074,8 @@ function utf8Encode(str) {
     if (code < 0x80) bytes.push(code);
     else if (code < 0x800) {
       bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
-    } else if (code >= 0xd800 && code <= 0xdbff &&
-               i + 1 < str.length) {
-      var lo = str.charCodeAt(i + 1);
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      var lo = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
       if (lo >= 0xdc00 && lo <= 0xdfff) {
         var cp = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
         bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f),
@@ -4086,15 +4165,10 @@ function b64Decode(text) {
   return bytes;
 }
 
-// FormData / URLSearchParams bodies (stage G closing the
-// stage E gap): both carry __entries [[name, value]] (the
-// QuickJS FormData shape; part 3 gives URLSearchParams the
-// same), and XHR send() in QuickJS URL-encodes exactly that
-// array with application/x-www-form-urlencoded;charset=UTF-8.
-// fetch()/Request in QuickJS still stringify the object
-// ("[object Object]") — tok-js encodes properly instead
-// (documented divergence; multipart is not modelled on
-// either engine, XHR's urlencoded shape is the house one).
+// FormData / URLSearchParams bodies: R1 encodes FormData
+// as multipart/form-data (fixed boundary) and
+// URLSearchParams as application/x-www-form-urlencoded,
+// in fetch/Request/XHR on both engines.
 function formUrlEncodeComponent(text) {
   var bytes = utf8Encode(text);
   var out = "";
@@ -4159,6 +4233,157 @@ function addFormContentType(headersList) {
       "application/x-www-form-urlencoded;charset=UTF-8"]);
   }
 }
+function setContentTypeIfAbsent(headersList, contentType) {
+  if (!contentType) return;
+  var has = headersList.some(function (p) {
+    return p[0].toLowerCase() === "content-type";
+  });
+  if (!has) headersList.push(["Content-Type", contentType]);
+}
+// REST round R1: multipart/form-data encoding (Fetch spec
+// extract-body for FormData). Boundary is fixed unless an
+// entry would collide with it, then it grows a suffix --
+// deterministic for tests, still a valid boundary.
+function multipartEscape(text) {
+  return String(text).replace(/"/g, "%22")
+    .replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+}
+function encodeMultipart(entries) {
+  var boundary = "----plutoFormBoundary7MA4YWxkTrZu0gW";
+  var probe = entries.map(function (pair) {
+    return String(pair[0]) + String(pair[1] && pair[1].name || "");
+  }).join("");
+  while (probe.indexOf(boundary) >= 0) boundary += "x";
+  var bytes = [];
+  function pushText(text) {
+    bytes = bytes.concat(utf8Encode(text));
+  }
+  entries.forEach(function (pair) {
+    var value = pair[1];
+    pushText("--" + boundary + "\r\n" +
+      "Content-Disposition: form-data; name=\"" +
+      multipartEscape(pair[0]) + "\"");
+    var blob = (value && typeof value === "object")
+      ? blobBodyOf(value) : null;
+    if (blob) {
+      pushText("; filename=\"" +
+        multipartEscape(value.name || "blob") + "\"\r\n" +
+        "Content-Type: " +
+        (blob.type || "application/octet-stream") + "\r\n\r\n");
+      bytes = bytes.concat(blob.bytes);
+    } else {
+      pushText("\r\n\r\n");
+      pushText(domString(value));
+    }
+    pushText("\r\n");
+  });
+  pushText("--" + boundary + "--\r\n");
+  return {
+    bytes: bytes,
+    contentType: "multipart/form-data; boundary=" + boundary
+  };
+}
+function isFormDataBody(body) {
+  return !!(body && typeof body === "object" &&
+    typeof globalThis.FormData === "function" &&
+    body instanceof globalThis.FormData);
+}
+// Fetch-spec body extraction shared by fetch/Request/
+// Response/XHR: {bytes, contentType} (contentType null =
+// none to add). String bodies carry text/plain;charset=UTF-8.
+function extractBody(body) {
+  if (typeof body === "string") {
+    return { bytes: utf8Encode(body),
+      contentType: "text/plain;charset=UTF-8" };
+  }
+  if (isFormDataBody(body) && Array.isArray(body.__entries)) {
+    return encodeMultipart(body.__entries || []);
+  }
+  var blob = blobBodyOf(body);
+  if (blob && !(body instanceof globalThis.Blob)) {
+    return { bytes: blob.bytes, contentType: null };
+  }
+  if (formEntriesOf(body)) {
+    return { bytes: utf8Encode(encodeFormBody(body)),
+      contentType:
+        "application/x-www-form-urlencoded;charset=UTF-8" };
+  }
+  if (blob) {
+    return { bytes: blob.bytes,
+      contentType: blob.type || null };
+  }
+  return { bytes: utf8Encode(domString(body)),
+    contentType: "text/plain;charset=UTF-8" };
+}
+// Response/Request formData(): parse urlencoded or
+// multipart per the content type (Fetch spec); anything
+// else rejects.
+function parseFormDataBody(bytes, contentType) {
+  var fd = new globalThis.FormData();
+  var mime = String(contentType || "").split(";")[0]
+    .trim().toLowerCase();
+  if (mime === "application/x-www-form-urlencoded") {
+    var params = new globalThis.URLSearchParams(
+      utf8Decode(bytes));
+    params.forEach(function (value, name) {
+      fd.append(name, value);
+    });
+    return fd;
+  }
+  if (mime === "multipart/form-data") {
+    var boundary = null;
+    String(contentType).split(";").forEach(function (part) {
+      var trimmed = part.trim();
+      if (trimmed.indexOf("boundary=") === 0) {
+        boundary = trimmed.slice(9).replace(/^"|"$/g, "");
+      }
+    });
+    if (!boundary) {
+      throw new TypeError(
+        "formData: multipart boundary is missing");
+    }
+    var text = utf8Decode(bytes);
+    var segments = text.split("--" + boundary);
+    segments.forEach(function (segment) {
+      if (segment.indexOf("\r\n") !== 0) return;
+      var rest = segment.slice(2);
+      var headerEnd = rest.indexOf("\r\n\r\n");
+      if (headerEnd < 0) return;
+      var headerText = rest.slice(0, headerEnd);
+      var value = rest.slice(headerEnd + 4);
+      if (value.slice(-2) === "\r\n") {
+        value = value.slice(0, -2);
+      }
+      var name = null, filename = null, type = "";
+      headerText.split("\r\n").forEach(function (line) {
+        var lower = line.toLowerCase();
+        if (lower.indexOf("content-disposition:") === 0) {
+          var nameMatch = /name="([^"]*)"/.exec(line);
+          var fileMatch = /filename="([^"]*)"/.exec(line);
+          if (nameMatch) name = nameMatch[1];
+          if (fileMatch) filename = fileMatch[1];
+        } else if (lower.indexOf("content-type:") === 0) {
+          type = line.slice(13).trim();
+        }
+      });
+      if (name === null) return;
+      if (filename !== null) {
+        var makeFile = globalThis.__plutoMakeFile;
+        var fileBytes = utf8Encode(value);
+        fd.append(name, typeof makeFile === "function"
+          ? makeFile(fileBytes, filename, type)
+          : new globalThis.File(
+              [new Uint8Array(fileBytes)], filename,
+              { type: type }));
+      } else {
+        fd.append(name, value);
+      }
+    });
+    return fd;
+  }
+  throw new TypeError(
+    "formData: content type is not form data");
+}
 
 // --- Headers (bindings/fetch.rs install_headers_prototype) ---
 var headersState = new WeakMap(); // Headers obj -> [[name, value]]
@@ -4184,12 +4409,41 @@ function normalizedHeaders(list) {
     if (found) found[1] += ", " + pair[1];
     else out.push([lower, pair[1]]);
   });
+  // Fetch spec: iteration is sorted by name (byte order;
+  // names are lowercased ASCII tokens here).
+  out.sort(function (a, b) {
+    return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+  });
   return out;
 }
+function validHeaderName(name) {
+  return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name);
+}
+function normalizeHeaderValue(value) {
+  // Fetch spec: strip leading/trailing HTTP whitespace;
+  // NUL/CR/LF anywhere is a TypeError.
+  var v = value.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (/[\0\r\n]/.test(v)) {
+    throw new TypeError("Headers: invalid header value");
+  }
+  return v;
+}
+function checkedHeaderPair(name, value) {
+  var n = domString(name);
+  if (!validHeaderName(n)) {
+    throw new TypeError(
+      "Headers: invalid header name \"" + n + "\"");
+  }
+  return [n, normalizeHeaderValue(domString(value))];
+}
 defMethod(HeadersProto, "get", function (name) {
-  var list = headersListOf(this, false);
-  if (!list) return null;
-  var want = domString(name).toLowerCase();
+  var list = headersListOf(this, true);
+  var rawName = domString(name);
+  if (!validHeaderName(rawName)) {
+    throw new TypeError(
+      "Headers: invalid header name \"" + rawName + "\"");
+  }
+  var want = rawName.toLowerCase();
   var values = [];
   list.forEach(function (pair) {
     if (pair[0].toLowerCase() === want) values.push(pair[1]);
@@ -4197,16 +4451,21 @@ defMethod(HeadersProto, "get", function (name) {
   return values.length ? values.join(", ") : null;
 });
 defMethod(HeadersProto, "has", function (name) {
-  var list = headersListOf(this, false);
-  if (!list) return false;
-  var want = domString(name).toLowerCase();
+  var list = headersListOf(this, true);
+  var rawName = domString(name);
+  if (!validHeaderName(rawName)) {
+    throw new TypeError(
+      "Headers: invalid header name \"" + rawName + "\"");
+  }
+  var want = rawName.toLowerCase();
   return list.some(function (pair) {
     return pair[0].toLowerCase() === want;
   });
 });
 defMethod(HeadersProto, "set", function (name, value) {
   var list = headersListOf(this, true);
-  var n = domString(name), v = domString(value);
+  var pair = checkedHeaderPair(name, value);
+  var n = pair[0], v = pair[1];
   var want = n.toLowerCase();
   for (var i = list.length - 1; i >= 0; i--) {
     if (list[i][0].toLowerCase() === want) list.splice(i, 1);
@@ -4215,18 +4474,23 @@ defMethod(HeadersProto, "set", function (name, value) {
 });
 defMethod(HeadersProto, "append", function (name, value) {
   var list = headersListOf(this, true);
-  list.push([domString(name), domString(value)]);
+  list.push(checkedHeaderPair(name, value));
 });
 defMethod(HeadersProto, "delete", function (name) {
   var list = headersListOf(this, true);
-  var want = domString(name).toLowerCase();
+  var rawName = domString(name);
+  if (!validHeaderName(rawName)) {
+    throw new TypeError(
+      "Headers: invalid header name \"" + rawName + "\"");
+  }
+  var want = rawName.toLowerCase();
   for (var i = list.length - 1; i >= 0; i--) {
     if (list[i][0].toLowerCase() === want) list.splice(i, 1);
   }
 });
 ["keys", "values", "entries"].forEach(function (name, which) {
   defMethod(HeadersProto, name, function () {
-    var list = headersListOf(this, false);
+    var list = headersListOf(this, true);
     if (!list) return [];
     return normalizedHeaders(list).map(function (pair) {
       return which === 0 ? pair[0] : which === 1 ? pair[1] : pair;
@@ -4234,7 +4498,7 @@ defMethod(HeadersProto, "delete", function (name) {
   });
 });
 defMethod(HeadersProto, "forEach", function (callback, thisArg) {
-  var list = headersListOf(this, false);
+  var list = headersListOf(this, true);
   if (!list) return;
   var self = this;
   var thisValue = thisArg === undefined ? self : thisArg;
@@ -4244,8 +4508,15 @@ defMethod(HeadersProto, "forEach", function (callback, thisArg) {
 });
 // api178.js Headers.getSetCookie.
 defMethod(HeadersProto, "getSetCookie", function () {
-  var v = HeadersProto.get.call(this, "set-cookie");
-  return v ? [v] : [];
+  var list = headersListOf(this, true);
+  if (!list) return [];
+  var out = [];
+  list.forEach(function (pair) {
+    if (pair[0].toLowerCase() === "set-cookie") {
+      out.push(pair[1]);
+    }
+  });
+  return out;
 });
 // for..of: entries iterator (QuickJS install_entries_iterator
 // shape: a real {next()} over the snapshot array).
@@ -4273,15 +4544,17 @@ function parseHeadersInit(init) {
   }
   if (Array.isArray(init)) {
     init.forEach(function (pair) {
-      if (Array.isArray(pair) && pair.length >= 2) {
-        out.push([domString(pair[0]), domString(pair[1])]);
+      if (!Array.isArray(pair) || pair.length !== 2) {
+        throw new TypeError(
+          "Headers: init sequence entries must be pairs");
       }
+      out.push(checkedHeaderPair(pair[0], pair[1]));
     });
     return out;
   }
   if (typeof init === "object") {
     Object.keys(init).forEach(function (key) {
-      out.push([key, domString(init[key])]);
+      out.push(checkedHeaderPair(key, init[key]));
     });
   }
   return out;
@@ -4295,7 +4568,8 @@ var HeadersCtor = function Headers(init) {
   if (!(this instanceof HeadersCtor)) {
     throw new TypeError("Headers constructor requires new");
   }
-  return makeHeaders(parseHeadersInit(init));
+  headersState.set(this, parseHeadersInit(init));
+  return this;
 };
 HeadersCtor.prototype = HeadersProto;
 Object.defineProperty(HeadersProto, "constructor",
@@ -4324,18 +4598,29 @@ function signalReasonDefault() {
 defGetter(AbortSignalProto, "aborted", function () {
   var st = (this && typeof this === "object")
     ? signalState.get(this) : undefined;
-  return !!(st && st.aborted);
+  if (!st) {
+    throw new TypeError("called on a non-AbortSignal object");
+  }
+  return !!st.aborted;
 });
 defGetter(AbortSignalProto, "reason", function () {
   var st = (this && typeof this === "object")
     ? signalState.get(this) : undefined;
-  if (!st || !st.aborted) return undefined;
+  if (!st) {
+    throw new TypeError("called on a non-AbortSignal object");
+  }
+  if (!st.aborted) return undefined;
   return st.hasReason ? st.reason : signalReasonDefault();
 });
 defMethod(AbortSignalProto, "throwIfAborted", function () {
   var st = (this && typeof this === "object")
     ? signalState.get(this) : undefined;
-  if (st && st.aborted) throw abortErrorPlain();
+  if (!st) {
+    throw new TypeError("called on a non-AbortSignal object");
+  }
+  if (st.aborted) {
+    throw st.hasReason ? st.reason : signalReasonDefault();
+  }
 });
 function makeSignal() {
   var signal = Object.create(AbortSignalProto);
@@ -4364,42 +4649,46 @@ Object.defineProperty(AbortControllerProto, Symbol.toStringTag,
   { value: "AbortController", configurable: true });
 var controllerSignal = new WeakMap();
 defGetter(AbortControllerProto, "signal", function () {
-  return controllerSignal.get(this);
+  var signal = (this && typeof this === "object")
+    ? controllerSignal.get(this) : undefined;
+  if (!signal) {
+    throw new TypeError(
+      "called on a non-AbortController object");
+  }
+  return signal;
 });
 defMethod(AbortControllerProto, "abort", function (reason) {
-  var signal = controllerSignal.get(this);
-  if (signal) abortSignal(signal, reason);
+  var signal = (this && typeof this === "object")
+    ? controllerSignal.get(this) : undefined;
+  if (!signal) {
+    throw new TypeError(
+      "called on a non-AbortController object");
+  }
+  abortSignal(signal, reason);
 });
 var AbortControllerCtor = function AbortController() {
-  // Callable without new (QuickJS rquickjs class shape;
-  // differential-proven). Response/AbortSignal do throw.
-  var controller = Object.create(AbortControllerProto);
+  if (!(this instanceof AbortControllerCtor)) {
+    throw new TypeError(
+      "AbortController constructor requires new");
+  }
   var signal = makeSignal();
-  controllerSignal.set(controller, signal);
-  // QuickJS installs signal/abort as own properties.
-  Object.defineProperty(controller, "signal",
-    { value: signal, writable: true, enumerable: true,
-      configurable: true });
-  Object.defineProperty(controller, "abort", {
-    writable: true, enumerable: true, configurable: true,
-    value: function (reason) { abortSignal(signal, reason); }
-  });
-  return controller;
+  controllerSignal.set(this, signal);
+  return this;
 };
 AbortControllerCtor.prototype = AbortControllerProto;
 Object.defineProperty(AbortControllerProto, "constructor",
   { value: AbortControllerCtor, writable: true,
     configurable: true });
 var AbortSignalCtor = function AbortSignal() {
-  throw new TypeError("AbortSignal constructor requires new");
+  throw new TypeError("Illegal constructor");
 };
 AbortSignalCtor.prototype = AbortSignalProto;
 Object.defineProperty(AbortSignalProto, "constructor",
   { value: AbortSignalCtor, writable: true, configurable: true });
 // api178.js statics.
-AbortSignalCtor.abort = function (reason) {
+AbortSignalCtor.abort = function () {
   var c = new AbortControllerCtor();
-  c.abort(reason);
+  c.abort(arguments[0]);
   return c.signal;
 };
 AbortSignalCtor.timeout = function (ms) {
@@ -4412,7 +4701,13 @@ AbortSignalCtor.timeout = function (ms) {
 AbortSignalCtor.any = function (signals) {
   var c = new AbortControllerCtor();
   var list = [];
-  for (var s of signals) list.push(s);
+  for (var s of signals) {
+    if (!s || typeof s !== "object" || !signalState.has(s)) {
+      throw new TypeError(
+        "AbortSignal.any: argument is not an AbortSignal");
+    }
+    list.push(s);
+  }
   for (var i = 0; i < list.length; i++) {
     if (list[i].aborted) {
       c.abort(list[i].reason);
@@ -4549,11 +4844,12 @@ function makeBodyRecord(headersList, url, redirected) {
     waiters: [], tees: [], stream: null, streamQueue: [],
     streamWaiters: [], streamLocked: false,
     streamCancelled: false, streamError: null,
-    errored: false
+    errored: false, disturbed: false, hasBody: true
   };
 }
-function makeResponseObject(body, status, statusText, type) {
-  var obj = Object.create(ResponseProto);
+function makeResponseObject(body, status, statusText, type,
+    target) {
+  var obj = target || Object.create(ResponseProto);
   responseState.set(obj, body);
   // Plain own data properties, QuickJS shape (the
   // prototype accessors below read them back). Defined, not
@@ -4570,8 +4866,7 @@ function makeResponseObject(body, status, statusText, type) {
   own("type", type);
   own("url", body.url);
   own("redirected", body.redirected);
-  own("headers", makeHeaders(body.headers));
-  own("body", makeBodyStream(body));
+  if (body.hasBody) makeBodyStream(body);
   if (body.bytes.length) {
     pushStreamChunk(body, body.bytes.slice());
   }
@@ -4588,7 +4883,22 @@ function bodyValue(body, kind) {
         ty = pair[1];
       }
     });
-    return { size: body.bytes.length, type: ty };
+    var makeBlob = globalThis.__plutoMakeBlob;
+    return typeof makeBlob === "function"
+      ? makeBlob(body.bytes.slice(), ty)
+      : { size: body.bytes.length, type: ty };
+  }
+  if (kind === "formData") {
+    var ct = "";
+    body.headers.forEach(function (pair) {
+      if (!ct && pair[0].toLowerCase() === "content-type") {
+        ct = pair[1];
+      }
+    });
+    return parseFormDataBody(body.bytes, ct);
+  }
+  if (kind === "bytes") {
+    return new Uint8Array(body.bytes);
   }
   if (kind === "arrayBuffer") {
     // Stage L: a real ArrayBuffer (part 6 hook), the
@@ -4605,19 +4915,15 @@ function readBody(self, kind) {
   var body = (self && typeof self === "object")
     ? responseState.get(self) : undefined;
   if (!body) {
-    // QuickJS: a non-Response this resolves the empty value.
-    if (kind === "json") return Promise.resolve(null);
-    if (kind === "blob") {
-      return Promise.resolve({ size: 0, type: "" });
-    }
-    if (kind === "arrayBuffer") {
-      var makeBuffer = globalThis.__plutoMakeArrayBuffer;
-      return Promise.resolve(
-        typeof makeBuffer === "function" ? makeBuffer([])
-          : { byteLength: 0 });
-    }
-    return Promise.resolve("");
+    return Promise.reject(new TypeError(
+      "called on a non-Response object"));
   }
+  if (body.disturbed ||
+      (body.stream && body.stream.locked)) {
+    return Promise.reject(new TypeError(
+      "Body is disturbed or locked"));
+  }
+  body.disturbed = true;
   if (body.complete) {
     try {
       return Promise.resolve(bodyValue(body, kind));
@@ -4659,19 +4965,52 @@ defMethod(ResponseProto, "blob", function () {
 defMethod(ResponseProto, "arrayBuffer", function () {
   return readBody(this, "arrayBuffer");
 });
+defMethod(ResponseProto, "formData", function () {
+  return readBody(this, "formData");
+});
+defMethod(ResponseProto, "bytes", function () {
+  return readBody(this, "bytes");
+});
+defGetter(ResponseProto, "bodyUsed", function () {
+  var body = (this && typeof this === "object")
+    ? responseState.get(this) : undefined;
+  return !!(body && body.disturbed);
+});
+defGetter(ResponseProto, "headers", function () {
+  var body = (this && typeof this === "object")
+    ? responseState.get(this) : undefined;
+  if (!body) {
+    throw new TypeError("called on a non-Response object");
+  }
+  if (!body.headersObj) {
+    body.headersObj = makeHeaders(body.headers);
+  }
+  return body.headersObj;
+});
+defGetter(ResponseProto, "body", function () {
+  var body = (this && typeof this === "object")
+    ? responseState.get(this) : undefined;
+  if (!body) {
+    throw new TypeError("called on a non-Response object");
+  }
+  return body.hasBody ? body.stream : null;
+});
 defMethod(ResponseProto, "clone", function () {
   var body = (this && typeof this === "object")
     ? responseState.get(this) : undefined;
   if (!body) {
-    var empty = makeBodyRecord([], "", false);
-    empty.complete = true;
-    return makeResponseObject(empty, 200, "", "default");
+    throw new TypeError("called on a non-Response object");
+  }
+  if (body.disturbed ||
+      (body.stream && body.stream.locked)) {
+    throw new TypeError("Body is disturbed or locked");
   }
   var cloneBody = makeBodyRecord(
     body.headers.map(function (p) { return [p[0], p[1]]; }),
     body.url, body.redirected);
   cloneBody.bytes = body.bytes.slice();
   cloneBody.complete = body.complete;
+  cloneBody.hasBody = body.hasBody;
   cloneBody.errored = body.errored;
   cloneBody.errorMessage = body.errorMessage;
   var clone = makeResponseObject(cloneBody, this.status,
@@ -4686,27 +5025,42 @@ var ResponseCtor = function Response(body, init) {
   if (!(this instanceof ResponseCtor)) {
     throw new TypeError("Response constructor requires new");
   }
-  var blobBody = blobBodyOf(body);
-  var bytes = (body === undefined || body === null) ? []
-    : blobBody ? blobBody.bytes : utf8Encode(domString(body));
+  var extracted = (body === undefined || body === null)
+    ? null : extractBody(body);
+  var bytes = extracted ? extracted.bytes : [];
   var status = 200, statusText = "", headersList = [];
   if (init && typeof init === "object") {
-    if (typeof init.status === "number") {
-      status = Math.floor(init.status);
+    if (init.status !== undefined) {
+      status = Math.floor(Number(init.status));
     }
-    if (typeof init.statusText === "string") {
-      statusText = init.statusText;
+    if (init.statusText !== undefined) {
+      statusText = domString(init.statusText);
     }
     if (init.headers !== undefined) {
       headersList = parseHeadersInit(init.headers);
     }
   }
+  if (!(status >= 200 && status <= 599)) {
+    throw new RangeError(
+      "Response: status must be in the range 200-599");
+  }
+  if (/[^\t\x20-\x7e\x80-\xff]/.test(statusText)) {
+    throw new TypeError("Response: invalid statusText");
+  }
+  if (extracted && [204, 205, 304].indexOf(status) >= 0) {
+    throw new TypeError(
+      "Response: status " + status + " cannot have a body");
+  }
+  if (extracted) {
+    setContentTypeIfAbsent(headersList, extracted.contentType);
+  }
   var record = makeBodyRecord(headersList, "", false);
   record.bytes = bytes;
   record.complete = true;
+  record.hasBody = !!extracted;
   return makeResponseObject(record, status,
     statusText === "" ? defaultStatusText(status) : statusText,
-    "default");
+    "default", this);
 };
 ResponseCtor.prototype = ResponseProto;
 Object.defineProperty(ResponseProto, "constructor",
@@ -4733,113 +5087,255 @@ ResponseCtor.redirect = function (url, status) {
     { status: code, headers: { Location: String(url) } });
 };
 ResponseCtor.error = function () {
-  var r = new ResponseCtor(null, { status: 0, statusText: "" });
-  try {
-    Object.defineProperty(r, "type", { value: "error" });
-  } catch (e) {}
-  return r;
+  var record = makeBodyRecord([], "", false);
+  record.complete = true;
+  record.hasBody = false;
+  return makeResponseObject(record, 0, "", "error");
 };
 
 // --- Request (bindings/fetch.rs install_request_prototype) ---
+// REST round R1: full init fields, body reads over the
+// stored bytes (bodyUsed/disturbed like Response), clone
+// carries the body, method/URL validation per Fetch spec.
 var requestState = new WeakMap(); // Request -> stored record
 var RequestProto = {};
 Object.defineProperty(RequestProto, Symbol.toStringTag,
   { value: "Request", configurable: true });
-defGetter(RequestProto, "url", function () {
-  var st = (this && typeof this === "object")
-    ? requestState.get(this) : undefined;
-  return st ? st.url : "";
-});
-defGetter(RequestProto, "method", function () {
-  var st = (this && typeof this === "object")
-    ? requestState.get(this) : undefined;
-  return st ? st.method : "";
-});
-defGetter(RequestProto, "headers", function () {
-  var st = (this && typeof this === "object")
-    ? requestState.get(this) : undefined;
+function requestRecord(self) {
+  var st = (self && typeof self === "object")
+    ? requestState.get(self) : undefined;
   if (!st) {
     throw new TypeError("called on a non-Request object");
   }
+  return st;
+}
+["url", "method", "mode", "credentials", "cache", "redirect",
+ "referrer", "referrerPolicy", "integrity", "keepalive",
+ "destination"].forEach(function (prop) {
+  defGetter(RequestProto, prop, function () {
+    return requestRecord(this)[prop];
+  });
+});
+defGetter(RequestProto, "headers", function () {
+  var st = requestRecord(this);
   if (!st.headersObj) st.headersObj = makeHeaders(st.headers);
   return st.headersObj;
 });
 defGetter(RequestProto, "signal", function () {
-  var st = (this && typeof this === "object")
-    ? requestState.get(this) : undefined;
-  return st && st.signal ? st.signal : null;
+  var st = requestRecord(this);
+  if (!st.signal) {
+    var controller = new AbortControllerCtor();
+    st.signal = controller.signal;
+  }
+  return st.signal;
 });
-// api178.js Request.clone (body bytes not carried).
-defMethod(RequestProto, "clone", function () {
-  return new RequestCtor(this.url, {
-    method: this.method, headers: this.headers,
-    signal: this.signal
+defGetter(RequestProto, "bodyUsed", function () {
+  return requestRecord(this).disturbed;
+});
+defGetter(RequestProto, "body", function () {
+  var st = requestRecord(this);
+  if (st.body === null) return null;
+  if (!st.bodyStream) {
+    var record = makeBodyRecord(st.headers, st.url, false);
+    record.bytes = st.body.slice();
+    record.complete = true;
+    st.bodyRecord = record;
+    makeBodyStream(record);
+    st.bodyStream = record.stream;
+  }
+  return st.bodyStream;
+});
+function readRequestBody(self, kind) {
+  var st;
+  try {
+    st = requestRecord(self);
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  if (st.disturbed ||
+      (st.bodyStream && st.bodyStream.locked)) {
+    return Promise.reject(new TypeError(
+      "Body is disturbed or locked"));
+  }
+  st.disturbed = true;
+  var record = makeBodyRecord(st.headers, st.url, false);
+  record.bytes = st.body === null ? [] : st.body.slice();
+  record.complete = true;
+  try {
+    return Promise.resolve(bodyValue(record, kind));
+  } catch (e) {
+    return Promise.reject(e);
+  }
+}
+["text", "json", "blob", "arrayBuffer", "formData", "bytes"]
+  .forEach(function (kind) {
+    defMethod(RequestProto, kind, function () {
+      return readRequestBody(this, kind);
+    });
   });
+defMethod(RequestProto, "clone", function () {
+  var st = requestRecord(this);
+  if (st.disturbed ||
+      (st.bodyStream && st.bodyStream.locked)) {
+    throw new TypeError("Body is disturbed or locked");
+  }
+  var clone = new RequestCtor(st.url, {
+    method: st.method, headers: st.headers,
+    signal: st.signal || undefined, mode: st.mode,
+    credentials: st.credentials, cache: st.cache,
+    redirect: st.redirect, referrer: st.referrer || undefined,
+    referrerPolicy: st.referrerPolicy,
+    integrity: st.integrity, keepalive: st.keepalive
+  });
+  var cloneState = requestState.get(clone);
+  cloneState.body = st.body === null ? null : st.body.slice();
+  return clone;
 });
 function validFetchUrl(url) {
-  return url.indexOf("http://") === 0 ||
-         url.indexOf("https://") === 0 ||
-         url[0] === "/";
+  var m = /^https?:\/\/([^\/?#]+)/.exec(url);
+  if (!m) return false;
+  var host = m[1].split("@").pop();
+  if (host.indexOf("[") >= 0 || host.indexOf("]") >= 0) {
+    return /^\[[0-9A-Fa-f:]+\](:\d+)?$/.test(host);
+  }
+  return host.length > 0 && !/[\s<>^`{|}]/.test(host);
+}
+function resolveFetchUrl(url) {
+  var resolved = hStr(OP_RESOLVE_URL, 0, url);
+  return resolved || url;
+}
+function normalizeMethod(method, what) {
+  var m = domString(method);
+  if (!validHeaderName(m)) {
+    throw new TypeError(what + ": invalid method \"" + m + "\"");
+  }
+  var upper = m.toUpperCase();
+  if (upper === "CONNECT" || upper === "TRACE" ||
+      upper === "TRACK") {
+    throw new TypeError(
+      what + ": forbidden method \"" + upper + "\"");
+  }
+  if (["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"]
+      .indexOf(upper) >= 0) {
+    return upper;
+  }
+  return m;
+}
+function requestDefaults(url) {
+  return {
+    url: url, method: "GET", headers: [], body: null,
+    signal: null, headersObj: null, mode: "cors",
+    credentials: "same-origin", cache: "default",
+    redirect: "follow", referrer: "about:client",
+    referrerPolicy: "", integrity: "", keepalive: false,
+    destination: "", disturbed: false, bodyStream: null,
+    bodyRecord: null
+  };
+}
+function applyRequestInit(stored, init, what) {
+  if (!init || typeof init !== "object") return;
+  if (init.method !== undefined) {
+    stored.method = normalizeMethod(init.method, what);
+  }
+  if (init.headers !== undefined) {
+    stored.headers = parseHeadersInit(init.headers);
+    stored.headersObj = null;
+  }
+  if (init.body !== undefined && init.body !== null) {
+    var extracted = extractBody(init.body);
+    stored.body = extracted.bytes;
+    setContentTypeIfAbsent(stored.headers,
+      extracted.contentType);
+    stored.headersObj = null;
+  }
+  var enums = [
+    ["mode", ["navigate", "same-origin", "no-cors", "cors"]],
+    ["credentials", ["omit", "same-origin", "include"]],
+    ["cache", ["default", "no-store", "reload", "no-cache",
+      "force-cache", "only-if-cached"]],
+    ["redirect", ["follow", "error", "manual"]],
+    ["referrerPolicy", ["", "no-referrer",
+      "no-referrer-when-downgrade", "same-origin", "origin",
+      "strict-origin", "origin-when-cross-origin",
+      "strict-origin-when-cross-origin", "unsafe-url"]]
+  ];
+  enums.forEach(function (pair) {
+    if (init[pair[0]] !== undefined) {
+      var value = domString(init[pair[0]]);
+      if (pair[1].indexOf(value) < 0) {
+        throw new TypeError(what + ": invalid " + pair[0] +
+          " \"" + value + "\"");
+      }
+      stored[pair[0]] = value;
+    }
+  });
+  if (init.referrer !== undefined) {
+    stored.referrer = domString(init.referrer);
+  }
+  if (init.integrity !== undefined) {
+    stored.integrity = domString(init.integrity);
+  }
+  if (init.keepalive !== undefined) {
+    stored.keepalive = !!init.keepalive;
+  }
+  if (init.signal !== undefined && init.signal !== null) {
+    if (typeof init.signal === "object" &&
+        signalState.has(init.signal)) {
+      stored.signal = init.signal;
+    } else {
+      throw new TypeError(
+        what + ": signal is not an AbortSignal");
+    }
+  }
 }
 var RequestCtor = function Request(input, init) {
   if (!(this instanceof RequestCtor)) {
     throw new TypeError("Request constructor requires new");
   }
   var stored;
-  if (typeof input === "string") {
-    stored = { url: input, method: "GET", headers: [],
-               body: null, signal: null, headersObj: null };
+  if (typeof input === "string" ||
+      (input && typeof input === "object" &&
+       typeof input.href === "string" &&
+       !requestState.has(input))) {
+    var urlText = typeof input === "string"
+      ? input : input.href;
+    stored = requestDefaults(resolveFetchUrl(urlText));
   } else if (input && typeof input === "object" &&
              requestState.has(input)) {
     var src = requestState.get(input);
-    stored = { url: src.url, method: src.method,
-               headers: src.headers.map(function (p) {
-                 return [p[0], p[1]];
-               }),
-               body: src.body, signal: src.signal,
-               headersObj: null };
+    if (src.disturbed) {
+      throw new TypeError("Body is disturbed or locked");
+    }
+    stored = requestDefaults(src.url);
+    ["method", "mode", "credentials", "cache", "redirect",
+     "referrer", "referrerPolicy", "integrity", "keepalive",
+     "destination", "signal"].forEach(function (prop) {
+      stored[prop] = src[prop];
+    });
+    stored.headers = src.headers.map(function (p) {
+      return [p[0], p[1]];
+    });
+    stored.body = src.body === null ? null : src.body.slice();
+    if (!init || init.body === undefined) {
+      // Constructing from a Request disturbs its body when
+      // the body is carried over (Fetch spec).
+      if (src.body !== null) src.disturbed = true;
+    }
   } else {
     throw new TypeError(
       "Request: input is not a URL string or Request");
   }
-  if (init && typeof init === "object") {
-    if (typeof init.method === "string") {
-      stored.method = init.method.toUpperCase();
-    }
-    if (init.headers !== undefined) {
-      stored.headers = parseHeadersInit(init.headers);
-      stored.headersObj = null;
-    }
-    if (init.body !== undefined && init.body !== null) {
-      var reqEntries = formEntriesOf(init.body);
-      var reqBlob = blobBodyOf(init.body);
-      if (reqEntries) {
-        stored.body = utf8Encode(encodeFormBody(init.body));
-        addFormContentType(stored.headers);
-        stored.headersObj = null;
-      } else if (reqBlob) {
-        stored.body = reqBlob.bytes;
-        addBlobContentType(stored.headers, reqBlob.type);
-        stored.headersObj = null;
-      } else {
-        stored.body = utf8Encode(domString(init.body));
-      }
-    }
-    if (init.signal !== undefined && init.signal !== null) {
-      if (typeof init.signal === "object" &&
-          signalState.has(init.signal)) {
-        stored.signal = init.signal;
-      } else {
-        throw new TypeError("Request: signal is not an AbortSignal");
-      }
-    }
-  }
+  applyRequestInit(stored, init, "Request");
   if (!validFetchUrl(stored.url)) {
     throw new TypeError("Request: invalid URL");
   }
-  var obj = Object.create(RequestProto);
-  requestState.set(obj, stored);
-  return obj;
+  if (stored.body !== null &&
+      (stored.method === "GET" || stored.method === "HEAD")) {
+    throw new TypeError(
+      "Request: GET/HEAD requests cannot have a body");
+  }
+  requestState.set(this, stored);
+  return this;
 };
 RequestCtor.prototype = RequestProto;
 Object.defineProperty(RequestProto, "constructor",
@@ -4901,93 +5397,49 @@ function abortFetchEntry(id) {
   // XHR entries are aborted through the XHR object itself,
   // never through a signal (no signal surface on XHR).
 }
+// Performance resource entries (round R4): fetch/XHR
+// completions report through the css_obs_family hook, the
+// QuickJS bindings/fetch.rs report_resource_entry shape.
+function reportResourceEntry(url, initiator, startedAt,
+                             status, transferSize) {
+  try {
+    var perf = globalThis.performance;
+    if (perf && typeof perf.__plutoAddResourceEntry ===
+        "function" && url) {
+      var now = perf.now();
+      perf.__plutoAddResourceEntry(url, initiator,
+        startedAt, Math.max(0, now - startedAt),
+        transferSize || 0, status || 0);
+    }
+  } catch (e) { /* timeline is best-effort */ }
+}
+function perfNowSafe() {
+  var perf = globalThis.performance;
+  return perf && typeof perf.now === "function"
+    ? perf.now() : 0;
+}
 function fetchFn(input, init) {
   return new Promise(function (resolve, reject) {
-    var method = "GET", headersList = [], body = null,
-        signal = null, url;
-    if (typeof input === "string") {
-      url = input;
-    } else if (input && typeof input === "object" &&
-               requestState.has(input)) {
-      var stored = requestState.get(input);
-      method = stored.method;
-      headersList = stored.headers.map(function (p) {
-        return [p[0], p[1]];
-      });
-      body = stored.body;
-      signal = stored.signal;
-      url = stored.url;
-    } else if (input && typeof input === "object" &&
-               typeof input.url === "string") {
-      url = input.url;
-    } else {
-      reject(new TypeError(
-        "fetch: input is not a URL string or Request"));
+    var stored;
+    try {
+      // Build through the Request constructor so fetch and
+      // Request share validation/body extraction exactly.
+      stored = requestState.get(new RequestCtor(input, init));
+    } catch (e) {
+      reject(e);
       return;
     }
-    if (!validFetchUrl(url)) {
-      reject(new TypeError("fetch: invalid URL"));
-      return;
-    }
-    var mode = "cors", credentials = "same-origin";
-    if (init && typeof init === "object") {
-      if (typeof init.method === "string") {
-        method = init.method.toUpperCase();
-      }
-      if (init.headers !== undefined) {
-        headersList = parseHeadersInit(init.headers);
-      }
-      if (init.body !== undefined && init.body !== null) {
-        var bodyEntries = formEntriesOf(init.body);
-        var fetchBlob = blobBodyOf(init.body);
-        if (bodyEntries) {
-          body = utf8Encode(encodeFormBody(init.body));
-          addFormContentType(headersList);
-        } else if (fetchBlob) {
-          body = fetchBlob.bytes;
-          addBlobContentType(headersList, fetchBlob.type);
-        } else {
-          body = utf8Encode(domString(init.body));
-        }
-      }
-      if (typeof init.mode === "string") {
-        if (["navigate", "same-origin", "no-cors", "cors"]
-            .indexOf(init.mode) < 0) {
-          reject(new TypeError(
-            "fetch: invalid mode \"" + init.mode + "\""));
-          return;
-        }
-        mode = init.mode;
-      }
-      if (typeof init.credentials === "string") {
-        if (["omit", "same-origin", "include"]
-            .indexOf(init.credentials) < 0) {
-          reject(new TypeError("fetch: invalid credentials \"" +
-            init.credentials + "\""));
-          return;
-        }
-        credentials = init.credentials;
-      }
-      // cache/redirect/referrer/etc.: accepted, no QuickJS
-      // semantics to mirror (the backend decides).
-      if (init.signal !== undefined && init.signal !== null) {
-        if (typeof init.signal === "object" &&
-            signalState.has(init.signal)) {
-          signal = init.signal;
-        } else {
-          reject(new TypeError("fetch: signal is not an AbortSignal"));
-          return;
-        }
-      }
-    }
+    var signal = stored.signal;
     if (signal && signalState.get(signal).aborted) {
       reject(abortErrorPlain());
       return;
     }
     var id = startHostFetch({
-      url: url, method: method, headers: headersList,
-      bodyB64: body === null ? null : b64Encode(body),
-      mode: mode, credentials: credentials
+      url: stored.url, method: stored.method,
+      headers: stored.headers,
+      bodyB64: stored.body === null ? null
+        : b64Encode(stored.body),
+      mode: stored.mode, credentials: stored.credentials
     });
     if (!(id > 0)) {
       reject(new TypeError("fetch: no fetch backend installed"));
@@ -4995,7 +5447,8 @@ function fetchFn(input, init) {
     }
     fetchEntries.set(id, {
       kind: "fetch", resolve: resolve, reject: reject,
-      body: null, url: url, signal: signal
+      body: null, url: stored.url, signal: signal,
+      startedAt: perfNowSafe(), status: 0, bytes: 0
     });
     if (signal) signalState.get(signal).fetchIds.push(id);
   });
@@ -5027,6 +5480,7 @@ function handleFetchEvent(event) {
       entry.body = body;
       var statusText = event.statusText === ""
         ? defaultStatusText(event.status) : event.statusText;
+      entry.status = event.status;
       var response = makeResponseObject(body, event.status,
         statusText, event.responseType);
       var resolve = entry.resolve;
@@ -5055,6 +5509,9 @@ function handleFetchEvent(event) {
     } else if (event.kind === "done") {
       fetchEntries.delete(event.id);
       detachSignal(entry, event.id);
+      reportResourceEntry(entry.url, "fetch",
+        entry.startedAt || 0, entry.status || 0,
+        entry.body ? entry.body.bytes.length : 0);
       if (entry.body) finishBody(entry.body, null);
     } else if (event.kind === "error") {
       fetchEntries.delete(event.id);
@@ -5089,6 +5546,7 @@ function fireXhrEvent(st, type, loaded, total) {
   if (loaded !== undefined) {
     event.loaded = loaded;
     event.total = total;
+    event.lengthComputable = total > 0;
   }
   dispatchCore(st.obj, event, type, null);
 }
@@ -5157,6 +5615,9 @@ function handleXhrEvent(entry, event) {
     } else if (event.kind === "done") {
       cancelXhrTimer(st);
       fetchEntries.delete(event.id);
+      reportResourceEntry(st.responseUrl || st.url,
+        "xmlhttprequest", entry.startedAt || 0, st.status,
+        st.responseBody.length);
       st.sendFlag = false;
       st.fetchId = null;
       st.readyState = 4;
@@ -5198,7 +5659,12 @@ defGetter(XhrProto, "responseURL", function () {
 });
 defGetter(XhrProto, "responseText", function () {
   var st = xhrState.get(this);
-  if (!st || (st.readyState !== 3 && st.readyState !== 4)) {
+  if (!st) return "";
+  if (st.responseType !== "" && st.responseType !== "text") {
+    throw domError("InvalidStateError",
+      "responseText is only available for text responses");
+  }
+  if (st.readyState !== 3 && st.readyState !== 4) {
     return "";
   }
   return utf8Decode(st.responseBody);
@@ -5210,14 +5676,96 @@ defGetter(XhrProto, "response", function () {
     return utf8Decode(st.responseBody);
   }
   if (st.responseType === "json") {
-    if (!st.responseBody.length) return null;
+    if (st.readyState !== 4 || !st.responseBody.length) {
+      return null;
+    }
     try {
       return JSON.parse(utf8Decode(st.responseBody));
     } catch (e) {
       return null;
     }
   }
+  if (st.readyState !== 4) return null;
+  if (st.responseType === "arraybuffer") {
+    var makeBuffer = globalThis.__plutoMakeArrayBuffer;
+    return typeof makeBuffer === "function"
+      ? makeBuffer(st.responseBody.slice())
+      : { byteLength: st.responseBody.length };
+  }
+  if (st.responseType === "blob") {
+    var makeBlob = globalThis.__plutoMakeBlob;
+    var blobType = st.mimeOverride || "";
+    if (!blobType) {
+      st.responseHeaders.forEach(function (pair) {
+        if (!blobType &&
+            pair[0].toLowerCase() === "content-type") {
+          blobType = pair[1];
+        }
+      });
+    }
+    return typeof makeBlob === "function"
+      ? makeBlob(st.responseBody.slice(), blobType)
+      : { size: st.responseBody.length, type: blobType };
+  }
+  // "document": parsed by the SOAP round's xml_family.js
+  // hook; null for a non-XML/HTML response (spec).
+  if (st.responseType === "document") {
+    return xhrXmlDocument(st);
+  }
   return null;
+});
+// XHR document response (R2): final MIME type decides —
+// XML MIME parses as XML, text/html only when responseType
+// is "document", anything else null. Parsed once, cached
+// (identity stable across accesses, reset on open).
+function xhrXmlDocument(st) {
+  if (!st || st.readyState !== 4) return null;
+  if (st.responseType !== "" && st.responseType !== "document") {
+    return null;
+  }
+  if (st.xmlDocSet) return st.xmlDoc;
+  var mime = st.mimeOverride || "";
+  if (!mime) {
+    st.responseHeaders.forEach(function (pair) {
+      if (!mime && pair[0].toLowerCase() === "content-type") {
+        mime = pair[1];
+      }
+    });
+  }
+  var essence = mime.split(";")[0].trim().toLowerCase();
+  var doc = null;
+  var parse = globalThis.__plutoXmlParseForXhr;
+  if (typeof parse === "function" &&
+      !(essence === "text/html" &&
+        st.responseType !== "document")) {
+    doc = parse(utf8Decode(st.responseBody), mime);
+  }
+  st.xmlDoc = doc;
+  st.xmlDocSet = true;
+  return doc;
+}
+defGetter(XhrProto, "responseXML", function () {
+  return xhrXmlDocument(xhrState.get(this));
+});
+defGetter(XhrProto, "upload", function () {
+  var st = xhrState.get(this);
+  if (!st) {
+    throw new TypeError(
+      "called on a non-XMLHttpRequest object");
+  }
+  if (!st.uploadObj) {
+    var upload = Object.create(
+      globalThis.XMLHttpRequestUpload
+        ? globalThis.XMLHttpRequestUpload.prototype
+        : EventTargetProto);
+    standaloneTargets.add(upload);
+    ["loadstart", "progress", "abort", "error", "load",
+     "timeout", "loadend"].forEach(function (type) {
+      defineHandlerProperty(upload, type, upload);
+    });
+    st.uploadObj = upload;
+  }
+  return st.uploadObj;
 });
 defAccessor(XhrProto, "responseType",
   function () {
@@ -5227,12 +5775,8 @@ defAccessor(XhrProto, "responseType",
   function (value) {
     var st = xhrRecord(this);
     var v = domString(value);
-    if (v !== "" && v !== "text" && v !== "json") {
-      if (v === "arraybuffer" || v === "blob" ||
-          v === "document") {
-        throw new TypeError(
-          "responseType \"" + v + "\" is not supported yet");
-      }
+    if (["", "text", "json", "arraybuffer", "blob", "document"]
+        .indexOf(v) < 0) {
       throw new TypeError(
         "responseType: invalid value \"" + v + "\"");
     }
@@ -5328,6 +5872,8 @@ defMethod(XhrProto, "open",
     st.statusText = "";
     st.responseHeaders = [];
     st.responseBody = [];
+    st.xmlDoc = null;
+    st.xmlDocSet = false;
     st.sendFlag = false;
     if (user !== undefined && user !== null) {
       var creds = domString(user) + ":" +
@@ -5369,20 +5915,18 @@ defMethod(XhrProto, "send", function (body) {
       "send: request already sent");
   }
   var bodyBytes = null, contentType = null;
-  if (body !== undefined && body !== null) {
-    if (typeof body === "string") {
-      bodyBytes = utf8Encode(body);
-      contentType = "text/plain;charset=UTF-8";
-    } else if (formEntriesOf(body)) {
-      // FormData/URLSearchParams (stage G): QuickJS XHR
-      // URL-encodes the __entries pairs.
-      bodyBytes = utf8Encode(encodeFormBody(body));
-      contentType =
-        "application/x-www-form-urlencoded;charset=UTF-8";
-    } else {
+  if (body !== undefined && body !== null &&
+      st.method !== "GET" && st.method !== "HEAD") {
+    if (typeof body === "object" &&
+        !isFormDataBody(body) && !formEntriesOf(body) &&
+        !blobBodyOf(body)) {
       throw new TypeError(
-        "send: body must be a string, FormData, or URLSearchParams");
+        "send: body must be a string, FormData, " +
+        "URLSearchParams, Blob, or BufferSource");
     }
+    var extracted = extractBody(body);
+    bodyBytes = extracted.bytes;
+    contentType = extracted.contentType;
   }
   var headersList = st.requestHeaders.map(function (p) {
     return [p[0], p[1]];
@@ -5406,7 +5950,8 @@ defMethod(XhrProto, "send", function (body) {
   st.sendFlag = true;
   st.fetchId = id;
   st.responseUrl = st.url;
-  fetchEntries.set(id, { kind: "xhr", xhr: st });
+  fetchEntries.set(id, { kind: "xhr", xhr: st,
+    startedAt: perfNowSafe() });
   if (st.timeoutMs > 0) {
     st.timeoutTimer = setTimeoutFn(function () {
       st.timeoutTimer = null;
@@ -5418,7 +5963,20 @@ defMethod(XhrProto, "send", function (body) {
       fireXhrEvent(st, "loadend");
     }, st.timeoutMs);
   }
-  fireXhrEvent(st, "loadstart");
+  fireXhrEvent(st, "loadstart", 0, 0);
+  if (bodyBytes !== null && bodyBytes.length > 0 &&
+      st.uploadObj) {
+    var uploadLen = bodyBytes.length;
+    ["loadstart", "progress", "load", "loadend"]
+      .forEach(function (type) {
+        var loaded = type === "loadstart" ? 0 : uploadLen;
+        var event = new EventCtor(type);
+        event.loaded = loaded;
+        event.total = uploadLen;
+        event.lengthComputable = true;
+        dispatchCore(st.uploadObj, event, type, null);
+      });
+  }
 });
 defMethod(XhrProto, "abort", function () {
   var st = xhrRecord(this);
@@ -5428,6 +5986,14 @@ defMethod(XhrProto, "abort", function () {
   fireXhrEvent(st, "readystatechange");
   fireXhrEvent(st, "abort");
   fireXhrEvent(st, "loadend");
+});
+defMethod(XhrProto, "overrideMimeType", function (mime) {
+  var st = xhrRecord(this);
+  if (st.readyState === 3 || st.readyState === 4) {
+    throw domError("InvalidStateError",
+      "overrideMimeType: response already received");
+  }
+  st.mimeOverride = domString(mime);
 });
 defMethod(XhrProto, "getResponseHeader", function (name) {
   var st = xhrRecord(this);
@@ -5453,6 +6019,9 @@ defMethod(XhrProto, "getAllResponseHeaders", function () {
   var seen = [];
   st.responseHeaders.forEach(function (pair) {
     var lower = pair[0].toLowerCase();
+    if (lower === "set-cookie" || lower === "set-cookie2") {
+      return;
+    }
     if (seen.indexOf(lower) >= 0) return;
     seen.push(lower);
     var values = [];
@@ -5467,14 +6036,16 @@ var XhrCtor = function XMLHttpRequest() {
   if (!(this instanceof XhrCtor)) {
     throw new TypeError("XMLHttpRequest constructor requires new");
   }
-  var obj = Object.create(XhrProto);
+  var obj = this;
   standaloneTargets.add(obj);
   var st = {
     obj: obj, readyState: 0, method: "", url: "",
     requestHeaders: [], status: 0, statusText: "",
     responseHeaders: [], responseBody: [], responseType: "",
     timeoutMs: 0, withCredentials: false, sendFlag: false,
-    responseUrl: "", timeoutTimer: null, fetchId: null
+    responseUrl: "", timeoutTimer: null, fetchId: null,
+    mimeOverride: null, uploadObj: null,
+    xmlDoc: null, xmlDocSet: false
   };
   xhrState.set(obj, st);
   ["readystatechange", "loadstart", "progress", "load",
@@ -5491,6 +6062,22 @@ XhrCtor.OPENED = 1;
 XhrCtor.HEADERS_RECEIVED = 2;
 XhrCtor.LOADING = 3;
 XhrCtor.DONE = 4;
+[["UNSENT", 0], ["OPENED", 1], ["HEADERS_RECEIVED", 2],
+ ["LOADING", 3], ["DONE", 4]].forEach(function (pair) {
+  Object.defineProperty(XhrProto, pair[0],
+    { value: pair[1], enumerable: true });
+});
+var XhrUploadProto = Object.create(EventTargetProto);
+Object.defineProperty(XhrUploadProto, Symbol.toStringTag,
+  { value: "XMLHttpRequestUpload", configurable: true });
+var XhrUploadCtor = function XMLHttpRequestUpload() {
+  throw new TypeError("Illegal constructor");
+};
+XhrUploadCtor.prototype = XhrUploadProto;
+Object.defineProperty(XhrUploadProto, "constructor",
+  { value: XhrUploadCtor, writable: true,
+    configurable: true });
+globalThis.XMLHttpRequestUpload = XhrUploadCtor;
 
 // --- Storage (bindings/storage.rs + spec surface) ---
 // QuickJS installs plain objects with own methods and no
@@ -5543,7 +6130,15 @@ function storageKindOf(self) {
 defGetter(StorageProto, "length", function () {
   var kind = storageKind.get(this);
   if (!kind) return 0;
-  return storageCall(kind, { action: "length" });
+  var length = 0;
+  try {
+    length = storageCall(kind, { action: "length" });
+  } catch (e) {
+    // Opaque origin: length reads 0, other ops throw
+    // SecurityError (QuickJS house shape).
+    if (!e || e.name !== "SecurityError") throw e;
+  }
+  return length;
 });
 defMethod(StorageProto, "getItem", function (name) {
   return storageCall(storageKindOf(this),
@@ -5617,6 +6212,10 @@ function makeStorage(kind) {
       var desc = Object.getOwnPropertyDescriptor(t, prop);
       if (desc) return desc;
       if (typeof prop !== "string") return undefined;
+      // Prototype members are not named properties; asking
+      // the backend for "length" etc. would throw on an
+      // opaque origin during Proxy invariant checks.
+      if (prop in StorageProto) return undefined;
       // Mirror first (see storageMirror note): no host call
       // during Object.keys enumeration for prelude writes.
       var mirror = storageMirror[kind];
@@ -5642,7 +6241,7 @@ function fireStorageEvent(local, key, oldValue, newValue, url) {
   event.oldValue = oldValue;
   event.newValue = newValue;
   event.url = url;
-  event.storageArea = local ? localStorageObj : sessionStorageObj;
+  event.storageArea = local ? globalThis.localStorage : globalThis.sessionStorage;
   var counter = { n: 0 };
   dispatchCore(globalThis, event, "storage", counter);
   return counter.n;
@@ -6495,9 +7094,8 @@ S.b64Decode = b64Decode;
       }
       entries = formOp(h, "entries", "") || [];
     }
-    var obj = Object.create(FormDataProto);
-    obj.__entries = entries;
-    return obj;
+    this.__entries = entries;
+    return this;
   };
   FormDataCtor.prototype = FormDataProto;
   Object.defineProperty(FormDataProto, "constructor",
@@ -6510,10 +7108,34 @@ S.b64Decode = b64Decode;
     }
     return self.__entries;
   }
-  defMethod(FormDataProto, "append", function (name, value) {
-    entriesOf(this, "FormData")
-      .push([domString(name), domString(value)]);
-  });
+  function formDataValue(value, filename) {
+    // Blob/File values stay File entries (XHR spec): a Blob
+    // becomes a File named "blob" (or the filename arg); a
+    // File keeps its name unless filename overrides it.
+    if (value && typeof value === "object" &&
+        typeof globalThis.Blob === "function" &&
+        value instanceof globalThis.Blob) {
+      var isFile = typeof globalThis.File === "function" &&
+        value instanceof globalThis.File;
+      if (isFile && filename === undefined) return value;
+      var makeFile = globalThis.__plutoMakeFile;
+      var hook = globalThis.__plutoBodyBytes;
+      var rec = typeof hook === "function" ? hook(value) : null;
+      if (rec && typeof makeFile === "function") {
+        return makeFile(rec.bytes,
+          filename !== undefined ? domString(filename)
+            : (isFile ? value.name : "blob"),
+          rec.type, isFile ? value.lastModified : undefined);
+      }
+      return value;
+    }
+    return domString(value);
+  }
+  defMethod(FormDataProto, "append",
+    function (name, value, filename) {
+      entriesOf(this, "FormData").push(
+        [domString(name), formDataValue(value, filename)]);
+    });
   defMethod(FormDataProto, "delete", function (name) {
     var entries = entriesOf(this, "FormData");
     var want = domString(name);
@@ -6541,9 +7163,11 @@ S.b64Decode = b64Decode;
   defMethod(FormDataProto, "has", function (name) {
     return this.get(name) !== null;
   });
-  defMethod(FormDataProto, "set", function (name, value) {
-    var entries = entriesOf(this, "FormData");
-    var want = domString(name), text = domString(value);
+  defMethod(FormDataProto, "set",
+    function (name, value, filename) {
+      var entries = entriesOf(this, "FormData");
+      var want = domString(name);
+      var text = formDataValue(value, filename);
     var seen = false;
     this.__entries = entries.filter(function (p) {
       if (p[0] !== want) return true;
@@ -6724,10 +7348,9 @@ S.b64Decode = b64Decode;
         entries = parseQuery(text);
       }
     }
-    var obj = Object.create(SearchParamsProto);
-    obj.__entries = entries;
-    if (rawText !== null) obj.__rawText = rawText;
-    return obj;
+    this.__entries = entries;
+    if (rawText !== null) this.__rawText = rawText;
+    return this;
   };
   SearchParamsCtor.prototype = SearchParamsProto;
   Object.defineProperty(SearchParamsProto, "constructor",
@@ -6750,31 +7373,46 @@ S.b64Decode = b64Decode;
     });
     return out;
   });
-  defMethod(SearchParamsProto, "has", function (name) {
+  defMethod(SearchParamsProto, "has", function (name, value) {
     var entries = entriesOf(this, "URLSearchParams");
     var want = domString(name);
-    return entries.some(function (p) { return p[0] === want; });
+    var wantValue = value === undefined ? undefined
+      : domString(value);
+    return entries.some(function (p) {
+      return p[0] === want &&
+        (wantValue === undefined || p[1] === wantValue);
+    });
   });
   defMethod(SearchParamsProto, "set", function (name, value) {
     var entries = entriesOf(this, "URLSearchParams");
     delete this.__rawText;
     var want = domString(name);
+    var seen = false;
     this.__entries = entries.filter(function (p) {
-      return p[0] !== want;
+      if (p[0] !== want) return true;
+      if (!seen) {
+        seen = true;
+        p[1] = domString(value);
+        return true;
+      }
+      return false;
     });
-    this.__entries.push([want, domString(value)]);
+    if (!seen) this.__entries.push([want, domString(value)]);
   });
   defMethod(SearchParamsProto, "append", function (name, value) {
     delete this.__rawText;
     entriesOf(this, "URLSearchParams")
       .push([domString(name), domString(value)]);
   });
-  defMethod(SearchParamsProto, "delete", function (name) {
+  defMethod(SearchParamsProto, "delete", function (name, value) {
     var entries = entriesOf(this, "URLSearchParams");
     delete this.__rawText;
     var want = domString(name);
+    var wantValue = value === undefined ? undefined
+      : domString(value);
     this.__entries = entries.filter(function (p) {
-      return p[0] !== want;
+      return !(p[0] === want &&
+        (wantValue === undefined || p[1] === wantValue));
     });
   });
   defMethod(SearchParamsProto, "toString", function () {
@@ -7356,10 +7994,10 @@ S.b64Decode = b64Decode;
   // and mutation records are plain objects (no
   // MutationRecord/ResizeObserverEntry/
   // IntersectionObserverEntry constructors), callbacks run
-  // with this === window, ResizeObserver sizes come from the
-  // host's layout measurement (observer record: real
-  // content/border split + content offset; device-pixel size
-  // equals content size, no DPR plumbing),
+  // with this === the observer (spec), ResizeObserver sizes
+  // come from the host's layout measurement (observer record:
+  // real content/border split + content offset; device-pixel
+  // size equals content size, no DPR plumbing),
   // IntersectionObserver rootBounds is always
   // a rect, customized built-in elements throw
   // NotSupportedError, and there is no ElementInternals.
@@ -7485,7 +8123,7 @@ S.b64Decode = b64Decode;
         var entry = mutationObservers.get(id);
         if (!entry) return;
         try {
-          entry.cb.call(globalThis,
+          entry.cb.call(entry.instance,
             records.map(mutationRecordToJs), entry.instance);
         } catch (e) {
           errors.push(errorMessage(e));
@@ -7699,7 +8337,7 @@ S.b64Decode = b64Decode;
         var entry = resizeObservers.get(batch.id);
         if (!entry) return;
         try {
-          entry.cb.call(globalThis,
+          entry.cb.call(entry.instance,
             batch.entries.map(resizeEntryToJs), entry.instance);
         } catch (e) {
           outcome.errors.push(errorMessage(e));
@@ -7968,7 +8606,7 @@ S.b64Decode = b64Decode;
       var entry = intersectionObservers.get(batch.id);
       if (!entry) return;
       try {
-        entry.cb.call(globalThis,
+        entry.cb.call(entry.instance,
           batch.entries.map(intersectionEntryToJs),
           entry.instance);
       } catch (e) {
@@ -8644,7 +9282,7 @@ S.b64Decode = b64Decode;
     }
     throw new TypeError("Illegal constructor");
   }
-  HTMLElementShim.prototype = ElementProto;
+  HTMLElementShim.prototype = S.HTMLElementProto;
   Object.defineProperty(HTMLElementShim, "name",
     { value: "HTMLElement" });
 
@@ -10323,6 +10961,39 @@ S.b64Decode = b64Decode;
     to = Math.min(Math.max(to, from), len);
     return makeArrayBuffer(bytes.slice(from, to));
   });
+  // transfer / transferToFixedLength (RT3: WebAssembly
+  // Memory.grow detaches the old buffer through this;
+  // QuickJS has it natively).
+  function transferArrayBuffer(self, newLength) {
+    var bytes = bufferBytesOf(self);
+    if (!bytes) {
+      throw new TypeError(
+        "transfer called on a non-ArrayBuffer");
+    }
+    if (detachedBuffers.has(self)) {
+      throw new TypeError(
+        "transfer called on a detached ArrayBuffer");
+    }
+    var len = newLength === undefined ? bytes.length
+      : Math.floor(Number(newLength));
+    if (isNaN(len)) len = 0;
+    if (len < 0) {
+      throw new RangeError("transfer length must be >= 0");
+    }
+    var out = [];
+    for (var i = 0; i < len; i++) {
+      out.push(i < bytes.length ? bytes[i] : 0);
+    }
+    detachArrayBuffer(self);
+    return makeArrayBuffer(out);
+  }
+  defMethod(ArrayBufferProto, "transfer", function (newLength) {
+    return transferArrayBuffer(this, newLength);
+  });
+  defMethod(ArrayBufferProto, "transferToFixedLength",
+    function (newLength) {
+      return transferArrayBuffer(this, newLength);
+    });
   ArrayBufferCtor.isView = function (value) {
     return !!(value && typeof value === "object" &&
       viewState.has(value));
@@ -10548,7 +11219,9 @@ S.b64Decode = b64Decode;
     ["Int32Array", 4, true, false, false],
     ["Uint32Array", 4, false, false, false],
     ["Float32Array", 4, false, true, false],
-    ["Float64Array", 8, false, true, false]
+    ["Float64Array", 8, false, true, false],
+    ["BigInt64Array", 8, true, false, false],
+    ["BigUint64Array", 8, false, false, false]
   ];
   // Shared typed-array prototype: one copy of every method
   // for all nine kinds (per-kind copies cost ~200 closures
@@ -10898,7 +11571,7 @@ S.b64Decode = b64Decode;
     var rec = viewState.get(value);
     if (rec) {
       var bytes = bufferState.get(rec.buffer);
-      var len = rec.dataView ? rec.byteLength
+      var len = rec.dataView ? rec.length
         : rec.length * rec.size;
       return bytes.slice(rec.byteOffset, rec.byteOffset + len);
     }
@@ -10963,11 +11636,15 @@ S.b64Decode = b64Decode;
   Object.defineProperty(BlobProto, Symbol.toStringTag,
     { value: "Blob", configurable: true });
   function normalizeMime(raw) {
-    var base = String(raw).trim().toLowerCase()
-      .split(";")[0].trim();
-    var slash = false, valid = base.length > 0;
-    for (var i = 0; i < base.length && valid; i++) {
-      var ch = base[i];
+    var text = String(raw).trim().toLowerCase();
+    // Spec: lowercased; empty unless every char is in the
+    // HTTP token / separator set and a "/" is present in
+    // the essence. Parameters are kept.
+    if (!text || /[^\x20-\x7e]/.test(text)) return "";
+    var essence = text.split(";")[0].trim();
+    var slash = false, valid = essence.length > 0;
+    for (var i = 0; i < essence.length && valid; i++) {
+      var ch = essence[i];
       if (ch === "/") {
         if (slash) valid = false;
         slash = true;
@@ -10975,7 +11652,7 @@ S.b64Decode = b64Decode;
         valid = false;
       }
     }
-    return valid && slash ? base : "";
+    return valid && slash ? text : "";
   }
   function blobPartBytes(part) {
     if (part && typeof part === "object") {
@@ -11042,18 +11719,21 @@ S.b64Decode = b64Decode;
       });
       bytes = converted;
     }
-    return makeBlob(bytes, mime, BlobProto);
+    blobState.set(this, { bytes: bytes.slice(), type: mime });
+    return this;
   };
   BlobCtor.prototype = BlobProto;
   Object.defineProperty(BlobProto, "constructor",
     { value: BlobCtor, writable: true, configurable: true });
   defGetter(BlobProto, "size", function () {
     var rec = blobState.get(this);
-    return rec ? rec.bytes.length : 0;
+    if (!rec) throw new TypeError("called on a non-Blob object");
+    return rec.bytes.length;
   });
   defGetter(BlobProto, "type", function () {
     var rec = blobState.get(this);
-    return rec ? rec.type : "";
+    if (!rec) throw new TypeError("called on a non-Blob object");
+    return rec.type;
   });
   defMethod(BlobProto, "slice",
     function (start, end, contentType) {
@@ -11072,7 +11752,7 @@ S.b64Decode = b64Decode;
       var from = endpoint(start, 0);
       var to = endpoint(end, size);
       var range = to > from ? rec.bytes.slice(from, to) : [];
-      var mime = contentType === undefined ? rec.type
+      var mime = contentType === undefined ? ""
         : normalizeMime(domString(contentType));
       return makeBlob(range, mime, BlobProto);
     });
@@ -11102,20 +11782,42 @@ S.b64Decode = b64Decode;
   var FileProto = Object.create(BlobProto);
   Object.defineProperty(FileProto, Symbol.toStringTag,
     { value: "File", configurable: true });
+  var fileMeta = new WeakMap();
   var FileCtor = function File(bits, name, options) {
     if (!(this instanceof FileCtor)) {
       throw new TypeError("File constructor requires new");
     }
+    if (name === undefined) {
+      throw new TypeError("File constructor: name is required");
+    }
     var blob = new BlobCtor(bits, options);
     var rec = blobState.get(blob);
-    var obj = makeBlob(rec.bytes, rec.type, FileProto);
-    obj.name = domString(name);
-    obj.lastModified = options &&
-        options.lastModified !== undefined
-      ? Number(options.lastModified) : Date.now();
-    obj.webkitRelativePath = "";
-    return obj;
+    blobState.set(this,
+      { bytes: rec.bytes.slice(), type: rec.type });
+    fileMeta.set(this, {
+      name: domString(name),
+      lastModified: options &&
+          options.lastModified !== undefined
+        ? Number(options.lastModified) : Date.now()
+    });
+    return this;
   };
+  defGetter(FileProto, "name", function () {
+    var m = fileMeta.get(this);
+    if (!m) throw new TypeError("called on a non-File object");
+    return m.name;
+  });
+  defGetter(FileProto, "lastModified", function () {
+    var m = fileMeta.get(this);
+    if (!m) throw new TypeError("called on a non-File object");
+    return m.lastModified;
+  });
+  defGetter(FileProto, "webkitRelativePath", function () {
+    if (!fileMeta.has(this)) {
+      throw new TypeError("called on a non-File object");
+    }
+    return "";
+  });
   FileCtor.prototype = FileProto;
   Object.defineProperty(FileProto, "constructor",
     { value: FileCtor, writable: true, configurable: true });
@@ -11130,7 +11832,7 @@ S.b64Decode = b64Decode;
   Object.defineProperty(FileReaderProto, Symbol.toStringTag,
     { value: "FileReader", configurable: true });
   var readerState = new WeakMap();
-  function fileReaderRead(self, blob, mode) {
+  function fileReaderRead(self, blob, mode, encoding) {
     var st = readerState.get(self);
     if (!st) {
       throw new TypeError(
@@ -11168,10 +11870,22 @@ S.b64Decode = b64Decode;
     Promise.resolve(makeArrayBuffer(rec.bytes)).then(
       function (buf) {
         var bytes = bufferBytesOf(buf);
+        firePlain(self, "progress",
+          { loaded: bytes.length, total: bytes.length,
+            lengthComputable: true });
         if (mode === "arrayBuffer") {
           done(buf);
         } else if (mode === "text") {
-          done(utf8Decode(bytes));
+          if (encoding) {
+            try {
+              done(new TextDecoderCtor(encoding).decode(
+                bytesToUint8(bytes)));
+            } catch (e) {
+              done(utf8Decode(bytes));
+            }
+          } else {
+            done(utf8Decode(bytes));
+          }
         } else {
           var binary = "";
           bytes.forEach(function (b) {
@@ -11192,7 +11906,7 @@ S.b64Decode = b64Decode;
       throw new TypeError(
         "FileReader constructor requires new");
     }
-    var obj = Object.create(FileReaderProto);
+    var obj = this;
     readerState.set(obj, {
       readyState: 0, result: null, error: null,
       aborted: false
@@ -11209,6 +11923,11 @@ S.b64Decode = b64Decode;
   FileReaderCtor.EMPTY = 0;
   FileReaderCtor.LOADING = 1;
   FileReaderCtor.DONE = 2;
+  [["EMPTY", 0], ["LOADING", 1], ["DONE", 2]]
+    .forEach(function (pair) {
+      Object.defineProperty(FileReaderProto, pair[0],
+        { value: pair[1], enumerable: true });
+    });
   ["readyState", "result", "error"].forEach(function (name) {
     defGetter(FileReaderProto, name, function () {
       var st = readerState.get(this);
@@ -11218,7 +11937,10 @@ S.b64Decode = b64Decode;
   defMethod(FileReaderProto, "readAsArrayBuffer",
     function (blob) { fileReaderRead(this, blob, "arrayBuffer"); });
   defMethod(FileReaderProto, "readAsText",
-    function (blob) { fileReaderRead(this, blob, "text"); });
+    function (blob, encoding) {
+      fileReaderRead(this, blob, "text",
+        encoding === undefined ? null : domString(encoding));
+    });
   defMethod(FileReaderProto, "readAsDataURL",
     function (blob) { fileReaderRead(this, blob, "dataURL"); });
   defMethod(FileReaderProto, "readAsBinaryString",
@@ -11286,9 +12008,8 @@ S.b64Decode = b64Decode;
     if (!parts || !parts.ok) {
       throw new TypeError("Invalid URL");
     }
-    var obj = Object.create(UrlProto);
-    urlState.set(obj, { parts: parts, params: null });
-    return obj;
+    urlState.set(this, { parts: parts, params: null });
+    return this;
   };
   UrlCtor.prototype = UrlProto;
   Object.defineProperty(UrlProto, "constructor",
@@ -11469,26 +12190,38 @@ S.b64Decode = b64Decode;
   var TextEncoderProto = {};
   Object.defineProperty(TextEncoderProto, Symbol.toStringTag,
     { value: "TextEncoder", configurable: true });
+  var encoderState = new WeakSet();
   var TextEncoderCtor = function TextEncoder() {
     if (!(this instanceof TextEncoderCtor)) {
       throw new TypeError(
         "TextEncoder constructor requires new");
     }
-    var obj = Object.create(TextEncoderProto);
-    Object.defineProperty(obj, "encoding",
-      { value: "utf-8", enumerable: true });
-    return obj;
+    encoderState.add(this);
+    return this;
   };
   TextEncoderCtor.prototype = TextEncoderProto;
   Object.defineProperty(TextEncoderProto, "constructor",
     { value: TextEncoderCtor, writable: true,
       configurable: true });
+  defGetter(TextEncoderProto, "encoding", function () {
+    if (!encoderState.has(this)) {
+      throw new TypeError("called on a non-TextEncoder object");
+    }
+    return "utf-8";
+  });
   defMethod(TextEncoderProto, "encode", function (input) {
+    if (!encoderState.has(this)) {
+      throw new TypeError("called on a non-TextEncoder object");
+    }
     var str = input === undefined ? "" : domString(input);
     return bytesToUint8(utf8Encode(str));
   });
   defMethod(TextEncoderProto, "encodeInto",
     function (source, destination) {
+      if (!encoderState.has(this)) {
+        throw new TypeError(
+          "called on a non-TextEncoder object");
+      }
       var dest = (destination &&
           typeof destination === "object")
         ? viewState.get(destination) : undefined;
@@ -11531,6 +12264,7 @@ S.b64Decode = b64Decode;
   Object.defineProperty(TextDecoderProto, Symbol.toStringTag,
     { value: "TextDecoder", configurable: true });
   var decoderIds = new WeakMap();
+  var decoderMeta = new WeakMap();
   function textDecodeCall(kind, request) {
     var answer = hostJson(OP_TEXT_DECODE, kind, request);
     if (!answer || !answer.ok) {
@@ -11552,19 +12286,27 @@ S.b64Decode = b64Decode;
     var answer = textDecodeCall("new", {
       label: name, fatal: fatal, ignoreBOM: ignoreBOM
     });
-    var obj = Object.create(TextDecoderProto);
-    decoderIds.set(obj, answer.id);
-    Object.defineProperties(obj, {
-      encoding: { value: answer.name, enumerable: true },
-      fatal: { value: fatal, enumerable: true },
-      ignoreBOM: { value: ignoreBOM, enumerable: true }
+    decoderIds.set(this, answer.id);
+    decoderMeta.set(this, {
+      encoding: answer.name, fatal: fatal,
+      ignoreBOM: ignoreBOM
     });
-    return obj;
+    return this;
   };
   TextDecoderCtor.prototype = TextDecoderProto;
   Object.defineProperty(TextDecoderProto, "constructor",
     { value: TextDecoderCtor, writable: true,
       configurable: true });
+  ["encoding", "fatal", "ignoreBOM"].forEach(function (prop) {
+    defGetter(TextDecoderProto, prop, function () {
+      var meta = decoderMeta.get(this);
+      if (!meta) {
+        throw new TypeError(
+          "called on a non-TextDecoder object");
+      }
+      return meta[prop];
+    });
+  });
   defMethod(TextDecoderProto, "decode",
     function (input, options) {
       var id = decoderIds.get(this);
@@ -11620,13 +12362,13 @@ S.b64Decode = b64Decode;
     var n = Number(strategy.sizeFn(chunk));
     return isNaN(n) || n < 0 ? 0 : n;
   }
-  function makeReadable(source, strategy) {
-    var obj = Object.create(ReadableProto);
+  function makeReadable(source, strategy, target) {
+    var obj = target || Object.create(ReadableProto);
     var strat = strategyOf(strategy, 1);
     var st = {
       queue: [], queueSize: 0, waiters: [], closed: false,
       errored: null, hasError: false, locked: false,
-      pulling: false, source: source || null,
+      pulling: false, pullAgain: false, source: source || null,
       strategy: strat, controller: null
     };
     readableState.set(obj, st);
@@ -11638,9 +12380,11 @@ S.b64Decode = b64Decode;
         if (st.waiters.length) {
           st.waiters.shift().resolve(
             { value: chunk, done: false });
+          st.pull();
         } else {
           st.queue.push(chunk);
           st.queueSize += chunkSize(strat, chunk);
+          if (strat.hwm - st.queueSize > 0) st.pull();
         }
       },
       close: function () {
@@ -11669,18 +12413,24 @@ S.b64Decode = b64Decode;
     });
     st.controller = controller;
     st.pull = function () {
-      if (!st.source || !st.source.pull || st.pulling ||
+      if (!st.source || !st.source.pull ||
           st.closed || st.hasError) {
         return;
       }
+      if (st.pulling) { st.pullAgain = true; return; }
       st.pulling = true;
       Promise.resolve()
         .then(function () { return st.source.pull(controller); })
-        .then(function () { st.pulling = false; },
-              function (e) {
-                st.pulling = false;
-                controller.error(e);
-              });
+        .then(function () {
+          st.pulling = false;
+          if (st.pullAgain) {
+            st.pullAgain = false;
+            st.pull();
+          }
+        }, function (e) {
+          st.pulling = false;
+          controller.error(e);
+        });
     };
     if (st.source && st.source.start) {
       Promise.resolve()
@@ -11703,7 +12453,7 @@ S.b64Decode = b64Decode;
       throw new TypeError(
         "ReadableStream constructor requires new");
     }
-    return makeReadable(source, strategy);
+    return makeReadable(source, strategy, this);
   };
   ReadableCtor.prototype = ReadableProto;
   Object.defineProperty(ReadableProto, "constructor",
@@ -11722,13 +12472,22 @@ S.b64Decode = b64Decode;
       throw new TypeError("ReadableStream is locked");
     }
     st.locked = true;
+    return makeReader(this, st);
+  });
+  var ReaderProto = {};
+  Object.defineProperty(ReaderProto, Symbol.toStringTag,
+    { value: "ReadableStreamDefaultReader",
+      configurable: true });
+  var readerState = new WeakMap();
+  function makeReader(stream, st) {
     var closedResolve, closedReject;
     var closedPromise = new Promise(function (res, rej) {
       closedResolve = res;
       closedReject = rej;
     });
     closedPromise.catch(function () {});
-    var reader = {};
+    var reader = Object.create(ReaderProto);
+    readerState.set(reader, { stream: stream, st: st });
     Object.defineProperty(reader, "closed", {
       enumerable: true, configurable: true,
       get: function () { return closedPromise; }
@@ -11768,7 +12527,37 @@ S.b64Decode = b64Decode;
     };
     reader.releaseLock = function () { st.locked = false; };
     return reader;
-  });
+  }
+  var ReaderCtor =
+    function ReadableStreamDefaultReader(stream) {
+      if (!(this instanceof ReaderCtor)) {
+        throw new TypeError(
+          "ReadableStreamDefaultReader constructor " +
+          "requires new");
+      }
+      var st = (stream && typeof stream === "object")
+        ? readableState.get(stream) : undefined;
+      if (!st) {
+        throw new TypeError(
+          "ReadableStreamDefaultReader: not a ReadableStream");
+      }
+      if (st.locked) {
+        throw new TypeError("ReadableStream is locked");
+      }
+      st.locked = true;
+      var reader = makeReader(stream, st);
+      Object.setPrototypeOf(reader,
+        Object.getPrototypeOf(this));
+      return reader;
+    };
+  ReaderCtor.prototype = ReaderProto;
+  Object.defineProperty(ReaderProto, "constructor",
+    { value: ReaderCtor, writable: true, configurable: true });
+  defineGlobal("ReadableStreamDefaultReader", ReaderCtor);
+  var ReadableControllerProto = {};
+  defineGlobal("ReadableStreamDefaultController",
+    illegalGlobal("ReadableStreamDefaultController",
+      ReadableControllerProto));
   defMethod(ReadableProto, "cancel", function (reason) {
     var st = readableRecord(this,
       "cancel: not a ReadableStream");
@@ -11934,6 +12723,26 @@ S.b64Decode = b64Decode;
         cancel: function () { body.streamCancelled = true; }
       });
       var st = readableState.get(stream);
+      var originalGetReader = stream.getReader;
+      stream.getReader = function (options) {
+        var reader = originalGetReader.call(stream, options);
+        var originalRead = reader.read;
+        reader.read = function () {
+          body.disturbed = true;
+          return originalRead.call(reader);
+        };
+        var originalCancel = reader.cancel;
+        reader.cancel = function (reason) {
+          body.disturbed = true;
+          return originalCancel.call(reader, reason);
+        };
+        return reader;
+      };
+      var originalCancelStream = stream.cancel;
+      stream.cancel = function (reason) {
+        body.disturbed = true;
+        return originalCancelStream.call(stream, reason);
+      };
       body.streamController = {
         enqueue: function (bytes) {
           st.controller.enqueue(bytesToUint8(bytes));
@@ -11961,6 +12770,26 @@ S.b64Decode = b64Decode;
   Object.defineProperty(globalThis, "__plutoMakeArrayBuffer", {
     writable: true, configurable: true,
     value: function (bytes) { return makeArrayBuffer(bytes); }
+  });
+  Object.defineProperty(globalThis, "__plutoMakeBlob", {
+    writable: true, configurable: true,
+    value: function (bytes, type) {
+      return makeBlob(bytes, normalizeMime(type || ""),
+        BlobProto);
+    }
+  });
+  Object.defineProperty(globalThis, "__plutoMakeFile", {
+    writable: true, configurable: true,
+    value: function (bytes, name, type, lastModified) {
+      var file = makeBlob(bytes, normalizeMime(type || ""),
+        FileProto);
+      fileMeta.set(file, {
+        name: String(name),
+        lastModified: lastModified !== undefined
+          ? Number(lastModified) : Date.now()
+      });
+      return file;
+    }
   });
   Object.defineProperty(globalThis, "__plutoBodyBytes", {
     writable: true, configurable: true,
@@ -12054,17 +12883,12 @@ S.b64Decode = b64Decode;
     }
     var size = chunkSize(st.strategy, chunk);
     st.pendingSize += size;
-    var result;
-    try {
-      result = st.sink.write
+    if (!st.tail) st.tail = Promise.resolve();
+    var job = st.tail.then(function () {
+      return st.sink.write
         ? st.sink.write(chunk, st.controller)
         : undefined;
-    } catch (e) {
-      st.pendingSize -= size;
-      settleReadyWaiters(st);
-      return Promise.reject(e);
-    }
-    return Promise.resolve(result).then(function () {
+    }).then(function () {
       st.pendingSize -= size;
       settleReadyWaiters(st);
     }, function (e) {
@@ -12072,23 +12896,22 @@ S.b64Decode = b64Decode;
       settleReadyWaiters(st);
       throw e;
     });
+    st.tail = job.then(function () {}, function () {});
+    return job;
   });
   defMethod(WriterProto, "close", function () {
     var wst = writerRecord(this);
     var st = wst.st;
     if (st.closed) return Promise.resolve();
     st.closed = true;
-    var result;
-    try {
-      result = st.sink.close
-        ? st.sink.close(st.controller) : undefined;
-    } catch (e) {
-      st.hasError = true;
-      st.error = e;
-      wst.closeRej(e);
-      settleReadyWaiters(st);
-      return Promise.reject(e);
-    }
+    // RT2: close waits queued writes (spec); the sink
+    // close used to overtake write jobs chained on the
+    // tail, losing chunks (CompressionStream flush).
+    var result = (st.tail || Promise.resolve()).then(
+      function () {
+        return st.sink.close
+          ? st.sink.close(st.controller) : undefined;
+      });
     return Promise.resolve(result).then(function () {
       wst.closeRes();
     }, function (e) {
@@ -12144,7 +12967,7 @@ S.b64Decode = b64Decode;
       throw new TypeError(
         "WritableStream constructor requires new");
     }
-    var obj = Object.create(WritableProto);
+    var obj = this;
     var st = {
       sink: sink || {}, writer: null, writerState: null,
       closed: false, hasError: false, error: null,
@@ -12257,9 +13080,11 @@ S.b64Decode = b64Decode;
       },
       abort: function (reason) { controller.error(reason); }
     }, writableStrategy);
-    var obj = Object.create(TransformProto);
-    obj.readable = readable;
-    obj.writable = writable;
+    var obj = this;
+    Object.defineProperty(obj, "readable",
+      { value: readable, enumerable: true });
+    Object.defineProperty(obj, "writable",
+      { value: writable, enumerable: true });
     if (t.start) {
       try {
         var started = t.start(ctrl);
@@ -12295,9 +13120,8 @@ S.b64Decode = b64Decode;
       if (!(this instanceof ctor)) {
         throw new TypeError(name + " constructor requires new");
       }
-      var obj = Object.create(proto);
-      obj.highWaterMark = init && init.highWaterMark;
-      return obj;
+      this.highWaterMark = init && init.highWaterMark;
+      return this;
     };
     Object.defineProperty(ctor, "name", { value: name });
     ctor.prototype = proto;
@@ -12314,6 +13138,9 @@ S.b64Decode = b64Decode;
 
   // TextEncoderStream / TextDecoderStream (api178.js).
   var TextEncoderStreamProto = Object.create(TransformProto);
+  Object.defineProperty(TextEncoderStreamProto,
+    Symbol.toStringTag,
+    { value: "TextEncoderStream", configurable: true });
   var TextEncoderStreamCtor =
     function TextEncoderStream() {
       if (!(this instanceof TextEncoderStreamCtor)) {
@@ -12326,13 +13153,19 @@ S.b64Decode = b64Decode;
           c.enqueue(enc.encode(domString(chunk)));
         }
       });
-      Object.setPrototypeOf(obj, TextEncoderStreamProto);
-      obj.encoding = "utf-8";
-      return obj;
+      Object.defineProperty(this, "readable",
+        { value: obj.readable, enumerable: true });
+      Object.defineProperty(this, "writable",
+        { value: obj.writable, enumerable: true });
+      this.encoding = "utf-8";
+      return this;
     };
   TextEncoderStreamCtor.prototype = TextEncoderStreamProto;
   defineGlobal("TextEncoderStream", TextEncoderStreamCtor);
   var TextDecoderStreamProto = Object.create(TransformProto);
+  Object.defineProperty(TextDecoderStreamProto,
+    Symbol.toStringTag,
+    { value: "TextDecoderStream", configurable: true });
   var TextDecoderStreamCtor =
     function TextDecoderStream(label, options) {
       if (!(this instanceof TextDecoderStreamCtor)) {
@@ -12350,25 +13183,63 @@ S.b64Decode = b64Decode;
           if (text) c.enqueue(text);
         }
       });
-      Object.setPrototypeOf(obj, TextDecoderStreamProto);
-      obj.encoding = dec.encoding;
-      obj.fatal = dec.fatal;
-      obj.ignoreBOM = dec.ignoreBOM;
-      return obj;
+      Object.defineProperty(this, "readable",
+        { value: obj.readable, enumerable: true });
+      Object.defineProperty(this, "writable",
+        { value: obj.writable, enumerable: true });
+      this.encoding = dec.encoding;
+      this.fatal = dec.fatal;
+      this.ignoreBOM = dec.ignoreBOM;
+      return this;
     };
   TextDecoderStreamCtor.prototype = TextDecoderStreamProto;
   defineGlobal("TextDecoderStream", TextDecoderStreamCtor);
+  Object.defineProperty(TextEncoderStreamProto, "constructor",
+    { value: TextEncoderStreamCtor, writable: true,
+      configurable: true });
+  Object.defineProperty(TextDecoderStreamProto, "constructor",
+    { value: TextDecoderStreamCtor, writable: true,
+      configurable: true });
+  // REST round R1 shape: constructor prototype descriptors
+  // match the WebIDL shape (writable, non-enumerable,
+  // non-configurable), TransformStream length, fetch name.
+  ["Headers", "Request", "Response", "URL",
+   "URLSearchParams", "FormData", "Blob", "File",
+   "FileReader", "AbortController", "AbortSignal",
+   "XMLHttpRequest", "WebSocket", "EventSource",
+   "ReadableStream", "WritableStream", "TransformStream",
+   "TextEncoder", "TextDecoder", "Crypto", "SubtleCrypto",
+   "CryptoKey", "ReadableStreamDefaultReader",
+   "WritableStreamDefaultWriter", "CountQueuingStrategy",
+   "ByteLengthQueuingStrategy", "TextEncoderStream",
+   "TextDecoderStream"].forEach(function (name) {
+    var ctor = globalThis[name];
+    if (typeof ctor !== "function") return;
+    try {
+      Object.defineProperty(ctor, "prototype", {
+        value: ctor.prototype, writable: false,
+        enumerable: false, configurable: false
+      });
+    } catch (e) {}
+  });
+  try {
+    Object.defineProperty(globalThis.TransformStream,
+      "length", { value: 1, configurable: true });
+    Object.defineProperty(globalThis.fetch, "name",
+      { value: "fetch", configurable: true });
+    Object.defineProperty(globalThis.fetch, "length",
+      { value: 1, configurable: true });
+  } catch (e) {}
 
   // --- WebSocket (websocket.rs) ---
   // Backend seam: op 1082 to the same WebSocketBackend
   // trait QuickJS drives; events return one per realm turn
   // through __plutoWsEvent. Validation, readyState moves,
   // event fields and error messages mirror websocket_new /
-  // send / close / resolve_ws_event, including binaryType
-  // "arraybuffer" delivering a Uint8Array and "blob"
-  // delivering the plain {size,type} stand-in. One
-  // divergence: send(Blob) sends its bytes here (spec);
-  // QuickJS throws its data TypeError -- pinned tok-only.
+  // send / close / resolve_ws_event. R1: binaryType
+  // "arraybuffer" delivers a real ArrayBuffer, "blob" a
+  // real Blob, send(Blob) sends bytes, bufferedAmount
+  // tracked, subprotocols token-validated -- both engines.
   var wsState = new WeakMap();
   var wsById = new Map();
   var WsProto = Object.create(EventTargetProto);
@@ -12413,6 +13284,12 @@ S.b64Decode = b64Decode;
           "array of strings");
       }
     }
+    subprotocols.forEach(function (protoName) {
+      if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(protoName)) {
+        throw domError("SyntaxError",
+          "WebSocket: invalid subprotocol");
+      }
+    });
     var answer = hostJson(OP_WS, "connect", {
       url: parts.href, protocols: subprotocols
     });
@@ -12420,7 +13297,7 @@ S.b64Decode = b64Decode;
       throw new TypeError(
         "WebSocket: no WebSocket backend attached");
     }
-    var obj = Object.create(WsProto);
+    var obj = this;
     var st = {
       id: answer.id, readyState: 0,
       binaryType: "arraybuffer", url: parts.href,
@@ -12441,6 +13318,11 @@ S.b64Decode = b64Decode;
   WsCtor.OPEN = 1;
   WsCtor.CLOSING = 2;
   WsCtor.CLOSED = 3;
+  [["CONNECTING", 0], ["OPEN", 1], ["CLOSING", 2],
+   ["CLOSED", 3]].forEach(function (pair) {
+    Object.defineProperty(WsProto, pair[0],
+      { value: pair[1], enumerable: true });
+  });
   defGetter(WsProto, "readyState", function () {
     var st = wsRecord(this);
     return st ? st.readyState : 3;
@@ -12459,7 +13341,8 @@ S.b64Decode = b64Decode;
       }
     });
   defGetter(WsProto, "bufferedAmount", function () {
-    return 0;
+    var st = wsRecord(this);
+    return st ? (st.bufferedAmount || 0) : 0;
   });
   defGetter(WsProto, "protocol", function () {
     var st = wsRecord(this);
@@ -12493,9 +13376,16 @@ S.b64Decode = b64Decode;
       bytes = source;
       isBinary = true;
     }
+    st.bufferedAmount = (st.bufferedAmount || 0) +
+      bytes.length;
     hostJson(OP_WS, "send", {
       id: st.id, dataB64: b64Encode(bytes),
       isBinary: isBinary
+    });
+    var sent = bytes.length;
+    queueMicrotask(function () {
+      st.bufferedAmount = Math.max(0,
+        (st.bufferedAmount || 0) - sent);
     });
   });
   defMethod(WsProto, "close", function (code, reason) {
@@ -12538,8 +13428,8 @@ S.b64Decode = b64Decode;
           var data;
           if (event.isBinary) {
             data = st.binaryType === "blob"
-              ? { size: bytes.length, type: "" }
-              : bytesToUint8(bytes);
+              ? makeBlob(bytes, "", BlobProto)
+              : makeArrayBuffer(bytes);
           } else {
             data = utf8Decode(bytes);
           }
@@ -12719,9 +13609,10 @@ S.b64Decode = b64Decode;
       }
       withCredentials = init.withCredentials === true;
     }
-    var obj = Object.create(EsProto);
+    var obj = this;
     var st = {
       url: parts.href, lastEventId: "", retryMs: 3000,
+      pendingBytes: [],
       readyState: 0, fetchId: null,
       withCredentials: withCredentials,
       parser: {
@@ -12747,6 +13638,11 @@ S.b64Decode = b64Decode;
   EsCtor.CONNECTING = 0;
   EsCtor.OPEN = 1;
   EsCtor.CLOSED = 2;
+  [["CONNECTING", 0], ["OPEN", 1], ["CLOSED", 2]]
+    .forEach(function (pair) {
+      Object.defineProperty(EsProto, pair[0],
+        { value: pair[1], enumerable: true });
+    });
   defGetter(EsProto, "readyState", function () {
     var st = esState.get(this);
     return st ? st.readyState : 2;
@@ -12794,7 +13690,23 @@ S.b64Decode = b64Decode;
           st.readyState = 1;
           firePlain(obj, "open");
         } else if (event.kind === "chunk") {
-          sseFeed(obj, st, utf8Decode(b64Decode(event.bytesB64)));
+          // Buffer a trailing partial UTF-8 sequence so a
+          // codepoint split across chunks decodes whole
+          // (the byte-parser shape eventsource.rs has).
+          var all = (st.pendingBytes || [])
+            .concat(b64Decode(event.bytesB64));
+          var cut = all.length;
+          for (var i = 1; i <= 3 && i <= all.length; i++) {
+            var b = all[all.length - i];
+            if (b >= 0xc2 && b <= 0xf4) {
+              var need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : 2;
+              if (i < need) cut = all.length - i;
+              break;
+            }
+            if (b < 0x80) break;
+          }
+          st.pendingBytes = all.slice(cut);
+          sseFeed(obj, st, utf8Decode(all.slice(0, cut)));
         } else if (event.kind === "done") {
           fetchEntries.delete(event.id);
           st.fetchId = null;
@@ -12845,7 +13757,7 @@ S.b64Decode = b64Decode;
         if (rec.dataView) {
           out = new DataViewCtor(
             makeArrayBuffer(bytesOfBufferSource(v)), 0,
-            rec.byteLength);
+            rec.length);
         } else {
           var values = [];
           for (var vi = 0; vi < rec.length; vi++) {
@@ -12936,9 +13848,14 @@ S.b64Decode = b64Decode;
   }
   var INTEGER_KINDS = ["Int8Array", "Uint8Array",
     "Uint8ClampedArray", "Int16Array", "Uint16Array",
-    "Int32Array", "Uint32Array"];
-  var cryptoObj = {
+    "Int32Array", "Uint32Array", "BigInt64Array",
+    "BigUint64Array"];
+  var cryptoObj = {};
+  var cryptoMethods = {
     getRandomValues: function (array) {
+      if (this !== cryptoObj) {
+        throw new TypeError("called on a non-Crypto object");
+      }
       var rec = (array && typeof array === "object")
         ? viewState.get(array) : undefined;
       if (!rec || rec.dataView ||
@@ -12960,6 +13877,9 @@ S.b64Decode = b64Decode;
       return array;
     },
     randomUUID: function () {
+      if (this !== cryptoObj) {
+        throw new TypeError("called on a non-Crypto object");
+      }
       var b = randomBytes(16);
       b[6] = (b[6] & 0x0f) | 0x40;
       b[8] = (b[8] & 0x3f) | 0x80;
@@ -12971,8 +13891,27 @@ S.b64Decode = b64Decode;
         h.slice(20);
     }
   };
-  Object.defineProperty(cryptoObj, Symbol.toStringTag,
+  var CryptoProto = {};
+  Object.defineProperty(CryptoProto, Symbol.toStringTag,
     { value: "Crypto", configurable: true });
+  defMethod(CryptoProto, "getRandomValues",
+    cryptoMethods.getRandomValues);
+  defMethod(CryptoProto, "randomUUID",
+    cryptoMethods.randomUUID);
+  defGetter(CryptoProto, "subtle", function () {
+    if (this !== cryptoObj) {
+      throw new TypeError("called on a non-Crypto object");
+    }
+    return cryptoObj.__subtle;
+  });
+  Object.setPrototypeOf(cryptoObj, CryptoProto);
+  var CryptoCtor = function Crypto() {
+    throw new TypeError("Illegal constructor");
+  };
+  CryptoCtor.prototype = CryptoProto;
+  Object.defineProperty(CryptoProto, "constructor",
+    { value: CryptoCtor, writable: true, configurable: true });
+  defineGlobal("Crypto", CryptoCtor);
   defineGlobal("crypto", cryptoObj);
 
   // --- navigator extras (permissions.rs + api178.js) ---
@@ -13961,16 +14900,10 @@ S.b64Decode = b64Decode;
   matrixLike("DOMMatrixReadOnly");
   matrixLike("DOMMatrix");
 
-  // DOMParser / XMLSerializer (api178.js shapes over the
-  // host parser via a detached document when available).
-  var DOMParserProto = {};
-  var DOMParserCtor = function DOMParser() {
-    if (!(this instanceof DOMParserCtor)) {
-      throw new TypeError("DOMParser constructor requires new");
-    }
-    return Object.create(DOMParserProto);
-  };
-  DOMParserCtor.prototype = DOMParserProto;
+  // DOMParser / XMLSerializer / XMLDocument / XPath live
+  // in the shared xml_family.js (prelude part 13, verbatim
+  // in QuickJS too). detachedDocument/implementationOf stay
+  // for document.implementation.createHTMLDocument.
   function detachedDocument(title) {
     var doc = globalThis.document;
     var html = doc.createElement("html");
@@ -14031,55 +14964,6 @@ S.b64Decode = b64Decode;
       return this.__plutoImplementation;
     });
   }
-  defMethod(DOMParserProto, "parseFromString",
-    function (text, type) {
-      var parsed = detachedDocument("");
-      var source = String(text);
-      if (type === "text/html") {
-        var bodyMatch = /<body[^>]*>([\s\S]*)<\/body>/i
-          .exec(source);
-        var headMatch = /<head[^>]*>([\s\S]*)<\/head>/i
-          .exec(source);
-        if (headMatch) parsed.head.innerHTML = headMatch[1];
-        parsed.body.innerHTML = bodyMatch ? bodyMatch[1]
-          : source;
-        var titleEl = parsed.head.querySelector("title");
-        parsed.title = titleEl ? titleEl.textContent : "";
-      } else {
-        parsed.body.textContent = source;
-      }
-      return parsed;
-    });
-  defineGlobal("DOMParser", DOMParserCtor);
-  var XMLSerializerProto = {};
-  var XMLSerializerCtor = function XMLSerializer() {
-    if (!(this instanceof XMLSerializerCtor)) {
-      throw new TypeError(
-        "XMLSerializer constructor requires new");
-    }
-    return Object.create(XMLSerializerProto);
-  };
-  XMLSerializerCtor.prototype = XMLSerializerProto;
-  defMethod(XMLSerializerProto, "serializeToString",
-    function (node) {
-      if (!node) return "";
-      if (node.nodeType === 3 || node.nodeType === 8) {
-        return node.textContent || "";
-      }
-      var tag = (node.tagName || "").toLowerCase();
-      var attrs = "";
-      if (node.attributes) {
-        for (var i = 0; i < node.attributes.length; i++) {
-          var attr = node.attributes[i];
-          attrs += " " + attr.name + "=\"" +
-            String(attr.value).replace(/"/g, "&quot;") + "\"";
-        }
-      }
-      return "<" + tag + attrs + ">" +
-        (node.innerHTML || "") + "</" + tag + ">";
-    });
-  defineGlobal("XMLSerializer", XMLSerializerCtor);
-
   // scheduler / TaskController (api178.js).
   if (!("scheduler" in globalThis)) {
     defineGlobal("scheduler", {
@@ -14652,7 +15536,7 @@ S.b64Decode = b64Decode;
   });
   if (!("reportError" in globalThis)) {
     defineGlobal("reportError", function (error) {
-      var event = new ErrorEventCtor("error");
+      var event = new (globalThis.ErrorEvent || ErrorEventCtor)("error");
       event.message = error && error.message
         ? String(error.message) : String(error);
       event.error = error;
@@ -15429,12 +16313,18 @@ S.b64Decode = b64Decode;
         "unwrapKey is not built in Pluto");
     })
   };
-  Object.defineProperty(subtle, Symbol.toStringTag,
+  var SubtleProto = {};
+  Object.defineProperty(SubtleProto, Symbol.toStringTag,
     { value: "SubtleCrypto", configurable: true });
+  Object.keys(subtle).forEach(function (name) {
+    defMethod(SubtleProto, name, subtle[name]);
+    delete subtle[name];
+  });
+  Object.setPrototypeOf(subtle, SubtleProto);
   defineGlobal("SubtleCrypto",
-    illegalGlobal("SubtleCrypto", {}));
-  if (M.cryptoObj && !("subtle" in M.cryptoObj)) {
-    Object.defineProperty(M.cryptoObj, "subtle",
+    illegalGlobal("SubtleCrypto", SubtleProto));
+  if (M.cryptoObj && !M.cryptoObj.__subtle) {
+    Object.defineProperty(M.cryptoObj, "__subtle",
       { value: subtle, enumerable: true });
   }
 
@@ -15782,7 +16672,7 @@ S.b64Decode = b64Decode;
   function workerError(worker, message, filename) {
     var state = workerStates.get(worker);
     if (!state || state.terminated) return;
-    var event = new ErrorEventCtor("error");
+    var event = new (globalThis.ErrorEvent || ErrorEventCtor)("error");
     event.message = message;
     event.filename = filename || state.url;
     dispatchCore(worker, event, "error", null);
@@ -15790,7 +16680,7 @@ S.b64Decode = b64Decode;
   function workerDeliver(worker, data) {
     var state = workerStates.get(worker);
     if (!state || state.terminated) return;
-    var event = new MessageEventCtor("message");
+    var event = new (globalThis.MessageEvent || MessageEventCtor)("message");
     event.data = data;
     event.origin = state.origin;
     event.source = worker;
@@ -15830,7 +16720,7 @@ S.b64Decode = b64Decode;
             return;
           }
           if (handler) {
-            var event = new MessageEventCtor("message");
+            var event = new (globalThis.MessageEvent || MessageEventCtor)("message");
             event.data = cloned;
             event.origin = state.origin;
             try {
@@ -15841,7 +16731,7 @@ S.b64Decode = b64Decode;
             }
           }
           state.listeners.forEach(function (fn) {
-            var event = new MessageEventCtor("message");
+            var event = new (globalThis.MessageEvent || MessageEventCtor)("message");
             event.data = cloned;
             event.origin = state.origin;
             try {
@@ -16193,7 +17083,7 @@ S.b64Decode = b64Decode;
       state.queue.push(data);
       return;
     }
-    var event = new MessageEventCtor("message");
+    var event = new (globalThis.MessageEvent || MessageEventCtor)("message");
     event.data = data;
     dispatchCore(port, event, "message", null);
   }
@@ -16319,6 +17209,24 @@ S.b64Decode = b64Decode;
     if (i >= 0) list.splice(i, 1);
   });
   defineGlobal("BroadcastChannel", BroadcastCtor);
+  // Merge bridge (record 182 + worker/canvas family): the
+  // family shape (prelude part 16) replaces BroadcastChannel
+  // in both engines; these hooks keep its postMessage on
+  // the op-1100 host bus instead of same-realm delivery.
+  globalThis.__pluto_bc_post_tok = function (name, cloned,
+                                             objectId) {
+    hostJson(OP_BROADCAST, 0, "post", {
+      name: name,
+      data: encodeClone(cloned),
+      objectId: objectId,
+      origin: broadcastOrigin(),
+    });
+  };
+  globalThis.__pluto_bc_subscribe_tok = function () {
+    hostJson(OP_BROADCAST, 0, "subscribe",
+      { origin: broadcastOrigin() });
+  };
+  globalThis.__pluto_bc_revive_tok = reviveClone;
 
   // --- navigator.serviceWorker + caches (service_worker.rs
   // PAGE_SHIM / CACHE_SHIM shapes over op 1088, the same
@@ -16548,7 +17456,7 @@ S.b64Decode = b64Decode;
           });
         }
       } else if (event.kind === "message") {
-        var message = new MessageEventCtor("message");
+        var message = new (globalThis.MessageEvent || MessageEventCtor)("message");
         message.data = reviveClone(event.data);
         message.origin = event.origin || "";
         var reg = refreshScope(event.scope);
@@ -17950,4 +18858,25 @@ S.b64Decode = b64Decode;
       writable: true, configurable: true,
       value: function () { webglContexts.clear(); }
     });
+  // REST round R1 final shape pass (ctors defined after the
+  // streams part: WebSocket/EventSource/crypto/subtle).
+  ["Headers", "Request", "Response", "URL",
+   "URLSearchParams", "FormData", "Blob", "File",
+   "FileReader", "AbortController", "AbortSignal",
+   "XMLHttpRequest", "WebSocket", "EventSource",
+   "ReadableStream", "WritableStream", "TransformStream",
+   "TextEncoder", "TextDecoder", "Crypto", "SubtleCrypto",
+   "CryptoKey", "ReadableStreamDefaultReader",
+   "WritableStreamDefaultWriter", "CountQueuingStrategy",
+   "ByteLengthQueuingStrategy", "TextEncoderStream",
+   "TextDecoderStream"].forEach(function (name) {
+    var ctor = globalThis[name];
+    if (typeof ctor !== "function" || !ctor.prototype) return;
+    try {
+      Object.defineProperty(ctor, "prototype", {
+        value: ctor.prototype, writable: false,
+        enumerable: false, configurable: false
+      });
+    } catch (e) {}
+  });
 })();

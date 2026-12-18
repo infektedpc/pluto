@@ -3087,6 +3087,11 @@ const SW_SCOPE_SHIM_JS: &str = r#"
       this.redirected = false;
       this.bodyUsed = false;
       this._body = bodyBytes(body);
+      if (typeof body === 'string' &&
+          !this.headers.has('content-type')) {
+        this.headers.set('content-type',
+          'text/plain;charset=UTF-8');
+      }
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     async text() { this.bodyUsed = true; return utf8Decode(this._body); }

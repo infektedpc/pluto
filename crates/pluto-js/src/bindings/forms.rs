@@ -1068,42 +1068,7 @@ pub fn install_form_data<'js>(
     let proto: Object = ctor.get("prototype").map_err(|e| e.to_string())?;
     // append / delete / get / getAll / has / set.
     ctx.eval::<(), _>(
-        "FormData.prototype.append = function (name, value) { \
-           this.__entries.push([String(name), String(value)]); \
-         }; \
-         FormData.prototype.delete = function (name) { \
-           name = String(name); \
-           this.__entries = this.__entries.filter(function (p) { return p[0] !== name; }); \
-         }; \
-         FormData.prototype.get = function (name) { \
-           name = String(name); \
-           for (var i = 0; i < this.__entries.length; i++) \
-             if (this.__entries[i][0] === name) return this.__entries[i][1]; \
-           return null; \
-         }; \
-         FormData.prototype.getAll = function (name) { \
-           name = String(name); \
-           var out = []; \
-           for (var i = 0; i < this.__entries.length; i++) \
-             if (this.__entries[i][0] === name) out.push(this.__entries[i][1]); \
-           return out; \
-         }; \
-         FormData.prototype.has = function (name) { \
-           return this.get(name) !== null; \
-         }; \
-         FormData.prototype.set = function (name, value) { \
-           name = String(name); value = String(value); \
-           var seen = false; \
-           this.__entries = this.__entries.filter(function (p) { \
-             if (p[0] !== name) return true; \
-             if (!seen) { p[1] = value; seen = true; return true; } \
-             return false; \
-           }); \
-           if (!seen) this.__entries.push([name, value]); \
-         }; \
-         FormData.prototype.entries = function () { return this.__entries.slice(); }; \
-         FormData.prototype.keys = function () { return this.__entries.map(function (p) { return p[0]; }); }; \
-         FormData.prototype.values = function () { return this.__entries.map(function (p) { return p[1]; }); };",
+        r#"function __fdBrand(o) { if (!o || !Array.isArray(o.__entries)) throw new TypeError('called on a non-FormData object'); }  function __fdValue(value, filename) {  if (typeof Blob !== 'undefined' && value instanceof Blob) {  var name = filename !== undefined ? String(filename) : (value.name !== undefined ? value.name : 'blob');  if (typeof File !== 'undefined' && value instanceof File && filename === undefined) return value;  return new File([value], name, { type: value.type, lastModified: value.lastModified });  }  return String(value);  }  FormData.prototype.append = function (name, value, filename) {  __fdBrand(this); this.__entries.push([String(name), __fdValue(value, filename)]);  };  FormData.prototype.delete = function (name) {  __fdBrand(this); name = String(name);  this.__entries = this.__entries.filter(function (p) { return p[0] !== name; });  };  FormData.prototype.get = function (name) {  __fdBrand(this); name = String(name);  for (var i = 0; i < this.__entries.length; i++)  if (this.__entries[i][0] === name) return this.__entries[i][1];  return null;  };  FormData.prototype.getAll = function (name) {  __fdBrand(this); name = String(name); var out = [];  for (var i = 0; i < this.__entries.length; i++)  if (this.__entries[i][0] === name) out.push(this.__entries[i][1]);  return out;  };  FormData.prototype.has = function (name) { __fdBrand(this); return this.get(name) !== null; };  FormData.prototype.set = function (name, value, filename) {  __fdBrand(this); name = String(name); value = __fdValue(value, filename); var seen = false;  this.__entries = this.__entries.filter(function (p) {  if (p[0] !== name) return true;  if (!seen) { p[1] = value; seen = true; return true; }  return false;  });  if (!seen) this.__entries.push([name, value]);  };  FormData.prototype.forEach = function (cb, thisArg) {  __fdBrand(this); var self = this;  this.__entries.slice().forEach(function (p) { cb.call(thisArg, p[1], p[0], self); });  };  FormData.prototype.entries = function () { __fdBrand(this); return this.__entries.slice(); };  FormData.prototype.keys = function () { __fdBrand(this); return this.__entries.map(function (p) { return p[0]; }); };  FormData.prototype.values = function () { __fdBrand(this); return this.__entries.map(function (p) { return p[1]; }); };"#,
     )
     .map_err(|e| format!("install FormData methods: {e}"))?;
     install_entries_iterator(ctx, &proto).map_err(|e| format!("FormData iterator: {e}"))?;

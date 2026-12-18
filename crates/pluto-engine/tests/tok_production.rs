@@ -76,7 +76,7 @@ async fn serve() -> String {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let path = req.split_whitespace().nth(1).unwrap_or("/");
                 // Deopt page: early script, then a pool-cap
-                // script (80k statements) only QuickJS can
+                // script (160k statements, > CAP_TOK 262144) only QuickJS can
                 // parse. On tok-js the tab must swap whole-tab
                 // and re-run it; the marker/DOM/storage
                 // observable must match the QuickJS run.
@@ -88,7 +88,7 @@ async fn serve() -> String {
                          <script>{}window.__log=['marker:'+localStorage.getItem('deoptK')];\
                          document.getElementById('out').textContent='deopt-ran';\
                          window.__done=true;</script></body>",
-                        "1;".repeat(80_000)
+                        "1;".repeat(160_000)
                     );
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

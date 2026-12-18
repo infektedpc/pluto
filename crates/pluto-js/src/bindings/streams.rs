@@ -193,7 +193,7 @@ fn install_stream_prototype<'js>(
                         .unwrap_or(false);
                     Ok(locked)
                 },
-            ),
+            ).enumerable().configurable(),
         )
         .map_err(|e| format!("ReadableStream.locked: {e}"))?;
 
@@ -351,7 +351,7 @@ fn make_reader<'js>(
                     this.set(sym.as_atom(), value.clone())?;
                     Ok(value)
                 },
-            ),
+            ).enumerable().configurable(),
         )
         ?;
     Ok(reader)

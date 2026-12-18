@@ -231,7 +231,7 @@
         const records = this.__queue;
         this.__queue = [];
         try {
-          this.__callback(entryList(records), this);
+          this.__callback.call(this, entryList(records), this);
         } catch (e) {
           // Observer callback errors are reported, not fatal
           // to the timeline (same shape as other observers).
@@ -357,6 +357,7 @@
   // Rust-side hook: fetch()/XHR completions report real
   // resource entries here.
   Object.defineProperty(perf, "__plutoAddResourceEntry", {
+    writable: true, configurable: true,
     value: (name, initiatorType, startTime, duration, transferSize, status) => {
       const entry = new PerformanceResourceTiming(
         name,

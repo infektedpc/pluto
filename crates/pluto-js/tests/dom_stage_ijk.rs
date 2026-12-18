@@ -727,7 +727,7 @@ const DOM_STAGE_I_ASYNC: &[(&str, &str)] = &[
       var app = document.getElementById('app');
       var mo = new MutationObserver(function (records, observer) {
         out.push('mo:' + records.length + ':' + records[0].type +
-          ':' + (observer === mo) + ':' + (this === window));
+          ':' + (observer === mo) + ':' + (this === mo));
       });
       mo.observe(app, { childList: true, attributes: true });
       app.appendChild(document.createElement('span'));
@@ -836,7 +836,7 @@ const DOM_STAGE_I_HOST: &[(&str, &str)] = &[
         var e = entries[0];
         out.push('ro:' + entries.length + ':' +
           (e.target === app) + ':' + (observer === ro) + ':' +
-          (this === window));
+          (this === ro));
         out.push('rect:' + e.contentRect.x + ',' + e.contentRect.y +
           ',' + e.contentRect.width + ',' + e.contentRect.height +
           ',' + e.contentRect.top + ',' + e.contentRect.left +

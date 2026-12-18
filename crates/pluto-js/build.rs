@@ -133,6 +133,24 @@ fn main() {
     println!("cargo:rerun-if-changed=src/bindings/indexed_db.js");
     let part8 = std::fs::read_to_string(manifest.join("src/bindings/webgl.js"))
         .expect("tok-js feature: read src/bindings/webgl.js");
+    println!("cargo:rerun-if-changed=src/bindings/xml_family.js");
+    let part13 = std::fs::read_to_string(manifest.join("src/bindings/xml_family.js"))
+        .expect("tok-js feature: read src/bindings/xml_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/dom_core_family.js");
+    let part14 = std::fs::read_to_string(manifest.join("src/bindings/dom_core_family.js"))
+        .expect("tok-js feature: read src/bindings/dom_core_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/css_obs_family.js");
+    let part15 = std::fs::read_to_string(manifest.join("src/bindings/css_obs_family.js"))
+        .expect("tok-js feature: read src/bindings/css_obs_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/worker_canvas_family.js");
+    let part16 = std::fs::read_to_string(manifest.join("src/bindings/worker_canvas_family.js"))
+        .expect("tok-js feature: read src/bindings/worker_canvas_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/wintertc_family.js");
+    let part17 = std::fs::read_to_string(manifest.join("src/bindings/wintertc_family.js"))
+        .expect("tok-js feature: read src/bindings/wintertc_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/wasm_family.js");
+    let part18 = std::fs::read_to_string(manifest.join("src/bindings/wasm_family.js"))
+        .expect("tok-js feature: read src/bindings/wasm_family.js");
     let part9 = std::fs::read_to_string(manifest.join("src/bindings/indexed_db.js"))
         .expect("tok-js feature: read src/bindings/indexed_db.js")
         // tok-js has no Object.is and its builtins are
@@ -171,7 +189,13 @@ fn main() {
         .replace("@DOM_PRELUDE9_JS@", &escape(&part9))
         .replace("@DOM_PRELUDE10_JS@", &escape(part10))
         .replace("@DOM_PRELUDE11_JS@", &escape(part11))
-        .replace("@DOM_PRELUDE12_JS@", &escape(part12));
+        .replace("@DOM_PRELUDE12_JS@", &escape(part12))
+        .replace("@DOM_PRELUDE13_JS@", &escape(&part13))
+        .replace("@DOM_PRELUDE14_JS@", &escape(&part14))
+        .replace("@DOM_PRELUDE15_JS@", &escape(&part15))
+        .replace("@DOM_PRELUDE16_JS@", &escape(&part16))
+        .replace("@DOM_PRELUDE17_JS@", &escape(&part17))
+        .replace("@DOM_PRELUDE18_JS@", &escape(&part18));
     let wrapper_path = out.join("tokjs.tok");
     std::fs::write(&wrapper_path, wrapper).expect("tok-js feature: write wrapper");
 
@@ -194,7 +218,7 @@ fn main() {
         Command::new(&tokc)
     };
     cmd.arg(&wrapper_path)
-        .args(["--target", "x86_64", "--lib", "--arena-mib", "256", "-o"])
+        .args(["--target", "x86_64", "--lib", "--arena-mib", "288", "-o"])
         .arg(out.join("tokjs"));
     run(&mut cmd, "tokc --lib");
 
@@ -232,6 +256,12 @@ fn main() {
         js_tok.clone(),
         manifest.join("tok/dom_prelude.js"),
         manifest.join("tok/tokjs.tok.in"),
+        manifest.join("src/bindings/xml_family.js"),
+        manifest.join("src/bindings/dom_core_family.js"),
+        manifest.join("src/bindings/css_obs_family.js"),
+        manifest.join("src/bindings/worker_canvas_family.js"),
+        manifest.join("src/bindings/wintertc_family.js"),
+        manifest.join("src/bindings/wasm_family.js"),
     ] {
         let bytes = std::fs::read(&path).unwrap_or_default();
         for b in bytes {

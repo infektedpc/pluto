@@ -184,10 +184,13 @@ impl TabRealm {
         // a promise that rejects with no handler is reported here. The
         // third argument is the rejection reason; the fourth is true for
         // `rejectionhandled` (a handler attached late) and false for a
-        // fresh unhandled rejection. Only the fresh ones are reported.
+        // fresh unhandled rejection. RT2: always installed (even with
+        // no sink) so the WinterTC family can fire
+        // unhandledrejection/rejectionhandled events; the sink report
+        // only happens for a dispatched, unprevented event.
         let sink = config.rejection_sink.clone();
         let tracker: Option<rquickjs::runtime::RejectionTracker> =
-            sink.map(make_rejection_tracker);
+            Some(make_rejection_tracker(sink));
 
         let script_budget = config.script_budget;
         let memory_limit = config.memory_limit_bytes;
@@ -1061,32 +1064,71 @@ pub(crate) fn value_to_js(_ctx: &Ctx<'_>, value: Value<'_>) -> JsValue {
 /// browser console — a bare message is indistinguishable from an
 /// ordinary script error, and a JS-rendered page whose data fetch
 /// dies must be diagnosable from the console (compat round 1).
-fn make_rejection_tracker(sender: mpsc::Sender<String>) -> rquickjs::runtime::RejectionTracker {
+fn make_rejection_tracker(
+    sender: Option<mpsc::Sender<String>>,
+) -> rquickjs::runtime::RejectionTracker {
     Box::new(
-        move |_ctx: Ctx<'_>, _promise: Value<'_>, reason: Value<'_>, handled: bool| {
+        move |ctx: Ctx<'_>, promise: Value<'_>, reason: Value<'_>, handled: bool| {
+            // RT2 WinterTC family hook: defer + cancel-on-late-
+            // attach in JS, report through the callback only
+            // when the event dispatched unprevented. Realms
+            // without the family (none in Pluto today) fall
+            // back to the direct sink report.
+            if let Ok(hook) = ctx
+                .globals()
+                .get::<_, Function>("__plutoFireRejection")
+            {
+                let text = if handled {
+                    String::new()
+                } else {
+                    rejection_report_text(&reason)
+                };
+                let sender = sender.clone();
+                let reported = std::cell::Cell::new(false);
+                let report = Function::new(ctx.clone(), move || {
+                    if !reported.get() {
+                        reported.set(true);
+                        if let Some(sender) = &sender {
+                            let _ = sender.send(text.clone());
+                        }
+                    }
+                });
+                if let Ok(report) = report {
+                    let _: rquickjs::Result<Value> =
+                        hook.call((reason, promise, handled, report));
+                    return;
+                }
+            }
             if handled {
                 return;
             }
-            let text = if let Some(s) = reason.as_string() {
-                format!(
-                    "Uncaught (in promise) {}",
-                    s.to_string()
-                        .unwrap_or_else(|_| "<unprintable rejection>".to_string())
-                )
-            } else if let Some(obj) = reason.as_object() {
-                let name = obj
-                    .get::<_, String>("name")
-                    .unwrap_or_else(|_| "Error".to_string());
-                let message = obj
-                    .get::<_, String>("message")
-                    .unwrap_or_else(|_| format!("{reason:?}"));
-                format!("Uncaught (in promise) {name}: {message}")
-            } else {
-                format!("Uncaught (in promise) {reason:?}")
-            };
-            let _ = sender.send(text);
+            if let Some(sender) = &sender {
+                let _ = sender.send(rejection_report_text(&reason));
+            }
         },
     )
+}
+
+/// The `Uncaught (in promise) ...` report text for a
+/// rejection reason (see `make_rejection_tracker`).
+fn rejection_report_text(reason: &Value<'_>) -> String {
+    if let Some(s) = reason.as_string() {
+        format!(
+            "Uncaught (in promise) {}",
+            s.to_string()
+                .unwrap_or_else(|_| "<unprintable rejection>".to_string())
+        )
+    } else if let Some(obj) = reason.as_object() {
+        let name = obj
+            .get::<_, String>("name")
+            .unwrap_or_else(|_| "Error".to_string());
+        let message = obj
+            .get::<_, String>("message")
+            .unwrap_or_else(|_| format!("{reason:?}"));
+        format!("Uncaught (in promise) {name}: {message}")
+    } else {
+        format!("Uncaught (in promise) {reason:?}")
+    }
 }
 
 /// Map a plain rquickjs error (no pending JS exception to catch) to a

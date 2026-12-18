@@ -233,7 +233,9 @@ fn call_observer_callback<'js>(
         .map_err(|e| format!("{instance_map_name} map: {e}"))?;
     let instance = map_get(ctx, &instances, observer_id)
         .map_err(|e| format!("{instance_map_name} lookup: {e}"))?;
-    let result: rquickjs::Result<Value> = func.call((This(ctx.globals()), arg, instance));
+    // Spec: the callback's `this` is the observer itself.
+    let result: rquickjs::Result<Value> =
+        func.call((This(instance.clone()), arg, instance));
     match result.catch(ctx) {
         Ok(_) => Ok(()),
         Err(caught) => Err(caught.to_string()),

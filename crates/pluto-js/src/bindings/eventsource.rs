@@ -401,7 +401,7 @@ fn install_event_source_prototype<'js>(
                         })
                         .unwrap_or(ES_CLOSED as f64))
                 },
-            ),
+            ).enumerable().configurable(),
         )
         .map_err(|e| format!("EventSource.readyState: {e}"))?;
 
@@ -418,7 +418,7 @@ fn install_event_source_prototype<'js>(
                         })
                         .unwrap_or(false))
                 },
-            ),
+            ).enumerable().configurable(),
         )
         .map_err(|e| format!("EventSource.withCredentials: {e}"))?;
 
@@ -454,7 +454,16 @@ fn install_event_source_prototype<'js>(
         .map_err(|e| format!("EventSource.close: {e}"))?;
 
     protos
-        .set("eventSource", proto)
+        .set("eventSource", {
+            for (name, value) in [
+                ("CONNECTING", ES_CONNECTING),
+                ("OPEN", ES_OPEN),
+                ("CLOSED", ES_CLOSED),
+            ] {
+                proto.set(name, value as f64).map_err(|e| e.to_string())?;
+            }
+            proto
+        })
         .map_err(|e| format!("prototypes eventSource: {e}"))?;
     Ok(())
 }

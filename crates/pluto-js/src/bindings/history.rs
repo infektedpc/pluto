@@ -52,7 +52,7 @@ pub fn install_history<'js>(
                     let _ = ctx;
                     Ok(b.borrow().history_length as f64)
                 },
-            ),
+            ).enumerable().configurable(),
         )
         .map_err(|e| format!("history.length: {e}"))?;
 
@@ -75,7 +75,7 @@ pub fn install_history<'js>(
                         None => Ok(js_null(&ctx)),
                     }
                 },
-            ),
+            ).enumerable().configurable(),
         )
         .map_err(|e| format!("history.state: {e}"))?;
 

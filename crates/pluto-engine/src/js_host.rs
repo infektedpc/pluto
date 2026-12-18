@@ -6512,6 +6512,14 @@ impl ScriptExecutor {
         // v1 fires at parse completion and does not wait for
         // in-flight subresources — see `dispatch_window_load`.
         tab.dispatch_window_load();
+        // Drive again so the queued load task (tok-js queues
+        // window events) and load handlers' setTimeout(0) run
+        // even when nothing else wakes the tab thread — a
+        // static page otherwise never delivers load headless
+        // (WPT A/B: testharness completion never fired).
+        if let Err(e) = tab.drive_until_idle_or_timeout(POST_PARSE_DRIVE_BUDGET) {
+            eprintln!("[pluto] post-load drive failed: {e}");
+        }
         // JS mutations made during the parse / defer drain live in
         // the host's `Dom`; the `Document` handed to the layout
         // actor must be re-synced from it.

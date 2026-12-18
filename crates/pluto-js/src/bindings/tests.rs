@@ -1489,7 +1489,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.49`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/<version>`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1500,7 +1500,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.49");
+    assert_eq!(read_str(&mut tab, "__ua"), format!("Pluto/{}", env!("CARGO_PKG_VERSION")));
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -1633,7 +1633,7 @@ fn dom_constructor_globals_and_instanceof() {
          globalThis.__body = document.body instanceof HTMLElement && document.body instanceof Element && document.body instanceof Node; \
          globalThis.__text = document.querySelector('p').firstChild instanceof Text; \
          globalThis.__doc = document instanceof Document; \
-         globalThis.__arrNotList = document.querySelectorAll('p') instanceof NodeList; \
+         globalThis.__arrIsList = document.querySelectorAll('p') instanceof NodeList; \
          let threw = false; try { new HTMLElement(); } catch (e) { threw = e instanceof TypeError; } \
          globalThis.__threw = threw;",
     );
@@ -1644,7 +1644,8 @@ fn dom_constructor_globals_and_instanceof() {
     assert!(read_bool(&mut tab, "__body"));
     assert!(read_bool(&mut tab, "__text"));
     assert!(read_bool(&mut tab, "__doc"));
-    assert!(!read_bool(&mut tab, "__arrNotList"));
+    // Round R3: querySelectorAll returns a real NodeList.
+    assert!(read_bool(&mut tab, "__arrIsList"));
     assert!(read_bool(&mut tab, "__threw"));
 }
 
@@ -2691,7 +2692,7 @@ fn fetch_json_loader_updates_the_dom() {
     assert_eq!(read_num(&mut tab, "__status"), 200.0);
     assert!(read_bool(&mut tab, "__ok"));
     assert_eq!(requests.lock().unwrap().len(), 1);
-    assert_eq!(requests.lock().unwrap()[0].url, "/api/items");
+    assert_eq!(requests.lock().unwrap()[0].url, "https://example.com/api/items");
     assert_eq!(requests.lock().unwrap()[0].method, "GET");
 }
 
@@ -3167,9 +3168,9 @@ fn record102_blob_parts_size_type_and_slice() {
          globalThis.__nlsize = nl.size;",
     );
     assert_eq!(read_num(&mut tab, "__size"), 11.0);
-    assert_eq!(read_str(&mut tab, "__type"), "text/plain");
+    assert_eq!(read_str(&mut tab, "__type"), "text/plain; charset=utf-8");
     assert_eq!(read_num(&mut tab, "__ssize"), 5.0);
-    assert_eq!(read_str(&mut tab, "__stype"), "text/plain");
+    assert_eq!(read_str(&mut tab, "__stype"), "");
     assert_eq!(read_num(&mut tab, "__esize"), 5.0);
     assert_eq!(read_str(&mut tab, "__badtype"), "");
     assert_eq!(read_num(&mut tab, "__nlsize"), 4.0);
@@ -4473,11 +4474,11 @@ fn request_round_trip_through_fetch() {
          globalThis.__r = [req.url, req.method, req.headers.get('x-a')].join('|'); \
          fetch(req).then((r) => r.text()).then((t) => { globalThis.__body = t; });",
     );
-    assert_eq!(read_str(&mut tab, "__r"), "/api|POST|1");
+    assert_eq!(read_str(&mut tab, "__r"), "https://example.com/api|POST|1");
     assert_eq!(read_str(&mut tab, "__body"), "ok");
     let recorded = requests.lock().unwrap();
     assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].url, "/api");
+    assert_eq!(recorded[0].url, "https://example.com/api");
     assert_eq!(recorded[0].method, "POST");
     assert!(recorded[0].headers.iter().any(|(n, v)| n == "x-a" && v == "1"));
     assert_eq!(recorded[0].body, Some(b"hi".to_vec()));
@@ -4606,14 +4607,14 @@ fn response_clone_blob_and_array_buffer() {
            const c = r.clone(); \
            globalThis.__c = c; \
            globalThis.__meta = [c.url, c.redirected, c.status, c !== r].join('|'); \
-           return Promise.all([r.text(), c.text(), r.blob(), r.arrayBuffer()]); \
+           return Promise.all([r.clone().text(), c.text(), r.clone().blob(), r.clone().arrayBuffer()]); \
          }).then(([t1, t2, blob, ab]) => { \
            globalThis.__texts = [t1, t2].join('|'); \
            globalThis.__blob = blob.size + ':' + blob.type; \
            globalThis.__ab = ab.byteLength + ':' + new Uint8Array(ab)[0]; \
          });",
     );
-    assert_eq!(read_str(&mut tab, "__meta"), "/x|false|200|true");
+    assert_eq!(read_str(&mut tab, "__meta"), "https://example.com/x|false|200|true");
     assert_eq!(read_str(&mut tab, "__texts"), "hello|hello");
     assert_eq!(read_str(&mut tab, "__blob"), "5:application/json");
     assert_eq!(read_str(&mut tab, "__ab"), "5:104");
@@ -5388,7 +5389,7 @@ fn websocket_echo_round_trip() {
         "const ws = new WebSocket('ws://example.com/echo', 'chat'); \
          const log = []; \
          ws.onopen = () => log.push('open:' + ws.protocol + ':' + ws.readyState); \
-         ws.onmessage = (e) => log.push(e.data instanceof Uint8Array ? 'bin:' + e.data[0] + ',' + e.data[1] : 'msg:' + e.data); \
+         ws.onmessage = (e) => log.push(e.data instanceof ArrayBuffer ? 'bin:' + new Uint8Array(e.data)[0] + ',' + new Uint8Array(e.data)[1] : 'msg:' + e.data); \
          ws.onclose = (e) => log.push('close:' + e.code + ':' + e.wasClean + ':' + ws.readyState); \
          ws.onerror = () => log.push('error'); \
          globalThis.__ws = ws; globalThis.__log = log;",
@@ -5959,13 +5960,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.49` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/<version>` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.49");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), format!("Pluto/{}", env!("CARGO_PKG_VERSION")));
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5974,7 +5975,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.49");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), format!("Pluto/{}", env!("CARGO_PKG_VERSION")));
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -6006,7 +6007,13 @@ fn record101_xhr_get_round_trip() {
     assert_eq!(read_str(&mut tab, "__events.join(',')"), "load,loadend");
     assert_eq!(read_num(&mut tab, "__xhr.status"), 200.0);
     assert_eq!(read_str(&mut tab, "__xhr.statusText"), "OK");
-    assert_eq!(read_str(&mut tab, "__xhr.responseText"), r#"{"ok":true}"#);
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(function () { try { return __xhr.responseText; } catch (e) { return e.name; } })()"
+        ),
+        "InvalidStateError"
+    );
     assert!(read_bool(&mut tab, "__xhr.response.ok"));
     assert_eq!(
         read_str(&mut tab, "__xhr.responseURL"),
@@ -6036,8 +6043,8 @@ fn record101_xhr_get_round_trip() {
 }
 
 /// Record 101: XHR POST with a `FormData` body — the body is
-/// URL-encoded and the content type is set for the caller, the
-/// way jQuery's `$.ajax` relies on.
+/// multipart/form-data (R1 REST round; was URL-encoded) and the
+/// content type is set for the caller.
 #[test]
 fn record101_xhr_post_form_data() {
     let (backend, requests) = FakeBackend::ok("ok");
@@ -6057,10 +6064,18 @@ fn record101_xhr_post_form_data() {
     assert_eq!(reqs[0].method, "POST");
     assert_eq!(
         reqs[0].body.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()),
-        Some("a=1&b=two+words".to_string())
+        Some(
+            "------plutoFormBoundary7MA4YWxkTrZu0gW\r\n\
+             Content-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n\
+             ------plutoFormBoundary7MA4YWxkTrZu0gW\r\n\
+             Content-Disposition: form-data; name=\"b\"\r\n\r\n\
+             two words\r\n\
+             ------plutoFormBoundary7MA4YWxkTrZu0gW--\r\n"
+                .to_string(),
+        )
     );
     assert!(reqs[0].headers.iter().any(|(n, v)| n.eq_ignore_ascii_case("content-type")
-        && v == "application/x-www-form-urlencoded;charset=UTF-8"));
+        && v == "multipart/form-data; boundary=----plutoFormBoundary7MA4YWxkTrZu0gW"));
 }
 
 /// Record 101: a network failure fires `error` + `loadend` (no
@@ -6151,7 +6166,8 @@ fn record101_xhr_timeout_fires_and_finishes() {
 }
 
 /// Record 101: the invalid-state throws — send / setRequestHeader
-/// before `open()`, sync `open()`, an unimplemented responseType,
+/// before `open()`, sync `open()`, a document responseType
+/// (accepted since R1; responseXML null until the R2 parser),
 /// a bad method, a forbidden method. Failed opens leave the
 /// request in its previous state (OPENED here).
 #[test]
@@ -6174,7 +6190,7 @@ fn record101_xhr_invalid_states_throw() {
     );
     assert_eq!(
         read_str(&mut tab, "__r.join('|')"),
-        "InvalidStateError|InvalidStateError|InvalidAccessError|TypeError|SyntaxError|SecurityError|1"
+        "InvalidStateError|InvalidStateError|InvalidAccessError|no-throw|SyntaxError|SecurityError|1"
     );
 }
 
@@ -8591,6 +8607,7 @@ fn record178_api_surface_in_worker_realm() {
         "1,234.5|true|AbortError|function|7|1|true|1|function"
     );
 }
+
 
 #[test]
 fn record176_window_named_access_by_id_and_name() {

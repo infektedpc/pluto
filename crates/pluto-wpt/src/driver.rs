@@ -177,14 +177,13 @@ pub async fn run_one(
 }
 
 fn spawn_tab(js_engine: JsEngineKind) -> HeadlessTab {
-    if js_engine == JsEngineKind::TokJs {
-        HeadlessTab::spawn_with_config(EmbedConfig {
-            js_engine,
-            ..EmbedConfig::default()
-        })
-    } else {
-        HeadlessTab::spawn()
-    }
+    // Always pass the kind explicitly: EmbedConfig::default()
+    // is tok-js since the flip, so a bare spawn() would run
+    // tok-js even for --engine quickjs (caught by WPT A/B).
+    HeadlessTab::spawn_with_config(EmbedConfig {
+        js_engine,
+        ..EmbedConfig::default()
+    })
 }
 
 /// Run the whole subset and build the report. `on_progress` is
