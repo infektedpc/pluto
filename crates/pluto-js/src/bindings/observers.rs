@@ -67,6 +67,16 @@ fn opt_bool(obj: &Object, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True when the option is present (not `undefined`) — the
+/// `observe()` implication rules key off presence, not truthiness:
+/// `{attributeOldValue: true, attributes: false}` throws, while
+/// `{attributeOldValue: true}` implies `attributes`.
+fn opt_present(obj: &Object, name: &str) -> bool {
+    obj.get::<_, Value>(name)
+        .map(|v| !v.is_undefined())
+        .unwrap_or(false)
+}
+
 /// Read a string option.
 fn opt_string(obj: &Object, name: &str) -> Option<String> {
     obj.get::<_, Value>(name)
@@ -297,6 +307,30 @@ fn install_mutation_observer<'js>(
                 .0
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_else(|| Object::new(ctx.clone()).unwrap());
+            // Observer record (DOM `observe()` steps): a present
+            // `attributeOldValue` / `attributeFilter` implies
+            // `attributes`, and a present `characterDataOldValue`
+            // implies `characterData` — unless the implied flag is
+            // explicitly false, which throws TypeError.
+            if (opt_present(&opts, "attributeOldValue")
+                || opt_present(&opts, "attributeFilter"))
+                && opt_present(&opts, "attributes")
+                && !opt_bool(&opts, "attributes")
+            {
+                return Err(throw_type_error(
+                    &ctx,
+                    "MutationObserver.observe: attributes must not be false when attributeOldValue or attributeFilter is present",
+                ));
+            }
+            if opt_present(&opts, "characterDataOldValue")
+                && opt_present(&opts, "characterData")
+                && !opt_bool(&opts, "characterData")
+            {
+                return Err(throw_type_error(
+                    &ctx,
+                    "MutationObserver.observe: characterData must not be false when characterDataOldValue is present",
+                ));
+            }
             let parsed = MutationObserverOptions {
                 child_list: opt_bool(&opts, "childList"),
                 attributes: opt_bool(&opts, "attributes"),
@@ -569,19 +603,7 @@ pub(crate) fn host_observed_sizes(
     host: &Rc<RefCell<Box<dyn crate::host::DomHost>>>,
     key: DomKey,
 ) -> Option<ObservedSizes> {
-    let mut host = host.borrow_mut();
-    let geometry = host.geometry(key)?;
-    let content = host
-        .content_size(key)
-        .unwrap_or((geometry.width, geometry.height));
-    Some(ObservedSizes {
-        border: (geometry.width, geometry.height),
-        content,
-        // No device-pixel-ratio plumbing in Pluto yet: device px
-        // equal CSS px.
-        device_pixel: content,
-        content_offset: (0.0, 0.0),
-    })
+    host.borrow_mut().observed_sizes(key)
 }
 
 // ------------------------------------------------------------------ IntersectionObserver

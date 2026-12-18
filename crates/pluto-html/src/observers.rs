@@ -19,6 +19,16 @@
 //! pending list; taking its records (delivery or `takeRecords()`)
 //! clears it, so one script turn produces at most one callback per
 //! observer no matter how many mutations happened.
+//!
+//! Observer record (v0.10.49) completes the spec shape the first
+//! cut missed: one record per interested observer even when several
+//! of its registrations match (oldValue kept when any matching
+//! registration asked for it), `attributeOldValue` /
+//! `attributeFilter` (including an empty filter) implying
+//! `attributes` and `characterDataOldValue` implying
+//! `characterData`, and transient registered observers — a subtree
+//! registration on an ancestor keeps watching a removed subtree
+//! until the microtask checkpoint drains the pending list.
 
 use std::collections::HashMap;
 
@@ -119,7 +129,7 @@ impl ObserverMutationRecord {
 }
 
 /// The options passed to `observe(target, options)`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MutationObserverOptions {
     /// Observe direct children being added / removed.
     pub child_list: bool,
@@ -140,26 +150,26 @@ pub struct MutationObserverOptions {
 
 impl MutationObserverOptions {
     /// True when at least one observation type is on. `observe()`
-    /// throws `TypeError` when this is false (an `attributeFilter`
-    /// alone counts: it implies `attributes`).
+    /// throws `TypeError` when this is false. Per the DOM spec's
+    /// `observe()` steps, a present `attributeFilter` (even an
+    /// empty one — it then matches no attribute) or
+    /// `attributeOldValue` implies `attributes`, and
+    /// `characterDataOldValue` implies `characterData`, so those
+    /// alone count.
     pub fn observes_any(&self) -> bool {
-        self.child_list
-            || self.attributes
-            || self.character_data
-            || self
-                .attribute_filter
-                .as_ref()
-                .is_some_and(|f| !f.is_empty())
+        self.child_list || self.wants_attributes() || self.wants_character_data()
     }
 
     /// True when `attributes` records are wanted (explicitly, or
-    /// implied by a non-empty `attributeFilter`).
+    /// implied by a present `attributeFilter` / `attributeOldValue`).
     pub fn wants_attributes(&self) -> bool {
-        self.attributes
-            || self
-                .attribute_filter
-                .as_ref()
-                .is_some_and(|f| !f.is_empty())
+        self.attributes || self.attribute_old_value || self.attribute_filter.is_some()
+    }
+
+    /// True when `characterData` records are wanted (explicitly, or
+    /// implied by `characterDataOldValue`).
+    pub fn wants_character_data(&self) -> bool {
+        self.character_data || self.character_data_old_value
     }
 }
 
@@ -181,6 +191,13 @@ struct Registration {
 #[derive(Debug, Clone, Default)]
 pub struct MutationObserverRegistry {
     registrations: Vec<Registration>,
+    /// Transient registered observers (DOM spec "remove a node"):
+    /// copies of subtree registrations from a removed node's
+    /// ancestors, re-targeted at the removed node so mutations
+    /// inside the detached subtree keep queueing until the
+    /// microtask checkpoint. Cleared when the pending list is
+    /// taken for delivery, and per-observer on `disconnect()`.
+    transient: Vec<Registration>,
     queues: HashMap<u64, Vec<ObserverMutationRecord>>,
     pending: Vec<u64>,
     observer_order: Vec<u64>,
@@ -203,12 +220,38 @@ impl MutationObserverRegistry {
     }
 
     /// All registrations, in registration order (the `Dom` matches
-    /// each one against the mutated node).
+    /// each one against the mutated node). Transient registrations
+    /// ride along after the permanent ones; the `Dom` de-duplicates
+    /// per observer, so a node watched both ways queues one record.
     pub fn registrations(&self) -> Vec<(u64, NodeId, MutationObserverOptions)> {
         self.registrations
             .iter()
+            .chain(self.transient.iter())
             .map(|r| (r.observer_id, r.target, r.options.clone()))
             .collect()
+    }
+
+    /// Add a transient registration (see the `transient` field).
+    /// A repeat for the same observer + target replaces the old
+    /// copy, mirroring `observe()`.
+    pub fn add_transient(
+        &mut self,
+        observer_id: u64,
+        target: NodeId,
+        options: MutationObserverOptions,
+    ) {
+        // One observer can hold several subtree registrations on
+        // different ancestors of the same removed node; each is a
+        // separate transient registration in the spec, so only an
+        // exact duplicate collapses.
+        self.transient.retain(|r| {
+            !(r.observer_id == observer_id && r.target == target && r.options == options)
+        });
+        self.transient.push(Registration {
+            observer_id,
+            target,
+            options,
+        });
     }
 
     /// Queue `record` for `observer_id`. The observer joins the
@@ -231,8 +274,14 @@ impl MutationObserverRegistry {
     }
 
     /// Take the pending list, clearing it. Delivery then drains
-    /// each observer's queue with [`Self::take_records`].
+    /// each observer's queue with [`Self::take_records`]. This is
+    /// the microtask checkpoint's entry point, so transient
+    /// registered observers end here (the spec's "notify mutation
+    /// observers" step removes them before invoking callbacks) —
+    /// even when nothing is pending, which is why the checkpoint
+    /// must call this unconditionally.
     pub fn take_pending_observers(&mut self) -> Vec<u64> {
+        self.transient.clear();
         std::mem::take(&mut self.pending)
     }
 
@@ -249,6 +298,7 @@ impl MutationObserverRegistry {
     /// re-observed observer still notifies in its original place).
     pub fn disconnect(&mut self, observer_id: u64) {
         self.registrations.retain(|r| r.observer_id != observer_id);
+        self.transient.retain(|r| r.observer_id != observer_id);
         self.queues.remove(&observer_id);
         self.pending.retain(|&id| id != observer_id);
     }
@@ -330,5 +380,24 @@ mod tests {
         assert!(filtered.observes_any());
         assert!(filtered.wants_attributes());
         assert!(!MutationObserverOptions::default().wants_attributes());
+        // Observer record: an empty filter still implies
+        // `attributes` (it just matches nothing), and the
+        // old-value flags imply their observation types.
+        let empty_filter = MutationObserverOptions {
+            attribute_filter: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(empty_filter.observes_any() && empty_filter.wants_attributes());
+        let attr_old = MutationObserverOptions {
+            attribute_old_value: true,
+            ..Default::default()
+        };
+        assert!(attr_old.observes_any() && attr_old.wants_attributes());
+        let char_old = MutationObserverOptions {
+            character_data_old_value: true,
+            ..Default::default()
+        };
+        assert!(char_old.observes_any() && char_old.wants_character_data());
+        assert!(!MutationObserverOptions::default().wants_character_data());
     }
 }

@@ -13,10 +13,11 @@
 //!
 //! One step is a sequence of *rounds*. Each round gathers the
 //! active observations — size differs from `lastReportedSizes`, or
-//! no size has ever been reported and the observed box is non-zero
-//! (a 0×0 target gets no initial entry, matching "does not fire
-//! for 0×0 unrendered targets"; a later resize *to* 0×0 does fire,
-//! matching "fires on … `display:none`"). Active observations are
+//! no size has ever been reported (observer record: the initial
+//! entry fires even for a rendered 0×0 box; an *unrendered*
+//! target — size provider answers `None` — gets no entry until it
+//! renders, and a later resize *to* 0×0 fires too). Active
+//! observations are
 //! broadcast shallowest-first (by DOM depth, then observer
 //! creation order), grouped by observer, and `lastReportedSizes`
 //! is updated to the delivered size. Then sizes are re-queried:
@@ -219,8 +220,8 @@ impl ResizeObserverRegistry {
             let observed = size.observed(obs.kind);
             let is_active = match obs.last_reported {
                 Some(last) => last.observed(obs.kind) != observed,
-                // Initial entry: only for a rendered, non-zero box.
-                None => observed != (0.0, 0.0),
+                // Initial entry: always, even 0x0 (observer record).
+                None => true,
             };
             if is_active {
                 active.push((
@@ -269,7 +270,7 @@ impl ResizeObserverRegistry {
 
     /// True when any observation is currently active (its size
     /// differs from `lastReportedSizes`, or it has never been
-    /// reported and is non-zero). Used between rounds to decide
+    /// reported). Used between rounds to decide
     /// whether another round is needed.
     pub fn has_active(&self, sizes: &dyn Fn(DomKey) -> Option<ObservedSizes>) -> bool {
         self.observations.iter().any(|obs| {
@@ -279,7 +280,7 @@ impl ResizeObserverRegistry {
             let observed = size.observed(obs.kind);
             match obs.last_reported {
                 Some(last) => last.observed(obs.kind) != observed,
-                None => observed != (0.0, 0.0),
+                None => true,
             }
         })
     }
@@ -346,13 +347,18 @@ mod tests {
     }
 
     #[test]
-    fn zero_size_gets_no_initial_entry_but_resize_to_zero_fires() {
+    fn zero_size_gets_initial_entry_and_resize_to_zero_fires() {
+        // Observer record: a rendered 0x0 target gets its initial
+        // entry (only unrendered targets wait).
         let (a, _, _) = keys();
         let mut reg = ResizeObserverRegistry::default();
         reg.observe(1, a, ResizeBoxKind::BorderBox);
         let sizes = sizes_map(vec![(a, ObservedSizes::from_border((0.0, 0.0)))]);
         let provider = |k: DomKey| sizes.borrow().get(&k).copied();
-        assert!(reg.gather_round(&provider, &|_| 0).is_empty());
+        let batches = reg.gather_round(&provider, &|_| 0);
+        assert_eq!(batches.len(), 1, "initial entry at 0x0");
+        assert_eq!(batches[0].1[0].sizes.border, (0.0, 0.0));
+        assert!(reg.gather_round(&provider, &|_| 0).is_empty(), "then quiet");
         sizes
             .borrow_mut()
             .insert(a, ObservedSizes::from_border((80.0, 40.0)));
