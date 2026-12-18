@@ -106,7 +106,15 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
             .next()
             .unwrap_or("/")
             .to_string();
+        let fmp4: Vec<u8>;
         let (status, body): (u16, &[u8]) = match path.as_str() {
+            // MSE differential fixture (real fragmented MP4).
+            "/fmp4-av.mp4" => {
+                fmp4 = decode_fixture_b64(include_str!(
+                    "../../pluto-media/tests/fixtures/fmp4-tiny.mp4.b64"
+                ));
+                (200, &fmp4)
+            }
             "/sw.js" => (
                 200,
                 b"self.addEventListener('install', function (e) {});",
@@ -134,6 +142,36 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
         });
         let _ = stream_tx.send(FetchStreamEvent::Done { id });
     }
+}
+
+fn decode_fixture_b64(input: &str) -> Vec<u8> {
+    fn val(c: u8) -> u8 {
+        match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.as_chunks::<4>().0 {
+        let pad = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+        let n = ((val(chunk[0]) as u32) << 18)
+            | ((val(chunk[1]) as u32) << 12)
+            | ((val(chunk[2]) as u32) << 6)
+            | (val(chunk[3]) as u32);
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    out
 }
 
 fn fresh_idb() -> std::sync::Arc<dyn pluto_js::bindings::indexed_db::IdbBackend> {
@@ -1597,4 +1635,161 @@ fn dom_stage_m_tok_only() {
     assert!(text.contains("idbpin-complete"), "{text}");
     assert!(text.contains("worker:named:"), "{text}");
     assert!(text.contains("ctr:"), "{text}");
+}
+
+/// MSE differential (MSE record): the same MediaSource
+/// script — real fragmented MP4 fixture fetched from the
+/// mock backend, sourceopen, addSourceBuffer, appendBuffer
+/// event order, buffered, endOfStream — must produce the
+/// identical log on QuickJS (bindings/mse.rs + mse.js) and
+/// tok-js (prelude shim over op 1099).
+#[test]
+fn dom_stage_m_mediasource_differential() {
+    let (_guard, mut realm) = realm();
+    let script = r##"
+        globalThis.__diffOut = [];
+        var out = globalThis.__diffOut;
+        function log(s) { out.push(s); }
+        log("supported-avc:" + MediaSource.isTypeSupported(
+          'video/mp4; codecs="avc1.640028, mp4a.40.2"'));
+        log("supported-vp9:" + MediaSource.isTypeSupported(
+          'video/webm; codecs="vp9"'));
+        log("supported-opus:" + MediaSource.isTypeSupported(
+          'audio/webm; codecs="opus"'));
+        fetch("/fmp4-av.mp4").then(function (r) {
+          return r.arrayBuffer();
+        }).then(function (buf) {
+          var bytes = new Uint8Array(buf);
+          log("decoded:" + bytes.length);
+          var split = 0;
+          for (var at = 0; at + 8 <= bytes.length;) {
+            var size = (bytes[at] << 24) | (bytes[at+1] << 16) |
+              (bytes[at+2] << 8) | bytes[at+3];
+            if (String.fromCharCode(bytes[at+4], bytes[at+5],
+                bytes[at+6], bytes[at+7]) === "moof") {
+              split = at; break;
+            }
+            at += size;
+          }
+          var init = bytes.slice(0, split);
+          var media = bytes.slice(split);
+          var v = document.createElement("video");
+          document.body.appendChild(v);
+          var ms = new MediaSource();
+          log("ready:" + ms.readyState);
+          try { ms.addSourceBuffer("video/mp4");
+            log("add-closed:no-throw"); }
+          catch (e) { log("add-closed:" + e.name); }
+          ["loadedmetadata", "canplay"].forEach(function (name) {
+            v.addEventListener(name, function () {
+              log("video:" + name);
+            });
+          });
+          var opened = false;
+          ms.addEventListener("sourceopen", function () {
+            log("sourceopen:" + ms.readyState);
+            if (opened) return;
+            opened = true;
+            try { ms.addSourceBuffer(
+                'video/webm; codecs="vp9"');
+              log("add-vp9:no-throw"); }
+            catch (e) { log("add-vp9:" + e.name); }
+            var sb = ms.addSourceBuffer(
+              'video/mp4; codecs="avc1.640028, mp4a.40.2"');
+            log("buffers:" + ms.sourceBuffers.length + "/" +
+              ms.activeSourceBuffers.length);
+            ["updatestart", "update", "updateend", "error"]
+              .forEach(function (name) {
+                sb.addEventListener(name, function () {
+                  log("sb:" + name);
+                });
+              });
+            sb.appendBuffer(init);
+            log("updating:" + sb.updating);
+            try { sb.appendBuffer(media);
+              log("append-updating:no-throw"); }
+            catch (e) { log("append-updating:" + e.name); }
+            sb.addEventListener("updateend", function once() {
+              sb.removeEventListener("updateend", once);
+              log("tracks:" + sb.videoTracks.length + "/" +
+                sb.audioTracks.length);
+              log("video-size:" + v.videoWidth + "x" +
+                v.videoHeight);
+              sb.appendBuffer(media);
+              sb.addEventListener("updateend", function done() {
+                sb.removeEventListener("updateend", done);
+                try {
+                log("buffered:" + sb.buffered.length + ":" +
+                  (Math.round(sb.buffered.start(0)*100)/100) + "-" +
+                  (Math.round(sb.buffered.end(0)*100)/100));
+                log("video-buffered:" + v.buffered.length);
+                log("duration:" + ms.duration);
+                log("video-duration:" + v.duration);
+                ms.endOfStream();
+                log("ended:" + ms.readyState + ":" +
+                  (Math.round(ms.duration*100)/100));
+                sb.remove(0, 1);
+                sb.addEventListener("updateend",
+                  function removed() {
+                    sb.removeEventListener("updateend", removed);
+                    log("after-remove:" + sb.buffered.length +
+                      ":" + (Math.round(sb.buffered.start(0)*100)/100));
+                    log("reopened:" + ms.readyState);
+                  });
+                } catch (e) {
+                  log("done-error:" + e.name + ":" + e.message);
+                }
+              });
+            });
+          });
+          ms.addEventListener("sourceended", function () {
+            log("sourceended");
+          });
+          v.src = URL.createObjectURL(ms);
+          log("src:" + (v.src.indexOf("blob:") === 0));
+        }).catch(function (e) {
+          log("fetch-error:" + e.name + ":" + e.message);
+        });
+        "##;
+    let mut tab = TabJs::new(&RealmConfig::default()).expect("quickjs tab");
+    tab.set_dom_host(Box::new(diff_host()));
+    tab.set_fetch_backend(std::sync::Arc::new(MockFetchBackend::new()));
+    tab.register_media_elements();
+    let _ = tab.eval_script(script, "diff.js");
+    let _ = tab.run_until_idle();
+    let quick = tab
+        .eval_value("__diffOut.join('|')")
+        .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
+
+    realm.set_dom_host(Box::new(diff_host()));
+    realm.set_fetch_backend(std::sync::Arc::new(MockFetchBackend::new()));
+    realm.set_sw_bypass_backend(std::sync::Arc::new(MockFetchBackend::new()));
+    realm.set_idb_backend(fresh_idb());
+    realm.set_service_worker_manager(fresh_sw());
+    realm.set_sw_client(1);
+    realm.set_visible(true);
+    realm.take_script_errors();
+    realm.take_console_lines();
+    let _ = realm.eval_expr("__plutoResetStageL()");
+    let _ = realm.eval_expr("__plutoResetStageM()");
+    realm.register_media_elements();
+    realm.set_virtual_clock(true);
+    let _ = realm.eval(EvalKind::Classic, script, "diff.js");
+    let _ = realm.script_task_checkpoint();
+    let _ = realm.run_until_idle();
+    let tok = realm
+        .eval_expr("__diffOut.join('|')")
+        .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
+    realm.set_virtual_clock(false);
+    realm.reset_timers();
+    let _ = realm.eval_expr("__plutoResetStageM()");
+    realm.clear_fetch_backend();
+    realm.clear_dom_host();
+    let quick_text = format!("{quick:?}");
+    assert!(
+        quick_text.contains("sourceopen:open"),
+        "quick log: {quick_text}"
+    );
+    let errors = realm.take_script_errors();
+    assert_eq!(quick_text, format!("{tok:?}"), "tok errors: {errors:?}");
 }

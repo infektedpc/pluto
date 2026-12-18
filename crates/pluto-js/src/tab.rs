@@ -331,6 +331,7 @@ impl TabJs {
         let shared = Rc::new(RefCell::new(host));
         self.host = Some(Rc::clone(&shared));
         self.bindings.borrow_mut().host = Some(shared);
+        crate::bindings::broadcast::refresh_origin(&self.bindings);
         // Record 178: the page-realm API surface patches the
         // document/element prototypes, which only exist once a
         // host document is attached (bindings install at realm
@@ -1567,6 +1568,15 @@ impl TabJs {
                 self.state.borrow_mut().script_errors.push(
                     "ResizeObserver loop completed with undelivered notifications.".to_string(),
                 );
+                // Observer record: also fire the window `error`
+                // event browsers report this loop with.
+                let _ = self.realm.with_ctx(|ctx| {
+                    ctx.eval::<(), _>(
+                        "try { globalThis.dispatchEvent(new ErrorEvent('error', \
+                           { message: 'ResizeObserver loop completed with undelivered notifications.' })); } catch (e) {}",
+                    )
+                    .map_err(|e| e.to_string())
+                });
             }
         }
         outcome
@@ -1719,6 +1729,26 @@ impl TabJs {
         self.drain_ws_events();
         self.drain_worker_events();
         self.drain_sw_events();
+        self.drain_broadcast_events();
+    }
+
+    /// BroadcastChannel delivery (record 182): queued bus
+    /// messages become one Networking task that fires the JS
+    /// `message` events — a task, never a microtask.
+    fn drain_broadcast_events(&mut self) {
+        crate::bindings::broadcast::refresh_origin(&self.bindings);
+        if !crate::bindings::broadcast::has_pending(&self.bindings) {
+            return;
+        }
+        self.enqueue_host_task(
+            TaskSource::Networking,
+            Box::new(|tab| {
+                let bindings = std::rc::Rc::clone(&tab.bindings);
+                let _ = tab.realm.with_ctx(|ctx| {
+                    crate::bindings::broadcast::dispatch_pending(&ctx, &bindings);
+                });
+            }),
+        );
     }
 
     /// Move service worker manager events (record 166) into
@@ -1900,6 +1930,8 @@ impl TabJs {
             || self
                 .last_sw_event
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+            // Record 182: queued BroadcastChannel messages.
+            || crate::bindings::broadcast::has_pending(&self.bindings)
     }
 
     /// Move fetch outcomes delivered by backends into Networking
@@ -2173,12 +2205,11 @@ impl TabJs {
                     }
                 }
             }
-            let had_pending = self
-                .bindings
-                .borrow()
-                .host
-                .as_ref()
-                .is_some_and(|h| !h.borrow().pending_mutation_observers().is_empty());
+            // Observer record: delivery runs unconditionally —
+            // taking the pending list is also what ends transient
+            // registered observers at the checkpoint, even when
+            // no records are queued.
+            let had_pending = self.bindings.borrow().host.is_some();
             if had_pending {
                 drained += 1;
                 let bindings = Rc::clone(&self.bindings);

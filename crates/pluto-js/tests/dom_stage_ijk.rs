@@ -581,6 +581,127 @@ const DOM_STAGE_I_SYNC: &[(&str, &str)] = &[
         "##,
     ),
     (
+        // Observer record: move = removal + addition records.
+        "mutation-move-records",
+        r##"
+      var app = document.getElementById('app');
+      var list = document.getElementById('list');
+      var btn = document.getElementById('btn');
+      var mo = new MutationObserver(function () {});
+      mo.observe(document.body, { childList: true, subtree: true });
+      list.appendChild(btn);
+      var records = mo.takeRecords();
+      return records.map(function (r) {
+        return [r.type, r.target.id || r.target.nodeName,
+          r.addedNodes.length, r.removedNodes.length,
+          r.addedNodes[0] === btn, r.removedNodes[0] === btn]
+          .join(':');
+      }).join(',');
+        "##,
+    ),
+    (
+        // Observer record: overlapping registrations dedup to
+        // one record, oldValue kept; old-value-only options
+        // imply their type; explicit false + oldValue throws.
+        "mutation-overlap-and-implied-options",
+        r##"
+      var app = document.getElementById('app');
+      var out = [];
+      var mo = new MutationObserver(function () {});
+      mo.observe(document.body,
+        { attributes: true, subtree: true });
+      mo.observe(app, { attributeOldValue: true });
+      app.setAttribute('class', 'changed');
+      var records = mo.takeRecords();
+      out.push(records.length, records[0].oldValue);
+      var mo2 = new MutationObserver(function () {});
+      mo2.observe(app, { attributeFilter: [] });
+      app.setAttribute('title', 'x');
+      out.push('empty-filter:' + mo2.takeRecords().length);
+      function grab(label, fn) {
+        try { fn(); out.push(label + ':no-throw'); }
+        catch (e) { out.push(label + ':' + e.name); }
+      }
+      grab('attr-false-old', function () {
+        mo.observe(app,
+          { attributes: false, attributeOldValue: true });
+      });
+      grab('attr-false-filter', function () {
+        mo.observe(app,
+          { attributes: false, attributeFilter: ['id'] });
+      });
+      grab('char-false-old', function () {
+        mo.observe(app,
+          { characterData: false,
+            characterDataOldValue: true });
+      });
+      return out.join(',');
+        "##,
+    ),
+    (
+        // Observer record: transient observer watches the
+        // removed subtree (same task).
+        "mutation-transient-removed-subtree",
+        r##"
+      var app = document.getElementById('app');
+      var para = document.getElementById('para');
+      var mo = new MutationObserver(function () {});
+      mo.observe(document.body, { childList: true,
+        attributes: true, characterData: true, subtree: true });
+      app.removeChild(para);
+      para.setAttribute('class', 'detached');
+      para.firstChild.data = 'gone';
+      var records = mo.takeRecords();
+      return records.map(function (r) { return r.type; })
+        .join(',');
+        "##,
+    ),
+    (
+        // Observer record: fragment append, textContent,
+        // innerHTML, append/prepend/replaceChildren each queue
+        // one coalesced childList record.
+        "mutation-coalesced-bulk-ops",
+        r##"
+      var app = document.getElementById('app');
+      var mo = new MutationObserver(function () {});
+      mo.observe(app, { childList: true });
+      var frag = document.createDocumentFragment();
+      frag.appendChild(document.createElement('i'));
+      frag.appendChild(document.createElement('b'));
+      app.appendChild(frag);
+      var out = [];
+      var r = mo.takeRecords();
+      out.push('frag:' + r.length + ':' + r[0].addedNodes.length);
+      app.textContent = 'hello';
+      r = mo.takeRecords();
+      out.push('text:' + r.length + ':' +
+        r[0].removedNodes.length + ':' + r[0].addedNodes.length);
+      app.innerHTML = '<span>a</span><span>b</span>';
+      r = mo.takeRecords();
+      out.push('html:' + r.length + ':' +
+        r[0].removedNodes.length + ':' + r[0].addedNodes.length);
+      app.append(document.createElement('u'), 'tail');
+      r = mo.takeRecords();
+      out.push('append:' + r.length + ':' +
+        r[0].addedNodes.length);
+      app.prepend(document.createElement('s'));
+      r = mo.takeRecords();
+      out.push('prepend:' + r.length + ':' +
+        r[0].addedNodes.length + ':' +
+        (r[0].nextSibling === app.children[1]));
+      app.replaceChildren(document.createElement('em'));
+      r = mo.takeRecords();
+      out.push('replace:' + r.length + ':' +
+        r[0].removedNodes.length + ':' + r[0].addedNodes.length);
+      app.textContent = '';
+      r = mo.takeRecords();
+      out.push('clear:' + r.length + ':' +
+        r[0].removedNodes.length + ':' + r[0].addedNodes.length +
+        ':' + app.childNodes.length);
+      return out.join(',');
+        "##,
+    ),
+    (
         "observer-ctor-shape",
         r##"
       var mo = new MutationObserver(function () {});
@@ -663,6 +784,45 @@ const DOM_STAGE_I_ASYNC: &[(&str, &str)] = &[
       });
       mo.observe(app, { childList: true });
       app.appendChild(document.createElement('i'));
+        "##,
+    ),
+    (
+        // Observer record: mutation delivery is a microtask —
+        // it lands before the next animation frame callback.
+        "mutation-delivery-before-raf",
+        r##"
+      var app = document.getElementById('app');
+      var mo = new MutationObserver(function (records) {
+        out.push('mo:' + records.length);
+      });
+      mo.observe(app, { childList: true });
+      requestAnimationFrame(function () { out.push('raf'); });
+      app.appendChild(document.createElement('i'));
+      out.push('sync');
+        "##,
+    ),
+    (
+        // Observer record: transient registration ends at the
+        // microtask checkpoint — a later mutation inside the
+        // removed subtree queues nothing.
+        "mutation-transient-expires-at-checkpoint",
+        r##"
+      var app = document.getElementById('app');
+      var para = document.getElementById('para');
+      var mo = new MutationObserver(function (records) {
+        out.push('mo:' + records.map(function (r) {
+          return r.type;
+        }).join('+'));
+      });
+      mo.observe(document.body,
+        { childList: true, attributes: true, subtree: true });
+      app.removeChild(para);
+      para.setAttribute('class', 'same-task');
+      Promise.resolve().then(function () {
+        para.setAttribute('class', 'later-task');
+        out.push('later');
+      });
+      out.push('sync');
         "##,
     ),
 ];
@@ -1022,9 +1182,9 @@ const DOM_STAGE_J_SYNC: &[(&str, &str)] = &[
       grab('badmode', function () {
         host.attachShadow({ mode: 'ajar' });
       });
-      grab('manual', function () {
+      grab('bad-slot-assignment', function () {
         host.attachShadow({ mode: 'open',
-          slotAssignment: 'manual' });
+          slotAssignment: 'auto' });
       });
       var root = host.attachShadow({ mode: 'closed' });
       out.push('closed:' + host.shadowRoot + ':' + root.mode +
@@ -1191,6 +1351,99 @@ const DOM_STAGE_J_SYNC: &[(&str, &str)] = &[
       host.remove();
       out.push(inner.isConnected, root.isConnected);
       return out.join(',');
+        "##,
+    ),
+    (
+        "shadow-manual-assign",
+        r##"
+      var host = document.createElement('div');
+      host.innerHTML = '<span id="a">A</span><span id="b">B</span>';
+      document.body.appendChild(host);
+      var root = host.attachShadow({ mode: 'open',
+        slotAssignment: 'manual', delegatesFocus: true,
+        clonable: true, serializable: true });
+      var out = [root.delegatesFocus, root.clonable,
+        root.serializable, root.slotAssignment];
+      root.innerHTML =
+        '<button id="btn">go</button><slot id="s1"></slot>' +
+        '<slot id="s2">fb</slot>';
+      var s1 = root.getElementById('s1');
+      var s2 = root.getElementById('s2');
+      out.push(s1.assignedNodes().length,
+        s2.assignedNodes({ flatten: true })[0].textContent);
+      s1.assign(host.children[1], host.children[0]);
+      out.push(s1.assignedNodes().map(function (n) {
+        return n.id;
+      }).join(''), host.children[0].assignedSlot === s1);
+      s2.assign(host.children[0]);
+      out.push(s1.assignedNodes().length,
+        s2.assignedNodes().length);
+      try { s1.assign(document.body); out.push('outside:no'); }
+      catch (e) { out.push('outside:' + e.name); }
+      var named = document.createElement('div');
+      document.body.appendChild(named);
+      var namedRoot = named.attachShadow({ mode: 'open' });
+      namedRoot.innerHTML = '<slot></slot>';
+      try {
+        namedRoot.querySelector('slot').assign(named);
+        out.push('named:no');
+      } catch (e) { out.push('named:' + e.name); }
+      host.focus();
+      out.push(document.activeElement === host);
+      var clone = host.cloneNode(true);
+      out.push(clone.shadowRoot !== null,
+        clone.shadowRoot.querySelector('button').textContent,
+        clone.shadowRoot.slotAssignment);
+      return out.join(',');
+        "##,
+    ),
+    (
+        "shadow-declarative-innerhtml",
+        r##"
+      var host = document.createElement('div');
+      document.body.appendChild(host);
+      host.innerHTML =
+        '<x-card id="card"><template shadowrootmode="open">' +
+        '<p id="in">inside</p><slot></slot></template>' +
+        '<span>light</span></x-card>' +
+        '<x-inner id="xi"><template shadowrootmode="closed">' +
+        '<b>s</b></template></x-inner>';
+      var card = document.getElementById('card');
+      var xi = document.getElementById('xi');
+      var out = [card.shadowRoot !== null,
+        card.shadowRoot.getElementById('in').textContent,
+        card.querySelector('template'),
+        card.shadowRoot.querySelector('slot')
+          .assignedNodes()[0].textContent,
+        xi.shadowRoot,
+        xi.innerHTML.indexOf('template')];
+      return out.join(',');
+        "##,
+    ),
+    (
+        "shadow-closed-composed-path",
+        r##"
+      var host = document.createElement('div');
+      host.id = 'ch';
+      document.body.appendChild(host);
+      var root = host.attachShadow({ mode: 'closed' });
+      root.innerHTML = '<button id="cb">go</button>';
+      var cb = root.getElementById('cb');
+      var log = [];
+      cb.addEventListener('ping', function (e) {
+        log.push('inside:' + e.composedPath().map(
+          function (n) { return n.id || n.nodeName || 'window'; }
+        ).join('>'));
+      });
+      host.addEventListener('ping', function (e) {
+        log.push('outside:' + e.target.id + ':' +
+          e.composedPath().map(
+            function (n) { return n.id || n.nodeName || 'window'; }
+          ).join('>'));
+      });
+      cb.dispatchEvent(new Event('ping',
+        { bubbles: true, composed: true }));
+      return log.join(',');
         "##,
     ),
     (

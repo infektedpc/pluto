@@ -1309,6 +1309,15 @@ impl TokJsRealm {
             self.maybe_render()?;
             return Ok(crate::tab::TurnOutcome::RanTask);
         }
+        // Record 182: queued BroadcastChannel messages,
+        // Networking priority like the other message sources.
+        if let Some(json) = crate::tok_host::next_broadcast_json() {
+            self.ensure_lazy_parts("BroadcastChannel");
+            self.run_loop_callback("__plutoBcDeliver", &[HostArg::Json(&json)])?;
+            self.microtask_checkpoint()?;
+            self.maybe_render()?;
+            return Ok(crate::tab::TurnOutcome::RanTask);
+        }
         // Stage M: one queued dedicated-Worker script eval
         // per turn (op 1091; tok-js has no eval/Function, so
         // the worker script runs as a classic script in this
@@ -1466,11 +1475,13 @@ impl TokJsRealm {
             let sw_pending = crate::tok_host::has_pending_sw();
             let worker_pending = crate::tok_host::has_pending_worker_eval()
                 || crate::tok_host::has_pending_worker_event();
+            let broadcast_pending = crate::tok_host::has_pending_broadcast();
             if !loop_work
                 && !fetch_pending
                 && !ws_pending
                 && !sw_pending
                 && !worker_pending
+                && !broadcast_pending
                 && !self.intersection_queued
             {
                 return Ok(());

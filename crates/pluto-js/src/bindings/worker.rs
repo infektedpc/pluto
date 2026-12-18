@@ -1322,6 +1322,14 @@ fn worker_main(start: WorkerStart, cmd_rx: mpsc::Receiver<WorkerCommand>) {
         while let Ok(text) = rejection_rx.try_recv() {
             report_error(&start, text);
         }
+        // BroadcastChannel delivery (record 182).
+        if crate::bindings::broadcast::has_pending(&bindings) {
+            let bc_bindings = Rc::clone(&bindings);
+            let _ = realm.with_ctx(|ctx| {
+                crate::bindings::broadcast::dispatch_pending(&ctx, &bc_bindings);
+            });
+            let _ = realm.drain_jobs();
+        }
         // Module settlement.
         if let Some(module_id) = pending_module
             && let Some(result) = realm.poll_module(module_id)
@@ -1340,7 +1348,9 @@ fn worker_main(start: WorkerStart, cmd_rx: mpsc::Receiver<WorkerCommand>) {
         // Sleep until the next thing that can wake us: a
         // command (channel), the next timer, or a short poll
         // while fetches/module/handler-wait are outstanding.
-        let mut wait = Duration::from_millis(100);
+        // 50 ms cap: BroadcastChannel messages arrive on the
+        // bus, not cmd_rx, so the loop polls for them.
+        let mut wait = Duration::from_millis(50);
         {
             let state = loop_state.borrow();
             if let Some(next) = state.timers.iter().map(|t| t.deadline).min() {
@@ -1872,6 +1882,9 @@ globalThis.btoa = function (input) {{
     );
     ctx.eval::<(), _>(shim.as_str())
         .map_err(|e| format!("worker shim: {e}"))?;
+    bindings.borrow_mut().bc_fixed_origin = Some(creator_origin.clone());
+    crate::bindings::broadcast::install_broadcast(&ctx, &bindings)
+        .map_err(|e| format!("install BroadcastChannel bridge: {e}"))?;
     crate::bindings::api178::install_api178(&ctx, "worker")
         .map_err(|e| format!("install record-178 API surface: {e}"))?;
 

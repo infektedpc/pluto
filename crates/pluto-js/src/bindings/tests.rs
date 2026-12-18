@@ -1489,7 +1489,7 @@ fn navigator_languages_defaults() {
 /// object from `window.navigator.userAgent` and every `test(e)`
 /// threw "cannot read property 'indexOf' of undefined" because
 /// the property did not exist at all. `userAgent` is the wire
-/// UA (`Pluto/0.10.46`), `vendor` is empty, `platform` is the
+/// UA (`Pluto/0.10.49`), `vendor` is empty, `platform` is the
 /// build platform.
 #[test]
 fn navigator_user_agent_vendor_platform() {
@@ -1500,7 +1500,7 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.46");
+    assert_eq!(read_str(&mut tab, "__ua"), "Pluto/0.10.49");
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -1983,6 +1983,123 @@ fn record160_event_retargeting_and_composed() {
         "btn:b:b,root:b,host:evt-host:b>#document-fragment>evt-host>BODY>HTML>#document>window,\
          doc:evt-host,--,btn:b:b,root:b"
     );
+}
+
+
+/// Shadow DOM completion: manual slot assignment + assign()
+/// errors, delegatesFocus focus delegation, init flags read
+/// back, clonable roots clone (non-clonable do not).
+#[test]
+fn shadow_completion_manual_assign_delegates_focus_clonable() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "globalThis.__log = []; \
+         const attempt = (label, fn) => { \
+           try { fn(); __log.push(label + ':ok'); } \
+           catch (e) { __log.push(label + ':' + e.name); } }; \
+         const host = document.createElement('div'); \
+         host.innerHTML = '<span id=\"a\">A</span><span id=\"b\">B</span>'; \
+         document.body.appendChild(host); \
+         const root = host.attachShadow({ mode: 'open', slotAssignment: 'manual', delegatesFocus: true, clonable: true, serializable: true }); \
+         __log.push('flags:' + root.delegatesFocus + '/' + root.clonable + '/' + root.serializable + '/' + root.slotAssignment); \
+         root.innerHTML = '<button id=\"btn\">go</button><slot id=\"s1\"></slot><slot id=\"s2\">fb</slot>'; \
+         const s1 = root.getElementById('s1'); \
+         const s2 = root.getElementById('s2'); \
+         __log.push('before:' + s1.assignedNodes().length + '/' + s2.assignedNodes({ flatten: true })[0].textContent); \
+         s1.assign(host.children[1], host.children[0]); \
+         __log.push('assigned:' + s1.assignedNodes().map((n) => n.id).join('') + '/' + (host.children[0].assignedSlot === s1)); \
+         s2.assign(host.children[0]); \
+         __log.push('moved:' + s1.assignedNodes().length + '/' + s2.assignedNodes().length); \
+         attempt('outside', () => s1.assign(document.body)); \
+         const named = document.createElement('div'); \
+         document.body.appendChild(named); \
+         const namedRoot = named.attachShadow({ mode: 'open' }); \
+         namedRoot.innerHTML = '<slot></slot>'; \
+         attempt('named-assign', () => namedRoot.querySelector('slot').assign(named)); \
+         attempt('bad-slot-assignment', () => document.createElement('div').attachShadow({ mode: 'open', slotAssignment: 'auto' })); \
+         host.focus(); \
+         __log.push('focus:' + (document.activeElement === host) + '/' + (root.activeElement.id)); \
+         const clone = host.cloneNode(true); \
+         __log.push('clonable:' + (clone.shadowRoot !== null) + '/' + clone.shadowRoot.querySelector('button').textContent + '/' + clone.shadowRoot.slotAssignment); \
+         const plain = document.createElement('div'); \
+         plain.attachShadow({ mode: 'open' }).innerHTML = '<p>x</p>'; \
+         __log.push('nonclonable:' + String(plain.cloneNode(true).shadowRoot));",
+    );
+    assert_eq!(
+        read_str(&mut tab, "__log.join(',')"),
+        "flags:true/true/true/manual,before:0/fb,assigned:ba/true,\
+         moved:1/1,outside:NotFoundError,named-assign:NotSupportedError,\
+         bad-slot-assignment:TypeError,focus:true/btn,\
+         clonable:true/go/manual,nonclonable:null"
+    );
+}
+
+/// Shadow DOM completion: declarative shadow DOM from markup
+/// and from innerHTML, closed composedPath filtering, and
+/// MutationObserver scoping across the boundary.
+#[test]
+fn shadow_completion_declarative_closed_path_mutation_observer() {
+    const DOC: &str = r#"<!doctype html><html><body><x-card id="card"><template shadowrootmode="open"><p id="in">inside</p><slot></slot></template><span>light</span></x-card></body></html>"#;
+    let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
+    tab.set_dom_host(Box::new(TestHost::from_html(DOC)));
+    run(
+        &mut tab,
+        "globalThis.__log = []; \
+         const card = document.getElementById('card'); \
+         __log.push('decl:' + (card.shadowRoot !== null) + '/' + \
+           card.shadowRoot.getElementById('in').textContent + '/' + \
+           card.querySelector('template') + '/' + \
+           card.shadowRoot.querySelector('slot').assignedNodes()[0].textContent); \
+         const host = document.createElement('div'); \
+         document.body.appendChild(host); \
+         host.innerHTML = '<x-inner id=\"xi\"><template shadowrootmode=\"closed\"><b id=\"secret\">s</b></template></x-inner>'; \
+         const xi = document.getElementById('xi'); \
+         __log.push('decl-innerhtml-closed:' + String(xi.shadowRoot) + '/' + xi.innerHTML.includes('template')); \
+         const closedHost = document.createElement('div'); \
+         closedHost.id = 'ch'; \
+         document.body.appendChild(closedHost); \
+         const closed = closedHost.attachShadow({ mode: 'closed' }); \
+         closed.innerHTML = '<button id=\"cb\">go</button>'; \
+         const cb = closed.getElementById('cb'); \
+         cb.addEventListener('ping', (e) => __log.push('inside-path:' + \
+           e.composedPath().map((n) => n.id || n.nodeName || 'window').join('>'))); \
+         closedHost.addEventListener('ping', (e) => __log.push('outside-path:' + \
+           e.composedPath().map((n) => n.id || n.nodeName || 'window').join('>'))); \
+         cb.dispatchEvent(new Event('ping', { bubbles: true, composed: true })); \
+         globalThis.__seen = []; \
+         const docObs = new MutationObserver((recs) => { \
+           for (const r of recs) __seen.push('doc:' + r.type + ':' + (r.target.id || r.target.nodeName)); }); \
+         docObs.observe(document.body, { childList: true, subtree: true, attributes: true }); \
+         const rootObs = new MutationObserver((recs) => { \
+           for (const r of recs) __seen.push('root:' + r.type); }); \
+         rootObs.observe(card.shadowRoot, { childList: true, subtree: true, attributes: true }); \
+         card.shadowRoot.getElementById('in').setAttribute('data-x', '1'); \
+         const extra = document.createElement('i'); \
+         card.shadowRoot.appendChild(extra); \
+         card.setAttribute('data-y', '2');",
+    );
+    let log = read_str(&mut tab, "__log.join(',')");
+    assert!(log.contains("decl:true/inside/null/light"), "{log}");
+    assert!(log.contains("decl-innerhtml-closed:null/false"), "{log}");
+    assert!(
+        log.contains("inside-path:cb>#document-fragment>ch>BODY>HTML>#document>window"),
+        "{log}"
+    );
+    assert!(
+        log.contains("outside-path:ch>BODY>HTML>#document>window"),
+        "{log}"
+    );
+    // Mutation delivery is a microtask checkpoint; a fresh run
+    // drains it. Document observer sees the host attribute but
+    // nothing inside the shadow tree; root observer sees both
+    // shadow mutations.
+    run(&mut tab, "globalThis.__drained = __seen.join(',');");
+    let seen = read_str(&mut tab, "__drained");
+    assert!(seen.contains("root:attributes"), "{seen}");
+    assert!(seen.contains("root:childList"), "{seen}");
+    assert!(seen.contains("doc:attributes:card"), "{seen}");
+    assert!(!seen.contains("doc:childList"), "{seen}");
 }
 
 /// Compat round 1 (Yahoo): the sibling/child getters plus
@@ -5842,13 +5959,13 @@ fn record101_create_comment_and_attribute_names() {
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
 /// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/0.10.46` everywhere else. Before the fix
+/// wire-UA scope), `Pluto/0.10.49` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.46");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.49");
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5857,7 +5974,7 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.46");
+    assert_eq!(read_str(&mut tab, "navigator.userAgent"), "Pluto/0.10.49");
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -8684,7 +8801,138 @@ fn record178_streams_and_messaging() {
          bc1.postMessage('ping'); \
          new Response(new TextEncoderStream().readable).text().then(() => {});",
     );
-    assert_eq!(read_str(&mut tab, "window.__out.join('|')"), "msg:hello|bc:ping|A|B|done");
+    // Record 182: BroadcastChannel delivery is a task, so it
+    // lands after the stream microtasks (was a microtask in
+    // the same-realm record-178 shape).
+    assert_eq!(read_str(&mut tab, "window.__out.join('|')"), "msg:hello|A|B|done|bc:ping");
+}
+
+#[test]
+fn record182_broadcast_channel_cross_realm_clone_and_close() {
+    // Two page realms (two tabs in-process) on the same
+    // origin: delivery to the other realm and to a sibling
+    // object, never to the sender; structured clone keeps
+    // Date/Map/Set/BigInt; close stops delivery and posting
+    // after close throws.
+    let mut a = test_tab();
+    let mut b = test_tab();
+    run(
+        &mut b,
+        "globalThis.__r = 'pending'; globalThis.__n = 0; \
+         const bc = new BroadcastChannel('t182-room'); \
+         bc.onmessage = (e) => { \
+           globalThis.__n++; \
+           globalThis.__r = [e.data.tag, e.data.when instanceof Date, \
+             e.data.map.get('k'), e.data.set.has(3), \
+             String(e.data.big), e.data.list.join('-'), e.origin].join('|'); \
+         }; \
+         const other = new BroadcastChannel('t182-other'); \
+         other.onmessage = () => { globalThis.__n += 100; };",
+    );
+    run(
+        &mut a,
+        "globalThis.__self = 0; globalThis.__sibling = 'pending'; \
+         const bc = new BroadcastChannel('t182-room'); \
+         bc.onmessage = () => { globalThis.__self++; }; \
+         const sibling = new BroadcastChannel('t182-room'); \
+         sibling.onmessage = (e) => { globalThis.__sibling = e.data.tag; }; \
+         bc.postMessage({ tag: 'hi', when: new Date(1234), \
+           map: new Map([['k', 'v']]), set: new Set([3]), \
+           big: 42n, list: [1, 2] }); \
+         globalThis.__bc = bc;",
+    );
+    b.run_until_idle().unwrap();
+    a.run_until_idle().unwrap();
+    assert_eq!(
+        read_str(&mut b, "__r"),
+        "hi|true|v|true|42|1-2|https://example.com"
+    );
+    assert_eq!(read_num(&mut b, "__n"), 1.0, "other channel silent");
+    assert_eq!(read_num(&mut a, "__self"), 0.0, "sender excluded");
+    assert_eq!(read_str(&mut a, "__sibling"), "hi");
+    // Close: no further delivery; post after close throws.
+    run(&mut b, "bc.close();");
+    run(
+        &mut a,
+        "__bc.postMessage({ tag: 'again' }); \
+         globalThis.__closed = (() => { \
+           const c = new BroadcastChannel('t182-room'); c.close(); \
+           try { c.postMessage(1); return 'no-throw'; } \
+           catch (e) { return e.name; } \
+         })();",
+    );
+    b.run_until_idle().unwrap();
+    assert_eq!(read_num(&mut b, "__n"), 1.0, "closed channel silent");
+    assert_eq!(read_str(&mut a, "__closed"), "InvalidStateError");
+}
+
+#[test]
+fn record182_broadcast_channel_worker_delivery() {
+    // Page <-> dedicated worker over BroadcastChannel, both
+    // directions, sender excluded in the worker too.
+    let (mut tab, _requests) = worker_tab(&[(
+        "https://example.com/bc-worker.js",
+        200,
+        "const bc = new BroadcastChannel('t182-worker'); \
+         let self = 0; \
+         bc.onmessage = (e) => { \
+           if (e.data === 'from-page') { \
+             bc.postMessage('from-worker'); \
+             setTimeout(() => postMessage('self:' + self), 250); \
+           } \
+         }; \
+         const bc2 = new BroadcastChannel('t182-worker'); \
+         bc2.onmessage = (e) => { if (e.data === 'from-worker') self++; }; \
+         postMessage('ready');",
+    )]);
+    run(
+        &mut tab,
+        "globalThis.__r = 'pending'; globalThis.__self = 'pending'; \
+         const bc = new BroadcastChannel('t182-worker'); \
+         bc.onmessage = (e) => { globalThis.__r = e.data; }; \
+         const w = new Worker('/bc-worker.js'); \
+         w.onmessage = (e) => { \
+           if (e.data === 'ready') bc.postMessage('from-page'); \
+           else globalThis.__self = e.data; \
+         };",
+    );
+    wait_for(&mut tab, "__r === 'from-worker'", "worker broadcast");
+    wait_for(&mut tab, "__self !== 'pending'", "worker self count");
+    // bc2 is a sibling object in the worker: it hears the
+    // worker's own post; the sending object does not (its
+    // handler would re-post 'from-worker' — no loop occurred).
+    assert_eq!(read_str(&mut tab, "__self"), "self:1");
+}
+
+#[test]
+fn record182_svg_get_bbox_and_text_length() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        "document.body.innerHTML = \
+           '<svg width=\"200\" height=\"100\">' + \
+           '<rect id=\"r\" x=\"10\" y=\"20\" width=\"30\" height=\"40\"/>' + \
+           '<text id=\"t\" x=\"5\" y=\"50\" font-size=\"20\">Hello</text>' + \
+           '</svg>';",
+    );
+    let bbox = read_str(
+        &mut tab,
+        "(() => { const b = document.getElementById('r').getBBox(); \
+           return [b.x, b.y, b.width, b.height].join('|'); })()",
+    );
+    assert_eq!(bbox, "10|20|30|40");
+    let len = read_num(
+        &mut tab,
+        "document.getElementById('t').getComputedTextLength()",
+    );
+    assert!(len > 30.0 && len < 90.0, "text length {len}");
+    let tb = read_str(
+        &mut tab,
+        "(() => { const b = document.getElementById('t').getBBox(); \
+           return [Math.round(b.x), Math.round(b.width) > 30, \
+                   Math.round(b.height)].join('|'); })()",
+    );
+    assert_eq!(tb, "5|true|20");
 }
 
 #[test]

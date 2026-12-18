@@ -2689,6 +2689,10 @@ fn with_media_states<R>(
 /// handles are host-generation-scoped).
 pub fn reset_media_image_state() {
     with_media_states(|states| states.clear());
+    MSE_STATES.with(|states| states.borrow_mut().clear());
+    MSE_BLOB_URLS.with(|urls| urls.borrow_mut().clear());
+    MSE_ATTACHED.with(|attached| attached.borrow_mut().clear());
+    SB_OWNER.with(|owners| owners.borrow_mut().clear());
     let mut guard = IMAGE_STATES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(states) = guard.as_mut() {
         states.clear();
@@ -2813,7 +2817,12 @@ fn media_snapshot(state: &crate::bindings::media::MediaState) -> serde_json::Val
         "currentSrc": state.current_src,
         "readyState": session.ready_state() as u8,
         "networkState": session.network_state() as u8,
-        "duration": session.duration(),
+        // Infinity (live MSE) does not survive JSON.
+        "duration": match session.duration() {
+            Some(d) if d.is_infinite() => serde_json::json!("Infinity"),
+            Some(d) => serde_json::json!(d),
+            None => serde_json::Value::Null,
+        },
         "currentTime": session.current_time(),
         "paused": session.paused(),
         "ended": session.ended(),
@@ -2829,6 +2838,8 @@ fn media_snapshot(state: &crate::bindings::media::MediaState) -> serde_json::Val
             serde_json::json!({ "code": code, "message": message })
         }),
         "buffered": session.buffered(),
+        "seekable": mse_seekable(state),
+        "srcObjectId": state.src_object_id,
         "videoSize": session.video_size().map(|(w, h)| vec![w, h]),
         "tracks": session.tracks().iter().map(|track| {
             serde_json::json!({
@@ -2873,6 +2884,8 @@ fn media_event_names(state: &mut crate::bindings::media::MediaState) -> Vec<Stri
                 MediaEvent::Ended => "ended",
                 MediaEvent::Error(_) => "error",
                 MediaEvent::Progress => "progress",
+                MediaEvent::Waiting => "waiting",
+                MediaEvent::DurationChange => "durationchange",
             }
             .to_string()
         })
@@ -2883,7 +2896,36 @@ fn media_event_names(state: &mut crate::bindings::media::MediaState) -> Vec<Stri
 /// `bindings/media.rs` collect_candidates/start_media_load/
 /// try_next_candidate shape over the installed DomHost.
 /// Returns event names drained after selection.
-fn media_start_load(handle: i64, key: crate::host::DomKey) -> Vec<String> {
+fn media_start_load(
+    handle: i64,
+    key: crate::host::DomKey,
+) -> (Vec<String>, Vec<(i64, String)>) {
+    // MSE attach paths first (bindings/media.rs
+    // start_media_load shape): srcObject, then a MediaSource
+    // blob URL in src; otherwise detach and select normally.
+    let src_object_id = with_media_states(|states| {
+        states.get(&handle).and_then(|s| s.src_object_id).map(|i| i as i64)
+    });
+    if let Some(id) = src_object_id {
+        let (notes, events) = mse_attach(handle, id);
+        return (events, notes);
+    }
+    let src_attr = with_dom_host(|host| host.get_attribute(key, "src")).flatten();
+    if let Some(src) = &src_attr {
+        let resolved = resolve_url(src);
+        let mse_id = MSE_BLOB_URLS.with(|urls| {
+            let urls = urls.borrow();
+            urls.get(&resolved).copied().or_else(|| urls.get(src).copied())
+        });
+        if let Some(id) = mse_id {
+            with_media_states(|states| {
+                states.entry(handle).or_default().current_src = resolved;
+            });
+            let (notes, events) = mse_attach(handle, id);
+            return (events, notes);
+        }
+    }
+    let (mut notes, _) = mse_detach(handle);
     // Raw srcs inside the host closure; resolve_url takes
     // the host lock itself, so resolution happens after.
     let (raw_candidates, preload, autoplay, controls, default_muted, muted_attr) =
@@ -2967,12 +3009,13 @@ fn media_start_load(handle: i64, key: crate::host::DomKey) -> Vec<String> {
             host.request_media(key, &candidate.url, &base, &candidate.mime);
         });
     }
-    with_media_states(|states| {
+    let events = with_media_states(|states| {
         states
             .get_mut(&handle)
             .map(media_event_names)
             .unwrap_or_default()
-    })
+    });
+    (events, std::mem::take(&mut notes))
 }
 
 /// Op 1086. Kinds: "state" (snapshot + drained events),
@@ -2989,6 +3032,7 @@ fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
     let key = decode_key(handle);
     let mut extra = serde_json::json!({});
     let mut events: Vec<String> = Vec::new();
+    let mut mse_notes: Vec<(i64, String)> = Vec::new();
     match kind {
         "canPlayType" => {
             let mime = json_text(&value, "mime");
@@ -3005,13 +3049,13 @@ fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
                     with_dom_host(|host| host.set_attribute(key, "src", &src)).unwrap_or(false);
                 extra["written"] = serde_json::json!(written);
                 if written {
-                    events = media_start_load(handle, key);
+                    (events, mse_notes) = media_start_load(handle, key);
                 }
             }
         }
         "load" => {
             if let Some(key) = key {
-                events = media_start_load(handle, key);
+                (events, mse_notes) = media_start_load(handle, key);
             }
         }
         "play" => {
@@ -3169,7 +3213,449 @@ fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
     });
     extra["state"] = snapshot;
     extra["events"] = serde_json::json!(events);
+    extra["mseEvents"] = mse_notes_json(&mse_notes);
     extra.to_string()
+}
+
+
+// --- MediaSource Extensions (op 1099; MSE record) ---
+//
+// The tok twin of bindings/mse.rs: same shared
+// pluto_media::MseState, same attach/detach semantics; the
+// prelude shim (dom_prelude.js media section) owns the JS
+// objects and the async updating queue, exactly like
+// mse.js. Answers carry element events + mse notifications
+// for the prelude to fire.
+
+thread_local! {
+    static MSE_STATES: std::cell::RefCell<
+        std::collections::HashMap<i64, std::rc::Rc<std::cell::RefCell<pluto_media::MseState>>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static MSE_BLOB_URLS: std::cell::RefCell<std::collections::HashMap<String, i64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static MSE_ATTACHED: std::cell::RefCell<std::collections::HashMap<i64, i64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static SB_OWNER: std::cell::RefCell<std::collections::HashMap<i64, i64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static MSE_COUNTERS: std::cell::Cell<(i64, i64)> = const { std::cell::Cell::new((1, 1)) };
+}
+
+fn mse_state_of(id: i64) -> Option<std::rc::Rc<std::cell::RefCell<pluto_media::MseState>>> {
+    MSE_STATES.with(|states| states.borrow().get(&id).cloned())
+}
+
+/// Element seekable ranges for the media snapshot: the live
+/// seekable range when set, else buffered.
+fn mse_seekable(state: &crate::bindings::media::MediaState) -> serde_json::Value {
+    if let Some(mse_id) = state.mse_id
+        && let Some(mse) = mse_state_of(mse_id as i64)
+        && let Some((start, end)) = mse.borrow().live_seekable
+    {
+        return serde_json::json!([[start, end]]);
+    }
+    serde_json::json!(state.session.buffered())
+}
+
+/// Sync the element attached to MediaSource `id`; returns
+/// (element handle, drained event names) for the prelude.
+fn mse_sync_element(id: i64) -> (i64, Vec<String>) {
+    let handle = MSE_ATTACHED.with(|a| a.borrow().get(&id).copied().unwrap_or(0));
+    if handle == 0 {
+        return (0, Vec::new());
+    }
+    let events = with_media_states(|states| match states.get_mut(&handle) {
+        Some(state) => {
+            state.session.sync_mse();
+            media_event_names(state)
+        }
+        None => Vec::new(),
+    });
+    (handle, events)
+}
+
+/// Attach MediaSource `id` to element `handle` (the
+/// bindings/mse.rs attach_mse shape). Returns mse
+/// notifications [(id, "sourceopen"|"sourceclose")] plus
+/// element events.
+fn mse_attach(handle: i64, id: i64) -> (Vec<(i64, String)>, Vec<String>) {
+    let current = with_media_states(|states| {
+        states.get(&handle).and_then(|s| s.mse_id).map(|i| i as i64)
+    });
+    if current == Some(id) {
+        let (_, events) = mse_sync_element(id);
+        return (Vec::new(), events);
+    }
+    let mut notes = Vec::new();
+    if current.is_some() {
+        notes.extend(mse_detach(handle).0);
+    }
+    let other = MSE_ATTACHED.with(|a| a.borrow().get(&id).copied());
+    if let Some(other) = other
+        && other != handle
+    {
+        notes.extend(mse_detach(other).0);
+    }
+    let Some(mse) = mse_state_of(id) else {
+        return (notes, Vec::new());
+    };
+    mse.borrow_mut().ready_state = pluto_media::MseReadyState::Open;
+    mse.borrow_mut().end_error = None;
+    MSE_ATTACHED.with(|a| a.borrow_mut().insert(id, handle));
+    let events = with_media_states(|states| {
+        let state = states.entry(handle).or_default();
+        state.mse_id = Some(id as u64);
+        state.candidates.clear();
+        state.candidate_idx = None;
+        state.loading = false;
+        state.session.attach_mse(mse);
+        media_event_names(state)
+    });
+    notes.push((id, "sourceopen".to_string()));
+    (notes, events)
+}
+
+/// Detach the MediaSource on element `handle`, if any.
+fn mse_detach(handle: i64) -> (Vec<(i64, String)>, Vec<String>) {
+    let current = with_media_states(|states| {
+        states.get(&handle).and_then(|s| s.mse_id).map(|i| i as i64)
+    });
+    let Some(id) = current else {
+        return (Vec::new(), Vec::new());
+    };
+    MSE_ATTACHED.with(|a| a.borrow_mut().remove(&id));
+    with_media_states(|states| {
+        if let Some(state) = states.get_mut(&handle) {
+            state.mse_id = None;
+            if state.src_object_id == Some(id as u64) {
+                state.src_object_id = None;
+            }
+            state.session.detach_mse();
+        }
+    });
+    if let Some(mse) = mse_state_of(id) {
+        mse.borrow_mut().ready_state = pluto_media::MseReadyState::Closed;
+    }
+    (vec![(id, "sourceclose".to_string())], Vec::new())
+}
+
+fn mse_notes_json(notes: &[(i64, String)]) -> serde_json::Value {
+    serde_json::json!(
+        notes
+            .iter()
+            .map(|(id, event)| serde_json::json!({ "id": id, "type": event }))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn mse_error_json(name: &str, message: &str) -> serde_json::Value {
+    serde_json::json!({ "error": { "name": name, "message": message } })
+}
+
+/// Op 1099. Kinds mirror bindings/mse.rs mseHost:
+/// create/isTypeSupported/state/addSourceBuffer/
+/// removeSourceBuffer/setDuration/endOfStream/
+/// setLiveSeekableRange/registerBlobUrl/revokeBlobUrl/
+/// attachSrcObject/detachSrcObject/sbState/sbQuota/
+/// sbAppend(dataB64)/sbRemove/sbAbort/sbSetMode/
+/// sbSetTimestampOffset/sbSetAppendWindow/sbChangeType.
+/// Mutation answers carry {elementHandle, elementEvents,
+/// mseEvents} so the prelude fires in order.
+fn mse_op(kind: &str, request_json: &str) -> String {
+    use pluto_media::mse::{AppendMode, MseReadyState, SourceBufferState};
+    let value: serde_json::Value =
+        serde_json::from_str(request_json).unwrap_or(serde_json::Value::Null);
+    let id = value.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let sb_id = value.get("sbId").and_then(|v| v.as_i64()).unwrap_or(0);
+    let resolve_sb = |sb_id: i64| {
+        let owner = SB_OWNER.with(|o| o.borrow().get(&sb_id).copied())?;
+        let buffer = mse_state_of(owner)?.borrow().buffer(sb_id as u64)?;
+        Some((owner, buffer))
+    };
+    let reopen = |owner: i64| -> bool {
+        if let Some(mse) = mse_state_of(owner) {
+            let mut mse = mse.borrow_mut();
+            if mse.ready_state == MseReadyState::Ended {
+                mse.ready_state = MseReadyState::Open;
+                mse.end_error = None;
+                return true;
+            }
+        }
+        false
+    };
+    let with_element = |owner: i64, mut answer: serde_json::Value| {
+        let (handle, events) = mse_sync_element(owner);
+        answer["elementHandle"] = serde_json::json!(handle);
+        answer["elementEvents"] = serde_json::json!(events);
+        answer
+    };
+    let answer = match kind {
+        "create" => {
+            let (next_mse, next_sb) = MSE_COUNTERS.with(|c| c.get());
+            MSE_COUNTERS.with(|c| c.set((next_mse + 1, next_sb)));
+            MSE_STATES.with(|states| {
+                states.borrow_mut().insert(
+                    next_mse,
+                    std::rc::Rc::new(std::cell::RefCell::new(pluto_media::MseState::new())),
+                )
+            });
+            serde_json::json!({ "id": next_mse })
+        }
+        "isTypeSupported" => serde_json::json!({
+            "supported": pluto_media::mse_is_type_supported(&json_text(&value, "mime"))
+        }),
+        "state" => match mse_state_of(id) {
+            Some(mse) => {
+                let mse = mse.borrow();
+                serde_json::json!({
+                    "readyState": mse.ready_state.as_str(),
+                    // Infinity does not survive JSON: encode
+                    // it as the string "Infinity".
+                    "duration": match mse.duration {
+                        Some(d) if d.is_infinite() => serde_json::json!("Infinity"),
+                        Some(d) => serde_json::json!(d),
+                        None => serde_json::Value::Null,
+                    },
+                })
+            }
+            None => serde_json::json!({ "readyState": "closed", "duration": null }),
+        },
+        "addSourceBuffer" => {
+            let mime = json_text(&value, "mime");
+            match SourceBufferState::new(&mime) {
+                Err(e) => mse_error_json(e.name, &e.message),
+                Ok(buffer) => match mse_state_of(id) {
+                    Some(mse) if mse.borrow().ready_state != MseReadyState::Closed => {
+                        let (next_mse, next_sb) = MSE_COUNTERS.with(|c| c.get());
+                        MSE_COUNTERS.with(|c| c.set((next_mse, next_sb + 1)));
+                        SB_OWNER.with(|o| o.borrow_mut().insert(next_sb, id));
+                        mse.borrow_mut()
+                            .buffers
+                            .push((next_sb as u64, std::rc::Rc::new(std::cell::RefCell::new(buffer))));
+                        serde_json::json!({ "sbId": next_sb })
+                    }
+                    _ => mse_error_json("InvalidStateError", "MediaSource readyState is closed"),
+                },
+            }
+        }
+        "removeSourceBuffer" => {
+            SB_OWNER.with(|o| o.borrow_mut().remove(&sb_id));
+            if let Some(mse) = mse_state_of(id) {
+                mse.borrow_mut()
+                    .buffers
+                    .retain(|(bid, _)| *bid != sb_id as u64);
+            }
+            with_element(id, serde_json::json!({}))
+        }
+        "setDuration" => {
+            let duration = match value.get("value") {
+                Some(v) if v.as_str() == Some("Infinity") => f64::INFINITY,
+                Some(v) => v.as_f64().unwrap_or(f64::NAN),
+                None => f64::NAN,
+            };
+            if duration.is_nan() || duration < 0.0 {
+                mse_error_json("TypeError", "duration must be a non-negative number or Infinity")
+            } else if let Some(mse) = mse_state_of(id) {
+                let mut mse = mse.borrow_mut();
+                if mse.ready_state == MseReadyState::Closed {
+                    mse_error_json("InvalidStateError", "MediaSource readyState is closed")
+                } else {
+                    mse.duration = Some(duration);
+                    if mse.ready_state == MseReadyState::Ended {
+                        mse.ready_state = MseReadyState::Open;
+                    }
+                    drop(mse);
+                    with_element(id, serde_json::json!({}))
+                }
+            } else {
+                mse_error_json("InvalidStateError", "unknown MediaSource")
+            }
+        }
+        "endOfStream" => {
+            let error = value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if let Some(mse) = mse_state_of(id) {
+                let mut mse = mse.borrow_mut();
+                if mse.ready_state == MseReadyState::Closed {
+                    mse_error_json("InvalidStateError", "MediaSource readyState is closed")
+                } else {
+                    mse.ready_state = MseReadyState::Ended;
+                    mse.end_error = error;
+                    if mse.duration.is_none() {
+                        mse.duration = Some(mse.max_buffered_end());
+                    }
+                    drop(mse);
+                    with_element(id, serde_json::json!({}))
+                }
+            } else {
+                mse_error_json("InvalidStateError", "unknown MediaSource")
+            }
+        }
+        "setLiveSeekableRange" => {
+            let range = match (
+                value.get("start").and_then(|v| v.as_f64()),
+                value.get("end").and_then(|v| v.as_f64()),
+            ) {
+                (Some(start), Some(end)) => Some((start, end)),
+                _ => None,
+            };
+            if let Some(mse) = mse_state_of(id) {
+                mse.borrow_mut().live_seekable = range;
+            }
+            serde_json::json!({})
+        }
+        "registerBlobUrl" => {
+            MSE_BLOB_URLS.with(|urls| {
+                urls.borrow_mut().insert(json_text(&value, "url"), id)
+            });
+            serde_json::json!({})
+        }
+        "revokeBlobUrl" => {
+            MSE_BLOB_URLS.with(|urls| urls.borrow_mut().remove(&json_text(&value, "url")));
+            serde_json::json!({})
+        }
+        "attachSrcObject" => {
+            let handle = value.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            with_media_states(|states| {
+                let state = states.entry(handle).or_default();
+                state.src_object_id = Some(id as u64);
+                state.current_src = String::new();
+            });
+            let (notes, events) = mse_attach(handle, id);
+            serde_json::json!({
+                "mseEvents": mse_notes_json(&notes),
+                "elementHandle": handle,
+                "elementEvents": events,
+            })
+        }
+        "detachSrcObject" => {
+            let handle = value.get("handle").and_then(|v| v.as_i64()).unwrap_or(0);
+            with_media_states(|states| {
+                if let Some(state) = states.get_mut(&handle) {
+                    state.src_object_id = None;
+                }
+            });
+            let (notes, events) = mse_detach(handle);
+            serde_json::json!({
+                "mseEvents": mse_notes_json(&notes),
+                "elementHandle": handle,
+                "elementEvents": events,
+            })
+        }
+        "sbState" => match resolve_sb(sb_id) {
+            Some((_, buffer)) => {
+                let buffer = buffer.borrow();
+                serde_json::json!({
+                    "mode": buffer.mode.as_str(),
+                    "timestampOffset": buffer.timestamp_offset,
+                    "appendWindowStart": buffer.append_window_start,
+                    "appendWindowEnd": buffer.append_window_end,
+                    "initSeen": buffer.init_seen,
+                    "buffered": buffer.buffered(),
+                    "tracks": buffer.tracks.iter().map(|t| serde_json::json!({
+                        "id": t.id,
+                        "kind": match t.kind {
+                            pluto_media::MseTrackKind::Video => "video",
+                            pluto_media::MseTrackKind::Audio => "audio",
+                        },
+                        "language": t.language,
+                        "label": "",
+                    })).collect::<Vec<_>>(),
+                })
+            }
+            None => serde_json::json!({
+                "mode": "segments", "timestampOffset": 0.0,
+                "appendWindowStart": 0.0, "appendWindowEnd": null,
+                "initSeen": false, "buffered": [], "tracks": [],
+            }),
+        },
+        "sbQuota" => {
+            let len = value.get("len").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            serde_json::json!({
+                "exceeded": resolve_sb(sb_id)
+                    .map(|(_, b)| b.borrow().would_exceed_quota(len))
+                    .unwrap_or(false)
+            })
+        }
+        "sbAppend" => match resolve_sb(sb_id) {
+            Some((owner, buffer)) => {
+                let bytes = b64_decode(&json_text(&value, "dataB64"));
+                let reopened = reopen(owner);
+                let result = buffer.borrow_mut().append(&bytes);
+                match result {
+                    Ok(_) => with_element(owner, serde_json::json!({ "reopened": reopened })),
+                    Err(e) => {
+                        let mut answer = mse_error_json(e.name, &e.message);
+                        answer = with_element(owner, answer);
+                        answer
+                    }
+                }
+            }
+            None => mse_error_json("InvalidStateError", "unknown SourceBuffer"),
+        },
+        "sbRemove" => match resolve_sb(sb_id) {
+            Some((owner, buffer)) => {
+                let reopened = reopen(owner);
+                let start = value.get("start").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let end = value.get("end").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                buffer.borrow_mut().remove(start, end);
+                with_element(owner, serde_json::json!({ "reopened": reopened }))
+            }
+            None => mse_error_json("InvalidStateError", "unknown SourceBuffer"),
+        },
+        "sbAbort" => match resolve_sb(sb_id) {
+            Some((owner, buffer)) => {
+                let reopened = reopen(owner);
+                buffer.borrow_mut().abort_parser();
+                with_element(owner, serde_json::json!({ "reopened": reopened }))
+            }
+            None => mse_error_json("InvalidStateError", "unknown SourceBuffer"),
+        },
+        "sbSetMode" => match resolve_sb(sb_id) {
+            Some((_, buffer)) => {
+                buffer.borrow_mut().mode = if json_text(&value, "mode") == "sequence" {
+                    AppendMode::Sequence
+                } else {
+                    AppendMode::Segments
+                };
+                serde_json::json!({})
+            }
+            None => mse_error_json("InvalidStateError", "unknown SourceBuffer"),
+        },
+        "sbSetTimestampOffset" => match resolve_sb(sb_id) {
+            Some((_, buffer)) => {
+                buffer.borrow_mut().timestamp_offset =
+                    value.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                serde_json::json!({})
+            }
+            None => mse_error_json("InvalidStateError", "unknown SourceBuffer"),
+        },
+        "sbSetAppendWindow" => match resolve_sb(sb_id) {
+            Some((_, buffer)) => {
+                let mut buffer = buffer.borrow_mut();
+                buffer.append_window_start =
+                    value.get("start").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                buffer.append_window_end = value
+                    .get("end")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(f64::INFINITY);
+                serde_json::json!({})
+            }
+            None => mse_error_json("InvalidStateError", "unknown SourceBuffer"),
+        },
+        "sbChangeType" => match resolve_sb(sb_id) {
+            Some((owner, buffer)) => {
+                match buffer.borrow_mut().change_type(&json_text(&value, "mime")) {
+                    Ok(()) => with_element(owner, serde_json::json!({})),
+                    Err(e) => mse_error_json(e.name, &e.message),
+                }
+            }
+            None => mse_error_json("InvalidStateError", "unknown SourceBuffer"),
+        },
+        _ => serde_json::json!({}),
+    };
+    answer.to_string()
 }
 
 #[derive(Default, Clone)]
@@ -4249,6 +4735,114 @@ fn worker_rpc_op(kind: &str, request_json: &str) -> String {
     }
 }
 
+// --- BroadcastChannel (op 1100; record 182) ---
+//
+// Page realm: a thread-local bus endpoint (one realm per
+// thread; `reset` at prelude install drops the previous
+// realm's endpoint so queued messages cannot leak into a
+// fresh document). Worker/SW child: posts forward over the
+// RPC bridge to the parent, which owns the child's endpoint
+// and forwards deliveries back as `broadcast` frames.
+
+thread_local! {
+    static BC_ENDPOINT: std::cell::RefCell<Option<crate::broadcast::BroadcastEndpoint>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn bc_endpoint(origin: &str, reset: bool) -> u64 {
+    BC_ENDPOINT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if reset || slot.is_none() {
+            *slot = Some(crate::broadcast::BroadcastEndpoint::register(origin));
+        } else if let Some(endpoint) = slot.as_ref() {
+            endpoint.set_origin(origin);
+        }
+        slot.as_ref().map(|e| e.id).unwrap_or(0)
+    })
+}
+
+/// Op 1100 kinds: `reset`/`subscribe` {origin},
+/// `post` {name, data (tagged clone JSON), objectId, origin}.
+fn broadcast_op(kind: &str, request_json: &str) -> String {
+    let value: serde_json::Value =
+        serde_json::from_str(request_json).unwrap_or(serde_json::Value::Null);
+    let origin = json_text(&value, "origin");
+    if let Some(hook) = child_rpc_hook() {
+        // Child realm: the parent owns our endpoint.
+        let rpc_kind = match kind {
+            "post" => "broadcastPost",
+            _ => "broadcastSubscribe",
+        };
+        return hook(rpc_kind, request_json);
+    }
+    match kind {
+        "reset" => {
+            let endpoint = bc_endpoint(&origin, true);
+            serde_json::json!({ "ok": true, "endpoint": endpoint }).to_string()
+        }
+        "subscribe" => {
+            let endpoint = bc_endpoint(&origin, false);
+            serde_json::json!({ "ok": true, "endpoint": endpoint }).to_string()
+        }
+        "post" => {
+            let endpoint = bc_endpoint(&origin, false);
+            let data = value
+                .get("data")
+                .cloned()
+                .unwrap_or(serde_json::json!({ "t": "undefined" }));
+            crate::broadcast::publish(
+                &origin,
+                &json_text(&value, "name"),
+                data.to_string(),
+                endpoint,
+                value.get("objectId").and_then(|v| v.as_u64()).unwrap_or(0),
+                0,
+            );
+            serde_json::json!({ "ok": true }).to_string()
+        }
+        _ => serde_json::json!({ "ok": false }).to_string(),
+    }
+}
+
+/// Next queued broadcast for the page realm as the JSON the
+/// prelude's `__plutoBcDeliver` consumes (one per turn,
+/// Networking priority). `own` marks messages this realm
+/// sent (sender-object exclusion happens in the prelude).
+pub fn next_broadcast_json() -> Option<String> {
+    let (endpoint_id, batch) = BC_ENDPOINT.with(|slot| {
+        let slot = slot.borrow();
+        let endpoint = slot.as_ref()?;
+        let batch = endpoint.drain();
+        if batch.is_empty() {
+            return None;
+        }
+        Some((endpoint.id, batch))
+    })?;
+    let items: Vec<serde_json::Value> = batch
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "name": m.channel,
+                "data": serde_json::from_str::<serde_json::Value>(&m.data_json)
+                    .unwrap_or(serde_json::Value::Null),
+                "origin": m.origin,
+                "own": m.source_endpoint == endpoint_id && endpoint_id != 0,
+                "objectId": m.source_object,
+            })
+        })
+        .collect();
+    Some(serde_json::json!({ "messages": items }).to_string())
+}
+
+/// True while a broadcast is queued for the page realm.
+pub fn has_pending_broadcast() -> bool {
+    BC_ENDPOINT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.has_pending())
+    })
+}
+
 /// Next queued child-worker event as the JSON the
 /// prelude's `__plutoWorkerEvent` consumes (realm pump,
 /// Networking priority, one per turn).
@@ -5059,17 +5653,14 @@ fn observer_op(
             let Some(target) = key else {
                 return "null".to_string();
             };
-            match host.geometry(target) {
-                Some(g) => {
-                    let content = host.content_size(target).unwrap_or((g.width, g.height));
-                    json!({
-                        "border": [g.width, g.height],
-                        "content": [content.0, content.1],
-                        "device": [content.0, content.1],
-                        "offset": [0.0, 0.0],
-                        "depth": host.depth(target).unwrap_or(0),
-                    })
-                }
+            match host.observed_sizes(target) {
+                Some(sizes) => json!({
+                    "border": [sizes.border.0, sizes.border.1],
+                    "content": [sizes.content.0, sizes.content.1],
+                    "device": [sizes.device_pixel.0, sizes.device_pixel.1],
+                    "offset": [sizes.content_offset.0, sizes.content_offset.1],
+                    "depth": host.depth(target).unwrap_or(0),
+                }),
                 None => json!(null),
             }
         }
@@ -5081,10 +5672,33 @@ fn observer_op(
 /// Op 1077 (stage J): one shadow-DOM operation, JSON answer.
 /// `attach` errors carry the QuickJS `throw_host_error` name +
 /// message so the prelude throws the identical DOMException.
+fn parse_shadow_init(arg: &str) -> crate::host::ShadowInit {
+    let mut parts = arg.split('|');
+    let mode = parts.next().unwrap_or("open");
+    let flag = |parts: &mut std::str::Split<'_, char>| parts.next() == Some("1");
+    let delegates_focus = flag(&mut parts);
+    let clonable = flag(&mut parts);
+    let serializable = flag(&mut parts);
+    let manual = flag(&mut parts);
+    crate::host::ShadowInit {
+        mode: mode.to_string(),
+        delegates_focus,
+        clonable,
+        serializable,
+        slot_assignment: if manual {
+            "manual".to_string()
+        } else {
+            "named".to_string()
+        },
+    }
+}
+
 fn shadow_op(host: &mut (dyn DomHost + Send), key: DomKey, kind: &str, arg: &str) -> String {
     use serde_json::json;
     let answer = match kind {
-        "attach" => match host.attach_shadow(key, arg) {
+        // `arg` is `mode|delegatesFocus|clonable|serializable|manual`
+        // (Shadow DOM completion; a bare mode still parses).
+        "attach" => match host.attach_shadow(key, &parse_shadow_init(arg)) {
             Ok(root) => json!({ "handle": encode_key(Some(root)) }),
             Err(e) => {
                 let (name, message) = match e {
@@ -5108,6 +5722,40 @@ fn shadow_op(host: &mut (dyn DomHost + Send), key: DomKey, kind: &str, arg: &str
         },
         "shadowRoot" => json!(encode_key(host.shadow_root(key))),
         "shadowMode" => json!(host.shadow_mode(key)),
+        "shadowOptions" => match host.shadow_options(key) {
+            Some(init) => json!({
+                "mode": init.mode,
+                "delegatesFocus": init.delegates_focus,
+                "clonable": init.clonable,
+                "serializable": init.serializable,
+                "slotAssignment": init.slot_assignment,
+            }),
+            None => json!(null),
+        },
+        // `arg` is comma-separated node handles.
+        "assign" => {
+            let nodes: Vec<DomKey> = arg
+                .split(',')
+                .filter(|part| !part.is_empty())
+                .filter_map(|part| part.parse::<i64>().ok())
+                .filter_map(decode_key)
+                .collect();
+            match host.assign_slot(key, &nodes) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => {
+                    let (name, message) = match e {
+                        DomHostError::NotFound => {
+                            ("NotFoundError", "the node was not found")
+                        }
+                        _ => (
+                            "NotSupportedError",
+                            "the operation is not supported",
+                        ),
+                    };
+                    json!({ "error": name, "message": message })
+                }
+            }
+        }
         "templateContent" => json!(encode_key(host.template_content(key))),
         "assignedNodes" => {
             let keys = host.assigned_nodes(key, arg == "1");
@@ -5230,6 +5878,23 @@ fn dispatch(host: &mut (dyn DomHost + Send), op: i64, a: i64, b: &str, c: &str) 
         // 1096 insert_adjacent_html(a,b=position,c=html) 1/0
         // (real-site corpus: example.com s.js; QuickJS parity).
         1096 => HostOut::Num(i64::from(host.insert_adjacent_html(need_key!(), b, c))),
+        // 1097 insert_nodes(a=parent,b=before handle|"",c=handles)
+        // status; 1098 replace_all_children(a=parent,c=handles)
+        // status (observer record: coalesced ParentNode ops).
+        1097 => {
+            let parent = need_key!();
+            let nodes: Vec<DomKey> = c.split_whitespace().filter_map(decode_key_str).collect();
+            HostOut::Num(status_of(host.insert_nodes(
+                parent,
+                decode_key_str(b),
+                &nodes,
+            )))
+        }
+        1098 => {
+            let parent = need_key!();
+            let nodes: Vec<DomKey> = c.split_whitespace().filter_map(decode_key_str).collect();
+            HostOut::Num(status_of(host.replace_all_children(parent, &nodes)))
+        }
         1035 => HostOut::Num(encode_key(host.clone_node(need_key!(), b == "1"))),
         1036 => {
             let key = need_key!();
@@ -5266,6 +5931,10 @@ fn dispatch(host: &mut (dyn DomHost + Send), op: i64, a: i64, b: &str, c: &str) 
             host.geometry(need_key!())
                 .map(|g| serde_json::json!([g.x, g.y, g.width, g.height]).to_string()),
         ),
+        // Record 182: SVG getBBox/getComputedTextLength.
+        1101 => HostOut::Str(host.svg_geometry(need_key!()).map(|(g, length)| {
+            serde_json::json!([g.x, g.y, g.width, g.height, length]).to_string()
+        })),
         1052 => HostOut::Str(host.box_metrics(need_key!()).map(|m| {
             serde_json::json!({
                 "x": m.x, "y": m.y, "width": m.width, "height": m.height,
@@ -5450,6 +6119,10 @@ pub extern "C" fn pluto_host_call(
         // 1095 child-side RPC bridge (tok_worker.rs).
         1094 => Some(HostOut::Str(Some(worker_control_op(&b, &c)))),
         1095 => Some(HostOut::Str(Some(worker_rpc_op(&b, &c)))),
+        // MSE record: MediaSource/SourceBuffer host.
+        1099 => Some(HostOut::Str(Some(mse_op(&b, &c)))),
+        // Record 182: BroadcastChannel bus bridge.
+        1100 => Some(HostOut::Str(Some(broadcast_op(&b, &c)))),
         _ => None,
     };
     if let Some(out_value) = realm_out {

@@ -665,6 +665,44 @@
     }
     return wrap(seen) || target;
   }
+  // composedPath visibility (Shadow DOM completion, QuickJS
+  // composed_path_visible): nodes inside a closed shadow tree
+  // are hidden from listeners outside that tree.
+  function shadowModeHandle(h) {
+    var text = hStr(1077, h, "shadowMode", "");
+    if (!text) return null;
+    try { return JSON.parse(text); } catch (e) { return null; }
+  }
+  function composedPathVisible(node, current) {
+    if (node === globalThis || !isNodeTarget(node)) return true;
+    var currentRoots = [];
+    if (current !== globalThis && isNodeTarget(current)) {
+      var key = handleOf(current), guard = 0;
+      while (key && guard++ < 10000) {
+        var root = treeRootHandle(key);
+        currentRoots.push(root);
+        key = shadowHostHandle(root);
+      }
+    }
+    var nodeKey = handleOf(node), guard2 = 0;
+    while (nodeKey && guard2++ < 10000) {
+      var treeRoot = treeRootHandle(nodeKey);
+      var hostH = shadowHostHandle(treeRoot);
+      if (!hostH) return true;
+      if (shadowModeHandle(treeRoot) === "closed" &&
+          currentRoots.indexOf(treeRoot) < 0) {
+        return false;
+      }
+      nodeKey = hostH;
+    }
+    return true;
+  }
+  function setComposedPath(event, path, current) {
+    event.__pluto_path = path.slice().reverse().filter(
+      function (node) {
+        return composedPathVisible(node, current);
+      });
+  }
   function invokeListeners(node, event, type, captureOnly,
                            atTarget, counter) {
     var l = listenerList(node, type, false);
@@ -814,7 +852,7 @@
                    isEventObject(prevWindowEvent);
     if (takeOver) globalThis.event = event;
     var path = propagationPath(target, !!event.composed);
-    event.__pluto_path = path.slice().reverse();
+    setComposedPath(event, path, globalThis);
     var preClick = (type === "click" && event.__pluto_mouse_event)
       ? preClickActivation(path, bubbles) : null;
     var stoppedBefore = !!event.cancelBubble ||
@@ -828,6 +866,7 @@
         event.currentTarget = node;
         event.target = retargetedTarget(target, node);
         event.srcElement = event.target;
+        setComposedPath(event, path, node);
         invokeListeners(node, event, type, true, atTarget, counter);
         if (event.__pluto_stop_immediate || event.cancelBubble) {
           stopAfterTarget = true;
@@ -841,6 +880,7 @@
           event.currentTarget = path[j];
           event.target = retargetedTarget(target, path[j]);
           event.srcElement = event.target;
+          setComposedPath(event, path, path[j]);
           invokeListeners(path[j], event, type, false, false,
                           counter);
           if (event.__pluto_stop_immediate ||
@@ -2157,13 +2197,18 @@
       return created;
     });
   }
+  // Observer record: append/prepend/replaceChildren land as
+  // one coalesced host insertion (ops 1097/1098), so observers
+  // queue a single childList record for the whole run.
   defMethod(ElementProto, "append", function () {
     var parent = handleOf(this);
     var nodes = nodesFromArgs(Array.prototype.slice.call(arguments));
-    nodes.forEach(function (n) {
-      var was = isConnectedHandle(n);
-      checkStatus(hNum(OP_APPEND_CHILD, parent, String(n)));
-      ceSubtreeHook(wrap(n), was);
+    var moved = nodes.map(function (n) {
+      return [n, isConnectedHandle(n)];
+    });
+    checkStatus(hNum(1097, parent, "", nodes.join(" ")));
+    moved.forEach(function (pair) {
+      ceSubtreeHook(wrap(pair[0]), pair[1]);
     });
     mutationMaybe();
   });
@@ -2171,10 +2216,25 @@
     var parent = handleOf(this);
     var nodes = nodesFromArgs(Array.prototype.slice.call(arguments));
     var first = childrenHandles(parent)[0] || 0;
-    nodes.forEach(function (n) {
-      var was = isConnectedHandle(n);
-      checkStatus(hNum(OP_INSERT_BEFORE, parent, String(n), String(first)));
-      ceSubtreeHook(wrap(n), was);
+    var moved = nodes.map(function (n) {
+      return [n, isConnectedHandle(n)];
+    });
+    checkStatus(hNum(1097, parent,
+                     first ? String(first) : "", nodes.join(" ")));
+    moved.forEach(function (pair) {
+      ceSubtreeHook(wrap(pair[0]), pair[1]);
+    });
+    mutationMaybe();
+  });
+  defMethod(ElementProto, "replaceChildren", function () {
+    var parent = handleOf(this);
+    var nodes = nodesFromArgs(Array.prototype.slice.call(arguments));
+    var moved = nodes.map(function (n) {
+      return [n, isConnectedHandle(n)];
+    });
+    checkStatus(hNum(1098, parent, "", nodes.join(" ")));
+    moved.forEach(function (pair) {
+      ceSubtreeHook(wrap(pair[0]), pair[1]);
     });
     mutationMaybe();
   });
@@ -2747,6 +2807,21 @@
     requireHost();
     var g = geometryOf(h) || [0, 0, 0, 0];
     return rectObject(g[0], g[1], g[2], g[3]);
+  });
+  // SVG geometry (record 182; QuickJS Element shape).
+  defMethod(ElementProto, "getBBox", function () {
+    var h = handleOf(this);
+    requireHost();
+    var s = hStr(1101, h);
+    var g = s ? JSON.parse(s) : [0, 0, 0, 0];
+    return { x: g[0], y: g[1], width: g[2], height: g[3] };
+  });
+  defMethod(ElementProto, "getComputedTextLength", function () {
+    var h = handleOf(this);
+    requireHost();
+    var s = hStr(1101, h);
+    var g = s ? JSON.parse(s) : null;
+    return g && g[4] !== null && g[4] !== undefined ? g[4] : 0;
   });
   defMethod(ElementProto, "getClientRects", function () {
     var r = this.getBoundingClientRect();
@@ -3445,12 +3520,22 @@
     function (v) {
       hNum(OP_SET_FORM_CHECKED, handleOf(this), v ? "1" : "0");
     });
-  // document.activeElement: focused element, else body, else
-  // null (QuickJS dom.rs).
+  // document.activeElement: focused element retargeted out
+  // of shadow trees to the host, else body, else null
+  // (QuickJS dom.rs record 160).
   defGetter(DocumentProto, "activeElement", function () {
     handleOf(this);
     var active = hNum(OP_ACTIVE_ELEMENT, 0);
-    if (active > 0) return wrap(active);
+    if (active > 0) {
+      var guard = 0;
+      while (guard++ < 10000) {
+        var root = treeRootHandle(active);
+        var hostH = shadowHostHandle(root);
+        if (!hostH) break;
+        active = hostH;
+      }
+      return wrap(active);
+    }
     return wrap(hNum(OP_BODY, handleOf(this)));
   });
   // document.createEvent (QuickJS dom.rs legacy mapping):
@@ -7255,6 +7340,7 @@ S.b64Decode = b64Decode;
   var childrenHandles = S.childrenHandles;
   var isConnectedHandle = S.isConnectedHandle;
   var shadowHostHandle = S.shadowHostHandle;
+  var treeRootHandle = S.treeRootHandle;
   var isShadowRootHandle = S.isShadowRootHandle;
   var mutationMaybe = S.mutationMaybe;
   var ceSubtreeHook = S.ceSubtreeHook;
@@ -7270,11 +7356,12 @@ S.b64Decode = b64Decode;
   // and mutation records are plain objects (no
   // MutationRecord/ResizeObserverEntry/
   // IntersectionObserverEntry constructors), callbacks run
-  // with this === window, ResizeObserver contentRect offset
-  // is (0,0) and device-pixel size equals content size (no
-  // DPR plumbing), IntersectionObserver rootBounds is always
+  // with this === window, ResizeObserver sizes come from the
+  // host's layout measurement (observer record: real
+  // content/border split + content offset; device-pixel size
+  // equals content size, no DPR plumbing),
+  // IntersectionObserver rootBounds is always
   // a rect, customized built-in elements throw
-  // NotSupportedError, manual slot assignment throws
   // NotSupportedError, and there is no ElementInternals.
   // Mutation records come from the host queue (op 1073), the
   // same queue QuickJS drains at its microtask checkpoint;
@@ -7291,7 +7378,8 @@ S.b64Decode = b64Decode;
       OP_NAMESPACE = 1011, OP_GET_ATTRIBUTE = 1016,
       OP_INNER_HTML = 1033, OP_SET_INNER_HTML = 1034,
       OP_GEOMETRY = 1051, OP_VIEWPORT = 1055,
-      OP_OBSERVER = 1073, OP_SHADOW = 1077;
+      OP_OBSERVER = 1073, OP_SHADOW = 1077,
+      OP_ACTIVE_ELEMENT = 1042;
   var stageIjMarked = false;
   function markStageIjActive() {
     if (stageIjMarked) return;
@@ -7451,6 +7539,25 @@ S.b64Decode = b64Decode;
           }
         }
       }
+      // Observer record (DOM observe() steps): a present
+      // attributeOldValue / attributeFilter implies attributes,
+      // a present characterDataOldValue implies characterData —
+      // unless the implied flag is explicitly false (TypeError).
+      if ((opts.attributeOldValue !== undefined ||
+           opts.attributeFilter !== undefined) &&
+          opts.attributes !== undefined && !opts.attributes) {
+        throw new TypeError(
+          "MutationObserver.observe: attributes must not be " +
+          "false when attributeOldValue or attributeFilter " +
+          "is present");
+      }
+      if (opts.characterDataOldValue !== undefined &&
+          opts.characterData !== undefined &&
+          !opts.characterData) {
+        throw new TypeError(
+          "MutationObserver.observe: characterData must not " +
+          "be false when characterDataOldValue is present");
+      }
       var parsed = {
         id: id,
         childList: optBool(opts, "childList"),
@@ -7463,8 +7570,8 @@ S.b64Decode = b64Decode;
         attributeFilter: filter
       };
       if (!parsed.childList && !parsed.attributes &&
-          !parsed.characterData &&
-          !(filter && filter.length > 0)) {
+          !parsed.characterData && !parsed.attributeOldValue &&
+          !parsed.characterDataOldValue && !filter) {
         throw new TypeError(
           "MutationObserver.observe: at least one of " +
           "childList, attributes, or characterData must be true");
@@ -7528,7 +7635,10 @@ S.b64Decode = b64Decode;
       var last = observedSize(obs.last, obs.kind);
       return last[0] !== observed[0] || last[1] !== observed[1];
     }
-    return observed[0] !== 0 || observed[1] !== 0;
+    // Observer record: the initial entry fires even for a
+    // rendered 0x0 box (unrendered targets never reach here —
+    // resizeSizes answers null for them).
+    return true;
   }
   function resizeGatherRound() {
     var active = [];
@@ -7601,6 +7711,15 @@ S.b64Decode = b64Decode;
         outcome.errors.push(
           "ResizeObserver loop completed with undelivered " +
           "notifications.");
+        // Observer record: the loop error is also reported as a
+        // window error event (the spec's "report an exception"
+        // shape browsers use for this), not only logged.
+        try {
+          globalThis.dispatchEvent(new ErrorEvent("error", {
+            message: "ResizeObserver loop completed with " +
+              "undelivered notifications."
+          }));
+        } catch (e) { /* error reporting must not throw */ }
       }
     }
     return outcome;
@@ -7989,10 +8108,10 @@ S.b64Decode = b64Decode;
 
   // --- shadow DOM surface ---
   // Element.attachShadow / shadowRoot (QuickJS dom.rs record
-  // 160): mode validation is WebIDL (missing/invalid mode
-  // TypeError), a second attach or invalid host is the host's
-  // NotSupportedError, delegatesFocus accepted+ignored,
-  // slotAssignment "manual" throws NotSupportedError.
+  // 160, completed): mode/slotAssignment validation is WebIDL
+  // (TypeError), a second attach or invalid host is the host's
+  // NotSupportedError; delegatesFocus / clonable /
+  // serializable / manual assignment are honoured.
   defMethod(ElementProto, "attachShadow", function (options) {
     markStageIjActive();
     var handle = handleOf(this);
@@ -8006,11 +8125,19 @@ S.b64Decode = b64Decode;
       throw new TypeError(
         "attachShadow mode must be \"open\" or \"closed\"");
     }
-    if (options.slotAssignment === "manual") {
-      throw domError("NotSupportedError",
-        "manual slot assignment is not supported");
+    var slotAssignment = options.slotAssignment === undefined
+      ? "named" : options.slotAssignment;
+    if (slotAssignment !== "named" &&
+        slotAssignment !== "manual") {
+      throw new TypeError(
+        "attachShadow slotAssignment must be \"named\" or \"manual\"");
     }
-    var answer = shadowOp(handle, "attach", mode);
+    var encoded = mode +
+      "|" + (options.delegatesFocus ? "1" : "0") +
+      "|" + (options.clonable ? "1" : "0") +
+      "|" + (options.serializable ? "1" : "0") +
+      "|" + (slotAssignment === "manual" ? "1" : "0");
+    var answer = shadowOp(handle, "attach", encoded);
     if (!answer || answer.error) {
       var name = answer ? answer.error : "TypeError";
       var message = answer ? answer.message
@@ -8040,11 +8167,12 @@ S.b64Decode = b64Decode;
   });
   // Fragment children/query surface is part 1; shadow roots
   // inherit it and add host/mode/innerHTML/getElementById/
-  // elementFromPoint/activeElement (QuickJS
-  // install_shadow_root_methods). elementFromPoint and
-  // activeElement need hit-test/focus retargeting the host
-  // ABI does not carry yet: absent, not faked (documented
-  // gap; QuickJS has both).
+  // activeElement (QuickJS install_shadow_root_methods):
+  // focus inside this tree, retargeted to this tree's level.
+  // elementFromPoint needs a hit-test host op the ABI does
+  // not carry yet (document.elementFromPoint is likewise
+  // absent in tok): absent, not faked (documented gap;
+  // QuickJS has both).
   defGetter(ShadowRootProto, "host", function () {
     var handle = softHandle(this);
     return handle ? wrap(shadowHostHandle(handle)) : null;
@@ -8052,6 +8180,30 @@ S.b64Decode = b64Decode;
   defGetter(ShadowRootProto, "mode", function () {
     var handle = softHandle(this);
     return handle ? shadowOp(handle, "shadowMode") : null;
+  });
+  ["delegatesFocus", "clonable", "serializable",
+   "slotAssignment"].forEach(function (name) {
+    defGetter(ShadowRootProto, name, function () {
+      var handle = softHandle(this);
+      if (!handle) return null;
+      var init = shadowOp(handle, "shadowOptions");
+      return init ? init[name] : null;
+    });
+  });
+  defGetter(ShadowRootProto, "activeElement", function () {
+    var root = softHandle(this);
+    if (!root) return null;
+    var active = hNum(OP_ACTIVE_ELEMENT, 0);
+    if (!(active > 0)) return null;
+    var guard = 0;
+    while (guard++ < 10000) {
+      var treeRoot = treeRootHandle(active);
+      if (treeRoot === root) return wrap(active);
+      var hostH = shadowHostHandle(treeRoot);
+      if (!hostH) return null;
+      active = hostH;
+    }
+    return null;
   });
   defAccessor(ShadowRootProto, "innerHTML",
     function () {
@@ -8089,7 +8241,7 @@ S.b64Decode = b64Decode;
   });
   // HTMLSlotElement: name reflection is a plain attribute
   // accessor in QuickJS; assignedNodes/assignedElements read
-  // the host assignment. assign() is absent, not faked.
+  // the host assignment; assign() is manual assignment.
   var SlotProto = tagProtos.HTMLSlotElement;
   if (SlotProto) {
     defAccessor(SlotProto, "name",
@@ -8128,6 +8280,20 @@ S.b64Decode = b64Decode;
         }
         return handles.map(function (h) { return wrap(h); });
       });
+    });
+    defMethod(SlotProto, "assign", function () {
+      var handle = handleOf(this);
+      var handles = [];
+      for (var i = 0; i < arguments.length; i++) {
+        handles.push(handleOf(arguments[i]));
+      }
+      var answer = shadowOp(handle, "assign", handles.join(","));
+      if (!answer || answer.error) {
+        throw domError(answer ? answer.error : "NotSupportedError",
+          answer ? answer.message
+            : "the operation is not supported");
+      }
+      mutationMaybe();
     });
   }
 
@@ -11250,6 +11416,28 @@ S.b64Decode = b64Decode;
   var blobUrls = new Map();
   var nextBlobUrlId = 1;
   UrlCtor.createObjectURL = function (blob) {
+    // MediaSource (MSE record): register the blob URL
+    // host-side so video.src resolves back to it.
+    var mseId = globalThis.__plutoMseIdOf
+      ? globalThis.__plutoMseIdOf(blob) : null;
+    if (mseId !== null && mseId !== undefined) {
+      var mseDocUrl = hStr(OP_MISC, 0, "documentUrl") || "";
+      var mseOrigin = "null";
+      if (mseDocUrl) {
+        var mseParts = urlParse(mseDocUrl);
+        if (mseParts && mseParts.ok &&
+            (mseParts.protocol === "http:" ||
+             mseParts.protocol === "https:")) {
+          mseOrigin = mseParts.origin;
+        }
+      }
+      var mseUrl = "blob:" + mseOrigin + "/" + (nextBlobUrlId++);
+      blobUrls.set(mseUrl, blob);
+      if (globalThis.__plutoMseRegisterBlobUrl) {
+        globalThis.__plutoMseRegisterBlobUrl(mseId, mseUrl);
+      }
+      return mseUrl;
+    }
     var rec = (blob && typeof blob === "object")
       ? blobState.get(blob) : undefined;
     if (!rec) {
@@ -11271,6 +11459,9 @@ S.b64Decode = b64Decode;
   };
   UrlCtor.revokeObjectURL = function (url) {
     blobUrls.delete(domString(url));
+    if (globalThis.__plutoMseRevokeBlobUrl) {
+      globalThis.__plutoMseRevokeBlobUrl(domString(url));
+    }
   };
   defineGlobal("URL", UrlCtor);
 
@@ -13454,6 +13645,7 @@ S.b64Decode = b64Decode;
       setTimeoutFn: setTimeoutFn,
       location: location,
       handleOf: handleOf,
+      wrap: wrap,
       registry: registry,
       MessageEventCtor: MessageEventCtor,
       ErrorEventCtor: ErrorEventCtor,
@@ -14349,6 +14541,34 @@ S.b64Decode = b64Decode;
       syncAdopted();
     }
   });
+  // Shadow-root adopted sheets (api178.js parity): managed
+  // <style> elements inside the shadow tree, so the shadow
+  // stylesheet pass picks them up scoped.
+  if (globalThis.ShadowRoot && globalThis.ShadowRoot.prototype) {
+    var perRootAdopted = new WeakMap();
+    Object.defineProperty(globalThis.ShadowRoot.prototype,
+      "adoptedStyleSheets", {
+        configurable: true, enumerable: true,
+        get: function () {
+          return (perRootAdopted.get(this) || []).slice();
+        },
+        set: function (sheets) {
+          Array.from(this.querySelectorAll(
+            "style[data-pluto-adopted]")).forEach(
+            function (el) { el.remove(); });
+          var next = Array.from(sheets || []);
+          perRootAdopted.set(this, next);
+          var root = this;
+          next.forEach(function (sheet) {
+            if (sheet.disabled) return;
+            var el = globalThis.document.createElement("style");
+            el.setAttribute("data-pluto-adopted", "");
+            el.textContent = sheet._text || "";
+            root.appendChild(el);
+          });
+        }
+      });
+  }
   ["HTMLStyleElement", "HTMLLinkElement"].forEach(
     function (name) {
       if (tagProtos[name]) {
@@ -16020,6 +16240,41 @@ S.b64Decode = b64Decode;
     { value: "BroadcastChannel", configurable: true });
   var broadcastChannels = new Map(); // name -> [channel]
   var broadcastStates = new WeakMap();
+  var broadcastNextObjectId = 1;
+  // Record 182: cross-context delivery over op 1100 (the
+  // process bus + shell fan-out; worker/SW children forward
+  // through their parent). Delivery arrives via
+  // __plutoBcDeliver on the realm task loop — a task, never
+  // a microtask — and the sender object is skipped.
+  var OP_BROADCAST = 1100;
+  function broadcastOrigin() {
+    try { return location.origin || "null"; }
+    catch (e) { return "null"; }
+  }
+  hostJson(OP_BROADCAST, 0, "reset",
+    { origin: broadcastOrigin() });
+  globalThis.__plutoBcDeliver = function (payload) {
+    var messages = (payload && payload.messages) || [];
+    messages.forEach(function (message) {
+      var list = (broadcastChannels.get(message.name) || [])
+        .slice();
+      list.forEach(function (channel) {
+        var state = broadcastStates.get(channel);
+        if (!state || state.closed) return;
+        if (message.own &&
+            state.objectId === message.objectId) return;
+        var event = new MessageEventCtor("message");
+        try {
+          event.data = reviveClone(message.data);
+        } catch (e) {
+          event = new MessageEventCtor("messageerror");
+          event.data = null;
+        }
+        event.origin = message.origin;
+        dispatchCore(channel, event, event.type, null);
+      });
+    });
+  };
   var BroadcastCtor = function BroadcastChannel(name) {
     if (!(this instanceof BroadcastCtor)) {
       throw new TypeError(
@@ -16028,12 +16283,15 @@ S.b64Decode = b64Decode;
     var channel = Object.create(BroadcastProto);
     var key = domString(name);
     channel.name = key;
-    broadcastStates.set(channel, { closed: false });
+    broadcastStates.set(channel,
+      { closed: false, objectId: broadcastNextObjectId++ });
     if (!broadcastChannels.has(key)) {
       broadcastChannels.set(key, []);
     }
     broadcastChannels.get(key).push(channel);
     wireHandlers(channel, ["message", "messageerror"]);
+    hostJson(OP_BROADCAST, 0, "subscribe",
+      { origin: broadcastOrigin() });
     return channel;
   };
   BroadcastCtor.prototype = BroadcastProto;
@@ -16043,19 +16301,15 @@ S.b64Decode = b64Decode;
       throw domError("InvalidStateError",
         "BroadcastChannel is closed");
     }
+    // Clone first (DataCloneError), then tagged-encode for
+    // the bus so Date/Map/Set/BigInt/typed arrays survive.
     var cloned = M.structuredCloneFn(data);
-    var self = this;
-    (broadcastChannels.get(this.name) || []).slice()
-      .forEach(function (channel) {
-        if (channel === self) return;
-        setTimeoutFn(function () {
-          if (broadcastStates.get(channel).closed) return;
-          var event = new MessageEventCtor("message");
-          event.data = M.structuredCloneFn(cloned);
-          event.origin = location.origin;
-          dispatchCore(channel, event, "message", null);
-        }, 0);
-      });
+    hostJson(OP_BROADCAST, 0, "post", {
+      name: this.name,
+      data: encodeClone(cloned),
+      objectId: state.objectId,
+      origin: broadcastOrigin(),
+    });
   });
   defMethod(BroadcastProto, "close", function () {
     var state = broadcastStates.get(this);
@@ -16786,6 +17040,7 @@ S.b64Decode = b64Decode;
   var defineHandlerProperty = S.defineHandlerProperty;
   var setTimeoutFn = S.setTimeoutFn, location = S.location;
   var handleOf = S.handleOf, M = S.M;
+  var wrap = S.wrap;
   var MessageEventCtor = S.MessageEventCtor;
   var ErrorEventCtor = S.ErrorEventCtor;
   var registry = S.registry;
@@ -16817,6 +17072,11 @@ S.b64Decode = b64Decode;
       events: [] };
     (answer.events || []).forEach(function (type) {
       firePlain(el, type);
+    });
+    (answer.mseEvents || []).forEach(function (note) {
+      if (globalThis.__plutoMseNotify) {
+        globalThis.__plutoMseNotify(note.id, note.type);
+      }
     });
     return answer;
   }
@@ -16860,8 +17120,8 @@ S.b64Decode = b64Decode;
   });
   defGetter(MediaProto, "duration", function () {
     var duration = mediaState(this).duration;
-    return duration === null || duration === undefined
-      ? NaN : duration;
+    if (duration === null || duration === undefined) return NaN;
+    return duration === "Infinity" ? Infinity : duration;
   });
   defAccessor(MediaProto, "currentTime",
     function () { return mediaState(this).currentTime; },
@@ -16995,6 +17255,472 @@ S.b64Decode = b64Decode;
     AudioCtor.prototype = tagProtos.HTMLAudioElement;
   }
   defineGlobal("Audio", AudioCtor);
+
+  // --- MediaSource Extensions (MSE record; bindings/mse.rs
+  // + mse.js over op 1099 — identical surface). Host state
+  // is pluto-media's MseState; this shim owns the objects,
+  // the async updating queue, and event firing. Honest
+  // scope: isTypeSupported only for H.264/AAC-LC fMP4 and
+  // Vorbis WebM (the decoders in this tree). ---
+  var OP_MSE = 1099;
+  function mseHost(kind, request) {
+    var answer = hostJson(OP_MSE, 0, kind, request || {});
+    if (!answer) answer = {};
+    if (answer.error) {
+      throw domError(answer.error.name, answer.error.message);
+    }
+    // Element events from a mutation (loadedmetadata /
+    // canplay / waiting recovery) fire on the element.
+    if (answer.elementHandle && answer.elementEvents &&
+        answer.elementEvents.length) {
+      var el = wrap(answer.elementHandle);
+      if (el) {
+        answer.elementEvents.forEach(function (type) {
+          firePlain(el, type);
+        });
+      }
+    }
+    (answer.mseEvents || []).forEach(function (note) {
+      mseNotify(note.id, note.type);
+    });
+    return answer;
+  }
+  var mseIds = new WeakMap();
+  var sbIds = new WeakMap();
+  var sbOwner = new WeakMap();
+  var mseObjects = new Map();
+  var sbStateMap = new WeakMap();
+  var msLists = new WeakMap();
+  function mseFire(obj, type) { firePlain(obj, type); }
+  function mseNotify(id, type) {
+    var obj = mseObjects.get(id);
+    if (!obj) return;
+    setTimeoutFn(function () { mseFire(obj, type); }, 0);
+  }
+  globalThis.__plutoMseNotify = mseNotify;
+  globalThis.__plutoMseIdOf = function (obj) {
+    if (!obj || typeof obj !== "object") return null;
+    var id = mseIds.get(obj);
+    return id === undefined ? null : id;
+  };
+  globalThis.__plutoMseRegisterBlobUrl = function (id, url) {
+    mseHost("registerBlobUrl", { id: id, url: url });
+  };
+  globalThis.__plutoMseRevokeBlobUrl = function (url) {
+    mseHost("revokeBlobUrl", { url: url });
+  };
+  function mseTimeRanges(ranges) {
+    ranges = ranges || [];
+    return {
+      length: ranges.length,
+      start: function (i) {
+        if (i < 0 || i >= ranges.length) {
+          throw domError("IndexSizeError", "index out of range");
+        }
+        return ranges[i][0];
+      },
+      end: function (i) {
+        if (i < 0 || i >= ranges.length) {
+          throw domError("IndexSizeError", "index out of range");
+        }
+        return ranges[i][1];
+      }
+    };
+  }
+  function mseTrackList(tracks, kind) {
+    var list = { length: 0 };
+    (tracks || []).filter(function (t) {
+      return t.kind === kind;
+    }).forEach(function (t, i) {
+      list[i] = {
+        id: String(t.id), kind: "main",
+        label: t.label || "", language: t.language || "",
+        enabled: true, selected: true
+      };
+      list.length = i + 1;
+    });
+    return list;
+  }
+  var MseListProto = Object.create(EventTargetProto);
+  Object.defineProperty(MseListProto, Symbol.toStringTag,
+    { value: "SourceBufferList", configurable: true });
+  function mseMakeList() {
+    var list = Object.create(MseListProto);
+    standaloneTargets.add(list);
+    defineHandlerProperty(list, "addsourcebuffer", list);
+    defineHandlerProperty(list, "removesourcebuffer", list);
+    Object.defineProperty(list, "length",
+      { value: 0, writable: true, configurable: true });
+    return list;
+  }
+  function mseRefreshList(list, buffers) {
+    for (var i = 0; i < list.length; i++) delete list[i];
+    buffers.forEach(function (sb, i) { list[i] = sb; });
+    list.length = buffers.length;
+  }
+  var SbProto = Object.create(EventTargetProto);
+  Object.defineProperty(SbProto, Symbol.toStringTag,
+    { value: "SourceBuffer", configurable: true });
+  function sbIdOf(sb) {
+    var id = sbIds.get(sb);
+    if (id === undefined) {
+      throw new TypeError("called on a non-SourceBuffer object");
+    }
+    return id;
+  }
+  function sbHostState(sb) {
+    return mseHost("sbState", { sbId: sbIdOf(sb) });
+  }
+  function ownerReadyState(sb) {
+    var owner = sbOwner.get(sb);
+    return owner
+      ? mseHost("state", { id: mseIds.get(owner) }).readyState
+      : "closed";
+  }
+  function sbCheckWritable(sb) {
+    if (sbStateMap.get(sb).updating) {
+      throw domError("InvalidStateError",
+        "SourceBuffer is updating");
+    }
+    if (ownerReadyState(sb) === "closed") {
+      throw domError("InvalidStateError",
+        "MediaSource readyState is closed");
+    }
+  }
+  function sbQueueUpdate(sb, work) {
+    var st = sbStateMap.get(sb);
+    st.updating = true;
+    st.abortPending = false;
+    setTimeoutFn(function () {
+      mseFire(sb, "updatestart");
+      if (st.abortPending) {
+        st.abortPending = false;
+        mseHost("sbAbort", { sbId: sbIdOf(sb) });
+        st.updating = false;
+        mseFire(sb, "abort");
+        mseFire(sb, "updateend");
+        return;
+      }
+      var failed = false;
+      try {
+        var result = work();
+        if (result && result.reopened) {
+          var owner = sbOwner.get(sb);
+          if (owner) mseFire(owner, "sourceopen");
+        }
+      } catch (e) {
+        failed = true;
+      }
+      st.updating = false;
+      mseFire(sb, failed ? "error" : "update");
+      mseFire(sb, "updateend");
+    }, 0);
+  }
+  defAccessor(SbProto, "mode",
+    function () { return sbHostState(this).mode; },
+    function (value) {
+      sbCheckWritable(this);
+      if (value !== "segments" && value !== "sequence") {
+        throw new TypeError("mode must be segments or sequence");
+      }
+      mseHost("sbSetMode", { sbId: sbIdOf(this), mode: value });
+    });
+  defGetter(SbProto, "updating", function () {
+    return !!sbStateMap.get(this).updating;
+  });
+  defGetter(SbProto, "buffered", function () {
+    return mseTimeRanges(sbHostState(this).buffered);
+  });
+  defAccessor(SbProto, "timestampOffset",
+    function () { return sbHostState(this).timestampOffset; },
+    function (value) {
+      sbCheckWritable(this);
+      var n = Number(value);
+      if (isNaN(n)) throw new TypeError("timestampOffset is NaN");
+      mseHost("sbSetTimestampOffset",
+        { sbId: sbIdOf(this), value: n });
+    });
+  defAccessor(SbProto, "appendWindowStart",
+    function () { return sbHostState(this).appendWindowStart; },
+    function (value) {
+      sbCheckWritable(this);
+      var n = Number(value);
+      var end = sbHostState(this).appendWindowEnd;
+      if (end === null) end = Infinity;
+      if (isNaN(n) || n < 0 || n >= end) {
+        throw new TypeError("invalid appendWindowStart");
+      }
+      mseHost("sbSetAppendWindow", {
+        sbId: sbIdOf(this), start: n,
+        end: isFinite(end) ? end : null
+      });
+    });
+  defAccessor(SbProto, "appendWindowEnd",
+    function () {
+      var end = sbHostState(this).appendWindowEnd;
+      return end === null ? Infinity : end;
+    },
+    function (value) {
+      sbCheckWritable(this);
+      var n = Number(value);
+      var start = sbHostState(this).appendWindowStart;
+      if (isNaN(n) || n <= start) {
+        throw new TypeError("invalid appendWindowEnd");
+      }
+      mseHost("sbSetAppendWindow", {
+        sbId: sbIdOf(this), start: start,
+        end: isFinite(n) ? n : null
+      });
+    });
+  defGetter(SbProto, "audioTracks", function () {
+    return mseTrackList(sbHostState(this).tracks, "audio");
+  });
+  defGetter(SbProto, "videoTracks", function () {
+    return mseTrackList(sbHostState(this).tracks, "video");
+  });
+  defGetter(SbProto, "textTracks", function () {
+    return mseTrackList([], "text");
+  });
+  defMethod(SbProto, "appendBuffer", function (data) {
+    sbCheckWritable(this);
+    var bytes = M.bytesOfBufferSource(data);
+    if (!bytes) {
+      throw new TypeError(
+        "appendBuffer requires an ArrayBuffer or typed array");
+    }
+    if (mseHost("sbQuota",
+        { sbId: sbIdOf(this), len: bytes.length }).exceeded) {
+      throw domError("QuotaExceededError",
+        "SourceBuffer quota exceeded; remove() played ranges first");
+    }
+    var sb = this;
+    var dataB64 = b64Encode(bytes);
+    sbQueueUpdate(sb, function () {
+      return mseHost("sbAppend",
+        { sbId: sbIdOf(sb), dataB64: dataB64 });
+    });
+  });
+  defMethod(SbProto, "remove", function (start, end) {
+    sbCheckWritable(this);
+    var s = Number(start), e = Number(end);
+    if (isNaN(s) || isNaN(e) || s < 0 || e <= s) {
+      throw new TypeError("invalid remove range");
+    }
+    var sb = this;
+    sbQueueUpdate(sb, function () {
+      return mseHost("sbRemove",
+        { sbId: sbIdOf(sb), start: s, end: e });
+    });
+  });
+  defMethod(SbProto, "abort", function () {
+    if (ownerReadyState(this) === "closed") {
+      throw domError("InvalidStateError",
+        "MediaSource readyState is closed");
+    }
+    var st = sbStateMap.get(this);
+    if (st.updating) {
+      st.abortPending = true;
+      return;
+    }
+    var result = mseHost("sbAbort", { sbId: sbIdOf(this) });
+    if (result && result.reopened) {
+      var owner = sbOwner.get(this);
+      if (owner) mseFire(owner, "sourceopen");
+    }
+  });
+  defMethod(SbProto, "changeType", function (type) {
+    sbCheckWritable(this);
+    mseHost("sbChangeType",
+      { sbId: sbIdOf(this), mime: domString(type) });
+  });
+  var SourceBufferCtor = illegalGlobal("SourceBuffer", SbProto);
+  defineGlobal("SourceBuffer", SourceBufferCtor);
+  defineGlobal("SourceBufferList",
+    illegalGlobal("SourceBufferList", MseListProto));
+  function mseMakeSourceBuffer(owner, id) {
+    var sb = Object.create(SbProto);
+    standaloneTargets.add(sb);
+    ["updatestart", "update", "updateend", "error", "abort"]
+      .forEach(function (t) {
+        defineHandlerProperty(sb, t, sb);
+      });
+    sbIds.set(sb, id);
+    sbOwner.set(sb, owner);
+    sbStateMap.set(sb, { updating: false, abortPending: false });
+    return sb;
+  }
+  var MsProto = Object.create(EventTargetProto);
+  Object.defineProperty(MsProto, Symbol.toStringTag,
+    { value: "MediaSource", configurable: true });
+  function msIdOf(ms) {
+    var id = mseIds.get(ms);
+    if (id === undefined) {
+      throw new TypeError("called on a non-MediaSource object");
+    }
+    return id;
+  }
+  function mseRefreshLists(ms) {
+    var entry = msLists.get(ms);
+    mseRefreshList(entry.all, entry.buffers);
+    var active = entry.buffers.filter(function (sb) {
+      return sbHostState(sb).initSeen;
+    });
+    mseRefreshList(entry.active,
+      active.length ? active : entry.buffers);
+  }
+  defGetter(MsProto, "readyState", function () {
+    return mseHost("state", { id: msIdOf(this) }).readyState;
+  });
+  defAccessor(MsProto, "duration",
+    function () {
+      var d = mseHost("state", { id: msIdOf(this) }).duration;
+      if (d === null || d === undefined) return NaN;
+      return d === "Infinity" ? Infinity : d;
+    },
+    function (value) {
+      var entry = msLists.get(this);
+      var updating = entry.buffers.some(function (sb) {
+        return sbStateMap.get(sb).updating;
+      });
+      if (updating) {
+        throw domError("InvalidStateError",
+          "a SourceBuffer is updating");
+      }
+      var n = Number(value);
+      mseHost("setDuration", {
+        id: msIdOf(this),
+        value: isFinite(n) ? n : "Infinity"
+      });
+    });
+  defGetter(MsProto, "sourceBuffers", function () {
+    return msLists.get(this).all;
+  });
+  defGetter(MsProto, "activeSourceBuffers", function () {
+    mseRefreshLists(this);
+    return msLists.get(this).active;
+  });
+  defMethod(MsProto, "addSourceBuffer", function (type) {
+    if (mseHost("state", { id: msIdOf(this) }).readyState ===
+        "closed") {
+      throw domError("InvalidStateError",
+        "MediaSource readyState is closed");
+    }
+    var answer = mseHost("addSourceBuffer",
+      { id: msIdOf(this), mime: domString(type) });
+    var sb = mseMakeSourceBuffer(this, answer.sbId);
+    var entry = msLists.get(this);
+    entry.buffers.push(sb);
+    mseRefreshLists(this);
+    mseFire(entry.all, "addsourcebuffer");
+    mseFire(entry.active, "addsourcebuffer");
+    return sb;
+  });
+  defMethod(MsProto, "removeSourceBuffer", function (sb) {
+    var entry = msLists.get(this);
+    var index = entry.buffers.indexOf(sb);
+    if (index < 0) {
+      throw domError("NotFoundError",
+        "SourceBuffer is not in this MediaSource");
+    }
+    if (sbStateMap.get(sb).updating) sb.abort();
+    mseHost("removeSourceBuffer",
+      { id: msIdOf(this), sbId: sbIds.get(sb) });
+    entry.buffers.splice(index, 1);
+    mseRefreshLists(this);
+    mseFire(entry.all, "removesourcebuffer");
+    mseFire(entry.active, "removesourcebuffer");
+  });
+  defMethod(MsProto, "endOfStream", function (error) {
+    if (error !== undefined && error !== "network" &&
+        error !== "decode") {
+      throw new TypeError(
+        "endOfStream error must be network or decode");
+    }
+    if (mseHost("state", { id: msIdOf(this) }).readyState ===
+        "closed") {
+      throw domError("InvalidStateError",
+        "MediaSource readyState is closed");
+    }
+    var entry = msLists.get(this);
+    var updating = entry.buffers.some(function (sb) {
+      return sbStateMap.get(sb).updating;
+    });
+    if (updating) {
+      throw domError("InvalidStateError",
+        "a SourceBuffer is updating");
+    }
+    mseHost("endOfStream",
+      { id: msIdOf(this), error: error || null });
+    mseFire(this, "sourceended");
+  });
+  defMethod(MsProto, "setLiveSeekableRange",
+    function (start, end) {
+      var s = Number(start), e = Number(end);
+      if (!isFinite(s) || !isFinite(e) || s < 0 || e <= s) {
+        throw new TypeError("invalid live seekable range");
+      }
+      mseHost("setLiveSeekableRange",
+        { id: msIdOf(this), start: s, end: e });
+    });
+  defMethod(MsProto, "clearLiveSeekableRange", function () {
+    mseHost("setLiveSeekableRange",
+      { id: msIdOf(this), start: null, end: null });
+  });
+  var MediaSourceCtor = function MediaSource() {
+    if (!(this instanceof MediaSourceCtor)) {
+      throw new TypeError("MediaSource constructor requires new");
+    }
+    var obj = Object.create(MsProto);
+    standaloneTargets.add(obj);
+    ["sourceopen", "sourceended", "sourceclose"]
+      .forEach(function (t) {
+        defineHandlerProperty(obj, t, obj);
+      });
+    var id = mseHost("create", {}).id;
+    mseIds.set(obj, id);
+    mseObjects.set(id, obj);
+    msLists.set(obj, {
+      all: mseMakeList(), active: mseMakeList(), buffers: []
+    });
+    return obj;
+  };
+  MediaSourceCtor.prototype = MsProto;
+  Object.defineProperty(MsProto, "constructor",
+    { value: MediaSourceCtor, writable: true,
+      configurable: true });
+  MediaSourceCtor.isTypeSupported = function (type) {
+    return mseHost("isTypeSupported",
+      { mime: domString(type) }).supported;
+  };
+  defineGlobal("MediaSource", MediaSourceCtor);
+  // HTMLMediaElement srcObject + seekable (media.rs).
+  defAccessor(MediaProto, "srcObject",
+    function () {
+      var state = mediaState(this);
+      if (!state.exists || !state.srcObjectId) return null;
+      return mseObjects.get(state.srcObjectId) || null;
+    },
+    function (value) {
+      var h = handleOf(this);
+      if (value === null || value === undefined) {
+        mseHost("detachSrcObject", { handle: h });
+        return;
+      }
+      var id = (value && typeof value === "object")
+        ? mseIds.get(value) : undefined;
+      if (id === undefined) {
+        throw new TypeError(
+          "srcObject requires a MediaSource or null " +
+          "(MediaStream is not implemented)");
+      }
+      mseHost("attachSrcObject", { handle: h, id: id });
+    });
+  defGetter(MediaProto, "seekable", function () {
+    var state = mediaState(this);
+    if (!state.exists) return null;
+    return mseTimeRanges(state.seekable || state.buffered || []);
+  });
+
 
   // --- HTMLImageElement (dom.rs install_image_methods
   // over op 1089; decode is api178's) ---

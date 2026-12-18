@@ -1107,6 +1107,10 @@ pub struct ParentHost {
     fetch_seq: AtomicU64,
     /// Child fetch id -> backend fetch id (cancel map).
     fetch_ids: Mutex<HashMap<u64, u64>>,
+    /// BroadcastChannel endpoint owned on behalf of the
+    /// child (record 182), registered on first subscribe;
+    /// a forwarder thread relays deliveries as frames.
+    broadcast_endpoint: Mutex<Option<Arc<crate::broadcast::BroadcastEndpoint>>>,
 }
 
 impl ParentHost {
@@ -1126,7 +1130,49 @@ impl ParentHost {
             skip_waiting: Arc::new(AtomicBool::new(false)),
             fetch_seq: AtomicU64::new(1),
             fetch_ids: Mutex::new(HashMap::new()),
+            broadcast_endpoint: Mutex::new(None),
         })
+    }
+
+    /// Register (once) the child's broadcast endpoint and
+    /// spawn the delivery forwarder. Returns the endpoint id.
+    fn broadcast_subscribe(&self, writer: &FrameWriter) -> u64 {
+        let mut slot = self
+            .broadcast_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(endpoint) = slot.as_ref() {
+            return endpoint.id;
+        }
+        let endpoint = Arc::new(crate::broadcast::BroadcastEndpoint::register(
+            &self.origin,
+        ));
+        let id = endpoint.id;
+        *slot = Some(Arc::clone(&endpoint));
+        drop(slot);
+        let writer = writer.clone();
+        std::thread::Builder::new()
+            .name("pluto-tok-broadcast-fwd".to_string())
+            .spawn(move || {
+                while let Some(message) = endpoint.recv() {
+                    let frame = json!({
+                        "t": "broadcast",
+                        "messages": [{
+                            "name": message.channel,
+                            "data": serde_json::from_str::<Value>(&message.data_json)
+                                .unwrap_or(Value::Null),
+                            "origin": message.origin,
+                            "own": message.source_endpoint == id,
+                            "objectId": message.source_object,
+                        }],
+                    });
+                    if !writer.send(&frame) {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        id
     }
 
     fn fetch_start(
@@ -1498,6 +1544,30 @@ impl RpcHost for ParentHost {
         writer: &FrameWriter,
     ) -> Option<Result<Value, (String, String)>> {
         match kind {
+            "broadcastSubscribe" => {
+                self.broadcast_subscribe(writer);
+                Some(Ok(Value::Null))
+            }
+            "broadcastPost" => {
+                let endpoint = self.broadcast_subscribe(writer);
+                let data = payload
+                    .get("data")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "t": "undefined" }));
+                // Parent-fixed origin: the child cannot widen it.
+                crate::broadcast::publish(
+                    &self.origin,
+                    &json_text(payload, "name"),
+                    data.to_string(),
+                    endpoint,
+                    payload
+                        .get("objectId")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    0,
+                );
+                Some(Ok(Value::Null))
+            }
             "fetchStart" => Some(self.fetch_start(payload, writer)),
             "fetchCancel" => {
                 let child_id = payload.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -3492,7 +3562,8 @@ impl ChildRpc {
                 crate::tok_host::queue_worker_close();
                 json!({ "ok": true }).to_string()
             }
-            "clientPostMessage" | "regUpdate" | "regUnregister" => {
+            "clientPostMessage" | "regUpdate" | "regUnregister"
+            | "broadcastPost" | "broadcastSubscribe" => {
                 self.event(kind, &payload);
                 json!({ "ok": true }).to_string()
             }
@@ -3517,6 +3588,7 @@ impl ChildRpc {
 
 enum ChildCommand {
     Message(Value),
+    Broadcast(Value),
     SwMessage {
         client_id: Option<String>,
         data: Value,
@@ -3750,6 +3822,9 @@ fn run_worker_child(fd: Option<i32>) -> i32 {
                                 frame.get("data").cloned().unwrap_or(Value::Null),
                             ));
                         }
+                        Some("broadcast") => {
+                            let _ = command_tx.send(ChildCommand::Broadcast(frame));
+                        }
                         Some("swMsg") => {
                             let _ = command_tx.send(ChildCommand::SwMessage {
                                 client_id: frame
@@ -3865,6 +3940,20 @@ fn run_worker_child(fd: Option<i32>) -> i32 {
             match command {
                 ChildCommand::Terminate => return 0,
                 ChildCommand::Message(data) => queued_messages.push_back(data),
+                ChildCommand::Broadcast(frame) => {
+                    // Record 182: relay into the prelude's
+                    // BroadcastChannel delivery.
+                    let payload = json!({
+                        "messages": frame
+                            .get("messages")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    });
+                    let _ = realm.call_worker_host(
+                        "__plutoBcDeliver",
+                        &payload.to_string(),
+                    );
+                }
                 ChildCommand::OpResult(frame) => {
                     let payload = json!({
                         "id": frame.get("id").cloned().unwrap_or(Value::Null),

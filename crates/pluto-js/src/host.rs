@@ -216,6 +216,31 @@ pub enum DomHostError {
     NotSupported,
 }
 
+/// The `attachShadow` init as plain data (Shadow DOM
+/// completion): mode plus the flags that used to be
+/// accepted-and-ignored. `slot_assignment` is `"named"` or
+/// `"manual"` (validated by the binding).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowInit {
+    pub mode: String,
+    pub delegates_focus: bool,
+    pub clonable: bool,
+    pub serializable: bool,
+    pub slot_assignment: String,
+}
+
+impl ShadowInit {
+    pub fn new(mode: &str) -> Self {
+        Self {
+            mode: mode.to_string(),
+            delegates_focus: false,
+            clonable: false,
+            serializable: false,
+            slot_assignment: "named".to_string(),
+        }
+    }
+}
+
 // --- M6 Phase 3 (Rec 11): Web Animations API surface ---
 //
 // pluto-js does not depend on pluto-css, so the animate request is
@@ -420,6 +445,14 @@ pub trait DomHost {
     /// not hidden.
     fn geometry(&mut self, key: DomKey) -> Option<Geometry>;
 
+    /// SVG geometry (record 182): `getBBox` box plus
+    /// `getComputedTextLength` for text elements, in the
+    /// element's user units. Default: unsupported (zero box
+    /// / zero length at the JS surface).
+    fn svg_geometry(&mut self, _key: DomKey) -> Option<(Geometry, Option<f64>)> {
+        None
+    }
+
     /// Hit-test a point in page coordinates (record 129:
     /// `document.elementFromPoint`): the topmost element's key,
     /// if any. Default: no layout tree, nothing hit.
@@ -517,14 +550,32 @@ pub trait DomHost {
 
     // --- Record 160: Shadow DOM ---
 
-    /// Attach a shadow root (`mode` is `"open"` / `"closed"`,
-    /// validated by the binding). `Err(NotSupported)` for an
-    /// invalid host or a second attach.
+    /// Attach a shadow root (init validated by the binding).
+    /// `Err(NotSupported)` for an invalid host or a second
+    /// attach.
     fn attach_shadow(
         &mut self,
         _key: DomKey,
-        _mode: &str,
+        _init: &ShadowInit,
     ) -> Result<DomKey, DomHostError> {
+        Err(DomHostError::NotSupported)
+    }
+
+    /// The stored init for shadow root `key` (`delegatesFocus` /
+    /// `clonable` / `serializable` / `slotAssignment` read back
+    /// from it).
+    fn shadow_options(&self, _key: DomKey) -> Option<ShadowInit> {
+        None
+    }
+
+    /// `slot.assign(...nodes)` (manual assignment).
+    /// `Err(NotSupported)` outside a manual shadow tree,
+    /// `Err(NotFound)` for a node that is not a host child.
+    fn assign_slot(
+        &mut self,
+        _key: DomKey,
+        _nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
         Err(DomHostError::NotSupported)
     }
 
@@ -779,6 +830,62 @@ pub trait DomHost {
         _new: DomKey,
     ) -> Result<(), DomHostError> {
         Err(DomHostError::StaleKey)
+    }
+
+    /// Insert `nodes` under `parent` in order, before `before`
+    /// (`None` = append), as ONE observer-visible insertion
+    /// (observer record): `ParentNode.append`/`prepend` and
+    /// fragment insertion queue a single `childList` record for
+    /// the whole run. `DocumentFragment` arguments expand to
+    /// their children. The default loops the single-node ops
+    /// (one record per node); hosts over a real `Dom` override
+    /// with the coalesced `Dom::insert_nodes`.
+    fn insert_nodes(
+        &mut self,
+        parent: DomKey,
+        before: Option<DomKey>,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        let expanded = self.expand_fragments(nodes);
+        for node in expanded {
+            self.insert_before(parent, node, before)?;
+        }
+        Ok(())
+    }
+
+    /// Replace every child of `parent` with `nodes`
+    /// (`ParentNode.replaceChildren`, observer record): one
+    /// `childList` record carrying all removed + added nodes.
+    /// Fragments expand. Default loops; `Dom` hosts override.
+    fn replace_all_children(
+        &mut self,
+        parent: DomKey,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        let expanded = self.expand_fragments(nodes);
+        for child in self.children(parent) {
+            if !expanded.contains(&child) {
+                self.remove_child(parent, child)?;
+            }
+        }
+        for node in expanded {
+            self.append_child(parent, node)?;
+        }
+        Ok(())
+    }
+
+    /// Expand `DocumentFragment` entries to their children, in
+    /// order (the DOM "convert nodes into a node" step).
+    fn expand_fragments(&self, nodes: &[DomKey]) -> Vec<DomKey> {
+        let mut out = Vec::new();
+        for &node in nodes {
+            if self.node_type(node) == Some(11) {
+                out.extend(self.children(node));
+            } else {
+                out.push(node);
+            }
+        }
+        out
     }
 
     /// Remove a content attribute. Returns false if the key is stale
@@ -1395,6 +1502,26 @@ pub trait DomHost {
     /// shallowest-first; `None` is treated as depth 0.
     fn depth(&self, _key: DomKey) -> Option<usize> {
         None
+    }
+
+    /// Full `ResizeObserver` sizes for `key` (observer record):
+    /// border box, content box, device-pixel content box, and
+    /// the content offset — from the layout tree when the host
+    /// has one, so the tok-js path (which gathers through the
+    /// host) reports the same content/border split the QuickJS
+    /// worker step measures. Default: border from `geometry()`,
+    /// content from `content_size()`, offset (0,0), DPR 1.
+    fn observed_sizes(&mut self, key: DomKey) -> Option<crate::observers::ObservedSizes> {
+        let geometry = self.geometry(key)?;
+        let content = self
+            .content_size(key)
+            .unwrap_or((geometry.width, geometry.height));
+        Some(crate::observers::ObservedSizes {
+            border: (geometry.width, geometry.height),
+            content,
+            device_pixel: content,
+            content_offset: (0.0, 0.0),
+        })
     }
 
     // --- M6 Phase 3 (Rec 11): computed style + WAAPI ---
