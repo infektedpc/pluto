@@ -665,6 +665,8 @@ mod tests {
             top_level_site: base.clone(),
             upgrade_insecure_requests: false,
             integrity: None,
+            nonce: None,
+            csp_trusted: false,
             no_referrer: false,
             body: None,
         };
@@ -709,6 +711,8 @@ mod tests {
             top_level_site: base.clone(),
             upgrade_insecure_requests: false,
             integrity: None,
+            nonce: None,
+            csp_trusted: false,
             no_referrer: false,
             body: None,
         };
@@ -812,6 +816,8 @@ mod tests {
             top_level_site: base.clone(),
             upgrade_insecure_requests: false,
             integrity: None,
+            nonce: None,
+            csp_trusted: false,
             no_referrer: false,
             body: None,
         };

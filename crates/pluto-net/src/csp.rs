@@ -51,12 +51,17 @@
 //!   in the policy, CSP3) — DONE in record 124: the fetch gate
 //!   threads the request's `integrity` through the policy
 //!   decision, so a hash-listed script passes.
-//! * `'strict-dynamic'` trust propagation to dynamically inserted
-//!   scripts is a parser-level concern: for the fetch gate, a
-//!   `strict-dynamic` list never matches a URL (host/scheme
-//!   sources are ignored when it is present), so an external
-//!   script URL is blocked unless the element itself carries a
-//!   matching nonce/hash (see [`inline_script_allowed`]).
+//! * `'strict-dynamic'` — DONE in the CSP strict-dynamic
+//!   record: a `strict-dynamic` list never matches a URL
+//!   (host/scheme sources are ignored when it is present), so
+//!   an external script passes only via the element itself —
+//!   a matching `nonce` ([`FetchElement::nonce`]), a matching
+//!   hash/integrity, or trust propagated from the trusted
+//!   script that dynamically inserted it
+//!   ([`FetchElement::trusted`]). Before that record the nonce
+//!   never reached the fetch gate, so every nonce'd first-party
+//!   script on a strict-dynamic page (YouTube, Bing) was
+//!   refused and the app shell never booted.
 //! * `frame-ancestors` ENFORCEMENT stays out (needs iframes,
 //!   which do not exist yet) — only the parser + the pure check
 //!   (`frame_ancestors_allows`) exist.
@@ -869,25 +874,32 @@ impl PolicySet {
     /// Report-only policies never block. An empty policy set
     /// allows everything.
     pub fn check(&self, directive_for_destination: &str, url: &str, origin: &Origin) -> bool {
-        self.check_violation(directive_for_destination, url, origin, "", None)
-            .is_none()
+        self.check_violation(
+            directive_for_destination,
+            url,
+            origin,
+            "",
+            FetchElement::default(),
+        )
+        .is_none()
     }
 
     /// Like [`PolicySet::check`], but returns the first enforced
     /// violation instead of just a boolean, for console reporting.
     /// `document_url` is recorded on the violation; pass `""` when
-    /// it is not known. `integrity` is the fetched resource's
-    /// `integrity` attribute value, if any (record 124): a hash
-    /// source in the effective directive that matches an integrity
-    /// entry allows the fetch — no violation (CSP3 hash-allowed
-    /// external scripts). Returns `None` when the fetch is allowed.
+    /// it is not known. `element` carries the fetching element's
+    /// CSP metadata ([`FetchElement`]): a hash source matching
+    /// its `integrity` (record 124), a nonce source matching its
+    /// `nonce`, or propagated `'strict-dynamic'` trust each allow
+    /// the fetch even when no URL source matches. Returns `None`
+    /// when the fetch is allowed.
     pub fn check_violation(
         &self,
         directive_for_destination: &str,
         url: &str,
         origin: &Origin,
         document_url: &str,
-        integrity: Option<&str>,
+        element: FetchElement<'_>,
     ) -> Option<Violation> {
         for policy in &self.enforce {
             if let (false, Some(effective)) = policy_decision(
@@ -895,7 +907,7 @@ impl PolicySet {
                 directive_for_destination,
                 url,
                 origin,
-                integrity,
+                element,
             ) {
                 return Some(Violation::new(
                     document_url,
@@ -914,16 +926,16 @@ impl PolicySet {
     /// The report-only violations this fetch *would* have produced
     /// (disposition `"report"`). Report-only policies never block,
     /// so this is for console reporting only. Empty when nothing
-    /// would have been violated. `integrity` is threaded like in
-    /// [`PolicySet::check_violation`]: a hash-listed resource
-    /// violates no policy, report-only included.
+    /// would have been violated. `element` is threaded like in
+    /// [`PolicySet::check_violation`]: a nonce/hash-listed or
+    /// trusted resource violates no policy, report-only included.
     pub fn report_only_violations(
         &self,
         directive_for_destination: &str,
         url: &str,
         origin: &Origin,
         document_url: &str,
-        integrity: Option<&str>,
+        element: FetchElement<'_>,
     ) -> Vec<Violation> {
         let mut out = Vec::new();
         for policy in &self.report_only {
@@ -932,7 +944,7 @@ impl PolicySet {
                 directive_for_destination,
                 url,
                 origin,
-                integrity,
+                element,
             ) {
                 out.push(Violation::new(
                     document_url,
@@ -1013,6 +1025,49 @@ impl PolicySet {
     }
 }
 
+/// The fetching element's CSP metadata, threaded into the fetch
+/// gate ([`PolicySet::check_violation`] /
+/// [`PolicySet::report_only_violations`]) alongside the URL: the
+/// ways an element itself — not its URL — can pass a source
+/// list. All-default is a plain URL fetch (`fetch()`, images,
+/// navigations' subresources with no element metadata).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FetchElement<'a> {
+    /// The element's `integrity` attribute (record 124): a hash
+    /// source in the effective directive matching an entry
+    /// allows the fetch (CSP3 hash-allowed external scripts).
+    pub integrity: Option<&'a str>,
+    /// The element's `nonce` attribute (CSP strict-dynamic
+    /// record): a `'nonce-…'` source in the effective directive
+    /// matching it exactly allows the fetch. This is the only
+    /// way a parser-inserted external script passes a
+    /// `'strict-dynamic'` list, whose host/scheme sources are
+    /// ignored. An empty nonce never matches.
+    pub nonce: Option<&'a str>,
+    /// `'strict-dynamic'` trust propagation (CSP strict-dynamic
+    /// record): the script was dynamically inserted by a
+    /// trusted script (nonce/hash-matched, or itself trusted),
+    /// so it passes a directive carrying `'strict-dynamic'`
+    /// with no URL/nonce/hash match of its own. Trust is not a
+    /// nonce — it never satisfies a directive without
+    /// `'strict-dynamic'` (a trusted child still needs a host
+    /// match under a plain host list, and `'none'` still
+    /// blocks it).
+    pub trusted: bool,
+}
+
+impl<'a> FetchElement<'a> {
+    /// Element metadata carrying only `integrity` (the record-124
+    /// shape).
+    pub fn integrity(integrity: Option<&'a str>) -> Self {
+        Self {
+            integrity,
+            nonce: None,
+            trusted: false,
+        }
+    }
+}
+
 /// One policy's verdict on a fetch: `(allowed,
 /// effective_directive)`. `effective_directive` is `None` when no
 /// directive in the fallback chain is present (allow).
@@ -1021,21 +1076,87 @@ fn policy_decision(
     directive: &str,
     url: &str,
     origin: &Origin,
-    integrity: Option<&str>,
+    element: FetchElement<'_>,
 ) -> (bool, Option<String>) {
     for name in fallback_chain(directive) {
         if let Some(exprs) = policy.directive(name) {
-            // Record 124: a hash source in the effective directive
-            // that matches the resource's `integrity` attribute
-            // allows the fetch even though no URL source matches
-            // (hashes never match a URL — CSP3 hash-allowed
-            // external scripts).
+            // The URL itself, or the element itself: a hash
+            // source matching `integrity` (record 124), a nonce
+            // source matching `nonce`, or propagated
+            // `'strict-dynamic'` trust (both CSP strict-dynamic
+            // record) allow the fetch even though no URL source
+            // matches — under `'strict-dynamic'` no URL source
+            // ever matches, so the element rescues are the only
+            // way in.
             let allowed = url_source_list_allows(exprs, url, origin)
-                || hash_source_list_allows(exprs, integrity);
+                || nonce_source_list_allows(exprs, element.nonce)
+                || hash_source_list_allows(exprs, element.integrity)
+                || (element.trusted
+                    && exprs
+                        .iter()
+                        .any(|e| matches!(e, SourceExpr::StrictDynamic)));
             return (allowed, Some((*name).to_string()));
         }
     }
     (true, None)
+}
+
+/// Whether a `'nonce-…'` source in `exprs` matches the element's
+/// `nonce` attribute exactly (CSP strict-dynamic record; nonce
+/// matching is exact and case-sensitive per CSP3). `None` — and
+/// an empty nonce, which the parser also never stores as a
+/// source — never allows.
+fn nonce_source_list_allows(exprs: &[SourceExpr], nonce: Option<&str>) -> bool {
+    let Some(nonce) = nonce.filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    exprs
+        .iter()
+        .any(|e| matches!(e, SourceExpr::Nonce(n) if n == nonce))
+}
+
+/// Whether a script element is `'strict-dynamic'`-trusted by
+/// its own metadata (CSP strict-dynamic record): its `nonce`
+/// matches a nonce source, or a hash source matches its
+/// `integrity` attribute (external) or its exact inline
+/// `content`, in the effective script directive
+/// (`script-src-elem` → `script-src` → `default-src`) of any
+/// enforced policy. The executor marks such a script trusted
+/// while it runs, so scripts it dynamically inserts inherit
+/// trust ([`FetchElement::trusted`]); a script trusted only by
+/// inheritance is tracked by the engine, not here. No policies
+/// (or no matching source) → not trusted: trust only exists
+/// relative to a policy that grants it.
+pub fn script_element_trusted(
+    policies: &PolicySet,
+    nonce: Option<&str>,
+    integrity: Option<&str>,
+    content: Option<&[u8]>,
+) -> bool {
+    for policy in &policies.enforce {
+        for name in ["script-src-elem", "script-src", "default-src"] {
+            let Some(exprs) = policy.directive(name) else {
+                continue;
+            };
+            if nonce_source_list_allows(exprs, nonce)
+                || hash_source_list_allows(exprs, integrity)
+            {
+                return true;
+            }
+            if let Some(content) = content {
+                for expr in exprs {
+                    if let SourceExpr::Hash { algorithm, value } = expr
+                        && let Some(expected) = base64_decode(value)
+                        && algorithm.hash(content) == expected
+                    {
+                        return true;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    false
 }
 
 /// Whether a hash source in `exprs` matches the resource's
@@ -1349,6 +1470,22 @@ fn inline_allowed(
     nonce: Option<&str>,
     content: &[u8],
 ) -> bool {
+    inline_allowed_trusted(policies, kind, origin, nonce, content, false)
+}
+
+/// [`inline_allowed`] plus `'strict-dynamic'` trust (CSP
+/// strict-dynamic record): a dynamically inserted inline script
+/// whose inserter was trusted passes a `'strict-dynamic'` list
+/// with no nonce/hash of its own, exactly like an external one
+/// ([`FetchElement::trusted`]).
+fn inline_allowed_trusted(
+    policies: &PolicySet,
+    kind: InlineKind,
+    origin: &Origin,
+    nonce: Option<&str>,
+    content: &[u8],
+    trusted: bool,
+) -> bool {
     let _ = origin; // The origin is not needed for inline matching
     // (inline content has no URL); kept in the signature so the
     // call sites match the fetch gate's shape.
@@ -1363,7 +1500,7 @@ fn inline_allowed(
         let Some(exprs) = resolved else {
             continue;
         };
-        if !inline_source_list_allows(exprs, kind, nonce, content) {
+        if !inline_source_list_allows(exprs, kind, nonce, content, trusted) {
             return false;
         }
     }
@@ -1376,6 +1513,7 @@ fn inline_source_list_allows(
     kind: InlineKind,
     nonce: Option<&str>,
     content: &[u8],
+    trusted: bool,
 ) -> bool {
     // An empty value ≡ `'none'`: matches nothing.
     if exprs.is_empty() {
@@ -1389,14 +1527,18 @@ fn inline_source_list_allows(
         .iter()
         .any(|e| matches!(e, SourceExpr::UnsafeHashes));
 
-    // A matching nonce allows the block (nonce matching is exact).
-    if let Some(nonce) = nonce
-        && exprs
-            .iter()
-            .any(|e| matches!(e, SourceExpr::Nonce(n) if n == nonce))
-        {
-            return true;
-        }
+    // Propagated `'strict-dynamic'` trust allows the block (CSP
+    // strict-dynamic record): the trusted script that inserted
+    // this one vouches for it. Only under `'strict-dynamic'` —
+    // trust never satisfies a plain list.
+    if trusted && strict_dynamic {
+        return true;
+    }
+    // A matching nonce allows the block (nonce matching is exact;
+    // an empty nonce never matches).
+    if nonce_source_list_allows(exprs, nonce) {
+        return true;
+    }
     // A matching content hash allows the block — for event handlers
     // and style attributes only when `'unsafe-hashes'` is present.
     if !kind.hash_needs_unsafe_hashes() || unsafe_hashes {
@@ -1445,13 +1587,17 @@ pub fn inline_script_allowed(
 /// resolved chain member). `None` when the block is allowed. The
 /// executor records it, so the block reaches the console drain,
 /// the violation event, and the report endpoint — the old
-/// `eprintln!` alone never did.
+/// `eprintln!` alone never did. `trusted` is propagated
+/// `'strict-dynamic'` trust (CSP strict-dynamic record): a
+/// dynamically inserted inline script from a trusted inserter
+/// is allowed under a `'strict-dynamic'` list.
 pub fn inline_script_violation(
     policies: &PolicySet,
     origin: &Origin,
     nonce: Option<&str>,
     content: &[u8],
     document_url: &str,
+    trusted: bool,
 ) -> Option<Violation> {
     inline_violation(
         policies,
@@ -1460,6 +1606,7 @@ pub fn inline_script_violation(
         nonce,
         content,
         document_url,
+        trusted,
     )
 }
 
@@ -1472,6 +1619,7 @@ fn inline_violation(
     nonce: Option<&str>,
     content: &[u8],
     document_url: &str,
+    trusted: bool,
 ) -> Option<Violation> {
     let _ = origin; // Inline content has no URL; kept for shape.
     for policy in &policies.enforce {
@@ -1485,7 +1633,7 @@ fn inline_violation(
         let Some((effective, exprs)) = resolved else {
             continue;
         };
-        if !inline_source_list_allows(exprs, kind, nonce, content) {
+        if !inline_source_list_allows(exprs, kind, nonce, content, trusted) {
             return Some(Violation::new(
                 document_url,
                 "inline",
@@ -1829,7 +1977,7 @@ mod tests {
             "https://example.com/x.png",
             &o,
             "https://example.com/",
-            None,
+            FetchElement::default(),
         );
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].disposition, Disposition::Report);
@@ -1844,7 +1992,7 @@ mod tests {
                 "https://example.com/x.png",
                 &o,
                 "https://example.com/",
-                None
+                FetchElement::default()
             )
             .is_none()
         );
@@ -1869,7 +2017,13 @@ mod tests {
         let o = doc_origin();
         let p = set(&["default-src 'self'"], &[]);
         let v = p
-            .check_violation("img-src", "https://evil.com/x.png", &o, "https://example.com/", None)
+            .check_violation(
+                "img-src",
+                "https://evil.com/x.png",
+                &o,
+                "https://example.com/",
+                FetchElement::default(),
+            )
             .expect("must violate");
         assert_eq!(v.effective_directive, "default-src");
         assert_eq!(v.original_policy, "default-src 'self'");
@@ -1886,7 +2040,7 @@ mod tests {
                 "https://example.com/other/x.png#frag",
                 &o,
                 "https://example.com/",
-                None,
+                FetchElement::default(),
             )
             .expect("off-path URL is not allowed");
         assert_eq!(v.blocked_url, "https://example.com/other/x.png");
@@ -1982,6 +2136,271 @@ mod tests {
         // Without strict-dynamic the same hosts would allow the URL.
         let p = set(&["script-src 'unsafe-inline' https: 'nonce-abc123'"], &[]);
         assert!(p.check("script-src", "https://example.com/a.js", &o));
+    }
+
+    #[test]
+    fn strict_dynamic_nonce_allows_external_script() {
+        // CSP strict-dynamic record: the YouTube/Bing shape —
+        // host sources ignored under 'strict-dynamic', the
+        // element's nonce is the way in for a parser-inserted
+        // external script.
+        let o = doc_origin();
+        let p = set(
+            &["script-src https: 'unsafe-inline' 'nonce-abc123' 'strict-dynamic'"],
+            &[],
+        );
+        let nonced = FetchElement {
+            nonce: Some("abc123"),
+            ..FetchElement::default()
+        };
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://www.youtube.com/s/app.js",
+                &o,
+                "https://www.youtube.com/",
+                nonced,
+            )
+            .is_none(),
+            "a matching nonce must pass the strict-dynamic fetch gate"
+        );
+        // Wrong nonce: refused (the https: host source is
+        // ignored under strict-dynamic).
+        let wrong = FetchElement {
+            nonce: Some("nope"),
+            ..FetchElement::default()
+        };
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://www.youtube.com/s/app.js",
+                &o,
+                "https://www.youtube.com/",
+                wrong,
+            )
+            .is_some()
+        );
+        // Absent nonce: refused.
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://www.youtube.com/s/app.js",
+                &o,
+                "https://www.youtube.com/",
+                FetchElement::default(),
+            )
+            .is_some()
+        );
+        // Empty nonce never matches.
+        let empty = FetchElement {
+            nonce: Some(""),
+            ..FetchElement::default()
+        };
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://www.youtube.com/s/app.js",
+                &o,
+                "https://www.youtube.com/",
+                empty,
+            )
+            .is_some()
+        );
+        // Nonce matching is exact (case-sensitive).
+        let cased = FetchElement {
+            nonce: Some("ABC123"),
+            ..FetchElement::default()
+        };
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://www.youtube.com/s/app.js",
+                &o,
+                "https://www.youtube.com/",
+                cased,
+            )
+            .is_some()
+        );
+        // A nonce also passes a plain nonce-only list (no
+        // strict-dynamic): external scripts are nonce-gated
+        // there too, not just inline ones.
+        let p = set(&["script-src 'nonce-abc123'"], &[]);
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://cdn.example.com/app.js",
+                &o,
+                "https://example.com/",
+                nonced,
+            )
+            .is_none()
+        );
+        // Report-only: a matching nonce records nothing; a
+        // wrong one records exactly one report.
+        let p = set(
+            &[],
+            &["script-src https: 'nonce-abc123' 'strict-dynamic'"],
+        );
+        assert!(
+            p.report_only_violations(
+                "script-src",
+                "https://www.youtube.com/s/app.js",
+                &o,
+                "https://www.youtube.com/",
+                nonced,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            p.report_only_violations(
+                "script-src",
+                "https://www.youtube.com/s/app.js",
+                &o,
+                "https://www.youtube.com/",
+                wrong,
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn strict_dynamic_trust_propagates_to_dynamic_child() {
+        // CSP strict-dynamic record: a script dynamically
+        // inserted by a trusted script inherits trust and
+        // passes with no nonce/hash/URL match of its own; an
+        // untrusted (parser-inserted, no nonce) script does not.
+        let o = doc_origin();
+        let p = set(
+            &["script-src https: 'nonce-abc123' 'strict-dynamic'"],
+            &[],
+        );
+        let trusted_child = FetchElement {
+            trusted: true,
+            ..FetchElement::default()
+        };
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://cdn.example.com/chunk.js",
+                &o,
+                "https://example.com/",
+                trusted_child,
+            )
+            .is_none(),
+            "a trusted dynamic child must pass strict-dynamic"
+        );
+        // The untrusted twin (same URL, no trust, no nonce) is
+        // refused — trust is what carries it, not the URL.
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://cdn.example.com/chunk.js",
+                &o,
+                "https://example.com/",
+                FetchElement::default(),
+            )
+            .is_some()
+        );
+        // Trust only counts under 'strict-dynamic': it does not
+        // satisfy a plain host list or 'none'.
+        let p = set(&["script-src https://example.com"], &[]);
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://cdn.example.com/chunk.js",
+                &o,
+                "https://example.com/",
+                trusted_child,
+            )
+            .is_some()
+        );
+        let p = set(&["script-src 'none'"], &[]);
+        assert!(
+            p.check_violation(
+                "script-src",
+                "https://example.com/chunk.js",
+                &o,
+                "https://example.com/",
+                trusted_child,
+            )
+            .is_some()
+        );
+        // Report-only strict-dynamic: trusted records nothing,
+        // untrusted records one report.
+        let p = set(
+            &[],
+            &["script-src https: 'nonce-abc123' 'strict-dynamic'"],
+        );
+        assert!(
+            p.report_only_violations(
+                "script-src",
+                "https://cdn.example.com/chunk.js",
+                &o,
+                "https://example.com/",
+                trusted_child,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            p.report_only_violations(
+                "script-src",
+                "https://cdn.example.com/chunk.js",
+                &o,
+                "https://example.com/",
+                FetchElement::default(),
+            )
+            .len(),
+            1
+        );
+        // Inline twin: a trusted dynamic inline script passes
+        // strict-dynamic; untrusted inline does not.
+        let p = set(
+            &["script-src 'nonce-abc123' 'strict-dynamic'"],
+            &[],
+        );
+        assert!(
+            inline_script_violation(&p, &o, None, b"boot()", "https://example.com/", true)
+                .is_none()
+        );
+        assert!(
+            inline_script_violation(&p, &o, None, b"boot()", "https://example.com/", false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn script_element_trusted_by_nonce_or_hash() {
+        // CSP strict-dynamic record: who counts as a trusted
+        // inserter — nonce-matched, integrity-hash-matched, or
+        // inline-content-hash-matched; everyone else does not.
+        let hash = sha256_b64(b"hello");
+        let integrity = format!("sha256-{hash}");
+        let p = set(
+            &[&format!(
+                "script-src 'nonce-abc123' 'sha256-{hash}' 'strict-dynamic'"
+            )],
+            &[],
+        );
+        assert!(script_element_trusted(&p, Some("abc123"), None, None));
+        assert!(!script_element_trusted(&p, Some("nope"), None, None));
+        assert!(!script_element_trusted(&p, Some(""), None, None));
+        assert!(!script_element_trusted(&p, None, None, None));
+        assert!(script_element_trusted(
+            &p,
+            None,
+            Some(&integrity),
+            None
+        ));
+        assert!(script_element_trusted(&p, None, None, Some(b"hello")));
+        assert!(!script_element_trusted(&p, None, None, Some(b"other")));
+        // No policy grants trust.
+        let p = PolicySet::new();
+        assert!(!script_element_trusted(&p, Some("abc123"), None, None));
+        // A host-list policy grants no trust either (the script
+        // ran, but nothing vouched for it by nonce/hash).
+        let p = set(&["script-src https:"], &[]);
+        assert!(!script_element_trusted(&p, Some("abc123"), None, None));
     }
 
     #[test]
@@ -2201,7 +2620,7 @@ mod tests {
                 "https://cdn.example.com/app.js",
                 &o,
                 "https://example.com/",
-                Some(&integrity),
+                FetchElement::integrity(Some(&integrity)),
             )
             .is_none(),
             "a hash-listed script must pass the fetch gate"
@@ -2214,7 +2633,7 @@ mod tests {
                 "https://cdn.example.com/app.js",
                 &o,
                 "https://example.com/",
-                Some(&wrong),
+                FetchElement::integrity(Some(&wrong)),
             )
             .is_some()
         );
@@ -2225,7 +2644,7 @@ mod tests {
                 "https://cdn.example.com/app.js",
                 &o,
                 "https://example.com/",
-                None,
+                FetchElement::default(),
             )
             .is_some()
         );
@@ -2236,7 +2655,7 @@ mod tests {
                 "https://cdn.example.com/app.js",
                 &o,
                 "https://example.com/",
-                Some(&format!("sha384-{hash}")),
+                FetchElement::integrity(Some(&format!("sha384-{hash}"))),
             )
             .is_some()
         );
@@ -2248,7 +2667,7 @@ mod tests {
                 "https://cdn.example.com/app.js",
                 &o,
                 "https://example.com/",
-                Some(&integrity),
+                FetchElement::integrity(Some(&integrity)),
             )
             .is_none()
         );
@@ -2266,7 +2685,7 @@ mod tests {
                 "https://cdn.example.com/app.js",
                 &o,
                 "https://example.com/",
-                Some(&integrity),
+                FetchElement::integrity(Some(&integrity)),
             )
             .len(),
             1,
@@ -2282,7 +2701,7 @@ mod tests {
                 "https://cdn.example.com/app.js",
                 &o,
                 "https://example.com/",
-                Some(&integrity),
+                FetchElement::integrity(Some(&integrity)),
             )
             .is_empty(),
             "a report-only policy that lists the hash records nothing"
@@ -2313,7 +2732,7 @@ mod tests {
     fn record124_inline_script_violation_names_directive() {
         let o = doc_origin();
         let p = set(&["script-src 'none'"], &[]);
-        let v = inline_script_violation(&p, &o, None, b"alert(1)", "https://example.com/")
+        let v = inline_script_violation(&p, &o, None, b"alert(1)", "https://example.com/", false)
             .expect("blocked inline script has a violation");
         assert_eq!(v.effective_directive, "script-src");
         assert_eq!(v.blocked_url, "inline");
@@ -2322,7 +2741,7 @@ mod tests {
         // An allowed block has no violation.
         let p = set(&["script-src 'unsafe-inline'"], &[]);
         assert!(
-            inline_script_violation(&p, &o, None, b"alert(1)", "https://example.com/").is_none()
+            inline_script_violation(&p, &o, None, b"alert(1)", "https://example.com/", false).is_none()
         );
     }
 

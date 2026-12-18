@@ -162,8 +162,14 @@ pub mod transport;
 /// move). 29 -> 30 (Record 172: the capture channel —
 /// `CaptureSnapshot` / `SnapshotCaptured` plus the
 /// `CapturedPage` payload, appended last so existing
-/// discriminants never move).
-pub const PROTOCOL_VERSION: u32 = 30;
+/// discriminants never move). 30 -> 31 (CSP strict-dynamic
+/// record: `ResourceRequest` gains `nonce` + `csp_trusted`, so
+/// an external `<script nonce src>` can pass the fetch gate
+/// under `'strict-dynamic'` and trust propagates to dynamically
+/// inserted scripts). 31 -> 32 (Record 182: BroadcastChannel
+/// cross-tab fan-out — `BroadcastMessage` both directions,
+/// appended last so existing discriminants never move).
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -518,6 +524,22 @@ pub enum BrowserToRenderer {
     /// same `request_id`. Appended at the end so existing
     /// variants keep their postcard discriminants.
     CaptureSnapshot { request_id: u64 },
+    /// A BroadcastChannel message from another tab (record
+    /// 182): the shell fans `RendererToBrowser::BroadcastMessage`
+    /// out to every other tab; the receiving worker injects it
+    /// into its process bus, which delivers to same-origin
+    /// page/worker/service-worker endpoints (origin checked
+    /// against each endpoint, id deduped against the
+    /// in-process local delivery). `data_json` is tagged
+    /// structured-clone JSON. Appended at the end so existing
+    /// variants keep their postcard discriminants.
+    BroadcastMessage {
+        message_id: String,
+        channel: String,
+        data_json: String,
+        source_origin: String,
+        source_tab_id: u64,
+    },
 }
 
 /// One subresource asset captured with a page (Record 172):
@@ -1021,6 +1043,19 @@ pub enum RendererToBrowser {
         request_id: u64,
         result: Result<CapturedPage, String>,
     },
+    /// A BroadcastChannel post from this tab (record 182):
+    /// the shell fans it out to every other tab as
+    /// `BrowserToRenderer::BroadcastMessage`. Local same-origin
+    /// contexts already heard it through the process bus; the
+    /// message id dedupes the shell echo in in-process mode.
+    /// Appended at the end so existing variants keep their
+    /// postcard discriminants.
+    BroadcastMessage {
+        message_id: String,
+        channel: String,
+        data_json: String,
+        source_origin: String,
+    },
 }
 
 /// The largest body chunk a download streams per IPC message
@@ -1185,6 +1220,26 @@ pub struct ResourceRequest {
     /// subresource discoveries; navigations and `fetch()` asks
     /// leave it `None`.
     pub integrity: Option<String>,
+    /// The element's `nonce` attribute, verbatim (CSP
+    /// strict-dynamic record): the fetch gate matches it
+    /// exactly against `'nonce-…'` sources in the effective
+    /// directive, so an external `<script nonce="…" src="…">`
+    /// passes under `'strict-dynamic'` (host sources are
+    /// ignored there; the nonce is the only way in). Set by
+    /// the scanner / streaming parser on script (and
+    /// stylesheet-link) discoveries and by the dynamic-script
+    /// path; navigations and `fetch()` asks leave it `None`.
+    /// An empty nonce never matches.
+    pub nonce: Option<String>,
+    /// `'strict-dynamic'` trust propagation (CSP
+    /// strict-dynamic record): `true` when this script was
+    /// dynamically inserted by a trusted script (one that
+    /// itself matched a nonce/hash source, or was itself
+    /// trusted). The fetch gate lets a trusted script pass a
+    /// directive carrying `'strict-dynamic'` even though no
+    /// URL source matches. Parser-inserted scripts always
+    /// carry `false` — they need their own nonce/hash.
+    pub csp_trusted: bool,
     /// Suppress the `Referer` header for this request (record
     /// 116): set on a navigation committed from a `window.open`
     /// with `noreferrer` — the opener must not leak as the
@@ -1223,6 +1278,8 @@ impl ResourceRequest {
             top_level_site: origin,
             upgrade_insecure_requests: false,
             integrity: None,
+            nonce: None,
+            csp_trusted: false,
             no_referrer: false,
             body: None,
         }
@@ -1925,7 +1982,34 @@ mod tests {
         // move), and 28 -> 29 (Record 161: `BrowserToRenderer`
         // gains `SetViewportScroll`, appended last so existing
         // postcard discriminants never move).
-        assert_eq!(PROTOCOL_VERSION, 30);
+        assert_eq!(PROTOCOL_VERSION, 32);
+    }
+
+    #[test]
+    fn record182_broadcast_message_round_trips() {
+        let up = RendererToBrowser::BroadcastMessage {
+            message_id: "123-4".to_string(),
+            channel: "room".to_string(),
+            data_json: "{\"t\":\"string\",\"v\":\"hi\"}".to_string(),
+            source_origin: "https://example.com".to_string(),
+        };
+        let bytes = encode_message(&up);
+        assert_eq!(
+            decode_message::<RendererToBrowser>(&bytes).unwrap(),
+            up
+        );
+        let down = BrowserToRenderer::BroadcastMessage {
+            message_id: "123-4".to_string(),
+            channel: "room".to_string(),
+            data_json: "{\"t\":\"string\",\"v\":\"hi\"}".to_string(),
+            source_origin: "https://example.com".to_string(),
+            source_tab_id: 7,
+        };
+        let bytes = encode_message(&down);
+        assert_eq!(
+            decode_message::<BrowserToRenderer>(&bytes).unwrap(),
+            down
+        );
     }
 
     #[test]
@@ -2334,6 +2418,8 @@ mod tests {
                 top_level_site: "https://example.com".to_string(),
                 upgrade_insecure_requests: false,
                 integrity: None,
+                nonce: None,
+                csp_trusted: false,
                 no_referrer: false,
             }),
             RendererToBrowser::CancelResource { request_id: 7 },

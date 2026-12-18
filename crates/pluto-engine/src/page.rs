@@ -283,6 +283,62 @@ pub struct PendingAsyncScript {
     /// carried so the late fetch is gated exactly like the
     /// detached fetch it dedups onto.
     pub integrity: Option<String>,
+    /// The element's `nonce` attribute (CSP strict-dynamic
+    /// record), carried for the same reason: without it the
+    /// late fetch of a nonce'd script is refused under
+    /// `'strict-dynamic'` even though the detached fetch it
+    /// dedups onto carried the nonce.
+    pub nonce: Option<String>,
+    /// Propagated `'strict-dynamic'` trust (CSP strict-dynamic
+    /// record). Parser-inserted async scripts are never
+    /// trusted; the field exists so the late fetch carries the
+    /// same metadata shape as every other script fetch.
+    pub trusted: bool,
+}
+
+/// The fetching element's CSP metadata, threaded through every
+/// script/stylesheet fetch in this module exactly like
+/// `integrity` was before the CSP strict-dynamic record:
+/// `integrity` (Stage 9 Rec 14 SRI + hash-allowed scripts),
+/// `nonce` (the element's `nonce` attribute — the only way a
+/// parser-inserted external script passes `'strict-dynamic'`),
+/// and `trusted` (propagated `'strict-dynamic'` trust for a
+/// dynamically inserted script). Lands on
+/// `ResourceRequest::{integrity, nonce, csp_trusted}` in
+/// [`subresource_request`]; the fetch gate in `pluto-net`
+/// decides. All-default is a plain subresource fetch.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FetchMeta {
+    pub integrity: Option<String>,
+    pub nonce: Option<String>,
+    pub trusted: bool,
+}
+
+impl FetchMeta {
+    /// Metadata from a scanner/parser discovery's element
+    /// attributes (never trusted: discoveries are
+    /// parser-inserted by construction).
+    pub(crate) fn from_discovery(
+        integrity: Option<String>,
+        nonce: Option<String>,
+    ) -> Self {
+        Self {
+            integrity,
+            nonce,
+            trusted: false,
+        }
+    }
+
+    /// The gate-side view (`pluto_net::csp::FetchElement`) for
+    /// the in-load `data:` script check, which runs the same
+    /// decision the net layer runs for network fetches.
+    pub(crate) fn element(&self) -> pluto_net::csp::FetchElement<'_> {
+        pluto_net::csp::FetchElement {
+            integrity: self.integrity.as_deref(),
+            nonce: self.nonce.as_deref(),
+            trusted: self.trusted,
+        }
+    }
 }
 
 /// A parsed page: the DOM plus its merged author stylesheet, the base
@@ -748,7 +804,7 @@ fn subresource_request(
     priority: Priority,
     base_url: &str,
     is_imageset: bool,
-    integrity: Option<String>,
+    meta: FetchMeta,
     tab_id: u64,
     epoch: u64,
 ) -> ResourceRequest {
@@ -774,8 +830,13 @@ fn subresource_request(
         upgrade_insecure_requests: false,
         // Stage 9 Rec 14 (SRI): the element's `integrity`
         // attribute, verified over the decoded bytes in
-        // `pluto-net` before `Done`.
-        integrity,
+        // `pluto-net` before `Done`. CSP strict-dynamic record:
+        // `nonce` + `csp_trusted` ride along so the fetch gate
+        // can pass a nonce'd / trusted script under
+        // `'strict-dynamic'`, where no URL source matches.
+        integrity: meta.integrity,
+        nonce: meta.nonce,
+        csp_trusted: meta.trusted,
         // Record 116: subresources always carry the document's
         // referrer — only navigations suppress it (`noreferrer`).
         no_referrer: false,
@@ -821,7 +882,7 @@ pub(crate) async fn download_script_bytes(
     fetch: &crate::broker::FetchSource,
     src: &str,
     priority: Priority,
-    integrity: Option<String>,
+    meta: FetchMeta,
     base_url: &str,
     tab_id: u64,
     epoch: u64,
@@ -833,7 +894,7 @@ pub(crate) async fn download_script_bytes(
         priority,
         base_url,
         false,
-        integrity,
+        meta,
         tab_id,
         epoch,
     );
@@ -861,14 +922,23 @@ async fn fetch_module_source_from(
     tab_id: u64,
     epoch: u64,
     cancel: CancellationToken,
+    trusted: bool,
 ) -> Option<(String, String)> {
+    // CSP strict-dynamic record: an import of a trusted entry
+    // module inherits trust (the entry vouched for its graph);
+    // an import has no element, so no nonce/integrity of its
+    // own. Without this every import of a nonce'd module entry
+    // was refused under 'strict-dynamic'.
     let request = subresource_request(
         url,
         Destination::Script,
         Priority::Medium,
         base_url,
         false,
-        None,
+        FetchMeta {
+            trusted,
+            ..FetchMeta::default()
+        },
         tab_id,
         epoch,
     );
@@ -923,6 +993,7 @@ async fn fetch_module_graph_into(
     tab_id: u64,
     epoch: u64,
     cancel: CancellationToken,
+    trusted: bool,
 ) {
     store.insert(entry_url, entry_source.to_string());
     // The entry itself counts as attempted, so a circular
@@ -980,6 +1051,7 @@ async fn fetch_module_graph_into(
                     tab_id,
                     epoch,
                     cancel.clone(),
+                    trusted,
                 )
             }))
             .await;
@@ -1026,7 +1098,11 @@ pub(crate) async fn fetch_late_async_script(
         fetch,
         &script.src,
         Priority::Medium,
-        script.integrity.clone(),
+        FetchMeta {
+            integrity: script.integrity.clone(),
+            nonce: script.nonce.clone(),
+            trusted: script.trusted,
+        },
         base_url,
         tab_id,
         epoch,
@@ -1049,6 +1125,14 @@ pub(crate) async fn fetch_late_async_script(
             tab_id,
             epoch,
             cancel,
+            // Imports inherit the entry's trust (CSP
+            // strict-dynamic record). A nonce'd entry is
+            // trusted by its nonce; the policy itself lives in
+            // the net layer here, so nonce presence is the
+            // signal available — the gate still decides per
+            // policy, and trust only counts under
+            // 'strict-dynamic'.
+            script.trusted || script.nonce.is_some(),
         )
         .await;
     }
@@ -1073,7 +1157,7 @@ pub fn font_resource_request(
         Priority::Low,
         base_url,
         false,
-        None,
+        FetchMeta::default(),
         tab_id,
         epoch,
     )
@@ -1852,12 +1936,16 @@ fn fire_preloads(
             // the wire so the mixed-content gate blocks (never
             // auto-upgrades) them on a secure page.
             found.from == "imageset",
-            // Stage 9 Rec 14 (SRI): the scanner reads the
-            // element's `integrity` attribute. The preload scan
-            // runs over the whole body before parsing starts, so
-            // this request is always first — the parser's later
-            // duplicate dedups to it, integrity included.
-            found.integrity.clone(),
+            // Stage 9 Rec 14 (SRI) + CSP strict-dynamic record:
+            // the scanner reads the element's `integrity` and
+            // `nonce` attributes. The preload scan runs over the
+            // whole body before parsing starts, so this request
+            // is always first — the parser's later duplicate
+            // dedups to it, metadata included. (A preload fetch
+            // without the nonce would be refused under
+            // 'strict-dynamic' and the deduped parser fetch
+            // would inherit the refusal.)
+            FetchMeta::from_discovery(found.integrity.clone(), found.nonce.clone()),
             tab_id,
             epoch,
         );
@@ -1979,7 +2067,7 @@ struct StreamingLoad<'h> {
     paused_scripts: Vec<NodeId>,
     /// Async / defer scripts discovered during the parse whose
     /// fetch had not landed when they were found (Fix 1, record
-    /// 147): `(resolved src, is_module, integrity)`. They are
+    /// 147): `(resolved src, is_module, element metadata)`. They are
     /// parked here instead of stalling the feed on their fetch,
     /// and settled at the end of the parse
     /// (`drain_pending_async_scripts`) — by then their detached
@@ -1988,7 +2076,7 @@ struct StreamingLoad<'h> {
     /// still in flight after the drain's concurrent grace window
     /// is NOT dropped — it moves to `late_async_scripts` and
     /// executes on arrival after commit.
-    pending_async_scripts: Vec<(String, bool, Option<String>)>,
+    pending_async_scripts: Vec<(String, bool, FetchMeta)>,
     /// Async scripts still in flight after the end-of-parse
     /// drain (Record 157), handed to the finished document as
     /// `Document::pending_async_scripts` for post-commit
@@ -2117,8 +2205,8 @@ impl<'h> StreamingLoad<'h> {
                 let mut resume = false;
                 for event in events {
                     match event {
-                        DomEvent::StylesheetDiscovered { href, .. } => {
-                            self.fetch_stylesheet(&href).await;
+                        DomEvent::StylesheetDiscovered { href, nonce, .. } => {
+                            self.fetch_stylesheet(&href, nonce).await;
                         }
                         DomEvent::ResourceDiscovered(found) => {
                             // Stage 11 Rec 1/10: images are
@@ -2226,14 +2314,19 @@ impl<'h> StreamingLoad<'h> {
                                         self.start_detached_script_fetch(
                                             &found.url,
                                             Priority::Medium,
-                                            // Stage 9 Rec 14 (SRI): the
+                                            // Stage 9 Rec 14 (SRI) + CSP
+                                            // strict-dynamic record: the
                                             // discovery carries the
-                                            // element's `integrity`
-                                            // attribute; the preload
+                                            // element's `integrity` and
+                                            // `nonce`; the preload
                                             // request for the same URL
-                                            // already carries it too, and
-                                            // the scheduler dedups the two.
-                                            found.integrity.clone(),
+                                            // already carries them too,
+                                            // and the scheduler dedups
+                                            // the two.
+                                            FetchMeta::from_discovery(
+                                                found.integrity.clone(),
+                                                found.nonce.clone(),
+                                            ),
                                         );
                                     }
                                     if !self
@@ -2244,7 +2337,10 @@ impl<'h> StreamingLoad<'h> {
                                         self.pending_async_scripts.push((
                                             found.url.clone(),
                                             found.is_module,
-                                            found.integrity.clone(),
+                                            FetchMeta::from_discovery(
+                                                found.integrity.clone(),
+                                                found.nonce.clone(),
+                                            ),
                                         ));
                                     }
                                 }
@@ -2264,11 +2360,30 @@ impl<'h> StreamingLoad<'h> {
                             }
                             let mut bytes = Vec::new();
                             if let Some(src) = &paused.src {
-                                // Stage 9 Rec 14 (SRI): `ScriptPaused`
-                                // carries no `integrity` — the preload
-                                // request for the same `src` already
-                                // carries it, and the scheduler dedups
-                                // this fetch to it. Round 1
+                                // Stage 9 Rec 14 (SRI) + CSP
+                                // strict-dynamic record: read the
+                                // element's `integrity` / `nonce`
+                                // from the live Dom (the parser is
+                                // paused at it, so the element is
+                                // complete). The preload request for
+                                // the same `src` already carries
+                                // them and the scheduler dedups this
+                                // fetch to it — but a script the
+                                // preload scan never saw (past its
+                                // 64 KiB window, or document.write'n)
+                                // needs its own nonce here or a
+                                // 'strict-dynamic' policy refuses it.
+                                let meta = {
+                                    let dom = self.parser.borrow().shared_dom();
+                                    let dom = dom.lock().unwrap();
+                                    FetchMeta::from_discovery(
+                                        dom.attr(paused.script, "integrity")
+                                            .map(str::to_string),
+                                        dom.attr(paused.script, "nonce")
+                                            .map(str::to_string),
+                                    )
+                                };
+                                // Round 1
                                 // (site-compat): `data:` scripts are
                                 // fetched here too — `fetch_script_grace`
                                 // decodes them inline instead of
@@ -2287,7 +2402,7 @@ impl<'h> StreamingLoad<'h> {
                                 // resumes, exactly as on a fetch
                                 // timeout today.
                                 if !self
-                                    .fetch_script_grace(src, Priority::High, None, paused.is_module)
+                                    .fetch_script_grace(src, Priority::High, meta, paused.is_module)
                                     .await
                                 {
                                     eprintln!(
@@ -2441,14 +2556,18 @@ impl<'h> StreamingLoad<'h> {
     /// The link's `media` attribute is NOT consulted here — it is
     /// read from the finished DOM at merge time and wraps the
     /// sheet's rules, so layout evaluates it per viewport.
-    async fn fetch_stylesheet(&mut self, href: &str) {
+    async fn fetch_stylesheet(&mut self, href: &str, nonce: Option<String>) {
         if href.trim_start().starts_with("data:") {
             return;
         }
         // Worklist (iterative, not recursive): imports resolve
         // against the sheet that imported them, depth-capped.
-        let mut stack = vec![(href.to_string(), 0usize)];
-        while let Some((url, depth)) = stack.pop() {
+        // CSP strict-dynamic record: the link element's `nonce`
+        // rides the root sheet's fetch (a nonce'd stylesheet
+        // passes a nonce-only `style-src`); `@import` targets
+        // have no element and carry no nonce.
+        let mut stack = vec![(href.to_string(), 0usize, nonce)];
+        while let Some((url, depth, nonce)) = stack.pop() {
             if depth > MAX_IMPORT_DEPTH {
                 eprintln!("[pluto] @import depth exceeded at {url}, skipping");
                 continue;
@@ -2457,7 +2576,12 @@ impl<'h> StreamingLoad<'h> {
                 continue;
             }
             match self
-                .fetch_text(&url, Destination::Stylesheet, Priority::High)
+                .fetch_text(
+                    &url,
+                    Destination::Stylesheet,
+                    Priority::High,
+                    FetchMeta::from_discovery(None, nonce),
+                )
                 .await
             {
                 FetchTextOutcome::Got(text) => {
@@ -2469,7 +2593,7 @@ impl<'h> StreamingLoad<'h> {
                         if import.url.trim_start().starts_with("data:") {
                             continue;
                         }
-                        stack.push((resolve_url(&url, &import.url), depth + 1));
+                        stack.push((resolve_url(&url, &import.url), depth + 1, None));
                     }
                     self.sheet_cache.insert(url, text);
                 }
@@ -2512,6 +2636,7 @@ impl<'h> StreamingLoad<'h> {
         url: &str,
         destination: Destination,
         priority: Priority,
+        meta: FetchMeta,
     ) -> FetchTextOutcome {
         let request = subresource_request(
             url,
@@ -2519,7 +2644,7 @@ impl<'h> StreamingLoad<'h> {
             priority,
             &self.base_url,
             false,
-            None,
+            meta,
             self.tab_id,
             self.epoch,
         );
@@ -2567,28 +2692,43 @@ impl<'h> StreamingLoad<'h> {
     /// to skip the walk entirely when the preload fetch landed
     /// first — the module test caught it: a cached entry still
     /// gets its graph walked here.)
+    /// Whether a module entry with this metadata is
+    /// `'strict-dynamic'`-trusted, so its imports inherit trust
+    /// (CSP strict-dynamic record): trusted by inheritance, or
+    /// its own nonce/integrity matches the document policy.
+    fn entry_trusted(&self, meta: &FetchMeta) -> bool {
+        meta.trusted
+            || pluto_net::csp::script_element_trusted(
+                &self.csp,
+                meta.nonce.as_deref(),
+                meta.integrity.as_deref(),
+                None,
+            )
+    }
+
     async fn fetch_script_grace(
         &mut self,
         src: &str,
         priority: Priority,
-        integrity: Option<String>,
+        meta: FetchMeta,
         is_module: bool,
     ) -> bool {
+        let trusted = self.entry_trusted(&meta);
         if self.script_bytes.contains_key(src) {
             if is_module {
-                self.walk_module_graph(src, src).await;
+                self.walk_module_graph(src, src, trusted).await;
             }
             return true;
         }
         match tokio::time::timeout(
             SCRIPT_FETCH_GRACE,
-            self.fetch_script_download(src, priority, integrity),
+            self.fetch_script_download(src, priority, meta),
         )
         .await
         {
             Ok(Some(final_url)) => {
                 if is_module {
-                    self.walk_module_graph(&final_url, src).await;
+                    self.walk_module_graph(&final_url, src, trusted).await;
                 }
                 true
             }
@@ -2612,7 +2752,7 @@ impl<'h> StreamingLoad<'h> {
         &self,
         src: &str,
         priority: Priority,
-        integrity: Option<String>,
+        meta: FetchMeta,
     ) {
         if src.trim_start().starts_with("data:") {
             return;
@@ -2625,7 +2765,7 @@ impl<'h> StreamingLoad<'h> {
             priority,
             &self.base_url,
             false,
-            integrity,
+            meta,
             self.tab_id,
             self.epoch,
         );
@@ -2705,18 +2845,25 @@ impl<'h> StreamingLoad<'h> {
         // `data:` scripts settle inline under the CSP gate
         // (instant — they are never late); everything else
         // downloads concurrently below.
-        let mut wanted: Vec<(String, bool, Option<String>)> = Vec::new();
-        for (src, is_module, integrity) in parked {
+        // Element metadata by src, kept for the module-graph
+        // trust decision and the late-async handoff below (CSP
+        // strict-dynamic record).
+        let parked_meta: HashMap<String, FetchMeta> = parked
+            .iter()
+            .map(|(src, _, meta)| (src.clone(), meta.clone()))
+            .collect();
+        let mut wanted: Vec<(String, bool, FetchMeta)> = Vec::new();
+        for (src, is_module, meta) in parked {
             if self.script_bytes.contains_key(&src) {
                 continue;
             }
             if src.trim_start().starts_with("data:") {
-                self.fetch_script_download(&src, Priority::Medium, integrity)
+                self.fetch_script_download(&src, Priority::Medium, meta)
                     .await;
                 continue;
             }
             if defer_srcs.contains(&src) || async_srcs.contains(&src) {
-                wanted.push((src, is_module, integrity));
+                wanted.push((src, is_module, meta));
             }
             // A parked src in neither queue is a parser-blocking
             // discovery: settled at its pause, not re-fetched.
@@ -2731,7 +2878,7 @@ impl<'h> StreamingLoad<'h> {
         // a failure records: that miss poisoned every later
         // attempt (the old "skipping" drop).
         enum Settled {
-            Landed(String, bool, String, Vec<u8>, Duration),
+            Landed(String, bool, String, Vec<u8>, Duration, FetchMeta),
             Failed(String, bool, String),
             StillInFlight(String, bool),
         }
@@ -2740,7 +2887,7 @@ impl<'h> StreamingLoad<'h> {
         let cancel = self.cancel.clone();
         let (tab_id, epoch) = (self.tab_id, self.epoch);
         let settled: Vec<Settled> = futures_util::future::join_all(
-            wanted.into_iter().map(|(src, is_module, integrity)| {
+            wanted.into_iter().map(|(src, is_module, meta)| {
                 let fetch = fetch.clone();
                 let base_url = base_url.clone();
                 let cancel = cancel.clone();
@@ -2755,7 +2902,7 @@ impl<'h> StreamingLoad<'h> {
                         } else {
                             Priority::Medium
                         },
-                        integrity,
+                        meta.clone(),
                         &base_url,
                         tab_id,
                         epoch,
@@ -2773,6 +2920,7 @@ impl<'h> StreamingLoad<'h> {
                             final_url,
                             bytes,
                             started.elapsed(),
+                            meta,
                         ),
                         Ok(Err(e)) => Settled::Failed(src, is_module, e.reason()),
                         Err(_) => Settled::StillInFlight(src, is_module),
@@ -2781,13 +2929,13 @@ impl<'h> StreamingLoad<'h> {
             }),
         )
         .await;
-        let mut landed: Vec<(String, bool, String, Duration)> = Vec::new();
+        let mut landed: Vec<(String, bool, String, Duration, FetchMeta)> = Vec::new();
         let mut still_in_flight: HashSet<String> = HashSet::new();
         for outcome in settled {
             match outcome {
-                Settled::Landed(src, is_module, final_url, bytes, elapsed) => {
+                Settled::Landed(src, is_module, final_url, bytes, elapsed, meta) => {
                     self.script_bytes.insert(src.clone(), bytes);
-                    landed.push((src, is_module, final_url, elapsed));
+                    landed.push((src, is_module, final_url, elapsed, meta));
                 }
                 Settled::Failed(src, _is_module, reason) => {
                     // Genuine failure: logged with the reason,
@@ -2808,9 +2956,10 @@ impl<'h> StreamingLoad<'h> {
         // Module entries that landed get their import graph
         // walked before execution (record 147), including
         // cached entries parked for exactly this.
-        for (src, is_module, final_url, _) in &landed {
+        for (src, is_module, final_url, _, meta) in &landed {
             if *is_module {
-                self.walk_module_graph(final_url, src).await;
+                let trusted = self.entry_trusted(meta);
+                self.walk_module_graph(final_url, src, trusted).await;
             }
         }
         // Cached module entries were parked for exactly this
@@ -2830,12 +2979,15 @@ impl<'h> StreamingLoad<'h> {
                     self.script_bytes
                         .get(src)
                         .is_some_and(|bytes| !bytes.is_empty())
-                        && !landed.iter().any(|(s, _, _, _)| s == src)
+                        && !landed.iter().any(|(s, _, _, _, _)| s == src)
                 })
                 .collect()
         };
         for src in cached_modules {
-            self.walk_module_graph(&src.clone(), &src).await;
+            let trusted = parked_meta
+                .get(&src)
+                .is_some_and(|meta| self.entry_trusted(meta));
+            self.walk_module_graph(&src.clone(), &src, trusted).await;
         }
         // Async scripts whose bytes are here (landed in the
         // window, cached from the parse, or `data:`) execute
@@ -2847,8 +2999,8 @@ impl<'h> StreamingLoad<'h> {
         if self.hooks.is_some() {
             let mut ready_srcs: Vec<(Duration, String)> = landed
                 .iter()
-                .filter(|(src, _, _, _)| async_srcs.contains(src))
-                .map(|(src, _, _, elapsed)| (*elapsed, src.clone()))
+                .filter(|(src, _, _, _, _)| async_srcs.contains(src))
+                .map(|(src, _, _, elapsed, _)| (*elapsed, src.clone()))
                 .collect();
             for queued in &async_pending {
                 if let Some(src) = &queued.src
@@ -2922,12 +3074,18 @@ impl<'h> StreamingLoad<'h> {
                 // without JS attached): held, not late.
                 continue;
             }
+            let meta = parked_meta.get(src).cloned().unwrap_or_default();
             self.late_async_scripts.push(PendingAsyncScript {
                 node: queued.script,
                 src: src.clone(),
                 is_module: queued.is_module,
-                // Filled from the element in `finish_document`.
-                integrity: None,
+                // `integrity` / `nonce` are re-read from the
+                // element in `finish_document` (the parked
+                // metadata is the same element's, kept here as
+                // the fallback shape).
+                integrity: meta.integrity,
+                nonce: meta.nonce,
+                trusted: meta.trusted,
             });
         }
     }
@@ -2949,7 +3107,7 @@ impl<'h> StreamingLoad<'h> {
         &mut self,
         src: &str,
         priority: Priority,
-        integrity: Option<String>,
+        meta: FetchMeta,
     ) -> Option<String> {
         if self.script_bytes.contains_key(src) {
             // Already downloaded (e.g. the preload fetch landed
@@ -2983,7 +3141,7 @@ impl<'h> StreamingLoad<'h> {
                 src,
                 &origin,
                 &self.base_url,
-                integrity.as_deref(),
+                meta.element(),
             ) {
                 if let Some(hooks) = self.hooks.as_mut() {
                     hooks.record_csp_violation(violation);
@@ -3020,7 +3178,7 @@ impl<'h> StreamingLoad<'h> {
             &self.fetch,
             src,
             priority,
-            integrity,
+            meta,
             &self.base_url,
             self.tab_id,
             self.epoch,
@@ -3054,7 +3212,7 @@ impl<'h> StreamingLoad<'h> {
     /// were stored under (usually the same). No-op for an empty /
     /// missing entry — a module entry that errored never has its
     /// import graph walked, as before.
-    async fn walk_module_graph(&mut self, entry_url: &str, src: &str) {
+    async fn walk_module_graph(&mut self, entry_url: &str, src: &str, trusted: bool) {
         let Some(bytes) = self.script_bytes.get(src) else {
             return;
         };
@@ -3062,7 +3220,7 @@ impl<'h> StreamingLoad<'h> {
             return;
         }
         let source = String::from_utf8_lossy(bytes).into_owned();
-        self.fetch_module_graph(entry_url, &source).await;
+        self.fetch_module_graph(entry_url, &source, trusted).await;
     }
 
     /// Pre-fetch a module's import graph into the shared module
@@ -3114,7 +3272,12 @@ impl<'h> StreamingLoad<'h> {
         }
     }
 
-    async fn fetch_module_graph(&mut self, entry_url: &str, entry_source: &str) {
+    async fn fetch_module_graph(
+        &mut self,
+        entry_url: &str,
+        entry_source: &str,
+        trusted: bool,
+    ) {
         let Some(store) = self.sinks.module_sources.clone() else {
             return;
         };
@@ -3133,6 +3296,7 @@ impl<'h> StreamingLoad<'h> {
             self.tab_id,
             self.epoch,
             self.cancel.clone(),
+            trusted,
         )
         .await;
     }
@@ -3155,7 +3319,7 @@ impl<'h> StreamingLoad<'h> {
         if !self.sinks.scripting {
             return;
         }
-        let mut sources: Vec<String> = Vec::new();
+        let mut sources: Vec<(String, bool)> = Vec::new();
         {
             let parser = self.parser.borrow();
             let dom = parser.shared_dom();
@@ -3179,13 +3343,23 @@ impl<'h> StreamingLoad<'h> {
                         == pluto_html::scripts::ScriptTypeKind::Module
                 });
                 if is_module {
-                    sources.push(script_text(&dom, node));
+                    let source = script_text(&dom, node);
+                    // CSP strict-dynamic record: a nonce/hash-
+                    // trusted inline module's imports inherit
+                    // trust, like an external entry's.
+                    let trusted = pluto_net::csp::script_element_trusted(
+                        &self.csp,
+                        element.attr("nonce"),
+                        None,
+                        Some(source.as_bytes()),
+                    );
+                    sources.push((source, trusted));
                 }
             }
         }
         let base_url = self.base_url.clone();
-        for source in sources {
-            self.fetch_module_graph(&base_url, &source).await;
+        for (source, trusted) in sources {
+            self.fetch_module_graph(&base_url, &source, trusted).await;
         }
     }
 
@@ -3283,13 +3457,18 @@ impl<'h> StreamingLoad<'h> {
         // Record 157: async scripts still in flight at end of
         // parse ride the document to the tab thread, which
         // fetches and executes each on arrival after commit.
-        // The element's `integrity` is read here so the late
-        // fetch carries the same SRI gate as the detached one.
+        // The element's `integrity` (and, CSP strict-dynamic
+        // record, its `nonce`) is read here so the late fetch
+        // carries the same gates as the detached one.
         let mut pending_async_scripts = self.late_async_scripts;
         for script in &mut pending_async_scripts {
             script.integrity = dom
                 .get(script.node)
                 .and_then(|element| element.attr("integrity"))
+                .map(str::to_string);
+            script.nonce = dom
+                .get(script.node)
+                .and_then(|element| element.attr("nonce"))
                 .map(str::to_string);
         }
         Document {
@@ -3363,7 +3542,13 @@ pub(crate) async fn fetch_sheet_with_imports(
             Priority::High,
             base_url,
             false,
-            None,
+            // Late retry carries no element nonce (pending
+            // sheets are URLs only) — a nonce-only style-src
+            // sheet that timed out at load can still be refused
+            // here; the preload fetch that carried the nonce
+            // usually landed it in cache first. Known gap, CSP
+            // strict-dynamic record.
+            FetchMeta::default(),
             tab_id,
             epoch,
         );

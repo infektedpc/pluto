@@ -260,6 +260,8 @@ mod tests {
             top_level_site: origin.to_string(),
             upgrade_insecure_requests: false,
             integrity: None,
+            nonce: None,
+            csp_trusted: false,
             no_referrer: false,
             body: None,
         }

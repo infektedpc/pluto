@@ -904,18 +904,29 @@ pub(crate) fn csp_pre_request_check(
     // document URL, so the origin stands in for it.
     let document_url = request.top_level_site.as_str();
     let mut allowed = true;
-    // Record 124: the request's `integrity` attribute rides the
-    // decision — a hash source in the effective directive that
-    // matches it allows the fetch, enforce and report-only alike.
-    let integrity = request.integrity.as_deref();
+    // Record 124 + CSP strict-dynamic record: the element's
+    // metadata rides the decision — a hash source matching
+    // `integrity`, a nonce source matching `nonce`, or
+    // propagated `'strict-dynamic'` trust (`csp_trusted`, set
+    // when a trusted script dynamically inserted this one)
+    // allows the fetch, enforce and report-only alike. Under
+    // `'strict-dynamic'` these are the only ways in: host
+    // sources are ignored, so a nonce'd first-party script
+    // (YouTube/Bing) was refused outright before the nonce
+    // threaded through.
+    let element = crate::csp::FetchElement {
+        integrity: request.integrity.as_deref(),
+        nonce: request.nonce.as_deref(),
+        trusted: request.csp_trusted,
+    };
     if let Some(violation) =
-        policies.check_violation(directive, url, &origin, document_url, integrity)
+        policies.check_violation(directive, url, &origin, document_url, element)
     {
         scheduler.record_csp_violation(request.tab_id, violation);
         allowed = false;
     }
     for violation in
-        policies.report_only_violations(directive, url, &origin, document_url, integrity)
+        policies.report_only_violations(directive, url, &origin, document_url, element)
     {
         scheduler.record_csp_violation(request.tab_id, violation);
     }
@@ -949,16 +960,24 @@ pub(crate) fn csp_post_request_check(
     }
     let origin = Origin::from_url(&request.origin);
     let document_url = request.top_level_site.as_str();
-    let integrity = request.integrity.as_deref();
+    // Same element metadata as the pre-request check (record
+    // 124 + CSP strict-dynamic record): a nonce/trusted script
+    // redirected to its final URL must not be refused at
+    // delivery for lacking a URL match strict-dynamic ignores.
+    let element = crate::csp::FetchElement {
+        integrity: request.integrity.as_deref(),
+        nonce: request.nonce.as_deref(),
+        trusted: request.csp_trusted,
+    };
     let mut allowed = true;
     if let Some(violation) =
-        policies.check_violation(directive, final_url, &origin, document_url, integrity)
+        policies.check_violation(directive, final_url, &origin, document_url, element)
     {
         scheduler.record_csp_violation(request.tab_id, violation);
         allowed = false;
     }
     for violation in
-        policies.report_only_violations(directive, final_url, &origin, document_url, integrity)
+        policies.report_only_violations(directive, final_url, &origin, document_url, element)
     {
         scheduler.record_csp_violation(request.tab_id, violation);
     }
@@ -2659,7 +2678,11 @@ mod tests {
             "https://www.gstatic.com/",
         ] {
             let uri = other.parse::<Uri>().unwrap();
-            assert_eq!(user_agent_for(&uri), "Pluto/0.10.46", "{other}");
+            assert_eq!(
+                user_agent_for(&uri),
+                concat!("Pluto/", env!("CARGO_PKG_VERSION")),
+                "{other}"
+            );
         }
     }
 
@@ -2680,7 +2703,11 @@ mod tests {
             "not a url",
             "",
         ] {
-            assert_eq!(user_agent_for_url(other), "Pluto/0.10.46", "{other}");
+            assert_eq!(
+                user_agent_for_url(other),
+                concat!("Pluto/", env!("CARGO_PKG_VERSION")),
+                "{other}"
+            );
         }
     }
 
@@ -3183,6 +3210,8 @@ mod tests {
             top_level_site: site.to_string(),
             upgrade_insecure_requests: false,
             integrity: None,
+            nonce: None,
+            csp_trusted: false,
             no_referrer: false,
             body: None,
         }
@@ -3215,6 +3244,8 @@ mod tests {
             top_level_site: origin,
             upgrade_insecure_requests: false,
             integrity: None,
+            nonce: None,
+            csp_trusted: false,
             no_referrer: false,
             body: None,
         }
@@ -3249,6 +3280,8 @@ mod tests {
             top_level_site: origin.to_string(),
             upgrade_insecure_requests: false,
             integrity: None,
+            nonce: None,
+            csp_trusted: false,
             no_referrer: false,
             body: None,
         }

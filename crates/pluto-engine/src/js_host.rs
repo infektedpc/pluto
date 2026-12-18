@@ -35,7 +35,7 @@ use pluto_js::bindings::fetch::FetchStreamEvent;
 use pluto_js::bindings::websocket::{WebSocketBackend, WsConnectRequest, WsEvent};
 use pluto_js::host::{
     AnimateSpec, AnimationInfo, CanvasCall, CanvasGradientKindSpec, CanvasImageData, CanvasOutcome,
-    CanvasPaintSpec, QueryCache, WaapiOp, WebGlArg, WebGlRet, WindowOpenRequest,
+    CanvasPaintSpec, QueryCache, ShadowInit, WaapiOp, WebGlArg, WebGlRet, WindowOpenRequest,
     build_html_document,
 };
 use pluto_js::{
@@ -53,6 +53,36 @@ use tokio_util::sync::CancellationToken;
 
 use crate::page::{Document, ScriptHooks, script_text};
 use crate::renderer::LayoutJob;
+/// `ShadowInit` (host seam) -> `pluto_html` options.
+fn shadow_options_of(init: &ShadowInit) -> pluto_html::ShadowRootOptions {
+    pluto_html::ShadowRootOptions {
+        mode: if init.mode == "closed" {
+            pluto_html::ShadowMode::Closed
+        } else {
+            pluto_html::ShadowMode::Open
+        },
+        delegates_focus: init.delegates_focus,
+        clonable: init.clonable,
+        serializable: init.serializable,
+        slot_assignment: if init.slot_assignment == "manual" {
+            pluto_html::SlotAssignmentMode::Manual
+        } else {
+            pluto_html::SlotAssignmentMode::Named
+        },
+    }
+}
+
+/// `pluto_html` options -> `ShadowInit` (host seam).
+fn shadow_init_of(options: pluto_html::ShadowRootOptions) -> ShadowInit {
+    ShadowInit {
+        mode: options.mode.as_str().to_string(),
+        delegates_focus: options.delegates_focus,
+        clonable: options.clonable,
+        serializable: options.serializable,
+        slot_assignment: options.slot_assignment.as_str().to_string(),
+    }
+}
+
 
 // TODO(M5): workers (dedicated/shared/service) — each needs its own
 // agent/loop/realm; the per-tab `TabJs` here is the window agent only.
@@ -93,6 +123,23 @@ pub struct TrackRequest {
     pub track_idx: usize,
     pub url: String,
     pub base_url: String,
+}
+
+/// One dynamically inserted `<script>` awaiting fetch/execution
+/// (CSP strict-dynamic record): the element, and whether the
+/// script that inserted it was `'strict-dynamic'`-trusted
+/// (nonce/hash-matched, or itself trusted) at insertion time —
+/// trust propagates to the child. The tab thread drains these
+/// (`take_pending_dynamic_scripts`) and routes them through the
+/// same script fetch/execute path as late async scripts.
+/// Before this record dynamically inserted scripts were inert:
+/// never fetched, never executed, so a nonce'd boot script's
+/// dynamically inserted chunks could not run even once the
+/// nonce reached the fetch gate.
+#[derive(Debug, Clone)]
+pub struct DynamicScriptRequest {
+    pub node: DomKey,
+    pub trusted: bool,
 }
 
 /// The production [`DomHost`]: a [`Dom`] shared with the parser
@@ -391,6 +438,30 @@ pub struct BrowserDomHost {
     /// 102): `documentElement.scrollTop` after a `window.scrollTo`
     /// in the same turn reads the queued value.
     viewport_scroll_overlay: Option<(f32, f32)>,
+    /// Dynamically inserted scripts awaiting the tab thread's
+    /// drain (CSP strict-dynamic record), in insertion order.
+    pending_dynamic_scripts: Vec<DynamicScriptRequest>,
+    /// `<script>` elements JS created (`createElement`): only
+    /// these prepare on insertion. Parser-inserted scripts are
+    /// the parser queues' business, and fragment/clone scripts
+    /// are inert — neither may enter the dynamic queue when JS
+    /// moves them around the tree.
+    js_created_scripts: std::collections::HashSet<DomKey>,
+    /// Scripts that already started (the HTML "already started"
+    /// flag): executed, queued, or inert-by-construction. A
+    /// started script never prepares again on re-insertion.
+    started_scripts: std::collections::HashSet<DomKey>,
+    /// Scripts known `'strict-dynamic'`-trusted: nonce/hash-
+    /// matched at execution, or dynamically inserted by a
+    /// trusted script. While one executes, scripts it inserts
+    /// inherit trust.
+    trusted_scripts: std::collections::HashSet<DomKey>,
+    /// Stack of scripts currently executing (the executor pushes
+    /// around each eval): the top is the inserter whose trust
+    /// a dynamically inserted script inherits. Empty between
+    /// script turns — async-callback insertions are attributed
+    /// as documented in `queue_dynamic_scripts_in_subtree`.
+    executing_scripts: Vec<DomKey>,
 }
 
 /// Pending JS history requests (Stage 16 Phase 3, Rec 8):
@@ -480,6 +551,11 @@ impl BrowserDomHost {
             pending_viewport_scroll: None,
             scroll_overlay: std::collections::HashMap::new(),
             viewport_scroll_overlay: None,
+            pending_dynamic_scripts: Vec::new(),
+            js_created_scripts: std::collections::HashSet::new(),
+            started_scripts: std::collections::HashSet::new(),
+            trusted_scripts: std::collections::HashSet::new(),
+            executing_scripts: Vec::new(),
         }
     }
 
@@ -513,6 +589,14 @@ impl BrowserDomHost {
         // or an old key could validate against a new node.
         self.query_cache.lock().unwrap().clear();
         self.geometry_flush_revision = None;
+        // Same for the script-trust bookkeeping (CSP
+        // strict-dynamic record): keys from the old arena must
+        // never validate against new nodes.
+        self.pending_dynamic_scripts.clear();
+        self.js_created_scripts.clear();
+        self.started_scripts.clear();
+        self.trusted_scripts.clear();
+        self.executing_scripts.clear();
     }
 
     /// Update the viewport the forced-flush rebuilds use.
@@ -535,6 +619,16 @@ impl BrowserDomHost {
         self.base_url = document.base_url().to_string();
         self.last_flush_revision = None;
         self.flush_sheet_sent = false;
+        // CSP strict-dynamic record: every script in the
+        // finished parse is parser-inserted and already
+        // started (executed, queued, or settled) — JS moving
+        // one must not re-prepare it as a dynamic script.
+        let dom = document.dom();
+        for id in dom.all_node_ids() {
+            if dom.tag(id) == Some("script") {
+                self.started_scripts.insert(id);
+            }
+        }
     }
 
     /// A new navigation starts (record 175): point the base
@@ -548,6 +642,14 @@ impl BrowserDomHost {
         self.document_template = None;
         self.last_flush_revision = None;
         self.flush_sheet_sent = false;
+        // CSP strict-dynamic record: trust/started state is
+        // per-document; the new document's arena also reuses
+        // slot indices, so nothing may carry over.
+        self.pending_dynamic_scripts.clear();
+        self.js_created_scripts.clear();
+        self.started_scripts.clear();
+        self.trusted_scripts.clear();
+        self.executing_scripts.clear();
     }
 
     /// Point the base URL at a navigation's requested URL (the
@@ -976,6 +1078,128 @@ impl BrowserDomHost {
         std::mem::take(&mut self.pending_images)
     }
 
+    /// Take the pending dynamically inserted scripts, if any
+    /// (CSP strict-dynamic record), in insertion order.
+    pub fn take_pending_dynamic_scripts(&mut self) -> Vec<DynamicScriptRequest> {
+        std::mem::take(&mut self.pending_dynamic_scripts)
+    }
+
+    /// Whether `node` is a known `'strict-dynamic'`-trusted
+    /// script (CSP strict-dynamic record).
+    pub fn script_is_trusted(&self, node: DomKey) -> bool {
+        self.trusted_scripts.contains(&node)
+    }
+
+    /// The executor is about to run script `node` (CSP
+    /// strict-dynamic record): mark it started, record its
+    /// trust (`trusted` = nonce/hash-matched or inherited, as
+    /// decided by the executor), and push it as the current
+    /// inserter whose trust dynamically inserted scripts
+    /// inherit. Pair with [`Self::script_finished_executing`].
+    pub fn note_script_executing(&mut self, node: DomKey, trusted: bool) {
+        self.started_scripts.insert(node);
+        if trusted {
+            self.trusted_scripts.insert(node);
+        }
+        self.executing_scripts.push(node);
+    }
+
+    /// Script `node` finished executing (CSP strict-dynamic
+    /// record): pop it from the inserter stack.
+    pub fn script_finished_executing(&mut self, node: DomKey) {
+        if let Some(pos) = self.executing_scripts.iter().rposition(|n| *n == node) {
+            self.executing_scripts.remove(pos);
+        }
+    }
+
+    /// Prepare any JS-created `<script>` in `root`'s subtree
+    /// that this insertion just connected to the document (CSP
+    /// strict-dynamic record; HTML "prepare the script
+    /// element", the dynamic-insertion half). Called after
+    /// `append_child` / `insert_before` / `replace_child`, and
+    /// after a `src` / text set on a script element. A script
+    /// prepares only when it is JS-created, not already
+    /// started, connected (ancestor chain reaches the
+    /// document), a classic/module type, and has a `src` or
+    /// inline text — an empty script stays unstarted so a
+    /// later `src` set still prepares it. Trust is inherited
+    /// from the currently executing script, if it is trusted.
+    fn queue_dynamic_scripts_in_subtree(&mut self, root: DomKey) {
+        if self.js_created_scripts.is_empty() {
+            return;
+        }
+        let mut stack = vec![root];
+        let mut found: Vec<DomKey> = Vec::new();
+        {
+            let dom = self.dom.lock().unwrap();
+            while let Some(node) = stack.pop() {
+                if dom.tag(node) == Some("script")
+                    && self.js_created_scripts.contains(&node)
+                    && !self.started_scripts.contains(&node)
+                {
+                    // Connected? Walk to the root of the tree.
+                    let mut cur = node;
+                    let connected = loop {
+                        match dom.get(cur).and_then(|n| n.parent) {
+                            Some(parent) => cur = parent,
+                            None => {
+                                break matches!(
+                                    dom.get(cur).map(|n| &n.kind),
+                                    Some(NodeKind::Document)
+                                );
+                            }
+                        }
+                    };
+                    let kind = pluto_html::scripts::classify_script_type(
+                        dom.attr(node, "type"),
+                    );
+                    let has_src = dom
+                        .attr(node, "src")
+                        .is_some_and(|src| !src.trim().is_empty());
+                    let has_text = !script_text(&dom, node).trim().is_empty();
+                    if connected
+                        && matches!(
+                            kind,
+                            pluto_html::scripts::ScriptTypeKind::Classic
+                                | pluto_html::scripts::ScriptTypeKind::Module
+                        )
+                        && (has_src || has_text)
+                    {
+                        found.push(node);
+                    }
+                }
+                stack.extend(dom.children(node).iter().rev());
+            }
+        }
+        // Document order (the stack walk above is pre-order, so
+        // `found` is already insertion order).
+        // Trust attribution: synchronous insertion is exact —
+        // the executing script is the inserter, trusted only if
+        // it is in the trusted set (a child of an untrusted
+        // script is blocked). Insertion from an async callback
+        // (timer / promise / event) has no executing script to
+        // attribute: under a 'strict-dynamic' policy only
+        // trusted code can have run at all, so once a trusted
+        // script has run in this document, async insertions
+        // are attributed to it. Before any trusted script runs,
+        // async insertions are untrusted. (The spec model is
+        // the limiting case: parser-inserted=false is trusted,
+        // full stop, because untrusted code cannot run under
+        // strict-dynamic to insert anything.)
+        let trusted = match self.executing_scripts.last() {
+            Some(node) => self.trusted_scripts.contains(node),
+            None => !self.trusted_scripts.is_empty(),
+        };
+        for node in found {
+            self.started_scripts.insert(node);
+            if trusted {
+                self.trusted_scripts.insert(node);
+            }
+            self.pending_dynamic_scripts
+                .push(DynamicScriptRequest { node, trusted });
+        }
+    }
+
     /// Take the pending JS media candidate requests, if any
     /// (Stage 16, M8 Phase 2, Rec 4).
     pub fn take_pending_media(&mut self) -> Vec<MediaRequest> {
@@ -1365,6 +1589,20 @@ impl BrowserDomHost {
             let contents = contents.unwrap_or_else(|| dom.create_document_fragment());
             dom.set_template_content(new_key, contents);
         }
+        // Clonable shadow roots clone with the host (deep or
+        // shallow — the shadow tree is part of the node);
+        // non-clonable roots do not, per spec.
+        if let Some(root) = dom.shadow_root(key)
+            && let Some(options) = dom.shadow_options(root)
+            && options.clonable
+            && let Ok(new_root) = dom.attach_shadow_with_options(new_key, options)
+        {
+            for kid in dom.children(root).to_vec() {
+                if let Some(cloned) = self.clone_within(dom, kid, true) {
+                    dom.append_child(new_root, cloned);
+                }
+            }
+        }
         Some(new_key)
     }
 
@@ -1735,6 +1973,19 @@ impl BrowserDomHost {
         {
             dom.set_template_content(new_key, cloned);
         }
+        // Declarative shadow roots parsed in the fragment move
+        // with their host (this is adoption of the parsed tree,
+        // not cloneNode — `clonable` does not gate it).
+        if let Some(root) = frag.shadow_root(id)
+            && let Some(options) = frag.shadow_options(root)
+            && let Ok(new_root) = dom.attach_shadow_with_options(new_key, options)
+        {
+            for kid in frag.children(root).to_vec() {
+                if let Some(cloned) = self.clone_from(dom, frag, kid) {
+                    dom.append_child(new_root, cloned);
+                }
+            }
+        }
         Some(new_key)
     }
 
@@ -1765,16 +2016,17 @@ impl BrowserDomHost {
         }
         let (frag, ctx) = parse_fragment(html, context_tag, None);
         let kids: Vec<NodeId> = frag.children(ctx).to_vec();
+        // Observer record: clone first (detached — no records),
+        // then land the whole run as one insertion / replace-all
+        // record instead of one record per node.
+        let cloned: Vec<NodeId> = kids
+            .iter()
+            .filter_map(|&kid| self.clone_from(dom, &frag, kid))
+            .collect();
         if replace {
-            let old: Vec<NodeId> = dom.children(key).to_vec();
-            for child in old {
-                dom.remove_from_parent(child);
-            }
-        }
-        for kid in kids {
-            if let Some(cloned) = self.clone_from(dom, &frag, kid) {
-                dom.append_child(key, cloned);
-            }
+            dom.replace_all_children(key, &cloned);
+        } else {
+            dom.insert_nodes(key, None, &cloned);
         }
         dom.mark_dirty(key);
         true
@@ -1798,14 +2050,11 @@ impl BrowserDomHost {
         let context_tag = dom.tag(context_key).unwrap_or("div").to_string();
         let (frag, ctx) = parse_fragment(html, &context_tag, None);
         let kids: Vec<NodeId> = frag.children(ctx).to_vec();
-        for kid in kids {
-            if let Some(cloned) = self.clone_from(dom, &frag, kid) {
-                match before {
-                    Some(sib) => dom.insert_before(parent, sib, cloned),
-                    None => dom.append_child(parent, cloned),
-                }
-            }
-        }
+        let cloned: Vec<NodeId> = kids
+            .iter()
+            .filter_map(|&kid| self.clone_from(dom, &frag, kid))
+            .collect();
+        dom.insert_nodes(parent, before, &cloned);
         dom.mark_dirty(parent);
         true
     }
@@ -1917,20 +2166,47 @@ impl DomHost for BrowserDomHost {
         self.dom.lock().unwrap().template_content(key)
     }
 
-    fn attach_shadow(&mut self, key: DomKey, mode: &str) -> Result<DomKey, DomHostError> {
-        let mode = if mode == "closed" {
-            pluto_html::ShadowMode::Closed
-        } else {
-            pluto_html::ShadowMode::Open
-        };
+    fn attach_shadow(
+        &mut self,
+        key: DomKey,
+        init: &ShadowInit,
+    ) -> Result<DomKey, DomHostError> {
         let root = self
             .dom
             .lock()
             .unwrap()
-            .attach_shadow(key, mode)
+            .attach_shadow_with_options(key, shadow_options_of(init))
             .map_err(|_| DomHostError::NotSupported)?;
         self.render_requested.set(true);
         Ok(root)
+    }
+    fn shadow_options(&self, key: DomKey) -> Option<ShadowInit> {
+        self.dom
+            .lock()
+            .unwrap()
+            .shadow_options(key)
+            .map(|o| shadow_init_of(o))
+    }
+    fn assign_slot(
+        &mut self,
+        key: DomKey,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        let result = self
+            .dom
+            .lock()
+            .unwrap()
+            .assign_slot(key, nodes)
+            .map_err(|e| match e {
+                pluto_html::AssignSlotError::NotSupported => {
+                    DomHostError::NotSupported
+                }
+                pluto_html::AssignSlotError::NotFound => DomHostError::NotFound,
+            });
+        if result.is_ok() {
+            self.render_requested.set(true);
+        }
+        result
     }
     fn shadow_root(&self, key: DomKey) -> Option<DomKey> {
         self.dom.lock().unwrap().shadow_root(key)
@@ -2038,18 +2314,27 @@ impl DomHost for BrowserDomHost {
     }
 
     fn set_text_content(&mut self, key: DomKey, text: &str) -> bool {
-        let mut dom = self.dom.lock().unwrap();
-        if dom.get(key).is_none() {
-            return false;
+        {
+            let mut dom = self.dom.lock().unwrap();
+            if dom.get(key).is_none() {
+                return false;
+            }
+            // Observer record: textContent is the spec's
+            // "replace all" — one childList record for the whole
+            // swap, and an empty string leaves no text node.
+            if text.is_empty() {
+                dom.replace_all_children(key, &[]);
+            } else {
+                let text_node = dom.create_text(text);
+                dom.replace_all_children(key, &[text_node]);
+            }
+            dom.mark_dirty(key);
         }
-        let old: Vec<NodeId> = dom.children(key).to_vec();
-        for child in old {
-            dom.remove_from_parent(child);
-        }
-        let text_node = dom.create_text(text);
-        dom.append_child(key, text_node);
-        dom.mark_dirty(key);
         self.render_requested.set(true);
+        // CSP strict-dynamic record: inline text set on an
+        // already-connected, not-yet-started JS-created script
+        // prepares it.
+        self.queue_dynamic_scripts_in_subtree(key);
         true
     }
 
@@ -2084,13 +2369,21 @@ impl DomHost for BrowserDomHost {
     }
 
     fn set_attribute(&mut self, key: DomKey, name: &str, value: &str) -> bool {
-        let mut dom = self.dom.lock().unwrap();
-        if dom.get(key).is_none() {
-            return false;
+        {
+            let mut dom = self.dom.lock().unwrap();
+            if dom.get(key).is_none() {
+                return false;
+            }
+            dom.set_attribute(key, name, value);
+            dom.mark_dirty(key);
         }
-        dom.set_attribute(key, name, value);
-        dom.mark_dirty(key);
         self.render_requested.set(true);
+        // CSP strict-dynamic record: `script.src = …` on an
+        // already-connected, not-yet-started JS-created script
+        // prepares it (the append-then-src pattern).
+        if name.eq_ignore_ascii_case("src") {
+            self.queue_dynamic_scripts_in_subtree(key);
+        }
         true
     }
 
@@ -2158,6 +2451,11 @@ impl DomHost for BrowserDomHost {
     fn create_element(&mut self, tag: &str) -> Option<DomKey> {
         let mut dom = self.dom.lock().unwrap();
         let key = dom.create_element(tag);
+        // CSP strict-dynamic record: a JS-created <script>
+        // prepares when inserted into the document.
+        if tag.eq_ignore_ascii_case("script") {
+            self.js_created_scripts.insert(key);
+        }
         // WHATWG fix round 3: a script-created <template> gets
         // an (empty) content fragment at birth, like a parsed one,
         // so `template.content` is never null on it.
@@ -2171,6 +2469,14 @@ impl DomHost for BrowserDomHost {
     fn create_element_ns(&mut self, namespace: &str, tag: &str) -> Option<DomKey> {
         let mut dom = self.dom.lock().unwrap();
         let key = dom.create_element_ns(namespace, tag);
+        // CSP strict-dynamic record: only an HTML <script>
+        // prepares on insertion (an SVG script is inert).
+        if tag.eq_ignore_ascii_case("script")
+            && (namespace.is_empty()
+                || namespace == "http://www.w3.org/1999/xhtml")
+        {
+            self.js_created_scripts.insert(key);
+        }
         // As above — but only for a real HTML <template>: a
         // foreign element merely named "template" is not one.
         if tag.eq_ignore_ascii_case("template") && namespace.is_empty() {
@@ -2244,16 +2550,22 @@ impl DomHost for BrowserDomHost {
                     return Err(DomHostError::Hierarchy);
                 }
             }
-            for kid in kids {
-                dom.append_child(parent, kid);
-            }
+            dom.insert_nodes(parent, None, &kids);
             dom.mark_dirty(parent);
             self.render_requested.set(true);
+            drop(dom);
+            // CSP strict-dynamic record: JS-created scripts in
+            // the inserted fragment prepare now.
+            for kid in kids {
+                self.queue_dynamic_scripts_in_subtree(kid);
+            }
             return Ok(());
         }
         dom.append_child(parent, child);
         dom.mark_dirty(parent);
         self.render_requested.set(true);
+        drop(dom);
+        self.queue_dynamic_scripts_in_subtree(child);
         Ok(())
     }
 
@@ -2276,24 +2588,24 @@ impl DomHost for BrowserDomHost {
             dom.get(child).map(|n| &n.kind),
             Some(NodeKind::DocumentFragment)
         );
-        match sibling {
+        let inserted: Vec<DomKey> = match sibling {
             None => {
-                if is_fragment {
+                let inserted = if is_fragment {
                     let kids: Vec<NodeId> = dom.children(child).to_vec();
                     for &kid in &kids {
                         if kid == parent || self.is_ancestor_or_self(&dom, kid, parent) {
                             return Err(DomHostError::Hierarchy);
                         }
                     }
-                    for kid in kids {
-                        dom.append_child(parent, kid);
-                    }
+                    dom.insert_nodes(parent, None, &kids);
+                    kids
                 } else {
                     dom.append_child(parent, child);
-                }
+                    vec![child]
+                };
                 dom.mark_dirty(parent);
                 self.render_requested.set(true);
-                Ok(())
+                inserted
             }
             Some(sib) => {
                 if dom.get(sib).is_none() {
@@ -2302,24 +2614,31 @@ impl DomHost for BrowserDomHost {
                 if !dom.children(parent).contains(&sib) {
                     return Err(DomHostError::NotFound);
                 }
-                if is_fragment {
+                let inserted = if is_fragment {
                     let kids: Vec<NodeId> = dom.children(child).to_vec();
                     for &kid in &kids {
                         if kid == parent || self.is_ancestor_or_self(&dom, kid, parent) {
                             return Err(DomHostError::Hierarchy);
                         }
                     }
-                    for kid in kids {
-                        dom.insert_before(parent, sib, kid);
-                    }
+                    dom.insert_nodes(parent, Some(sib), &kids);
+                    kids
                 } else {
                     dom.insert_before(parent, sib, child);
-                }
+                    vec![child]
+                };
                 dom.mark_dirty(parent);
                 self.render_requested.set(true);
-                Ok(())
+                inserted
             }
+        };
+        drop(dom);
+        // CSP strict-dynamic record: JS-created scripts in the
+        // inserted subtree prepare now.
+        for node in inserted {
+            self.queue_dynamic_scripts_in_subtree(node);
         }
+        Ok(())
     }
 
     fn remove_child(&mut self, parent: DomKey, child: DomKey) -> Result<(), DomHostError> {
@@ -2355,6 +2674,100 @@ impl DomHost for BrowserDomHost {
         dom.replace_child(parent, old, new);
         dom.mark_dirty(parent);
         self.render_requested.set(true);
+        drop(dom);
+        // CSP strict-dynamic record: JS-created scripts in the
+        // inserted subtree prepare now.
+        self.queue_dynamic_scripts_in_subtree(new);
+        Ok(())
+    }
+
+    fn insert_nodes(
+        &mut self,
+        parent: DomKey,
+        before: Option<DomKey>,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        let mut dom = self.dom.lock().unwrap();
+        if dom.get(parent).is_none() || nodes.iter().any(|&n| dom.get(n).is_none()) {
+            return Err(DomHostError::StaleKey);
+        }
+        if let Some(sib) = before
+            && !dom.children(parent).contains(&sib)
+        {
+            return Err(DomHostError::NotFound);
+        }
+        // Expand fragments, validating the whole run before any
+        // mutation (observer record: one coalesced insertion).
+        let mut expanded: Vec<NodeId> = Vec::new();
+        for &node in nodes {
+            if matches!(
+                dom.get(node).map(|n| &n.kind),
+                Some(NodeKind::DocumentFragment)
+            ) {
+                expanded.extend(dom.children(node).iter().copied());
+            } else {
+                expanded.push(node);
+            }
+        }
+        for &node in &expanded {
+            if node == parent
+                || self.is_ancestor_or_self(&dom, node, parent)
+                || matches!(
+                    dom.get(node).map(|n| &n.kind),
+                    Some(NodeKind::Document) | Some(NodeKind::Doctype { .. })
+                )
+            {
+                return Err(DomHostError::Hierarchy);
+            }
+        }
+        dom.insert_nodes(parent, before, &expanded);
+        dom.mark_dirty(parent);
+        self.render_requested.set(true);
+        drop(dom);
+        for node in expanded {
+            self.queue_dynamic_scripts_in_subtree(node);
+        }
+        Ok(())
+    }
+
+    fn replace_all_children(
+        &mut self,
+        parent: DomKey,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        let mut dom = self.dom.lock().unwrap();
+        if dom.get(parent).is_none() || nodes.iter().any(|&n| dom.get(n).is_none()) {
+            return Err(DomHostError::StaleKey);
+        }
+        let mut expanded: Vec<NodeId> = Vec::new();
+        for &node in nodes {
+            if matches!(
+                dom.get(node).map(|n| &n.kind),
+                Some(NodeKind::DocumentFragment)
+            ) {
+                expanded.extend(dom.children(node).iter().copied());
+            } else {
+                expanded.push(node);
+            }
+        }
+        for &node in &expanded {
+            if node == parent
+                || self.is_ancestor_or_self(&dom, node, parent)
+                || matches!(
+                    dom.get(node).map(|n| &n.kind),
+                    Some(NodeKind::Document) | Some(NodeKind::Doctype { .. })
+                )
+            {
+                return Err(DomHostError::Hierarchy);
+            }
+        }
+        dom.replace_all_children(parent, &expanded);
+        dom.mark_dirty(parent);
+        self.render_requested.set(true);
+        drop(dom);
+        for node in expanded {
+            self.queue_dynamic_scripts_in_subtree(node);
+        }
         Ok(())
     }
 
@@ -2595,6 +3008,35 @@ impl DomHost for BrowserDomHost {
         dom.mark_dirty(key);
         self.render_requested.set(true);
         true
+    }
+
+    fn svg_geometry(
+        &mut self,
+        key: DomKey,
+    ) -> Option<(Geometry, Option<f64>)> {
+        if !self.validate(key) {
+            return None;
+        }
+        // Record 182: computed from the live DOM with
+        // presentation-attribute fallbacks (the layout actor
+        // owns resolved styles; CSS-styled SVG text lengths
+        // here use attribute/default fonts — documented).
+        let dom = self.dom.lock().unwrap();
+        let styles = Default::default();
+        let bbox =
+            pluto_paint::svg::svg_element_bbox(&dom, key, &styles, self.viewport)?;
+        let length =
+            pluto_paint::svg::svg_text_length(&dom, key, &styles, self.viewport)
+                .map(|v| v as f64);
+        Some((
+            Geometry {
+                x: bbox[0] as f64,
+                y: bbox[1] as f64,
+                width: bbox[2] as f64,
+                height: bbox[3] as f64,
+            },
+            length,
+        ))
     }
 
     fn geometry(&mut self, key: DomKey) -> Option<Geometry> {
@@ -3398,6 +3840,36 @@ impl DomHost for BrowserDomHost {
         self.geometry(key).map(|g| (g.width, g.height))
     }
 
+    /// Observer record: real border/content split from the
+    /// layout actor's retained tree (the same measurement the
+    /// QuickJS worker step uses), so tok-js `ResizeObserver`
+    /// entries carry true `contentRect`/`contentBoxSize` values
+    /// instead of border-box copies. A dirty DOM flushes through
+    /// `geometry()` first, rebuilding the retained tree, so a
+    /// callback that resized its target is re-measured fresh.
+    fn observed_sizes(&mut self, key: DomKey) -> Option<pluto_js::ObservedSizes> {
+        if !self.validate(key) {
+            return None;
+        }
+        if self.dom_is_dirty() {
+            // Forced flush; also answers None for unrendered.
+            self.geometry(key)?;
+        }
+        let (tx, rx) = mpsc::channel();
+        if self
+            .layout_tx
+            .send(LayoutJob::ResizeSizesSync {
+                ids: vec![key],
+                reply: tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        let rows = rx.recv_timeout(GEOMETRY_TIMEOUT).ok()?;
+        rows.into_iter().next().and_then(|(_, size, _)| size)
+    }
+
     fn depth(&self, key: DomKey) -> Option<usize> {
         let dom = self.dom.lock().unwrap();
         dom.get(key)?;
@@ -3548,6 +4020,9 @@ impl DomHost for BrowserDomHost {
         if dom.get(key).is_none() || dom.is_control_disabled(key) {
             return false;
         }
+        // delegatesFocus: focusing the host focuses the first
+        // focusable element in its shadow tree instead.
+        let key = dom.delegated_focus_target(key).unwrap_or(key);
         let focusable = dom.is_form_control(key)
             || matches!(dom.tag(key), Some("button"))
             || (dom.tag(key) == Some("a") && dom.attr(key, "href").is_some())
@@ -4361,8 +4836,22 @@ impl DomHost for SharedHost {
         self.0.lock().unwrap().template_content(key)
     }
 
-    fn attach_shadow(&mut self, key: DomKey, mode: &str) -> Result<DomKey, DomHostError> {
-        self.0.lock().unwrap().attach_shadow(key, mode)
+    fn attach_shadow(
+        &mut self,
+        key: DomKey,
+        init: &ShadowInit,
+    ) -> Result<DomKey, DomHostError> {
+        self.0.lock().unwrap().attach_shadow(key, init)
+    }
+    fn shadow_options(&self, key: DomKey) -> Option<ShadowInit> {
+        self.0.lock().unwrap().shadow_options(key)
+    }
+    fn assign_slot(
+        &mut self,
+        key: DomKey,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        self.0.lock().unwrap().assign_slot(key, nodes)
     }
     fn shadow_root(&self, key: DomKey) -> Option<DomKey> {
         self.0.lock().unwrap().shadow_root(key)
@@ -4448,6 +4937,21 @@ impl DomHost for SharedHost {
         new: DomKey,
     ) -> Result<(), DomHostError> {
         self.0.lock().unwrap().replace_child(parent, old, new)
+    }
+    fn insert_nodes(
+        &mut self,
+        parent: DomKey,
+        before: Option<DomKey>,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        self.0.lock().unwrap().insert_nodes(parent, before, nodes)
+    }
+    fn replace_all_children(
+        &mut self,
+        parent: DomKey,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        self.0.lock().unwrap().replace_all_children(parent, nodes)
     }
     fn remove_attribute(&mut self, key: DomKey, name: &str) -> bool {
         self.0.lock().unwrap().remove_attribute(key, name)
@@ -4666,6 +5170,9 @@ impl DomHost for SharedHost {
     }
     fn content_size(&mut self, key: DomKey) -> Option<(f64, f64)> {
         self.0.lock().unwrap().content_size(key)
+    }
+    fn observed_sizes(&mut self, key: DomKey) -> Option<pluto_js::ObservedSizes> {
+        self.0.lock().unwrap().observed_sizes(key)
     }
     fn depth(&self, key: DomKey) -> Option<usize> {
         self.0.lock().unwrap().depth(key)
@@ -5236,6 +5743,8 @@ impl PlutoFetchBackend {
             top_level_site: doc_origin.serialize(),
             upgrade_insecure_requests: false,
             integrity: None,
+            nonce: None,
+            csp_trusted: false,
             no_referrer: false,
             // Record 166: the request body rides the wire too
             // (it was dropped here, so `fetch(url, {method:
@@ -5762,11 +6271,15 @@ impl ScriptExecutor {
         let Some((policies, origin)) = &self.csp else {
             return None;
         };
-        let (nonce, document_url) = {
+        let (nonce, document_url, trusted) = {
             let host = self.host.lock().unwrap();
             (
                 host.node_attr(node, "nonce"),
                 host.effective_base_url().unwrap_or_default(),
+                // CSP strict-dynamic record: inherited trust
+                // (dynamically inserted by a trusted script)
+                // passes a 'strict-dynamic' list inline too.
+                host.script_is_trusted(node),
             )
         };
         let policies = policies.lock().unwrap();
@@ -5776,6 +6289,36 @@ impl ScriptExecutor {
             nonce.as_deref(),
             source.as_bytes(),
             &document_url,
+            trusted,
+        )
+    }
+
+    /// Whether script `node` is `'strict-dynamic'`-trusted
+    /// while it runs (CSP strict-dynamic record): inherited
+    /// trust recorded by the host, or its own nonce/integrity
+    /// (external) / content hash (inline) matching the document
+    /// policy. Scripts it dynamically inserts inherit this.
+    fn script_trusted(&self, node: NodeId, source: &str, inline: bool) -> bool {
+        let (nonce, integrity, inherited) = {
+            let host = self.host.lock().unwrap();
+            (
+                host.node_attr(node, "nonce"),
+                host.node_attr(node, "integrity"),
+                host.script_is_trusted(node),
+            )
+        };
+        if inherited {
+            return true;
+        }
+        let Some((policies, _)) = &self.csp else {
+            return false;
+        };
+        let policies = policies.lock().unwrap();
+        pluto_net::csp::script_element_trusted(
+            &policies,
+            nonce.as_deref(),
+            integrity.as_deref(),
+            inline.then_some(source.as_bytes()),
         )
     }
 
@@ -5822,9 +6365,18 @@ impl ScriptExecutor {
             eprintln!("[pluto] CSP blocked inline script ({url})");
             return;
         }
+        // CSP strict-dynamic record: while this script runs it
+        // is the inserter whose trust dynamically inserted
+        // scripts inherit.
+        let trusted = self.script_trusted(node, source, inline);
+        self.host
+            .lock()
+            .unwrap()
+            .note_script_executing(node, trusted);
         tab.set_current_script(Some(node));
         let result = tab.eval_script(source, url);
         tab.set_current_script(None);
+        self.host.lock().unwrap().script_finished_executing(node);
         if let Err(e) = result {
             eprintln!("[pluto] script killed the realm ({url}): {e}");
         }
@@ -5897,7 +6449,19 @@ impl ScriptExecutor {
                 eprintln!("[pluto] CSP blocked inline module ({url})");
                 return;
             }
-            if let Err(e) = tab.start_module_async(&url, &source) {
+            // CSP strict-dynamic record: the module is the
+            // inserter while it starts; its later async turns
+            // (top-level await resumptions, timers) run outside
+            // this bracket and inherit nothing — known
+            // simplification, same as the host stack docs.
+            let trusted = self.script_trusted(node, &source, inline);
+            self.host
+                .lock()
+                .unwrap()
+                .note_script_executing(node, trusted);
+            let result = tab.start_module_async(&url, &source);
+            self.host.lock().unwrap().script_finished_executing(node);
+            if let Err(e) = result {
                 eprintln!("[pluto] module killed the realm ({url}): {e}");
             }
         } else {

@@ -726,6 +726,15 @@ pub enum LayoutJob {
         ids: Vec<NodeId>,
         reply: oneshot::Sender<Vec<(NodeId, Option<pluto_js::ObservedSizes>, usize)>>,
     },
+    /// `ResizeSizes` for a blocking caller (observer record):
+    /// the DOM host gathers `ResizeObserver` sizes synchronously
+    /// on the tok-js path, so its reply rides a std channel like
+    /// the geometry jobs, not a oneshot it would have to block on
+    /// inside the async worker.
+    ResizeSizesSync {
+        ids: Vec<NodeId>,
+        reply: std::sync::mpsc::Sender<Vec<(NodeId, Option<pluto_js::ObservedSizes>, usize)>>,
+    },
     /// Intersection geometry for observed targets, from the retained
     /// tree + document (Stage 8 Rec 10). `None` = the target (or an
     /// element root) has no box — unrendered, so no entry fires.
@@ -1617,6 +1626,13 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 let _ = reply.send((display, blobs));
             }
             LayoutJob::ResizeSizes { ids, reply } => {
+                let rows = match (tree.as_ref(), document.as_ref()) {
+                    (Some(tree), Some(doc)) => observers::resize_sizes_for(tree, doc.dom(), &ids),
+                    _ => ids.iter().map(|&id| (id, None, 0)).collect(),
+                };
+                let _ = reply.send(rows);
+            }
+            LayoutJob::ResizeSizesSync { ids, reply } => {
                 let rows = match (tree.as_ref(), document.as_ref()) {
                     (Some(tree), Some(doc)) => observers::resize_sizes_for(tree, doc.dom(), &ids),
                     _ => ids.iter().map(|&id| (id, None, 0)).collect(),
@@ -3084,12 +3100,19 @@ enum ScriptOutcome {
         node: NodeId,
         src: String,
         bytes: Vec<u8>,
+        /// CSP strict-dynamic record: a dynamically inserted
+        /// script (not a late async one) — no pending-list
+        /// membership check, and a `load` event fires after
+        /// execution.
+        dynamic: bool,
     },
     Failed {
         epoch: u64,
         node: NodeId,
         src: String,
         reason: String,
+        /// As `Loaded::dynamic`; an `error` event fires.
+        dynamic: bool,
     },
 }
 
@@ -4391,6 +4414,28 @@ async fn handle_single_command(
                 ));
             }
         }
+        BrowserToRenderer::BroadcastMessage {
+            message_id,
+            channel,
+            data_json,
+            source_origin,
+            source_tab_id,
+        } => {
+            // Record 182: a BroadcastChannel post from another
+            // tab. Inject into the process bus; same-origin
+            // page/worker/SW endpoints receive it on their task
+            // loops, other origins never see it, and the id
+            // dedupes the in-process local delivery.
+            pluto_js::broadcast::inject_remote(pluto_js::broadcast::BroadcastMessage {
+                id: message_id,
+                origin: source_origin,
+                channel,
+                data_json,
+                source_endpoint: 0,
+                source_object: 0,
+                source_tab_id,
+            });
+        }
         BrowserToRenderer::CspViolation { report } => {
             // Record 124 (M10 Rec 2): the shell recorded a CSP
             // violation for this tab — dispatch the
@@ -4906,7 +4951,16 @@ fn drain_host_requests(state: &mut TabState) {
         Some(js) => (js.take_tok_navigations(), js.take_tok_history_traversals()),
         None => (Vec::new(), Vec::new()),
     };
-    let (mut navigation, images, media, tracks, history, scrolls, viewport_scroll) = {
+    let (
+        mut navigation,
+        images,
+        media,
+        tracks,
+        history,
+        scrolls,
+        viewport_scroll,
+        dynamic_scripts,
+    ) = {
         let mut host = state.host.lock().unwrap();
         (
             host.take_pending_navigation(),
@@ -4916,6 +4970,7 @@ fn drain_host_requests(state: &mut TabState) {
             host.take_pending_history(),
             host.take_pending_scrolls(),
             host.take_pending_viewport_scroll(),
+            host.take_pending_dynamic_scripts(),
         )
     };
     // Record 107: `window.open` / `window.close` / `window.name`
@@ -4986,6 +5041,12 @@ fn drain_host_requests(state: &mut TabState) {
         }
         for req in tracks {
             handle_js_track_request(state, req);
+        }
+        // CSP strict-dynamic record: dynamically inserted
+        // scripts fetch/execute (dropped when a navigation
+        // replaced the document, like the image requests).
+        for req in dynamic_scripts {
+            handle_dynamic_script(state, req);
         }
     }
 }
@@ -5101,6 +5162,24 @@ async fn drain_host_requests_async(
                 data_json,
                 target_origin,
                 source_origin,
+            },
+        )
+        .await
+        {
+            return;
+        }
+    }
+    // Record 182: BroadcastChannel posts awaiting shell
+    // fan-out to other tabs (local contexts already heard
+    // them through the process bus).
+    for message in pluto_js::broadcast::take_pending_shell() {
+        if !emit_tab(
+            events,
+            RendererToBrowser::BroadcastMessage {
+                message_id: message.id,
+                channel: message.channel,
+                data_json: message.data_json,
+                source_origin: message.origin,
             },
         )
         .await
@@ -7293,19 +7372,21 @@ fn late_async_script_failure_log(src: &str, reason: &str) -> String {
 /// and a stale epoch is dropped (a navigation since the fetch
 /// started — its cancel token also fired).
 fn handle_script_outcome(state: &mut TabState, outcome: ScriptOutcome) {
-    let (epoch, node, src, result) = match outcome {
+    let (epoch, node, src, result, dynamic) = match outcome {
         ScriptOutcome::Loaded {
             epoch,
             node,
             src,
             bytes,
-        } => (epoch, node, src, Ok(bytes)),
+            dynamic,
+        } => (epoch, node, src, Ok(bytes), dynamic),
         ScriptOutcome::Failed {
             epoch,
             node,
             src,
             reason,
-        } => (epoch, node, src, Err(reason)),
+            dynamic,
+        } => (epoch, node, src, Err(reason), dynamic),
     };
     if epoch != state.nav_epoch {
         eprintln!(
@@ -7314,18 +7395,20 @@ fn handle_script_outcome(state: &mut TabState, outcome: ScriptOutcome) {
         );
         return;
     }
-    let was_pending = state
-        .document
-        .as_mut()
-        .map(|doc| {
-            let before = doc.pending_async_scripts.len();
-            doc.pending_async_scripts.retain(|s| s.node != node);
-            doc.pending_async_scripts.len() != before
-        })
-        .unwrap_or(false);
-    if !was_pending {
-        eprintln!("[pluto] late async script dropped (not pending): {src}");
-        return;
+    if !dynamic {
+        let was_pending = state
+            .document
+            .as_mut()
+            .map(|doc| {
+                let before = doc.pending_async_scripts.len();
+                doc.pending_async_scripts.retain(|s| s.node != node);
+                doc.pending_async_scripts.len() != before
+            })
+            .unwrap_or(false);
+        if !was_pending {
+            eprintln!("[pluto] late async script dropped (not pending): {src}");
+            return;
+        }
     }
     match result {
         Ok(bytes) => {
@@ -7340,11 +7423,174 @@ fn handle_script_outcome(state: &mut TabState, outcome: ScriptOutcome) {
                     reply,
                 },
             );
+            if dynamic {
+                if let Some(js) = state.tab_js.as_mut() {
+                    js.dispatch_event(node, "load", false);
+                }
+                drain_host_requests(state);
+            }
         }
         Err(reason) => {
             eprintln!("{}", late_async_script_failure_log(&src, &reason));
+            if dynamic {
+                if let Some(js) = state.tab_js.as_mut() {
+                    js.dispatch_event(node, "error", false);
+                }
+                drain_host_requests(state);
+            }
         }
     }
+}
+
+/// Fetch/execute one dynamically inserted script (CSP
+/// strict-dynamic record): a `document.createElement('script')`
+/// that was inserted into the document, queued by the host with
+/// the inserter's trust.
+/// External scripts fetch through the same late-async path
+/// (`page::fetch_late_async_script` — same gates, same module
+/// graph walk) and execute on arrival with a `load`/`error`
+/// event; inline scripts execute now through `handle_exec`
+/// (the inline CSP gate reads the element's nonce and its
+/// inherited trust). Execution is after the inserting script's
+/// turn (the host queue drains between turns), not synchronous
+/// inside `appendChild` as the spec's prepare steps run — a
+/// known simplification, same shape as the pending-image drain.
+/// `async=false` ordering is likewise not honoured: dynamic
+/// scripts execute in arrival order.
+fn handle_dynamic_script(
+    state: &mut TabState,
+    req: crate::js_host::DynamicScriptRequest,
+) {
+    if !state.scripting {
+        return;
+    }
+    let (src, is_module, nonce, integrity, base_url, effective_base) = {
+        let host = state.host.lock().unwrap();
+        let dom = host.dom_snapshot();
+        (
+            dom.attr(req.node, "src")
+                .filter(|src| !src.trim().is_empty())
+                .map(str::to_string),
+            dom.attr(req.node, "type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("module")),
+            dom.attr(req.node, "nonce").map(str::to_string),
+            dom.attr(req.node, "integrity").map(str::to_string),
+            host.base_url().to_string(),
+            // The host's effective base (record 106) without the
+            // trait in scope: resolve `<base>` from the snapshot.
+            pluto_html::effective_base_url(&dom, host.base_url()),
+        )
+    };
+    let Some(src) = src else {
+        // Inline dynamic script: execute through the queued
+        // path (inline text + CSP gate from the live Dom).
+        let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+        handle_exec(
+            state,
+            crate::js_host::ExecMsg::Queued {
+                epoch: state.nav_epoch,
+                node: req.node,
+                src: None,
+                bytes: Vec::new(),
+                reply,
+            },
+        );
+        if let Some(js) = state.tab_js.as_mut() {
+            js.dispatch_event(req.node, "load", false);
+        }
+        return;
+    };
+    let resolved = pluto_html::resolve_url(&effective_base, &src);
+    if resolved.trim_start().starts_with("data:") {
+        // A `data:` dynamic script decodes inline under the
+        // same CSP gate the load path runs (record 124).
+        let policies = state.host.lock().unwrap().csp_policies();
+        let violation = {
+            let policies = policies.lock().unwrap();
+            policies.check_violation(
+                "script-src",
+                &resolved,
+                &Origin::from_url(&base_url),
+                &base_url,
+                pluto_net::csp::FetchElement {
+                    integrity: integrity.as_deref(),
+                    nonce: nonce.as_deref(),
+                    trusted: req.trusted,
+                },
+            )
+        };
+        match (violation, decode_data_url(&resolved)) {
+            (None, Some(bytes)) => {
+                let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+                handle_exec(
+                    state,
+                    crate::js_host::ExecMsg::Queued {
+                        epoch: state.nav_epoch,
+                        node: req.node,
+                        src: Some(resolved),
+                        bytes,
+                        reply,
+                    },
+                );
+                if let Some(js) = state.tab_js.as_mut() {
+                    js.dispatch_event(req.node, "load", false);
+                }
+            }
+            (violation, _) => {
+                if let Some(violation) = violation {
+                    state.host.lock().unwrap().push_csp_violation(violation);
+                }
+                eprintln!("[pluto] dynamic data: script refused ({resolved})");
+                if let Some(js) = state.tab_js.as_mut() {
+                    js.dispatch_event(req.node, "error", false);
+                }
+            }
+        }
+        return;
+    }
+    let script = page::PendingAsyncScript {
+        node: req.node,
+        src: resolved,
+        is_module,
+        integrity,
+        nonce,
+        trusted: req.trusted,
+    };
+    let fetch = state.fetch_source.clone();
+    let epoch = state.nav_epoch;
+    let tab_id = state.tab_id;
+    let tx = state.script_outcome_tx.clone();
+    let module_sources = state.tab_js.as_ref().map(|js| js.module_sources());
+    let cancel = state.nav_cancel.clone().unwrap_or_default();
+    tokio::task::spawn(async move {
+        let outcome = match page::fetch_late_async_script(
+            &fetch,
+            &script,
+            &base_url,
+            tab_id,
+            epoch,
+            cancel,
+            module_sources,
+        )
+        .await
+        {
+            Ok(bytes) => ScriptOutcome::Loaded {
+                epoch,
+                node: script.node,
+                src: script.src,
+                bytes,
+                dynamic: true,
+            },
+            Err(reason) => ScriptOutcome::Failed {
+                epoch,
+                node: script.node,
+                src: script.src,
+                reason,
+                dynamic: true,
+            },
+        };
+        let _ = tx.send(outcome);
+    });
 }
 
 /// Fetch the committed document's pending async scripts
@@ -7402,12 +7648,14 @@ fn maybe_fetch_pending_async_scripts(state: &mut TabState) {
                     node: script.node,
                     src: script.src,
                     bytes,
+                    dynamic: false,
                 },
                 Err(reason) => ScriptOutcome::Failed {
                     epoch,
                     node: script.node,
                     src: script.src,
                     reason,
+                    dynamic: false,
                 },
             };
             let _ = tx.send(outcome);
@@ -7607,6 +7855,8 @@ fn media_resource_request(
         top_level_site: origin,
         upgrade_insecure_requests: false,
         integrity: None,
+        nonce: None,
+        csp_trusted: false,
         no_referrer: false,
         body: None,
     }
@@ -16224,6 +16474,195 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+    /// CSP strict-dynamic record: the YouTube/Bing shape. A
+    /// parser-inserted external script with a matching nonce
+    /// passes a `'strict-dynamic'` policy (host sources are
+    /// ignored there — before this record the nonce never
+    /// reached the fetch gate and the script was refused), and
+    /// the dynamically inserted child (and grandchild) it
+    /// creates inherit trust and run with no nonce of their
+    /// own.
+    #[tokio::test]
+    async fn strict_dynamic_nonce_boot_and_trusted_children_run() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script nonce=\"abc123\" src=\"/boot.js\"></script></body></html>";
+        let boot = "console.log('boot-ran'); var s = document.createElement('script'); s.src = '/chunk.js'; document.body.appendChild(s);";
+        let chunk = "console.log('chunk-ran'); var s = document.createElement('script'); s.src = '/grandchild.js'; document.body.appendChild(s);";
+        let grandchild = "console.log('grandchild-ran');";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                "Content-Security-Policy: script-src https: 'unsafe-inline' 'nonce-abc123' 'strict-dynamic'\r\n".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/boot.js".to_string(),
+                "text/javascript".to_string(),
+                String::new(),
+                boot.to_string(),
+            ),
+            (
+                "/chunk.js".to_string(),
+                "text/javascript".to_string(),
+                String::new(),
+                chunk.to_string(),
+            ),
+            (
+                "/grandchild.js".to_string(),
+                "text/javascript".to_string(),
+                String::new(),
+                grandchild.to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        // One wait for the end of the chain: grandchild-ran can
+        // only appear if the nonce'd boot script ran, its
+        // dynamically inserted child ran, and trust propagated
+        // again. (Waiting per line would race console batches:
+        // lines after the needle in one batch are consumed.)
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "grandchild-ran",
+                None,
+                Duration::from_secs(20)
+            )
+            .await,
+            "nonce boot / trusted child / grandchild chain did not run"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// CSP strict-dynamic record: wrong-nonce and absent-nonce
+    /// parser-inserted external scripts stay refused under
+    /// `'strict-dynamic'` (the https: host source is ignored),
+    /// and an untrusted inline script cannot insert a child
+    /// either — it never runs.
+    #[tokio::test]
+    async fn strict_dynamic_wrong_or_absent_nonce_blocked() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script nonce=\"wrong\" src=\"/boot.js\"></script><script src=\"/other.js\"></script><script>console.log('inline-ran');</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                "Content-Security-Policy: script-src https: 'unsafe-inline' 'nonce-abc123' 'strict-dynamic'\r\n".to_string(),
+                page.to_string(),
+            ),
+            (
+                "/boot.js".to_string(),
+                "text/javascript".to_string(),
+                String::new(),
+                "console.log('boot-ran');".to_string(),
+            ),
+            (
+                "/other.js".to_string(),
+                "text/javascript".to_string(),
+                String::new(),
+                "console.log('other-ran');".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url: url.clone(),
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        assert!(
+            wait_for_commit_to(&mut event_rx, &url, Duration::from_secs(20)).await,
+            "timed out waiting for the page to commit"
+        );
+        for needle in ["boot-ran", "other-ran", "inline-ran"] {
+            assert!(
+                !wait_for_console_line(&mut event_rx, needle, None, Duration::from_secs(3))
+                    .await,
+                "{needle} ran despite strict-dynamic refusing it"
+            );
+        }
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+    /// CSP strict-dynamic record: dynamically inserted scripts
+    /// execute at all (they were inert before this record) —
+    /// external with a `load` event, and inline — under no CSP.
+    #[tokio::test]
+    async fn dynamic_scripts_execute_and_fire_load() {
+        let page = "<!doctype html><html><head><style>body{margin:0}</style></head><body><span>hi</span><script>var s = document.createElement('script'); s.src = '/dyn.js'; s.onload = function() { console.log('dyn-loaded-inline-' + (globalThis.__dynInline ? 'yes' : 'no')); }; document.body.appendChild(s); var t = document.createElement('script'); t.textContent = 'globalThis.__dynInline = 1;'; document.body.appendChild(t);</script></body></html>";
+        let routes = std::sync::Arc::new(vec![
+            (
+                "/".to_string(),
+                "text/html".to_string(),
+                String::new(),
+                page.to_string(),
+            ),
+            (
+                "/dyn.js".to_string(),
+                "text/javascript".to_string(),
+                String::new(),
+                "console.log('dyn-ran');".to_string(),
+            ),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes_with_headers(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        cmd_tx
+            .send(BrowserToRenderer::CommitNavigation {
+                url,
+                state_json: None,
+                traversal: false,
+                scroll: (0.0, 0.0),
+                no_referrer: false,
+            })
+            .expect("worker takes the command");
+        // One wait for the load event's line: it fires only
+        // after the external script executed, and it reports
+        // whether the inline dynamic script (executed at the
+        // drain, before the fetch landed) ran. (Per-line waits
+        // race console batches.)
+        assert!(
+            wait_for_console_line(
+                &mut event_rx,
+                "dyn-loaded-inline-yes",
+                None,
+                Duration::from_secs(20)
+            )
+            .await,
+            "dynamic external/inline script did not run / load did not fire"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
     /// Record 124 (M10 Rec 2): a `sandbox` header without
     /// `allow-forms` blocks `form.submit()` — no navigation to
     /// the form's action arrives within the window.
@@ -20973,6 +21412,8 @@ mod tests {
             src: "http://example.com/chunk.js".to_string(),
             is_module: false,
             integrity: None,
+            nonce: None,
+            trusted: false,
         }];
         state.document = Some(doc);
         state.document_epoch = Some(0);
@@ -20983,6 +21424,7 @@ mod tests {
                 node,
                 src: "http://example.com/chunk.js".to_string(),
                 reason: "HTTP 404 Not Found".to_string(),
+                dynamic: false,
             },
         );
         let doc = state.document.as_ref().expect("document stays installed");
