@@ -691,21 +691,300 @@ impl Affine {
     }
 }
 
+/// A 4×4 transform matrix, stored **column-major** exactly as
+/// `matrix3d()` / `DOMMatrix` serialize it: `m[col * 4 + row]`,
+/// so `m[0..4]` is the first column `(a, b, 0, 0)` of a 2D
+/// matrix and the translation lives at `m[12..15]`. Points are
+/// column vectors: `p' = M * p`, composition `A.mul(B)` is the
+/// matrix product `A * B` (B applies to the point first).
+///
+/// Record 181 (CSS Transforms 2, 2D projection): Pluto paints and
+/// hit-tests through the 2D [`Affine`] display list, so a 3D
+/// transform is composed in full 4×4 here and then projected —
+/// perspective divide `x/w, y/w` with `w = 1 - z/d` under a
+/// `perspective()` / `perspective` property, plain orthographic
+/// (z dropped) without one. The projection is linearized at the
+/// transform origin (see [`Mat4::project_to_affine`]), which is
+/// exact whenever `w` is constant over the element plane
+/// (translateZ/scale3d/rotateZ, and any 3D transform without
+/// perspective) and a tangent approximation for the genuinely
+/// projective case (perspective + rotateX/rotateY), where the
+/// true image is a trapezoid no affine can represent.
+/// `transform-style: preserve-3d` is accepted but flattened the
+/// same way — there is no true 3D rendering context, no z-order
+/// sorting of intersecting planes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Mat4 {
+    pub m: [f32; 16],
+}
+
+impl Mat4 {
+    pub fn identity() -> Self {
+        let mut m = [0.0f32; 16];
+        m[0] = 1.0;
+        m[5] = 1.0;
+        m[10] = 1.0;
+        m[15] = 1.0;
+        Mat4 { m }
+    }
+
+    /// Build from row-major rows (the readable form at call
+    /// sites); storage stays column-major.
+    pub fn from_rows(rows: [[f32; 4]; 4]) -> Self {
+        let mut m = [0.0f32; 16];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                m[c * 4 + r] = *v;
+            }
+        }
+        Mat4 { m }
+    }
+
+    pub fn translate(x: f32, y: f32, z: f32) -> Self {
+        Self::from_rows([
+            [1.0, 0.0, 0.0, x],
+            [0.0, 1.0, 0.0, y],
+            [0.0, 0.0, 1.0, z],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
+    pub fn scale(x: f32, y: f32, z: f32) -> Self {
+        Self::from_rows([
+            [x, 0.0, 0.0, 0.0],
+            [0.0, y, 0.0, 0.0],
+            [0.0, 0.0, z, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
+    /// `perspective(d)`: `w' = 1 - z/d`. `d <= 0` is invalid in
+    /// CSS and never reaches here from the parser; a non-positive
+    /// or non-finite `d` degrades to identity rather than
+    /// poisoning the matrix with infinities.
+    pub fn perspective(d: f32) -> Self {
+        if !(d > 0.0) || !d.is_finite() {
+            return Self::identity();
+        }
+        Self::from_rows([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0 / d, 1.0],
+        ])
+    }
+
+    /// Rotation about an arbitrary axis (Rodrigues), angle in
+    /// degrees. A zero axis is the identity (per spec the
+    /// function is still valid).
+    pub fn rotate_axis(x: f32, y: f32, z: f32, degrees: f32) -> Self {
+        let len = (x * x + y * y + z * z).sqrt();
+        if len < 1e-12 || !len.is_finite() {
+            return Self::identity();
+        }
+        let (x, y, z) = (x / len, y / len, z / len);
+        let r = degrees.to_radians();
+        let (s, c) = r.sin_cos();
+        let t = 1.0 - c;
+        Self::from_rows([
+            [
+                t * x * x + c,
+                t * x * y - s * z,
+                t * x * z + s * y,
+                0.0,
+            ],
+            [
+                t * x * y + s * z,
+                t * y * y + c,
+                t * y * z - s * x,
+                0.0,
+            ],
+            [
+                t * x * z - s * y,
+                t * y * z + s * x,
+                t * z * z + c,
+                0.0,
+            ],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
+    /// Matrix product `self * other` (`other` applies first).
+    pub fn mul(self, other: Mat4) -> Self {
+        let mut m = [0.0f32; 16];
+        for c in 0..4 {
+            for r in 0..4 {
+                let mut sum = 0.0;
+                for k in 0..4 {
+                    sum += self.m[k * 4 + r] * other.m[c * 4 + k];
+                }
+                m[c * 4 + r] = sum;
+            }
+        }
+        Mat4 { m }
+    }
+
+    /// Apply to a point, returning homogeneous `(x, y, z, w)`.
+    pub fn apply(self, x: f32, y: f32, z: f32) -> (f32, f32, f32, f32) {
+        let m = &self.m;
+        (
+            m[0] * x + m[4] * y + m[8] * z + m[12],
+            m[1] * x + m[5] * y + m[9] * z + m[13],
+            m[2] * x + m[6] * y + m[10] * z + m[14],
+            m[3] * x + m[7] * y + m[11] * z + m[15],
+        )
+    }
+
+    /// Apply and perspective-divide: `(x/w, y/w)`. A point on
+    /// the viewer plane (`w ~ 0`) falls back to the
+    /// orthographic `(x, y)` instead of infinities.
+    pub fn project_point(self, x: f32, y: f32) -> (f32, f32) {
+        let (px, py, _pz, w) = self.apply(x, y, 0.0);
+        if w.abs() < 1e-9 {
+            (px, py)
+        } else {
+            (px / w, py / w)
+        }
+    }
+
+    /// True when the matrix is a plain 2D affine (the
+    /// `matrix()` serialization case): no z coupling, no
+    /// perspective row.
+    pub fn is_2d(self) -> bool {
+        let eps = 1e-6;
+        self.m[2].abs() < eps
+            && self.m[3].abs() < eps
+            && self.m[6].abs() < eps
+            && self.m[7].abs() < eps
+            && self.m[8].abs() < eps
+            && self.m[9].abs() < eps
+            && (self.m[10] - 1.0).abs() < eps
+            && self.m[11].abs() < eps
+            && self.m[14].abs() < eps
+            && (self.m[15] - 1.0).abs() < eps
+    }
+
+    /// The z component of the transformed plane normal, for
+    /// `backface-visibility`: negative means the element plane
+    /// faces away from the viewer, ~0 edge-on/singular. The
+    /// normal transforms by the inverse-transpose, whose z
+    /// component is `C33 / det` (C33 = the 2×2 minor) — using it
+    /// (not the projected determinant, and not the raw cross
+    /// product, which a mirror also flips) keeps a front-facing
+    /// mirror (`scaleX(-1)`) visible, as the spec requires,
+    /// while `rotateY(180deg)` faces away.
+    pub fn normal_z(self) -> f32 {
+        let m = &self.m;
+        let c33 = m[0] * m[5] - m[1] * m[4];
+        // det of the linear 3×3 (columns are e_x/e_y/e_z images).
+        let det = m[0] * (m[5] * m[10] - m[6] * m[9])
+            - m[4] * (m[1] * m[10] - m[2] * m[9])
+            + m[8] * (m[1] * m[6] - m[2] * m[5]);
+        if det.abs() < 1e-12 {
+            0.0
+        } else {
+            c33 / det
+        }
+    }
+
+    /// Project to the 2D affine paint/hit-testing consume,
+    /// linearized at `at` (the transform origin, in the same
+    /// local coordinates the affine will be applied to): the
+    /// affine matches the projected point at `at` and the
+    /// Jacobian of the perspective divide there. Exact when `w`
+    /// is constant over the plane; a tangent approximation for
+    /// perspective + rotateX/rotateY (true image: a trapezoid).
+    pub fn project_to_affine(self, at: (f32, f32)) -> Affine {
+        let m = &self.m;
+        let (x, y, _z, w) = self.apply(at.0, at.1, 0.0);
+        if w.abs() < 1e-9 || !w.is_finite() {
+            // On the viewer plane: orthographic fallback, never
+            // infinities into the display list.
+            return Affine {
+                a: m[0],
+                b: m[1],
+                c: m[4],
+                d: m[5],
+                e: m[12],
+                f: m[13],
+            };
+        }
+        let (fx, fy) = (x / w, y / w);
+        // d(X/W) = (dX·W − X·dW) / W² per input axis.
+        let inv_w2 = 1.0 / (w * w);
+        let a = (m[0] * w - x * m[3]) * inv_w2;
+        let b = (m[1] * w - y * m[3]) * inv_w2;
+        let c = (m[4] * w - x * m[7]) * inv_w2;
+        let d = (m[5] * w - y * m[7]) * inv_w2;
+        Affine {
+            a,
+            b,
+            c,
+            d,
+            e: fx - (a * at.0 + c * at.1),
+            f: fy - (b * at.0 + d * at.1),
+        }
+    }
+
+    /// Computed-style serialization: `matrix(...)` for a 2D
+    /// matrix, `matrix3d(...)` (column-major, 16 values)
+    /// otherwise. Near-zero noise from trig (`cos(90deg)` =
+    /// 6e-8) prints as `0`, like browsers.
+    pub fn to_css(self) -> String {
+        fn num(v: f32) -> String {
+            let v = if v.abs() < 1e-6 { 0.0 } else { v };
+            // Avoid "-0".
+            let v = if v == 0.0 { 0.0 } else { v };
+            format!("{v}")
+        }
+        if self.is_2d() {
+            format!(
+                "matrix({}, {}, {}, {}, {}, {})",
+                num(self.m[0]),
+                num(self.m[1]),
+                num(self.m[4]),
+                num(self.m[5]),
+                num(self.m[12]),
+                num(self.m[13])
+            )
+        } else {
+            let parts: Vec<String> = self.m.iter().map(|v| num(*v)).collect();
+            format!("matrix3d({})", parts.join(", "))
+        }
+    }
+}
+
 /// One `transform` function. Lengths are [`CssLength`] (the
 /// pluto-css length type — layout's `Dim` is the same shape one
-/// crate up); angles are degrees.
+/// crate up); angles are degrees. The 3D variants (record 181)
+/// compose through [`Mat4`] and project to 2D for paint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TransformFunction {
     Translate(CssLength, CssLength),
     TranslateX(CssLength),
     TranslateY(CssLength),
+    Translate3d(CssLength, CssLength, CssLength),
+    TranslateZ(CssLength),
     Scale(f32, f32),
     ScaleX(f32),
     ScaleY(f32),
+    Scale3d(f32, f32, f32),
+    ScaleZ(f32),
     Rotate(Angle),
+    RotateX(Angle),
+    RotateY(Angle),
+    RotateZ(Angle),
+    /// Axis `(x, y, z)` (not necessarily normalized) + angle.
+    Rotate3d(f32, f32, f32, Angle),
     SkewX(Angle),
     SkewY(Angle),
     Matrix([f32; 6]),
+    /// Column-major 16 values, as authored.
+    Matrix3d([f32; 16]),
+    /// `perspective(<length>)` — a positive length.
+    Perspective(CssLength),
+    /// `perspective(none)` — valid, the identity.
+    PerspectiveNone,
 }
 
 /// A `transform` value: the function list, in author order
@@ -715,17 +994,38 @@ pub enum TransformFunction {
 pub type TransformList = Vec<TransformFunction>;
 
 impl TransformFunction {
-    /// The affine matrix for one function. Percentage translates
+    /// True for functions that can take the element out of the
+    /// 2D plane (used for diagnostics; computed serialization
+    /// keys off the composed matrix, so `translate3d(x, y, 0)`
+    /// still serializes as `matrix(...)`).
+    pub fn is_3d(&self) -> bool {
+        matches!(
+            self,
+            TransformFunction::Translate3d(..)
+                | TransformFunction::TranslateZ(_)
+                | TransformFunction::Scale3d(..)
+                | TransformFunction::ScaleZ(_)
+                | TransformFunction::RotateX(_)
+                | TransformFunction::RotateY(_)
+                | TransformFunction::Rotate3d(..)
+                | TransformFunction::Matrix3d(_)
+                | TransformFunction::Perspective(_)
+                | TransformFunction::PerspectiveNone
+        )
+    }
+
+    /// The 4×4 matrix for one function. Percentage translates
     /// resolve against `basis` (`(width, height)` of the border
-    /// box); `em`/`rem` against the font sizes, `vh`/`vw` against
-    /// the viewport.
-    fn to_affine(
+    /// box; z percentages are invalid CSS and never stored);
+    /// `em`/`rem` against the font sizes, `vh`/`vw` against the
+    /// viewport.
+    pub fn to_mat4(
         &self,
         basis: (f32, f32),
         font_size: f32,
         root_font_size: f32,
         viewport: (f32, f32),
-    ) -> Affine {
+    ) -> Mat4 {
         let len = |l: CssLength, axis_basis: f32| match l {
             CssLength::Px(v) => v,
             CssLength::Percentage(v) => v / 100.0 * axis_basis,
@@ -736,24 +1036,54 @@ impl TransformFunction {
         };
         match *self {
             TransformFunction::Translate(x, y) => {
-                Affine::translate(len(x, basis.0), len(y, basis.1))
+                Mat4::translate(len(x, basis.0), len(y, basis.1), 0.0)
             }
-            TransformFunction::TranslateX(x) => Affine::translate(len(x, basis.0), 0.0),
-            TransformFunction::TranslateY(y) => Affine::translate(0.0, len(y, basis.1)),
-            TransformFunction::Scale(sx, sy) => Affine::scale(sx, sy),
-            TransformFunction::ScaleX(sx) => Affine::scale(sx, 1.0),
-            TransformFunction::ScaleY(sy) => Affine::scale(1.0, sy),
-            TransformFunction::Rotate(a) => Affine::rotate(a),
-            TransformFunction::SkewX(a) => Affine::skew_x(a),
-            TransformFunction::SkewY(a) => Affine::skew_y(a),
-            TransformFunction::Matrix(m) => Affine {
-                a: m[0],
-                b: m[1],
-                c: m[2],
-                d: m[3],
-                e: m[4],
-                f: m[5],
-            },
+            TransformFunction::TranslateX(x) => {
+                Mat4::translate(len(x, basis.0), 0.0, 0.0)
+            }
+            TransformFunction::TranslateY(y) => {
+                Mat4::translate(0.0, len(y, basis.1), 0.0)
+            }
+            TransformFunction::Translate3d(x, y, z) => Mat4::translate(
+                len(x, basis.0),
+                len(y, basis.1),
+                len(z, 0.0),
+            ),
+            TransformFunction::TranslateZ(z) => {
+                Mat4::translate(0.0, 0.0, len(z, 0.0))
+            }
+            TransformFunction::Scale(sx, sy) => Mat4::scale(sx, sy, 1.0),
+            TransformFunction::ScaleX(sx) => Mat4::scale(sx, 1.0, 1.0),
+            TransformFunction::ScaleY(sy) => Mat4::scale(1.0, sy, 1.0),
+            TransformFunction::Scale3d(sx, sy, sz) => Mat4::scale(sx, sy, sz),
+            TransformFunction::ScaleZ(sz) => Mat4::scale(1.0, 1.0, sz),
+            TransformFunction::Rotate(a) | TransformFunction::RotateZ(a) => {
+                Mat4::rotate_axis(0.0, 0.0, 1.0, a)
+            }
+            TransformFunction::RotateX(a) => Mat4::rotate_axis(1.0, 0.0, 0.0, a),
+            TransformFunction::RotateY(a) => Mat4::rotate_axis(0.0, 1.0, 0.0, a),
+            TransformFunction::Rotate3d(x, y, z, a) => Mat4::rotate_axis(x, y, z, a),
+            TransformFunction::SkewX(a) => Mat4::from_rows([
+                [1.0, a.to_radians().tan(), 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]),
+            TransformFunction::SkewY(a) => Mat4::from_rows([
+                [1.0, 0.0, 0.0, 0.0],
+                [a.to_radians().tan(), 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]),
+            TransformFunction::Matrix(m) => Mat4::from_rows([
+                [m[0], m[2], 0.0, m[4]],
+                [m[1], m[3], 0.0, m[5]],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]),
+            TransformFunction::Matrix3d(m) => Mat4 { m },
+            TransformFunction::Perspective(d) => Mat4::perspective(len(d, 0.0)),
+            TransformFunction::PerspectiveNone => Mat4::identity(),
         }
     }
 }
@@ -778,6 +1108,29 @@ pub trait TransformListExt {
         root_font_size: f32,
         viewport: (f32, f32),
     ) -> Affine;
+    /// The full 4×4 composition in spec order —
+    /// `T(origin) * F1 * F2 * … * Fn * T(-origin)`, so the
+    /// leftmost function is outermost (`translate(10px) scale(2)`
+    /// scales the element, then translates it by an unscaled
+    /// 10px) — with a 3D `transform-origin` (z in px).
+    fn to_mat4_in(
+        &self,
+        origin: (f32, f32, f32),
+        basis: (f32, f32),
+        font_size: f32,
+        root_font_size: f32,
+        viewport: (f32, f32),
+    ) -> Mat4;
+    /// The computed-style serialization (`none`, `matrix(...)`,
+    /// or `matrix3d(...)`): the composed matrix *without* the
+    /// transform-origin wrap, per CSSOM.
+    fn computed_css(
+        &self,
+        basis: (f32, f32),
+        font_size: f32,
+        root_font_size: f32,
+        viewport: (f32, f32),
+    ) -> String;
 }
 
 impl TransformListExt for TransformList {
@@ -793,16 +1146,49 @@ impl TransformListExt for TransformList {
         root_font_size: f32,
         viewport: (f32, f32),
     ) -> Affine {
-        let mut m = Affine::identity();
+        self.to_mat4_in(
+            (origin.0, origin.1, 0.0),
+            basis,
+            font_size,
+            root_font_size,
+            viewport,
+        )
+        .project_to_affine(origin)
+    }
+
+    fn to_mat4_in(
+        &self,
+        origin: (f32, f32, f32),
+        basis: (f32, f32),
+        font_size: f32,
+        root_font_size: f32,
+        viewport: (f32, f32),
+    ) -> Mat4 {
+        // Spec order: M = F1 * F2 * … * Fn (leftmost outermost).
+        // Record 181 fix: the old 2D composition applied the
+        // functions in the opposite order (`translate(10px)
+        // scale(2)` scaled the translation too).
+        let mut m = Mat4::identity();
         for f in self {
-            m = m.then(f.to_affine(basis, font_size, root_font_size, viewport));
+            m = m.mul(f.to_mat4(basis, font_size, root_font_size, viewport));
         }
-        // `T(origin) * M * T(-origin)` in matrix order: the
-        // -origin translation is applied first, then `M`, then
-        // +origin.
-        Affine::translate(-origin.0, -origin.1)
-            .then(m)
-            .then(Affine::translate(origin.0, origin.1))
+        Mat4::translate(origin.0, origin.1, origin.2)
+            .mul(m)
+            .mul(Mat4::translate(-origin.0, -origin.1, -origin.2))
+    }
+
+    fn computed_css(
+        &self,
+        basis: (f32, f32),
+        font_size: f32,
+        root_font_size: f32,
+        viewport: (f32, f32),
+    ) -> String {
+        if self.is_empty() {
+            return "none".to_string();
+        }
+        self.to_mat4_in((0.0, 0.0, 0.0), basis, font_size, root_font_size, viewport)
+            .to_css()
     }
 }
 
@@ -1725,7 +2111,8 @@ pub struct BorderRadius {
 /// percentage resolves against `sqrt(w² + h²) / sqrt(2)`, per
 /// css-shapes). `round` reuses `BorderRadius` (horizontal radii
 /// only — the `/` vertical set is dropped, like `border-radius`).
-/// `url()` references are out of scope and fall back to `Raw`.
+/// `url(#id)` references an SVG `<clipPath>` (record 182);
+/// external URLs fall back to `Raw`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClipPath {
     None,
@@ -1757,6 +2144,13 @@ pub enum ClipPath {
         d: String,
         even_odd: bool,
     },
+    /// `url(#id)` referencing an SVG `<clipPath>` element
+    /// (record 182). The fragment id, without `#`. Resolved at
+    /// paint time against the document's clipPath defs; layout
+    /// cannot resolve it (no DOM access in the clip resolver).
+    /// Only same-document fragment references are modelled — an
+    /// external URL stays `Raw` (dropped), never fetched.
+    Url(String),
 }
 
 /// One axis of a `clip-path` `at <position>`: an offset from the
@@ -1957,6 +2351,16 @@ pub enum PseudoClass {
     /// `:host`; `Some` = argument selector list matched against
     /// the host element itself.
     Host(Option<Vec<Selector>>),
+    /// `:host-context(<compound>)` (Shadow DOM completion):
+    /// matches the shadow host when the host or an outer-tree
+    /// ancestor matches the argument compound.
+    HostContext(Vec<Selector>),
+    /// `::slotted(<compound>)` (Shadow DOM completion): parsed
+    /// from the double-colon form but stored as a pseudo-class
+    /// part, because it carries an argument and styles a real
+    /// element (the assigned light child), not a generated box.
+    /// Only meaningful in a shadow sheet, in the last compound.
+    Slotted(Vec<Selector>),
 }
 
 impl PseudoClass {
@@ -1978,6 +2382,24 @@ impl PseudoClass {
                     .and_then(|a| a.iter().map(|s| s.specificity()).max())
                     .unwrap_or((0, 0, 0));
                 (arg.0, arg.1 + 1, arg.2)
+            }
+            // `:host-context()` = one pseudo-class plus argument;
+            // `::slotted()` = one pseudo-element plus argument.
+            PseudoClass::HostContext(args) => {
+                let arg = args
+                    .iter()
+                    .map(|s| s.specificity())
+                    .max()
+                    .unwrap_or((0, 0, 0));
+                (arg.0, arg.1 + 1, arg.2)
+            }
+            PseudoClass::Slotted(args) => {
+                let arg = args
+                    .iter()
+                    .map(|s| s.specificity())
+                    .max()
+                    .unwrap_or((0, 0, 0));
+                (arg.0, arg.1, arg.2 + 1)
             }
             _ => (0, 1, 0),
         }
@@ -2031,6 +2453,10 @@ impl PseudoClass {
             PseudoClass::Has(args) => format!(":has({})", list(args)),
             PseudoClass::Host(None) => ":host".to_string(),
             PseudoClass::Host(Some(args)) => format!(":host({})", list(args)),
+            PseudoClass::HostContext(args) => {
+                format!(":host-context({})", list(args))
+            }
+            PseudoClass::Slotted(args) => format!("::slotted({})", list(args)),
         }
     }
 }
@@ -2620,6 +3046,9 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "line-clamp",
     "-webkit-line-clamp",
     "clip-path",
+    "clip-rule",
+    "text-anchor",
+    "dominant-baseline",
     "backdrop-filter",
     "object-fit",
     "object-position",
@@ -2629,6 +3058,11 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "transform",
     "transform-origin",
     "transform-box",
+    // Record 181: 3D transform properties (2D projection).
+    "transform-style",
+    "perspective",
+    "perspective-origin",
+    "backface-visibility",
     "will-change",
     "transition",
     "transition-property",
@@ -2818,6 +3252,51 @@ pub fn grammar_checked_value(prop: &str, value: &str) -> Option<bool> {
         ),
         "isolation" => Some(matches!(lower.as_str(), "auto" | "isolate")),
         "empty-cells" => Some(matches!(lower.as_str(), "show" | "hide")),
+        "transform-style" => Some(matches!(lower.as_str(), "flat" | "preserve-3d")),
+        "backface-visibility" => Some(matches!(lower.as_str(), "visible" | "hidden")),
+        "perspective" => Some(
+            lower == "none"
+                || matches!(
+                    parse_value(value),
+                    Value::Length(v) | Value::Em(v) | Value::Rem(v)
+                        | Value::Vh(v) | Value::Vw(v)
+                        if v >= 0.0
+                )
+                || matches!(parse_value(value), Value::Calc(_)),
+        ),
+        // Record 181: a transform list is valid iff it parses
+        // as one (the style Proxy and CSS.supports share this,
+        // so `el.style.transform = "matrix(1, 2)"` is rejected
+        // instead of stored verbatim).
+        "transform" => Some(
+            lower == "none" || parse_transform_list(value).is_some(),
+        ),
+        // Origins: 1-3 (transform) / 1-4 (perspective, keyword
+        // offsets) components, each a keyword, length,
+        // percentage, or calc().
+        "transform-origin" | "perspective-origin" => {
+            let toks: Vec<&str> = value.split_whitespace().collect();
+            let max = if prop == "transform-origin" { 3 } else { 4 };
+            Some(
+                !toks.is_empty()
+                    && toks.len() <= max
+                    && toks.iter().all(|t| {
+                        matches!(
+                            t.to_ascii_lowercase().as_str(),
+                            "left" | "center" | "right" | "top" | "bottom"
+                        ) || matches!(
+                            parse_value(t),
+                            Value::Length(_)
+                                | Value::Percentage(_)
+                                | Value::Em(_)
+                                | Value::Rem(_)
+                                | Value::Vh(_)
+                                | Value::Vw(_)
+                                | Value::Calc(_)
+                        )
+                    }),
+            )
+        }
         "float" => Some(matches!(
             lower.as_str(),
             "none" | "left" | "right" | "inline-start" | "inline-end"
@@ -3838,6 +4317,8 @@ fn pseudo_class_name(pc: &PseudoClass) -> String {
         PseudoClass::Is(_) => "is",
         PseudoClass::Where(_) => "where",
         PseudoClass::Host(_) => "host",
+        PseudoClass::HostContext(_) => "host-context",
+        PseudoClass::Slotted(_) => "slotted",
         PseudoClass::Has(_) => "has",
     }
     .to_string()
@@ -5201,6 +5682,17 @@ impl<'a> SelectorParser<'a> {
                 "first-letter" => Some(PseudoOut::Element(PseudoElement::FirstLetter)),
                 "marker" => Some(PseudoOut::Element(PseudoElement::Marker)),
                 "selection" => Some(PseudoOut::Element(PseudoElement::Selection)),
+                // `::slotted(<compound>)`: functional, argument
+                // required; stored as a pseudo-class part (see
+                // `PseudoClass::Slotted`).
+                "slotted" => {
+                    let arg = self.read_paren_arg()?;
+                    let list = parse_forgiving_selector_list(&arg);
+                    if list.is_empty() {
+                        return None;
+                    }
+                    Some(PseudoOut::Class(PseudoClass::Slotted(list)))
+                }
                 _ => None,
             };
         }
@@ -5260,9 +5752,16 @@ impl<'a> SelectorParser<'a> {
                     _ => PseudoClass::Has(list),
                 }
             }
-            // Record 160: `:host` and `:host(<compound>)`.
-            // `:host-context()` is not built; it falls through to
-            // unknown and invalidates the selector.
+            // Record 160: `:host` and `:host(<compound>)`;
+            // `:host-context(<compound>)` (Shadow DOM completion).
+            "host-context" => {
+                let arg = self.read_paren_arg()?;
+                let list = parse_forgiving_selector_list(&arg);
+                if list.is_empty() {
+                    return None;
+                }
+                PseudoClass::HostContext(list)
+            }
             "host" => {
                 if self.peek() == Some('(') {
                     let arg = self.read_paren_arg()?;
@@ -6036,6 +6535,12 @@ fn fmt_clip_position(position: (ClipEdgeOffset, ClipEdgeOffset)) -> String {
 /// keeps the `Raw` fallback (the declaration is dropped). `url()`
 /// references are out of scope, and `calc()`- / `var()`-bearing
 /// values drop (record 99 behaviour, kept for every shape).
+/// Parse a `clip-path` value (also used for the SVG
+/// presentation attribute, record 182).
+pub fn parse_clip_path_value(raw: &str) -> Option<Value> {
+    parse_clip_path(raw)
+}
+
 fn parse_clip_path(raw: &str) -> Option<Value> {
     let raw = raw.trim();
     if raw.eq_ignore_ascii_case("none") {
@@ -6053,6 +6558,23 @@ fn parse_clip_path(raw: &str) -> Option<Value> {
         return parse_clip_path_inset(raw);
     }
     let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("url(") {
+        // Record 182: `url(#id)` / `url("#id")` — same-document
+        // clipPath reference only. The id is case-sensitive, so
+        // read it from the original text.
+        let inner = raw.get(4..)?.strip_suffix(')')?.trim();
+        let inner = inner
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| inner.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(inner)
+            .trim();
+        let id = inner.strip_prefix('#')?;
+        if id.is_empty() || id.contains(char::is_whitespace) {
+            return None;
+        }
+        return Some(Value::ClipPath(ClipPath::Url(id.to_string())));
+    }
     // `path()` data is case-sensitive (`M` vs `m`), so it is
     // read from the original text, not the lowered copy.
     if lower.starts_with("path(") {
@@ -6941,8 +7463,12 @@ pub fn parse_value(raw: &str) -> Value {
             return Value::Transform(list);
         }
     if s.split_whitespace().count() == 1
-        && s.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
+        // A CSS identifier — digits allowed after the first
+        // character (`preserve-3d`, record 181).
         return Value::Keyword(lower);
     }
     Value::Raw(s.to_string())
@@ -7367,6 +7893,24 @@ fn parse_transform_list(s: &str) -> Option<TransformList> {
         CssLength::from_value(&parse_value(tok))
     };
     let num = |tok: &str| -> Option<f32> { tok.trim().parse::<f32>().ok() };
+    // A scale factor: `<number>` or `<percentage>` (`150%` = 1.5).
+    let factor = |tok: &str| -> Option<f32> {
+        let t = tok.trim();
+        if let Some(p) = t.strip_suffix('%') {
+            p.trim().parse::<f32>().ok().map(|v| v / 100.0)
+        } else {
+            t.parse::<f32>().ok()
+        }
+    };
+    // A z-axis length: percentages are invalid for translateZ /
+    // the z of translate3d / perspective() (no reference box
+    // depth), so they fail the whole declaration.
+    let zlen = |tok: &str| -> Option<CssLength> {
+        match len(tok)? {
+            CssLength::Percentage(_) => None,
+            l => Some(l),
+        }
+    };
     loop {
         while i < bytes.len() && (bytes[i] as char).is_whitespace() {
             i += 1;
@@ -7374,9 +7918,11 @@ fn parse_transform_list(s: &str) -> Option<TransformList> {
         if i >= bytes.len() {
             break;
         }
-        // Function name, up to '('.
+        // Function name, up to '(' — alphanumeric so the 3D
+        // names (`translate3d`, `matrix3d`, `rotate3d`) scan
+        // whole instead of stopping at the digit.
         let name_start = i;
-        while i < bytes.len() && (bytes[i] as char).is_ascii_alphabetic() {
+        while i < bytes.len() && (bytes[i] as char).is_ascii_alphanumeric() {
             i += 1;
         }
         if i == name_start || i >= bytes.len() || bytes[i] != b'(' {
@@ -7436,21 +7982,21 @@ fn parse_transform_list(s: &str) -> Option<TransformList> {
                 if args.is_empty() || args.len() > 2 {
                     return None;
                 }
-                let sx = num(args[0])?;
-                let sy = if args.len() == 2 { num(args[1])? } else { sx };
+                let sx = factor(args[0])?;
+                let sy = if args.len() == 2 { factor(args[1])? } else { sx };
                 TransformFunction::Scale(sx, sy)
             }
             "scalex" => {
                 if args.len() != 1 {
                     return None;
                 }
-                TransformFunction::ScaleX(num(args[0])?)
+                TransformFunction::ScaleX(factor(args[0])?)
             }
             "scaley" => {
                 if args.len() != 1 {
                     return None;
                 }
-                TransformFunction::ScaleY(num(args[0])?)
+                TransformFunction::ScaleY(factor(args[0])?)
             }
             "rotate" => {
                 if args.len() != 1 {
@@ -7480,6 +8026,101 @@ fn parse_transform_list(s: &str) -> Option<TransformList> {
                     return None;
                 }
                 TransformFunction::SkewY(parse_angle_value(args[0])?)
+            }
+            "translate3d" => {
+                if args.len() != 3 {
+                    return None;
+                }
+                TransformFunction::Translate3d(
+                    len(args[0])?,
+                    len(args[1])?,
+                    zlen(args[2])?,
+                )
+            }
+            "translatez" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                TransformFunction::TranslateZ(zlen(args[0])?)
+            }
+            "scale3d" => {
+                if args.len() != 3 {
+                    return None;
+                }
+                TransformFunction::Scale3d(
+                    factor(args[0])?,
+                    factor(args[1])?,
+                    factor(args[2])?,
+                )
+            }
+            "scalez" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                TransformFunction::ScaleZ(factor(args[0])?)
+            }
+            "rotatex" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                TransformFunction::RotateX(parse_angle_value(args[0])?)
+            }
+            "rotatey" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                TransformFunction::RotateY(parse_angle_value(args[0])?)
+            }
+            "rotatez" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                TransformFunction::RotateZ(parse_angle_value(args[0])?)
+            }
+            "rotate3d" => {
+                if args.len() != 4 {
+                    return None;
+                }
+                TransformFunction::Rotate3d(
+                    num(args[0])?,
+                    num(args[1])?,
+                    num(args[2])?,
+                    parse_angle_value(args[3])?,
+                )
+            }
+            "perspective" => {
+                if args.len() != 1 {
+                    return None;
+                }
+                if args[0].eq_ignore_ascii_case("none") {
+                    // `perspective(none)` is the identity.
+                    TransformFunction::PerspectiveNone
+                } else {
+                    let d = zlen(args[0])?;
+                    // `perspective()` requires a positive length.
+                    let positive = match d {
+                        CssLength::Px(v)
+                        | CssLength::Em(v)
+                        | CssLength::Rem(v)
+                        | CssLength::Vh(v)
+                        | CssLength::Vw(v) => v > 0.0,
+                        CssLength::Percentage(_) => false,
+                    };
+                    if !positive {
+                        return None;
+                    }
+                    TransformFunction::Perspective(d)
+                }
+            }
+            "matrix3d" => {
+                if args.len() != 16 {
+                    return None;
+                }
+                let mut m = [0.0f32; 16];
+                for (k, t) in args.iter().enumerate() {
+                    m[k] = num(t)?;
+                }
+                TransformFunction::Matrix3d(m)
             }
             "matrix" => {
                 if args.len() != 6 {
@@ -8666,6 +9307,7 @@ impl fmt::Display for ClipPath {
                     write!(f, "path(\"{d}\")")
                 }
             }
+            ClipPath::Url(id) => write!(f, "url(#{id})"),
         }
     }
 }
@@ -8897,11 +9539,38 @@ impl fmt::Display for Value {
                         TransformFunction::Rotate(a) => write!(f, "rotate({a}deg)")?,
                         TransformFunction::SkewX(a) => write!(f, "skewX({a}deg)")?,
                         TransformFunction::SkewY(a) => write!(f, "skewY({a}deg)")?,
+                        TransformFunction::Translate3d(x, y, z) => {
+                            write!(f, "translate3d({x}, {y}, {z})")?
+                        }
+                        TransformFunction::TranslateZ(z) => {
+                            write!(f, "translateZ({z})")?
+                        }
+                        TransformFunction::Scale3d(sx, sy, sz) => {
+                            write!(f, "scale3d({sx}, {sy}, {sz})")?
+                        }
+                        TransformFunction::ScaleZ(sz) => write!(f, "scaleZ({sz})")?,
+                        TransformFunction::RotateX(a) => write!(f, "rotateX({a}deg)")?,
+                        TransformFunction::RotateY(a) => write!(f, "rotateY({a}deg)")?,
+                        TransformFunction::RotateZ(a) => write!(f, "rotateZ({a}deg)")?,
+                        TransformFunction::Rotate3d(x, y, z, a) => {
+                            write!(f, "rotate3d({x}, {y}, {z}, {a}deg)")?
+                        }
                         TransformFunction::Matrix(m) => write!(
                             f,
                             "matrix({}, {}, {}, {}, {}, {})",
                             m[0], m[1], m[2], m[3], m[4], m[5]
                         )?,
+                        TransformFunction::Matrix3d(m) => {
+                            let parts: Vec<String> =
+                                m.iter().map(|v| v.to_string()).collect();
+                            write!(f, "matrix3d({})", parts.join(", "))?
+                        }
+                        TransformFunction::Perspective(d) => {
+                            write!(f, "perspective({d})")?
+                        }
+                        TransformFunction::PerspectiveNone => {
+                            write!(f, "perspective(none)")?
+                        }
                     }
                 }
                 Ok(())
@@ -9055,6 +9724,40 @@ mod tests {
 
     fn decl_entry<'a>(rule: &'a Rule, prop: &str) -> Option<&'a Declaration> {
         rule.declarations.iter().find(|d| d.property == prop)
+    }
+
+    #[test]
+    fn host_context_and_slotted_parse_specificity_serialize() {
+        let sheet = Stylesheet::parse(
+            ":host-context(.dark) { color: red; } \
+             ::slotted(span.note) { color: blue; } \
+             .wrap ::slotted(*) { margin: 0; } \
+             :host(.on) { color: green; }",
+        );
+        assert_eq!(sheet.rules.len(), 4, "errors: {:?}", sheet.errors);
+        assert_eq!(
+            sheet.rules[0].selectors[0].to_css(),
+            ":host-context(.dark)"
+        );
+        // pseudo-class (0,1,0) + argument class (0,1,0)
+        assert_eq!(sheet.rules[0].selectors[0].specificity(), (0, 2, 0));
+        assert_eq!(
+            sheet.rules[1].selectors[0].to_css(),
+            "::slotted(span.note)"
+        );
+        // pseudo-element (0,0,1) + argument (0,1,1)
+        assert_eq!(sheet.rules[1].selectors[0].specificity(), (0, 1, 2));
+        assert_eq!(
+            sheet.rules[2].selectors[0].to_css(),
+            ".wrap ::slotted(*)"
+        );
+        // Bare ::slotted / :host-context without argument and
+        // single-colon :slotted are invalid selectors.
+        let bad = Stylesheet::parse(
+            "::slotted { color: red; } :host-context { color: red; } \
+             :slotted(span) { color: red; }",
+        );
+        assert_eq!(bad.rules.len(), 0, "rules: {:?}", bad.rules.len());
     }
 
     #[test]
@@ -9862,13 +10565,18 @@ mod tests {
         let (x, y) = list.to_affine((0.0, 0.0)).apply(1.0, 0.0);
         assert!(x.abs() < 1e-5, "x={x}");
         assert!((y - 1.0).abs() < 1e-5, "y={y}");
-        // Order: translate then scale applies the translate first.
+        // Order (spec, record 181): the leftmost function is
+        // outermost — `translate(10px) scale(2)` scales the
+        // point first, then translates by an unscaled 10px:
+        // (1, 0) -> scale -> (2, 0) -> translate -> (12, 0).
+        // (The pre-181 composition gave 22, scaling the
+        // translation too.)
         let list = match parse_value("translate(10px, 0px) scale(2)") {
             Value::Transform(l) => l,
             _ => panic!("expected Transform"),
         };
         let (x, y) = list.to_affine((0.0, 0.0)).apply(1.0, 0.0);
-        assert!((x - 22.0).abs() < 1e-5, "x={x}");
+        assert!((x - 12.0).abs() < 1e-5, "x={x}");
         assert!(y.abs() < 1e-5, "y={y}");
         // Origin wrapping: rotate(90deg) about (10, 0) leaves the
         // origin point itself fixed.
@@ -9891,6 +10599,192 @@ mod tests {
         assert!((x - 7.0).abs() < 1e-4, "x={x}");
         assert!((y + 2.0).abs() < 1e-4, "y={y}");
         assert!(Affine::scale(0.0, 1.0).invert().is_none());
+    }
+
+    #[test]
+    fn transform_3d_parse_and_project() {
+        // Record 181: every 3D function parses to its typed form.
+        assert_eq!(
+            parse_value("translate3d(10px, 20px, 30px)"),
+            Value::Transform(vec![TransformFunction::Translate3d(
+                CssLength::Px(10.0),
+                CssLength::Px(20.0),
+                CssLength::Px(30.0),
+            )])
+        );
+        assert_eq!(
+            parse_value("translateZ(-5px)"),
+            Value::Transform(vec![TransformFunction::TranslateZ(CssLength::Px(-5.0))])
+        );
+        assert_eq!(
+            parse_value("scale3d(2, 3, 4)"),
+            Value::Transform(vec![TransformFunction::Scale3d(2.0, 3.0, 4.0)])
+        );
+        assert_eq!(
+            parse_value("scaleZ(50%)"),
+            Value::Transform(vec![TransformFunction::ScaleZ(0.5)])
+        );
+        assert_eq!(
+            parse_value("rotateX(45deg)"),
+            Value::Transform(vec![TransformFunction::RotateX(45.0)])
+        );
+        assert_eq!(
+            parse_value("rotateY(0.5turn)"),
+            Value::Transform(vec![TransformFunction::RotateY(180.0)])
+        );
+        assert_eq!(
+            parse_value("rotateZ(90deg)"),
+            Value::Transform(vec![TransformFunction::RotateZ(90.0)])
+        );
+        assert_eq!(
+            parse_value("rotate3d(1, 1, 0, 45deg)"),
+            Value::Transform(vec![TransformFunction::Rotate3d(1.0, 1.0, 0.0, 45.0)])
+        );
+        assert_eq!(
+            parse_value("perspective(500px)"),
+            Value::Transform(vec![TransformFunction::Perspective(CssLength::Px(500.0))])
+        );
+        let m3 = parse_value(
+            "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1)",
+        );
+        assert_eq!(
+            m3,
+            Value::Transform(vec![TransformFunction::Matrix3d([
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0,
+                20.0, 30.0, 1.0,
+            ])])
+        );
+        // Invalid 3D values fall through to Raw (declaration dropped).
+        assert!(matches!(parse_value("translateZ(10%)"), Value::Raw(_)));
+        assert!(matches!(parse_value("translate3d(0, 0, 10%)"), Value::Raw(_)));
+        assert!(matches!(parse_value("perspective(0px)"), Value::Raw(_)));
+        assert!(matches!(parse_value("perspective(-100px)"), Value::Raw(_)));
+        assert!(matches!(parse_value("matrix3d(1, 2, 3)"), Value::Raw(_)));
+        // Serialization round-trips through Display.
+        for src in [
+            "translate3d(10px, 20px, 30px)",
+            "translateZ(-5px)",
+            "scale3d(2, 3, 4)",
+            "rotateX(45deg)",
+            "rotate3d(1, 1, 0, 45deg)",
+            "perspective(500px)",
+        ] {
+            assert_eq!(format!("{}", parse_value(src)), src, "round-trip {src}");
+        }
+
+        let affine_of = |src: &str| match parse_value(src) {
+            Value::Transform(l) => l.to_affine((0.0, 0.0)),
+            _ => panic!("expected Transform for {src}"),
+        };
+        // Orthographic (no perspective): z is dropped.
+        assert_eq!(affine_of("translate3d(10px, 20px, 999px)"), Affine::translate(10.0, 20.0));
+        assert_eq!(affine_of("scale3d(2, 3, 99)"), Affine::scale(2.0, 3.0));
+        assert_eq!(affine_of("translateZ(100px)"), Affine::identity());
+        assert_eq!(affine_of("scaleZ(5)"), Affine::identity());
+        // rotateX(90deg) collapses height to ~0; rotateY(90deg)
+        // collapses width. rotateX(60deg) scales y by cos60=0.5.
+        let a = affine_of("rotateX(90deg)");
+        assert!(a.d.abs() < 1e-5 && (a.a - 1.0).abs() < 1e-5, "{a:?}");
+        let a = affine_of("rotateY(90deg)");
+        assert!(a.a.abs() < 1e-5 && (a.d - 1.0).abs() < 1e-5, "{a:?}");
+        let a = affine_of("rotateX(60deg)");
+        assert!((a.d - 0.5).abs() < 1e-5, "{a:?}");
+        // rotate3d about z == rotate; about x == rotateX.
+        assert_eq!(affine_of("rotate3d(0, 0, 1, 90deg)"), affine_of("rotate(90deg)"));
+        assert_eq!(affine_of("rotate3d(2, 0, 0, 60deg)"), affine_of("rotateX(60deg)"));
+        // Zero axis is identity.
+        assert_eq!(affine_of("rotate3d(0, 0, 0, 45deg)"), Affine::identity());
+
+        // Perspective divide: perspective(500px) translateZ(100px)
+        // scales by 1/(1-100/500) = 1.25 exactly (w constant).
+        let a = affine_of("perspective(500px) translateZ(100px)");
+        assert!((a.a - 1.25).abs() < 1e-6 && (a.d - 1.25).abs() < 1e-6, "{a:?}");
+        // translateZ(-500px) at d=500: 1/(1+1) = 0.5.
+        let a = affine_of("perspective(500px) translateZ(-500px)");
+        assert!((a.a - 0.5).abs() < 1e-6, "{a:?}");
+        // Spec order matters: translateZ then perspective in the
+        // list means perspective is innermost (applied to the
+        // z=0 plane first) — no scaling.
+        let a = affine_of("translateZ(100px) perspective(500px)");
+        assert!((a.a - 1.0).abs() < 1e-6, "{a:?}");
+        // Perspective + rotateX linearized at the origin: the
+        // origin stays fixed, y-scale is cos(60)=0.5 at origin.
+        let list = match parse_value("perspective(500px) rotateX(60deg)") {
+            Value::Transform(l) => l,
+            _ => panic!("expected Transform"),
+        };
+        let a = list.to_affine((50.0, 50.0));
+        let (x, y) = a.apply(50.0, 50.0);
+        assert!((x - 50.0).abs() < 1e-4 && (y - 50.0).abs() < 1e-4, "({x}, {y})");
+        assert!((a.d - 0.5).abs() < 1e-4, "{a:?}");
+        // The exact projected point below the origin comes
+        // toward the viewer (z>0) and magnifies: y=100 rel +50,
+        // Y=25, z=50*sin60=43.3, w=1-43.3/500=0.9134,
+        // y' = 50 + 25/0.9134 = 77.37 (affine tangent: 75).
+        let m = list.to_mat4_in((50.0, 50.0, 0.0), (0.0, 0.0), 16.0, 16.0, (0.0, 0.0));
+        let (px, py) = m.project_point(50.0, 100.0);
+        assert!((px - 50.0).abs() < 1e-4 && (py - 77.37).abs() < 0.01, "({px}, {py})");
+
+        // Origin z: rotateX(90deg) about origin z=10 — the
+        // origin point (0,0) maps to y = ... T(o) R T(-o) with
+        // o=(0,0,10): point (0,0,0) -> rel (0,0,-10) -> rotateX90
+        // -> (0, 10, 0) -> +o -> (0, 10, 10), projected y=10.
+        let list = match parse_value("rotateX(90deg)") {
+            Value::Transform(l) => l,
+            _ => panic!("expected Transform"),
+        };
+        let m = list.to_mat4_in((0.0, 0.0, 10.0), (0.0, 0.0), 16.0, 16.0, (0.0, 0.0));
+        let (px, py) = m.project_point(0.0, 0.0);
+        assert!(px.abs() < 1e-4 && (py - 10.0).abs() < 1e-4, "({px}, {py})");
+
+        // Computed serialization: matrix() for 2D results
+        // (including 3D functions that compose to 2D),
+        // matrix3d(...) when the result is genuinely 3D.
+        let computed = |src: &str| match parse_value(src) {
+            Value::Transform(l) => l.computed_css((0.0, 0.0), 16.0, 16.0, (0.0, 0.0)),
+            _ => panic!("expected Transform for {src}"),
+        };
+        assert_eq!(computed("translate(10px, 20px)"), "matrix(1, 0, 0, 1, 10, 20)");
+        assert_eq!(
+            computed("translate3d(10px, 20px, 0px)"),
+            "matrix(1, 0, 0, 1, 10, 20)"
+        );
+        assert_eq!(
+            computed("translate3d(10px, 20px, 30px)"),
+            "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1)"
+        );
+        assert!(computed("rotateX(45deg)").starts_with("matrix3d("));
+        assert!(computed("perspective(500px)").starts_with("matrix3d("));
+        assert_eq!(computed("rotate(0deg)"), "matrix(1, 0, 0, 1, 0, 0)");
+        let empty: TransformList = Vec::new();
+        assert_eq!(empty.computed_css((0.0, 0.0), 16.0, 16.0, (0.0, 0.0)), "none");
+
+        // Backface normal: rotateY(180) faces away, scaleX(-1)
+        // is a front-facing mirror.
+        let normal_z = |src: &str| match parse_value(src) {
+            Value::Transform(l) => l
+                .to_mat4_in((0.0, 0.0, 0.0), (0.0, 0.0), 16.0, 16.0, (0.0, 0.0))
+                .normal_z(),
+            _ => panic!("expected Transform for {src}"),
+        };
+        assert!(normal_z("rotateY(180deg)") < 0.0);
+        assert!(normal_z("rotateX(180deg)") < 0.0);
+        assert!(normal_z("scaleX(-1)") > 0.0);
+        assert!(normal_z("rotateY(45deg)") > 0.0);
+
+        // CSS.supports grammar for the new properties.
+        assert!(supports_declaration("transform", "translate3d(0, 0, 0)"));
+        assert!(supports_declaration("transform-style", "preserve-3d"));
+        assert!(!supports_declaration("transform-style", "wobbly"));
+        assert!(supports_declaration("backface-visibility", "hidden"));
+        assert!(supports_declaration("perspective", "500px"));
+        assert!(supports_declaration("perspective", "none"));
+        assert!(!supports_declaration("perspective", "-5px"));
+        assert!(supports_declaration("perspective", "0px"));
+        assert!(supports_declaration("transform", "perspective(none)"));
+        assert!(!supports_declaration("transform", "matrix(1, 2)"));
+        assert!(supports_declaration("transform-origin", "left center 6px"));
+        assert!(supports_declaration("perspective-origin", "bottom right"));
     }
 
     #[test]
@@ -10677,8 +11571,11 @@ mod tests {
                 even_odd: true,
             }))
         );
-        // `url()` is out of scope (record 113).
-        assert!(matches!(decl(&sheet.rules[9], "clip-path"), Some(Value::Raw(_))));
+        // `url(#id)` references a <clipPath> (record 182).
+        assert_eq!(
+            decl(&sheet.rules[9], "clip-path"),
+            Some(&Value::ClipPath(ClipPath::Url("clip".to_string())))
+        );
         // Odd point count: the last segment is one length, not a point.
         assert!(matches!(decl(&sheet.rules[10], "clip-path"), Some(Value::Raw(_))));
         // A one-point polygon parses (it encloses no area, so it
@@ -10710,6 +11607,7 @@ mod tests {
         round_trip(decl(&sheet.rules[5], "clip-path").unwrap());
         round_trip(decl(&sheet.rules[7], "clip-path").unwrap());
         round_trip(decl(&sheet.rules[8], "clip-path").unwrap());
+        round_trip(decl(&sheet.rules[9], "clip-path").unwrap());
     }
 
     #[test]

@@ -244,13 +244,28 @@ pub fn classify_style_change(old: &ComputedStyle, new: &ComputedStyle) -> Damage
     // patch — the list must be rebuilt). `transform-origin`/
     // `transform-box` only change the resolved matrix, so they
     // ride along.
+    // Record 181: `perspective` / `transform-style` /
+    // `backface-visibility` changes repaint (children's
+    // matrices move; backface toggles whether items exist at
+    // all, which a compositing patch cannot express).
+    if old.perspective != new.perspective
+        || old.perspective_origin != new.perspective_origin
+        || old.transform_style != new.transform_style
+        || old.backface_visibility != new.backface_visibility
+    {
+        return DamageKind::PaintOnly;
+    }
     if old.transform != new.transform
         || old.transform_origin != new.transform_origin
         || old.transform_box != new.transform_box
         || old.opacity != new.opacity
     {
         let crosses_context = (old.opacity < 1.0) != (new.opacity < 1.0)
-            || old.transform.is_empty() != new.transform.is_empty();
+            || old.transform.is_empty() != new.transform.is_empty()
+            // A backface-hidden element flipping facing gains /
+            // loses its painted items — rebuild, don't patch.
+            || new.backface_visibility
+                == crate::BackfaceVisibility::Hidden;
         let paint_changed = old.color != new.color
             || old.background != new.background
             || old.border_radius != new.border_radius
@@ -346,7 +361,7 @@ fn has_outside_resolving_descendant(
                 child,
                 positioned_above
                     || is_positioned(style.position)
-                    || !style.transform.is_empty(),
+                    || style.is_transform_containing_block(),
                 root_positioned,
             ) {
                 return true;
@@ -519,7 +534,7 @@ pub fn unsafe_layout_root_reason(
         dom,
         styles,
         root,
-        is_positioned(style.position) || !style.transform.is_empty(),
+        is_positioned(style.position) || style.is_transform_containing_block(),
     ) {
         return Some(
             "subtree has an absolutely-positioned descendant whose containing block \
@@ -3485,6 +3500,7 @@ mod tests {
         origin.transform_origin = TransformOrigin {
             x: OriginComponent::Percentage(0.0),
             y: OriginComponent::Percentage(0.0),
+            z: CssLength::Px(0.0),
         };
         assert_eq!(
             classify_style_change(&transformed, &origin),

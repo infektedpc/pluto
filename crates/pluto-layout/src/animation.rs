@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use pluto_css::{
     Animation, CalcCtx, CalcNumber, CssLength, Easing, KeyframeSelector, Keyframes,
-    TransformFunction, TransformList, Transition, Value,
+    TransformFunction, TransformList, TransformListExt, Transition, Value,
 };
 /// Re-exported for the tab thread, which builds [`AnimTiming`]
 /// from WAAPI specs (M6 Phase 3, Rec 11).
@@ -241,65 +241,227 @@ fn css_length_px(l: CssLength, ctx: &CalcCtx) -> f32 {
     }
 }
 
-/// Interpolate two transform lists function-by-function. The
-/// lists must have the same length and matching function kinds;
-/// lengths resolve to px through `ctx` and re-emit as `Px`.
-/// Anything else is a discrete change (`None`).
+/// Interpolate two transform lists (record 181).
+///
+/// Matching function lists interpolate component-wise, with the
+/// primitive equivalences CSS Transforms 2 defines
+/// (`translate` ≡ `translate3d` with z=0, `scale` ≡ `scale3d`
+/// with z=1, `rotate` ≡ `rotateZ`, `matrix` ≡ `matrix3d`, and
+/// the single-axis forms against their 3d forms). An empty list
+/// (`none`) pads with the identity of each function on the
+/// other side. Anything else — different lengths, mismatched
+/// kinds — falls back to composing both sides to 4×4 matrices
+/// and lerping the 16 components, the same component-wise
+/// approach the pre-181 code used for `matrix()` pairs. That
+/// is NOT the spec's matrix decomposition (no quaternion slerp:
+/// a mismatched rotate interpolation shrinks through the
+/// middle instead of rotating at constant scale) — documented,
+/// and matching-list interpolation (the common authored shape)
+/// is exact.
 fn lerp_transform(
     a: &[TransformFunction],
     b: &[TransformFunction],
     t: f32,
     ctx: &CalcCtx,
 ) -> Option<TransformList> {
-    if a.len() != b.len() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(a.len());
-    for (fa, fb) in a.iter().zip(b.iter()) {
-        let f = match (fa, fb) {
-            (
-                TransformFunction::Translate(ax, ay),
-                TransformFunction::Translate(bx, by),
-            ) => TransformFunction::Translate(
-                CssLength::Px(lerp_len(*ax, *bx, t, ctx)),
-                CssLength::Px(lerp_len(*ay, *by, t, ctx)),
+    use TransformFunction as F;
+    let identity_of = |f: &F| -> F {
+        match f {
+            F::Translate(..) => F::Translate(CssLength::Px(0.0), CssLength::Px(0.0)),
+            F::TranslateX(_) => F::TranslateX(CssLength::Px(0.0)),
+            F::TranslateY(_) => F::TranslateY(CssLength::Px(0.0)),
+            F::Translate3d(..) => F::Translate3d(
+                CssLength::Px(0.0),
+                CssLength::Px(0.0),
+                CssLength::Px(0.0),
             ),
-            (TransformFunction::TranslateX(ax), TransformFunction::TranslateX(bx)) => {
-                TransformFunction::TranslateX(CssLength::Px(lerp_len(*ax, *bx, t, ctx)))
+            F::TranslateZ(_) => F::TranslateZ(CssLength::Px(0.0)),
+            F::Scale(..) => F::Scale(1.0, 1.0),
+            F::ScaleX(_) => F::ScaleX(1.0),
+            F::ScaleY(_) => F::ScaleY(1.0),
+            F::Scale3d(..) => F::Scale3d(1.0, 1.0, 1.0),
+            F::ScaleZ(_) => F::ScaleZ(1.0),
+            F::Rotate(_) => F::Rotate(0.0),
+            F::RotateX(_) => F::RotateX(0.0),
+            F::RotateY(_) => F::RotateY(0.0),
+            F::RotateZ(_) => F::RotateZ(0.0),
+            F::Rotate3d(x, y, z, _) => F::Rotate3d(*x, *y, *z, 0.0),
+            F::SkewX(_) => F::SkewX(0.0),
+            F::SkewY(_) => F::SkewY(0.0),
+            F::Matrix(_) => F::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            F::Matrix3d(_) | F::Perspective(_) | F::PerspectiveNone => {
+                F::Matrix3d(pluto_css::Mat4::identity().m)
             }
-            (TransformFunction::TranslateY(ay), TransformFunction::TranslateY(by)) => {
-                TransformFunction::TranslateY(CssLength::Px(lerp_len(*ay, *by, t, ctx)))
-            }
-            (TransformFunction::Scale(ax, ay), TransformFunction::Scale(bx, by)) => {
-                TransformFunction::Scale(ax + (bx - ax) * t, ay + (by - ay) * t)
-            }
-            (TransformFunction::ScaleX(ax), TransformFunction::ScaleX(bx)) => {
-                TransformFunction::ScaleX(ax + (bx - ax) * t)
-            }
-            (TransformFunction::ScaleY(ay), TransformFunction::ScaleY(by)) => {
-                TransformFunction::ScaleY(ay + (by - ay) * t)
-            }
-            (TransformFunction::Rotate(aa), TransformFunction::Rotate(ba)) => {
-                TransformFunction::Rotate(aa + (ba - aa) * t)
-            }
-            (TransformFunction::SkewX(aa), TransformFunction::SkewX(ba)) => {
-                TransformFunction::SkewX(aa + (ba - aa) * t)
-            }
-            (TransformFunction::SkewY(aa), TransformFunction::SkewY(ba)) => {
-                TransformFunction::SkewY(aa + (ba - aa) * t)
-            }
-            (TransformFunction::Matrix(ma), TransformFunction::Matrix(mb)) => {
-                let mut m = [0.0f32; 6];
-                for i in 0..6 {
-                    m[i] = ma[i] + (mb[i] - ma[i]) * t;
+        }
+    };
+    let a_pad: Vec<F>;
+    let b_pad: Vec<F>;
+    let (a, b): (&[F], &[F]) = if a.is_empty() && !b.is_empty() {
+        a_pad = b.iter().map(&identity_of).collect();
+        (&a_pad, b)
+    } else if b.is_empty() && !a.is_empty() {
+        b_pad = a.iter().map(&identity_of).collect();
+        (a, &b_pad)
+    } else {
+        (a, b)
+    };
+    let num = |x: f32, y: f32| x + (y - x) * t;
+    let len = |x: CssLength, y: CssLength| CssLength::Px(lerp_len(x, y, t, ctx));
+    if a.len() == b.len() {
+        let mut out = Vec::with_capacity(a.len());
+        let mut matched = true;
+        for (fa, fb) in a.iter().zip(b.iter()) {
+            // Normalize translate/scale/rotate primitives to
+            // their 3d forms for the equivalence cases; exact
+            // kind matches keep their authored shape.
+            let f = match (fa, fb) {
+                (F::Translate(ax, ay), F::Translate(bx, by)) => {
+                    F::Translate(len(*ax, *bx), len(*ay, *by))
                 }
-                TransformFunction::Matrix(m)
-            }
-            _ => return None,
-        };
-        out.push(f);
+                (F::TranslateX(ax), F::TranslateX(bx)) => F::TranslateX(len(*ax, *bx)),
+                (F::TranslateY(ay), F::TranslateY(by)) => F::TranslateY(len(*ay, *by)),
+                (F::TranslateZ(az), F::TranslateZ(bz)) => F::TranslateZ(len(*az, *bz)),
+                (F::Scale(ax, ay), F::Scale(bx, by)) => {
+                    F::Scale(num(*ax, *bx), num(*ay, *by))
+                }
+                (F::ScaleX(ax), F::ScaleX(bx)) => F::ScaleX(num(*ax, *bx)),
+                (F::ScaleY(ay), F::ScaleY(by)) => F::ScaleY(num(*ay, *by)),
+                (F::ScaleZ(az), F::ScaleZ(bz)) => F::ScaleZ(num(*az, *bz)),
+                (F::Rotate(aa), F::Rotate(ba)) => F::Rotate(num(*aa, *ba)),
+                (F::RotateX(aa), F::RotateX(ba)) => F::RotateX(num(*aa, *ba)),
+                (F::RotateY(aa), F::RotateY(ba)) => F::RotateY(num(*aa, *ba)),
+                (F::RotateZ(aa), F::RotateZ(ba)) => F::RotateZ(num(*aa, *ba)),
+                (F::Rotate(aa), F::RotateZ(ba)) | (F::RotateZ(aa), F::Rotate(ba)) => {
+                    F::RotateZ(num(*aa, *ba))
+                }
+                (F::SkewX(aa), F::SkewX(ba)) => F::SkewX(num(*aa, *ba)),
+                (F::SkewY(aa), F::SkewY(ba)) => F::SkewY(num(*aa, *ba)),
+                (F::Rotate3d(ax, ay, az, aa), F::Rotate3d(bx, by, bz, ba))
+                    if ax == bx && ay == by && az == bz =>
+                {
+                    F::Rotate3d(*ax, *ay, *az, num(*aa, *ba))
+                }
+                (F::Perspective(ad), F::Perspective(bd)) => {
+                    // Interpolate 1/d (the matrix entry), so the
+                    // midpoint of perspective(100px) →
+                    // perspective(300px) is perspective(150px),
+                    // matching matrix interpolation.
+                    let (pa, pb) = (css_length_px(*ad, ctx), css_length_px(*bd, ctx));
+                    if pa > 0.0 && pb > 0.0 {
+                        F::Perspective(CssLength::Px(1.0 / num(1.0 / pa, 1.0 / pb)))
+                    } else {
+                        matched = false;
+                        break;
+                    }
+                }
+                _ => {
+                    // Equivalence normalization.
+                    let ta = translate3d_of(fa);
+                    let tb = translate3d_of(fb);
+                    let sa = scale3d_of(fa);
+                    let sb = scale3d_of(fb);
+                    let ma = matrix3d_of(fa);
+                    let mb = matrix3d_of(fb);
+                    if let (Some((ax, ay, az)), Some((bx, by, bz))) = (ta, tb) {
+                        F::Translate3d(len(ax, bx), len(ay, by), len(az, bz))
+                    } else if let (Some((ax, ay, az)), Some((bx, by, bz))) = (sa, sb) {
+                        F::Scale3d(num(ax, bx), num(ay, by), num(az, bz))
+                    } else if let (Some(ma), Some(mb)) = (ma, mb) {
+                        let mut m = [0.0f32; 16];
+                        for i in 0..16 {
+                            m[i] = num(ma[i], mb[i]);
+                        }
+                        F::Matrix3d(m)
+                    } else if matches!(fa, F::Matrix(_)) && matches!(fb, F::Matrix(_)) {
+                        unreachable!("matrix pair handled by matrix3d_of")
+                    } else {
+                        matched = false;
+                        break;
+                    }
+                }
+            };
+            out.push(f);
+        }
+        if matched {
+            return Some(out);
+        }
     }
-    Some(out)
+    // Mismatched lists: component-wise 4×4 lerp (see doc).
+    let basis = ctx.pct_basis.map_or((0.0, 0.0), |w| (w, w));
+    let ma = a.to_vec().to_mat4_in(
+        (0.0, 0.0, 0.0),
+        basis,
+        ctx.font_size,
+        ctx.root_font_size,
+        ctx.viewport,
+    );
+    let mb = b.to_vec().to_mat4_in(
+        (0.0, 0.0, 0.0),
+        basis,
+        ctx.font_size,
+        ctx.root_font_size,
+        ctx.viewport,
+    );
+    let mut m = [0.0f32; 16];
+    for i in 0..16 {
+        m[i] = num(ma.m[i], mb.m[i]);
+    }
+    Some(vec![F::Matrix3d(m)])
+}
+
+/// The `translate3d` equivalent of a translate primitive.
+fn translate3d_of(
+    f: &TransformFunction,
+) -> Option<(CssLength, CssLength, CssLength)> {
+    use TransformFunction as F;
+    let z = CssLength::Px(0.0);
+    Some(match *f {
+        F::Translate(x, y) => (x, y, z),
+        F::TranslateX(x) => (x, z, z),
+        F::TranslateY(y) => (z, y, z),
+        F::TranslateZ(zz) => (z, z, zz),
+        F::Translate3d(x, y, zz) => (x, y, zz),
+        _ => return None,
+    })
+}
+
+/// The `scale3d` equivalent of a scale primitive.
+fn scale3d_of(f: &TransformFunction) -> Option<(f32, f32, f32)> {
+    use TransformFunction as F;
+    Some(match *f {
+        F::Scale(x, y) => (x, y, 1.0),
+        F::ScaleX(x) => (x, 1.0, 1.0),
+        F::ScaleY(y) => (1.0, y, 1.0),
+        F::ScaleZ(z) => (1.0, 1.0, z),
+        F::Scale3d(x, y, z) => (x, y, z),
+        _ => return None,
+    })
+}
+
+/// The `matrix3d` equivalent of a matrix primitive (a
+/// `perspective()` is its matrix, so perspective ↔ matrix3d
+/// pairs interpolate component-wise).
+fn matrix3d_of(f: &TransformFunction) -> Option<[f32; 16]> {
+    use TransformFunction as F;
+    Some(match *f {
+        F::Matrix(m) => pluto_css::Mat4::from_rows([
+            [m[0], m[2], 0.0, m[4]],
+            [m[1], m[3], 0.0, m[5]],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .m,
+        F::Matrix3d(m) => m,
+        F::Perspective(d) => {
+            let px = match d {
+                CssLength::Px(v) => v,
+                _ => return None,
+            };
+            pluto_css::Mat4::perspective(px).m
+        }
+        F::PerspectiveNone => pluto_css::Mat4::identity().m,
+        _ => return None,
+    })
 }
 
 fn lerp_len(a: CssLength, b: CssLength, t: f32, ctx: &CalcCtx) -> f32 {
@@ -308,39 +470,16 @@ fn lerp_len(a: CssLength, b: CssLength, t: f32, ctx: &CalcCtx) -> f32 {
     pa + (pb - pa) * t
 }
 
+/// The computed-style serialization of a transform list
+/// (record 181): `none`, `matrix(...)`, or `matrix3d(...)` —
+/// what `getComputedStyle(el).transform` returns, including
+/// mid-transition/animation. (Pre-181 this echoed the authored
+/// function list.) Percentage translates resolve against a
+/// zero basis — the cache has no border box; the sampled
+/// animation value itself keeps its lengths for paint.
 fn transform_to_css(list: &[TransformFunction]) -> String {
-    if list.is_empty() {
-        return "none".to_string();
-    }
-    let mut parts = Vec::with_capacity(list.len());
-    for f in list {
-        let len = |l: CssLength| match l {
-            CssLength::Px(v) => format!("{v}px"),
-            CssLength::Percentage(v) => format!("{v}%"),
-            CssLength::Em(v) => format!("{v}em"),
-            CssLength::Rem(v) => format!("{v}rem"),
-            CssLength::Vh(v) => format!("{v}vh"),
-            CssLength::Vw(v) => format!("{v}vw"),
-        };
-        parts.push(match f {
-            TransformFunction::Translate(x, y) => {
-                format!("translate({}, {})", len(*x), len(*y))
-            }
-            TransformFunction::TranslateX(x) => format!("translateX({})", len(*x)),
-            TransformFunction::TranslateY(y) => format!("translateY({})", len(*y)),
-            TransformFunction::Scale(x, y) => format!("scale({x}, {y})"),
-            TransformFunction::ScaleX(x) => format!("scaleX({x})"),
-            TransformFunction::ScaleY(y) => format!("scaleY({y})"),
-            TransformFunction::Rotate(a) => format!("rotate({a}deg)"),
-            TransformFunction::SkewX(a) => format!("skewX({a}deg)"),
-            TransformFunction::SkewY(a) => format!("skewY({a}deg)"),
-            TransformFunction::Matrix(m) => format!(
-                "matrix({}, {}, {}, {}, {}, {})",
-                m[0], m[1], m[2], m[3], m[4], m[5]
-            ),
-        });
-    }
-    parts.join(" ")
+    list.to_vec()
+        .computed_css((0.0, 0.0), 16.0, 16.0, (0.0, 0.0))
 }
 
 /// The properties the engine can animate, in one place so the
@@ -1748,7 +1887,103 @@ mod tests {
         );
         let out = engine.advance(start + Duration::from_millis(500));
         let (_, vals) = &out.changed[0];
-        assert_eq!(vals[0].1.to_css(), "translateX(50px)");
+        assert_eq!(vals[0].1.to_css(), "matrix(1, 0, 0, 1, 50, 0)");
+    }
+
+    #[test]
+    fn record181_transform_3d_interpolation() {
+        let ctx = ctx();
+        let lerp = |a: Vec<TransformFunction>, b: Vec<TransformFunction>, t: f32| {
+            AnimatedValue::Transform(a)
+                .lerp(&AnimatedValue::Transform(b), t, &ctx)
+                .expect("interpolable")
+        };
+        // Matching 3D lists: midpoint component-wise.
+        let mid = lerp(
+            vec![TransformFunction::Translate3d(
+                CssLength::Px(0.0),
+                CssLength::Px(0.0),
+                CssLength::Px(0.0),
+            )],
+            vec![TransformFunction::Translate3d(
+                CssLength::Px(100.0),
+                CssLength::Px(50.0),
+                CssLength::Px(200.0),
+            )],
+            0.5,
+        );
+        assert_eq!(
+            mid,
+            AnimatedValue::Transform(vec![TransformFunction::Translate3d(
+                CssLength::Px(50.0),
+                CssLength::Px(25.0),
+                CssLength::Px(100.0),
+            )])
+        );
+        // Computed serialization mid-transition is matrix3d.
+        assert_eq!(
+            mid.to_css(),
+            "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 50, 25, 100, 1)"
+        );
+        // rotateX midpoint.
+        let mid = lerp(
+            vec![TransformFunction::RotateX(0.0)],
+            vec![TransformFunction::RotateX(90.0)],
+            0.5,
+        );
+        assert_eq!(
+            mid,
+            AnimatedValue::Transform(vec![TransformFunction::RotateX(45.0)])
+        );
+        // Equivalence: translate -> translate3d, none -> scale3d.
+        let mid = lerp(
+            vec![TransformFunction::Translate(
+                CssLength::Px(0.0),
+                CssLength::Px(0.0),
+            )],
+            vec![TransformFunction::Translate3d(
+                CssLength::Px(10.0),
+                CssLength::Px(20.0),
+                CssLength::Px(30.0),
+            )],
+            0.5,
+        );
+        assert_eq!(
+            mid,
+            AnimatedValue::Transform(vec![TransformFunction::Translate3d(
+                CssLength::Px(5.0),
+                CssLength::Px(10.0),
+                CssLength::Px(15.0),
+            )])
+        );
+        let mid = lerp(
+            vec![],
+            vec![TransformFunction::Scale3d(3.0, 3.0, 3.0)],
+            0.5,
+        );
+        assert_eq!(
+            mid,
+            AnimatedValue::Transform(vec![TransformFunction::Scale3d(2.0, 2.0, 2.0)])
+        );
+        // Mismatched lists fall back to a matrix3d lerp (not
+        // discrete): translateX(100px) vs rotateY(90deg) at
+        // t=0.5 has e = 50 in the composed matrix.
+        let mid = lerp(
+            vec![TransformFunction::TranslateX(CssLength::Px(100.0))],
+            vec![TransformFunction::RotateY(90.0)],
+            0.5,
+        );
+        match &mid {
+            AnimatedValue::Transform(list)
+                if matches!(list.as_slice(), [TransformFunction::Matrix3d(_)]) =>
+            {
+                let TransformFunction::Matrix3d(m) = list[0] else {
+                    unreachable!()
+                };
+                assert!((m[12] - 50.0).abs() < 1e-5, "{m:?}");
+            }
+            other => panic!("expected Matrix3d fallback, got {other:?}"),
+        }
     }
 
     #[test]

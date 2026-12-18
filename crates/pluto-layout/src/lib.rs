@@ -109,7 +109,8 @@ use pluto_css::{
     BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, ClipPath, Combinator, CssLength,
     Easing, FillMode, FilterFunction, Gradient, GradientStop, IterationCount, Keyframes, Origin, PlayState,
     PseudoClass, PseudoElement, ResolvedClipShape, ResolvedCorners, Rule, Selector,
-    ShapeRadius, SimpleSelector, Stylesheet, SupportsCondition, TransformList, TransformListExt,
+    Mat4, ShapeRadius, SimpleSelector, Stylesheet, SupportsCondition, TransformList,
+    TransformListExt,
     Transition, TransitionBehavior, Value, parse_value,
 };
 use pluto_html::{Dom, NodeId as DomId};
@@ -720,6 +721,27 @@ pub enum FontStyle {
     Oblique,
 }
 
+/// SVG `text-anchor` (record 182): inherited, initial `start`.
+/// Paint's SVG text walk reads it; layout only carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAnchor {
+    Start,
+    Middle,
+    End,
+}
+
+/// SVG `dominant-baseline` (record 182), the subset paint's
+/// SVG text walk shifts by: `auto`/`alphabetic` (the baseline
+/// is `y`), `middle`/`central` (half x-height / half em above
+/// `y`), `hanging` (ascent below `y`). Not inherited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DominantBaseline {
+    Auto,
+    Middle,
+    Central,
+    Hanging,
+}
+
 /// One end of a `minmax()` track sizing function.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrackSize {
@@ -838,6 +860,15 @@ pub struct ComputedStyle {
     /// by gradient stops (Rec 7); stored now so the cascade and
     /// presentation attributes have somewhere to land.
     pub stop_color: [u8; 3],
+    /// SVG `text-anchor` (record 182): inherited, initial start.
+    pub text_anchor: TextAnchor,
+    /// SVG `clip-rule` (record 182): inherited, initial nonzero
+    /// (`false`); `true` = evenodd. Read by paint's clipPath walk
+    /// for clip children; the attribute form also lands here via
+    /// presentation attributes.
+    pub clip_rule_evenodd: bool,
+    /// SVG `dominant-baseline` (record 182): not inherited.
+    pub dominant_baseline: DominantBaseline,
     pub bold: bool,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
@@ -1085,6 +1116,23 @@ pub struct ComputedStyle {
     /// does NOT create a stacking context (see
     /// [`is_stacking_context`]).
     pub will_change_transform: bool,
+    /// `transform-style` (record 181): `preserve-3d` is accepted
+    /// and stored, but rendering FLATTENS — children project
+    /// through their own 2D-projected matrices, there is no
+    /// shared 3D rendering context or plane z-sorting. It still
+    /// creates a stacking context / containing block per spec.
+    pub transform_style: TransformStyle,
+    /// `perspective` (record 181): `None` = `none`. A length
+    /// applies a perspective divide to this element's CHILDREN's
+    /// transforms (vanishing point approximated at each child's
+    /// transform origin — see `collect_boxes`).
+    pub perspective: Option<CssLength>,
+    /// `perspective-origin` (initial `50% 50%`), stored for the
+    /// computed-style readout; the projection approximation
+    /// above does not consume it yet.
+    pub perspective_origin: TransformOrigin,
+    /// `backface-visibility` (record 181, initial `visible`).
+    pub backface_visibility: BackfaceVisibility,
     /// `transition` entries, in author order.
     pub transitions: Vec<Transition>,
     /// `animation` entries, in author order.
@@ -1122,6 +1170,9 @@ impl ComputedStyle {
             stroke: Paint::None,
             stroke_width: 1.0,
             stop_color: [0, 0, 0],
+            text_anchor: TextAnchor::Start,
+            clip_rule_evenodd: false,
+            dominant_baseline: DominantBaseline::Auto,
             bold: false,
             text_align: TextAlign::Left,
             white_space: WhiteSpace::Normal,
@@ -1200,9 +1251,18 @@ impl ComputedStyle {
             transform_origin: TransformOrigin {
                 x: OriginComponent::Percentage(50.0),
                 y: OriginComponent::Percentage(50.0),
+                z: CssLength::Px(0.0),
             },
             transform_box: TransformBox::ViewBox,
             will_change_transform: false,
+            transform_style: TransformStyle::Flat,
+            perspective: None,
+            perspective_origin: TransformOrigin {
+                x: OriginComponent::Percentage(50.0),
+                y: OriginComponent::Percentage(50.0),
+                z: CssLength::Px(0.0),
+            },
+            backface_visibility: BackfaceVisibility::Visible,
             transitions: Vec::new(),
             animations: Vec::new(),
             custom_properties: HashMap::new(),
@@ -1883,6 +1943,87 @@ impl ComputedStyle {
         if self.contain_layout {
             add("contain", "layout".to_string());
         }
+        // Record 181: the transform family, always emitted so
+        // `"transform" in getComputedStyle(el)` holds and the
+        // initial values read back. `transform` serializes as
+        // the computed matrix (`matrix(...)` / `matrix3d(...)` /
+        // `none`), origin excluded per CSSOM. Percentage
+        // translates resolve against a zero basis here — the
+        // readout has no border box (the animated-value cache
+        // has the same limit); px/em transforms are exact.
+        add(
+            "transform",
+            self.transform
+                .computed_css((0.0, 0.0), self.font_size, 16.0, (0.0, 0.0)),
+        );
+        {
+            let comp = |c: OriginComponent| match c {
+                OriginComponent::Length(d) => d.to_css(),
+                OriginComponent::Percentage(p) => format!("{}%", fmt_num(p)),
+                OriginComponent::Keyword(k) => match k {
+                    OriginKeyword::Left => "left".to_string(),
+                    OriginKeyword::Center => "center".to_string(),
+                    OriginKeyword::Right => "right".to_string(),
+                    OriginKeyword::Top => "top".to_string(),
+                    OriginKeyword::Bottom => "bottom".to_string(),
+                },
+            };
+            let o = self.transform_origin;
+            let z = o.z.resolve_px(self.font_size, 16.0, (0.0, 0.0), 0.0);
+            if z != 0.0 {
+                add(
+                    "transform-origin",
+                    format!("{} {} {}px", comp(o.x), comp(o.y), fmt_num(z)),
+                );
+            } else {
+                add(
+                    "transform-origin",
+                    format!("{} {}", comp(o.x), comp(o.y)),
+                );
+            }
+            let po = self.perspective_origin;
+            add(
+                "perspective-origin",
+                format!("{} {}", comp(po.x), comp(po.y)),
+            );
+        }
+        add(
+            "transform-box",
+            match self.transform_box {
+                TransformBox::ContentBox => "content-box",
+                TransformBox::BorderBox => "border-box",
+                TransformBox::FillBox => "fill-box",
+                TransformBox::StrokeBox => "stroke-box",
+                TransformBox::ViewBox => "view-box",
+            }
+            .to_string(),
+        );
+        add(
+            "transform-style",
+            match self.transform_style {
+                TransformStyle::Flat => "flat",
+                TransformStyle::Preserve3d => "preserve-3d",
+            }
+            .to_string(),
+        );
+        add(
+            "perspective",
+            match self.perspective {
+                Some(d) => format!(
+                    "{}px",
+                    fmt_num(d.resolve_px(self.font_size, 16.0, (0.0, 0.0), 0.0))
+                ),
+                None => "none".to_string(),
+            },
+        );
+        add(
+            "backface-visibility",
+            match self.backface_visibility {
+                BackfaceVisibility::Visible => "visible",
+                BackfaceVisibility::Hidden => "hidden",
+            }
+            .to_string(),
+        );
         // Custom properties last, in key order for a stable
         // read-out.
         let mut custom: Vec<(&String, &Value)> = self.custom_properties.iter().collect();
@@ -1904,6 +2045,35 @@ pub enum TransformBox {
     FillBox,
     StrokeBox,
     ViewBox,
+}
+
+/// `transform-style` (record 181). `Preserve3d` flattens in
+/// Pluto's 2D projection — see [`ComputedStyle::transform_style`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformStyle {
+    Flat,
+    Preserve3d,
+}
+
+/// `backface-visibility` (record 181).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfaceVisibility {
+    Visible,
+    Hidden,
+}
+
+impl ComputedStyle {
+    /// Whether this style makes the element a containing block
+    /// for fixed/absolutely-positioned descendants through the
+    /// transform family (CSS Transforms 2): a non-`none`
+    /// transform (3D functions included — `translate3d` alone
+    /// counts), a non-`none` `perspective`, or
+    /// `transform-style: preserve-3d`.
+    pub fn is_transform_containing_block(&self) -> bool {
+        !self.transform.is_empty()
+            || self.perspective.is_some()
+            || self.transform_style == TransformStyle::Preserve3d
+    }
 }
 
 /// One axis of `transform-origin`.
@@ -1930,6 +2100,9 @@ pub enum OriginKeyword {
 pub struct TransformOrigin {
     pub x: OriginComponent,
     pub y: OriginComponent,
+    /// The z component (record 181): a length only (percentages
+    /// and keywords are invalid for z), initial `0px`.
+    pub z: CssLength,
 }
 
 impl TransformOrigin {
@@ -1962,6 +2135,24 @@ impl TransformOrigin {
             Self::resolve_axis(self.y, height, viewport),
         )
     }
+
+    /// Resolve all three axes to used px (z has no percentage
+    /// basis; `em`/`rem`/viewport units resolve as usual).
+    pub fn resolve3(
+        self,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        root_font_size: f32,
+        viewport: (f32, f32),
+    ) -> (f32, f32, f32) {
+        let (x, y) = self.resolve(width, height, viewport);
+        (
+            x,
+            y,
+            self.z.resolve_px(font_size, root_font_size, viewport, 0.0),
+        )
+    }
 }
 
 /// Whether `style` makes its box a stacking context (M6 Rec 5,
@@ -1990,6 +2181,14 @@ pub fn is_stacking_context(style: &ComputedStyle, is_flex_or_grid_item: bool) ->
         return true;
     }
     if !style.transform.is_empty() {
+        return true;
+    }
+    // Record 181: `perspective` != none and
+    // `transform-style: preserve-3d` are grouping properties —
+    // stacking contexts even with no transform of their own.
+    if style.perspective.is_some()
+        || style.transform_style == TransformStyle::Preserve3d
+    {
         return true;
     }
     if !style.backdrop_filter.is_empty() {
@@ -2682,6 +2881,13 @@ pub struct LayoutBox {
     /// viewport scroll subtraction (see `PushFixed`), and
     /// hit-testing tests it in viewport coordinates.
     pub is_viewport_fixed: bool,
+    /// Record 181: `backface-visibility: hidden` and the
+    /// accumulated 3D plane normal faces away from the viewer —
+    /// paint skips this box (and its text leaf, which inherits
+    /// the flag) and hit-testing falls through. Descendant
+    /// elements decide by their own style/facing (flattened
+    /// projection, no preserve-3d grouping).
+    pub backface_hidden: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4674,6 +4880,9 @@ impl LayoutTree {
             Affine::identity(),
             false,
             false,
+            None,
+            Mat4::identity(),
+            false,
             &multicol_widths,
             &mut boxes,
         );
@@ -5484,6 +5693,11 @@ impl LayoutTree {
                 b.style.visibility,
                 Visibility::Hidden | Visibility::Collapse
             ) {
+                continue;
+            }
+            // Record 181: a backface-hidden box facing away
+            // paints nothing and is not hit-testable.
+            if b.backface_hidden {
                 continue;
             }
             if let Some(clip) = b.clip
@@ -6435,6 +6649,36 @@ impl LayoutTree {
     /// glyphs (`display: none`, empty inline).
     pub fn geometry_for_dom(&self, id: DomId) -> Option<(f32, f32, f32, f32)> {
         if let Some(b) = self.boxes_for_dom(id).first() {
+            // Record 181: `getBoundingClientRect` includes
+            // transforms — a transformed box (2D or projected
+            // 3D) reports the axis-aligned bounds of its
+            // transformed corners. Untransformed boxes keep the
+            // exact border box.
+            if b.matrix != Affine::identity() {
+                let idx = self
+                    .boxes
+                    .iter()
+                    .position(|bx| bx.dom == Some(id))
+                    .unwrap_or(0);
+                let t = self.page_transforms()[idx];
+                let corners = [
+                    t.apply(b.x, b.y),
+                    t.apply(b.x + b.width, b.y),
+                    t.apply(b.x, b.y + b.height),
+                    t.apply(b.x + b.width, b.y + b.height),
+                ];
+                let x0 = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+                let y0 = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+                let x1 = corners
+                    .iter()
+                    .map(|c| c.0)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let y1 = corners
+                    .iter()
+                    .map(|c| c.1)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                return Some((x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)));
+            }
             return Some((b.x, b.y, b.width, b.height));
         }
         let mut rect: Option<(f32, f32, f32, f32)> = None;
@@ -10476,6 +10720,11 @@ fn resolve_clip_path(
                 even_odd: *even_odd,
             }),
         ),
+        // Record 182: `url(#id)` resolves against the document's
+        // `<clipPath>` defs at paint time (the SVG walk, and the
+        // display-list builder for HTML boxes) — layout has no
+        // DOM access here, so no box clip is recorded.
+        ClipPath::Url(_) => (None, None, None),
     }
 }
 
@@ -10543,6 +10792,15 @@ fn collect_boxes(
     // for `fixed` descendants, so they stop being
     // viewport-relative and fall back to the absolute path.
     ancestor_transformed: bool,
+    // Record 181: the parent element's `perspective` length in
+    // resolved px (`None` = no perspective), the accumulated 3D
+    // linear transform of the ancestor chain (for backface
+    // facing), and whether the parent element box is
+    // backface-hidden (text leaves inherit it — their style is
+    // the parent's clone).
+    parent_perspective: Option<f32>,
+    parent_linear: Mat4,
+    parent_backface_hidden: bool,
     // Record 109 resume: multicol containers whose taffy width
     // is pinned to the column width (taffy id -> full border-box
     // width). A multicol container's collected box — and its
@@ -10759,22 +11017,61 @@ fn collect_boxes(
     // The leaf has no transform and no context of its own: the
     // parent chain's matrix already carries the transform, and
     // the leaf paints inside the parent's opacity group.
-    let origin = m
-        .style
-        .transform_origin
-        .resolve(width, height, viewport);
-    let own_matrix = if m.dom.is_none() || m.style.transform.is_empty() {
-        Affine::identity()
+    let origin3 = m.style.transform_origin.resolve3(
+        width,
+        height,
+        m.style.font_size,
+        root_font_size,
+        viewport,
+    );
+    let origin = (origin3.0, origin3.1);
+    // Record 181: compose the element's own transform in 4×4
+    // (spec order, 3D origin), fold in the parent's
+    // `perspective` property, then project to the 2D affine the
+    // display list carries (perspective divide linearized at
+    // the transform origin — exact when w is constant over the
+    // plane). The parent perspective's vanishing point is
+    // approximated at this element's transform origin rather
+    // than the parent's `perspective-origin`: exact for the
+    // common centred-card shape, and the divide itself
+    // (`w = 1 - z/d`) is exact either way.
+    let (own_matrix, own_linear, backface_hidden) = if m.dom.is_none() {
+        // Text leaf: no transform of its own; it inherits the
+        // parent element's backface verdict.
+        (Affine::identity(), Mat4::identity(), parent_backface_hidden)
+    } else if m.style.transform.is_empty() && parent_perspective.is_none() {
+        (Affine::identity(), Mat4::identity(), false)
     } else {
-        m.style.transform.to_affine_in(
-            origin,
+        let mut mat4 = m.style.transform.to_mat4_in(
+            origin3,
             (width, height),
             m.style.font_size,
             root_font_size,
             viewport,
-        )
+        );
+        if let Some(d) = parent_perspective {
+            let persp = Mat4::translate(origin.0, origin.1, 0.0)
+                .mul(Mat4::perspective(d))
+                .mul(Mat4::translate(-origin.0, -origin.1, 0.0));
+            mat4 = persp.mul(mat4);
+        }
+        let accumulated = parent_linear.mul(mat4);
+        let hidden = m.style.backface_visibility == BackfaceVisibility::Hidden
+            && accumulated.normal_z() < -1e-6;
+        (mat4.project_to_affine(origin), mat4, hidden)
     };
     let matrix = own_matrix.then(parent_matrix);
+    let accumulated_linear = parent_linear.mul(own_linear);
+    // This element's `perspective` applies to its children.
+    let child_perspective = if m.dom.is_some() {
+        m.style.perspective.and_then(|d| {
+            let px =
+                d.resolve_px(m.style.font_size, root_font_size, viewport, 0.0);
+            (px > 0.0).then_some(px)
+        })
+    } else {
+        None
+    };
     let stacking = m.dom.is_some() && is_stacking_context(&m.style, is_flex_or_grid_item);
     out.push(LayoutBox {
         taffy: node,
@@ -10802,6 +11099,7 @@ fn collect_boxes(
         matrix,
         is_stacking_context: stacking,
         is_viewport_fixed,
+        backface_hidden,
     });
     // Descendants of a scroll container move with its offset.
     let (sx, sy) = match m.dom {
@@ -10845,7 +11143,10 @@ fn collect_boxes(
             // clone) is the containing block for `fixed`
             // descendants below it.
             ancestor_transformed
-                || (m.dom.is_some() && !m.style.transform.is_empty()),
+                || (m.dom.is_some() && m.style.is_transform_containing_block()),
+            child_perspective,
+            accumulated_linear,
+            backface_hidden,
             multicol_widths,
             out,
         );
@@ -11249,87 +11550,100 @@ fn shadow_stylesheet(dom: &Dom, root: DomId) -> Stylesheet {
     Stylesheet::parse(&css)
 }
 
-/// Record 160: apply a shadow sheet's `:host` / `:host(...)`
-/// declarations to the host's already-resolved outer style.
-/// Cascade approximation, stated plainly: an outer author/inline
-/// declaration beats a normal `:host` declaration for the same
-/// property; a `:host !important` beats an outer normal
-/// declaration; outer `!important`, cosmetic, and DevTools
-/// declarations always win; UA declarations lose to `:host`.
-/// Among `:host` declarations, importance, then specificity, then
-/// source order decides.
+/// One declaration from a shadow sheet aimed across the boundary
+/// (`:host` / `:host-context` at the host, `::slotted` at an
+/// assigned light child).
+struct CrossBoundaryDecl {
+    property: String,
+    value: Value,
+    important: bool,
+    specificity: (u32, u32, u32),
+    source_order: u32,
+    seq: usize,
+}
+
+fn collect_cross_boundary_decls(
+    rule: &Rule,
+    sel: &Selector,
+    decls: &mut Vec<CrossBoundaryDecl>,
+    entries: &mut Vec<MatchedRule>,
+    seq: &mut usize,
+) {
+    let mut entry_decls = Vec::new();
+    for decl in &rule.declarations {
+        decls.push(CrossBoundaryDecl {
+            property: decl.property.clone(),
+            value: decl.value.clone(),
+            important: decl.important,
+            specificity: sel.specificity(),
+            source_order: rule.source_order,
+            seq: *seq,
+        });
+        *seq += 1;
+        entry_decls.push(MatchedDecl {
+            property: decl.property.clone(),
+            value: decl.value.to_string(),
+            important: decl.important,
+            winning: false,
+        });
+    }
+    entries.push(MatchedRule {
+        selector: sel.to_css(),
+        origin: MatchedOrigin::Author,
+        source_order: rule.source_order,
+        declarations: entry_decls,
+    });
+}
+
+/// Outer (document-tree) winning declaration per property for
+/// `target`: (origin, important). The cross-boundary cascade
+/// compares shadow declarations against these.
+fn outer_winners(
+    node_styles: &SparseSecondaryMap<DomId, NodeStyle>,
+    target: DomId,
+) -> HashMap<String, (MatchedOrigin, bool)> {
+    let mut outer: HashMap<String, (MatchedOrigin, bool)> = HashMap::new();
+    if let Some(ns) = node_styles.get(target) {
+        for entry in &ns.matched {
+            for decl in &entry.declarations {
+                if decl.winning {
+                    outer.insert(decl.property.clone(), (entry.origin, decl.important));
+                }
+            }
+        }
+    }
+    outer
+}
+
+/// Apply cross-boundary shadow declarations to `target`'s
+/// already-resolved outer style. Cascade approximation, stated
+/// plainly (same for `:host` and `::slotted`, per CSS Scoping):
+/// an outer author/inline declaration beats a normal shadow
+/// declaration for the same property; a shadow `!important`
+/// beats an outer normal declaration; outer `!important`,
+/// cosmetic, and DevTools declarations always win; UA
+/// declarations lose to the shadow sheet. Among shadow
+/// declarations, importance, then specificity, then source
+/// order decides. `base` is the style to start from (the
+/// target's current style, possibly with slot inheritance
+/// already folded in for `::slotted`).
 #[allow(clippy::too_many_arguments)]
-fn apply_host_rules(
-    dom: &Dom,
-    host: DomId,
-    root: DomId,
-    sheet: &Stylesheet,
+fn apply_cross_boundary_decls(
+    target: DomId,
+    decls: Vec<CrossBoundaryDecl>,
+    mut entries: Vec<MatchedRule>,
+    base: Option<ComputedStyle>,
     viewport: (f32, f32),
-    state: &ElementState,
     theme: Theme,
     root_font_size: f32,
     parent_style: &ComputedStyle,
     styles: &mut HashMap<DomId, Arc<ComputedStyle>>,
     node_styles: &mut SparseSecondaryMap<DomId, NodeStyle>,
 ) {
-    // Matching host-only rules: single compound mentioning :host.
-    struct HostDecl {
-        property: String,
-        value: Value,
-        important: bool,
-        specificity: (u32, u32, u32),
-        source_order: u32,
-        seq: usize,
-    }
-    let mut decls: Vec<HostDecl> = Vec::new();
-    let mut entries: Vec<MatchedRule> = Vec::new();
-    let mut seq = 0usize;
-    for rule in &sheet.rules {
-        if !rule_applies(rule, viewport, theme) {
-            continue;
-        }
-        for sel in &rule.selectors {
-            if sel.compounds.len() != 1 || sel.pseudo_element.is_some() {
-                continue;
-            }
-            if !sel.compounds[0].parts.iter().any(|part| {
-                matches!(part, SimpleSelector::PseudoClass(PseudoClass::Host(_)))
-            }) {
-                continue;
-            }
-            if !selector_matches_scoped(dom, host, sel, state, Some(root)) {
-                continue;
-            }
-            let mut entry_decls = Vec::new();
-            for decl in &rule.declarations {
-                decls.push(HostDecl {
-                    property: decl.property.clone(),
-                    value: decl.value.clone(),
-                    important: decl.important,
-                    specificity: sel.specificity(),
-                    source_order: rule.source_order,
-                    seq,
-                });
-                seq += 1;
-                entry_decls.push(MatchedDecl {
-                    property: decl.property.clone(),
-                    value: decl.value.to_string(),
-                    important: decl.important,
-                    winning: false,
-                });
-            }
-            entries.push(MatchedRule {
-                selector: sel.to_css(),
-                origin: MatchedOrigin::Author,
-                source_order: rule.source_order,
-                declarations: entry_decls,
-            });
-        }
-    }
-    if decls.is_empty() {
+    if decls.is_empty() && base.is_none() {
         return;
     }
-    // Winner per property among :host declarations.
+    // Winner per property among shadow declarations.
     let mut winners: HashMap<String, usize> = HashMap::new();
     for (i, d) in decls.iter().enumerate() {
         let better = match winners.get(&d.property) {
@@ -11344,18 +11658,8 @@ fn apply_host_rules(
             winners.insert(d.property.clone(), i);
         }
     }
-    // Outer winning declaration per property (origin, important).
-    let mut outer: HashMap<String, (MatchedOrigin, bool)> = HashMap::new();
-    if let Some(ns) = node_styles.get(host) {
-        for entry in &ns.matched {
-            for decl in &entry.declarations {
-                if decl.winning {
-                    outer.insert(decl.property.clone(), (entry.origin, decl.important));
-                }
-            }
-        }
-    }
-    let mut applied: Vec<&HostDecl> = winners
+    let outer = outer_winners(node_styles, target);
+    let mut applied: Vec<&CrossBoundaryDecl> = winners
         .values()
         .map(|&i| &decls[i])
         .filter(|d| match outer.get(&d.property) {
@@ -11367,17 +11671,17 @@ fn apply_host_rules(
             Some(_) => false,
         })
         .collect();
-    if applied.is_empty() {
-        if let Some(ns) = node_styles.get_mut(host) {
+    if applied.is_empty() && base.is_none() {
+        if let Some(ns) = node_styles.get_mut(target) {
             ns.matched.extend(entries);
         }
         return;
     }
     applied.sort_by_key(|d| (d.important, d.specificity, d.source_order, d.seq));
-    let Some(current) = styles.get(&host).cloned() else {
+    let Some(current) = styles.get(&target).cloned() else {
         return;
     };
-    let mut style = (*current).clone();
+    let mut style = base.unwrap_or_else(|| (*current).clone());
     let mut custom = style.custom_properties.clone();
     for d in applied.iter().filter(|d| d.property.starts_with("--")) {
         if let Value::Keyword(k) = &d.value
@@ -11438,10 +11742,300 @@ fn apply_host_rules(
         }
     }
     let style = Arc::new(style);
-    styles.insert(host, style.clone());
-    if let Some(ns) = node_styles.get_mut(host) {
+    styles.insert(target, style.clone());
+    if let Some(ns) = node_styles.get_mut(target) {
         ns.computed = style;
         ns.matched.extend(entries);
+    }
+}
+
+/// Record 160 + Shadow DOM completion: apply a shadow sheet's
+/// `:host` / `:host(...)` / `:host-context(...)` declarations
+/// (single-compound selectors) to the host.
+#[allow(clippy::too_many_arguments)]
+fn apply_host_rules(
+    dom: &Dom,
+    host: DomId,
+    root: DomId,
+    sheet: &Stylesheet,
+    viewport: (f32, f32),
+    state: &ElementState,
+    theme: Theme,
+    root_font_size: f32,
+    parent_style: &ComputedStyle,
+    styles: &mut HashMap<DomId, Arc<ComputedStyle>>,
+    node_styles: &mut SparseSecondaryMap<DomId, NodeStyle>,
+) {
+    let mut decls: Vec<CrossBoundaryDecl> = Vec::new();
+    let mut entries: Vec<MatchedRule> = Vec::new();
+    let mut seq = 0usize;
+    for rule in &sheet.rules {
+        if !rule_applies(rule, viewport, theme) {
+            continue;
+        }
+        for sel in &rule.selectors {
+            if sel.compounds.len() != 1 || sel.pseudo_element.is_some() {
+                continue;
+            }
+            if !sel.compounds[0].parts.iter().any(|part| {
+                matches!(
+                    part,
+                    SimpleSelector::PseudoClass(
+                        PseudoClass::Host(_) | PseudoClass::HostContext(_)
+                    )
+                )
+            }) {
+                continue;
+            }
+            if !selector_matches_scoped(dom, host, sel, state, Some(root)) {
+                continue;
+            }
+            collect_cross_boundary_decls(rule, sel, &mut decls, &mut entries, &mut seq);
+        }
+    }
+    apply_cross_boundary_decls(
+        host,
+        decls,
+        entries,
+        None,
+        viewport,
+        theme,
+        root_font_size,
+        parent_style,
+        styles,
+        node_styles,
+    );
+}
+
+/// Shadow DOM completion: `::slotted(<compound>)` rules from a
+/// shadow sheet, applied to the light elements assigned to the
+/// tree's slots, plus inheritance from the slot (a slotted
+/// element inherits through its slot in the flattened tree, not
+/// from its light parent). Supported selector shapes:
+/// `::slotted(arg)` alone, with extra simple selectors in the
+/// same compound (`::slotted(.a):hover`), and with a descendant
+/// or child prefix matched against the slot / its shadow
+/// ancestors (`.wrap ::slotted(span)`, `slot > ::slotted(span)`
+/// in flattened-tree terms: the prefix must match the slot
+/// itself for `>`). Sibling prefixes and `::slotted()::before`
+/// do not match. Descendants of a slotted element keep the
+/// styles the document pass resolved (their inheritance does
+/// not re-run through the slot) — stated limit.
+#[allow(clippy::too_many_arguments)]
+fn apply_slotted_rules(
+    dom: &Dom,
+    root: DomId,
+    sheet: &Stylesheet,
+    viewport: (f32, f32),
+    state: &ElementState,
+    theme: Theme,
+    root_font_size: f32,
+    styles: &mut HashMap<DomId, Arc<ComputedStyle>>,
+    node_styles: &mut SparseSecondaryMap<DomId, NodeStyle>,
+) {
+    // Slots of this tree, tree order, with assigned elements.
+    let mut slots: Vec<DomId> = Vec::new();
+    let mut stack: Vec<DomId> = dom.children(root).to_vec();
+    stack.reverse();
+    while let Some(id) = stack.pop() {
+        if dom.tag(id) == Some("slot") {
+            slots.push(id);
+        }
+        let mut kids = dom.children(id).to_vec();
+        kids.reverse();
+        stack.extend(kids);
+    }
+    if slots.is_empty() {
+        return;
+    }
+    // ::slotted selectors in the sheet, once.
+    let mut slotted_selectors: Vec<(&Rule, &Selector)> = Vec::new();
+    for rule in &sheet.rules {
+        if !rule_applies(rule, viewport, theme) {
+            continue;
+        }
+        for sel in &rule.selectors {
+            if sel.pseudo_element.is_some() {
+                continue;
+            }
+            let Some(last) = sel.compounds.last() else {
+                continue;
+            };
+            if last.parts.iter().any(|part| {
+                matches!(
+                    part,
+                    SimpleSelector::PseudoClass(PseudoClass::Slotted(_))
+                )
+            }) {
+                slotted_selectors.push((rule, sel));
+            }
+        }
+    }
+    for slot in slots {
+        let Some(slot_style) = styles.get(&slot).cloned() else {
+            continue;
+        };
+        for assigned in dom.assigned_nodes(slot) {
+            if dom.tag(assigned).is_none() {
+                continue;
+            }
+            let Some(current) = styles.get(&assigned).cloned() else {
+                continue;
+            };
+            // Inheritance through the slot for properties the
+            // outer tree did not itself declare on the element.
+            let outer = outer_winners(node_styles, assigned);
+            let declared = |prop: &str| {
+                matches!(
+                    outer.get(prop),
+                    Some((
+                        MatchedOrigin::Author
+                            | MatchedOrigin::Inline
+                            | MatchedOrigin::Ua,
+                        _
+                    ))
+                )
+            };
+            let mut base = (*current).clone();
+            macro_rules! inherit {
+                ($prop:expr, $field:ident) => {
+                    if !declared($prop) {
+                        base.$field = slot_style.$field.clone();
+                    }
+                };
+            }
+            inherit!("color", color);
+            inherit!("font-size", font_size);
+            inherit!("line-height", line_height);
+            inherit!("line-height", line_height_factor);
+            inherit!("font-family", font_family);
+            inherit!("font-style", font_style);
+            inherit!("font-weight", bold);
+            inherit!("text-align", text_align);
+            inherit!("white-space", white_space);
+            inherit!("direction", direction);
+            inherit!("text-indent", text_indent);
+            inherit!("letter-spacing", letter_spacing);
+            inherit!("word-spacing", word_spacing);
+            inherit!("text-transform", text_transform);
+            inherit!("visibility", visibility);
+            inherit!("empty-cells", empty_cells);
+            inherit!("border-collapse", border_collapse);
+            inherit!("list-style-type", list_style_type);
+            inherit!("fill", fill);
+            inherit!("text-anchor", text_anchor);
+            inherit!("clip-rule", clip_rule_evenodd);
+            inherit!("stroke", stroke);
+            inherit!("overflow-wrap", overflow_wrap);
+            // Custom properties pierce through the slot unless
+            // the outer tree declared them on the element.
+            for (name, value) in &slot_style.custom_properties {
+                if !declared(name) {
+                    base.custom_properties
+                        .insert(name.clone(), value.clone());
+                }
+            }
+            let base_changed = base != *current;
+            // Matching ::slotted declarations.
+            let mut decls: Vec<CrossBoundaryDecl> = Vec::new();
+            let mut entries: Vec<MatchedRule> = Vec::new();
+            let mut seq = 0usize;
+            for (rule, sel) in &slotted_selectors {
+                let last = sel.compounds.last().expect("checked above");
+                // The assigned element must match the slotted
+                // argument and every other part of the compound.
+                let compound_ok = last.parts.iter().all(|part| match part {
+                    SimpleSelector::PseudoClass(PseudoClass::Slotted(args)) => {
+                        args.iter().any(|arg| {
+                            arg.compounds.len() == 1
+                                && match_compound(
+                                    dom,
+                                    assigned,
+                                    &arg.compounds[0],
+                                    state,
+                                    None,
+                                )
+                        })
+                    }
+                    _ => match_simple(dom, assigned, part, state, None),
+                });
+                if !compound_ok {
+                    continue;
+                }
+                // Prefix compounds match the slot (child) or the
+                // slot / a shadow ancestor (descendant).
+                if sel.compounds.len() > 1 {
+                    let prefix = Selector {
+                        compounds: sel.compounds[..sel.compounds.len() - 1].to_vec(),
+                        combinators: sel.combinators[..sel.combinators.len() - 1]
+                            .to_vec(),
+                        pseudo_element: None,
+                        has_unimplemented: sel.has_unimplemented,
+                    };
+                    let join = sel.combinators[sel.combinators.len() - 1];
+                    let prefix_ok = match join {
+                        Combinator::Child => match_compound_from(
+                            dom,
+                            slot,
+                            &prefix,
+                            prefix.compounds.len() - 1,
+                            state,
+                            Some(root),
+                        ),
+                        Combinator::Descendant => {
+                            let mut cur = Some(slot);
+                            let mut ok = false;
+                            while let Some(node) = cur {
+                                if match_compound_from(
+                                    dom,
+                                    node,
+                                    &prefix,
+                                    prefix.compounds.len() - 1,
+                                    state,
+                                    Some(root),
+                                ) {
+                                    ok = true;
+                                    break;
+                                }
+                                if dom.shadow_host(root) == Some(node) {
+                                    break;
+                                }
+                                cur = parent_element_scoped(dom, node, Some(root));
+                            }
+                            ok
+                        }
+                        Combinator::NextSibling | Combinator::SubsequentSibling => {
+                            false
+                        }
+                    };
+                    if !prefix_ok {
+                        continue;
+                    }
+                }
+                collect_cross_boundary_decls(
+                    rule,
+                    sel,
+                    &mut decls,
+                    &mut entries,
+                    &mut seq,
+                );
+            }
+            if decls.is_empty() && !base_changed {
+                continue;
+            }
+            apply_cross_boundary_decls(
+                assigned,
+                decls,
+                entries,
+                base_changed.then_some(base),
+                viewport,
+                theme,
+                root_font_size,
+                &slot_style,
+                styles,
+                node_styles,
+            );
+        }
     }
 }
 
@@ -11566,6 +12160,20 @@ fn resolve_document_styles(
             for (id, ns) in sub_node_styles.iter() {
                 node_styles.insert(id, ns.clone());
             }
+            // ::slotted + slot inheritance for assigned light
+            // children (Shadow DOM completion), now that slot
+            // styles are resolved.
+            apply_slotted_rules(
+                dom,
+                shadow_root,
+                &shadow_sheet,
+                viewport,
+                state,
+                theme,
+                root_font_size,
+                &mut styles,
+                &mut node_styles,
+            );
             let ctx = StyleCtx {
                 index: &shadow_index,
                 state,
@@ -12169,7 +12777,9 @@ fn match_compound(
         && !compound.parts.iter().any(|part| {
             matches!(
                 part,
-                SimpleSelector::PseudoClass(PseudoClass::Host(_))
+                SimpleSelector::PseudoClass(
+                    PseudoClass::Host(_) | PseudoClass::HostContext(_)
+                )
             )
         })
     {
@@ -12303,6 +12913,37 @@ fn match_pseudo_class(
                 }),
             }
         }
+        // `:host-context(<compound>)`: the host, when the host
+        // itself or an outer-tree (composed) ancestor matches
+        // the argument. The argument is matched in the outer
+        // scope, so plain compounds see the real ancestors.
+        PseudoClass::HostContext(args) => {
+            let Some(root) = scope_root else {
+                return false;
+            };
+            if dom.shadow_root(id) != Some(root) {
+                return false;
+            }
+            let mut cur = Some(id);
+            let mut matched = false;
+            while let Some(node) = cur {
+                if args.iter().any(|sel| {
+                    sel.compounds.len() == 1
+                        && match_compound(dom, node, &sel.compounds[0], state, None)
+                }) {
+                    matched = true;
+                    break;
+                }
+                cur = dom.composed_parent(node);
+            }
+            matched
+        }
+        // `::slotted()` never matches in the ordinary matcher:
+        // it styles assigned light children from the shadow
+        // sheet, applied by `apply_slotted_rules` after the
+        // shadow scope resolves. A document sheet mentioning it
+        // matches nothing, as in browsers.
+        PseudoClass::Slotted(_) => false,
         PseudoClass::FirstChild => {
             element_siblings(dom, id).first().copied() == Some(id)
         }
@@ -12533,6 +13174,13 @@ fn flags_for_selector_into(sel: &Selector, flags: &mut SelectorFlags) {
                         flags_for_selector_into(arg, flags);
                     }
                 }
+                PseudoClass::Host(Some(args))
+                | PseudoClass::HostContext(args)
+                | PseudoClass::Slotted(args) => {
+                    for arg in args {
+                        flags_for_selector_into(arg, flags);
+                    }
+                }
                 _ => {}
             }
         }
@@ -12592,6 +13240,7 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     // border on every side (a 4px border made a 250px child 258px).
     style.border = Border::none();
     style.clip_path = None;
+    style.dominant_baseline = DominantBaseline::Auto;
     style.object_fit = ObjectFit::Fill;
     style.text_overflow = TextOverflow::Clip;
     // Record 129: `isolation` is NOT inherited per CSS, so it
@@ -12659,6 +13308,10 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     style.transform_origin = init.transform_origin;
     style.transform_box = TransformBox::ViewBox;
     style.will_change_transform = false;
+    style.transform_style = TransformStyle::Flat;
+    style.perspective = None;
+    style.perspective_origin = init.perspective_origin;
+    style.backface_visibility = BackfaceVisibility::Visible;
     style.transitions = Vec::new();
     style.animations = Vec::new();
 }
@@ -12805,7 +13458,22 @@ fn match_rules_bundle(
         .namespace(id)
         .is_some_and(|ns| ns == pluto_html::NS_SVG)
     {
-        for property in ["fill", "stroke", "stroke-width", "stop-color"] {
+        for property in [
+            "fill",
+            "stroke",
+            "stroke-width",
+            "stop-color",
+            // Record 182: SVG text/clip presentation attributes.
+            "clip-path",
+            "clip-rule",
+            "text-anchor",
+            "dominant-baseline",
+            "font-family",
+            "font-size",
+            "font-weight",
+            "font-style",
+            "letter-spacing",
+        ] {
             if let Some(attr) = dom.attr(id, property)
                 && !attr.trim().is_empty()
             {
@@ -12819,7 +13487,20 @@ fn match_rules_bundle(
                         source_order: 0,
                     },
                     property.to_string(),
-                    parse_value(attr),
+                    // Record 182: `clip-path` needs its own
+                    // parser (`url(#id)` is a ClipPath, not a
+                    // Url value); bare-number `font-size` /
+                    // `letter-spacing` are user units = px.
+                    match property {
+                        "clip-path" => pluto_css::parse_clip_path_value(attr)
+                            .unwrap_or_else(|| parse_value(attr)),
+                        "font-size" | "letter-spacing"
+                            if attr.trim().parse::<f32>().is_ok() =>
+                        {
+                            parse_value(&format!("{}px", attr.trim()))
+                        }
+                        _ => parse_value(attr),
+                    },
                 ));
             }
         }
@@ -14358,6 +15039,12 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "transform" => style.transform = source.transform.clone(),
         "transform-origin" => style.transform_origin = source.transform_origin,
         "transform-box" => style.transform_box = source.transform_box,
+        "transform-style" => style.transform_style = source.transform_style,
+        "perspective" => style.perspective = source.perspective,
+        "perspective-origin" => style.perspective_origin = source.perspective_origin,
+        "backface-visibility" => {
+            style.backface_visibility = source.backface_visibility
+        }
         "will-change" => style.will_change_transform = source.will_change_transform,
         // Transitions / animations are stored as whole lists:
         // a css-wide keyword on one longhand copies the list.
@@ -15356,6 +16043,30 @@ fn apply_decl(
                 style.border_radius = Some(*br);
             }
         }
+        "text-anchor" => {
+            if let Value::Keyword(k) = value {
+                style.text_anchor = match k.to_ascii_lowercase().as_str() {
+                    "middle" => TextAnchor::Middle,
+                    "end" => TextAnchor::End,
+                    _ => TextAnchor::Start,
+                };
+            }
+        }
+        "clip-rule" => {
+            if let Value::Keyword(k) = value {
+                style.clip_rule_evenodd = k.eq_ignore_ascii_case("evenodd");
+            }
+        }
+        "dominant-baseline" => {
+            if let Value::Keyword(k) = value {
+                style.dominant_baseline = match k.to_ascii_lowercase().as_str() {
+                    "middle" => DominantBaseline::Middle,
+                    "central" => DominantBaseline::Central,
+                    "hanging" => DominantBaseline::Hanging,
+                    _ => DominantBaseline::Auto,
+                };
+            }
+        }
         "clip-path" => {
             if let Value::ClipPath(cp) = value {
                 style.clip_path = match cp {
@@ -16309,6 +17020,64 @@ fn apply_decl(
                 };
             }
         }
+        // Record 181: the 3D transform properties.
+        "transform-style" => {
+            let kw = match value {
+                Value::Keyword(k) => Some(k.as_str()),
+                Value::Raw(r) => Some(r.trim()),
+                _ => None,
+            };
+            match kw {
+                Some("flat") => style.transform_style = TransformStyle::Flat,
+                Some("preserve-3d") => {
+                    style.transform_style = TransformStyle::Preserve3d
+                }
+                _ => {}
+            }
+        }
+        "perspective" => match value {
+            Value::Keyword(k) if k == "none" => style.perspective = None,
+            _ => {
+                if let Some(d) = CssLength::from_value(value)
+                    && !matches!(d, CssLength::Percentage(_))
+                {
+                    // Positive lengths only; `0`/negative is
+                    // invalid and the declaration is dropped.
+                    let px = d.resolve_px(
+                        style.font_size,
+                        root_font_size,
+                        viewport,
+                        0.0,
+                    );
+                    if px >= 0.0 {
+                        style.perspective = Some(d);
+                    }
+                }
+            }
+        },
+        "perspective-origin" => {
+            if let Some(origin) =
+                parse_transform_origin(value, style.font_size, root_font_size, viewport)
+            {
+                style.perspective_origin = origin;
+            }
+        }
+        "backface-visibility" => {
+            let kw = match value {
+                Value::Keyword(k) => Some(k.as_str()),
+                Value::Raw(r) => Some(r.trim()),
+                _ => None,
+            };
+            match kw {
+                Some("visible") => {
+                    style.backface_visibility = BackfaceVisibility::Visible
+                }
+                Some("hidden") => {
+                    style.backface_visibility = BackfaceVisibility::Hidden
+                }
+                _ => {}
+            }
+        }
         "will-change" => {
             // `will-change: transform` is a hint only — it does
             // NOT create a stacking context. `opacity` / `auto` /
@@ -16573,9 +17342,11 @@ fn apply_decl(
 
 /// Parse `transform-origin`: 1–2 components, each a length, a
 /// percentage, or a keyword (`left` / `center` / `right` for x,
-/// `top` / `center` / `bottom` for y). One value centres the
-/// other axis. `None` when the value is invalid (the declaration
-/// is then ignored, keeping the previous origin).
+/// `top` / `center` / `bottom` for y), plus an optional third
+/// component — the z length (record 181; percentages/keywords
+/// are invalid for z). One value centres the other axis. `None`
+/// when the value is invalid (the declaration is then ignored,
+/// keeping the previous origin).
 fn parse_transform_origin(
     value: &Value,
     font_size: f32,
@@ -16587,9 +17358,19 @@ fn parse_transform_origin(
         Value::Raw(raw) => raw.split_whitespace().map(parse_value).collect(),
         v => vec![v.clone()],
     };
-    if tokens.is_empty() || tokens.len() > 2 {
+    if tokens.is_empty() || tokens.len() > 3 {
         return None;
     }
+    // The optional third token is the z length.
+    let z = if tokens.len() == 3 {
+        match CssLength::from_value(&tokens[2]) {
+            Some(d) if !matches!(d, CssLength::Percentage(_)) => d,
+            _ => return None,
+        }
+    } else {
+        CssLength::Px(0.0)
+    };
+    let tokens = &tokens[..tokens.len().min(2)];
     let component = |v: &Value| -> Option<OriginComponent> {
         match v {
             Value::Keyword(k) => match k.as_str() {
@@ -16612,10 +17393,12 @@ fn parse_transform_origin(
             | OriginComponent::Keyword(OriginKeyword::Bottom) => TransformOrigin {
                 x: OriginComponent::Keyword(OriginKeyword::Center),
                 y: first,
+                z,
             },
             _ => TransformOrigin {
                 x: first,
                 y: OriginComponent::Keyword(OriginKeyword::Center),
+                z,
             },
         });
     }
@@ -16632,7 +17415,7 @@ fn parse_transform_origin(
         ) => (second, first),
         (a, b) => (a, b),
     };
-    Some(TransformOrigin { x, y })
+    Some(TransformOrigin { x, y, z })
 }
 
 /// Split a comma-separated longhand list (`transition-duration:
@@ -17697,7 +18480,7 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
     // The predicate change in `has_outside_resolving_descendant`
     // (incremental.rs) lands in the same change, so the two never
     // disagree.
-    if !style.transform.is_empty() && style.position == PositionKind::Static {
+    if style.is_transform_containing_block() && style.position == PositionKind::Static {
         s.position = Position::Relative;
         s.inset.top = LengthPercentageAuto::auto();
         s.inset.right = LengthPercentageAuto::auto();
@@ -22913,6 +23696,7 @@ mod tests {
             TransformOrigin {
                 x: OriginComponent::Percentage(25.0),
                 y: OriginComponent::Percentage(75.0),
+                z: CssLength::Px(0.0),
             }
         );
         assert_eq!(div.transform_box, TransformBox::FillBox);
@@ -22930,6 +23714,7 @@ mod tests {
             TransformOrigin {
                 x: OriginComponent::Keyword(OriginKeyword::Left),
                 y: OriginComponent::Keyword(OriginKeyword::Center),
+                z: CssLength::Px(0.0),
             }
         );
         assert!(!div.will_change_transform);
@@ -22942,9 +23727,201 @@ mod tests {
             TransformOrigin {
                 x: OriginComponent::Percentage(50.0),
                 y: OriginComponent::Percentage(50.0),
+                z: CssLength::Px(0.0),
             }
         );
         assert_eq!(div.transform_box, TransformBox::ViewBox);
+    }
+
+    /// Record 181: 3D transforms project to 2D for paint/hit —
+    /// translate3d/scale3d/rotateX, perspective function and
+    /// property, containing block, backface, computed readout.
+    #[test]
+    fn record181_transform_3d_projection() {
+        let build = |html: &str, css: &str| {
+            let dom = parse_html(html);
+            let sheet = Stylesheet::parse(css);
+            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+            (dom, tree)
+        };
+        let box_of = |tree: &LayoutTree, dom: &Dom, class: &str| {
+            tree.boxes
+                .iter()
+                .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some(class)))
+                .unwrap_or_else(|| panic!("no box for .{class}"))
+                .clone()
+        };
+
+        // translate3d(x, y, 0) == translate(x, y) on the paint
+        // matrix, and it is a stacking context / containing
+        // block even though the projection is 2D.
+        let (dom, tree) = build(
+            r#"<div class="t"></div>"#,
+            ".t { width: 100px; height: 100px; transform: translate3d(10px, 20px, 0px); }",
+        );
+        let t = box_of(&tree, &dom, "t");
+        assert_eq!((t.matrix.e, t.matrix.f), (10.0, 20.0));
+        assert!(t.is_stacking_context);
+        assert!(t.style.is_transform_containing_block());
+
+        // scale3d(2, 3, 99) orthographic == scale(2, 3);
+        // rotateX(90deg) collapses the height (singular-ish:
+        // hit-test through the inverse must miss).
+        let (dom, tree) = build(
+            r#"<div class="s"></div><div class="r"></div>"#,
+            ".s { width: 100px; height: 100px; transform: scale3d(2, 3, 99); } \
+             .r { width: 100px; height: 100px; transform: rotateX(90deg); }",
+        );
+        let sbox = box_of(&tree, &dom, "s");
+        assert_eq!((sbox.matrix.a, sbox.matrix.d), (2.0, 3.0));
+        let rbox = box_of(&tree, &dom, "r");
+        assert!(rbox.matrix.d.abs() < 1e-5, "{:?}", rbox.matrix);
+
+        // perspective() function: perspective(500px)
+        // translateZ(100px) magnifies by exactly 1.25 about the
+        // origin (centre of the 100x100 box at body margin 8).
+        let (dom, tree) = build(
+            r#"<div class="p"></div>"#,
+            ".p { width: 100px; height: 100px; \
+                  transform: perspective(500px) translateZ(100px); }",
+        );
+        let pbox = box_of(&tree, &dom, "p");
+        assert!((pbox.matrix.a - 1.25).abs() < 1e-6, "{:?}", pbox.matrix);
+        assert!((pbox.matrix.d - 1.25).abs() < 1e-6, "{:?}", pbox.matrix);
+        // Bounding rect grows to 125x125 centred on the box.
+        let pid = pbox.dom.unwrap();
+        let (gx, gy, gw, gh) = tree.geometry_for_dom(pid).expect("geometry");
+        assert!((gw - 125.0).abs() < 0.01 && (gh - 125.0).abs() < 0.01, "{gx} {gy} {gw} {gh}");
+        assert!((gx - (pbox.x - 12.5)).abs() < 0.01, "gx={gx} x={}", pbox.x);
+
+        // `perspective` PROPERTY on the parent divides the
+        // child's translateZ the same way.
+        let (dom, tree) = build(
+            r#"<div class="wrap"><div class="kid"></div></div>"#,
+            ".wrap { perspective: 500px; width: 200px; height: 200px; } \
+             .kid { width: 100px; height: 100px; transform: translateZ(100px); }",
+        );
+        let kid = box_of(&tree, &dom, "kid");
+        assert!((kid.matrix.a - 1.25).abs() < 1e-6, "{:?}", kid.matrix);
+        let wrap = box_of(&tree, &dom, "wrap");
+        assert!(wrap.is_stacking_context, "perspective is a stacking context");
+        assert!(wrap.style.is_transform_containing_block());
+
+        // Containing block: a fixed descendant of a
+        // translate3d-only ancestor (and of a perspective
+        // ancestor) is re-parented, not viewport-fixed.
+        for css in [
+            ".outer { transform: translate3d(0px, 0px, 10px); }",
+            ".outer { perspective: 500px; }",
+            ".outer { transform-style: preserve-3d; }",
+        ] {
+            let (dom, tree) = build(
+                r#"<div class="outer"><div class="fixed">F</div></div>"#,
+                &format!(
+                    "{css} .fixed {{ position: fixed; top: 10px; left: 20px; \
+                     width: 50px; height: 50px; }}"
+                ),
+            );
+            let fixed = box_of(&tree, &dom, "fixed");
+            assert!(!fixed.is_viewport_fixed, "{css} re-parents fixed");
+        }
+
+        // Abspos descendant of a translate3d static ancestor
+        // resolves against it.
+        let (dom, tree) = build(
+            r#"<div class="outer"><div class="abs"></div></div>"#,
+            ".outer { width: 200px; height: 200px; margin: 50px; \
+                      transform: translate3d(0px, 0px, 5px); } \
+             .abs { position: absolute; left: 0px; top: 0px; width: 10px; height: 10px; }",
+        );
+        let outer = box_of(&tree, &dom, "outer");
+        let abs = box_of(&tree, &dom, "abs");
+        assert_eq!((abs.x, abs.y), (outer.x, outer.y));
+
+        // Backface: rotateY(180deg) + hidden => backface_hidden
+        // and hit-test falls through; scaleX(-1) + hidden stays
+        // front-facing; rotateY(180) with visible stays.
+        let (dom, tree) = build(
+            r#"<div class="back">B</div><div class="mirror">M</div><div class="shown">S</div>"#,
+            ".back { width: 100px; height: 100px; transform: rotateY(180deg); \
+                     backface-visibility: hidden; } \
+             .mirror { width: 100px; height: 100px; transform: scaleX(-1); \
+                       backface-visibility: hidden; } \
+             .shown { width: 100px; height: 100px; transform: rotateY(180deg); }",
+        );
+        assert!(box_of(&tree, &dom, "back").backface_hidden);
+        assert!(!box_of(&tree, &dom, "mirror").backface_hidden);
+        assert!(!box_of(&tree, &dom, "shown").backface_hidden);
+        let back = box_of(&tree, &dom, "back");
+        let hit = tree.hit_test(back.x + 50.0, back.y + 50.0);
+        assert_ne!(hit, back.dom, "backface-hidden must not hit");
+
+        // Hit test through a projected rotateY(60deg): the box
+        // compresses to cos60 = 0.5 width about its centre; a
+        // point 40px right of centre (inside the layout box,
+        // outside the projected 50px-wide image) misses, the
+        // centre hits.
+        let (dom, tree) = build(
+            r#"<div class="ry"></div>"#,
+            ".ry { width: 100px; height: 100px; transform: rotateY(60deg); }",
+        );
+        let ry = box_of(&tree, &dom, "ry");
+        assert_eq!(tree.hit_test(ry.x + 50.0, ry.y + 50.0), ry.dom);
+        assert_ne!(tree.hit_test(ry.x + 90.0, ry.y + 50.0), ry.dom);
+
+        // transform-origin with z parses and stores.
+        let styles = styles_for(
+            "<html><body><div></div></body></html>",
+            "div { transform-origin: 50% 50% 10px; transform-style: preserve-3d; \
+                   perspective: 400px; backface-visibility: hidden; }",
+            (800.0, 600.0),
+        );
+        let dom2 = parse_html("<html><body><div></div></body></html>");
+        let div_id = find_element(&dom2, dom2.root().unwrap(), "div").expect("div");
+        let div = styles.get(&div_id).expect("div style");
+        assert_eq!(div.transform_origin.z, CssLength::Px(10.0));
+        assert_eq!(div.transform_style, TransformStyle::Preserve3d);
+        assert_eq!(div.perspective, Some(CssLength::Px(400.0)));
+        assert_eq!(div.backface_visibility, BackfaceVisibility::Hidden);
+
+        // Computed readout: matrix3d for 3D, matrix for 2D,
+        // none initially; new properties always present.
+        let pairs: std::collections::HashMap<String, String> =
+            div.to_pairs().into_iter().collect();
+        assert_eq!(pairs.get("transform").map(String::as_str), Some("none"));
+        assert_eq!(
+            pairs.get("transform-style").map(String::as_str),
+            Some("preserve-3d")
+        );
+        assert_eq!(pairs.get("perspective").map(String::as_str), Some("400px"));
+        assert_eq!(
+            pairs.get("backface-visibility").map(String::as_str),
+            Some("hidden")
+        );
+        assert_eq!(
+            pairs.get("transform-origin").map(String::as_str),
+            Some("50% 50% 10px")
+        );
+        let (dom, tree) = build(
+            r#"<div class="m3"></div><div class="m2"></div>"#,
+            ".m3 { transform: translate3d(1px, 2px, 3px); } \
+             .m2 { transform: translate(1px, 2px); }",
+        );
+        let m3 = box_of(&tree, &dom, "m3");
+        let pairs: std::collections::HashMap<String, String> =
+            m3.style.to_pairs().into_iter().collect();
+        assert_eq!(
+            pairs.get("transform").map(String::as_str),
+            Some("matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1)")
+        );
+        let m2 = box_of(&tree, &dom, "m2");
+        let pairs: std::collections::HashMap<String, String> =
+            m2.style.to_pairs().into_iter().collect();
+        assert_eq!(
+            pairs.get("transform").map(String::as_str),
+            Some("matrix(1, 0, 0, 1, 1, 2)")
+        );
     }
 
     #[test]
@@ -27495,6 +28472,91 @@ mod tests {
             .filter(|b| b.style.color == [0, 0, 255])
             .count();
         assert_eq!((reds, blues), (2, 1), "encapsulation both ways");
+    }
+
+
+    /// Shadow DOM completion: `::slotted()` styles assigned
+    /// light children (outer author declarations still win),
+    /// slotted elements inherit through the slot, custom
+    /// properties pierce into the shadow tree, and
+    /// `:host-context()` sees outer ancestors.
+    #[test]
+    fn shadow_completion_slotted_host_context_custom_props() {
+        let mut dom = parse_html(
+            r#"<div class="dark"><x-card id="in"><div class="note">Note</div><div class="plain">Plain</div></x-card></div><x-card id="out"><div class="note">Out</div></x-card>"#,
+        );
+        let root = dom.root().unwrap();
+        let hosts = find_all_by_tag(&dom, root, "x-card");
+        assert_eq!(hosts.len(), 2);
+        for &host in &hosts {
+            let shadow = dom
+                .attach_shadow(host, pluto_html::ShadowMode::Open)
+                .expect("attach");
+            let style = dom.create_element("style");
+            let css = dom.create_text(
+                ":host { display: block; } \
+                 :host-context(.dark) { background: rgb(1, 2, 3); } \
+                 ::slotted(.note) { color: rgb(255, 0, 0); background: rgb(9, 9, 9); } \
+                 slot { color: rgb(0, 0, 255); } \
+                 .inner { color: var(--accent); }",
+            );
+            dom.append_child(style, css);
+            dom.append_child(shadow, style);
+            let inner = dom.create_element("div");
+            dom.set_attribute(inner, "class", "inner");
+            let t = dom.create_text("Inner");
+            dom.append_child(inner, t);
+            dom.append_child(shadow, inner);
+            let slot = dom.create_element("slot");
+            dom.append_child(shadow, slot);
+        }
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } \
+             x-card { --accent: rgb(0, 128, 0); color: rgb(10, 10, 10); } \
+             div.note { background: rgb(7, 7, 7); }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let box_of = |id: DomId| {
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap_or_else(|| panic!("box for {id:?}"))
+        };
+        // :host-context(.dark) only inside the .dark wrapper.
+        assert_eq!(box_of(hosts[0]).style.background, Some([1, 2, 3]));
+        assert_eq!(box_of(hosts[1]).style.background, None);
+        // ::slotted color applies; outer background wins.
+        let notes: Vec<DomId> = find_all_by_tag(&dom, root, "div")
+            .into_iter()
+            .filter(|&id| dom.attr(id, "class") == Some("note"))
+            .collect();
+        assert_eq!(notes.len(), 2);
+        for note in notes {
+            assert_eq!(box_of(note).style.color, [255, 0, 0], "::slotted color");
+            assert_eq!(
+                box_of(note).style.background,
+                Some([7, 7, 7]),
+                "outer author background beats ::slotted"
+            );
+        }
+        // Plain slotted div inherits color through the slot
+        // (blue), not from the host (10,10,10).
+        let plain = find_all_by_tag(&dom, root, "div")
+            .into_iter()
+            .find(|&id| dom.attr(id, "class") == Some("plain"))
+            .unwrap();
+        assert_eq!(box_of(plain).style.color, [0, 0, 255], "slot inheritance");
+        // Custom property set on the host pierces into shadow.
+        let inners: Vec<&LayoutBox> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("inner")))
+            .collect();
+        assert_eq!(inners.len(), 2);
+        for inner in inners {
+            assert_eq!(inner.style.color, [0, 128, 0], "var(--accent) pierces");
+        }
     }
 
     #[test]
