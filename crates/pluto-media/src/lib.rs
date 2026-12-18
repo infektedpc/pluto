@@ -31,6 +31,12 @@
 //!   reports unsupported (`canPlayType` `""`, an `error` event
 //!   and `NETWORK_NO_SOURCE`, fall through to the next
 //!   `<source>`), never a fake frame. See `canplay`.
+//! * **MSE is a first slice** ([`mse`]): hand-rolled fragmented
+//!   MP4 and fragmented WebM segment parsers feed stored samples
+//!   to the existing H.264/AAC/Vorbis decoders. VP8/VP9/AV1/Opus
+//!   WebM samples can be demuxed for timestamps/buffered ranges,
+//!   but are not advertised as supported because this tree has
+//!   no decoder for them.
 //! * **No audio sink here** — the sink lives in
 //!   [`sink`](crate::sink) (cpal device, null fallback) and
 //!   the A/V clock with it.
@@ -63,6 +69,7 @@ pub mod audio;
 pub mod canplay;
 pub mod demux;
 pub mod frame;
+pub mod mse;
 pub mod session;
 pub mod sink;
 pub mod video;
@@ -124,6 +131,10 @@ pub use audio::{DecodedAudio, decode_audio};
 pub use canplay::{CanPlay, can_play_type};
 pub use demux::{Mp4Demux, WebmDemux, WebmTrackInfo, avcc_to_annexb};
 pub use frame::FrameChannel;
+pub use mse::{
+    AppendMode, AppendOutcome, MseCodec, MseContainer, MseError, MseReadyState, MseSample,
+    MseState, MseTrack, MseTrackKind, SourceBufferState, is_type_supported as mse_is_type_supported,
+};
 pub use session::{
     AdvanceOutput, MediaEvent, MediaKind, MediaSession, NetworkState, ReadyState,
     MEDIA_ERR_DECODE, MEDIA_ERR_NETWORK, MEDIA_ERR_SRC_NOT_SUPPORTED,

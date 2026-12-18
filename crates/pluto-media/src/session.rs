@@ -64,7 +64,10 @@ use crate::audio::DecodedAudio;
 use crate::canplay::{unsupported_codec_error, webm_codec_supported};
 use crate::demux::{Mp4Demux, Mp4VideoTrack, WebmDemux, WebmTrackKind, avcc_to_annexb};
 use crate::sink::{AudioSink, CpalSink, FrameDue, MediaClock, NullSink, frame_presentation};
+use crate::mse::{MseCodec, MseReadyState, MseState, MseTrackKind, vorbis_extra_data};
 use crate::video::H264Decoder;
+use std::cell::RefCell;
+use std::rc::Rc;
 use crate::{MediaError, TextTrack};
 use pluto_ipc::VideoFrame;
 use std::collections::VecDeque;
@@ -107,6 +110,11 @@ pub enum MediaEvent {
     Ended,
     Error(String),
     Progress,
+    /// MSE: playback reached the end of the buffered ranges
+    /// while the MediaSource is still open (stall).
+    Waiting,
+    /// MSE: the effective duration changed (set / ended).
+    DurationChange,
 }
 
 /// What kind of media this session holds.
@@ -204,6 +212,11 @@ pub struct MediaSession {
     audio_error: Option<String>,
     /// True once the first frame / first audio has been decoded.
     primed: bool,
+    /// MSE: `loadedmetadata` already fired for this attach.
+    mse_metadata_fired: bool,
+    /// MSE: playback is stalled at the buffered end
+    /// (`waiting` fired; the clock is frozen there).
+    mse_stalled: bool,
 }
 
 /// `Mp4Video` carries the demuxer, track index, and decoder, so it is
@@ -225,6 +238,123 @@ enum Source {
     AudioOnly {
         audio: AudioStream,
     },
+    /// MediaSource Extensions: samples arrive via
+    /// `appendBuffer` into the shared [`MseState`]; decode
+    /// cursors walk the stored samples by timestamp.
+    Mse(Box<MsePlayback>),
+}
+
+/// MSE playback cursors + decoders (see `crate::mse`).
+struct MsePlayback {
+    state: Rc<RefCell<MseState>>,
+    decoder: Option<H264Decoder>,
+    /// Video samples with dts below this are decoded (or
+    /// deliberately skipped by a seek).
+    video_cursor_dts: f64,
+    /// Track id the video cursor belongs to (a new init
+    /// segment may renumber tracks; the cursor resets then).
+    video_track_id: Option<u64>,
+    audio: Option<MseAudioStream>,
+    audio_track_id: Option<u64>,
+    /// Audio samples with pts below this are decoded.
+    audio_cursor_pts: f64,
+}
+
+/// Sample-driven AAC/Vorbis decoding for MSE audio buffers:
+/// symphonia decoder fed raw frames from the track buffer,
+/// PCM accumulated like [`AudioStream`]'s.
+struct MseAudioStream {
+    decoder: Box<dyn symphonia::core::codecs::Decoder>,
+    sample_rate: u32,
+    channels: u16,
+    pcm: Vec<i16>,
+    pcm_start_time: f64,
+    pushed: usize,
+}
+
+impl MseAudioStream {
+    fn open(track: &crate::mse::MseTrack) -> Option<Self> {
+        use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_VORBIS, CodecParameters, DecoderOptions};
+        let mut params = CodecParameters::new();
+        match track.codec {
+            MseCodec::Aac => {
+                params.for_codec(CODEC_TYPE_AAC);
+                if !track.codec_private.is_empty() {
+                    params.with_extra_data(track.codec_private.clone().into_boxed_slice());
+                }
+                if track.sample_rate > 0 {
+                    params.with_sample_rate(track.sample_rate);
+                }
+                if track.channels == 1 {
+                    params.with_channels(symphonia::core::audio::Channels::FRONT_CENTRE);
+                } else if track.channels >= 2 {
+                    params.with_channels(
+                        symphonia::core::audio::Channels::FRONT_LEFT
+                            | symphonia::core::audio::Channels::FRONT_RIGHT,
+                    );
+                }
+            }
+            MseCodec::Vorbis => {
+                params.for_codec(CODEC_TYPE_VORBIS);
+                let extra = vorbis_extra_data(&track.codec_private)?;
+                params.with_extra_data(extra.into_boxed_slice());
+            }
+            _ => return None,
+        }
+        let decoder = symphonia::default::get_codecs()
+            .make(&params, &DecoderOptions::default())
+            .ok()?;
+        Some(Self {
+            decoder,
+            sample_rate: track.sample_rate,
+            channels: track.channels as u16,
+            pcm: Vec::new(),
+            pcm_start_time: 0.0,
+            pushed: 0,
+        })
+    }
+
+    fn pcm_end_time(&self) -> f64 {
+        if self.sample_rate == 0 || self.channels == 0 {
+            self.pcm_start_time
+        } else {
+            self.pcm_start_time
+                + self.pcm.len() as f64 / (self.sample_rate as f64 * self.channels as f64)
+        }
+    }
+
+    /// Decode one raw frame whose presentation time is `pts`.
+    /// A gap before the frame pads silence (bounded: a gap
+    /// over 2 s re-anchors instead of padding minutes).
+    fn decode_frame(&mut self, pts: f64, data: &[u8]) {
+        use symphonia::core::audio::SampleBuffer;
+        use symphonia::core::formats::Packet;
+        if self.pcm.is_empty() {
+            self.pcm_start_time = pts;
+            self.pushed = 0;
+        } else {
+            let gap = pts - self.pcm_end_time();
+            if gap > 0.1 && gap <= 2.0 && self.sample_rate > 0 && self.channels > 0 {
+                let silence =
+                    (gap * self.sample_rate as f64 * self.channels as f64) as usize;
+                self.pcm.resize(self.pcm.len() + silence, 0);
+            } else if gap > 2.0 {
+                self.pcm.clear();
+                self.pcm_start_time = pts;
+                self.pushed = 0;
+                self.decoder.reset();
+            }
+        }
+        let packet = Packet::new_from_slice(0, 0, 0, data);
+        if let Ok(decoded) = self.decoder.decode(&packet) {
+            let spec = *decoded.spec();
+            self.sample_rate = spec.rate;
+            self.channels = spec.channels.count() as u16;
+            let mut buf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
+            buf.copy_interleaved_ref(decoded);
+            self.pcm.extend_from_slice(buf.samples());
+        }
+    }
 }
 
 /// Incremental / whole-file audio decoding via symphonia.
@@ -468,6 +598,8 @@ impl MediaSession {
             playing_fired: false,
             audio_error: None,
             primed: false,
+            mse_metadata_fired: false,
+            mse_stalled: false,
         }
     }
 
@@ -532,10 +664,18 @@ impl MediaSession {
     /// Whole-file buffered ranges (interim: the file arrives
     /// whole, so one range covers the duration once loaded).
     pub fn buffered(&self) -> Vec<(f64, f64)> {
+        if let Some(Source::Mse(mse)) = &self.source {
+            return mse.state.borrow().buffered();
+        }
         match self.duration {
             Some(d) if self.network_state != NetworkState::Empty => vec![(0.0, d)],
             _ => Vec::new(),
         }
+    }
+
+    /// True when this session is driven by a MediaSource.
+    pub fn is_mse(&self) -> bool {
+        matches!(self.source, Some(Source::Mse(_)))
     }
 
     /// No usable source: resource selection exhausted every
@@ -672,6 +812,8 @@ impl MediaSession {
         self.primed = false;
         self.playing_fired = false;
         self.audio_error = None;
+        self.mse_metadata_fired = false;
+        self.mse_stalled = false;
         if let Some(sink) = self.sink.as_mut() {
             sink.pause();
             sink.reset_position();
@@ -810,6 +952,163 @@ impl MediaSession {
         Ok(())
     }
 
+    /// Attach a MediaSource (MSE): the element's source
+    /// becomes the shared append state. Playback, buffered
+    /// ranges, duration, and readyState follow the
+    /// SourceBuffers from here; `loadedmetadata` fires from
+    /// [`MediaSession::sync_mse`] once an init segment lands.
+    pub fn attach_mse(&mut self, state: Rc<RefCell<MseState>>) {
+        self.reset_for_load();
+        self.origin_clean = true;
+        self.network_state = NetworkState::Loading;
+        self.ready_state = ReadyState::HaveNothing;
+        self.kind = MediaKind::Video;
+        self.source = Some(Source::Mse(Box::new(MsePlayback {
+            state,
+            decoder: None,
+            video_cursor_dts: f64::NEG_INFINITY,
+            video_track_id: None,
+            audio: None,
+            audio_track_id: None,
+            audio_cursor_pts: f64::NEG_INFINITY,
+        })));
+        self.sync_mse();
+    }
+
+    /// Detach the MediaSource (src changed away / load()
+    /// with no MSE candidate). Returns the state so the
+    /// bindings can fire `sourceclose`.
+    pub fn detach_mse(&mut self) -> Option<Rc<RefCell<MseState>>> {
+        match self.source.take() {
+            Some(Source::Mse(mse)) => {
+                self.reset_for_load();
+                self.network_state = NetworkState::Empty;
+                self.ready_state = ReadyState::HaveNothing;
+                Some(mse.state)
+            }
+            other => {
+                self.source = other;
+                None
+            }
+        }
+    }
+
+    /// Re-read the MediaSource state after an append /
+    /// remove / duration change / endOfStream: duration,
+    /// video size, readyState, metadata + canplay + duration
+    /// events, and stall recovery. The bindings call this
+    /// after every MSE mutation and drain the events.
+    pub fn sync_mse(&mut self) {
+        let Some(Source::Mse(mse)) = &self.source else {
+            return;
+        };
+        let (duration, video_size, has_video, any_init, ready, buffered, end_error) = {
+            let state = mse.state.borrow();
+            (
+                state.effective_duration(),
+                state.video_track().map(|t| (t.width, t.height)),
+                state.has_video(),
+                state.any_init(),
+                state.ready_state,
+                state.buffered(),
+                state.end_error.clone(),
+            )
+        };
+        if has_video {
+            self.kind = MediaKind::Video;
+        } else if any_init {
+            self.kind = MediaKind::AudioOnly;
+        }
+        if let Some(size) = video_size
+            && size.0 > 0
+        {
+            self.video_size = Some(size);
+        }
+        let duration_changed = match (self.duration, duration) {
+            (Some(a), Some(b)) => a != b && !(a.is_infinite() && b.is_infinite()),
+            (None, Some(_)) => self.mse_metadata_fired,
+            _ => false,
+        };
+        self.duration = duration;
+        self.network_state = match ready {
+            MseReadyState::Open => NetworkState::Loading,
+            MseReadyState::Ended => NetworkState::Idle,
+            MseReadyState::Closed => NetworkState::Empty,
+        };
+        if let Some(err) = end_error
+            && self.error.is_none()
+        {
+            let code = if err == "network" {
+                MEDIA_ERR_NETWORK
+            } else {
+                MEDIA_ERR_DECODE
+            };
+            self.error = Some((code, format!("endOfStream({err:?})")));
+            self.events
+                .push_back(MediaEvent::Error(format!("endOfStream({err:?})")));
+        }
+        if any_init && !self.mse_metadata_fired {
+            self.mse_metadata_fired = true;
+            if self.ready_state == ReadyState::HaveNothing {
+                self.ready_state = ReadyState::HaveMetadata;
+            }
+            self.events.push_back(MediaEvent::LoadedMetadata);
+            self.events.push_back(MediaEvent::DurationChange);
+        } else if duration_changed {
+            self.events.push_back(MediaEvent::DurationChange);
+        }
+        // ReadyState from buffered coverage of the playhead.
+        let now = self.current_time();
+        let covers = buffered
+            .iter()
+            .any(|(start, end)| now >= start - 0.05 && now < *end);
+        let ahead = buffered
+            .iter()
+            .filter(|(start, _)| now >= start - 0.05)
+            .map(|(_, end)| end - now)
+            .fold(0.0, f64::max);
+        if covers {
+            let target = if ready == MseReadyState::Ended
+                || ahead >= 2.0
+            {
+                ReadyState::HaveEnoughData
+            } else if ahead >= 0.25 {
+                ReadyState::HaveFutureData
+            } else {
+                ReadyState::HaveCurrentData
+            };
+            if (target as u8) > (self.ready_state as u8) {
+                let was = self.ready_state;
+                self.ready_state = target;
+                if was == ReadyState::HaveMetadata {
+                    self.events.push_back(MediaEvent::LoadedData);
+                }
+                if (was as u8) < (ReadyState::HaveFutureData as u8)
+                    && (target as u8) >= (ReadyState::HaveFutureData as u8)
+                {
+                    self.events.push_back(MediaEvent::CanPlay);
+                }
+                if target == ReadyState::HaveEnoughData {
+                    self.events.push_back(MediaEvent::CanPlayThrough);
+                }
+            }
+            // Stall recovery: data arrived past the frozen
+            // playhead — resume the clock.
+            if self.mse_stalled && !self.paused {
+                self.mse_stalled = false;
+                let at = self.paused_time;
+                if let Some(sink) = self.sink.as_mut() {
+                    self.clock.restart_at(at, Some(sink.as_mut()));
+                    sink.play();
+                } else {
+                    self.clock.restart_at(at, None);
+                }
+                self.playing_fired = false;
+                self.events.push_back(MediaEvent::CanPlay);
+            }
+        }
+    }
+
     /// Add a `<track>`'s WebVTT bytes (parsed here, displayed
     /// later — cue display is deferred, see `webvtt`).
     pub fn add_track_vtt(
@@ -932,6 +1231,51 @@ impl MediaSession {
                 // `audio.seek` restarts PCM at `t` (pushed = 0);
                 // nothing further to reposition here.
             }
+            Some(Source::Mse(mse)) => {
+                // Seek within buffered data: video cursor to
+                // the nearest keyframe at or before `t` (or
+                // the first sample after it when the target
+                // sits in a gap), fresh decoder, audio cursor
+                // to the sample covering `t`.
+                self.mse_stalled = false;
+                let (video_cursor, audio_cursor) = {
+                    let state = mse.state.borrow();
+                    let mut video_cursor = f64::INFINITY;
+                    let mut audio_cursor = t;
+                    for (_, buffer) in &state.buffers {
+                        let buffer = buffer.borrow();
+                        for sample in &buffer.samples {
+                            let is_video = buffer
+                                .tracks
+                                .iter()
+                                .any(|tr| tr.id == sample.track_id && tr.kind == MseTrackKind::Video);
+                            if is_video {
+                                if sample.keyframe
+                                    && (sample.pts <= t + 0.001
+                                        || video_cursor == f64::INFINITY)
+                                {
+                                    video_cursor = sample.dts;
+                                }
+                            } else if sample.pts <= t {
+                                audio_cursor = sample.pts;
+                            }
+                        }
+                    }
+                    (video_cursor, audio_cursor)
+                };
+                mse.video_cursor_dts = video_cursor;
+                mse.decoder = H264Decoder::new().ok();
+                mse.audio_cursor_pts = audio_cursor;
+                if let Some(audio) = &mut mse.audio {
+                    audio.decoder.reset();
+                    audio.pcm.clear();
+                    audio.pcm_start_time = audio_cursor;
+                    audio.pushed = 0;
+                }
+                if let Some(sink) = self.sink.as_mut() {
+                    sink.reset_position();
+                }
+            }
             None => {}
         }
         // Re-prime the decode-ahead at the new position so the
@@ -978,6 +1322,52 @@ impl MediaSession {
         let mut out = AdvanceOutput::default();
         if self.paused || self.source.is_none() {
             return out;
+        }
+        if self.is_mse() {
+            self.sync_mse();
+            if self.mse_stalled {
+                // Clock frozen at the buffered end; sync_mse
+                // resumes it when an append covers the
+                // playhead again.
+                return out;
+            }
+            // Stall check: playhead past every buffered
+            // range while the source is still open.
+            let now0 = self.clock.now(self.sink.as_deref());
+            let (buffered, ready) = match &self.source {
+                Some(Source::Mse(mse)) => {
+                    let state = mse.state.borrow();
+                    (state.buffered(), state.ready_state)
+                }
+                _ => (Vec::new(), MseReadyState::Closed),
+            };
+            let covered = buffered
+                .iter()
+                .any(|(start, end)| now0 >= start - 0.05 && now0 < end + 0.05);
+            let past_end = buffered
+                .last()
+                .map(|(_, end)| now0 >= *end - 0.01)
+                .unwrap_or(true);
+            if !covered && past_end && ready == MseReadyState::Open {
+                let freeze = buffered
+                    .last()
+                    .map(|(_, end)| *end)
+                    .unwrap_or(now0)
+                    .min(now0.max(0.0));
+                self.mse_stalled = true;
+                self.paused_time = freeze;
+                self.clock.pause_at(freeze);
+                if let Some(sink) = self.sink.as_mut() {
+                    sink.pause();
+                }
+                self.ready_state = if buffered.is_empty() {
+                    ReadyState::HaveMetadata
+                } else {
+                    ReadyState::HaveCurrentData
+                };
+                self.events.push_back(MediaEvent::Waiting);
+                return out;
+            }
         }
         let now = self.clock.now(self.sink.as_deref());
         let now_ms = now * 1000.0;
@@ -1088,6 +1478,15 @@ impl MediaSession {
             DECODE_BUDGET
         };
         let deadline = std::time::Instant::now() + budget;
+        if self.is_mse() {
+            // Take the playback out so the helper can also
+            // touch the decoded queue / primed flag.
+            if let Some(Source::Mse(mut mse)) = self.source.take() {
+                self.decode_ahead_mse(&mut mse, horizon, deadline);
+                self.source = Some(Source::Mse(mse));
+            }
+            return;
+        }
         match self.source.as_mut() {
             Some(Source::Mp4Video {
                 demux,
@@ -1196,7 +1595,200 @@ impl MediaSession {
                     self.primed = true;
                 }
             }
+            // Handled by the early return above.
+            Some(Source::Mse(_)) => {}
             None => {}
+        }
+    }
+
+    /// MSE decode-ahead: walk stored samples from the
+    /// cursors to the horizon. Video decodes in dts order
+    /// (append order within a buffer is decode order; across
+    /// buffers only one carries video in practice), audio
+    /// frames decode into PCM. Samples the page removed
+    /// before decoding are simply absent — the cursor is a
+    /// timestamp, not an index, so removal cannot wedge it.
+    fn decode_ahead_mse(
+        &mut self,
+        mse: &mut MsePlayback,
+        horizon: f64,
+        deadline: std::time::Instant,
+    ) {
+        // Collect the work first (cloned samples), so no
+        // SourceBuffer borrow is held across decoding.
+        struct Work {
+            track: crate::mse::MseTrack,
+            samples: Vec<crate::mse::MseSample>,
+        }
+        let mut video_work: Option<Work> = None;
+        let mut audio_work: Option<Work> = None;
+        {
+            let state = mse.state.borrow();
+            for (_, buffer) in &state.buffers {
+                let buffer = buffer.borrow();
+                for track in &buffer.tracks {
+                    let samples: Vec<_> = buffer
+                        .samples
+                        .iter()
+                        .filter(|sample| sample.track_id == track.id)
+                        .cloned()
+                        .collect();
+                    match track.kind {
+                        MseTrackKind::Video => {
+                            video_work = Some(Work {
+                                track: track.clone(),
+                                samples,
+                            })
+                        }
+                        MseTrackKind::Audio => {
+                            audio_work = Some(Work {
+                                track: track.clone(),
+                                samples,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(work) = video_work {
+            if mse.video_track_id != Some(work.track.id) {
+                mse.video_track_id = Some(work.track.id);
+                mse.decoder = None;
+                if mse.video_cursor_dts == f64::NEG_INFINITY {
+                    mse.video_cursor_dts = work
+                        .samples
+                        .iter()
+                        .map(|s| s.dts)
+                        .fold(f64::INFINITY, f64::min);
+                }
+            }
+            if work.track.codec == MseCodec::H264 {
+                if mse.decoder.is_none() {
+                    mse.decoder = H264Decoder::new().ok();
+                }
+                let mut decoded_count = 0usize;
+                // Decode order = dts order.
+                let mut ordered: Vec<&crate::mse::MseSample> = work
+                    .samples
+                    .iter()
+                    .filter(|s| s.dts >= mse.video_cursor_dts - 0.001 && s.pts <= horizon)
+                    .collect();
+                ordered.sort_by(|a, b| {
+                    a.dts.partial_cmp(&b.dts).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for sample in ordered {
+                    if decoded_count >= MAX_FRAMES_AHEAD {
+                        break;
+                    }
+                    if decoded_count >= 2 && std::time::Instant::now() > deadline {
+                        break;
+                    }
+                    mse.video_cursor_dts = sample.dts + 0.000_001;
+                    let Some(decoder) = &mut mse.decoder else {
+                        break;
+                    };
+                    let mut annexb = Vec::new();
+                    if sample.keyframe {
+                        annexb.extend_from_slice(&work.track.parameter_sets_annexb);
+                    }
+                    if crate::demux::avcc_to_annexb(&sample.data, &mut annexb).is_err() {
+                        continue;
+                    }
+                    match decoder.decode(
+                        &annexb,
+                        self.element_id,
+                        sample.pts * 1000.0,
+                        (sample.duration * 1000.0).max(1.0),
+                        self.origin_clean,
+                    ) {
+                        Ok(Some(frame)) => {
+                            if self.decoded.len() >= MAX_FRAMES_AHEAD {
+                                self.decoded.pop_front();
+                                self.frames_dropped += 1;
+                            }
+                            // Keep the queue in pts order
+                            // (B-frame reordering).
+                            let pos = self
+                                .decoded
+                                .iter()
+                                .position(|f| f.pts_ms > frame.pts_ms)
+                                .unwrap_or(self.decoded.len());
+                            self.decoded.insert(pos, frame);
+                            self.primed = true;
+                            decoded_count += 1;
+                        }
+                        Ok(None) => decoded_count += 1,
+                        Err(_) => continue,
+                    }
+                }
+                // End of stream: flush the decoder remainder
+                // once every sample is consumed.
+                let ended = mse.state.borrow().ready_state == MseReadyState::Ended;
+                let all_consumed = work
+                    .samples
+                    .iter()
+                    .all(|s| s.dts < mse.video_cursor_dts);
+                if ended && all_consumed
+                    && let Some(decoder) = &mut mse.decoder
+                {
+                    let last_pts = work
+                        .samples
+                        .iter()
+                        .map(|s| s.pts * 1000.0)
+                        .fold(0.0, f64::max);
+                    if let Ok(frames) =
+                        decoder.flush(self.element_id, last_pts, 40.0, self.origin_clean)
+                    {
+                        for frame in frames {
+                            if self.decoded.len() >= MAX_FRAMES_AHEAD {
+                                self.decoded.pop_front();
+                                self.frames_dropped += 1;
+                            }
+                            self.decoded.push_back(frame);
+                            self.primed = true;
+                        }
+                    }
+                    // One flush only: drop the decoder so the
+                    // next tick does not re-flush.
+                    mse.decoder = None;
+                    mse.video_cursor_dts = f64::INFINITY;
+                }
+            }
+        }
+        if let Some(work) = audio_work {
+            if mse.audio_track_id != Some(work.track.id) {
+                mse.audio_track_id = Some(work.track.id);
+                mse.audio = MseAudioStream::open(&work.track);
+                if mse.audio_cursor_pts == f64::NEG_INFINITY {
+                    mse.audio_cursor_pts = work
+                        .samples
+                        .iter()
+                        .map(|s| s.pts)
+                        .fold(f64::INFINITY, f64::min);
+                }
+            }
+            if let Some(audio) = &mut mse.audio {
+                let mut ordered: Vec<&crate::mse::MseSample> = work
+                    .samples
+                    .iter()
+                    .filter(|s| {
+                        s.pts >= mse.audio_cursor_pts - 0.001 && s.pts <= horizon
+                    })
+                    .collect();
+                ordered.sort_by(|a, b| {
+                    a.pts.partial_cmp(&b.pts).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for sample in ordered {
+                    mse.audio_cursor_pts = sample.pts + sample.duration;
+                    audio.decode_frame(sample.pts, &sample.data);
+                }
+                if !audio.pcm.is_empty() {
+                    self.primed = true;
+                }
+            }
+        }
+        if self.primed && self.ready_state == ReadyState::HaveMetadata {
+            self.ready_state = ReadyState::HaveCurrentData;
         }
     }
 
@@ -1224,6 +1816,22 @@ impl MediaSession {
                 audio: Some(audio), ..
             }) => push(audio, sink),
             Some(Source::AudioOnly { audio }) => push(audio, sink),
+            Some(Source::Mse(mse)) => {
+                if let Some(audio) = &mut mse.audio
+                    && audio.sample_rate > 0
+                    && audio.channels > 0
+                {
+                    let horizon_samples = ((horizon - audio.pcm_start_time)
+                        * audio.sample_rate as f64
+                        * audio.channels as f64)
+                        as usize;
+                    let end = horizon_samples.min(audio.pcm.len());
+                    if end > audio.pushed {
+                        sink.write_pcm(&audio.pcm[audio.pushed..end]);
+                        audio.pushed = end;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1234,6 +1842,27 @@ impl MediaSession {
                 *eof && audio.as_ref().map(|a| a.eof).unwrap_or(true)
             }
             Some(Source::AudioOnly { audio }) => audio.eof,
+            Some(Source::Mse(mse)) => {
+                // EOF only once the MediaSource ended and
+                // every stored sample has been decoded.
+                let state = mse.state.borrow();
+                if state.ready_state != MseReadyState::Ended {
+                    return false;
+                }
+                let max_dts = state
+                    .buffers
+                    .iter()
+                    .flat_map(|(_, b)| {
+                        b.borrow()
+                            .samples
+                            .iter()
+                            .map(|s| s.dts)
+                            .collect::<Vec<_>>()
+                    })
+                    .fold(f64::NEG_INFINITY, f64::max);
+                mse.video_cursor_dts > max_dts
+                    && mse.audio_cursor_pts > state.max_buffered_end()
+            }
             None => true,
         }
     }
@@ -1250,6 +1879,24 @@ impl MediaSession {
                 .map(|a| (a.sample_rate, a.channels))
                 .unwrap_or((0, 0)),
             Some(Source::AudioOnly { audio }) => (audio.sample_rate, audio.channels),
+            Some(Source::Mse(mse)) => mse
+                .audio
+                .as_ref()
+                .map(|a| (a.sample_rate, a.channels))
+                .unwrap_or_else(|| {
+                    // Audio track known from init but decoder
+                    // not opened yet (opens on first decode).
+                    let state = mse.state.borrow();
+                    state
+                        .buffers
+                        .iter()
+                        .find_map(|(_, b)| {
+                            b.borrow()
+                                .audio_track()
+                                .map(|t| (t.sample_rate, t.channels as u16))
+                        })
+                        .unwrap_or((0, 0))
+                }),
             None => (0, 0),
         };
         if rate == 0 || channels == 0 {
@@ -1504,5 +2151,171 @@ mod tests {
         assert!(s.paused());
         assert!((s.current_time() - duration).abs() < 0.1);
         assert!(s.drain_events().contains(&MediaEvent::Ended));
+    }
+
+    #[test]
+    fn mse_fmp4_append_plays_frames_and_audio() {
+        // Real fragmented MP4 (H.264 + AAC, ffmpeg-generated
+        // fixture): attach, append init + media, play on the
+        // manual clock, frames must present and AAC must
+        // decode to PCM.
+        let bytes = crate::fixture_bytes("fmp4-av.mp4");
+        let mut at = 0usize;
+        let split = loop {
+            let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            if &bytes[at + 4..at + 8] == b"moof" {
+                break at;
+            }
+            at += size;
+        };
+        let state = Rc::new(RefCell::new(MseState::new()));
+        let sb = Rc::new(RefCell::new(
+            crate::mse::SourceBufferState::new("video/mp4").expect("supported"),
+        ));
+        {
+            let mut st = state.borrow_mut();
+            st.ready_state = MseReadyState::Open;
+            st.buffers.push((1, Rc::clone(&sb)));
+        }
+        let mut s = MediaSession::new();
+        s.attach_mse(Rc::clone(&state));
+        assert!(s.is_mse());
+        assert_eq!(s.ready_state(), ReadyState::HaveNothing);
+        sb.borrow_mut().append(&bytes[..split]).expect("init");
+        s.sync_mse();
+        assert_eq!(s.video_size(), Some((160, 90)));
+        assert!(s.drain_events().contains(&MediaEvent::LoadedMetadata));
+        sb.borrow_mut().append(&bytes[split..]).expect("media");
+        s.sync_mse();
+        let buffered = s.buffered();
+        assert_eq!(buffered.len(), 1, "{buffered:?}");
+        assert!(buffered[0].1 > 1.75);
+        assert_eq!(s.duration(), Some(f64::INFINITY));
+
+        s.use_manual_clock();
+        assert!(s.play(), "play with buffered MSE data");
+        let mut presented = 0u32;
+        for _ in 0..90 {
+            if s.advance().presented_frame.is_some() {
+                presented += 1;
+            }
+            s.advance_manual_clock(0.016);
+        }
+        assert!(presented > 5, "MSE frames presented: {presented}");
+        // AAC decoded alongside (sink may be null; PCM exists
+        // in the playback state).
+        match &s.source {
+            Some(Source::Mse(mse)) => {
+                let audio = mse.audio.as_ref().expect("aac stream opened");
+                assert_eq!(audio.sample_rate, 44100);
+                assert!(!audio.pcm.is_empty(), "AAC decoded to PCM");
+            }
+            _ => panic!("mse source"),
+        }
+        // Seek within buffered, then endOfStream + play to end.
+        s.pause();
+        s.seek(0.5);
+        assert!((s.current_time() - 0.5).abs() < 0.05);
+        {
+            let mut st = state.borrow_mut();
+            st.ready_state = MseReadyState::Ended;
+        }
+        s.sync_mse();
+        let duration = s.duration().expect("ended duration");
+        assert!((duration - 2.0).abs() < 0.25, "{duration}");
+    }
+
+    #[test]
+    fn mse_stall_waiting_then_resume_on_append() {
+        let bytes = crate::fixture_bytes("fmp4-av.mp4");
+        let mut at = 0usize;
+        let split = loop {
+            let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            if &bytes[at + 4..at + 8] == b"moof" {
+                break at;
+            }
+            at += size;
+        };
+        let state = Rc::new(RefCell::new(MseState::new()));
+        let sb = Rc::new(RefCell::new(
+            crate::mse::SourceBufferState::new("video/mp4").expect("supported"),
+        ));
+        {
+            let mut st = state.borrow_mut();
+            st.ready_state = MseReadyState::Open;
+            st.buffers.push((1, Rc::clone(&sb)));
+        }
+        let mut s = MediaSession::new();
+        s.attach_mse(Rc::clone(&state));
+        sb.borrow_mut().append(&bytes[..split]).expect("init only");
+        s.sync_mse();
+        s.use_manual_clock();
+        assert!(s.play());
+        s.drain_events();
+        // No media data: advance stalls with `waiting`.
+        s.advance();
+        assert!(
+            s.drain_events().contains(&MediaEvent::Waiting),
+            "waiting fires when starved"
+        );
+        // Append media: sync resumes, frames present.
+        sb.borrow_mut().append(&bytes[split..]).expect("media");
+        s.sync_mse();
+        let events = s.drain_events();
+        assert!(events.contains(&MediaEvent::CanPlay), "{events:?}");
+        let mut presented = 0u32;
+        for _ in 0..120 {
+            if s.advance().presented_frame.is_some() {
+                presented += 1;
+            }
+            s.advance_manual_clock(0.016);
+        }
+        assert!(presented > 3, "resumed frames: {presented}");
+    }
+
+    #[test]
+    fn mse_webm_vorbis_append_decodes_audio() {
+        // Fragmented WebM carrying Vorbis (the one WebM codec
+        // with a decoder in this tree): init + Cluster append
+        // must reach the symphonia Vorbis decoder as PCM.
+        let bytes = crate::fixture_bytes("webm-vorbis.webm");
+        let split = bytes
+            .windows(4)
+            .position(|w| w == [0x1f, 0x43, 0xb6, 0x75])
+            .expect("cluster in webm fixture");
+        let state = Rc::new(RefCell::new(MseState::new()));
+        let sb = Rc::new(RefCell::new(
+            crate::mse::SourceBufferState::new("audio/webm; codecs=\"vorbis\"")
+                .expect("supported"),
+        ));
+        {
+            let mut st = state.borrow_mut();
+            st.ready_state = MseReadyState::Open;
+            st.buffers.push((1, Rc::clone(&sb)));
+        }
+        let mut s = MediaSession::new();
+        s.attach_mse(Rc::clone(&state));
+        sb.borrow_mut().append(&bytes[..split]).expect("init");
+        s.sync_mse();
+        assert!(s.drain_events().contains(&MediaEvent::LoadedMetadata));
+        sb.borrow_mut().append(&bytes[split..]).expect("media");
+        s.sync_mse();
+        let buffered = s.buffered();
+        assert_eq!(buffered.len(), 1, "{buffered:?}");
+        assert!(buffered[0].1 > 1.5, "{buffered:?}");
+        s.use_manual_clock();
+        assert!(s.play(), "play with buffered Vorbis MSE data");
+        for _ in 0..60 {
+            s.advance();
+            s.advance_manual_clock(0.016);
+        }
+        match &s.source {
+            Some(Source::Mse(mse)) => {
+                let audio = mse.audio.as_ref().expect("vorbis stream opened");
+                assert_eq!(audio.sample_rate, 44100);
+                assert!(!audio.pcm.is_empty(), "Vorbis decoded to PCM");
+            }
+            _ => panic!("mse source"),
+        }
     }
 }

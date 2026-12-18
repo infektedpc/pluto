@@ -95,6 +95,14 @@ pub struct MediaState {
     /// bytes land in the session's `TextTrack`s via
     /// [`deliver_track_bytes`].
     pub track_elements: Vec<(DomKey, String, String, String)>,
+    /// Attached `MediaSource` id (MSE record), when the
+    /// element's source is a MediaSource (blob URL or
+    /// `srcObject`).
+    pub mse_id: Option<u64>,
+    /// `srcObject` MediaSource id, when set via `srcObject`
+    /// (the getter returns that object; a blob-URL attach
+    /// leaves this `None`).
+    pub src_object_id: Option<u64>,
 }
 
 impl MediaState {
@@ -111,6 +119,8 @@ impl MediaState {
             default_muted: false,
             cors_approved: false,
             track_elements: Vec::new(),
+            mse_id: None,
+            src_object_id: None,
         }
     }
 }
@@ -250,6 +260,8 @@ fn media_event_name(event: &MediaEvent) -> &'static str {
         MediaEvent::Ended => "ended",
         MediaEvent::Error(_) => "error",
         MediaEvent::Progress => "progress",
+        MediaEvent::Waiting => "waiting",
+        MediaEvent::DurationChange => "durationchange",
     }
 }
 
@@ -287,7 +299,7 @@ pub fn fire_media_event<'js>(
 }
 
 /// Drain a session's queued events and fire each on the element.
-fn drain_and_fire<'js>(
+pub(crate) fn drain_and_fire<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<BindingState>>,
     key: DomKey,
@@ -606,6 +618,78 @@ pub fn install_media_methods<'js>(
         text_tracks_array(&ctx, ms)
     })?;
 
+    // seekable: the live seekable range when a MediaSource
+    // set one, else the buffered ranges (whole-file loads
+    // are seekable across their duration).
+    let b = Rc::clone(bindings);
+    def_getter(ctx, media, "seekable", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js_null(&ctx));
+        };
+        let s = b.borrow();
+        let Some(ms) = s.media_states.get(&key) else {
+            return Ok(js_null(&ctx));
+        };
+        if let Some(mse_id) = ms.mse_id
+            && let Some(state) = s.media_sources.get(&mse_id)
+            && let Some((start, end)) = state.borrow().live_seekable
+        {
+            let ranges = Rc::new(vec![(start, end)]);
+            let obj = Object::new(ctx.clone())?;
+            obj.set("length", 1.0)?;
+            let r = Rc::clone(&ranges);
+            obj.set("start", Function::new(ctx.clone(), move |_ctx: Ctx<'js>, _i: f64| -> rquickjs::Result<f64> {
+                Ok(r[0].0)
+            })?)?;
+            let r = Rc::clone(&ranges);
+            obj.set("end", Function::new(ctx.clone(), move |_ctx: Ctx<'js>, _i: f64| -> rquickjs::Result<f64> {
+                Ok(r[0].1)
+            })?)?;
+            return Ok(Value::from(obj));
+        }
+        buffered_object(&ctx, ms)
+    })?;
+
+    // srcObject: a MediaSource (MSE) or null. Setting it
+    // attaches/detaches; other objects (MediaStream — not
+    // implemented) throw TypeError.
+    let b = Rc::clone(bindings);
+    let get_src_object = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(js_null(&ctx));
+        };
+        let id = b.borrow().media_states.get(&key).and_then(|ms| ms.src_object_id);
+        match id {
+            Some(id) => crate::bindings::mse::media_source_object(&ctx, id),
+            None => Ok(js_null(&ctx)),
+        }
+    };
+    let b = Rc::clone(bindings);
+    let set_src_object = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let key = dom_key_of_this(&ctx, &b, &this)?;
+        if value.is_null() || value.is_undefined() {
+            if let Some(ms) = b.borrow_mut().media_states.get_mut(&key) {
+                ms.src_object_id = None;
+            }
+            crate::bindings::mse::detach_mse(&ctx, &b, key)?;
+            return Ok(());
+        }
+        let Some(mse_id) = crate::bindings::mse::media_source_id_of(&ctx, &value) else {
+            return Err(throw_type_error(
+                &ctx,
+                "srcObject requires a MediaSource or null (MediaStream is not implemented)",
+            ));
+        };
+        {
+            let mut s = b.borrow_mut();
+            let ms = s.media_states.entry(key).or_default();
+            ms.src_object_id = Some(mse_id);
+            ms.current_src = String::new();
+        }
+        crate::bindings::mse::attach_mse(&ctx, &b, key, mse_id)
+    };
+    def_accessor(ctx, media, "srcObject", get_src_object, set_src_object)?;
+
     // canPlayType(type) → "" / "maybe" / "probably".
     let b = Rc::clone(bindings);
     let can_play = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<Value<'js>> {
@@ -855,6 +939,36 @@ pub fn start_media_load(
     state: &Rc<RefCell<BindingState>>,
     key: DomKey,
 ) -> rquickjs::Result<()> {
+    // MSE attach paths first: `srcObject` wins, then a
+    // `src` that is a MediaSource blob URL. Anything else
+    // detaches a previously attached MediaSource
+    // (`sourceclose`) and runs normal resource selection.
+    let src_object_id = state
+        .borrow()
+        .media_states
+        .get(&key)
+        .and_then(|ms| ms.src_object_id);
+    if let Some(mse_id) = src_object_id {
+        return crate::bindings::mse::attach_mse(ctx, state, key, mse_id);
+    }
+    let src_attr = {
+        let host = host_of(state).map_err(|e| throw_type_error(ctx, &e))?;
+        host.borrow().get_attribute(key, "src")
+    };
+    if let Some(src) = &src_attr {
+        let resolved = resolve_url(state, src);
+        let mse_id = state.borrow().mse_blob_urls.get(&resolved).copied()
+            .or_else(|| state.borrow().mse_blob_urls.get(src).copied());
+        if let Some(mse_id) = mse_id {
+            {
+                let mut s = state.borrow_mut();
+                let ms = s.media_states.entry(key).or_default();
+                ms.current_src = resolved;
+            }
+            return crate::bindings::mse::attach_mse(ctx, state, key, mse_id);
+        }
+    }
+    crate::bindings::mse::detach_mse(ctx, state, key)?;
     let candidates = collect_candidates(state, key);
     let (preload, autoplay) = {
         let host = host_of(state).map_err(|e| throw_type_error(ctx, &e))?;

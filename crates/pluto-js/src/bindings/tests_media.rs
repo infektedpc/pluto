@@ -348,3 +348,149 @@ fn track_data_url_parses_cues_into_text_tracks() {
     assert_eq!(read_num(&mut tab, "__v.textTracks[0].cues[0].startTime"), 0.0);
     assert_eq!(read_num(&mut tab, "__v.textTracks[0].cues[0].endTime"), 1.0);
 }
+
+#[test]
+fn mediasource_fmp4_end_to_end() {
+    // MSE record: real fragmented MP4 (H.264+AAC fixture)
+    // through the full JS surface — isTypeSupported honesty,
+    // sourceopen, addSourceBuffer, appendBuffer event order,
+    // buffered/duration, endOfStream, remove, error paths.
+    let (mut tab, _video) = video_tab(&[], &[]);
+    let b64 = include_str!("../../../pluto-media/tests/fixtures/fmp4-av.mp4.b64")
+        .replace(['\n', '\r'], "");
+    run(
+        &mut tab,
+        &format!(
+            "globalThis.__log = []; \
+             const log = (s) => __log.push(s); \
+             log('supported-avc:' + MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.640028, mp4a.40.2\"')); \
+             log('supported-vp9:' + MediaSource.isTypeSupported('video/webm; codecs=\"vp9\"')); \
+             log('supported-opus:' + MediaSource.isTypeSupported('audio/webm; codecs=\"opus\"')); \
+             log('supported-vorbis:' + MediaSource.isTypeSupported('audio/webm; codecs=\"vorbis\"')); \
+             const bytes = Uint8Array.from(atob('{b64}'), (c) => c.charCodeAt(0)); \
+             let split = 0; \
+             for (let at = 0; at + 8 <= bytes.length;) {{ \
+               const size = (bytes[at] << 24) | (bytes[at+1] << 16) | (bytes[at+2] << 8) | bytes[at+3]; \
+               if (String.fromCharCode(bytes[at+4], bytes[at+5], bytes[at+6], bytes[at+7]) === 'moof') {{ split = at; break; }} \
+               at += size; \
+             }} \
+             globalThis.__init = bytes.slice(0, split); \
+             globalThis.__media = bytes.slice(split); \
+             const v = document.getElementById('vid'); \
+             globalThis.__v = v; \
+             const ms = new MediaSource(); \
+             globalThis.__ms = ms; \
+             log('ready:' + ms.readyState); \
+             try {{ ms.addSourceBuffer('video/mp4'); log('add-closed:no-throw'); }} \
+             catch (e) {{ log('add-closed:' + e.name); }} \
+             for (const e of ['loadedmetadata', 'canplay', 'waiting', 'durationchange']) \
+               v.addEventListener(e, () => log('video:' + e)); \
+             let opened = false; \
+             ms.addEventListener('sourceopen', () => {{ \
+               log('sourceopen:' + ms.readyState); \
+               if (opened) return; opened = true; \
+               try {{ ms.addSourceBuffer('video/webm; codecs=\"vp9\"'); log('add-vp9:no-throw'); }} \
+               catch (e) {{ log('add-vp9:' + e.name); }} \
+               const sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.640028, mp4a.40.2\"'); \
+               globalThis.__sb = sb; \
+               log('buffers:' + ms.sourceBuffers.length + '/' + ms.activeSourceBuffers.length); \
+               for (const e of ['updatestart', 'update', 'updateend', 'error', 'abort']) \
+                 sb.addEventListener(e, () => log('sb:' + e)); \
+               sb.appendBuffer(__init); \
+               log('updating:' + sb.updating); \
+               try {{ sb.appendBuffer(__media); log('append-updating:no-throw'); }} \
+               catch (e) {{ log('append-updating:' + e.name); }} \
+               sb.addEventListener('updateend', function once() {{ \
+                 sb.removeEventListener('updateend', once); \
+                 log('tracks:' + sb.videoTracks.length + '/' + sb.audioTracks.length); \
+                 log('video-size:' + v.videoWidth + 'x' + v.videoHeight); \
+                 sb.appendBuffer(__media); \
+                 sb.addEventListener('updateend', function done() {{ \
+                   sb.removeEventListener('updateend', done); \
+                   log('buffered:' + sb.buffered.length + ':' + sb.buffered.start(0).toFixed(2) + '-' + sb.buffered.end(0).toFixed(2)); \
+                   log('video-buffered:' + v.buffered.length); \
+                   log('duration:' + ms.duration); \
+                   log('video-duration:' + v.duration); \
+                   ms.endOfStream(); \
+                   log('ended:' + ms.readyState + ':' + ms.duration.toFixed(2)); \
+                 }}); \
+               }}); \
+             }}); \
+             ms.addEventListener('sourceended', () => log('sourceended')); \
+             v.src = URL.createObjectURL(ms); \
+             log('src:' + v.src.startsWith('blob:'));"
+        ),
+    );
+    let log = read_str(&mut tab, "__log.join('|')");
+    for expected in [
+        "supported-avc:true",
+        "supported-vp9:false",
+        "supported-opus:false",
+        "supported-vorbis:true",
+        "ready:closed",
+        "add-closed:InvalidStateError",
+        "src:true",
+        "sourceopen:open",
+        "add-vp9:NotSupportedError",
+        "buffers:1/1",
+        "updating:true",
+        "append-updating:InvalidStateError",
+        "sb:updatestart",
+        "sb:update",
+        "sb:updateend",
+        "tracks:1/1",
+        "video-size:160x90",
+        "video:loadedmetadata",
+        "buffered:1:0.00-2.1",
+        "video-buffered:1",
+        "duration:NaN",
+        "video-duration:Infinity",
+        "ended:ended:2.1",
+        "sourceended",
+    ] {
+        assert!(log.contains(expected), "missing {expected:?} in log: {log}");
+    }
+    // Event order: updatestart before update before updateend.
+    let start = log.find("sb:updatestart").unwrap();
+    let update = log.find("sb:update|").unwrap();
+    let end = log.find("sb:updateend").unwrap();
+    assert!(start < update && update < end, "order: {log}");
+
+    // remove() + invalid append error event + srcObject.
+    run(
+        &mut tab,
+        "__log.length = 0; \
+         __sb.remove(0, 1); \
+         __sb.addEventListener('updateend', function once() { \
+           __sb.removeEventListener('updateend', once); \
+           __log.push('after-remove:' + __sb.buffered.length + ':' + \
+             (__sb.buffered.length ? __sb.buffered.start(0).toFixed(2) : 'none')); \
+           __log.push('reopened:' + __ms.readyState); \
+           __sb.appendBuffer(new Uint8Array([0,0,0,16,122,122,122,122,1,2,3,4,5,6,7,8])); \
+         }); \
+         __sb.addEventListener('error', () => __log.push('sb-error')); ",
+    );
+    let log = read_str(&mut tab, "__log.join('|')");
+    assert!(log.contains("after-remove:1:1.0"), "log: {log}");
+    assert!(log.contains("reopened:open"), "log: {log}");
+    assert!(log.contains("sb-error"), "log: {log}");
+
+    // srcObject attach on a fresh element + detach.
+    run(
+        &mut tab,
+        "__log.length = 0; \
+         const v2 = document.createElement('video'); \
+         globalThis.__v2 = v2; \
+         const ms2 = new MediaSource(); \
+         globalThis.__ms2 = ms2; \
+         ms2.addEventListener('sourceopen', () => __log.push('ms2:open')); \
+         ms2.addEventListener('sourceclose', () => __log.push('ms2:close')); \
+         v2.srcObject = ms2; \
+         __log.push('srcObject-same:' + (v2.srcObject === ms2));",
+    );
+    run(&mut tab, "globalThis.__v2.srcObject = null;");
+    let log = read_str(&mut tab, "__log.join('|')");
+    assert!(log.contains("srcObject-same:true"), "log: {log}");
+    assert!(log.contains("ms2:open"), "log: {log}");
+    assert!(log.contains("ms2:close"), "log: {log}");
+}
