@@ -30,8 +30,19 @@ jobs:
     name: cargo test --workspace
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      TOK_JS_DIR: ${{ github.workspace }}/tok-js-ci
+      TOKC: ${{ github.workspace }}/tok-lang-ci/tokc.py
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Erinsahootie/tok-js
+          path: tok-js-ci
+      - uses: actions/checkout@v4
+        with:
+          repository: Erinsahootie/tok-lang
+          path: tok-lang-ci
       - name: Install Rust 1.99
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -69,8 +80,19 @@ jobs:
     # blocking (`-D warnings` without continue-on-error). Do not
     # flip it before the cleanup lands — it would go red on day one.
     continue-on-error: true
+    env:
+      TOK_JS_DIR: ${{ github.workspace }}/tok-js-ci
+      TOKC: ${{ github.workspace }}/tok-lang-ci/tokc.py
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Erinsahootie/tok-js
+          path: tok-js-ci
+      - uses: actions/checkout@v4
+        with:
+          repository: Erinsahootie/tok-lang
+          path: tok-lang-ci
       - name: Install Rust 1.99 with clippy
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -102,8 +124,19 @@ jobs:
     name: cargo doc
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      TOK_JS_DIR: ${{ github.workspace }}/tok-js-ci
+      TOKC: ${{ github.workspace }}/tok-lang-ci/tokc.py
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Erinsahootie/tok-js
+          path: tok-js-ci
+      - uses: actions/checkout@v4
+        with:
+          repository: Erinsahootie/tok-lang
+          path: tok-lang-ci
       - name: Install Rust 1.99
         uses: dtolnay/rust-toolchain@stable
         with:
