@@ -47,7 +47,7 @@ use crate::bindings::{
 use crate::event_loop::{TaskKind, TaskSource};
 use crate::host::{
     AnimateSpec, AnimationInfo, BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasGradientSpec,
-    CanvasOutcome, CanvasPaintSpec, DomHost, DomKey, WaapiOp, WaapiStep,
+    CanvasOutcome, CanvasPaintSpec, DomHost, DomKey, ShadowInit, WaapiOp, WaapiStep,
 };
 
 /// One `URL` / `URLSearchParams` value, by id.
@@ -3302,12 +3302,12 @@ fn install_element_methods<'js>(
         },
     )?;
 
-    // attachShadow / shadowRoot (record 160). Mode validation is
-    // WebIDL: a missing/invalid mode is a TypeError; a second
-    // attach (or an invalid host element) is NotSupportedError
-    // from the host. `delegatesFocus` is accepted and ignored
-    // (focus delegation is not built); `slotAssignment: "manual"`
-    // throws rather than faking manual assignment.
+    // attachShadow / shadowRoot (record 160, completed):
+    // mode validation is WebIDL (missing/invalid mode or
+    // slotAssignment is a TypeError); a second attach (or an
+    // invalid host element) is NotSupportedError from the host.
+    // delegatesFocus / clonable / serializable / manual slot
+    // assignment are stored and honoured, not ignored.
     let b = Rc::clone(bindings);
     let attach = Function::new(
         ctx.clone(),
@@ -3335,24 +3335,35 @@ fn install_element_methods<'js>(
                     "attachShadow mode must be \"open\" or \"closed\"",
                 ));
             };
-            let manual = match opts.get::<_, Value>("slotAssignment") {
-                Ok(v) => match v.as_string() {
-                    Some(s) => s.to_string().is_ok_and(|sa| sa == "manual"),
-                    None => false,
+            let slot_assignment = match opts.get::<_, Value>("slotAssignment") {
+                Ok(v) if v.is_undefined() => "named".to_string(),
+                Ok(v) => match v.as_string().and_then(|s| s.to_string().ok()) {
+                    Some(sa) if sa == "named" || sa == "manual" => sa,
+                    _ => {
+                        return Err(throw_type_error(
+                            &ctx,
+                            "attachShadow slotAssignment must be \"named\" or \"manual\"",
+                        ));
+                    }
                 },
-                Err(_) => false,
+                Err(_) => "named".to_string(),
             };
-            if manual {
-                return Err(throw_dom(
-                    &ctx,
-                    "NotSupportedError",
-                    "manual slot assignment is not supported",
-                ));
-            }
+            let flag = |name: &str| {
+                opts.get::<_, Value>(name)
+                    .map(|v| v.as_bool().unwrap_or(false))
+                    .unwrap_or(false)
+            };
+            let init = ShadowInit {
+                mode,
+                delegates_focus: flag("delegatesFocus"),
+                clonable: flag("clonable"),
+                serializable: flag("serializable"),
+                slot_assignment,
+            };
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let root = host
                 .borrow_mut()
-                .attach_shadow(key, &mode)
+                .attach_shadow(key, &init)
                 .map_err(|e| throw_host_error(&ctx, e))?;
             wrap_node(&ctx, &b, root).map(Value::from)
         },
@@ -3841,11 +3852,11 @@ fn install_element_methods<'js>(
                 .iter()
                 .map(|n| (*n, key_is_connected(&b, *n)))
                 .collect();
-            for node in nodes {
-                host.borrow_mut()
-                    .insert_before(parent, node, first)
-                    .map_err(|e| throw_host_error(&ctx, e))?;
-            }
+            // Observer record: one coalesced insertion record
+            // for the whole argument run.
+            host.borrow_mut()
+                .insert_nodes(parent, first, &nodes)
+                .map_err(|e| throw_host_error(&ctx, e))?;
             for (node, was) in moved {
                 ce_subtree(&ctx, &b, node, was);
             }
@@ -3872,11 +3883,9 @@ fn install_element_methods<'js>(
                 .iter()
                 .map(|n| (*n, key_is_connected(&b, *n)))
                 .collect();
-            for node in nodes {
-                host.borrow_mut()
-                    .append_child(parent, node)
-                    .map_err(|e| throw_host_error(&ctx, e))?;
-            }
+            host.borrow_mut()
+                .insert_nodes(parent, None, &nodes)
+                .map_err(|e| throw_host_error(&ctx, e))?;
             for (node, was) in moved {
                 ce_subtree(&ctx, &b, node, was);
             }
@@ -3885,6 +3894,35 @@ fn install_element_methods<'js>(
     )
     .map_err(|e| format!("append: {e}"))?;
     def_method(ctx, element, "append", append)?;
+
+    // ParentNode.replaceChildren(...nodes) (observer record):
+    // replace all children with the argument run as one
+    // observer-visible replacement.
+    let b = Rc::clone(bindings);
+    let replace_children = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
+            let parent = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let nodes = nodes_from_args(&ctx, &b, &host, &args)?;
+            let moved: Vec<(DomKey, bool)> = nodes
+                .iter()
+                .map(|n| (*n, key_is_connected(&b, *n)))
+                .collect();
+            host.borrow_mut()
+                .replace_all_children(parent, &nodes)
+                .map_err(|e| throw_host_error(&ctx, e))?;
+            for (node, was) in moved {
+                ce_subtree(&ctx, &b, node, was);
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("replaceChildren: {e}"))?;
+    def_method(ctx, element, "replaceChildren", replace_children)?;
 
     // ChildNode.before(...nodes) (Record 101): insert each
     // argument before this node, in order. No parent means no-op;
@@ -4209,6 +4247,55 @@ fn install_element_methods<'js>(
     )
     .map_err(|e| format!("getBoundingClientRect: {e}"))?;
     def_method(ctx, element, "getBoundingClientRect", rect)?;
+
+    // SVG geometry (record 182): getBBox /
+    // getComputedTextLength. Spec puts these on
+    // SVGGraphicsElement / SVGTextContentElement; Pluto has
+    // one Element prototype, so they live here and answer a
+    // zero box / 0 for non-SVG elements. The box includes
+    // the element's own transform (documented deviation in
+    // pluto-paint svg_element_bbox).
+    let b = Rc::clone(bindings);
+    let bbox = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Object<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            let g = host
+                .borrow_mut()
+                .svg_geometry(key)
+                .map(|(g, _)| g)
+                .unwrap_or(crate::host::Geometry {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                });
+            let out = Object::new(ctx.clone())?;
+            out.set("x", g.x)?;
+            out.set("y", g.y)?;
+            out.set("width", g.width)?;
+            out.set("height", g.height)?;
+            Ok(out)
+        },
+    )
+    .map_err(|e| format!("getBBox: {e}"))?;
+    def_method(ctx, element, "getBBox", bbox)?;
+    let b = Rc::clone(bindings);
+    let text_length = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            Ok(host
+                .borrow_mut()
+                .svg_geometry(key)
+                .and_then(|(_, length)| length)
+                .unwrap_or(0.0))
+        },
+    )
+    .map_err(|e| format!("getComputedTextLength: {e}"))?;
+    def_method(ctx, element, "getComputedTextLength", text_length)?;
 
     // offsetWidth / offsetHeight: border-box size, rounded to whole
     // CSS pixels per spec (integer layout pixels).
@@ -7093,6 +7180,39 @@ fn install_shadow_root_methods<'js>(
             })
         },
     )?;
+    // delegatesFocus / clonable / serializable / slotAssignment
+    // read back the stored init (Shadow DOM completion).
+    for (name, which) in [
+        ("delegatesFocus", 0u8),
+        ("clonable", 1),
+        ("serializable", 2),
+        ("slotAssignment", 3),
+    ] {
+        let b = Rc::clone(bindings);
+        def_getter(
+            ctx,
+            shadow_root,
+            name,
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                    return Ok(js_null(&ctx));
+                };
+                let host = match host_of(&b) {
+                    Ok(h) => h,
+                    Err(_) => return Ok(js_null(&ctx)),
+                };
+                let Some(init) = host.borrow().shadow_options(key) else {
+                    return Ok(js_null(&ctx));
+                };
+                Ok(match which {
+                    0 => js(&ctx, init.delegates_focus),
+                    1 => js(&ctx, init.clonable),
+                    2 => js(&ctx, init.serializable),
+                    _ => js(&ctx, init.slot_assignment),
+                })
+            },
+        )?;
+    }
     // innerHTML on the shadow tree (fragment parse, scripts
     // inert — via the host, same path as Element.innerHTML).
     let b = Rc::clone(bindings);
@@ -7208,9 +7328,9 @@ fn install_shadow_root_methods<'js>(
     Ok(())
 }
 
-/// HTMLSlotElement methods (record 160): `name`,
-/// `assignedNodes(options?)`, `assignedElements(options?)`.
-/// `assign()` (manual assignment) is absent, not faked.
+/// HTMLSlotElement methods (record 160, completed): `name`,
+/// `assignedNodes(options?)`, `assignedElements(options?)`,
+/// `assign(...nodes)` for manual-assignment roots.
 fn install_slot_methods<'js>(
     ctx: &Ctx<'js>,
     bindings: &Rc<RefCell<BindingState>>,
@@ -7246,6 +7366,30 @@ fn install_slot_methods<'js>(
         .map_err(|e| format!("slot.{name}: {e}"))?;
         def_method(ctx, slot, name, f)?;
     }
+    // assign(...nodes): manual assignment only; the host
+    // validates (NotSupportedError outside a manual tree,
+    // NotFoundError for a non-host-child) before mutating.
+    let b = Rc::clone(bindings);
+    let assign = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              args: Rest<Value<'js>>|
+              -> rquickjs::Result<()> {
+            let key = dom_key_of_this(&ctx, &b, &this)?;
+            let mut nodes: Vec<DomKey> = Vec::with_capacity(args.len());
+            for arg in args.iter() {
+                nodes.push(node_arg(&ctx, &b, arg)?);
+            }
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            host.borrow_mut()
+                .assign_slot(key, &nodes)
+                .map_err(|e| throw_host_error(&ctx, e))?;
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("slot.assign: {e}"))?;
+    def_method(ctx, slot, "assign", assign)?;
     Ok(())
 }
 
@@ -10070,6 +10214,24 @@ pub fn install_url<'js>(
     let create_object_url = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, blob: Value<'js>| -> rquickjs::Result<String> {
+            // MediaSource (MSE record): the blob URL is the
+            // attach handle `video.src` resolves back.
+            if let Some(mse_id) = super::mse::media_source_id_of(&ctx, &blob) {
+                let origin = host_of(&b)
+                    .ok()
+                    .and_then(|h| h.borrow().document_url())
+                    .and_then(|u| blob::origin_of(&u))
+                    .unwrap_or_else(|| "null".to_string());
+                let serial = {
+                    let mut s = b.borrow_mut();
+                    let serial = s.next_blob_url_id;
+                    s.next_blob_url_id += 1;
+                    serial
+                };
+                let url = format!("blob:{origin}/{serial}");
+                b.borrow_mut().mse_blob_urls.insert(url.clone(), mse_id);
+                return Ok(url);
+            }
             let Some(id) = blob::blob_id_of(&ctx, &blob) else {
                 return Err(throw_type_error(&ctx, "createObjectURL requires a Blob"));
             };
@@ -10100,7 +10262,9 @@ pub fn install_url<'js>(
     let revoke_object_url = Function::new(
         ctx.clone(),
         move |_ctx: Ctx<'js>, url: Coerced<String>| -> rquickjs::Result<()> {
-            b.borrow_mut().blob_urls.remove(&url.0);
+            let mut s = b.borrow_mut();
+            s.blob_urls.remove(&url.0);
+            s.mse_blob_urls.remove(&url.0);
             Ok(())
         },
     )

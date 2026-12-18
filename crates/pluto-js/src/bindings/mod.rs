@@ -52,7 +52,10 @@
 //! import maps, full fetch/CORS (CORS is M5 — see the `TODO(M5)` at
 //! the fetch gate in `fetch.rs`), CSP (M10 — see the `TODO(M10)` at
 //! the same gate). `MutationObserver` / `ResizeObserver` landed in
-//! Stage 8 (see [`observers`]); storage (`localStorage` /
+//! Stage 8 and were completed in the observer record
+//! (v0.10.49: transient observers, move/coalesced records,
+//! implied observe options, initial 0x0 resize entries — see
+//! [`observers`]); storage (`localStorage` /
 //! `sessionStorage`, Stage 9 Rec 4) and `navigator.permissions`
 //! (Stage 9 Rec 11) landed in Stage 9 — see [`storage`] and
 //! [`permissions`]. Each remaining item gets a one-line
@@ -63,6 +66,7 @@
 //! the binding surface grows (forms, storage, workers).
 
 pub mod api178;
+pub mod broadcast;
 pub mod blob;
 pub mod custom_elements;
 pub mod dom;
@@ -74,6 +78,7 @@ pub mod forms;
 pub mod history;
 pub mod indexed_db;
 pub mod media;
+pub mod mse;
 pub mod observers;
 pub mod performance;
 pub mod permissions;
@@ -195,6 +200,13 @@ pub struct BindingState {
     /// document is always attached before scripts run in the
     /// integration wave; tests attach a [`test_host::TestHost`]).
     pub host: Option<Rc<RefCell<Box<dyn DomHost>>>>,
+    /// BroadcastChannel bus endpoint for this realm (record
+    /// 182), registered at install; dropping the bindings
+    /// (navigation / worker terminate) unregisters it.
+    pub bc_endpoint: Option<crate::broadcast::BroadcastEndpoint>,
+    /// Fixed broadcast origin for worker/SW realms; `None`
+    /// on the page, where the live document URL rules.
+    pub bc_fixed_origin: Option<String>,
     /// Window named access (record 176): the global properties
     /// the sync installed from element ids/names — `(name,
     /// element)` for a single match, `(name, None)` for a
@@ -329,6 +341,20 @@ pub struct BindingState {
     /// `revokeObjectURL`. No fetch support yet — the mapping is
     /// the bookkeeping; `fetch(blob:…)` is a follow-up.
     pub blob_urls: HashMap<String, u64>,
+    /// Next `MediaSource` id (MSE record).
+    pub next_mse_id: u64,
+    /// Live `MediaSource` states, by id — shared with the
+    /// attached element's session (see `bindings/mse.rs`).
+    pub media_sources: HashMap<u64, Rc<RefCell<pluto_media::MseState>>>,
+    /// Next `SourceBuffer` id (unique across the realm).
+    pub next_source_buffer_id: u64,
+    /// `SourceBuffer` id → owning `MediaSource` id.
+    pub source_buffer_owner: HashMap<u64, u64>,
+    /// `blob:` URL → `MediaSource` id, for
+    /// `URL.createObjectURL(mediaSource)`.
+    pub mse_blob_urls: HashMap<String, u64>,
+    /// `MediaSource` id → attached element key.
+    pub mse_attached_element: HashMap<u64, DomKey>,
     /// Next `Range` id (record 108).
     pub next_range_id: u64,
     /// Live `Range` boundaries, by id (the JS wrapper holds
@@ -504,6 +530,8 @@ impl BindingState {
             device_pixel_ratio: Rc::new(Cell::new(1.0)),
             owner_documents: HashMap::new(),
             host: None,
+            bc_endpoint: None,
+            bc_fixed_origin: None,
             named_installed: Vec::new(),
             named_shadowed: Vec::new(),
             named_revision: None,
@@ -547,6 +575,12 @@ impl BindingState {
             selection: range::SelectionData::default(),
             next_blob_url_id: 1,
             blob_urls: HashMap::new(),
+            next_mse_id: 1,
+            media_sources: HashMap::new(),
+            next_source_buffer_id: 1,
+            source_buffer_owner: HashMap::new(),
+            mse_blob_urls: HashMap::new(),
+            mse_attached_element: HashMap::new(),
             next_posted_message_id: 1,
             image_states: HashMap::new(),
             media_states: HashMap::new(),
@@ -1080,6 +1114,7 @@ fn install_bindings_in<'js>(
     let _ = registry(&ctx).map_err(|e| format!("install registry: {e}"))?;
     events::install_events(&ctx, bindings).map_err(|e| format!("install events: {e}"))?;
     blob::install_blob(&ctx, bindings).map_err(|e| format!("install Blob: {e}"))?;
+    mse::install_mse(&ctx, bindings).map_err(|e| format!("install MediaSource: {e}"))?;
     dom::install_prototypes(&ctx, bindings).map_err(|e| format!("install prototypes: {e}"))?;
     dom::install_dom_constructors(&ctx, bindings)
         .map_err(|e| format!("install DOM constructors: {e}"))?;
@@ -1122,6 +1157,8 @@ fn install_bindings_in<'js>(
     webgl::install_webgl(&ctx, bindings).map_err(|e| format!("install WebGL: {e}"))?;
     text_encoding::install_text_encoding(&ctx)
         .map_err(|e| format!("install TextEncoder/TextDecoder: {e}"))?;
+    broadcast::install_broadcast(&ctx, bindings)
+        .map_err(|e| format!("install BroadcastChannel bridge: {e}"))?;
     api178::install_api178(&ctx, "page")
         .map_err(|e| format!("install record-178 API surface: {e}"))?;
     Ok(())

@@ -10518,6 +10518,36 @@ impl Application for PlutoBrowser {
                             },
                         );
                     }
+                    RendererToBrowser::BroadcastMessage {
+                        message_id,
+                        channel,
+                        data_json,
+                        source_origin,
+                    } => {
+                        // Record 182: fan a BroadcastChannel post
+                        // out to every other tab. Receivers check
+                        // origin against their endpoints and dedupe
+                        // by message id (in-process tabs already
+                        // heard it through the shared bus).
+                        let targets: Vec<u64> = self
+                            .tabs
+                            .iter()
+                            .map(|t| t.id)
+                            .filter(|id| *id != tab_id)
+                            .collect();
+                        for target in targets {
+                            self.send_command_to(
+                                target,
+                                BrowserToRenderer::BroadcastMessage {
+                                    message_id: message_id.clone(),
+                                    channel: channel.clone(),
+                                    data_json: data_json.clone(),
+                                    source_origin: source_origin.clone(),
+                                    source_tab_id: tab_id,
+                                },
+                            );
+                        }
+                    }
                     RendererToBrowser::MetaCsp {
                         policy,
                         report_only,
@@ -18018,7 +18048,7 @@ mod tests {
             .expect("the handler answers on the envelope's channel");
         assert_eq!(response.id, 7);
         assert!(response.ok);
-        assert!(response.output.contains("pluto 0.10.46"));
+        assert!(response.output.contains("pluto 0.10.50"));
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
@@ -18445,7 +18475,7 @@ mod tests {
         assert_eq!(empty.output, "js: nothing to evaluate");
         let version = app.execute_cli_command(pluto_cli_core::CliCommand::Version);
         assert!(version.ok);
-        assert!(version.output.contains("0.10.46"));
+        assert!(version.output.contains("0.10.50"));
         // The IPC protocol version (Record 172 bumped it 29 ->
         // 30: the capture channel, appended last so existing
         // postcard discriminants never move).
@@ -18486,7 +18516,7 @@ mod tests {
         assert_eq!(panel.terminal_input, "");
         assert_eq!(panel.terminal_history, vec!["version".to_string()]);
         assert_eq!(panel.terminal_lines[0], "$ version");
-        assert!(panel.terminal_lines[1].contains("pluto 0.10.46"));
+        assert!(panel.terminal_lines[1].contains("pluto 0.10.50"));
         let _ = app.update(Message::TerminalInputChanged("archive".to_string()));
         let _ = app.update(Message::TerminalSubmit);
         let lines = app

@@ -1361,16 +1361,35 @@
     G.MessageChannel = MessageChannel;
   }
   if (typeof G.BroadcastChannel === 'undefined') {
-    // Same-realm delivery (cross-tab needs host plumbing —
-    // stated limit). Multiple objects on one name in this
-    // realm hear each other, never themselves.
+    // Record 182: cross-context delivery through the host
+    // bus (`__pluto_bc_post`, installed by bindings/broadcast.rs
+    // in page/worker/SW realms). The bus fans out to every
+    // same-origin realm — other tabs via the shell, workers
+    // and service workers in-process — and each realm's task
+    // loop calls `__pluto_bc_deliver`, so delivery is a task,
+    // never a microtask, and the sender object is skipped.
+    // Without the host hook (bare test realms) delivery stays
+    // same-realm, still async via a timer task.
     const channels = new Map();
+    let nextObjectId = 1;
+    const deliverLocal = (name, data, origin, ownEndpoint, sourceObject, isError) => {
+      const peers = channels.get(name) || new Set();
+      for (const peer of Array.from(peers)) {
+        if (peer._closed) continue;
+        if (ownEndpoint && peer._objectId === sourceObject) continue;
+        const type = isError ? 'messageerror' : 'message';
+        const ev = new MessageEvent(type, { data, origin });
+        peer._lt.fire(type, ev);
+      }
+    };
+    G.__pluto_bc_deliver = deliverLocal;
     class BroadcastChannel {
       constructor(name) {
         this.name = String(name);
         this.onmessage = null;
         this.onmessageerror = null;
         this._closed = false;
+        this._objectId = nextObjectId++;
         this._lt = wireListeners(this, ['message', 'messageerror']);
         if (!channels.has(this.name)) channels.set(this.name, new Set());
         channels.get(this.name).add(this);
@@ -1379,14 +1398,16 @@
         if (this._closed) {
           throw new DOMException('BroadcastChannel is closed', 'InvalidStateError');
         }
-        const peers = channels.get(this.name) || new Set();
-        for (const peer of peers) {
-          if (peer === this || peer._closed) continue;
-          const data = structuredClone(message);
-          queueMicrotask(() => {
-            const ev = new MessageEvent('message', { data, origin: G.location ? G.location.origin : '' });
-            peer._lt.fire('message', ev);
-          });
+        // Clone first: DataCloneError for functions/symbols/
+        // cycles, and later mutation cannot leak to receivers.
+        const data = structuredClone(message);
+        if (typeof G.__pluto_bc_post === 'function') {
+          G.__pluto_bc_post(this.name, data, this._objectId);
+        } else {
+          const origin = G.location ? G.location.origin : '';
+          const name = this.name;
+          const objectId = this._objectId;
+          setTimeout(() => deliverLocal(name, data, origin, true, objectId, false), 0);
         }
       }
       close() {
@@ -1583,8 +1604,8 @@
       matrixTransform(matrix) {
         const m = matrix instanceof G.DOMMatrix ? matrix : new G.DOMMatrix(matrix);
         return new DOMPoint(
-          m.a * this.x + m.c * this.y + m.e * this.z + m.m41 * this.w,
-          m.b * this.x + m.d * this.y + m.f * this.z + m.m42 * this.w,
+          m.m11 * this.x + m.m21 * this.y + m.m31 * this.z + m.m41 * this.w,
+          m.m12 * this.x + m.m22 * this.y + m.m32 * this.z + m.m42 * this.w,
           m.m13 * this.x + m.m23 * this.y + m.m33 * this.z + m.m43 * this.w,
           m.m14 * this.x + m.m24 * this.y + m.m34 * this.z + m.m44 * this.w);
       }
@@ -1626,7 +1647,15 @@
               'm31','m32','m33','m34','m41','m42','m43','m44'];
             names.forEach((n, i) => { this[n] = v[i]; });
           } else if (init.trim() !== 'none') {
-            throw new DOMException('Failed to parse transform', 'SyntaxError');
+            // Record 181: a CSS transform function list
+            // (`translate3d(…) rotateX(…)`), composed in spec
+            // order (leftmost outermost). Lengths are px (or
+            // unitless); angles deg/rad/turn.
+            const parsed = DOMMatrixReadOnly._parseTransformList(init);
+            if (!parsed) {
+              throw new DOMException('Failed to parse transform', 'SyntaxError');
+            }
+            Object.assign(this, parsed);
           }
         } else if (init && typeof init === 'object') {
           for (const n of ['m11','m12','m13','m14','m21','m22','m23','m24',
@@ -1679,13 +1708,59 @@
         m.m33 = sz === undefined ? 1 : Number(sz);
         return this._mul(m);
       }
-      rotate(deg) {
+      rotate(rx, ry, rz) {
+        // One argument rotates about Z (the historical form);
+        // three rotate about X, then Y, then Z (post-multiplied
+        // in that order, per Geometry Interfaces).
+        if (ry === undefined && rz === undefined) {
+          return this.rotateAxisAngle(0, 0, 1, Number(rx) || 0);
+        }
+        return this.rotateAxisAngle(1, 0, 0, Number(rx) || 0)
+          .rotateAxisAngle(0, 1, 0, Number(ry) || 0)
+          .rotateAxisAngle(0, 0, 1, Number(rz) || 0);
+      }
+      rotateAxisAngle(x, y, z, deg) {
+        let ax = Number(x) || 0, ay = Number(y) || 0, az = Number(z) || 0;
+        const len = Math.hypot(ax, ay, az);
+        if (len === 0) return this._mul(new DOMMatrix());
+        ax /= len; ay /= len; az /= len;
         const rad = (Number(deg) || 0) * Math.PI / 180;
+        const c = Math.cos(rad), sn = Math.sin(rad), t = 1 - c;
         const m = new DOMMatrix();
-        m.m11 = Math.cos(rad); m.m12 = Math.sin(rad);
-        m.m21 = -Math.sin(rad); m.m22 = Math.cos(rad);
+        // Column-major m<col><row>: column 1 is the x-axis image.
+        m.m11 = t * ax * ax + c; m.m12 = t * ax * ay + sn * az;
+        m.m13 = t * ax * az - sn * ay;
+        m.m21 = t * ax * ay - sn * az; m.m22 = t * ay * ay + c;
+        m.m23 = t * ay * az + sn * ax;
+        m.m31 = t * ax * az + sn * ay; m.m32 = t * ay * az - sn * ax;
+        m.m33 = t * az * az + c;
         return this._mul(m);
       }
+      rotateFromVector(x, y) {
+        return this.rotateAxisAngle(0, 0, 1,
+          Math.atan2(Number(y) || 0, Number(x) || 0) * 180 / Math.PI);
+      }
+      scale3d(scale, originX, originY, originZ) {
+        const s = Number(scale);
+        const ox = Number(originX) || 0, oy = Number(originY) || 0;
+        const oz = Number(originZ) || 0;
+        return this.translate(ox, oy, oz)
+          ._mul((() => { const m = new DOMMatrix();
+            m.m11 = s; m.m22 = s; m.m33 = s; return m; })())
+          .translate(-ox, -oy, -oz);
+      }
+      skewX(deg) {
+        const m = new DOMMatrix();
+        m.m21 = Math.tan((Number(deg) || 0) * Math.PI / 180);
+        return this._mul(m);
+      }
+      skewY(deg) {
+        const m = new DOMMatrix();
+        m.m12 = Math.tan((Number(deg) || 0) * Math.PI / 180);
+        return this._mul(m);
+      }
+      flipX() { const m = new DOMMatrix(); m.m11 = -1; return this._mul(m); }
+      flipY() { const m = new DOMMatrix(); m.m22 = -1; return this._mul(m); }
       inverse() {
         // 2D fast path + general adjugate for 4x4.
         const a = this;
@@ -1700,7 +1775,7 @@
           return out;
         }
         const m = [];
-        for (let c = 1; c <= 4; c++) for (let r = 1; r <= 4; r++) m.push(a['m' + r + c]);
+        for (let c = 1; c <= 4; c++) for (let r = 1; r <= 4; r++) m.push(a['m' + c + r]);
         // m is column-major flat; use standard inverse routine.
         const inv = new Array(16);
         inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
@@ -1732,7 +1807,7 @@
       toFloat64Array() { return new Float64Array(this._flat()); }
       _flat() {
         const out = [];
-        for (let c = 1; c <= 4; c++) for (let r = 1; r <= 4; r++) out.push(this['m' + r + c]);
+        for (let c = 1; c <= 4; c++) for (let r = 1; r <= 4; r++) out.push(this['m' + c + r]);
         return out;
       }
       toString() {
@@ -1743,6 +1818,92 @@
         return 'matrix3d(' + this._flat().join(', ') + ')';
       }
       toJSON() { return { a: this.a, b: this.b, c: this.c, d: this.d, e: this.e, f: this.f }; }
+      static _parseTransformList(str) {
+        const re = /([a-zA-Z][a-zA-Z0-9]*)\(([^)]*)\)/g;
+        let out = new DOMMatrix();
+        let seen = false;
+        let consumed = '';
+        let match;
+        const num = (tok) => {
+          const v = parseFloat(tok);
+          return Number.isFinite(v) ? v : null;
+        };
+        const ang = (tok) => {
+          const v = parseFloat(tok);
+          if (!Number.isFinite(v)) return null;
+          if (/rad$/.test(tok.trim())) return v * 180 / Math.PI;
+          if (/turn$/.test(tok.trim())) return v * 360;
+          if (/grad$/.test(tok.trim())) return v * 0.9;
+          return v;
+        };
+        while ((match = re.exec(str)) !== null) {
+          seen = true;
+          consumed += match[0];
+          const name = match[1].toLowerCase();
+          const args = match[2].split(/[\s,]+/).filter(Boolean);
+          const nums = args.map(num);
+          if (nums.some((v) => v === null)) return null;
+          switch (name) {
+            case 'translate':
+              out = out.translate(nums[0], nums[1] || 0); break;
+            case 'translatex': out = out.translate(nums[0], 0); break;
+            case 'translatey': out = out.translate(0, nums[0]); break;
+            case 'translatez': out = out.translate(0, 0, nums[0]); break;
+            case 'translate3d':
+              out = out.translate(nums[0], nums[1] || 0, nums[2] || 0); break;
+            case 'scale':
+              out = out.scale(nums[0], nums.length > 1 ? nums[1] : nums[0]); break;
+            case 'scalex': out = out.scale(nums[0], 1); break;
+            case 'scaley': out = out.scale(1, nums[0]); break;
+            case 'scalez': out = out.scale(1, 1, nums[0]); break;
+            case 'scale3d':
+              out = out.scale(nums[0], nums[1], nums[2]); break;
+            case 'rotate': case 'rotatez': {
+              const a = ang(args[0]); if (a === null) return null;
+              out = out.rotateAxisAngle(0, 0, 1, a); break;
+            }
+            case 'rotatex': {
+              const a = ang(args[0]); if (a === null) return null;
+              out = out.rotateAxisAngle(1, 0, 0, a); break;
+            }
+            case 'rotatey': {
+              const a = ang(args[0]); if (a === null) return null;
+              out = out.rotateAxisAngle(0, 1, 0, a); break;
+            }
+            case 'rotate3d': {
+              const a = ang(args[3]); if (a === null) return null;
+              out = out.rotateAxisAngle(nums[0], nums[1], nums[2], a); break;
+            }
+            case 'skewx': {
+              const a = ang(args[0]); if (a === null) return null;
+              out = out.skewX(a); break;
+            }
+            case 'skewy': {
+              const a = ang(args[0]); if (a === null) return null;
+              out = out.skewY(a); break;
+            }
+            case 'perspective': {
+              if (!(nums[0] > 0)) return null;
+              const m = new DOMMatrix();
+              m.m34 = -1 / nums[0];
+              out = out._mul(m); break;
+            }
+            case 'matrix':
+              if (nums.length !== 6) return null;
+              out = out._mul(new DOMMatrix(nums)); break;
+            case 'matrix3d':
+              if (nums.length !== 16) return null;
+              out = out._mul(new DOMMatrix(nums)); break;
+            default: return null;
+          }
+        }
+        if (!seen) return null;
+        // Reject trailing garbage the regex skipped.
+        if (str.replace(/[\s]+/g, '') !== consumed.replace(/[\s]+/g, '')) {
+          return null;
+        }
+        return out;
+      }
       static fromMatrix(other) { return new DOMMatrix(other); }
       static fromFloat32Array(a) { return new DOMMatrix(Array.from(a)); }
       static fromFloat64Array(a) { return new DOMMatrix(Array.from(a)); }
@@ -1751,7 +1912,17 @@
       multiplySelf(other) { Object.assign(this, this.multiply(other)); return this; }
       translateSelf(tx, ty, tz) { Object.assign(this, this.translate(tx, ty, tz)); return this; }
       scaleSelf(sx, sy, sz) { Object.assign(this, this.scale(sx, sy, sz)); return this; }
-      rotateSelf(deg) { Object.assign(this, this.rotate(deg)); return this; }
+      rotateSelf(rx, ry, rz) {
+        Object.assign(this, this.rotate(rx, ry, rz)); return this;
+      }
+      rotateAxisAngleSelf(x, y, z, deg) {
+        Object.assign(this, this.rotateAxisAngle(x, y, z, deg)); return this;
+      }
+      scale3dSelf(scale, ox, oy, oz) {
+        Object.assign(this, this.scale3d(scale, ox, oy, oz)); return this;
+      }
+      skewXSelf(deg) { Object.assign(this, this.skewX(deg)); return this; }
+      skewYSelf(deg) { Object.assign(this, this.skewY(deg)); return this; }
       invertSelf() { Object.assign(this, this.inverse()); return this; }
       static fromMatrix(other) { return new DOMMatrix(other); }
       static fromFloat32Array(a) { return new DOMMatrix(Array.from(a)); }

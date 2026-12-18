@@ -518,12 +518,19 @@ impl Parser {
         // Stage 9 Rec 14 (SRI): the script's `integrity` attribute
         // rides the discovery so the fetch can verify the streamed
         // bytes against it.
-        let integrity = {
+        let (integrity, nonce) = {
             let dom = self.shared_dom();
             let dom = dom.lock().unwrap();
-            dom.get(handle)
-                .and_then(|n| n.attr("integrity"))
-                .map(str::to_string)
+            let element = dom.get(handle);
+            (
+                element
+                    .and_then(|n| n.attr("integrity"))
+                    .map(str::to_string),
+                // CSP strict-dynamic record: the element's
+                // `nonce` rides the discovery to the fetch gate,
+                // exactly like `integrity`.
+                element.and_then(|n| n.attr("nonce")).map(str::to_string),
+            )
         };
         if paused.is_async {
             let queued = QueuedScript::new(
@@ -545,6 +552,7 @@ impl Parser {
                         priority: Priority::Medium,
                         from: "script[src]",
                         integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: paused.is_module,
                     }));
                 }
@@ -567,6 +575,7 @@ impl Parser {
                         priority: Priority::Medium,
                         from: "script[src]",
                         integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: paused.is_module,
                     }));
                 }
@@ -671,6 +680,7 @@ impl Parser {
                             priority: Priority::Low,
                             from: if is_imageset { "imageset" } else { "img[src]" },
                             integrity,
+                            nonce: None,
                             is_module: false,
                         }));
                     }
@@ -700,6 +710,7 @@ impl Parser {
                             out.push(DomEvent::StylesheetDiscovered {
                                 node,
                                 href: resolved.clone(),
+                                nonce: raw.nonce.clone(),
                             });
                         }
                         out.push(DomEvent::ResourceDiscovered(DiscoveredResource {
@@ -708,6 +719,14 @@ impl Parser {
                             priority: raw.priority,
                             from: raw.from,
                             integrity: raw.integrity.clone(),
+                            // As in the scanner: a nonce only
+                            // grants script/style fetches.
+                            nonce: match raw.destination {
+                                Destination::Script | Destination::Stylesheet => {
+                                    raw.nonce.clone()
+                                }
+                                _ => None,
+                            },
                             is_module: raw.is_module,
                         }));
                     }

@@ -2195,6 +2195,14 @@ fn sw_main(start: SwStart, cmd_rx: mpsc::Receiver<SwCommand>) {
         while let Ok(text) = rejection_rx.try_recv() {
             tracing::warn!(target: "pluto_sw", "unhandled rejection: {text}");
         }
+        // BroadcastChannel delivery (record 182).
+        if crate::bindings::broadcast::has_pending(&bindings) {
+            let bc_bindings = Rc::clone(&bindings);
+            realm.with_ctx(|ctx| {
+                crate::bindings::broadcast::dispatch_pending(&ctx, &bc_bindings);
+            });
+            let _ = realm.drain_jobs();
+        }
         // Poll the pending operation's promise slot.
         if let Some(op) = pending.take() {
             match poll_pending(&mut realm, &loop_state, op) {
@@ -2210,7 +2218,8 @@ fn sw_main(start: SwStart, cmd_rx: mpsc::Receiver<SwCommand>) {
         }
         // Sleep until the next wake: a command, the next
         // timer, or a short poll while an op/fetch is out.
-        let mut wait = Duration::from_millis(100);
+        // 50 ms cap: BroadcastChannel polls (see worker loop).
+        let mut wait = Duration::from_millis(50);
         {
             let state = loop_state.borrow();
             if let Some(next) = state.timers.iter().map(|t| t.deadline).min() {
@@ -3614,6 +3623,10 @@ globalThis.btoa = function (input) {{
     );
     ctx.eval::<(), _>(shim.as_str())
         .map_err(|e| format!("sw scope shim: {e}"))?;
+    bindings.borrow_mut().bc_fixed_origin =
+        Some(crate::bindings::blob::origin_of(&scope).unwrap_or_else(|| "null".to_string()));
+    crate::bindings::broadcast::install_broadcast(&ctx, &bindings)
+        .map_err(|e| format!("install BroadcastChannel bridge: {e}"))?;
     crate::bindings::api178::install_api178(&ctx, "sw")
         .map_err(|e| format!("install record-178 API surface: {e}"))?;
 

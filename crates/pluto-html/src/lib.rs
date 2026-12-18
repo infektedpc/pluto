@@ -367,6 +367,60 @@ impl ShadowMode {
     }
 }
 
+/// Slot assignment mode of a shadow root (record: Shadow DOM
+/// completion). `Named` is the default `slot`-attribute matching;
+/// `Manual` roots only project nodes handed to `slot.assign()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SlotAssignmentMode {
+    #[default]
+    Named,
+    Manual,
+}
+
+impl SlotAssignmentMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SlotAssignmentMode::Named => "named",
+            SlotAssignmentMode::Manual => "manual",
+        }
+    }
+}
+
+/// The full `attachShadow` init (DOM `ShadowRootInit`), also the
+/// declarative `shadowroot*` attribute set. Stored per root so
+/// `delegatesFocus` / `clonable` / `serializable` /
+/// `slotAssignment` read back truthfully instead of being
+/// accepted-and-ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowRootOptions {
+    pub mode: ShadowMode,
+    pub delegates_focus: bool,
+    pub clonable: bool,
+    pub serializable: bool,
+    pub slot_assignment: SlotAssignmentMode,
+}
+
+impl ShadowRootOptions {
+    pub fn new(mode: ShadowMode) -> Self {
+        Self {
+            mode,
+            delegates_focus: false,
+            clonable: false,
+            serializable: false,
+            slot_assignment: SlotAssignmentMode::Named,
+        }
+    }
+}
+
+/// Why [`Dom::assign_slot`] refused: the slot is not in a
+/// manual-assignment shadow tree (`NotSupportedError`), or a node
+/// is not a child of the slot's host (`NotFoundError`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignSlotError {
+    NotSupported,
+    NotFound,
+}
+
 /// Why [`Dom::attach_shadow`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachShadowError {
@@ -415,7 +469,12 @@ pub struct Dom {
     /// query indexes, and `childNodes` never leak into it; the
     /// composed-tree helpers below are the only paths across.
     shadow_roots: HashMap<NodeId, NodeId>,
-    shadow_hosts: HashMap<NodeId, (NodeId, ShadowMode)>,
+    shadow_hosts: HashMap<NodeId, (NodeId, ShadowRootOptions)>,
+    /// Manual slot assignments (slot -> assigned nodes, in
+    /// `assign()` order); only for `slotAssignment: "manual"`
+    /// roots. Stale entries (node no longer a host child) are
+    /// filtered at read time.
+    manual_assignments: HashMap<NodeId, Vec<NodeId>>,
     /// Hosts in attach order (deterministic iteration for style
     /// scopes and slotchange delivery).
     shadow_order: Vec<NodeId>,
@@ -578,6 +637,14 @@ impl Dom {
         host: NodeId,
         mode: ShadowMode,
     ) -> Result<NodeId, AttachShadowError> {
+        self.attach_shadow_with_options(host, ShadowRootOptions::new(mode))
+    }
+
+    pub fn attach_shadow_with_options(
+        &mut self,
+        host: NodeId,
+        options: ShadowRootOptions,
+    ) -> Result<NodeId, AttachShadowError> {
         if self.shadow_roots.contains_key(&host) {
             return Err(AttachShadowError::AlreadyAttached);
         }
@@ -611,7 +678,7 @@ impl Dom {
         }
         let root = self.create_document_fragment();
         self.shadow_roots.insert(host, root);
-        self.shadow_hosts.insert(root, (host, mode));
+        self.shadow_hosts.insert(root, (host, options));
         self.shadow_order.push(host);
         self.revision += 1;
         self.mark_dirty(host);
@@ -628,7 +695,12 @@ impl Dom {
     }
 
     pub fn shadow_mode(&self, root: NodeId) -> Option<ShadowMode> {
-        self.shadow_hosts.get(&root).map(|(_, m)| *m)
+        self.shadow_hosts.get(&root).map(|(_, o)| o.mode)
+    }
+
+    /// The stored `ShadowRootInit` for shadow root `root`.
+    pub fn shadow_options(&self, root: NodeId) -> Option<ShadowRootOptions> {
+        self.shadow_hosts.get(&root).map(|(_, o)| *o)
     }
 
     pub fn is_shadow_root(&self, id: NodeId) -> bool {
@@ -645,7 +717,7 @@ impl Dom {
             .iter()
             .filter_map(|&host| {
                 let root = *self.shadow_roots.get(&host)?;
-                let mode = self.shadow_hosts.get(&root)?.1;
+                let mode = self.shadow_hosts.get(&root)?.1.mode;
                 Some((host, root, mode))
             })
             .collect()
@@ -683,6 +755,28 @@ impl Dom {
         let Some(host) = self.shadow_host(root) else {
             return Vec::new();
         };
+        // Manual assignment: only what `slot.assign()` handed
+        // this slot, still children of the host, in assign order.
+        // The `slot`/`name` attributes play no part.
+        if self
+            .shadow_options(root)
+            .is_some_and(|o| o.slot_assignment == SlotAssignmentMode::Manual)
+        {
+            return self
+                .manual_assignments
+                .get(&slot)
+                .map(|nodes| {
+                    nodes
+                        .iter()
+                        .copied()
+                        .filter(|&n| {
+                            self.get(n).and_then(|node| node.parent) == Some(host)
+                                && (self.tag(n).is_some() || self.text(n).is_some())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
         let name = self.attr(slot, "name").unwrap_or("");
         // First slot in tree order with this name wins.
         let mut stack: Vec<NodeId> = self.children(root).to_vec();
@@ -866,6 +960,205 @@ impl Dom {
         std::mem::take(&mut self.pending_slotchanges)
     }
 
+    /// `HTMLSlotElement.assign(...nodes)` (manual assignment).
+    /// Validates the whole list before mutating: a node whose
+    /// parent is not the host refuses the call (`NotFound`), as
+    /// does a slot outside a manual shadow tree
+    /// (`NotSupported`). Assigned nodes are pulled out of any
+    /// other slot of the same root; duplicates collapse.
+    pub fn assign_slot(
+        &mut self,
+        slot: NodeId,
+        nodes: &[NodeId],
+    ) -> Result<(), AssignSlotError> {
+        if self.tag(slot) != Some("slot") {
+            return Err(AssignSlotError::NotSupported);
+        }
+        let Some(root) = self.containing_shadow_root(slot) else {
+            return Err(AssignSlotError::NotSupported);
+        };
+        if !self
+            .shadow_options(root)
+            .is_some_and(|o| o.slot_assignment == SlotAssignmentMode::Manual)
+        {
+            return Err(AssignSlotError::NotSupported);
+        }
+        let Some(host) = self.shadow_host(root) else {
+            return Err(AssignSlotError::NotSupported);
+        };
+        for &node in nodes {
+            if self.get(node).and_then(|n| n.parent) != Some(host) {
+                return Err(AssignSlotError::NotFound);
+            }
+        }
+        // A node lives in at most one slot of the root.
+        for (other, assigned) in self.manual_assignments.iter_mut() {
+            if *other != slot {
+                assigned.retain(|n| !nodes.contains(n));
+            }
+        }
+        let mut deduped: Vec<NodeId> = Vec::new();
+        for &node in nodes {
+            if !deduped.contains(&node) {
+                deduped.push(node);
+            }
+        }
+        self.manual_assignments.insert(slot, deduped);
+        self.revision += 1;
+        self.mark_dirty(host);
+        self.refresh_slotchanges();
+        Ok(())
+    }
+
+    /// Declarative shadow DOM: `template` carries a
+    /// `shadowrootmode` attribute and its parent is a valid host
+    /// with no shadow root yet — attach the root (options from
+    /// the `shadowroot*` attributes), move the template
+    /// contents' children into it, and remove the template.
+    /// Returns false (template left as an ordinary template)
+    /// when the mode is missing/invalid, the parent is not a
+    /// valid host, or a root is already attached. `contents` is
+    /// the template's content fragment.
+    pub fn attach_declarative_shadow(
+        &mut self,
+        template: NodeId,
+        contents: NodeId,
+    ) -> bool {
+        if self.tag(template) != Some("template") {
+            return false;
+        }
+        let mode = match self
+            .attr(template, "shadowrootmode")
+            .map(|m| m.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("open") => ShadowMode::Open,
+            Some("closed") => ShadowMode::Closed,
+            _ => return false,
+        };
+        let Some(host) = self.get(template).and_then(|n| n.parent) else {
+            return false;
+        };
+        if self.tag(host).is_none() {
+            return false;
+        }
+        let options = ShadowRootOptions {
+            mode,
+            delegates_focus: self.attr(template, "shadowrootdelegatesfocus").is_some(),
+            clonable: self.attr(template, "shadowrootclonable").is_some(),
+            serializable: self.attr(template, "shadowrootserializable").is_some(),
+            slot_assignment: if self
+                .attr(template, "shadowrootslotassignment")
+                .is_some_and(|v| v.eq_ignore_ascii_case("manual"))
+            {
+                SlotAssignmentMode::Manual
+            } else {
+                SlotAssignmentMode::Named
+            },
+        };
+        let Ok(root) = self.attach_shadow_with_options(host, options) else {
+            return false;
+        };
+        for child in self.children(contents).to_vec() {
+            self.append_child(root, child);
+        }
+        self.template_contents.remove(&template);
+        self.remove_from_parent(template);
+        true
+    }
+
+    /// Finish-time declarative sweep: templates the end-tag hook
+    /// never saw (implicitly closed, fragment EOF). Walks the
+    /// document tree and every shadow tree — never template
+    /// contents, which stay inert — until no template converts.
+    pub fn apply_declarative_shadow_roots(&mut self) -> usize {
+        let mut converted = 0;
+        loop {
+            let mut candidates: Vec<NodeId> = Vec::new();
+            let mut stack: Vec<NodeId> = Vec::new();
+            if let Some(root) = self.root {
+                stack.push(root);
+            }
+            for (_, shadow_root, _) in self.shadow_roots() {
+                stack.push(shadow_root);
+            }
+            while let Some(id) = stack.pop() {
+                if self.tag(id) == Some("template")
+                    && self.attr(id, "shadowrootmode").is_some()
+                {
+                    candidates.push(id);
+                }
+                // Light children only: template contents are
+                // detached, so they are never reached here.
+                let mut kids = self.children(id).to_vec();
+                kids.reverse();
+                stack.extend(kids);
+            }
+            let mut progressed = false;
+            for template in candidates {
+                if let Some(contents) = self.template_content(template)
+                    && self.attach_declarative_shadow(template, contents)
+                {
+                    converted += 1;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                return converted;
+            }
+        }
+    }
+
+    /// The element `host.focus()` delegates to when its shadow
+    /// root has `delegatesFocus`: the first focusable element in
+    /// composed-tree order inside the shadow tree (form controls,
+    /// links with `href`, `tabindex` carriers; disabled controls
+    /// and `tabindex="-1"`-only ordering are skipped for the
+    /// sequential candidate, falling back to any focusable).
+    /// Nested delegates-focus hosts delegate recursively.
+    pub fn delegated_focus_target(&self, host: NodeId) -> Option<NodeId> {
+        let root = self.shadow_root(host)?;
+        if !self.shadow_options(root).is_some_and(|o| o.delegates_focus) {
+            return None;
+        }
+        let mut fallback: Option<NodeId> = None;
+        let mut stack: Vec<NodeId> = self.composed_children(host);
+        stack.reverse();
+        let mut guard = 0usize;
+        while let Some(id) = stack.pop() {
+            guard += 1;
+            if guard > 100_000 {
+                break;
+            }
+            if self.tag(id).is_some() {
+                if self.shadow_root(id).is_some()
+                    && let Some(inner) = self.delegated_focus_target(id)
+                {
+                    return Some(inner);
+                }
+                let tabindex = self
+                    .attr(id, "tabindex")
+                    .and_then(|v| v.trim().parse::<i32>().ok());
+                let focusable = !self.is_control_disabled(id)
+                    && (self.is_form_control(id)
+                        || self.tag(id) == Some("button")
+                        || (self.tag(id) == Some("a")
+                            && self.attr(id, "href").is_some())
+                        || tabindex.is_some());
+                if focusable {
+                    if tabindex.is_none_or(|t| t >= 0) {
+                        return Some(id);
+                    }
+                    fallback.get_or_insert(id);
+                }
+            }
+            let mut kids = self.composed_children(id);
+            kids.reverse();
+            stack.extend(kids);
+        }
+        fallback
+    }
+
     /// The `Doctype` child of the document root, if the document had
     /// one. (The doctype node itself is also a plain child of the
     /// root, in document order.)
@@ -971,6 +1264,12 @@ impl Dom {
         if self.suppress_records {
             return;
         }
+        // Observer record: the spec queues ONE record per
+        // interested observer, however many of its registrations
+        // match (an ancestor-subtree registration plus a direct
+        // one, or a transient copy of either). `oldValue` is kept
+        // when any matching registration asked for it.
+        let mut interested: Vec<(u64, bool)> = Vec::new();
         for (observer_id, target, options) in self.observers.registrations() {
             let in_scope = record.target == target
                 || (options.subtree && self.is_descendant_or_self(record.target, target));
@@ -991,25 +1290,69 @@ impl Dom {
                         true
                     }
                 }
-                ObserverRecordKind::CharacterData => options.character_data,
+                ObserverRecordKind::CharacterData => options.wants_character_data(),
             };
             if !wanted {
                 continue;
             }
+            let keep_old = match record.kind {
+                ObserverRecordKind::Attributes => options.attribute_old_value,
+                ObserverRecordKind::CharacterData => options.character_data_old_value,
+                ObserverRecordKind::ChildList => false,
+            };
+            match interested.iter_mut().find(|(id, _)| *id == observer_id) {
+                Some((_, kept)) => *kept = *kept || keep_old,
+                None => interested.push((observer_id, keep_old)),
+            }
+        }
+        for (observer_id, keep_old) in interested {
             let mut rec = record.clone();
-            match rec.kind {
-                ObserverRecordKind::Attributes if !options.attribute_old_value => {
-                    rec.old_value = None
-                }
-                ObserverRecordKind::CharacterData
-                    if !options.character_data_old_value =>
-                {
-                    rec.old_value = None
-                }
-                _ => {}
+            if !keep_old {
+                rec.old_value = None;
             }
             self.observers.queue(observer_id, rec);
         }
+    }
+
+    /// Observer record: before `removed` leaves its parent, copy
+    /// every subtree registration held on a strict ancestor of
+    /// `removed` (permanent or itself transient) into a transient
+    /// registration on `removed`, so mutations inside the detached
+    /// subtree keep queueing until the microtask checkpoint (the
+    /// DOM spec's transient registered observers). A registration
+    /// on `removed` itself needs no copy — it travels with the
+    /// node. Parser-privileged removals capture nothing.
+    fn capture_transient_observers(&mut self, removed: NodeId) {
+        if self.suppress_records {
+            return;
+        }
+        for (observer_id, target, options) in self.observers.registrations() {
+            if options.subtree
+                && target != removed
+                && self.is_descendant_or_self(removed, target)
+            {
+                self.observers.add_transient(observer_id, removed, options);
+            }
+        }
+    }
+
+    /// Detach `child` for an observer-visible removal: capture
+    /// transient observers while the ancestor chain is intact,
+    /// detach, then queue the `childList` removal record against
+    /// the old parent. Returns the old parent (`None` — and no
+    /// record — when `child` was already detached).
+    fn detach_with_removal_record(&mut self, child: NodeId) -> Option<NodeId> {
+        let (previous_sibling, next_sibling) = self.sibling_pair(child);
+        self.capture_transient_observers(child);
+        let parent = self.detach(child)?;
+        self.notify_observers(ObserverMutationRecord::child_list(
+            parent,
+            vec![],
+            vec![child],
+            previous_sibling,
+            next_sibling,
+        ));
+        Some(parent)
     }
 
     pub fn dirty_set(&self) -> &DirtySet {
@@ -1661,6 +2004,13 @@ impl Dom {
             self.index_order_dirty = true;
         }
         let before = BeforeSnapshot::capture(self, child);
+        // Observer record: appending a node that already has a
+        // parent is a move — the spec's pre-insert steps remove it
+        // first, queueing a removal record against the old parent
+        // (and capturing transient observers) before the addition
+        // record. `previousSibling` is read after the removal, so
+        // re-appending the last child does not name itself.
+        self.detach_with_removal_record(child);
         let previous_sibling = self.children(parent).last().copied();
         self.link_at(parent, child, None);
         self.note_mutation(child, MutationKind::ChildInserted { parent }, Some(before));
@@ -1678,17 +2028,29 @@ impl Dom {
     pub fn insert_before(&mut self, parent: NodeId, sibling: NodeId, child: NodeId) {
         self.revision += 1;
         let before = BeforeSnapshot::capture(self, child);
-        let pos = self
-            .arena
-            .get(parent)
-            .and_then(|n| n.children.iter().position(|&c| c == sibling));
-        let previous_sibling = pos.and_then(|p| {
-            if p > 0 {
-                self.children(parent).get(p - 1).copied()
-            } else {
-                None
-            }
+        // Observer record: inserting a node before itself targets
+        // its next sibling (the spec's pre-insert adjustment), and
+        // a parented child is removed first (move semantics, as in
+        // `append_child`) — position and siblings are read after
+        // that removal, so same-parent moves land correctly.
+        let reference = if sibling == child {
+            self.sibling_pair(child).1
+        } else if self.children(parent).contains(&sibling) {
+            Some(sibling)
+        } else {
+            None
+        };
+        self.detach_with_removal_record(child);
+        let pos = reference.and_then(|r| {
+            self.arena
+                .get(parent)
+                .and_then(|n| n.children.iter().position(|&c| c == r))
         });
+        let previous_sibling = match pos {
+            Some(p) if p > 0 => self.children(parent).get(p - 1).copied(),
+            Some(_) => None,
+            None => self.children(parent).last().copied(),
+        };
         self.link_at(parent, child, pos);
         self.note_mutation(child, MutationKind::ChildInserted { parent }, Some(before));
         self.notify_observers(ObserverMutationRecord::child_list(
@@ -1696,41 +2058,178 @@ impl Dom {
             vec![child],
             vec![],
             previous_sibling,
-            Some(sibling),
+            reference,
         ));
     }
 
+    /// Insert `nodes` under `parent` in order, before `before`
+    /// (appended when `None` or not a child of `parent`), as ONE
+    /// observer-visible insertion (observer record): a single
+    /// `childList` record whose `addedNodes` is the whole run —
+    /// the shape `DocumentFragment` insertion, `innerHTML`, and
+    /// `insertAdjacentHTML` produce in the spec, instead of one
+    /// record per node. Nodes that already have a parent are
+    /// removed first, coalesced into one removal record per old
+    /// parent (a fragment's children leave the fragment in one
+    /// record). An empty run queues nothing.
+    pub fn insert_nodes(&mut self, parent: NodeId, before: Option<NodeId>, nodes: &[NodeId]) {
+        if nodes.is_empty() {
+            return;
+        }
+        self.revision += 1;
+        if !self.suppress_records {
+            self.index_order_dirty = true;
+        }
+        // A reference that is itself being inserted (prepend of
+        // the current first child) anchors on its next sibling
+        // outside the run, read before anything detaches.
+        let before = match before {
+            Some(b) if nodes.contains(&b) => {
+                let kids = self.children(parent);
+                kids.iter()
+                    .position(|&c| c == b)
+                    .and_then(|pos| kids[pos + 1..].iter().copied().find(|c| !nodes.contains(c)))
+            }
+            other => other,
+        };
+        self.detach_nodes_with_removal_records(nodes);
+        let reference = before.filter(|b| self.children(parent).contains(b));
+        let pos = reference.and_then(|r| {
+            self.arena
+                .get(parent)
+                .and_then(|n| n.children.iter().position(|&c| c == r))
+        });
+        let previous_sibling = match pos {
+            Some(p) if p > 0 => self.children(parent).get(p - 1).copied(),
+            Some(_) => None,
+            None => self.children(parent).last().copied(),
+        };
+        for (i, &node) in nodes.iter().enumerate() {
+            self.link_at(parent, node, pos.map(|p| p + i));
+        }
+        self.note_mutation(parent, MutationKind::ChildInserted { parent }, None);
+        self.notify_observers(ObserverMutationRecord::child_list(
+            parent,
+            nodes.to_vec(),
+            vec![],
+            previous_sibling,
+            reference,
+        ));
+    }
+
+    /// Replace every child of `parent` with `added`, as ONE
+    /// observer-visible replacement (observer record): a single
+    /// `childList` record carrying all of `removedNodes` and
+    /// `addedNodes` — the spec's "replace all" shape behind the
+    /// `textContent` and `innerHTML` setters. Removed children
+    /// capture transient observers; `added` nodes that already
+    /// have a parent are removed from it first (one coalesced
+    /// removal record per old parent). The record queues even
+    /// when both sides are empty, as "replace all" does.
+    pub fn replace_all_children(&mut self, parent: NodeId, added: &[NodeId]) {
+        self.revision += 1;
+        if !self.suppress_records {
+            self.index_order_dirty = true;
+        }
+        let removed: Vec<NodeId> = self
+            .children(parent)
+            .iter()
+            .copied()
+            .filter(|c| !added.contains(c))
+            .collect();
+        for &child in &removed {
+            self.capture_transient_observers(child);
+        }
+        for &child in &removed {
+            self.detach(child);
+        }
+        // `added` nodes still parented elsewhere (or re-kept
+        // children of `parent` itself) leave their old parent
+        // first; the ones already in place are re-linked in
+        // order below.
+        let stray: Vec<NodeId> = added
+            .iter()
+            .copied()
+            .filter(|&n| self.arena.get(n).and_then(|node| node.parent).is_some())
+            .collect();
+        self.detach_nodes_with_removal_records(&stray);
+        for &node in added {
+            self.link_at(parent, node, None);
+        }
+        self.note_mutation(parent, MutationKind::ChildReplaced { parent }, None);
+        self.notify_observers(ObserverMutationRecord::child_list(
+            parent,
+            added.to_vec(),
+            removed,
+            None,
+            None,
+        ));
+    }
+
+    /// Detach every node in `nodes` that has a parent, queueing
+    /// one coalesced removal record per old parent (observer
+    /// record; see [`Dom::insert_nodes`]). Transient observers
+    /// are captured for the whole run before anything detaches,
+    /// while every ancestor chain is still intact.
+    fn detach_nodes_with_removal_records(&mut self, nodes: &[NodeId]) {
+        // (old parent, removed run, previous, next) in first-seen
+        // parent order.
+        let mut groups: Vec<(NodeId, Vec<NodeId>, Option<NodeId>, Option<NodeId>)> = Vec::new();
+        for &node in nodes {
+            let Some(parent) = self.arena.get(node).and_then(|n| n.parent) else {
+                continue;
+            };
+            self.capture_transient_observers(node);
+            let (previous_sibling, next_sibling) = self.sibling_pair(node);
+            match groups.iter_mut().find(|(p, _, _, _)| *p == parent) {
+                Some((_, run, _, next)) => {
+                    run.push(node);
+                    *next = next_sibling.filter(|n| !nodes.contains(n));
+                }
+                None => groups.push((
+                    parent,
+                    vec![node],
+                    previous_sibling.filter(|p| !nodes.contains(p)),
+                    next_sibling.filter(|n| !nodes.contains(n)),
+                )),
+            }
+        }
+        for &node in nodes {
+            self.detach(node);
+        }
+        for (parent, run, previous_sibling, next_sibling) in groups {
+            self.notify_observers(ObserverMutationRecord::child_list(
+                parent,
+                vec![],
+                run,
+                previous_sibling,
+                next_sibling,
+            ));
+        }
+    }
+
     /// Detach `child` from `parent`. (Lenient: detaches wherever the
-    /// child currently lives.)
+    /// child currently lives; the removal record names the actual
+    /// old parent, and an already-detached child queues nothing.)
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) {
         self.revision += 1;
         let before = BeforeSnapshot::capture(self, child);
-        let (previous_sibling, next_sibling) = self.sibling_pair(child);
-        self.detach(child);
-        self.note_mutation(child, MutationKind::ChildRemoved { parent }, Some(before));
-        self.notify_observers(ObserverMutationRecord::child_list(
-            parent,
-            vec![],
-            vec![child],
-            previous_sibling,
-            next_sibling,
-        ));
+        if let Some(old_parent) = self.detach_with_removal_record(child) {
+            self.note_mutation(
+                child,
+                MutationKind::ChildRemoved { parent: old_parent },
+                Some(before),
+            );
+        }
+        let _ = parent;
     }
 
     /// Detach `target` from whatever parent it has, if any.
     pub fn remove_from_parent(&mut self, target: NodeId) {
         self.revision += 1;
         let before = BeforeSnapshot::capture(self, target);
-        let (previous_sibling, next_sibling) = self.sibling_pair(target);
-        if let Some(parent) = self.detach(target) {
+        if let Some(parent) = self.detach_with_removal_record(target) {
             self.note_mutation(target, MutationKind::ChildRemoved { parent }, Some(before));
-            self.notify_observers(ObserverMutationRecord::child_list(
-                parent,
-                vec![],
-                vec![target],
-                previous_sibling,
-                next_sibling,
-            ));
         }
     }
 
@@ -1739,11 +2238,18 @@ impl Dom {
     pub fn replace_child(&mut self, parent: NodeId, old: NodeId, new: NodeId) {
         self.revision += 1;
         let before = BeforeSnapshot::capture(self, old);
+        // Observer record: a `new` that already has a parent is
+        // removed from it first (its own removal record), and
+        // `old` captures transient observers before detaching.
+        if new != old {
+            self.detach_with_removal_record(new);
+        }
         let pos = self
             .arena
             .get(parent)
             .and_then(|n| n.children.iter().position(|&c| c == old));
         let (previous_sibling, next_sibling) = self.sibling_pair(old);
+        self.capture_transient_observers(old);
         self.detach(old);
         self.link_at(parent, new, pos);
         self.note_mutation(new, MutationKind::ChildReplaced { parent }, Some(before));
@@ -1768,6 +2274,7 @@ impl Dom {
         for kid in kids {
             let (previous_sibling, next_sibling) = self.sibling_pair(kid);
             let previous_in_new = self.children(new_parent).last().copied();
+            self.capture_transient_observers(kid);
             self.link_at(new_parent, kid, None);
             self.notify_observers(ObserverMutationRecord::child_list(
                 node,
@@ -2711,6 +3218,121 @@ mod tests {
     }
 
 
+    // ---- Shadow DOM completion: declarative + manual ----
+
+    #[test]
+    fn declarative_shadow_root_attaches_and_template_is_removed() {
+        let dom = parse(
+            r#"<x-card id="c"><template shadowrootmode="open" shadowrootdelegatesfocus><p>inside</p><slot></slot></template><span>light</span></x-card><div id="d"><template shadowrootmode="closed"><b>hidden</b></template></div><input id="i"><template shadowrootmode="open"><p>orphan</p></template>"#,
+        );
+        let root = dom.root().unwrap();
+        let card = find_tag(&dom, root, "x-card").unwrap();
+        let shadow = dom.shadow_root(card).expect("declarative root");
+        assert_eq!(dom.shadow_mode(shadow), Some(ShadowMode::Open));
+        assert!(dom.shadow_options(shadow).unwrap().delegates_focus);
+        assert_eq!(text_content(&dom, shadow), "inside");
+        // Template gone from light DOM; light child stays.
+        assert!(find_tag(&dom, card, "template").is_none());
+        assert_eq!(text_content(&dom, card), "light");
+        // Slot projects the light child.
+        let slot = find_tag(&dom, shadow, "slot").unwrap();
+        assert_eq!(dom.assigned_nodes(slot).len(), 1);
+        // Closed declarative on a div.
+        let div = find_tag(&dom, root, "div").unwrap();
+        let closed = dom.shadow_root(div).expect("closed root");
+        assert_eq!(dom.shadow_mode(closed), Some(ShadowMode::Closed));
+        // Template whose parent (body) already... body is a valid
+        // host, so the stray template attaches to body. (Spec:
+        // any valid host parent works.)
+        let body = find_tag(&dom, root, "body").unwrap();
+        assert!(dom.shadow_root(body).is_some());
+    }
+
+    #[test]
+    fn declarative_shadow_invalid_mode_and_second_root_stay_template() {
+        let dom = parse(
+            r#"<x-a><template shadowrootmode="ajar"><p>x</p></template></x-a><x-b><template shadowrootmode="open"><p>one</p></template><template shadowrootmode="open"><p>two</p></template></x-b>"#,
+        );
+        let root = dom.root().unwrap();
+        let a = find_tag(&dom, root, "x-a").unwrap();
+        assert!(dom.shadow_root(a).is_none());
+        assert!(find_tag(&dom, a, "template").is_some());
+        let b = find_tag(&dom, root, "x-b").unwrap();
+        let shadow = dom.shadow_root(b).expect("first wins");
+        assert_eq!(text_content(&dom, shadow), "one");
+        assert!(find_tag(&dom, b, "template").is_some(), "second stays");
+    }
+
+    #[test]
+    fn declarative_nested_shadow_roots() {
+        let dom = parse(
+            r#"<x-outer><template shadowrootmode="open"><x-inner><template shadowrootmode="open"><p>deep</p></template></x-inner></template></x-outer>"#,
+        );
+        let root = dom.root().unwrap();
+        let outer = find_tag(&dom, root, "x-outer").unwrap();
+        let outer_root = dom.shadow_root(outer).expect("outer root");
+        let inner = find_tag(&dom, outer_root, "x-inner").unwrap();
+        let inner_root = dom.shadow_root(inner).expect("inner root");
+        assert_eq!(text_content(&dom, inner_root), "deep");
+    }
+
+    #[test]
+    fn manual_slot_assignment_assign_and_errors() {
+        let mut dom = parse(r#"<x-m><span id="a">A</span><span id="b">B</span></x-m><p id="outside">O</p>"#);
+        let root = dom.root().unwrap();
+        let host = find_tag(&dom, root, "x-m").unwrap();
+        let shadow = dom
+            .attach_shadow_with_options(
+                host,
+                ShadowRootOptions {
+                    slot_assignment: SlotAssignmentMode::Manual,
+                    ..ShadowRootOptions::new(ShadowMode::Open)
+                },
+            )
+            .unwrap();
+        let slot = dom.create_element("slot");
+        dom.append_child(shadow, slot);
+        let slot2 = dom.create_element("slot");
+        dom.append_child(shadow, slot2);
+        // Nothing assigned until assign() runs (slot attr ignored).
+        assert!(dom.assigned_nodes(slot).is_empty());
+        let a = find_tag(&dom, host, "span").unwrap();
+        let spans: Vec<NodeId> = dom.children(host).to_vec();
+        let b = spans[1];
+        dom.assign_slot(slot, &[b, a]).unwrap();
+        assert_eq!(dom.assigned_nodes(slot), vec![b, a]);
+        assert_eq!(dom.assigned_slot(a), Some(slot));
+        // Reassigning moves the node to the other slot.
+        dom.assign_slot(slot2, &[a]).unwrap();
+        assert_eq!(dom.assigned_nodes(slot), vec![b]);
+        assert_eq!(dom.assigned_nodes(slot2), vec![a]);
+        // Non-host-child refuses the whole call.
+        let outside = find_tag(&dom, root, "p").unwrap();
+        assert_eq!(
+            dom.assign_slot(slot, &[outside]),
+            Err(AssignSlotError::NotFound)
+        );
+        assert_eq!(dom.assigned_nodes(slot), vec![b]);
+        // Removing a light child unassigns it.
+        dom.remove_from_parent(b);
+        assert!(dom.assigned_nodes(slot).is_empty());
+    }
+
+    #[test]
+    fn assign_on_named_root_is_not_supported() {
+        let mut dom = parse(r#"<x-n><span>A</span></x-n>"#);
+        let root = dom.root().unwrap();
+        let host = find_tag(&dom, root, "x-n").unwrap();
+        let shadow = dom.attach_shadow(host, ShadowMode::Open).unwrap();
+        let slot = dom.create_element("slot");
+        dom.append_child(shadow, slot);
+        let span = find_tag(&dom, host, "span").unwrap();
+        assert_eq!(
+            dom.assign_slot(slot, &[span]),
+            Err(AssignSlotError::NotSupported)
+        );
+    }
+
     // ---- Stage 15 (M7 Phase 1, Rec 1): namespace threading ----
 
     #[test]
@@ -3407,6 +4029,195 @@ mod tests {
             child_list: true,
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn mutation_observer_move_queues_removal_then_addition() {
+        // Observer record: appending a parented node is a move —
+        // removal record against the old parent, then addition.
+        let mut dom = Dom::new();
+        let root = dom.root().unwrap();
+        let a = dom.create_element("div");
+        let b = dom.create_element("div");
+        let kid = dom.create_element("span");
+        dom.append_child(root, a);
+        dom.append_child(root, b);
+        dom.append_child(a, kid);
+        let opts = MutationObserverOptions {
+            child_list: true,
+            subtree: true,
+            ..Default::default()
+        };
+        assert!(dom.observe_mutation(1, root, opts));
+        dom.append_child(b, kid);
+        let recs = dom.take_mutation_records(1);
+        assert_eq!(recs.len(), 2, "records: {recs:?}");
+        assert_eq!(recs[0].target, a);
+        assert_eq!(recs[0].removed_nodes, vec![kid]);
+        assert_eq!(recs[1].target, b);
+        assert_eq!(recs[1].added_nodes, vec![kid]);
+        // Re-appending the last child moves it: removal + addition,
+        // and previousSibling does not name the node itself.
+        dom.append_child(b, kid);
+        let recs = dom.take_mutation_records(1);
+        assert_eq!(recs.len(), 2, "records: {recs:?}");
+        assert_eq!(recs[1].previous_sibling, None);
+    }
+
+    #[test]
+    fn mutation_observer_overlapping_registrations_queue_one_record() {
+        // Observer record: one observer registered on an ancestor
+        // (subtree, no oldValue) and directly on the target (with
+        // oldValue) gets ONE record, with oldValue kept.
+        let mut dom = Dom::new();
+        let root = dom.root().unwrap();
+        let div = dom.create_element("div");
+        dom.append_child(root, div);
+        dom.set_attribute(div, "class", "a");
+        assert!(dom.observe_mutation(1, root, MutationObserverOptions {
+            attributes: true,
+            subtree: true,
+            ..Default::default()
+        }));
+        assert!(dom.observe_mutation(1, div, MutationObserverOptions {
+            attribute_old_value: true,
+            ..Default::default()
+        }));
+        dom.set_attribute(div, "class", "b");
+        let recs = dom.take_mutation_records(1);
+        assert_eq!(recs.len(), 1, "records: {recs:?}");
+        assert_eq!(recs[0].old_value.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn mutation_observer_transient_watches_removed_subtree_until_checkpoint() {
+        // Observer record: a subtree observer on an ancestor keeps
+        // seeing mutations inside a removed subtree until the
+        // microtask checkpoint (take_pending_mutation_observers).
+        let mut dom = Dom::new();
+        let root = dom.root().unwrap();
+        let wrap = dom.create_element("div");
+        let inner = dom.create_element("span");
+        let text = dom.create_text("hi");
+        dom.append_child(root, wrap);
+        dom.append_child(wrap, inner);
+        dom.append_child(inner, text);
+        assert!(dom.observe_mutation(1, root, MutationObserverOptions {
+            child_list: true,
+            attributes: true,
+            character_data: true,
+            subtree: true,
+            ..Default::default()
+        }));
+        dom.remove_child(root, wrap);
+        // Mutations inside the detached subtree still queue.
+        dom.set_attribute(inner, "class", "x");
+        dom.set_text(text, "bye");
+        let extra = dom.create_element("b");
+        dom.append_child(inner, extra);
+        let recs = dom.take_mutation_records(1);
+        assert_eq!(recs.len(), 4, "records: {recs:?}");
+        assert_eq!(recs[0].removed_nodes, vec![wrap]);
+        assert_eq!(recs[1].kind, ObserverRecordKind::Attributes);
+        assert_eq!(recs[2].kind, ObserverRecordKind::CharacterData);
+        assert_eq!(recs[3].added_nodes, vec![extra]);
+        // takeRecords does not end the transient window…
+        dom.set_attribute(inner, "class", "y");
+        assert_eq!(dom.take_mutation_records(1).len(), 1);
+        // …the checkpoint does.
+        let _ = dom.take_pending_mutation_observers();
+        dom.set_attribute(inner, "class", "z");
+        assert!(dom.take_mutation_records(1).is_empty());
+    }
+
+    #[test]
+    fn mutation_observer_bulk_insert_and_replace_all_coalesce() {
+        // Observer record: insert_nodes / replace_all_children
+        // queue one record for the whole run (fragment insertion,
+        // textContent/innerHTML replace-all shape).
+        let mut dom = Dom::new();
+        let root = dom.root().unwrap();
+        let div = dom.create_element("div");
+        let frag = dom.create_document_fragment();
+        let a = dom.create_element("a");
+        let b = dom.create_element("b");
+        dom.append_child(root, div);
+        dom.append_child(frag, a);
+        dom.append_child(frag, b);
+        assert!(dom.observe_mutation(1, root, MutationObserverOptions {
+            child_list: true,
+            subtree: true,
+            ..Default::default()
+        }));
+        assert!(dom.observe_mutation(2, frag, MutationObserverOptions {
+            child_list: true,
+            ..Default::default()
+        }));
+        dom.insert_nodes(div, None, &[a, b]);
+        let recs = dom.take_mutation_records(1);
+        assert_eq!(recs.len(), 1, "records: {recs:?}");
+        assert_eq!(recs[0].target, div);
+        assert_eq!(recs[0].added_nodes, vec![a, b]);
+        // The fragment observer sees one removal of both children.
+        let frag_recs = dom.take_mutation_records(2);
+        assert_eq!(frag_recs.len(), 1, "records: {frag_recs:?}");
+        assert_eq!(frag_recs[0].removed_nodes, vec![a, b]);
+        assert!(dom.children(frag).is_empty());
+        // Replace-all: one record, removed + added together.
+        let text = dom.create_text("new");
+        dom.replace_all_children(div, &[text]);
+        let recs = dom.take_mutation_records(1);
+        assert_eq!(recs.len(), 1, "records: {recs:?}");
+        assert_eq!(recs[0].removed_nodes, vec![a, b]);
+        assert_eq!(recs[0].added_nodes, vec![text]);
+        // Replace with nothing, then replace empty with empty:
+        // replace-all queues a record either way.
+        dom.replace_all_children(div, &[]);
+        let recs = dom.take_mutation_records(1);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].removed_nodes, vec![text]);
+        assert!(recs[0].added_nodes.is_empty());
+        dom.replace_all_children(div, &[]);
+        assert_eq!(dom.take_mutation_records(1).len(), 1);
+        // Inserting a run before a reference that is in the run
+        // (prepend of the current first child) keeps it first.
+        dom.append_child(div, a);
+        dom.append_child(div, b);
+        let _ = dom.take_mutation_records(1);
+        dom.insert_nodes(div, Some(a), &[a]);
+        assert_eq!(dom.children(div), &[a, b]);
+    }
+
+    #[test]
+    fn mutation_observer_old_value_only_options_observe() {
+        // Observer record: {attributeOldValue:true} and
+        // {characterDataOldValue:true} alone imply their types;
+        // an empty attributeFilter observes but matches nothing.
+        let mut dom = Dom::new();
+        let root = dom.root().unwrap();
+        let div = dom.create_element("div");
+        let text = dom.create_text("hi");
+        dom.append_child(root, div);
+        dom.append_child(div, text);
+        assert!(dom.observe_mutation(1, div, MutationObserverOptions {
+            attribute_old_value: true,
+            ..Default::default()
+        }));
+        assert!(dom.observe_mutation(2, text, MutationObserverOptions {
+            character_data_old_value: true,
+            ..Default::default()
+        }));
+        assert!(dom.observe_mutation(3, div, MutationObserverOptions {
+            attribute_filter: Some(Vec::new()),
+            ..Default::default()
+        }));
+        dom.set_attribute(div, "id", "x");
+        dom.set_text(text, "bye");
+        assert_eq!(dom.take_mutation_records(1).len(), 1);
+        let recs = dom.take_mutation_records(2);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].old_value.as_deref(), Some("hi"));
+        assert!(dom.take_mutation_records(3).is_empty());
     }
 
     #[test]

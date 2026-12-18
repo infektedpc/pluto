@@ -25,8 +25,39 @@ use pluto_html::{Dom, NodeId, NodeKind, SeedKey, parse, parse_fragment};
 use crate::host::{
     AnimateSpec, AnimationInfo, BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
     CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry, QueryCache,
+    ShadowInit,
     WaapiOp, WebGlArg, WebGlRet, WindowOpenRequest,
 };
+
+/// `ShadowInit` (host seam) -> `pluto_html` options.
+fn shadow_options_of(init: &ShadowInit) -> pluto_html::ShadowRootOptions {
+    pluto_html::ShadowRootOptions {
+        mode: if init.mode == "closed" {
+            pluto_html::ShadowMode::Closed
+        } else {
+            pluto_html::ShadowMode::Open
+        },
+        delegates_focus: init.delegates_focus,
+        clonable: init.clonable,
+        serializable: init.serializable,
+        slot_assignment: if init.slot_assignment == "manual" {
+            pluto_html::SlotAssignmentMode::Manual
+        } else {
+            pluto_html::SlotAssignmentMode::Named
+        },
+    }
+}
+
+/// `pluto_html` options -> `ShadowInit` (host seam).
+fn shadow_init_of(options: pluto_html::ShadowRootOptions) -> ShadowInit {
+    ShadowInit {
+        mode: options.mode.as_str().to_string(),
+        delegates_focus: options.delegates_focus,
+        clonable: options.clonable,
+        serializable: options.serializable,
+        slot_assignment: options.slot_assignment.as_str().to_string(),
+    }
+}
 
 /// Host-visible side effects the test host records (navigation +
 /// image requests), shared with the test through an `Arc` so the
@@ -430,6 +461,17 @@ impl TestHost {
         {
             self.dom.set_template_content(new_key, cloned);
         }
+        // Declarative shadow roots move with their host.
+        if let Some(root) = frag.shadow_root(id)
+            && let Some(options) = frag.shadow_options(root)
+            && let Ok(new_root) = self.dom.attach_shadow_with_options(new_key, options)
+        {
+            for kid in frag.children(root).to_vec() {
+                if let Some(cloned) = self.clone_from(frag, kid) {
+                    self.dom.append_child(new_root, cloned);
+                }
+            }
+        }
         Some(new_key)
     }
 
@@ -483,6 +525,18 @@ impl TestHost {
             let contents = contents.unwrap_or_else(|| self.dom.create_document_fragment());
             self.dom.set_template_content(new_key, contents);
         }
+        // Clonable shadow roots clone with the host.
+        if let Some(root) = self.dom.shadow_root(id)
+            && let Some(options) = self.dom.shadow_options(root)
+            && options.clonable
+            && let Ok(new_root) = self.dom.attach_shadow_with_options(new_key, options)
+        {
+            for kid in self.dom.children(root).to_vec() {
+                if let Some(cloned) = self.clone_within(kid, true) {
+                    self.dom.append_child(new_root, cloned);
+                }
+            }
+        }
         Some(new_key)
     }
 
@@ -495,12 +549,13 @@ impl TestHost {
         }
         let context_tag = self.dom.tag(key).unwrap_or("div").to_string();
         if replace {
-            let old: Vec<NodeId> = self.dom.children(key).to_vec();
-            for child in old {
-                self.dom.remove_from_parent(child);
-            }
+            // Observer record: replace-all, one record (engine
+            // parity — see js_host set_fragment_ctx).
+            let cloned = self.clone_fragment_kids(&context_tag, html);
+            self.dom.replace_all_children(key, &cloned);
+        } else {
+            self.insert_fragment(key, None, &context_tag, html);
         }
-        self.insert_fragment(key, None, &context_tag, html);
         true
     }
 
@@ -515,16 +570,18 @@ impl TestHost {
         context_tag: &str,
         html: &str,
     ) {
+        let cloned = self.clone_fragment_kids(context_tag, html);
+        self.dom.insert_nodes(parent, before, &cloned);
+    }
+
+    /// Parse `html` in `context_tag` context and clone its
+    /// top-level nodes into the live Dom (detached), in order.
+    fn clone_fragment_kids(&mut self, context_tag: &str, html: &str) -> Vec<NodeId> {
         let (frag, ctx) = parse_fragment(html, context_tag, None);
         let kids: Vec<NodeId> = frag.children(ctx).to_vec();
-        for kid in kids {
-            if let Some(cloned) = self.clone_from(&frag, kid) {
-                match before {
-                    Some(sib) => self.dom.insert_before(parent, sib, cloned),
-                    None => self.dom.append_child(parent, cloned),
-                }
-            }
-        }
+        kids.iter()
+            .filter_map(|&kid| self.clone_from(&frag, kid))
+            .collect()
     }
 
     fn insert_adjacent_html_impl(&mut self, key: DomKey, position: &str, html: &str) -> bool {
@@ -1084,6 +1141,7 @@ impl DomHost for TestHost {
         if self.dom.get(key).is_none() || self.dom.is_control_disabled(key) {
             return false;
         }
+        let key = self.dom.delegated_focus_target(key).unwrap_or(key);
         let focusable = self.dom.is_form_control(key)
             || matches!(self.dom.tag(key), Some("button"))
             || (self.dom.tag(key) == Some("a")
@@ -1146,16 +1204,24 @@ impl DomHost for TestHost {
     fn attach_shadow(
         &mut self,
         key: DomKey,
-        mode: &str,
+        init: &ShadowInit,
     ) -> Result<DomKey, DomHostError> {
-        let mode = if mode == "closed" {
-            pluto_html::ShadowMode::Closed
-        } else {
-            pluto_html::ShadowMode::Open
-        };
         self.dom
-            .attach_shadow(key, mode)
+            .attach_shadow_with_options(key, shadow_options_of(init))
             .map_err(|_| DomHostError::NotSupported)
+    }
+    fn shadow_options(&self, key: DomKey) -> Option<ShadowInit> {
+        self.dom.shadow_options(key).map(shadow_init_of)
+    }
+    fn assign_slot(
+        &mut self,
+        key: DomKey,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        self.dom.assign_slot(key, nodes).map_err(|e| match e {
+            pluto_html::AssignSlotError::NotSupported => DomHostError::NotSupported,
+            pluto_html::AssignSlotError::NotFound => DomHostError::NotFound,
+        })
     }
     fn shadow_root(&self, key: DomKey) -> Option<DomKey> {
         self.dom.shadow_root(key)
@@ -1251,12 +1317,13 @@ impl DomHost for TestHost {
         if self.dom.get(key).is_none() {
             return false;
         }
-        let old: Vec<NodeId> = self.dom.children(key).to_vec();
-        for child in old {
-            self.dom.remove_from_parent(child);
+        // Observer record: replace-all (engine parity).
+        if text.is_empty() {
+            self.dom.replace_all_children(key, &[]);
+        } else {
+            let text_node = self.dom.create_text(text);
+            self.dom.replace_all_children(key, &[text_node]);
         }
-        let text_node = self.dom.create_text(text);
-        self.dom.append_child(key, text_node);
         true
     }
 
@@ -1380,9 +1447,7 @@ impl DomHost for TestHost {
             Some(NodeKind::DocumentFragment)
         ) {
             let kids: Vec<NodeId> = self.dom.children(child).to_vec();
-            for kid in kids {
-                self.dom.append_child(parent, kid);
-            }
+            self.dom.insert_nodes(parent, None, &kids);
             return Ok(());
         }
         self.dom.append_child(parent, child);
@@ -1418,9 +1483,7 @@ impl DomHost for TestHost {
                 }
                 if is_fragment {
                     let kids: Vec<NodeId> = self.dom.children(child).to_vec();
-                    for kid in kids {
-                        self.dom.insert_before(parent, sib, kid);
-                    }
+                    self.dom.insert_nodes(parent, Some(sib), &kids);
                 } else {
                     self.dom.insert_before(parent, sib, child);
                 }
@@ -1459,6 +1522,48 @@ impl DomHost for TestHost {
             return Err(DomHostError::Hierarchy);
         }
         self.dom.replace_child(parent, old, new);
+        Ok(())
+    }
+
+    fn insert_nodes(
+        &mut self,
+        parent: DomKey,
+        before: Option<DomKey>,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        if self.dom.get(parent).is_none() || nodes.iter().any(|&n| self.dom.get(n).is_none()) {
+            return Err(DomHostError::StaleKey);
+        }
+        if let Some(sib) = before
+            && !self.dom.children(parent).contains(&sib)
+        {
+            return Err(DomHostError::NotFound);
+        }
+        let expanded = self.expand_fragments(nodes);
+        for &node in &expanded {
+            if node == parent || self.is_ancestor_or_self(node, parent) {
+                return Err(DomHostError::Hierarchy);
+            }
+        }
+        self.dom.insert_nodes(parent, before, &expanded);
+        Ok(())
+    }
+
+    fn replace_all_children(
+        &mut self,
+        parent: DomKey,
+        nodes: &[DomKey],
+    ) -> Result<(), DomHostError> {
+        if self.dom.get(parent).is_none() || nodes.iter().any(|&n| self.dom.get(n).is_none()) {
+            return Err(DomHostError::StaleKey);
+        }
+        let expanded = self.expand_fragments(nodes);
+        for &node in &expanded {
+            if node == parent || self.is_ancestor_or_self(node, parent) {
+                return Err(DomHostError::Hierarchy);
+            }
+        }
+        self.dom.replace_all_children(parent, &expanded);
         Ok(())
     }
 
@@ -1506,11 +1611,8 @@ impl DomHost for TestHost {
             && self.dom.template_content(key).is_some()
         {
             let contents = self.dom.template_content(key).unwrap();
-            let old: Vec<NodeId> = self.dom.children(contents).to_vec();
-            for child in old {
-                self.dom.remove_from_parent(child);
-            }
-            self.insert_fragment(contents, None, "template", html);
+            let cloned = self.clone_fragment_kids("template", html);
+            self.dom.replace_all_children(contents, &cloned);
             return true;
         }
         self.set_fragment(key, html, true)
@@ -1555,6 +1657,23 @@ impl DomHost for TestHost {
         }
         self.dom.set_attribute(key, "style", css);
         true
+    }
+
+    fn svg_geometry(&mut self, key: DomKey) -> Option<(Geometry, Option<f64>)> {
+        self.dom.get(key)?;
+        let styles = Default::default();
+        let bbox = pluto_paint::svg::svg_element_bbox(&self.dom, key, &styles, (1024.0, 768.0))?;
+        let length = pluto_paint::svg::svg_text_length(&self.dom, key, &styles, (1024.0, 768.0))
+            .map(|v| v as f64);
+        Some((
+            Geometry {
+                x: bbox[0] as f64,
+                y: bbox[1] as f64,
+                width: bbox[2] as f64,
+                height: bbox[3] as f64,
+            },
+            length,
+        ))
     }
 
     fn geometry(&mut self, key: DomKey) -> Option<Geometry> {

@@ -852,6 +852,86 @@ fn dispatch_event<'js>(
     dispatch_to_target(ctx, state, target, event_obj, &ty)
 }
 
+/// Whether path node `node` is visible in `composedPath()` to a
+/// listener on `current` (Shadow DOM completion): nodes inside
+/// a closed shadow tree are hidden from listeners outside that
+/// tree (the host is the first visible node); open trees expose
+/// their internals, as in browsers.
+fn composed_path_visible(
+    state: &Rc<RefCell<BindingState>>,
+    node: u64,
+    current: u64,
+) -> bool {
+    if node == WINDOW_TARGET_ID {
+        return true;
+    }
+    let Some(node_key) = state.borrow().wrapper_keys.get(&node).copied() else {
+        return true;
+    };
+    let Some(host) = state.borrow().host.clone() else {
+        return true;
+    };
+    let tree_root = |mut key: DomKey| -> DomKey {
+        let mut guard = 0;
+        while let Some(parent) = host.borrow().parent(key) {
+            guard += 1;
+            if guard > 10_000 {
+                break;
+            }
+            key = parent;
+        }
+        key
+    };
+    // Tree roots containing the current listener, innermost first.
+    let mut current_roots: Vec<DomKey> = Vec::new();
+    if current != WINDOW_TARGET_ID
+        && let Some(mut key) = state.borrow().wrapper_keys.get(&current).copied()
+    {
+        loop {
+            let root = tree_root(key);
+            current_roots.push(root);
+            match host.borrow().shadow_host(root) {
+                Some(h) => key = h,
+                None => break,
+            }
+        }
+    }
+    let mut key = node_key;
+    loop {
+        let root = tree_root(key);
+        let Some(shadow_host) = host.borrow().shadow_host(root) else {
+            return true;
+        };
+        if host.borrow().shadow_mode(root).as_deref() == Some("closed")
+            && !current_roots.contains(&root)
+        {
+            return false;
+        }
+        key = shadow_host;
+    }
+}
+
+/// Set `__pluto_path` for a listener on `current`: target-first,
+/// closed-shadow internals filtered per listener.
+fn set_composed_path<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<BindingState>>,
+    event_obj: &Object<'js>,
+    path: &[u64],
+    current: u64,
+) -> rquickjs::Result<()> {
+    let arr = Array::new(ctx.clone())?;
+    let mut i = 0usize;
+    for &node in path.iter().rev() {
+        if composed_path_visible(state, node, current) {
+            arr.set(i, target_object(ctx, state, node)?)?;
+            i += 1;
+        }
+    }
+    event_obj.set("__pluto_path", Value::from(arr))?;
+    Ok(())
+}
+
 /// Dispatch `event` (already validated) to `target`, walking the
 /// propagation path. Shared by `dispatchEvent` and `click()`.
 pub fn dispatch_to_target<'js>(
@@ -893,13 +973,7 @@ pub fn dispatch_to_target<'js>(
     // `composedPath()` (record 129): the path, target-first, for
     // the duration of the dispatch; cleared to `[]` below so a
     // post-click handler sees an empty path.
-    {
-        let arr = Array::new(ctx.clone())?;
-        for (i, &node) in path.iter().rev().enumerate() {
-            arr.set(i, target_object(ctx, state, node)?)?;
-        }
-        event_obj.set("__pluto_path", Value::from(arr))?;
-    }
+    set_composed_path(ctx, state, event_obj, &path, WINDOW_TARGET_ID)?;
     // Pre-click activation (record 129, HTML "activation
     // behavior"): a `click` that is a real mouse event toggles
     // the nearest activatable checkbox/radio BEFORE the walk, so
@@ -943,6 +1017,7 @@ pub fn dispatch_to_target<'js>(
         let seen = retargeted_target(state, target, node);
         event_obj.set("target", target_object(ctx, state, seen)?)?;
         event_obj.set("srcElement", target_object(ctx, state, seen)?)?;
+        set_composed_path(ctx, state, event_obj, &path, node)?;
         let capture_only = !at_target;
         invoke_listeners(ctx, state, node, event_obj, ty, capture_only, at_target)?;
         if event_obj
@@ -971,6 +1046,7 @@ pub fn dispatch_to_target<'js>(
             let seen = retargeted_target(state, target, node);
             event_obj.set("target", target_object(ctx, state, seen)?)?;
             event_obj.set("srcElement", target_object(ctx, state, seen)?)?;
+            set_composed_path(ctx, state, event_obj, &path, node)?;
             invoke_listeners(ctx, state, node, event_obj, ty, false, false)?;
             if event_obj
                 .get::<_, bool>("__pluto_stop_immediate")

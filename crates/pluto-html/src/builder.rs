@@ -75,8 +75,15 @@ pub enum DomEvent {
     /// through the [`crate::scripts::AsyncQueue`], not an event —
     /// the parser cannot see the network.
     AsyncScriptQueued { script: NodeId, src: Option<String> },
-    /// A `<link rel=stylesheet>` was created.
-    StylesheetDiscovered { node: NodeId, href: String },
+    /// A `<link rel=stylesheet>` was created. `nonce` is the
+    /// element's `nonce` attribute (CSP strict-dynamic record):
+    /// the stylesheet fetch gate matches it against
+    /// `'nonce-…'` sources in `style-src`.
+    StylesheetDiscovered {
+        node: NodeId,
+        href: String,
+        nonce: Option<String>,
+    },
     /// A fetchable subresource was discovered on a created element.
     ResourceDiscovered(crate::scanner::DiscoveredResource),
     /// The document indicated a different encoding (label
@@ -373,7 +380,6 @@ impl TreeBuilder {
             Ok(m) => m.into_inner().unwrap(),
             Err(a) => a.lock().unwrap().clone(),
         };
-        dom.set_suppress_records(false);
         dom.set_quirks_mode(self.quirks);
         // WHATWG fix round 3: the `<template>`-contents map lives
         // on the `Dom` itself, so `parse()` (which drops the side
@@ -381,6 +387,12 @@ impl TreeBuilder {
         // `Dom::template_content`. The `ParseOutput` copy stays for
         // the html5lib corpus harness, which serialises from it.
         dom.set_template_contents(self.template_contents.clone());
+        // Declarative shadow DOM sweep (Shadow DOM completion):
+        // templates closed implicitly never hit the end-tag hook.
+        // Still under parser record suppression, so the moves
+        // queue no mutation records.
+        dom.apply_declarative_shadow_roots();
+        dom.set_suppress_records(false);
         let attrs_with_ns = self
             .full_attrs
             .values()
@@ -2250,13 +2262,28 @@ impl TreeBuilder {
             return;
         }
         self.generate_implied_end_tags_thoroughly();
+        let mut popped_template = None;
         while let Some(cur) = self.current_node() {
             let is_template =
                 self.tag_of(cur).as_deref() == Some("template") && self.is_html_ns(cur);
             self.pop();
             if is_template {
+                popped_template = Some(cur);
                 break;
             }
+        }
+        // Declarative shadow DOM: a `<template shadowrootmode>`
+        // attaches to its parent the moment it closes, so a
+        // following parser-blocking script already sees the root.
+        if let Some(template) = popped_template
+            && let Some(contents) = self.template_contents.get(&template).copied()
+            && self
+                .dom
+                .lock()
+                .unwrap()
+                .attach_declarative_shadow(template, contents)
+        {
+            self.template_contents.remove(&template);
         }
         self.template_contents_stack.pop();
         self.clear_afe_to_marker();
@@ -2460,13 +2487,25 @@ impl TreeBuilder {
         self.template_modes.pop();
         self.template_contents_stack.pop();
         self.clear_afe_to_marker();
+        let mut popped_template = None;
         while let Some(cur) = self.current_node() {
             let is_template =
                 self.tag_of(cur).as_deref() == Some("template") && self.is_html_ns(cur);
             self.pop();
             if is_template {
+                popped_template = Some(cur);
                 break;
             }
+        }
+        if let Some(template) = popped_template
+            && let Some(contents) = self.template_contents.get(&template).copied()
+            && self
+                .dom
+                .lock()
+                .unwrap()
+                .attach_declarative_shadow(template, contents)
+        {
+            self.template_contents.remove(&template);
         }
         self.reset_insertion_mode();
     }

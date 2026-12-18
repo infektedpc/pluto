@@ -128,6 +128,14 @@ pub struct DiscoveredResource {
     /// the elements the HTML spec gives integrity metadata to);
     /// every other discovery has `None`.
     pub integrity: Option<String>,
+    /// The element's `nonce` attribute (CSP strict-dynamic
+    /// record), verbatim — the fetch gate matches it against
+    /// `'nonce-…'` sources so a parser-inserted external
+    /// `<script nonce src>` passes under `'strict-dynamic'`.
+    /// Only `script` / `link` discoveries carry it (the
+    /// elements CSP gives a nonce to); every other discovery
+    /// has `None`.
+    pub nonce: Option<String>,
     /// Stage 12 Rec 1: the discovery is a `type="module"` script.
     /// Carried through from [`RawDiscovery::is_module`]; `false`
     /// for every other destination.
@@ -221,6 +229,10 @@ pub struct RawDiscovery {
     /// 14, SRI) — `Some` only for `img` / `script` / `link`
     /// elements, `None` otherwise.
     pub integrity: Option<String>,
+    /// The element's `nonce` attribute, verbatim (CSP
+    /// strict-dynamic record) — `Some` only for `script` /
+    /// `link` elements, `None` otherwise.
+    pub nonce: Option<String>,
     /// Stage 12 Rec 1: the discovery is a `type="module"` script.
     /// The loader pre-fetches a module's import graph; classic
     /// scripts never get the treatment. `false` for every other
@@ -754,6 +766,15 @@ pub fn classify_element(
     } else {
         None
     };
+    // CSP strict-dynamic record: the element's `nonce` rides
+    // script/link discoveries to the fetch gate, exactly like
+    // `integrity` — without it a nonce'd external script can
+    // never pass a `'strict-dynamic'` policy.
+    let nonce = if matches!(tag, "script" | "link") {
+        attr(attrs, "nonce").map(|s| s.to_string())
+    } else {
+        None
+    };
     match tag {
         "script" => {
             // Stage 15 (M7 Phase 1, Rec 11): only an HTML
@@ -788,6 +809,7 @@ pub fn classify_element(
                         ),
                         from: "script[src]",
                         integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module,
                     });
                 }
@@ -812,6 +834,7 @@ pub fn classify_element(
                         priority: fetch_priority(attrs, Priority::Low),
                         from: "svg:image[href]",
                         integrity: None,
+                        nonce: None,
                         is_module: false,
                     });
                 }
@@ -857,6 +880,7 @@ pub fn classify_element(
                         // never auto-upgrades.
                         from: "imageset",
                         integrity: integrity.clone(),
+                    nonce: nonce.clone(),
                     is_module: false,
                     });
                 } else if let Some(src) = attr(attrs, "src")
@@ -872,6 +896,7 @@ pub fn classify_element(
                             priority: fetch_priority(attrs, Priority::Low),
                             from: "img[src]",
                             integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: false,
                         });
                     }
@@ -886,6 +911,7 @@ pub fn classify_element(
                         priority: fetch_priority(attrs, Priority::Low),
                         from: "img[src]",
                         integrity: integrity.clone(),
+                    nonce: nonce.clone(),
                     is_module: false,
                     });
                 }
@@ -903,6 +929,7 @@ pub fn classify_element(
                             priority: Priority::Low,
                             from: "source[src]",
                             integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: false,
                         });
                     }
@@ -925,6 +952,7 @@ pub fn classify_element(
                             // image fetch.
                             from: "source[src]",
                             integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: false,
                         });
                     }
@@ -936,6 +964,7 @@ pub fn classify_element(
                             priority: fetch_priority(attrs, Priority::Low),
                             from: "imageset",
                             integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: false,
                         });
                     }
@@ -955,6 +984,7 @@ pub fn classify_element(
                             priority: fetch_priority(attrs, Priority::High),
                             from: "link[rel=stylesheet]",
                             integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: false,
                         });
                     } else if rels.contains(&"preload") {
@@ -972,6 +1002,7 @@ pub fn classify_element(
                             priority: fetch_priority(attrs, Priority::High),
                             from: "link[rel=preload]",
                             integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: false,
                         });
                         if let Some(srcset) = attr(attrs, "imagesrcset") {
@@ -994,6 +1025,7 @@ pub fn classify_element(
                                     // `imageset` initiator (L2 §3.1).
                                     from: "imageset",
                                     integrity: integrity.clone(),
+                                nonce: nonce.clone(),
                                 is_module: false,
                                 });
                             }
@@ -1005,6 +1037,7 @@ pub fn classify_element(
                             priority: fetch_priority(attrs, Priority::Medium),
                             from: "link[rel=modulepreload]",
                             integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: false,
                         });
                     } else if rels.contains(&"icon")
@@ -1017,6 +1050,7 @@ pub fn classify_element(
                             priority: Priority::VeryLow,
                             from: "link[rel=icon]",
                             integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: false,
                         });
                     }
@@ -1043,6 +1077,7 @@ pub fn classify_element(
                     priority: Priority::Low,
                     from: "video[src]",
                     integrity: integrity.clone(),
+                    nonce: nonce.clone(),
                     is_module: false,
                 });
             }
@@ -1054,6 +1089,7 @@ pub fn classify_element(
                         priority: Priority::Low,
                         from: "video[poster]",
                         integrity: integrity.clone(),
+                    nonce: nonce.clone(),
                     is_module: false,
                     });
                 }
@@ -1071,6 +1107,7 @@ pub fn classify_element(
                     priority: Priority::Low,
                     from: "audio[src]",
                     integrity: integrity.clone(),
+                    nonce: nonce.clone(),
                     is_module: false,
                 });
             }
@@ -1090,6 +1127,7 @@ pub fn classify_element(
                         priority: Priority::Low,
                         from: "embed[src]",
                         integrity: integrity.clone(),
+                    nonce: nonce.clone(),
                     is_module: false,
                     });
                 }
@@ -1103,6 +1141,7 @@ pub fn classify_element(
                         priority: Priority::Low,
                         from: "object[data]",
                         integrity: integrity.clone(),
+                    nonce: nonce.clone(),
                     is_module: false,
                     });
                 }
@@ -1117,6 +1156,7 @@ pub fn classify_element(
                             priority: Priority::Low,
                             from: "input[type=image][src]",
                             integrity: integrity.clone(),
+                        nonce: nonce.clone(),
                         is_module: false,
                         });
                     }
@@ -1298,6 +1338,7 @@ pub fn scan_with_viewport(
                                 priority: Priority::Low,
                                 from: if is_imageset { "imageset" } else { "img[src]" },
                                 integrity,
+                                nonce: None,
                                 is_module: false,
                             });
                         }
@@ -1324,6 +1365,16 @@ pub fn scan_with_viewport(
                             priority: raw.priority,
                             from: raw.from,
                             integrity: raw.integrity.clone(),
+                            // A nonce only grants script/style
+                            // fetches; an icon/preload-image
+                            // discovery must not carry one into
+                            // img-src.
+                            nonce: match raw.destination {
+                                Destination::Script | Destination::Stylesheet => {
+                                    raw.nonce.clone()
+                                }
+                                _ => None,
+                            },
                             is_module: raw.is_module,
                         });
                     }
@@ -1712,6 +1763,29 @@ mod tests {
         );
         assert!(!found.is_empty());
         assert!(found.iter().all(|d| d.integrity.is_none()), "{found:?}");
+    }
+
+    #[test]
+    fn nonce_attribute_lands_on_script_and_stylesheet_discoveries() {
+        // CSP strict-dynamic record: the `nonce` attribute on a
+        // script / stylesheet link rides its discovery verbatim
+        // (the fetch gate matches it under 'strict-dynamic');
+        // other elements/destinations never carry one.
+        let found = scan(
+            br#"<script src="s.js" nonce="abc123"></script><link rel=stylesheet href="a.css" nonce="def456"><img src="i.png" nonce="ghi789"><link rel=icon href="f.ico" nonce="jkl012">"#,
+            DOC,
+        );
+        assert_eq!(found.len(), 4);
+        assert_eq!(found[0].nonce.as_deref(), Some("abc123"));
+        assert_eq!(found[0].from, "script[src]");
+        assert_eq!(found[1].nonce.as_deref(), Some("def456"));
+        assert_eq!(found[1].from, "link[rel=stylesheet]");
+        assert_eq!(found[2].nonce, None, "img nonce must not ride");
+        assert_eq!(found[3].nonce, None, "icon nonce must not ride");
+        // Absent attribute: None, not an empty string.
+        let found = scan(br#"<script src="s.js"></script>"#, DOC);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].nonce, None);
     }
 
     #[test]
