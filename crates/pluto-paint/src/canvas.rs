@@ -1328,6 +1328,160 @@ pub fn measure_text(text: &str, font_size: f32) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+
+/// One shaped glyph for SVG `<text>` (record 182): cache key +
+/// x offset from the run start + advance, all in user units at
+/// the shaped size. The baseline is the run's y (paint adds it).
+pub struct SvgGlyphShape {
+    pub key: cosmic_text::CacheKey,
+    pub x: f32,
+    pub advance: f32,
+}
+
+/// Shape one SVG text run (record 182) through the shared
+/// canvas font system: family (first name, generic keywords
+/// mapped), size, weight (bold flag — the computed style's
+/// model), style, letter-spacing (px; cosmic-text wants em).
+/// Returns glyphs + total advance width. No wrapping (SVG text
+/// never wraps). An empty run shapes to nothing.
+pub fn shape_svg_text(
+    text: &str,
+    family: &str,
+    font_size: f32,
+    bold: bool,
+    italic: bool,
+    letter_spacing: f32,
+) -> (Vec<SvgGlyphShape>, f32) {
+    if text.is_empty() || font_size <= 0.0 {
+        return (Vec::new(), 0.0);
+    }
+    let mut guard = font_system().lock().unwrap_or_else(|e| e.into_inner());
+    let (fs, _) = &mut *guard;
+    let fam = match family.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase().as_str() {
+        "serif" => cosmic_text::Family::Serif,
+        "monospace" => cosmic_text::Family::Monospace,
+        "cursive" => cosmic_text::Family::Cursive,
+        "fantasy" => cosmic_text::Family::Fantasy,
+        "sans-serif" | "sans" | "" => cosmic_text::Family::SansSerif,
+        _ => cosmic_text::Family::Name(family.trim().trim_matches(|c| c == '"' || c == '\'')),
+    };
+    let mut attrs = cosmic_text::Attrs::new()
+        .family(fam)
+        .weight(if bold { cosmic_text::Weight::BOLD } else { cosmic_text::Weight::NORMAL })
+        .style(if italic { cosmic_text::Style::Italic } else { cosmic_text::Style::Normal });
+    if letter_spacing != 0.0 {
+        attrs = attrs.letter_spacing(letter_spacing / font_size);
+    }
+    let mut buffer = cosmic_text::Buffer::new(fs, cosmic_text::Metrics::new(font_size, font_size * 1.2));
+    buffer.set_text(text, &attrs, cosmic_text::Shaping::Advanced, None);
+    buffer.set_size(None, None);
+    buffer.set_wrap(cosmic_text::Wrap::None);
+    buffer.shape_until_scroll(fs, false);
+    let mut glyphs = Vec::new();
+    let mut width = 0.0f32;
+    for run in buffer.layout_runs() {
+        width = width.max(run.line_w);
+        for g in run.glyphs {
+            // physical() at origin (0,0): the cache key carries
+            // the subpixel bin of x; paint re-bins by position
+            // through GlyphKey like layout glyphs do.
+            let physical = g.physical((0.0, 0.0), 1.0);
+            glyphs.push(SvgGlyphShape { key: physical.cache_key, x: g.x, advance: g.w });
+        }
+    }
+    (glyphs, width)
+}
+
+/// Rasterise one shaped SVG glyph (record 182) into `rgba` at
+/// device-space baseline origin `(ox, oy)`, rotated `rotate_deg`
+/// about that origin (per-glyph `rotate`, and rotated group
+/// transforms on the raster route). Solid colour; `clip` masks.
+/// Inverse-rotates each destination pixel in the glyph's
+/// rotated bounds back into the glyph bitmap — exact enough at
+/// raster resolution, no resampling filter (nearest).
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_svg_glyph(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    key: cosmic_text::CacheKey,
+    ox: f32,
+    oy: f32,
+    rotate_deg: f32,
+    color: [f32; 4],
+    clip: Option<&[u8]>,
+) {
+    let alpha = color[3].clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+    let mut guard = font_system().lock().unwrap_or_else(|e| e.into_inner());
+    let (fs, swash) = &mut *guard;
+    let Some(image) = swash.get_image(fs, key) else { return };
+    if image.content != cosmic_text::SwashContent::Mask {
+        return;
+    }
+    let placement = image.placement;
+    if placement.width == 0 || placement.height == 0 {
+        return;
+    }
+    // Unrotated bitmap top-left relative to the baseline origin.
+    let gx = placement.left as f32;
+    let gy = -(placement.top as f32);
+    let pw = placement.width as usize;
+    let ph = placement.height as usize;
+    let (sin, cos) = rotate_deg.to_radians().sin_cos();
+    // Rotated bounds of the bitmap rect.
+    let corners = [(gx, gy), (gx + pw as f32, gy), (gx, gy + ph as f32), (gx + pw as f32, gy + ph as f32)];
+    let mut min_x = f32::INFINITY; let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY; let mut max_y = f32::NEG_INFINITY;
+    for (cx, cy) in corners {
+        let rx = ox + cx * cos - cy * sin;
+        let ry = oy + cx * sin + cy * cos;
+        min_x = min_x.min(rx); min_y = min_y.min(ry);
+        max_x = max_x.max(rx); max_y = max_y.max(ry);
+    }
+    let x0 = (min_x.floor() as i32).max(0);
+    let y0 = (min_y.floor() as i32).max(0);
+    let x1 = (max_x.ceil() as i32).min(width as i32);
+    let y1 = (max_y.ceil() as i32).min(height as i32);
+    let w = width as usize;
+    for ty in y0..y1 {
+        for tx in x0..x1 {
+            // Destination pixel centre -> glyph bitmap space.
+            let dx = tx as f32 + 0.5 - ox;
+            let dy = ty as f32 + 0.5 - oy;
+            let lx = dx * cos + dy * sin - gx;
+            let ly = -dx * sin + dy * cos - gy;
+            if lx < 0.0 || ly < 0.0 || lx >= pw as f32 || ly >= ph as f32 {
+                continue;
+            }
+            let coverage = image.data[(ly as usize) * pw + (lx as usize)] as f32 / 255.0;
+            if coverage <= 0.0 {
+                continue;
+            }
+            let idx = (ty as usize) * w + (tx as usize);
+            if let Some(cm) = clip && cm[idx] == 0 {
+                continue;
+            }
+            let sa = alpha * coverage;
+            let didx = idx * 4;
+            let da = rgba[didx + 3] as f32 / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            if out_a <= 0.0 {
+                continue;
+            }
+            for j in 0..3 {
+                let sc = color[j].clamp(0.0, 1.0);
+                let dc = rgba[didx + j] as f32 / 255.0;
+                let out = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+                rgba[didx + j] = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            rgba[didx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+}
+
 /// Rasterise `text` into `rgba` (`width` × `height`, top-left
 /// origin) at device-space origin `(ox, oy)` (the baseline), in
 /// `paint`'s colour (gradients evaluate at the glyph origin —

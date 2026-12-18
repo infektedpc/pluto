@@ -38,9 +38,10 @@ use crate::path::{
 };
 use crate::raster::rasterize_gradient_rect;
 use crate::svg::{
-    MAX_RASTER_PIXELS, SvgContent, SvgRasterCache, bg_gradient_blob_id, collect_svg_content,
-    gradient_fingerprint, parse_view_box, rasterize_svg_content, svg_blob_id, svg_fingerprint,
-    svg_needs_raster, tessellate_svg_shape, view_box_transform,
+    MAX_RASTER_PIXELS, SvgClip, SvgContent, SvgPaint, SvgRasterCache, bg_gradient_blob_id,
+    collect_svg_content, gradient_fingerprint, parse_view_box, rasterize_svg_content,
+    resolve_document_clip, svg_blob_id, svg_fingerprint, svg_needs_raster, tessellate_svg_shape,
+    view_box_transform,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1440,8 +1441,65 @@ impl DisplayList {
                     }
                 }
                 other => {
-                    paint_shapes.push(other.clone());
-                    empty_clip.push(false);
+                    // Record 182: `clip-path: url(#id)` on an
+                    // HTML box resolves against the document's
+                    // <clipPath> defs. The first clip level
+                    // rides as the box's shape (further nested
+                    // levels are dropped here — the SVG walk
+                    // keeps them all); a complex union clips by
+                    // its bounds polygon approximation: the
+                    // bounds rect as a polygon.
+                    let url_clip = match (&bx.style.clip_path, svg.as_ref()) {
+                        (Some(pluto_css::ClipPath::Url(name)), Some((dom, _))) => {
+                            let levels = resolve_document_clip(
+                                dom,
+                                name,
+                                &layout.node_styles,
+                                layout.viewport,
+                                Affine::translate(bx.x, bx.y),
+                                [0.0, 0.0, bx.width, bx.height],
+                            );
+                            levels.into_iter().next()
+                        }
+                        _ => None,
+                    };
+                    match url_clip {
+                        Some(level) => match level.pushclip_polygon() {
+                            Some(Some((points, even_odd))) => {
+                                paint_shapes.push(Some(ResolvedClipShape::Polygon {
+                                    points,
+                                    even_odd,
+                                }));
+                                empty_clip.push(false);
+                            }
+                            Some(None) => {
+                                paint_shapes.push(None);
+                                empty_clip.push(true);
+                            }
+                            None => match level.bounds() {
+                                Some(b) => {
+                                    paint_shapes.push(Some(ResolvedClipShape::Polygon {
+                                        points: vec![
+                                            [b[0], b[1]],
+                                            [b[0] + b[2], b[1]],
+                                            [b[0] + b[2], b[1] + b[3]],
+                                            [b[0], b[1] + b[3]],
+                                        ],
+                                        even_odd: false,
+                                    }));
+                                    empty_clip.push(false);
+                                }
+                                None => {
+                                    paint_shapes.push(None);
+                                    empty_clip.push(true);
+                                }
+                            },
+                        },
+                        None => {
+                            paint_shapes.push(other.clone());
+                            empty_clip.push(false);
+                        }
+                    }
                 }
             }
         }
@@ -1666,10 +1724,13 @@ impl DisplayList {
             // `visibility: visible` still paint inside them. A
             // text leaf's style is its parent element's clone, so
             // the leaf inherits the parent's visibility.
+            // Record 181: backface-hidden facing away paints
+            // nothing for this box (descendant elements decide
+            // by their own facing — flattened projection).
             let hidden = matches!(
                 bx.style.visibility,
                 Visibility::Hidden | Visibility::Collapse
-            );
+            ) || bx.backface_hidden;
             // A box with no `dom` is a text leaf: its style is its
             // parent element's clone, so its background and
             // box-shadows are the parent's — the parent's own box
@@ -2004,6 +2065,7 @@ impl DisplayList {
                         svg_id,
                         bx,
                         svg_images,
+                        page_t,
                     );
                 }
             // Stage 15 (M7 Phase 3, Rec 8): a `<canvas>` with a
@@ -2279,6 +2341,7 @@ impl DisplayList {
         svg_id: pluto_html::NodeId,
         bx: &LayoutBox,
         svg_images: &HashMap<pluto_html::NodeId, ResourceId>,
+        page_t: Affine,
     ) {
         if bx.width <= 0.0 || bx.height <= 0.0 {
             return;
@@ -2289,7 +2352,7 @@ impl DisplayList {
             &layout.node_styles,
             (bx.width, bx.height),
         );
-        if content.shapes.is_empty() && content.images.is_empty() {
+        if content.shapes.is_empty() && content.texts.is_empty() && content.images.is_empty() {
             return;
         }
         let view = view_box_transform(
@@ -2298,17 +2361,19 @@ impl DisplayList {
             dom.attr(svg_id, "viewBox").and_then(parse_view_box),
             dom.attr(svg_id, "preserveAspectRatio"),
         );
-        if !content.shapes.is_empty() {
+        if !content.shapes.is_empty() || !content.texts.is_empty() {
             // A raster refusal (oversize bitmap, tessellation
             // failure) falls through to the vector route, which
-            // paints the shapes it can express and skips the rest.
+            // paints the items it can express and skips the rest
+            // (complex clips then clip by their bounds only —
+            // the PushClip polygon fallback in emit_svg_vector).
             let rastered = if svg_needs_raster(&content) {
                 Self::emit_svg_raster(list, new_blobs, dom, cache, svg_id, &content, view, bx)
             } else {
                 false
             };
             if !rastered {
-                Self::emit_svg_vector(list, &content, view, bx);
+                Self::emit_svg_vector(list, &content, view, bx, page_t);
             }
         }
         // Stage 15 (M7 Phase 3, Rec 10): `<svg><image>` elements
@@ -2322,6 +2387,7 @@ impl DisplayList {
             };
             let (x0, y0) = view.apply(img.x, img.y);
             let (x1, y1) = view.apply(img.x + img.width, img.y + img.height);
+            let pushed = push_svg_clips(list, &img.clips, view, bx, page_t);
             list.0.push(DisplayItem::Image {
                 resource: *resource,
                 x: bx.x + x0,
@@ -2329,6 +2395,9 @@ impl DisplayList {
                 width: (x1 - x0).abs(),
                 height: (y1 - y0).abs(),
             });
+            for _ in 0..pushed {
+                list.0.push(DisplayItem::PopClip);
+            }
         }
     }
 
@@ -2388,47 +2457,100 @@ impl DisplayList {
         true
     }
 
-    /// Vector route for one svg box: one `VectorPath` item per
-    /// shape (fill + stroke tessellated together), its vertices
-    /// mapped by the viewBox transform, clipped to the box
-    /// (Sutherland–Hodgman, colours interpolated — the
-    /// spec-correct viewport clip, including `slice` overflow),
-    /// then translated to the box's page position. A shape whose
-    /// tessellation fails is skipped, never the whole svg.
+    /// Vector route for one svg box (record 182: shapes and
+    /// text merged in document order): one `VectorPath` per
+    /// shape, one `Glyphs` per text run, each wrapped in its
+    /// clip levels as `PushClip` polygons. Vertices/glyphs map
+    /// by the viewBox transform, shapes clip to the box
+    /// (Sutherland–Hodgman — the viewport clip, including
+    /// `slice` overflow), then translate to the box position.
+    /// A shape whose tessellation fails is skipped, never the
+    /// whole svg. Complex clips reach here only on a raster
+    /// refusal; they clip by bounds (documented fallback).
     fn emit_svg_vector(
         list: &mut DisplayList,
         content: &SvgContent,
         view: Affine,
         bx: &LayoutBox,
+        page_t: Affine,
     ) {
         let clip = [0.0, 0.0, bx.width, bx.height];
+        let view_scale = (view.a * view.a + view.b * view.b).sqrt().max(0.01);
+        let mut items: Vec<(usize, Option<&crate::svg::SvgShape>, Option<&crate::svg::SvgTextRun>)> =
+            Vec::new();
         for shape in &content.shapes {
-            let Ok(mut verts) = tessellate_svg_shape(shape, content.viewport) else {
-                continue;
-            };
-            if verts.is_empty() {
-                continue;
+            items.push((shape.order, Some(shape), None));
+        }
+        for run in &content.texts {
+            items.push((run.order, None, Some(run)));
+        }
+        items.sort_by_key(|(order, _, _)| *order);
+        for (_, shape, run) in items {
+            if let Some(shape) = shape {
+                let Ok(mut verts) = tessellate_svg_shape(shape, content.viewport) else {
+                    continue;
+                };
+                if verts.is_empty() {
+                    continue;
+                }
+                for v in &mut verts {
+                    let (x, y) = view.apply(v.position[0], v.position[1]);
+                    v.position = [x, y];
+                }
+                let verts = clip_colored_triangles(&verts, clip);
+                if verts.is_empty() {
+                    continue;
+                }
+                let verts = verts
+                    .into_iter()
+                    .map(|mut v| {
+                        v.position[0] += bx.x;
+                        v.position[1] += bx.y;
+                        v
+                    })
+                    .collect();
+                let pushed = push_svg_clips(list, &shape.clips, view, bx, page_t);
+                list.0.push(DisplayItem::VectorPath {
+                    vertices: verts,
+                    bounds: [bx.x, bx.y, bx.width, bx.height],
+                });
+                for _ in 0..pushed {
+                    list.0.push(DisplayItem::PopClip);
+                }
             }
-            for v in &mut verts {
-                let (x, y) = view.apply(v.position[0], v.position[1]);
-                v.position = [x, y];
+            if let Some(run) = run {
+                let color = match &run.fill {
+                    SvgPaint::Solid(c) => *c,
+                    // Gradient text forces raster; on refusal,
+                    // paint nothing rather than a wrong colour.
+                    _ => continue,
+                };
+                let glyphs: Vec<PaintGlyph> = run
+                    .glyphs
+                    .iter()
+                    .map(|g| {
+                        let (ux, uy) = run
+                            .transform
+                            .apply(run.anchored_x() + g.x, run.y + g.y);
+                        let (vx, vy) = view.apply(ux, uy);
+                        let mut key = GlyphKey::from(g.key);
+                        key.font_size_bits = (run.font_size * view_scale).to_bits();
+                        PaintGlyph {
+                            key,
+                            x: bx.x + vx,
+                            y: bx.y + vy,
+                        }
+                    })
+                    .collect();
+                if glyphs.is_empty() {
+                    continue;
+                }
+                let pushed = push_svg_clips(list, &run.clips, view, bx, page_t);
+                list.0.push(DisplayItem::Glyphs { color, glyphs });
+                for _ in 0..pushed {
+                    list.0.push(DisplayItem::PopClip);
+                }
             }
-            let verts = clip_colored_triangles(&verts, clip);
-            if verts.is_empty() {
-                continue;
-            }
-            let verts = verts
-                .into_iter()
-                .map(|mut v| {
-                    v.position[0] += bx.x;
-                    v.position[1] += bx.y;
-                    v
-                })
-                .collect();
-            list.0.push(DisplayItem::VectorPath {
-                vertices: verts,
-                bounds: [bx.x, bx.y, bx.width, bx.height],
-            });
         }
     }
 
@@ -2644,6 +2766,74 @@ pub(crate) fn transform_clip_shape(
         }
         ResolvedClipShape::Path { .. } => None,
     }
+}
+
+
+/// Push one `PushClip` per SVG clip level (record 182),
+/// returning how many were pushed (the caller pops that
+/// many). Polygon points map user units -> viewBox -> box ->
+/// page transform, the same space the renderer's clip test
+/// runs in. A level that cannot ride a polygon (complex clip
+/// on a raster refusal) clips by its bounds rect; an empty
+/// level clips to nothing.
+fn push_svg_clips(
+    list: &mut DisplayList,
+    clips: &[SvgClip],
+    view: Affine,
+    bx: &LayoutBox,
+    page_t: Affine,
+) -> usize {
+    let mut pushed = 0;
+    for level in clips {
+        let map = |x: f32, y: f32| {
+            let (vx, vy) = view.apply(x, y);
+            page_t.apply(bx.x + vx, bx.y + vy)
+        };
+        match level.pushclip_polygon() {
+            Some(None) => {
+                list.0.push(DisplayItem::PushClip {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                    radii: None,
+                    shape: None,
+                });
+                pushed += 1;
+            }
+            Some(Some((points, even_odd))) => {
+                let points: Vec<[f32; 2]> =
+                    points.iter().map(|&[x, y]| { let (px, py) = map(x, y); [px, py] }).collect();
+                let shape = ResolvedClipShape::Polygon { points, even_odd };
+                let rect = shape.bounds().unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                list.0.push(DisplayItem::PushClip {
+                    x: rect[0],
+                    y: rect[1],
+                    width: rect[2],
+                    height: rect[3],
+                    radii: None,
+                    shape: Some(shape),
+                });
+                pushed += 1;
+            }
+            None => {
+                if let Some(b) = level.bounds() {
+                    let (x0, y0) = map(b[0], b[1]);
+                    let (x1, y1) = map(b[0] + b[2], b[1] + b[3]);
+                    list.0.push(DisplayItem::PushClip {
+                        x: x0.min(x1),
+                        y: y0.min(y1),
+                        width: (x1 - x0).abs(),
+                        height: (y1 - y0).abs(),
+                        radii: None,
+                        shape: None,
+                    });
+                    pushed += 1;
+                }
+            }
+        }
+    }
+    pushed
 }
 
 /// Scale corner radii by a transform's per-axis stretch (M6
@@ -4028,6 +4218,75 @@ mod tests {
     }
 
     #[test]
+    fn record181_3d_transforms_reach_display_list() {
+        // translate3d / scale3d / rotateX project into the
+        // PushTransform affine; perspective magnifies; a
+        // backface-hidden rotateY(180deg) box paints nothing.
+        let push_matrix = |html: &str, css: &str| {
+            let (_dom, _tree, list) = build_list(html, css);
+            list.0.iter().find_map(|i| match i {
+                DisplayItem::PushTransform { matrix, .. } => Some(*matrix),
+                _ => None,
+            })
+        };
+        let m = push_matrix(
+            r#"<div class="t"></div>"#,
+            ".t { position: absolute; left: 0px; top: 0px; width: 100px; height: 100px; \
+                  transform: translate3d(10px, 20px, 30px); background-color: #ff0000; }",
+        )
+        .expect("translate3d PushTransform");
+        assert_eq!((m.a, m.d, m.e, m.f), (1.0, 1.0, 10.0, 20.0));
+        let m = push_matrix(
+            r#"<div class="t"></div>"#,
+            ".t { position: absolute; left: 0px; top: 0px; width: 100px; height: 100px; \
+                  transform: scale3d(2, 0.5, 9); background-color: #ff0000; }",
+        )
+        .expect("scale3d PushTransform");
+        assert_eq!((m.a, m.d), (2.0, 0.5));
+        // rotateX(60deg) without perspective: y compressed by
+        // cos60 = 0.5 (orthographic).
+        let m = push_matrix(
+            r#"<div class="t"></div>"#,
+            ".t { position: absolute; left: 0px; top: 0px; width: 100px; height: 100px; \
+                  transform: rotateX(60deg); background-color: #ff0000; }",
+        )
+        .expect("rotateX PushTransform");
+        assert!((m.d - 0.5).abs() < 1e-5, "{m:?}");
+        // With perspective + translateZ: uniform 1.25 magnification.
+        let m = push_matrix(
+            r#"<div class="t"></div>"#,
+            ".t { position: absolute; left: 0px; top: 0px; width: 100px; height: 100px; \
+                  transform: perspective(500px) translateZ(100px); \
+                  background-color: #ff0000; }",
+        )
+        .expect("perspective PushTransform");
+        assert!((m.a - 1.25).abs() < 1e-6 && (m.d - 1.25).abs() < 1e-6, "{m:?}");
+        // Backface-hidden facing away: no red fill at all.
+        let (_dom, _tree, list) = build_list(
+            r#"<div class="t">X</div>"#,
+            ".t { width: 100px; height: 100px; transform: rotateY(180deg); \
+                  backface-visibility: hidden; background-color: #ff0000; }",
+        );
+        assert!(
+            !list.0.iter().any(|i| matches!(
+                i,
+                DisplayItem::FillRect { color, .. } if *color == [1.0, 0.0, 0.0, 1.0]
+            )),
+            "backface-hidden box must not paint"
+        );
+        // Same box, backface visible: paints (mirrored).
+        let (_dom, _tree, list) = build_list(
+            r#"<div class="t">X</div>"#,
+            ".t { width: 100px; height: 100px; transform: rotateY(180deg); \
+                  background-color: #ff0000; }",
+        );
+        assert!(list.0.iter().any(|i| matches!(
+            i,
+            DisplayItem::FillRect { color, .. } if *color == [1.0, 0.0, 0.0, 1.0]
+        )));
+    }
+
+    #[test]
     fn build_emits_push_transform_with_page_matrix() {
         // M6 Phase 2 (Rec 7/8): a rotated box's items sit
         // between a `PushTransform` carrying the box's page
@@ -4337,6 +4596,55 @@ mod tests {
         }
         list.validate(&ResourceTable::new())
             .expect("list validates with no resources");
+    }
+
+    #[test]
+    fn record182_svg_text_and_clip_reach_display_list() {
+        // SVG <text> emits Glyphs; a simple clipPath emits a
+        // PushClip polygon around the clipped shape (record 182).
+        let dom = parse_html(
+            "<html><body><svg width=\"200\" height=\"100\">\
+             <defs><clipPath id=\"c\"><rect x=\"0\" y=\"0\" width=\"50\" height=\"100\"/></clipPath></defs>\
+             <rect x=\"0\" y=\"0\" width=\"200\" height=\"100\" fill=\"red\" clip-path=\"url(#c)\"/>\
+             <text x=\"100\" y=\"50\" text-anchor=\"middle\" font-size=\"20\">Hi</text>\
+             </svg></body></html>",
+        );
+        let sheet = Stylesheet::parse("");
+        let tree = LayoutTree::build_with_state(
+            &dom, &sheet, 1024.0, 768.0, &ElementState::default(), Theme::Light,
+        )
+        .expect("layout builds");
+        let mut cache = SvgRasterCache::new();
+        let (list, blobs) = DisplayList::build_with_svg(&tree, &dom, &mut cache);
+        assert!(blobs.is_empty(), "vector route, no raster");
+        let glyph_items: Vec<_> = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::Glyphs { .. }))
+            .collect();
+        assert_eq!(glyph_items.len(), 1, "one text run = one Glyphs item");
+        if let DisplayItem::Glyphs { glyphs, .. } = glyph_items[0] {
+            assert_eq!(glyphs.len(), 2);
+            // Middle-anchored at x=100 (+ body margin): glyphs
+            // straddle the anchor.
+            assert!(glyphs[0].x < glyphs[1].x);
+        }
+        let clip_shapes: Vec<_> = list
+            .0
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::PushClip { shape: Some(s), .. } => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clip_shapes.len(), 1, "one clip polygon");
+        let bounds = clip_shapes[0].bounds().expect("polygon bounds");
+        assert_eq!(bounds[2], 50.0, "clip width is the clip rect");
+        // Push/Pop balanced.
+        let pushes = list.0.iter().filter(|i| matches!(i, DisplayItem::PushClip { .. })).count();
+        let pops = list.0.iter().filter(|i| matches!(i, DisplayItem::PopClip)).count();
+        assert_eq!(pushes, pops);
+        list.validate(&ResourceTable::new()).expect("list validates");
     }
 
     #[test]

@@ -234,8 +234,13 @@ HSTS still upgrades its own hosts, and the mode can be turned on in
 Pluto loads many real sites, but plenty of the platform is missing or
 partial. Absent rather than faked:
 
-- No SharedWorker, nested workers, WebRTC, or MediaSource
-  Extensions. WebGL is a first slice (record 170): WebGL 1.0
+- No SharedWorker, nested workers, or WebRTC. MediaSource
+  Extensions are a first slice: fragmented MP4 with H.264 video
+  and/or AAC-LC audio, plus fragmented WebM with Vorbis audio,
+  decode and play through appended SourceBuffers on both JS
+  engines. VP8/VP9/AV1/Opus and HE-AAC have no decoder in this
+  tree, so `MediaSource.isTypeSupported` returns false for them
+  rather than faking playback. WebGL is a first slice (record 170): WebGL 1.0
   core on wgpu with real shader compilation, but no WebGL2,
   instancing, transform feedback, multiple render targets,
   compressed or float textures; `preserveDrawingBuffer` always

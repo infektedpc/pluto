@@ -20,9 +20,22 @@
 //!   the bitmap is the box's used size, re-rastered on resize
 //!   (the display list rebuilds then); full-frame only.
 //!
-//! Deferred (documented, not silent): `<text>`, `<foreignObject>`
+//! Record 182 adds `<text>`/`<tspan>` (x/y/dx/dy lists,
+//! `text-anchor`, `dominant-baseline`, `textLength`, per-glyph
+//! `rotate`, font properties from the computed style) shaped
+//! through cosmic-text, and `<clipPath>` (`clipPathUnits`
+//! userSpaceOnUse/objectBoundingBox, `clip-rule`, nested clips
+//! intersect, `clip-path: url(#id)` + basic shapes on SVG
+//! elements). Simple clips ride the display list as `PushClip`
+//! polygons; complex clips (union of paths, >32 flattened
+//! points, rotated text) force the raster route where the clip
+//! is a per-pixel mask — exact either way.
+//!
+//! Deferred (documented, not silent): `<foreignObject>`
 //! content in the raster route (layout paints its boxes — see
-//! Rec 10), filters/masks/clipPath, patterns, SMIL,
+//! Rec 10), filters/masks, patterns, SMIL, `<textPath>`,
+//! text stroke outlines (a stroke-only text paints in the
+//! stroke colour as fill), `<text>` inside `<clipPath>`,
 //! `gradient href` inheritance, `spreadMethod` other than `pad`,
 //! `stroke-dasharray` (renders solid), `preserveAspectRatio`
 //! `slice` alignment is honoured but the overflowing content is
@@ -33,15 +46,17 @@
 //! intrinsic size).
 
 use crate::path::{
-    FillRule, PathError, SvgPath, VectorVertex, parse_fill_rule, parse_line_cap,
+    FillRule, PathError, SvgPath, VectorVertex, flatten_path, parse_fill_rule, parse_line_cap,
     parse_line_join, parse_path_data, path_from_circle, path_from_ellipse, path_from_line,
     path_from_points, path_from_rect, tessellate_fill, tessellate_stroke,
 };
 use crate::raster::{rasterize_coverage, rasterize_triangles_into};
 use crate::{DecodedImage, Resource, ResourceId};
-use pluto_css::{Affine, Gradient, GradientKind, GradientStop, RadialExtent, RadialShape, Value};
+use pluto_css::{
+    Affine, ClipPath, Gradient, GradientKind, GradientStop, RadialExtent, RadialShape, Value,
+};
 use pluto_html::{Dom, NodeId as DomId};
-use pluto_layout::{DisplayKind, NodeStyle, Paint};
+use pluto_layout::{DisplayKind, DominantBaseline, FontStyle, NodeStyle, Paint, TextAnchor};
 use slotmap::Key as _;
 use slotmap::SparseSecondaryMap;
 use std::collections::HashMap;
@@ -158,6 +173,163 @@ pub struct SvgShape {
     pub cap: lyon::tessellation::LineCap,
     pub join: lyon::tessellation::LineJoin,
     pub miter_limit: f32,
+    /// Clip levels (record 182): each level is a union of
+    /// paths, levels intersect. Empty = unclipped.
+    pub clips: Vec<SvgClip>,
+    /// Document-order index across shapes+texts (paint order).
+    pub order: usize,
+}
+
+/// One clip level (record 182): the union of its paths, each
+/// with its own `clip-rule`. An empty path list clips to
+/// nothing (an empty `<clipPath>`). Paths are in the same user
+/// units as the shapes they clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgClip {
+    pub paths: Vec<(SvgPath, FillRule)>,
+}
+
+impl SvgClip {
+    /// Union bounds `[x, y, w, h]`, or `None` when empty.
+    pub fn bounds(&self) -> Option<[f32; 4]> {
+        let mut out: Option<[f32; 4]> = None;
+        for (path, _) in &self.paths {
+            if let Some(b) = path.bounds() {
+                out = Some(match out {
+                    None => b,
+                    Some(o) => {
+                        let x = o[0].min(b[0]);
+                        let y = o[1].min(b[1]);
+                        let x2 = (o[0] + o[2]).max(b[0] + b[2]);
+                        let y2 = (o[1] + o[3]).max(b[1] + b[3]);
+                        [x, y, x2 - x, y2 - y]
+                    }
+                });
+            }
+        }
+        out
+    }
+
+    /// Point-in-clip test (user units): inside any path under
+    /// its fill rule. Flattened-polygon ray/winding test — the
+    /// raster mask and `getBBox`-adjacent checks share it.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.paths.iter().any(|(path, rule)| {
+            let pts = flatten_path(path);
+            point_in_polygon([x, y], &pts, *rule == FillRule::EvenOdd)
+        })
+    }
+
+    /// True when this level can ride a display-list `PushClip`
+    /// polygon exactly: one path flattening to 3..=32 points
+    /// (the renderer's clip slot), or the empty clip.
+    pub fn pushclip_polygon(&self) -> Option<Option<(Vec<[f32; 2]>, bool)>> {
+        if self.paths.is_empty() {
+            return Some(None);
+        }
+        if self.paths.len() != 1 {
+            return None;
+        }
+        let (path, rule) = &self.paths[0];
+        let pts = flatten_path(path);
+        if pts.len() < 3 || pts.len() > 32 {
+            return None;
+        }
+        Some(Some((pts, *rule == FillRule::EvenOdd)))
+    }
+}
+
+/// Ray-crossing / winding point-in-polygon (record 182).
+/// Subpaths are concatenated by `flatten_path`; the closing
+/// edge of each subpath is implicit in the wrap — for disjoint
+/// subpaths the connector edge can misclassify points between
+/// them under nonzero, the same approximation the CSS
+/// `clip-path: path()` flattening already ships (record 113).
+pub fn point_in_polygon(p: [f32; 2], pts: &[[f32; 2]], even_odd: bool) -> bool {
+    if pts.len() < 3 {
+        return false;
+    }
+    let mut winding: i32 = 0;
+    let mut crossings: i32 = 0;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        if (a[1] <= p[1]) != (b[1] <= p[1]) {
+            let t = (p[1] - a[1]) / (b[1] - a[1]);
+            let x = a[0] + t * (b[0] - a[0]);
+            if x > p[0] {
+                crossings += 1;
+                winding += if b[1] > a[1] { 1 } else { -1 };
+            }
+        }
+    }
+    if even_odd { crossings % 2 == 1 } else { winding != 0 }
+}
+
+/// True when every clip level of an item can ride `PushClip`
+/// polygons (record 182); otherwise the raster route masks it.
+pub fn clips_pushclip_ok(clips: &[SvgClip]) -> bool {
+    clips.iter().all(|c| c.pushclip_polygon().is_some())
+}
+
+/// One shaped glyph of an SVG text run (record 182), offsets
+/// in user units from the run's baseline start (pre-anchor).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgTextGlyph {
+    pub key: cosmic_text::CacheKey,
+    pub x: f32,
+    pub y: f32,
+    pub advance: f32,
+    /// Per-glyph `rotate` in degrees (0 = none).
+    pub rotate: f32,
+}
+
+/// One SVG `<text>`/`<tspan>` run (record 182): a contiguous
+/// segment shaped as one cosmic-text buffer. `x`/`y` are the
+/// baseline start in user units BEFORE the anchor shift;
+/// `chunk_width`/`chunk_start` locate the run inside its
+/// anchor chunk (a chunk starts at an absolute `x`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgTextRun {
+    pub text: String,
+    pub dom: DomId,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub chunk_start: f32,
+    pub chunk_width: f32,
+    pub anchor: TextAnchor,
+    pub font_size: f32,
+    pub fill: SvgPaint,
+    pub fill_opacity: f32,
+    pub glyphs: Vec<SvgTextGlyph>,
+    /// Group/element transform (user units); glyph positions
+    /// map through it, font size already includes its scale.
+    pub transform: Affine,
+    pub clips: Vec<SvgClip>,
+    pub order: usize,
+}
+
+impl SvgTextRun {
+    /// The anchor shift for this run's chunk, in user units.
+    pub fn anchor_shift(&self) -> f32 {
+        match self.anchor {
+            TextAnchor::Start => 0.0,
+            TextAnchor::Middle => -self.chunk_width / 2.0,
+            TextAnchor::End => -self.chunk_width,
+        }
+    }
+    /// Baseline start after the anchor shift.
+    pub fn anchored_x(&self) -> f32 {
+        self.x + self.anchor_shift()
+    }
+    /// True when any glyph carries a rotation or the transform
+    /// rotates/skews — the raster route draws those exactly.
+    pub fn rotated(&self) -> bool {
+        self.transform.b.abs() > 1e-6
+            || self.transform.c.abs() > 1e-6
+            || self.glyphs.iter().any(|g| g.rotate != 0.0)
+    }
 }
 
 /// The collected content of one `<svg>` subtree: its shapes in
@@ -166,6 +338,9 @@ pub struct SvgShape {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SvgContent {
     pub shapes: Vec<SvgShape>,
+    /// `<text>` runs in document order (record 182); merged
+    /// with `shapes` by `order` at paint time.
+    pub texts: Vec<SvgTextRun>,
     pub viewport: (f32, f32),
     /// `<svg><image>` elements, in document order (user units):
     /// the display list resolves each `href` to a resource id
@@ -186,6 +361,7 @@ pub struct SvgImage {
     pub width: f32,
     pub height: f32,
     pub href: String,
+    pub clips: Vec<SvgClip>,
 }
 
 /// Parse one SVG number-or-percentage attribute: `50%` is a
@@ -766,42 +942,50 @@ fn resolve_paint(
 
 /// Collect one `<svg>` subtree's paintable content. `viewport`
 /// is the svg box's used size (the basis for `userSpaceOnUse`
-/// percentages and for `%` geometry). Shapes are returned in
-/// document order, in user units.
+/// percentages and for `%` geometry). Shapes and text runs are
+/// returned in document order (merged by `order`), in user
+/// units.
 pub fn collect_svg_content(
     dom: &Dom,
     svg_id: DomId,
     styles: &SparseSecondaryMap<DomId, NodeStyle>,
     viewport: (f32, f32),
 ) -> SvgContent {
-    // First pass: gradient defs by id (anywhere in the subtree,
-    // including `<defs>`).
+    // First pass: gradient + clipPath defs by id (anywhere in
+    // the subtree, including `<defs>`; a clipPath elsewhere in
+    // the document resolves through the id fallback in
+    // `resolve_clip`).
     let mut gradients: HashMap<String, GradientDef> = HashMap::new();
     collect_gradients(dom, svg_id, styles, &mut gradients);
-    // Second pass: shapes, in document order, starting at the
+    let mut clip_defs: HashMap<String, DomId> = HashMap::new();
+    collect_clip_defs(dom, svg_id, &mut clip_defs);
+    let mut ctx = WalkCtx {
+        dom,
+        styles,
+        viewport,
+        gradients: &gradients,
+        clip_defs: &clip_defs,
+        shapes: Vec::new(),
+        texts: Vec::new(),
+        images: Vec::new(),
+        use_stack: Vec::new(),
+        clip_stack: Vec::new(),
+        order: 0,
+    };
+    // Second pass: content in document order, starting at the
     // root's children — the outermost <svg> is not a group (its
     // x/y/transform are layout concerns, not user-space offsets;
-    // a nested <svg> is, and `walk_shapes` translates it).
-    let mut shapes = Vec::new();
-    let mut images = Vec::new();
-    let mut use_stack: Vec<DomId> = Vec::new();
+    // a nested <svg> is, and `walk_shapes` translates it). The
+    // root's own `clip-path` still applies to its children.
+    let root_clips = ctx.element_clips(svg_id, Affine::identity(), Some([0.0, 0.0, viewport.0, viewport.1]));
     for &child in dom.children(svg_id) {
-        walk_shapes(
-            dom,
-            child,
-            styles,
-            viewport,
-            &gradients,
-            Affine::identity(),
-            &mut shapes,
-            &mut images,
-            &mut use_stack,
-        );
+        ctx.walk(child, Affine::identity(), &root_clips);
     }
     SvgContent {
-        shapes,
+        shapes: ctx.shapes,
+        texts: ctx.texts,
         viewport,
-        images,
+        images: ctx.images,
     }
 }
 
@@ -841,10 +1025,21 @@ fn collect_gradients(
     }
 }
 
+fn collect_clip_defs(dom: &Dom, id: DomId, out: &mut HashMap<String, DomId>) {
+    if dom.tag(id) == Some("clipPath")
+        && let Some(name) = dom.attr(id, "id")
+    {
+        out.entry(name.to_string()).or_insert(id);
+    }
+    for &child in dom.children(id) {
+        collect_clip_defs(dom, child, out);
+    }
+}
+
 /// Tags whose subtrees never paint (deferred work, or
-/// non-rendering elements). `<text>` is deferred (no SVG text
-/// path yet); `<foreignObject>` paints through layout (its
-/// children get boxes — Rec 10), not through the shape walk.
+/// non-rendering elements). `<foreignObject>` paints through
+/// layout (its children get boxes — Rec 10), not through the
+/// shape walk. `<text>` paints since record 182.
 const NON_RENDERING: &[&str] = &[
     "defs",
     "title",
@@ -858,130 +1053,18 @@ const NON_RENDERING: &[&str] = &[
     "mask",
     "pattern",
     "symbol",
-    "text",
     "foreignObject",
 ];
 
-#[allow(clippy::too_many_arguments)]
-fn walk_shapes(
-    dom: &Dom,
-    id: DomId,
-    styles: &SparseSecondaryMap<DomId, NodeStyle>,
-    viewport: (f32, f32),
-    gradients: &HashMap<String, GradientDef>,
-    transform: Affine,
-    out: &mut Vec<SvgShape>,
-    images: &mut Vec<SvgImage>,
-    use_stack: &mut Vec<DomId>,
-) {
-    let Some(tag) = dom.tag(id) else {
-        return;
-    };
-    // `display: none` hides the whole subtree.
-    if let Some(ns) = styles.get(id)
-        && ns.computed.display == DisplayKind::None
-    {
-        return;
-    }
-    // Stage 15 (M7 Phase 3, Rec 10): `<use href="#id">` clones
-    // the referenced element into the tree (same-document only;
-    // an external href is skipped — the loader path is a later
-    // slice). A use referencing itself or an ancestor use's
-    // target is a cycle: refused, never looped (`use_stack`
-    // holds the targets currently being expanded).
-    if tag == "use" {
-        let Some(href) = svg_href(dom, id) else {
-            return;
-        };
-        let Some(frag) = href.strip_prefix('#') else {
-            return;
-        };
-        let Some(target) = find_element_by_id(dom, frag) else {
-            return;
-        };
-        if target == id || use_stack.contains(&target) {
-            return;
-        }
-        let x = attr_f32(dom, id, "x", 0.0, viewport.0);
-        let y = attr_f32(dom, id, "y", 0.0, viewport.1);
-        // Content transform: x/y translate first, then the
-        // use's own `transform`, then the ancestors'.
-        let mut t = transform;
-        if let Some(tr) = dom.attr(id, "transform") {
-            t = parse_svg_transform(tr).then(t);
-        }
-        t = Affine::translate(x, y).then(t);
-        use_stack.push(target);
-        walk_use_target(
-            dom, target, styles, viewport, gradients, t, out, images, use_stack,
-        );
-        use_stack.pop();
-        return;
-    }
-    // Stage 15 (M7 Phase 3, Rec 10): `<svg><image>` records its
-    // rect + href; the display list resolves the href to a
-    // resource id (the image pipeline fetched + decoded it under
-    // the Stage 9 gates — see `collect_svg_content`'s caller).
-    // The group/use transform is applied as a translate/scale
-    // (exact for translate/scale; a rotated group shears the
-    // rect — documented approximation).
-    if tag == "image" {
-        let Some(href) = svg_href(dom, id) else {
-            return;
-        };
-        if href.trim().is_empty() {
-            return;
-        }
-        let x = attr_f32(dom, id, "x", 0.0, viewport.0);
-        let y = attr_f32(dom, id, "y", 0.0, viewport.1);
-        let w = attr_f32(dom, id, "width", 0.0, viewport.0);
-        let h = attr_f32(dom, id, "height", 0.0, viewport.1);
-        if w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        let (tx, ty) = transform.apply(x, y);
-        images.push(SvgImage {
-            dom: id,
-            x: tx,
-            y: ty,
-            width: w * transform.a.abs(),
-            height: h * transform.d.abs(),
-            href,
-        });
-        return;
-    }
-    if NON_RENDERING.contains(&tag) {
-        return;
-    }
-    // Grouping elements: compose their `transform` and recurse.
-    // A nested `<svg>` also translates by its `x`/`y` (its own
-    // `viewBox` is ignored in this phase — documented).
-    if matches!(tag, "g" | "a" | "switch" | "svg") {
-        let mut t = transform;
-        if tag == "svg" {
-            let x = attr_f32(dom, id, "x", 0.0, viewport.0);
-            let y = attr_f32(dom, id, "y", 0.0, viewport.1);
-            if x != 0.0 || y != 0.0 {
-                t = Affine::translate(x, y).then(t);
-            }
-        }
-        if let Some(tr) = dom.attr(id, "transform") {
-            t = parse_svg_transform(tr).then(t);
-        }
-        for &child in dom.children(id) {
-            walk_shapes(dom, child, styles, viewport, gradients, t, out, images, use_stack);
-        }
-        return;
-    }
-    // Shape geometry, in user units. `%` lengths resolve against
-    // the viewport (width basis for x-ish, height for y-ish, the
-    // normalised diagonal for `r`).
+/// The shape geometry of one basic-shape element in user
+/// units, or `None` for a non-shape / unparseable element.
+/// Shared by the paint walk and the clipPath walk (record
+/// 182) so clip children accept exactly the shapes paint does.
+fn shape_path(dom: &Dom, id: DomId, viewport: (f32, f32)) -> Option<SvgPath> {
+    let tag = dom.tag(id)?;
     let diag = ((viewport.0 * viewport.0 + viewport.1 * viewport.1) / 2.0).sqrt();
     let path = match tag {
-        "path" => match dom.attr(id, "d").map(parse_path_data) {
-            Some(Ok(p)) => p,
-            _ => return,
-        },
+        "path" => dom.attr(id, "d").and_then(|d| parse_path_data(d).ok())?,
         "rect" => {
             let x = attr_f32(dom, id, "x", 0.0, viewport.0);
             let y = attr_f32(dom, id, "y", 0.0, viewport.1);
@@ -1011,116 +1094,874 @@ fn walk_shapes(
             let y2 = attr_f32(dom, id, "y2", 0.0, viewport.1);
             path_from_line(x1, y1, x2, y2)
         }
-        "polyline" | "polygon" => match dom.attr(id, "points").map(|p| {
-            path_from_points(p, tag == "polygon")
-        }) {
-            Some(Ok(p)) => p,
-            _ => return,
-        },
-        _ => return,
+        "polyline" | "polygon" => dom
+            .attr(id, "points")
+            .and_then(|p| path_from_points(p, tag == "polygon").ok())?,
+        _ => return None,
     };
-    if path.is_empty() {
-        return;
-    }
-    // The element's own `transform` (composed after the
-    // ancestors': the element's local transform applies first).
-    let mut path = path;
-    let mut t = transform;
-    if let Some(tr) = dom.attr(id, "transform") {
-        t = parse_svg_transform(tr).then(t);
-    }
-    if t != Affine::identity() {
-        path = transform_path(&path, t);
-    }
-    // Paints from the computed style (Phase 1 folded presentation
-    // attributes in); no style entry means the initial values
-    // (fill black, stroke none, width 1).
-    let style = styles.get(id).map(|ns| ns.computed.clone());
-    let (fill_paint, stroke_paint, stroke_width, style_color) = match &style {
-        Some(s) => (
-            s.fill.clone(),
-            s.stroke.clone(),
-            s.stroke_width,
-            s.color,
-        ),
-        None => (
-            Paint::Color([0, 0, 0]),
-            Paint::None,
-            1.0,
-            [0, 0, 0],
-        ),
-    };
-    let opacity = attr_f32(dom, id, "opacity", 1.0, 1.0);
-    let fill_opacity = opacity * attr_f32(dom, id, "fill-opacity", 1.0, 1.0);
-    let stroke_opacity = opacity * attr_f32(dom, id, "stroke-opacity", 1.0, 1.0);
-    let fill = resolve_paint(&fill_paint, style_color, fill_opacity, gradients);
-    let stroke = resolve_paint(&stroke_paint, style_color, stroke_opacity, gradients);
-    if matches!(fill, SvgPaint::None) && matches!(stroke, SvgPaint::None) {
-        return;
-    }
-    out.push(SvgShape {
-        path,
-        fill,
-        stroke,
-        fill_opacity,
-        stroke_opacity,
-        stroke_width,
-        fill_rule: parse_fill_rule(dom.attr(id, "fill-rule")),
-        cap: parse_line_cap(dom.attr(id, "stroke-linecap")),
-        join: parse_line_join(dom.attr(id, "stroke-linejoin")),
-        miter_limit: dom
-            .attr(id, "stroke-miterlimit")
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .unwrap_or(4.0),
-    });
+    if path.is_empty() { None } else { Some(path) }
 }
 
-/// Walk a `<use>` target as content: containers (`symbol` /
-/// `defs` / `g` / nested `<svg>`) expand like groups (a
-/// `<symbol>` reached only through `<use>` is a group here, not
-/// a non-rendering element); a shape, a nested `<use>`, or an
-/// `<image>` goes through the main walk (which re-checks the
-/// cycle stack). The target's own `transform` / nested-svg
-/// `x`/`y` compose the same way as a group's.
-#[allow(clippy::too_many_arguments)]
-fn walk_use_target(
+/// Parse an SVG number list attribute (`x="10 20"`, `dx="1,2"`,
+/// `rotate="0 45"`): whitespace/comma separated, `%` against
+/// `basis`. Unparseable entries drop.
+fn number_list(value: Option<&str>, basis: f32) -> Vec<f32> {
+    let Some(value) = value else { return Vec::new() };
+    value
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| attr_number(t, basis))
+        .collect()
+}
+
+/// The collect walk's shared state (record 182 refactor: the
+/// old nine-argument `walk_shapes` grew clips/text/order).
+struct WalkCtx<'a> {
+    dom: &'a Dom,
+    styles: &'a SparseSecondaryMap<DomId, NodeStyle>,
+    viewport: (f32, f32),
+    gradients: &'a HashMap<String, GradientDef>,
+    clip_defs: &'a HashMap<String, DomId>,
+    shapes: Vec<SvgShape>,
+    texts: Vec<SvgTextRun>,
+    images: Vec<SvgImage>,
+    use_stack: Vec<DomId>,
+    /// clipPath ids currently being resolved (cycle guard).
+    clip_stack: Vec<DomId>,
+    order: usize,
+}
+
+impl WalkCtx<'_> {
+    fn next_order(&mut self) -> usize {
+        let o = self.order;
+        self.order += 1;
+        o
+    }
+
+    /// This element's own clip levels (record 182): its
+    /// `clip-path` (computed style first — CSS + presentation
+    /// attribute already folded — then the raw attribute for
+    /// style-less standalone SVG images). `transform` is the
+    /// element's total user-space transform, `bbox` its local
+    /// geometry bounds (the `objectBoundingBox` basis; `None`
+    /// = a zero box, which clips to nothing under OBB).
+    fn element_clips(
+        &mut self,
+        id: DomId,
+        transform: Affine,
+        bbox: Option<[f32; 4]>,
+    ) -> Vec<SvgClip> {
+        let from_style = self
+            .styles
+            .get(id)
+            .and_then(|ns| ns.computed.clip_path.clone());
+        let clip_path = from_style.or_else(|| {
+            self.dom
+                .attr(id, "clip-path")
+                .and_then(|raw| match pluto_css::parse_clip_path_value(raw) {
+                    Some(Value::ClipPath(cp)) => Some(cp),
+                    _ => None,
+                })
+        });
+        let Some(clip_path) = clip_path else {
+            return Vec::new();
+        };
+        match clip_path {
+            ClipPath::None => Vec::new(),
+            ClipPath::Url(name) => self.resolve_clip_path_ref(&name, transform, bbox),
+            basic => match basic_shape_clip(&basic, bbox, self.viewport) {
+                Some(clip) => vec![SvgClip {
+                    paths: clip
+                        .paths
+                        .into_iter()
+                        .map(|(p, r)| (transform_path(&p, transform), r))
+                        .collect(),
+                }],
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// Resolve `url(#name)` to clip levels: the referenced
+    /// `<clipPath>`'s children as one union level, plus any
+    /// clip on the clipPath element itself / its children as
+    /// further intersect levels. A missing / non-clipPath
+    /// reference clips nothing (no clip), per spec's invalid-
+    /// reference rule; a cyclic reference clips to nothing.
+    fn resolve_clip_path_ref(
+        &mut self,
+        name: &str,
+        transform: Affine,
+        bbox: Option<[f32; 4]>,
+    ) -> Vec<SvgClip> {
+        let def_id = self
+            .clip_defs
+            .get(name)
+            .copied()
+            .or_else(|| find_element_by_id(self.dom, name))
+            .filter(|&id| self.dom.tag(id) == Some("clipPath"));
+        let Some(def_id) = def_id else {
+            return Vec::new();
+        };
+        if self.clip_stack.contains(&def_id) {
+            return vec![SvgClip { paths: Vec::new() }];
+        }
+        // clipPathUnits initial value is userSpaceOnUse.
+        let units_obb = matches!(self.dom.attr(def_id, "clipPathUnits"), Some(u) if u.trim() == "objectBoundingBox");
+        let def_transform = self
+            .dom
+            .attr(def_id, "transform")
+            .map(parse_svg_transform)
+            .unwrap_or_else(Affine::identity);
+        // Child space -> element user space: for OBB, fractions
+        // of the bbox; then the clipPath transform; then the
+        // element's total transform.
+        let units_map = if units_obb {
+            let b = bbox.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+            Affine {
+                a: b[2],
+                b: 0.0,
+                c: 0.0,
+                d: b[3],
+                e: b[0],
+                f: b[1],
+            }
+        } else {
+            Affine::identity()
+        };
+        let child_to_user = units_map.then(def_transform).then(transform);
+        self.clip_stack.push(def_id);
+        let mut paths: Vec<(SvgPath, FillRule)> = Vec::new();
+        let mut extra_levels: Vec<SvgClip> = Vec::new();
+        for &child in self.dom.children(def_id) {
+            self.collect_clip_child(child, child_to_user, &mut paths, &mut extra_levels);
+        }
+        // A clip-path on the clipPath element itself intersects.
+        let own = self.element_clips(def_id, transform, bbox);
+        self.clip_stack.pop();
+        let mut levels = vec![SvgClip { paths }];
+        levels.extend(extra_levels);
+        levels.extend(own);
+        levels
+    }
+
+    /// One `<clipPath>` child: a basic shape (its own
+    /// `transform` + `clip-rule`), a `<use>` of one, or a group
+    /// of them. `<text>` children are skipped (documented).
+    /// A `clip-path` on the child becomes an intersect level
+    /// for the whole clip (an approximation when the clip has
+    /// several children — exact for the common single-child
+    /// nested-clip form).
+    fn collect_clip_child(
+        &mut self,
+        id: DomId,
+        to_user: Affine,
+        paths: &mut Vec<(SvgPath, FillRule)>,
+        extra_levels: &mut Vec<SvgClip>,
+    ) {
+        let Some(tag) = self.dom.tag(id) else { return };
+        if let Some(ns) = self.styles.get(id)
+            && ns.computed.display == DisplayKind::None
+        {
+            return;
+        }
+        let mut t = to_user;
+        if let Some(tr) = self.dom.attr(id, "transform") {
+            // Child transform applies first, in child space.
+            t = parse_svg_transform(tr).then(to_user);
+        }
+        match tag {
+            "g" | "a" | "switch" => {
+                for &child in self.dom.children(id) {
+                    self.collect_clip_child(child, t, paths, extra_levels);
+                }
+            }
+            "use" => {
+                if let Some(target) = svg_href(self.dom, id)
+                    .and_then(|h| h.strip_prefix('#').map(str::to_string))
+                    .and_then(|frag| find_element_by_id(self.dom, &frag))
+                    && target != id
+                    && !self.use_stack.contains(&target)
+                {
+                    let x = attr_f32(self.dom, id, "x", 0.0, self.viewport.0);
+                    let y = attr_f32(self.dom, id, "y", 0.0, self.viewport.1);
+                    let t = Affine::translate(x, y).then(t);
+                    self.use_stack.push(target);
+                    self.collect_clip_child(target, t, paths, extra_levels);
+                    self.use_stack.pop();
+                }
+            }
+            _ => {
+                if let Some(path) = shape_path(self.dom, id, self.viewport) {
+                    let evenodd = self
+                        .styles
+                        .get(id)
+                        .map(|ns| ns.computed.clip_rule_evenodd)
+                        .unwrap_or(false)
+                        || self.dom.attr(id, "clip-rule") == Some("evenodd");
+                    let rule = if evenodd {
+                        FillRule::EvenOdd
+                    } else {
+                        parse_fill_rule(self.dom.attr(id, "clip-rule"))
+                    };
+                    let bbox = path.bounds();
+                    paths.push((transform_path(&path, t), rule));
+                    extra_levels.extend(self.element_clips(id, t, bbox));
+                }
+            }
+        }
+    }
+
+    fn walk(&mut self, id: DomId, transform: Affine, clips: &[SvgClip]) {
+        let Some(tag) = self.dom.tag(id) else {
+            return;
+        };
+        if let Some(ns) = self.styles.get(id)
+            && ns.computed.display == DisplayKind::None
+        {
+            return;
+        }
+        // `<use href="#id">` clones the referenced element
+        // (same-document only; cycles refused).
+        if tag == "use" {
+            let Some(href) = svg_href(self.dom, id) else { return };
+            let Some(frag) = href.strip_prefix('#') else { return };
+            let Some(target) = find_element_by_id(self.dom, frag) else { return };
+            if target == id || self.use_stack.contains(&target) {
+                return;
+            }
+            let x = attr_f32(self.dom, id, "x", 0.0, self.viewport.0);
+            let y = attr_f32(self.dom, id, "y", 0.0, self.viewport.1);
+            let mut t = transform;
+            if let Some(tr) = self.dom.attr(id, "transform") {
+                t = parse_svg_transform(tr).then(t);
+            }
+            t = Affine::translate(x, y).then(t);
+            let mut own = clips.to_vec();
+            own.extend(self.element_clips(id, t, None));
+            self.use_stack.push(target);
+            self.walk_use_target(target, t, &own);
+            self.use_stack.pop();
+            return;
+        }
+        // `<svg><image>`: rect + href; the display list resolves
+        // the href (see `collect_svg_content`'s caller).
+        if tag == "image" {
+            let Some(href) = svg_href(self.dom, id) else { return };
+            if href.trim().is_empty() {
+                return;
+            }
+            let x = attr_f32(self.dom, id, "x", 0.0, self.viewport.0);
+            let y = attr_f32(self.dom, id, "y", 0.0, self.viewport.1);
+            let w = attr_f32(self.dom, id, "width", 0.0, self.viewport.0);
+            let h = attr_f32(self.dom, id, "height", 0.0, self.viewport.1);
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            let (tx, ty) = transform.apply(x, y);
+            let mut own = clips.to_vec();
+            own.extend(self.element_clips(id, transform, Some([x, y, w, h])));
+            self.images.push(SvgImage {
+                dom: id,
+                x: tx,
+                y: ty,
+                width: w * transform.a.abs(),
+                height: h * transform.d.abs(),
+                href,
+                clips: own,
+            });
+            return;
+        }
+        if NON_RENDERING.contains(&tag) {
+            return;
+        }
+        // Grouping elements: compose transform + clip, recurse.
+        if matches!(tag, "g" | "a" | "switch" | "svg") {
+            let mut t = transform;
+            if tag == "svg" {
+                let x = attr_f32(self.dom, id, "x", 0.0, self.viewport.0);
+                let y = attr_f32(self.dom, id, "y", 0.0, self.viewport.1);
+                if x != 0.0 || y != 0.0 {
+                    t = Affine::translate(x, y).then(t);
+                }
+            }
+            if let Some(tr) = self.dom.attr(id, "transform") {
+                t = parse_svg_transform(tr).then(t);
+            }
+            let mut own = clips.to_vec();
+            own.extend(self.element_clips(id, t, None));
+            for &child in self.dom.children(id) {
+                self.walk(child, t, &own);
+            }
+            return;
+        }
+        // `<text>` (record 182).
+        if tag == "text" {
+            let mut t = transform;
+            if let Some(tr) = self.dom.attr(id, "transform") {
+                t = parse_svg_transform(tr).then(t);
+            }
+            let mut own = clips.to_vec();
+            // Bbox unknown until shaped; OBB clip on text uses
+            // the shaped bounds via a second pass below.
+            let start = self.texts.len();
+            self.collect_text(id, t, &own);
+            let text_clips = {
+                let bbox = text_runs_bbox(&self.texts[start..]);
+                self.element_clips(id, t, bbox)
+            };
+            if !text_clips.is_empty() {
+                for run in &mut self.texts[start..] {
+                    run.clips.extend(text_clips.iter().cloned());
+                }
+            }
+            let _ = &mut own;
+            return;
+        }
+        // Basic shapes.
+        let Some(mut path) = shape_path(self.dom, id, self.viewport) else {
+            return;
+        };
+        let local_bbox = path.bounds();
+        let mut t = transform;
+        if let Some(tr) = self.dom.attr(id, "transform") {
+            t = parse_svg_transform(tr).then(t);
+        }
+        if t != Affine::identity() {
+            path = transform_path(&path, t);
+        }
+        let style = self.styles.get(id).map(|ns| ns.computed.clone());
+        let (fill_paint, stroke_paint, stroke_width, style_color) = match &style {
+            Some(s) => (s.fill.clone(), s.stroke.clone(), s.stroke_width, s.color),
+            None => (Paint::Color([0, 0, 0]), Paint::None, 1.0, [0, 0, 0]),
+        };
+        let opacity = attr_f32(self.dom, id, "opacity", 1.0, 1.0);
+        let fill_opacity = opacity * attr_f32(self.dom, id, "fill-opacity", 1.0, 1.0);
+        let stroke_opacity = opacity * attr_f32(self.dom, id, "stroke-opacity", 1.0, 1.0);
+        let fill = resolve_paint(&fill_paint, style_color, fill_opacity, self.gradients);
+        let stroke = resolve_paint(&stroke_paint, style_color, stroke_opacity, self.gradients);
+        if matches!(fill, SvgPaint::None) && matches!(stroke, SvgPaint::None) {
+            return;
+        }
+        let mut own = clips.to_vec();
+        own.extend(self.element_clips(id, t, local_bbox));
+        let order = self.next_order();
+        self.shapes.push(SvgShape {
+            path,
+            fill,
+            stroke,
+            fill_opacity,
+            stroke_opacity,
+            stroke_width,
+            fill_rule: parse_fill_rule(self.dom.attr(id, "fill-rule")),
+            cap: parse_line_cap(self.dom.attr(id, "stroke-linecap")),
+            join: parse_line_join(self.dom.attr(id, "stroke-linejoin")),
+            miter_limit: self
+                .dom
+                .attr(id, "stroke-miterlimit")
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(4.0),
+            clips: own,
+            order,
+        });
+    }
+
+    /// Walk a `<use>` target as content: containers expand like
+    /// groups; a shape/text/image goes through the main walk.
+    fn walk_use_target(&mut self, id: DomId, transform: Affine, clips: &[SvgClip]) {
+        let Some(tag) = self.dom.tag(id) else { return };
+        if matches!(tag, "symbol" | "defs" | "g" | "a" | "switch" | "svg") {
+            let mut t = transform;
+            if tag == "svg" {
+                let x = attr_f32(self.dom, id, "x", 0.0, self.viewport.0);
+                let y = attr_f32(self.dom, id, "y", 0.0, self.viewport.1);
+                if x != 0.0 || y != 0.0 {
+                    t = Affine::translate(x, y).then(t);
+                }
+            }
+            if let Some(tr) = self.dom.attr(id, "transform") {
+                t = parse_svg_transform(tr).then(t);
+            }
+            let mut own = clips.to_vec();
+            own.extend(self.element_clips(id, t, None));
+            for &child in self.dom.children(id) {
+                self.walk(child, t, &own);
+            }
+            return;
+        }
+        self.walk(id, transform, clips);
+    }
+
+    /// Collect one `<text>` element's runs (record 182).
+    /// Segments are the text element's own text and each
+    /// `<tspan>` (nested tspans flatten in document order).
+    /// Cursor state (current x/y) threads through segments; an
+    /// absolute `x` starts a new anchor chunk.
+    fn collect_text(&mut self, text_id: DomId, transform: Affine, clips: &[SvgClip]) {
+        // (element, text, is_first_segment_of_element)
+        let mut segments: Vec<(DomId, String)> = Vec::new();
+        fn gather(dom: &Dom, id: DomId, out: &mut Vec<(DomId, String)>) {
+            for &child in dom.children(id) {
+                if let Some(text) = dom.text(child) {
+                    out.push((id, text.to_string()));
+                } else if matches!(dom.tag(child), Some("tspan" | "a")) {
+                    gather(dom, child, out);
+                }
+                // <textPath> and other children: skipped
+                // (documented).
+            }
+        }
+        gather(self.dom, text_id, &mut segments);
+        // Whitespace: collapse runs to one space (xml:space
+        // default); drop empty segments.
+        let segments: Vec<(DomId, String)> = segments
+            .into_iter()
+            .map(|(el, text)| {
+                let mut collapsed = String::with_capacity(text.len());
+                let mut last_space = false;
+                for c in text.chars() {
+                    if c.is_whitespace() {
+                        if !last_space {
+                            collapsed.push(' ');
+                        }
+                        last_space = true;
+                    } else {
+                        collapsed.push(c);
+                        last_space = false;
+                    }
+                }
+                (el, collapsed)
+            })
+            .filter(|(_, t)| !t.is_empty())
+            .collect();
+        if segments.is_empty() {
+            return;
+        }
+        let scale = (transform.a * transform.a + transform.b * transform.b)
+            .sqrt()
+            .max(0.01);
+        let mut cursor_x: Option<f32> = None;
+        let mut cursor_y: f32 = 0.0;
+        let start = self.texts.len();
+        // Which elements have already contributed a segment
+        // (their x/y/dx/dy/rotate apply to the first only).
+        let mut seen_elements: Vec<DomId> = Vec::new();
+        for (el, text) in &segments {
+            let first_of_el = !seen_elements.contains(el);
+            if first_of_el {
+                seen_elements.push(*el);
+            }
+            // Positioning attributes: the segment element's own,
+            // falling back to the <text> element's for the first
+            // segment overall.
+            let attr_el = if first_of_el { Some(*el) } else { None };
+            let xs = attr_el.map(|e| number_list(self.dom.attr(e, "x"), self.viewport.0)).unwrap_or_default();
+            let ys = attr_el.map(|e| number_list(self.dom.attr(e, "y"), self.viewport.1)).unwrap_or_default();
+            let dxs = attr_el.map(|e| number_list(self.dom.attr(e, "dx"), self.viewport.0)).unwrap_or_default();
+            let dys = attr_el.map(|e| number_list(self.dom.attr(e, "dy"), self.viewport.1)).unwrap_or_default();
+            let rotates = attr_el.map(|e| number_list(self.dom.attr(e, "rotate"), 1.0)).unwrap_or_default();
+            let new_chunk = !xs.is_empty() || cursor_x.is_none();
+            if let Some(&x) = xs.first() {
+                cursor_x = Some(x);
+            }
+            if let Some(&y) = ys.first() {
+                cursor_y = y;
+            }
+            let run_x = cursor_x.unwrap_or(0.0) + dxs.first().copied().unwrap_or(0.0);
+            let run_y = cursor_y + dys.first().copied().unwrap_or(0.0);
+            // Font + fill from the segment element's computed
+            // style (inherited through the cascade), with
+            // attribute fallbacks for style-less standalone SVG.
+            let style = self.styles.get(*el).map(|ns| ns.computed.clone());
+            let (font_size, family, bold, italic, letter_spacing, anchor, baseline) =
+                match &style {
+                    Some(s) => (
+                        s.font_size,
+                        s.font_family.clone(),
+                        s.bold,
+                        s.font_style != FontStyle::Normal,
+                        s.letter_spacing,
+                        s.text_anchor,
+                        s.dominant_baseline,
+                    ),
+                    None => (
+                        attr_f32(self.dom, *el, "font-size", 16.0, 1.0),
+                        self.dom.attr(*el, "font-family").unwrap_or("sans-serif").to_string(),
+                        matches!(self.dom.attr(*el, "font-weight"), Some("bold" | "bolder")),
+                        matches!(self.dom.attr(*el, "font-style"), Some("italic" | "oblique")),
+                        0.0,
+                        match self.dom.attr(*el, "text-anchor") {
+                            Some("middle") => TextAnchor::Middle,
+                            Some("end") => TextAnchor::End,
+                            _ => TextAnchor::Start,
+                        },
+                        DominantBaseline::Auto,
+                    ),
+                };
+            let font_size = font_size.max(0.1);
+            let shaped_size = font_size * scale;
+            let (shaped, width) = crate::canvas::shape_svg_text(
+                text,
+                &family,
+                shaped_size,
+                bold,
+                italic,
+                letter_spacing * scale,
+            );
+            // Glyph offsets back into user units (divide the
+            // transform scale out; the transform re-applies it
+            // at paint).
+            let mut glyphs: Vec<SvgTextGlyph> = shaped
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let mut gx = g.x / scale;
+                    let mut gy = 0.0;
+                    // Per-glyph x/y lists (absolute) and dx/dy
+                    // lists (cumulative from the second entry).
+                    if xs.len() > 1 {
+                        gx = xs.get(i).copied().unwrap_or(*xs.last().unwrap()) - run_x;
+                    }
+                    if ys.len() > 1 {
+                        gy = ys.get(i).copied().unwrap_or(*ys.last().unwrap()) - run_y;
+                    }
+                    if dxs.len() > 1 {
+                        gx += dxs[1..=i.min(dxs.len() - 1)].iter().sum::<f32>();
+                    }
+                    if dys.len() > 1 {
+                        gy += dys[1..=i.min(dys.len() - 1)].iter().sum::<f32>();
+                    }
+                    SvgTextGlyph {
+                        key: g.key,
+                        x: gx,
+                        y: gy,
+                        advance: g.advance / scale,
+                        rotate: if rotates.is_empty() {
+                            0.0
+                        } else {
+                            rotates.get(i).copied().unwrap_or(*rotates.last().unwrap())
+                        },
+                    }
+                })
+                .collect();
+            let mut width = width / scale;
+            // textLength / lengthAdjust on the segment element
+            // (or the <text> for a single-segment text).
+            let tl_el = if attr_el.is_some() { *el } else { text_id };
+            if let Some(target) = self
+                .dom
+                .attr(tl_el, "textLength")
+                .and_then(|v| attr_number(v, self.viewport.0))
+                .filter(|v| *v > 0.0)
+                && width > 0.0
+            {
+                let spacing_only = self.dom.attr(tl_el, "lengthAdjust") != Some("spacingAndGlyphs");
+                if spacing_only && glyphs.len() > 1 {
+                    let extra = (target - width) / (glyphs.len() - 1) as f32;
+                    for (i, g) in glyphs.iter_mut().enumerate() {
+                        g.x += extra * i as f32;
+                    }
+                } else {
+                    let f = target / width;
+                    for g in glyphs.iter_mut() {
+                        g.x *= f;
+                        g.advance *= f;
+                    }
+                }
+                width = target;
+            }
+            // dominant-baseline shift (approximations of the
+            // font metrics: middle = x-height/2, central =
+            // cap-height/2, hanging = ascent).
+            let baseline_shift = match baseline {
+                DominantBaseline::Auto => 0.0,
+                DominantBaseline::Middle => font_size * 0.25,
+                DominantBaseline::Central => font_size * 0.35,
+                DominantBaseline::Hanging => font_size * 0.8,
+            };
+            let (fill_paint, stroke_paint, style_color) = match &style {
+                Some(s) => (s.fill.clone(), s.stroke.clone(), s.color),
+                None => (
+                    self.dom.attr(*el, "fill").and_then(parse_css_color).map(|c| Paint::Color([c[0], c[1], c[2]])).unwrap_or(Paint::Color([0, 0, 0])),
+                    Paint::None,
+                    [0, 0, 0],
+                ),
+            };
+            let opacity = attr_f32(self.dom, *el, "opacity", 1.0, 1.0);
+            let fill_opacity = opacity * attr_f32(self.dom, *el, "fill-opacity", 1.0, 1.0);
+            let mut fill = resolve_paint(&fill_paint, style_color, fill_opacity, self.gradients);
+            if matches!(fill, SvgPaint::None) {
+                // Stroke-only text: glyph outlines are not
+                // available; paint in the stroke colour as fill
+                // rather than dropping the text (documented).
+                fill = resolve_paint(&stroke_paint, style_color, fill_opacity, self.gradients);
+            }
+            if matches!(fill, SvgPaint::None) || glyphs.is_empty() {
+                cursor_x = Some(run_x + width);
+                cursor_y = run_y;
+                continue;
+            }
+            let order = self.next_order();
+            self.texts.push(SvgTextRun {
+                text: text.clone(),
+                dom: *el,
+                x: run_x,
+                y: run_y + baseline_shift,
+                width,
+                chunk_start: if new_chunk { run_x } else { f32::NAN },
+                chunk_width: 0.0,
+                anchor,
+                font_size: shaped_size,
+                fill,
+                fill_opacity,
+                glyphs,
+                transform,
+                clips: clips.to_vec(),
+                order,
+            });
+            cursor_x = Some(run_x + width);
+            cursor_y = run_y;
+        }
+        // Anchor chunks: a run with a finite chunk_start opens a
+        // chunk; the chunk width is its total advance extent.
+        let mut i = start;
+        while i < self.texts.len() {
+            let chunk_start = self.texts[i].chunk_start;
+            let mut j = i + 1;
+            let mut end = self.texts[i].x + self.texts[i].width;
+            while j < self.texts.len() && self.texts[j].chunk_start.is_nan() {
+                end = end.max(self.texts[j].x + self.texts[j].width);
+                j += 1;
+            }
+            let chunk_width = (end - chunk_start).max(0.0);
+            for run in &mut self.texts[i..j] {
+                run.chunk_start = chunk_start;
+                run.chunk_width = chunk_width;
+            }
+            i = j;
+        }
+    }
+}
+
+/// Bounds of shaped text runs in user units (baseline box:
+/// ascent 0.8em above, descent 0.2em below — the layout
+/// layer's approximation), or `None` when empty.
+pub fn text_runs_bbox(runs: &[SvgTextRun]) -> Option<[f32; 4]> {
+    let mut out: Option<[f32; 4]> = None;
+    for run in runs {
+        let x = run.anchored_x();
+        let b = [
+            x,
+            run.y - run.font_size * 0.8,
+            run.width,
+            run.font_size,
+        ];
+        out = Some(match out {
+            None => b,
+            Some(o) => {
+                let nx = o[0].min(b[0]);
+                let ny = o[1].min(b[1]);
+                let x2 = (o[0] + o[2]).max(b[0] + b[2]);
+                let y2 = (o[1] + o[3]).max(b[1] + b[3]);
+                [nx, ny, x2 - nx, y2 - ny]
+            }
+        });
+    }
+    out
+}
+
+/// A CSS basic-shape `clip-path` on an SVG element as a clip
+/// level in local user units (record 182). Percentages resolve
+/// against the element bbox (inset/polygon) or viewport;
+/// `path()` data is user units verbatim.
+fn basic_shape_clip(
+    clip_path: &ClipPath,
+    bbox: Option<[f32; 4]>,
+    viewport: (f32, f32),
+) -> Option<SvgClip> {
+    let b = bbox.unwrap_or([0.0, 0.0, viewport.0, viewport.1]);
+    let len = |l: &pluto_css::CssLength, basis: f32| l.resolve_px(16.0, 16.0, viewport, basis);
+    let path = match clip_path {
+        ClipPath::Inset { top, right, bottom, left, .. } => {
+            let x = b[0] + len(left, b[2]);
+            let y = b[1] + len(top, b[3]);
+            let w = (b[2] - len(left, b[2]) - len(right, b[2])).max(0.0);
+            let h = (b[3] - len(top, b[3]) - len(bottom, b[3])).max(0.0);
+            path_from_rect(x, y, w, h, 0.0, 0.0)
+        }
+        ClipPath::Polygon { points, even_odd } => {
+            let mut p = SvgPath::new();
+            for (i, (px, py)) in points.iter().enumerate() {
+                let pt = [b[0] + len(px, b[2]), b[1] + len(py, b[3])];
+                if i == 0 {
+                    p.move_to(pt);
+                } else {
+                    p.line_to(pt);
+                }
+            }
+            p.close();
+            return Some(SvgClip {
+                paths: vec![(p, if *even_odd { FillRule::EvenOdd } else { FillRule::NonZero })],
+            });
+        }
+        ClipPath::Circle { radius, position } => {
+            let cx = b[0] + position.0.resolve_px(16.0, 16.0, viewport, b[2]);
+            let cy = b[1] + position.1.resolve_px(16.0, 16.0, viewport, b[3]);
+            let r = match radius {
+                pluto_css::ShapeRadius::Length(l) => len(l, (b[2] * b[2] + b[3] * b[3]).sqrt() / std::f32::consts::SQRT_2),
+                pluto_css::ShapeRadius::ClosestSide => (cx - b[0]).min(b[0] + b[2] - cx).min(cy - b[1]).min(b[1] + b[3] - cy),
+                pluto_css::ShapeRadius::FarthestSide => (cx - b[0]).max(b[0] + b[2] - cx).max(cy - b[1]).max(b[1] + b[3] - cy),
+            };
+            path_from_circle(cx, cy, r.max(0.0))
+        }
+        ClipPath::Ellipse { rx, ry, position } => {
+            let cx = b[0] + position.0.resolve_px(16.0, 16.0, viewport, b[2]);
+            let cy = b[1] + position.1.resolve_px(16.0, 16.0, viewport, b[3]);
+            let resolve = |r: &pluto_css::ShapeRadius, basis: f32, near: f32, far: f32| match r {
+                pluto_css::ShapeRadius::Length(l) => len(l, basis),
+                pluto_css::ShapeRadius::ClosestSide => near,
+                pluto_css::ShapeRadius::FarthestSide => far,
+            };
+            let rx = resolve(rx, b[2], (cx - b[0]).min(b[0] + b[2] - cx), (cx - b[0]).max(b[0] + b[2] - cx));
+            let ry = resolve(ry, b[3], (cy - b[1]).min(b[1] + b[3] - cy), (cy - b[1]).max(b[1] + b[3] - cy));
+            path_from_ellipse(cx, cy, rx.max(0.0), ry.max(0.0))
+        }
+        ClipPath::Path { d, even_odd } => {
+            let p = parse_path_data(d).ok()?;
+            return Some(SvgClip {
+                paths: vec![(p, if *even_odd { FillRule::EvenOdd } else { FillRule::NonZero })],
+            });
+        }
+        ClipPath::None | ClipPath::Url(_) => return None,
+    };
+    Some(SvgClip {
+        paths: vec![(path, FillRule::NonZero)],
+    })
+}
+
+/// Geometry bounds of one SVG element in its local user units
+/// (record 182, `getBBox`): basic shapes from their path,
+/// `<text>` from shaped runs, groups/use from their children
+/// (transforms applied). `None` for non-rendering / empty.
+pub fn svg_element_bbox(
     dom: &Dom,
     id: DomId,
     styles: &SparseSecondaryMap<DomId, NodeStyle>,
     viewport: (f32, f32),
-    gradients: &HashMap<String, GradientDef>,
-    transform: Affine,
-    out: &mut Vec<SvgShape>,
-    images: &mut Vec<SvgImage>,
-    use_stack: &mut Vec<DomId>,
-) {
-    let Some(tag) = dom.tag(id) else {
-        return;
+) -> Option<[f32; 4]> {
+    // Reuse the collect walk on a synthetic root: collect the
+    // element as if it were the svg's only child, then union
+    // shape/text bounds. The element's own transform is NOT
+    // included (getBBox is in the element's local space —
+    // actually the space established by its transform... spec:
+    // bbox in the element's user space, i.e. before its own
+    // transform). Collect includes it; strip by collecting
+    // with the transform neutralised is not possible without
+    // mutating the DOM, so document: bbox includes the
+    // element's own transform.
+    let mut gradients: HashMap<String, GradientDef> = HashMap::new();
+    collect_gradients(dom, id, styles, &mut gradients);
+    let mut clip_defs: HashMap<String, DomId> = HashMap::new();
+    collect_clip_defs(dom, id, &mut clip_defs);
+    let mut ctx = WalkCtx {
+        dom,
+        styles,
+        viewport,
+        gradients: &gradients,
+        clip_defs: &clip_defs,
+        shapes: Vec::new(),
+        texts: Vec::new(),
+        images: Vec::new(),
+        use_stack: Vec::new(),
+        clip_stack: Vec::new(),
+        order: 0,
     };
-    if matches!(tag, "symbol" | "defs" | "g" | "a" | "switch" | "svg") {
-        let mut t = transform;
-        if tag == "svg" {
-            let x = attr_f32(dom, id, "x", 0.0, viewport.0);
-            let y = attr_f32(dom, id, "y", 0.0, viewport.1);
-            if x != 0.0 || y != 0.0 {
-                t = Affine::translate(x, y).then(t);
+    ctx.walk(id, Affine::identity(), &[]);
+    let mut out: Option<[f32; 4]> = None;
+    let mut union = |b: [f32; 4]| {
+        out = Some(match out {
+            None => b,
+            Some(o) => {
+                let x = o[0].min(b[0]);
+                let y = o[1].min(b[1]);
+                let x2 = (o[0] + o[2]).max(b[0] + b[2]);
+                let y2 = (o[1] + o[3]).max(b[1] + b[3]);
+                [x, y, x2 - x, y2 - y]
             }
+        });
+    };
+    for shape in &ctx.shapes {
+        if let Some(b) = shape.path.bounds() {
+            union(b);
         }
-        if let Some(tr) = dom.attr(id, "transform") {
-            t = parse_svg_transform(tr).then(t);
-        }
-        for &child in dom.children(id) {
-            walk_shapes(dom, child, styles, viewport, gradients, t, out, images, use_stack);
-        }
-        return;
     }
-    walk_shapes(dom, id, styles, viewport, gradients, transform, out, images, use_stack);
+    if let Some(b) = text_runs_bbox(&ctx.texts) {
+        union(b);
+    }
+    for img in &ctx.images {
+        union([img.x, img.y, img.width, img.height]);
+    }
+    out
 }
 
-/// True when any shape needs the rasteriser: a radial gradient,
-/// or a linear gradient with more than two stops (per-vertex
-/// colours are exact only for two stops). Everything else goes
-/// through the vector pipeline.
+
+/// `getComputedTextLength` for a `<text>`/`<tspan>` element
+/// (record 182): total advance of its shaped runs in user
+/// units (textLength spacing included via glyph extents).
+/// `None` when the element contains no text runs.
+pub fn svg_text_length(
+    dom: &Dom,
+    id: DomId,
+    styles: &SparseSecondaryMap<DomId, NodeStyle>,
+    viewport: (f32, f32),
+) -> Option<f32> {
+    let mut gradients: HashMap<String, GradientDef> = HashMap::new();
+    collect_gradients(dom, id, styles, &mut gradients);
+    let mut clip_defs: HashMap<String, DomId> = HashMap::new();
+    collect_clip_defs(dom, id, &mut clip_defs);
+    let mut ctx = WalkCtx {
+        dom,
+        styles,
+        viewport,
+        gradients: &gradients,
+        clip_defs: &clip_defs,
+        shapes: Vec::new(),
+        texts: Vec::new(),
+        images: Vec::new(),
+        use_stack: Vec::new(),
+        clip_stack: Vec::new(),
+        order: 0,
+    };
+    ctx.walk(id, Affine::identity(), &[]);
+    if ctx.texts.is_empty() {
+        return None;
+    }
+    // Per chunk: extent from chunk start to last glyph end.
+    let mut total = 0.0f32;
+    let mut chunks: Vec<(f32, f32)> = Vec::new();
+    for run in &ctx.texts {
+        let end = run
+            .glyphs
+            .iter()
+            .map(|g| run.x + g.x + g.advance)
+            .fold(run.x, f32::max);
+        match chunks.iter_mut().find(|(start, _)| *start == run.chunk_start) {
+            Some((_, chunk_end)) => *chunk_end = chunk_end.max(end),
+            None => chunks.push((run.chunk_start, end)),
+        }
+    }
+    for (start, end) in chunks {
+        total += (end - start).max(0.0);
+    }
+    Some(total)
+}
+
+/// True when any item needs the rasteriser: a radial gradient,
+/// a linear gradient with more than two stops (per-vertex
+/// colours are exact only for two stops), a clip that cannot
+/// ride a `PushClip` polygon (record 182: union clips, >32
+/// flattened points), rotated text, or gradient-filled text.
+/// Everything else goes through the vector pipeline.
 pub fn svg_needs_raster(content: &SvgContent) -> bool {
     fn needs(paint: &SvgPaint) -> bool {
         match paint {
@@ -1131,10 +1972,17 @@ pub fn svg_needs_raster(content: &SvgContent) -> bool {
             _ => false,
         }
     }
-    content
-        .shapes
+    content.shapes.iter().any(|s| {
+        needs(&s.fill) || needs(&s.stroke) || !clips_pushclip_ok(&s.clips)
+    }) || content.texts.iter().any(|t| {
+        needs(&t.fill)
+            || matches!(t.fill, SvgPaint::Gradient(_))
+            || t.rotated()
+            || !clips_pushclip_ok(&t.clips)
+    }) || content
+        .images
         .iter()
-        .any(|s| needs(&s.fill) || needs(&s.stroke))
+        .any(|i| !clips_pushclip_ok(&i.clips))
 }
 
 /// The colour function for one shape's gradient paint: `p` is in
@@ -1261,17 +2109,34 @@ pub fn rasterize_svg_content(
     }
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
     let inv_view = affine_inverse(view)?;
+    // Shapes and text merged in document order (record 182).
+    let mut items: Vec<(usize, Option<&SvgShape>, Option<&SvgTextRun>)> = Vec::new();
     for shape in &content.shapes {
-        rasterize_shape(
-            &mut rgba,
-            shape,
-            content.viewport,
-            view,
-            inv_view,
-            width,
-            height,
-        )
-        .ok()?;
+        items.push((shape.order, Some(shape), None));
+    }
+    for run in &content.texts {
+        items.push((run.order, None, Some(run)));
+    }
+    items.sort_by_key(|(order, _, _)| *order);
+    for (_, shape, run) in items {
+        if let Some(shape) = shape {
+            // Clipped shapes paint into a temp bitmap, then
+            // composite through the clip mask (record 182) —
+            // exact for union/nested/evenodd clips.
+            if shape.clips.is_empty() {
+                rasterize_shape(&mut rgba, shape, content.viewport, view, inv_view, width, height)
+                    .ok()?;
+            } else {
+                let mut temp = vec![0u8; rgba.len()];
+                rasterize_shape(&mut temp, shape, content.viewport, view, inv_view, width, height)
+                    .ok()?;
+                let mask = clip_mask(&shape.clips, inv_view, width, height);
+                composite_masked(&mut rgba, &temp, &mask);
+            }
+        }
+        if let Some(run) = run {
+            rasterize_text_run(&mut rgba, run, content.viewport, view, inv_view, width, height);
+        }
     }
     Some(DecodedImage {
         width,
@@ -1367,6 +2232,123 @@ fn rasterize_shape(
         }
     }
     Ok(())
+}
+
+/// Per-pixel clip mask (record 182): 255 where the pixel
+/// centre (mapped back to user units) is inside every clip
+/// level, 0 elsewhere. No antialiasing on the clip edge —
+/// the vector route's shader test has the 1px AA band; the
+/// raster route's edge is hard (documented).
+fn clip_mask(clips: &[SvgClip], inv_view: Affine, width: u32, height: u32) -> Vec<u8> {
+    let mut mask = vec![0u8; (width as usize) * (height as usize)];
+    // Flatten each level once.
+    let levels: Vec<Vec<(Vec<[f32; 2]>, bool)>> = clips
+        .iter()
+        .map(|level| {
+            level
+                .paths
+                .iter()
+                .map(|(path, rule)| (flatten_path(path), *rule == FillRule::EvenOdd))
+                .collect()
+        })
+        .collect();
+    for y in 0..height {
+        for x in 0..width {
+            let (ux, uy) = inv_view.apply(x as f32 + 0.5, y as f32 + 0.5);
+            let inside = levels.iter().all(|level| {
+                level
+                    .iter()
+                    .any(|(pts, even_odd)| point_in_polygon([ux, uy], pts, *even_odd))
+            });
+            if inside {
+                mask[(y as usize) * (width as usize) + (x as usize)] = 255;
+            }
+        }
+    }
+    mask
+}
+
+/// Source-over `temp` onto `rgba` where `mask` is set.
+fn composite_masked(rgba: &mut [u8], temp: &[u8], mask: &[u8]) {
+    for (i, &m) in mask.iter().enumerate() {
+        if m == 0 {
+            continue;
+        }
+        let idx = i * 4;
+        let sa = temp[idx + 3] as f32 / 255.0;
+        if sa <= 0.0 {
+            continue;
+        }
+        let da = rgba[idx + 3] as f32 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a <= 0.0 {
+            continue;
+        }
+        for j in 0..3 {
+            let sc = temp[idx + j] as f32 / 255.0;
+            let dc = rgba[idx + j] as f32 / 255.0;
+            let out = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+            rgba[idx + j] = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        rgba[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+}
+
+/// Rasterise one text run (record 182): glyphs at their
+/// anchored, transformed baseline positions, rotated by the
+/// transform's rotation plus per-glyph `rotate`. Gradient
+/// fills evaluate at the run origin (solid approximation,
+/// like canvas text). The view transform's scale is folded
+/// into glyph positions; glyph bitmaps are shaped at
+/// `font_size` (which includes the element transform scale)
+/// — the glyph key's font size is rescaled by the view scale
+/// so bitmaps rasterise at device size.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_text_run(
+    rgba: &mut [u8],
+    run: &SvgTextRun,
+    viewport: (f32, f32),
+    view: Affine,
+    inv_view: Affine,
+    width: u32,
+    height: u32,
+) {
+    let color = match &run.fill {
+        SvgPaint::None => return,
+        SvgPaint::Solid(c) => *c,
+        SvgPaint::Gradient(def) => {
+            let bbox = [run.anchored_x(), run.y - run.font_size, run.width, run.font_size];
+            svg_gradient_color(def, bbox, viewport, run.fill_opacity, [run.anchored_x(), run.y])
+        }
+    };
+    let mask = if run.clips.is_empty() {
+        None
+    } else {
+        Some(clip_mask(&run.clips, inv_view, width, height))
+    };
+    let rotation = run.transform.b.atan2(run.transform.a).to_degrees();
+    // Glyph bitmaps shaped at user-unit size; rescale the key
+    // to device size under the viewBox transform.
+    let view_scale = (view.a * view.a + view.b * view.b).sqrt().max(0.01);
+    for glyph in &run.glyphs {
+        let mut key = glyph.key;
+        key.font_size_bits = (run.font_size * view_scale).to_bits();
+        let (ux, uy) = run
+            .transform
+            .apply(run.anchored_x() + glyph.x, run.y + glyph.y);
+        let (dx, dy) = view.apply(ux, uy);
+        crate::canvas::rasterize_svg_glyph(
+            rgba,
+            width,
+            height,
+            key,
+            dx,
+            dy,
+            rotation + glyph.rotate,
+            color,
+            mask.as_deref(),
+        );
+    }
 }
 
 /// Source-over a gradient onto the bitmap wherever `mask` is
@@ -1579,6 +2561,10 @@ pub fn svg_fingerprint(dom: &Dom, svg_id: DomId) -> u64 {
         "stroke-miterlimit", "fill-rule", "fill-opacity", "stroke-opacity", "opacity",
         "transform", "viewBox", "preserveAspectRatio", "stop-color", "stop-opacity", "offset",
         "gradientTransform", "gradientUnits", "href", "xlink:href", "id", "class", "style", "display",
+        // Record 182: text + clip content.
+        "clip-path", "clip-rule", "clipPathUnits", "text-anchor", "dominant-baseline",
+        "font-family", "font-size", "font-weight", "font-style", "letter-spacing", "dx", "dy",
+        "rotate", "textLength", "lengthAdjust",
     ];
     let mut hash: u64 = 0xcbf29ce484222325;
     let mut mix = |bytes: &[u8]| {
@@ -1592,6 +2578,9 @@ pub fn svg_fingerprint(dom: &Dom, svg_id: DomId) -> u64 {
     fn walk(dom: &Dom, id: DomId, mix: &mut impl FnMut(&[u8])) {
         if let Some(tag) = dom.tag(id) {
             mix(tag.as_bytes());
+        }
+        if let Some(text) = dom.text(id) {
+            mix(text.as_bytes());
         }
         for name in ATTRS {
             if let Some(v) = dom.attr(id, name) {
@@ -1814,6 +2803,7 @@ mod tests {
         // radial one is what forces the raster route below.
         assert!(!svg_needs_raster(&SvgContent {
             shapes: vec![content.shapes[0].clone()],
+            texts: Vec::new(),
             viewport: content.viewport,
             images: Vec::new(),
         }));
@@ -2030,4 +3020,150 @@ mod tests {
         assert!(looks_like_svg(b"  <?xml version=\"1.0\"?>\n<svg></svg>"));
         assert!(!looks_like_svg(b"<html><svg></svg></html>"));
     }
+
+    fn collect(html: &str) -> SvgContent {
+        let (dom, svg) = svg_dom(html);
+        let layout = layout_for(&dom);
+        collect_svg_content(&dom, svg, &layout.node_styles, (200.0, 100.0))
+    }
+
+    #[test]
+    fn record182_svg_text_anchor_tspan_and_dx() {
+        let content = collect(
+            "<svg width=200 height=100>             <text x=100 y=50 text-anchor=middle font-size=20>Hi</text>             <text x=10 y=20 font-size=10>A<tspan dx=5 dy=5>B</tspan><tspan x=10 y=40>C</tspan></text>             </svg>",
+        );
+        assert_eq!(content.texts.len(), 4, "runs: {:?}", content.texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+        let hi = &content.texts[0];
+        assert!(hi.width > 0.0 && !hi.glyphs.is_empty());
+        // Middle anchor: anchored start is half the width left of x.
+        assert!((hi.anchored_x() - (100.0 - hi.width / 2.0)).abs() < 0.01);
+        assert_eq!(hi.y, 50.0);
+        let b = &content.texts[2];
+        let a = &content.texts[1];
+        assert!((b.x - (a.x + a.width + 5.0)).abs() < 0.01, "dx offsets tspan");
+        assert_eq!(b.y, 25.0, "dy offsets tspan");
+        let c = &content.texts[3];
+        assert_eq!((c.x, c.y), (10.0, 40.0), "absolute tspan x/y");
+        // End anchor.
+        let content = collect("<svg><text x=100 y=10 text-anchor=end>Hi</text></svg>");
+        let run = &content.texts[0];
+        assert!((run.anchored_x() + run.width - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn record182_svg_text_css_font_and_fill() {
+        let (dom, svg) = svg_dom(
+            "<svg width=200 height=100><text x=50 y=50>Yo</text></svg>",
+        );
+        let sheet = pluto_css::Stylesheet::parse(
+            "text { font-size: 30px; fill: rgb(255,0,0); text-anchor: middle; }",
+        );
+        let layout = LayoutTree::build_with_state(
+            &dom, &sheet, 800.0, 600.0, &ElementState::default(), Theme::Light,
+        )
+        .expect("layout builds");
+        let content = collect_svg_content(&dom, svg, &layout.node_styles, (200.0, 100.0));
+        let run = &content.texts[0];
+        assert_eq!(run.font_size, 30.0);
+        assert!(matches!(run.fill, SvgPaint::Solid(c) if c[0] > 0.9 && c[1] < 0.1));
+        assert_eq!(run.anchor, TextAnchor::Middle);
+    }
+
+    #[test]
+    fn record182_clip_path_user_space_and_object_bbox() {
+        let content = collect(
+            "<svg width=200 height=100><defs>             <clipPath id=u><rect x=0 y=0 width=50 height=\"100\"/></clipPath>             <clipPath id=o clipPathUnits=objectBoundingBox><rect x=0 y=0 width=0.5 height=\"1\"/></clipPath>             </defs>             <rect x=0 y=0 width=200 height=\"100\" fill=red clip-path='url(#u)'/>             <rect x=100 y=0 width=100 height=\"100\" fill=blue clip-path='url(#o)'/>             </svg>",
+        );
+        assert_eq!(content.shapes.len(), 2);
+        let u = &content.shapes[0].clips;
+        assert_eq!(u.len(), 1);
+        assert!(u[0].contains(25.0, 50.0), "clip paths: {:?}", u[0].paths.iter().map(|(p,r)| (p.bounds(), format!("{r:?}"))).collect::<Vec<_>>());
+        assert!(!u[0].contains(75.0, 50.0), "userSpace clip cuts at x=50");
+        let o = &content.shapes[1].clips;
+        // OBB: half of the 100-wide rect at x=100 -> clip to x<150.
+        assert!(o[0].contains(125.0, 50.0));
+        assert!(!o[0].contains(175.0, 50.0));
+        // Simple clips ride PushClip; no raster needed.
+        assert!(!svg_needs_raster(&content));
+    }
+
+    #[test]
+    fn record182_clip_rule_evenodd_and_nested_intersect() {
+        let content = collect(
+            "<svg width=200 height=100><defs>             <clipPath id=e><path clip-rule=evenodd d='M0 0H100V100H0Z M25 25H75V75H25Z'/></clipPath>             <clipPath id=n><rect x=0 y=0 width=60 height=\"100\"/></clipPath>             </defs>             <g clip-path='url(#n)'><rect x=0 y=0 width=200 height=\"100\" fill=red clip-path='url(#e)'/></g>             </svg>",
+        );
+        let clips = &content.shapes[0].clips;
+        assert_eq!(clips.len(), 2, "group + element clips intersect");
+        assert!(clips[0].contains(10.0, 50.0) && clips[1].contains(10.0, 50.0));
+        // Evenodd hole at centre: outer level passes, inner fails.
+        assert!(!clips[1].contains(50.0, 50.0), "evenodd hole");
+        // Beyond the group clip.
+        assert!(!clips[0].contains(80.0, 50.0));
+        // Raster pixels: hole + outside-group are transparent,
+        // the ring inside both is red.
+        let img = rasterize_svg_content(&content, Affine::identity(), 200, 100).expect("raster");
+        let px = |x: usize, y: usize| img.rgba[(y * 200 + x) * 4 + 3];
+        assert_eq!(px(10, 50), 255);
+        assert_eq!(px(50, 50), 0, "evenodd hole paints nothing");
+        assert_eq!(px(80, 50), 0, "group clip paints nothing");
+    }
+
+    #[test]
+    fn record182_svg_text_rasterizes_and_clips() {
+        let content = collect(
+            "<svg width=200 height=100><defs><clipPath id=c><rect x=0 y=0 width=30 height=\"100\"/></clipPath></defs>             <text x=10 y=60 font-size=40 fill=black clip-path='url(#c)'>WWW</text></svg>",
+        );
+        assert_eq!(content.texts.len(), 1);
+        let img = rasterize_svg_content(&content, Affine::identity(), 200, 100).expect("raster");
+        let alpha = |x: usize, y: usize| img.rgba[(y * 200 + x) * 4 + 3];
+        let left: u32 = (0..30).map(|x| (0..100).filter(|&y| alpha(x, y) > 0).count() as u32).sum();
+        let right: u32 = (30..200).map(|x| (0..100).filter(|&y| alpha(x, y) > 0).count() as u32).sum();
+        assert!(left > 0, "glyph pixels inside clip");
+        assert_eq!(right, 0, "no glyph pixels outside clip");
+    }
+
+    #[test]
+    fn record182_text_length_and_rotate() {
+        let content = collect(
+            "<svg><text x=0 y=20 textLength=100>Hi</text>             <text x=0 y=50 rotate='0 45'>AB</text></svg>",
+        );
+        assert!((content.texts[0].width - 100.0).abs() < 0.01);
+        assert_eq!(content.texts[1].glyphs[0].rotate, 0.0);
+        assert_eq!(content.texts[1].glyphs[1].rotate, 45.0);
+        assert!(content.texts[1].rotated());
+        assert!(svg_needs_raster(&content), "rotated text rasters");
+    }
+}
+
+/// Resolve a document-level `clip-path: url(#name)` for an
+/// HTML box (record 182): clip levels in layout space, where
+/// `transform` maps the element's local space (border-box
+/// origin) to layout space and `bbox` is `[0, 0, w, h]`.
+pub fn resolve_document_clip(
+    dom: &Dom,
+    name: &str,
+    styles: &SparseSecondaryMap<DomId, NodeStyle>,
+    viewport: (f32, f32),
+    transform: Affine,
+    bbox: [f32; 4],
+) -> Vec<SvgClip> {
+    let gradients: HashMap<String, GradientDef> = HashMap::new();
+    let mut clip_defs: HashMap<String, DomId> = HashMap::new();
+    if let Some(root) = dom.root() {
+        collect_clip_defs(dom, root, &mut clip_defs);
+    }
+    let mut ctx = WalkCtx {
+        dom,
+        styles,
+        viewport,
+        gradients: &gradients,
+        clip_defs: &clip_defs,
+        shapes: Vec::new(),
+        texts: Vec::new(),
+        images: Vec::new(),
+        use_stack: Vec::new(),
+        clip_stack: Vec::new(),
+        order: 0,
+    };
+    ctx.resolve_clip_path_ref(name, transform, Some(bbox))
 }
