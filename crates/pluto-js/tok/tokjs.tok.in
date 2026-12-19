@@ -1,7 +1,7 @@
 // tokjs.tok — Pluto's embedding wrapper around tok-js (stage 2).
 //
 // build.rs substitutes @TOK_JS@ with the absolute path to js.tok
-// (TOK_JS_DIR env, sandbox default ~/workspace/tok-js) and compiles
+// (TOK_JS_DIR env, else sibling ../tok-js checkout) and compiles
 // this file with `tokc --lib --target x86_64`.
 //
 // Stage 2: js.tok returns parse errors, uncaught exceptions and

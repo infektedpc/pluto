@@ -40,9 +40,20 @@ development and is not yet a daily-driver browser — see
 
 ```sh
 git clone https://github.com/infektedpc/pluto.git
+git clone https://github.com/Erinsahootie/tok-js.git
+git clone https://github.com/Erinsahootie/tok-lang.git
 cd pluto
 cargo run --release -p pluto-browser
 ```
+
+Pluto's default page-JS engine is tok-js, compiled at build time
+by tokc, so the three checkouts sit side by side
+(`Workspace/{pluto,tok-js,tok-lang}`) and the build finds the
+siblings itself — no environment variables needed. Checkouts
+elsewhere: set `TOK_JS_DIR=/path/to/tok-js` and
+`TOKC=/path/to/tok-lang/tokc.py` to override discovery. If a
+checkout is missing, the build error lists every path tried and
+the exact clone commands.
 
 Release is recommended for browsing real sites; a debug build works but
 is noticeably slower on heavy pages.
@@ -55,7 +66,7 @@ is noticeably slower on heavy pages.
   names a missing system library, that's the one to install.
 - No libclang needed: `pluto-js` uses rquickjs with pre-generated
   bindings (the `bindgen` feature was dropped during bootstrap).
-- Clone is plain git — one repo, no submodules.
+- Clones are plain git — three sibling repos, no submodules.
 
 The window opens with tabs in the header bar (client-side decorations,
 always — Pluto draws its own frame, record 131), a nav bar (Back /

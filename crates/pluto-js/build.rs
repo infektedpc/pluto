@@ -9,10 +9,14 @@
 //! `tok_libm_addr`) are provided by `src/tok_host.rs`.
 //!
 //! Toolchain discovery, in order:
-//! * `TOK_JS_DIR` — directory containing `js.tok`
-//!   (default: `<workspace>/tok-js` relative to this crate)
-//! * `TOKC` — path to `tokc.py` or a tokc binary
-//!   (default: `<workspace>/tok-lang/tokc.py`, run with python3)
+//! * `TOK_JS_DIR` — directory containing `js.tok` + `wasm_jit.tok`;
+//!   otherwise sibling checkouts are discovered relative to the
+//!   Pluto repo root (`../tok-js` first — e.g.
+//!   `Workspace/{pluto,tok-js,tok-lang}` — then the legacy
+//!   grandparent layout `../../tok-js`, then in-repo/CI names)
+//! * `TOKC` — path to `tokc.py` or a tokc binary; otherwise the
+//!   same sibling discovery finds `../tok-lang/tokc.py`
+//!   (run with python3)
 //! * `CC` — assembler driver for the `.s` -> `.o` step
 //!   (default: `clang`, then `cc`)
 //!
@@ -21,7 +25,7 @@
 //! than silently shipping an interpreted-only engine.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn run(cmd: &mut Command, what: &str) {
@@ -31,6 +35,56 @@ fn run(cmd: &mut Command, what: &str) {
     if !status.success() {
         panic!("tok-js feature: {what} failed with {status}");
     }
+}
+
+/// Candidate checkout dirs for `name` (CI clone: `ci_name`),
+/// most-expected first. `manifest` is crates/pluto-js, so:
+/// ancestors().nth(2) = Pluto repo root, nth(3) = its parent
+/// (sibling checkouts live here: Workspace/{pluto,tok-js,tok-lang}),
+/// nth(4) = grandparent (legacy sandbox layout, where Pluto sits
+/// one level deeper under an owner dir). In-repo names cover CI.
+fn checkout_candidates(manifest: &Path, name: &str, ci_name: &str) -> Vec<PathBuf> {
+    let root = manifest.ancestors().nth(2).map(Path::to_path_buf);
+    let parent = manifest.ancestors().nth(3).map(Path::to_path_buf);
+    let grandparent = manifest.ancestors().nth(4).map(Path::to_path_buf);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for cand in [
+        parent.as_ref().map(|p| p.join(name)),
+        grandparent.as_ref().map(|p| p.join(name)),
+        root.as_ref().map(|p| p.join(name)),
+        root.as_ref().map(|p| p.join(ci_name)),
+        parent.as_ref().map(|p| p.join(ci_name)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+fn tried_list(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("\n  - {}", p.display()))
+        .collect()
+}
+
+/// Clone commands that create the sibling layout next to Pluto.
+fn clone_hint(manifest: &Path) -> String {
+    let parent = manifest
+        .ancestors()
+        .nth(3)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| ".".into());
+    format!(
+        "clone the sibling checkouts next to Pluto:\n  \
+         git clone https://github.com/Erinsahootie/tok-js.git {parent}/tok-js\n  \
+         git clone https://github.com/Erinsahootie/tok-lang.git {parent}/tok-lang\n  \
+         (or set TOK_JS_DIR / TOKC to existing checkouts)"
+    )
 }
 
 fn main() {
@@ -51,26 +105,31 @@ fn main() {
     }
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    // crates/pluto-js -> workspace root is four levels up in the
-    // sandbox layout (pluto/crates/pluto-js, tok-js and tok-lang are
-    // siblings of the pluto repo's parent). Env overrides win.
-    let workspace = manifest
-        .ancestors()
-        .nth(4)
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| manifest.clone());
 
-    let tok_js_dir = env::var_os("TOK_JS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace.join("tok-js"));
+    // tok-js checkout: TOK_JS_DIR wins; otherwise discover a
+    // sibling checkout (../tok-js relative to the Pluto root).
+    // A usable checkout has both js.tok and wasm_jit.tok.
+    let tok_js_candidates = match env::var_os("TOK_JS_DIR") {
+        Some(dir) => vec![PathBuf::from(dir)],
+        None => checkout_candidates(&manifest, "tok-js", "tok-js-ci"),
+    };
+    let tok_js_dir = tok_js_candidates
+        .iter()
+        .find(|d| d.join("js.tok").exists() && d.join("wasm_jit.tok").exists())
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!(
+                "tok-js feature: no tok-js checkout (js.tok + \
+                 wasm_jit.tok) found. Tried:{}\n{}",
+                tried_list(&tok_js_candidates),
+                clone_hint(&manifest)
+            )
+        });
     let js_tok = tok_js_dir.join("js.tok");
-    if !js_tok.exists() {
-        panic!(
-            "tok-js feature: js.tok not found at {} — set TOK_JS_DIR \
-             to the tok-js checkout",
-            js_tok.display()
-        );
-    }
+    println!(
+        "cargo:warning=tok-js feature: using tok-js checkout {}",
+        tok_js_dir.display()
+    );
     println!("cargo:rerun-if-changed={}", js_tok.display());
     println!("cargo:rerun-if-changed={}", tok_js_dir.join("wasm_jit.tok").display());
     println!("cargo:rerun-if-changed=tok/tokjs.tok.in");
@@ -862,17 +921,30 @@ fn main() {
     let wrapper_path = out.join("tokjs.tok");
     std::fs::write(&wrapper_path, wrapper).expect("tok-js feature: write wrapper");
 
-    // tokc: TOKC may point at tokc.py (run via python3) or a binary.
-    let tokc = env::var_os("TOKC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace.join("tok-lang/tokc.py"));
-    if !tokc.exists() {
-        panic!(
-            "tok-js feature: tokc not found at {} — set TOKC to \
-             tokc.py or a tokc binary",
-            tokc.display()
-        );
-    }
+    // tokc: TOKC may point at tokc.py (run via python3) or a
+    // binary; otherwise discover ../tok-lang/tokc.py the same way.
+    let tokc_candidates: Vec<PathBuf> = match env::var_os("TOKC") {
+        Some(p) => vec![PathBuf::from(p)],
+        None => checkout_candidates(&manifest, "tok-lang", "tok-lang-ci")
+            .iter()
+            .map(|d| d.join("tokc.py"))
+            .collect(),
+    };
+    let tokc = tokc_candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!(
+                "tok-js feature: tokc not found. Tried:{}\n{}",
+                tried_list(&tokc_candidates),
+                clone_hint(&manifest)
+            )
+        });
+    println!(
+        "cargo:warning=tok-js feature: using tokc {}",
+        tokc.display()
+    );
     let mut cmd = if tokc.extension().is_some_and(|e| e == "py") {
         let mut c = Command::new("python3");
         c.arg(&tokc);
