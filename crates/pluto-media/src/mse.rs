@@ -1038,7 +1038,8 @@ impl SourceBufferState {
                     // sample_is_non_sync_sample is bit 16.
                     let depends_on = (sample_flags >> 24) & 0x3;
                     let non_sync = (sample_flags >> 16) & 0x1;
-                    let keyframe = depends_on == 2 || non_sync == 0 && track.kind == MseTrackKind::Audio;
+                    let keyframe =
+                        depends_on == 2 || non_sync == 0 && track.kind == MseTrackKind::Audio;
                     let dts = decode_time as f64 / timescale;
                     let pts = (decode_time as i64 + composition) as f64 / timescale;
                     out.push(PendingSample {
@@ -1077,9 +1078,9 @@ impl SourceBufferState {
         // when every sample then lands inside the payload;
         // otherwise pack sequentially from 0.
         let min_offset = descriptors.iter().map(|d| d.offset).min().unwrap_or(0);
-        let fits = descriptors.iter().all(|d| {
-            d.offset >= min_offset && d.offset - min_offset + d.size <= mdat.len()
-        });
+        let fits = descriptors
+            .iter()
+            .all(|d| d.offset >= min_offset && d.offset - min_offset + d.size <= mdat.len());
         let mut seq = 0usize;
         let group_base = descriptors
             .iter()
@@ -1482,12 +1483,8 @@ impl SourceBufferState {
                     VIDEO_ID => {
                         for (vid, vs, ve) in ebml_children(value) {
                             match vid {
-                                PIXEL_WIDTH_ID => {
-                                    track.width = ebml_uint(&value[vs..ve]) as u32
-                                }
-                                PIXEL_HEIGHT_ID => {
-                                    track.height = ebml_uint(&value[vs..ve]) as u32
-                                }
+                                PIXEL_WIDTH_ID => track.width = ebml_uint(&value[vs..ve]) as u32,
+                                PIXEL_HEIGHT_ID => track.height = ebml_uint(&value[vs..ve]) as u32,
                                 _ => {}
                             }
                         }
@@ -1498,9 +1495,7 @@ impl SourceBufferState {
                                 SAMPLING_FREQUENCY_ID => {
                                     track.sample_rate = ebml_float(&value[as_..ae]) as u32
                                 }
-                                CHANNELS_ID => {
-                                    track.channels = ebml_uint(&value[as_..ae]) as u32
-                                }
+                                CHANNELS_ID => track.channels = ebml_uint(&value[as_..ae]) as u32,
                                 _ => {}
                             }
                         }
@@ -1910,14 +1905,15 @@ mod tests {
         assert!(!audio.codec_private.is_empty(), "ASC from esds");
 
         let outcome = sb.append(&media).expect("media parses");
-        assert!(outcome.samples_added > 40, "samples: {}", outcome.samples_added);
+        assert!(
+            outcome.samples_added > 40,
+            "samples: {}",
+            outcome.samples_added
+        );
         let buffered = sb.buffered();
         assert_eq!(buffered.len(), 1, "one range: {buffered:?}");
         assert!(buffered[0].0.abs() < 0.1, "starts ~0: {buffered:?}");
-        assert!(
-            (buffered[0].1 - 2.0).abs() < 0.25,
-            "ends ~2s: {buffered:?}"
-        );
+        assert!((buffered[0].1 - 2.0).abs() < 0.25, "ends ~2s: {buffered:?}");
         let keyframes = sb.samples.iter().filter(|s| s.keyframe).count();
         assert!(keyframes >= 2, "keyframe flags: {keyframes}");
         assert!(sb.samples.iter().all(|s| !s.data.is_empty()));
@@ -2040,7 +2036,11 @@ mod tests {
         assert_eq!((video.width, video.height), (160, 90));
         assert_eq!(sb.audio_track().expect("opus track").codec, MseCodec::Opus);
         let outcome = sb.append(&media).expect("webm media parses");
-        assert!(outcome.samples_added > 20, "samples {}", outcome.samples_added);
+        assert!(
+            outcome.samples_added > 20,
+            "samples {}",
+            outcome.samples_added
+        );
         assert!(sb.buffered_end() > 1.5, "buffered {}", sb.buffered_end());
         assert!(sb.samples.iter().any(|s| s.keyframe));
         // …and the gate still refuses it.
@@ -2050,8 +2050,7 @@ mod tests {
     #[test]
     fn webm_vorbis_init_and_media_demux() {
         let (init, media) = split_fixture("webm-vorbis.webm");
-        let mut sb =
-            SourceBufferState::new("audio/webm; codecs=\"vorbis\"").expect("supported");
+        let mut sb = SourceBufferState::new("audio/webm; codecs=\"vorbis\"").expect("supported");
         sb.append(&init).expect("init parses");
         let audio = sb.audio_track().expect("vorbis track");
         assert_eq!(audio.codec, MseCodec::Vorbis);

@@ -40,9 +40,7 @@ impl pluto_js::bindings::fetch::FetchBackend for OriginBackend {
     fn start_fetch(
         &self,
         request: pluto_js::bindings::fetch::FetchRequest,
-        done: std::sync::mpsc::Sender<
-            pluto_js::bindings::fetch::FetchCompletion,
-        >,
+        done: std::sync::mpsc::Sender<pluto_js::bindings::fetch::FetchCompletion>,
     ) {
         let _ = done.send(pluto_js::bindings::fetch::FetchCompletion {
             id: request.id,
@@ -70,9 +68,7 @@ fn normalize_line(line: &str) -> String {
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() {
             let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_digit() || bytes[i] == b'.')
-            {
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
             if line[i..].starts_with(" ms") {
@@ -88,9 +84,7 @@ fn normalize_line(line: &str) -> String {
     out
 }
 
-fn normalize_lines(
-    console: Vec<(String, String)>,
-) -> Vec<(String, String)> {
+fn normalize_lines(console: Vec<(String, String)>) -> Vec<(String, String)> {
     console
         .into_iter()
         .map(|(level, line)| (level, normalize_line(&line)))
@@ -151,9 +145,7 @@ fn diff_async_wrap(script: &str) -> String {
     )
 }
 
-fn normalize_console(
-    console: Vec<(String, String)>,
-) -> Vec<(String, String)> {
+fn normalize_console(console: Vec<(String, String)>) -> Vec<(String, String)> {
     console
         .into_iter()
         .filter(|(level, _)| level != "error")
@@ -215,29 +207,22 @@ fn run_differential(
     mismatches
 }
 
-fn report(
-    label: &str,
-    total: usize,
-    mismatches: &[(String, String, String)],
-) {
+fn report(label: &str, total: usize, mismatches: &[(String, String, String)]) {
     if mismatches.is_empty() {
         eprintln!("worker_canvas {label}: {total}/{total} identical");
         return;
     }
-    let mut msg = format!(
-        "{} {label} mismatches of {total}:",
-        mismatches.len()
-    );
+    let mut msg = format!("{} {label} mismatches of {total}:", mismatches.len());
     for (name, quick, tok) in mismatches {
-        msg.push_str(&format!(
-            "\n--- {name}\nquick: {quick}\ntok:   {tok}"
-        ));
+        msg.push_str(&format!("\n--- {name}\nquick: {quick}\ntok:   {tok}"));
     }
     panic!("{msg}");
 }
 
 const SYNC: &[(&str, &str)] = &[
- ("worker-ctor-errors", r##"
+    (
+        "worker-ctor-errors",
+        r##"
   var out=[];
   function attempt(label,fn){
     try{var w=fn();out.push(label+"=ok/"+(w instanceof Worker)+
@@ -283,8 +268,11 @@ const SYNC: &[(&str, &str)] = &[
     (sw instanceof Worker));
   sw.terminate();
   return out.join("\n");
- "##),
- ("ctor-shape", r##"
+ "##,
+    ),
+    (
+        "ctor-shape",
+        r##"
   var out=[];
   ["Worker","MessageEvent","ErrorEvent","HTMLCanvasElement",
    "CanvasRenderingContext2D","ImageData","CanvasGradient",
@@ -331,8 +319,11 @@ const SYNC: &[(&str, &str)] = &[
     catch(e){out.push(n+"="+e.name+":"+e.message);}
   });
   return out.join("\n");
- "##),
- ("console-shape", r##"
+ "##,
+    ),
+    (
+        "console-shape",
+        r##"
   var out=[];
   out.push("tag="+console[Symbol.toStringTag]+"/"+
     Object.prototype.toString.call(console));
@@ -351,8 +342,11 @@ const SYNC: &[(&str, &str)] = &[
     Object.getOwnPropertyNames(Object.getPrototypeOf(console))
       .join(","));
   return out.join("\n");
- "##),
- ("console-format", r##"
+ "##,
+    ),
+    (
+        "console-format",
+        r##"
   console.log("hello",42,true,null,undefined);
   console.info("obj",{a:1,b:"x",c:[1,2]});
   console.warn([1,"two",{three:3}]);
@@ -370,8 +364,11 @@ const SYNC: &[(&str, &str)] = &[
   console.log(new Uint8ClampedArray([1,2,300]));
   console.log();
   return "done";
- "##),
- ("console-methods", r##"
+ "##,
+    ),
+    (
+        "console-methods",
+        r##"
   console.count();console.count();console.count("a");
   console.countReset("a");console.count("a");
   console.countReset();
@@ -396,8 +393,11 @@ const SYNC: &[(&str, &str)] = &[
   console.clear();console.profile("p");console.profileEnd();
   console.timeStamp("ts");console.dirxml({z:9});
   return "done";
- "##),
- ("message-event", r##"
+ "##,
+    ),
+    (
+        "message-event",
+        r##"
   var out=[];
   var ev=new MessageEvent("message",
     {data:{a:1},origin:"https://x.example",
@@ -435,8 +435,11 @@ const SYNC: &[(&str, &str)] = &[
   out.push([bareEe.message,bareEe.filename,bareEe.lineno,
     bareEe.colno,bareEe.error].join("|"));
   return out.join("\n");
- "##),
- ("message-channel-shape", r##"
+ "##,
+    ),
+    (
+        "message-channel-shape",
+        r##"
   var out=[];
   var ch=new MessageChannel();
   out.push("chan="+(ch instanceof MessageChannel)+"/keys="+
@@ -467,8 +470,11 @@ const SYNC: &[(&str, &str)] = &[
   ch.port1.postMessage("closed");
   out.push("closed=ok");
   return out.join("\n");
- "##),
- ("broadcast-shape", r##"
+ "##,
+    ),
+    (
+        "broadcast-shape",
+        r##"
   var out=[];
   var bc=new BroadcastChannel("shape-room");
   out.push("bc="+(bc instanceof BroadcastChannel)+"/"+
@@ -491,8 +497,11 @@ const SYNC: &[(&str, &str)] = &[
   out.push("sub="+(sb instanceof SubBc)+"/"+sb.name);
   sb.close();
   return out.join("\n");
- "##),
- ("canvas-element", r##"
+ "##,
+    ),
+    (
+        "canvas-element",
+        r##"
   var out=[];
   var c=document.getElementById("c");
   var c2=document.getElementById("c2");
@@ -532,8 +541,11 @@ const SYNC: &[(&str, &str)] = &[
   try{c.toBlob("nope");out.push("toBlob=no-throw");}
   catch(e){out.push("toBlob="+e.name+":"+e.message);}
   return out.join("\n");
- "##),
- ("canvas-ctx-shape", r##"
+ "##,
+    ),
+    (
+        "canvas-ctx-shape",
+        r##"
   var out=[];
   var c=document.getElementById("c");
   var x=c.getContext("2d");
@@ -562,8 +574,11 @@ const SYNC: &[(&str, &str)] = &[
   try{out.push(CanvasRenderingContext2D.prototype.canvas);}
   catch(e){out.push("brandGet="+e.name+":"+e.message);}
   return out.join("\n");
- "##),
- ("canvas-paint-state", r##"
+ "##,
+    ),
+    (
+        "canvas-paint-state",
+        r##"
   var out=[];
   var x=document.getElementById("c").getContext("2d");
   x.fillStyle="red";out.push("red="+x.fillStyle);
@@ -628,8 +643,11 @@ const SYNC: &[(&str, &str)] = &[
   x.restore();
   out.push("restoreEmpty="+x.lineWidth);
   return out.join("\n");
- "##),
- ("canvas-pixels", r##"
+ "##,
+    ),
+    (
+        "canvas-pixels",
+        r##"
   var out=[];
   var c=document.getElementById("c");
   var x=c.getContext("2d");
@@ -700,8 +718,11 @@ const SYNC: &[(&str, &str)] = &[
   dx.putImageData(img,0,0);
   out.push("put="+dpx(0,0));
   return out.join("\n");
- "##),
- ("canvas-image-data", r##"
+ "##,
+    ),
+    (
+        "canvas-image-data",
+        r##"
   var out=[];
   var x=document.getElementById("c").getContext("2d");
   var a=new ImageData(2,3);
@@ -764,8 +785,11 @@ const SYNC: &[(&str, &str)] = &[
   try{out.push(ImageData.prototype.width);}
   catch(e){out.push("brand="+e.name+":"+e.message);}
   return out.join("\n");
- "##),
- ("canvas-gradient-pattern-path", r##"
+ "##,
+    ),
+    (
+        "canvas-gradient-pattern-path",
+        r##"
   var out=[];
   var c=document.getElementById("c");
   var x=c.getContext("2d");
@@ -850,8 +874,11 @@ const SYNC: &[(&str, &str)] = &[
   x.fillStyle="#ffff00";x.fill();
   out.push("arcTo="+x.getImageData(7,5,1,1).data[0]);
   return out.join("\n");
- "##),
- ("canvas-errors", r##"
+ "##,
+    ),
+    (
+        "canvas-errors",
+        r##"
   var out=[];
   var c=document.getElementById("c");
   var x=c.getContext("2d");
@@ -887,11 +914,14 @@ const SYNC: &[(&str, &str)] = &[
   out.push("reset="+[x.fillStyle,x.lineWidth,
     x.getImageData(0,0,1,1).data[3],c.width].join(","));
   return out.join("\n");
- "##),
+ "##,
+    ),
 ];
 
 const ASYNC: &[(&str, &str)] = &[
- ("message-port-delivery", r##"
+    (
+        "message-port-delivery",
+        r##"
   var ch=new MessageChannel();
   ch.port1.postMessage({n:1});
   ch.port1.postMessage("second");
@@ -919,8 +949,11 @@ const ASYNC: &[(&str, &str)] = &[
     }
   };
   out.push("queued");
- "##),
- ("broadcast-delivery", r##"
+ "##,
+    ),
+    (
+        "broadcast-delivery",
+        r##"
   var a=new BroadcastChannel("async-room");
   var b=new BroadcastChannel("async-room");
   var other=new BroadcastChannel("async-other");
@@ -940,8 +973,11 @@ const ASYNC: &[(&str, &str)] = &[
       a.close();other.close();
     },0);
   },0);
- "##),
- ("canvas-to-blob", r##"
+ "##,
+    ),
+    (
+        "canvas-to-blob",
+        r##"
   var c=document.getElementById("c");
   var x=c.getContext("2d");
   x.fillStyle="#ff0000";x.fillRect(0,0,8,6);
@@ -957,8 +993,11 @@ const ASYNC: &[(&str, &str)] = &[
   c.toBlob(function(blob){
     out.push("blobJpeg:"+blob.type);
   },"image/jpeg",0.5);
- "##),
- ("worker-page-message", r##"
+ "##,
+    ),
+    (
+        "worker-page-message",
+        r##"
   var src="onmessage=function(e){postMessage({echo:e.data,"+
     "origin:e.origin,source:e.source===self,"+
     "isMsg:e instanceof MessageEvent,"+
@@ -974,7 +1013,8 @@ const ASYNC: &[(&str, &str)] = &[
   w.onerror=function(e){out.push("error:"+e.message);};
   w.postMessage({hello:"worker"});
   out.push("posted");
- "##),
+ "##,
+    ),
 ];
 
 #[test]
@@ -1023,10 +1063,7 @@ fn worker_canvas_reset_restores_shape() {
         .expect("after reset");
     let lines = realm.take_console_lines();
     tok_teardown(&mut realm);
-    assert_eq!(
-        format!("{before:?}"),
-        "String(\"function,function,true\")"
-    );
+    assert_eq!(format!("{before:?}"), "String(\"function,function,true\")");
     assert_eq!(format!("{after:?}"), "String(\"function,22\")");
     assert_eq!(
         lines,
@@ -1204,9 +1241,7 @@ fn worker_realm_shape_differential() {
         if value == JsValue::Number(2.0) {
             break tab
                 .eval_value("__out.join('\\n==\\n')")
-                .unwrap_or_else(|e| {
-                    JsValue::String(format!("host-error:{e}"))
-                });
+                .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
         }
         assert!(
             start.elapsed() < deadline,
@@ -1232,9 +1267,7 @@ fn worker_realm_shape_differential() {
         if value == JsValue::Number(2.0) {
             break realm
                 .eval_expr("__out.join('\\n==\\n')")
-                .unwrap_or_else(|e| {
-                    JsValue::String(format!("host-error:{e}"))
-                });
+                .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
         }
         assert!(
             start.elapsed() < deadline,
@@ -1292,15 +1325,11 @@ fn worker_error_and_terminate_differential() {
             // deliver, then read the final state.
             for _ in 0..20 {
                 let _ = tab.run_turn();
-                std::thread::sleep(
-                    std::time::Duration::from_millis(5),
-                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             break tab
                 .eval_value("__out.join('|')")
-                .unwrap_or_else(|e| {
-                    JsValue::String(format!("host-error:{e}"))
-                });
+                .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
         }
         assert!(
             start.elapsed() < deadline,
@@ -1324,15 +1353,11 @@ fn worker_error_and_terminate_differential() {
         if value == JsValue::Number(2.0) {
             for _ in 0..20 {
                 let _ = realm.run_turn();
-                std::thread::sleep(
-                    std::time::Duration::from_millis(5),
-                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             break realm
                 .eval_expr("__out.join('|')")
-                .unwrap_or_else(|e| {
-                    JsValue::String(format!("host-error:{e}"))
-                });
+                .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
         }
         assert!(
             start.elapsed() < deadline,

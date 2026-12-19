@@ -67,9 +67,9 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
         let mut error = None;
         for event in rx {
             match event {
-                pluto_js::bindings::fetch::FetchStreamEvent::Headers {
-                    status: s, ..
-                } => status = s,
+                pluto_js::bindings::fetch::FetchStreamEvent::Headers { status: s, .. } => {
+                    status = s
+                }
                 pluto_js::bindings::fetch::FetchStreamEvent::Chunk { bytes, .. } => {
                     body.extend_from_slice(&bytes)
                 }
@@ -215,7 +215,12 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
 /// channel; each engine's loop drains them as tasks.
 struct MockWsBackend {
     log: std::sync::Arc<Mutex<Vec<String>>>,
-    senders: Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<pluto_js::bindings::websocket::WsEvent>>>,
+    senders: Mutex<
+        std::collections::HashMap<
+            u64,
+            std::sync::mpsc::Sender<pluto_js::bindings::websocket::WsEvent>,
+        >,
+    >,
 }
 
 impl MockWsBackend {
@@ -357,9 +362,7 @@ fn diff_async_wrap(script: &str) -> String {
     )
 }
 
-fn normalize_console(
-    console: Vec<(String, String)>,
-) -> Vec<(String, String)> {
+fn normalize_console(console: Vec<(String, String)>) -> Vec<(String, String)> {
     // QuickJS logs handled promise rejections (clipboard /
     // share / stream errors) to the console error channel;
     // tok-js does not. The observable script output already
@@ -429,9 +432,17 @@ fn run_differential(
     let mut mismatches = Vec::new();
     for (name, script) in scripts {
         let (quick, tok) = if async_scripts {
-            { let q = diff_async_quick(script); let t = diff_async_tok(realm, script); (q, t) }
+            {
+                let q = diff_async_quick(script);
+                let t = diff_async_tok(realm, script);
+                (q, t)
+            }
         } else {
-            { let q = diff_quick(script); let t = diff_tok(realm, script); (q, t) }
+            {
+                let q = diff_quick(script);
+                let t = diff_tok(realm, script);
+                (q, t)
+            }
         };
         if quick != tok {
             mismatches.push((name.to_string(), quick, tok));
@@ -1478,7 +1489,9 @@ fn dom_stage_l_tok_only() {
     );
     let ws_log = ws_log.lock().unwrap().clone();
     assert!(
-        ws_log.iter().any(|line| line.contains("binary=true blobby")),
+        ws_log
+            .iter()
+            .any(|line| line.contains("binary=true blobby")),
         "ws Blob send reached backend: {ws_log:?}"
     );
     realm.set_virtual_clock(false);

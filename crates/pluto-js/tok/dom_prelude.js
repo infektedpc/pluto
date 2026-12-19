@@ -1024,7 +1024,9 @@
            "target", "currentTarget", "eventPhase",
            "defaultPrevented", "isTrusted", "timeStamp",
            "srcElement"].indexOf(k) < 0) {
-        event[k] = effective[k];
+        // Readonly event fields (R17 event ctors)
+        // already took the value from the init dict.
+        try { event[k] = effective[k]; } catch (e) {}
       }
     });
     var counter = { n: 0 };
@@ -3018,6 +3020,43 @@
     return obj;
   }
 
+  // WAAPI host hook (round R8): animation_family.js
+  // (prelude part 21) forwards Element.animate sampling
+  // to the DomHost animation engine through op 1103 —
+  // the same request_animate/waapi_control/
+  // css_animation_control/get_animations the QuickJS
+  // bindings call (bindings/dom.rs). Kind rides in b,
+  // JSON payload in c. -1/null = no host animation.
+  Object.defineProperty(globalThis, "__plutoWaapi", {
+    value: {
+      animate: function (el, specJson) {
+        try {
+          return hNum(1103, handleOf(el), "animate",
+            specJson);
+        } catch (e) { return -1; }
+      },
+      control: function (el, id, op, arg) {
+        try {
+          hNum(1103, handleOf(el), "control",
+            JSON.stringify([id, op, arg]));
+        } catch (e) { /* host gone */ }
+      },
+      cssControl: function (el, name, op, arg) {
+        try {
+          hNum(1103, handleOf(el), "cssControl",
+            JSON.stringify([name, op, arg]));
+        } catch (e) { /* host gone */ }
+      },
+      getAnimations: function (el) {
+        try {
+          return hStr(1103, handleOf(el), "list", "") ||
+            "[]";
+        } catch (e) { return "[]"; }
+      }
+    },
+    writable: true, configurable: true
+  });
+
   // --- geometry + scroll ---
   function boxMetrics(handle) {
     var s = hStr(OP_BOX_METRICS, handle);
@@ -4169,7 +4208,9 @@
              "target", "currentTarget", "eventPhase",
              "defaultPrevented", "isTrusted", "timeStamp",
              "srcElement"].indexOf(k) < 0) {
-          event[k] = effective[k];
+          // Readonly event fields (R17 event ctors)
+        // already took the value from the init dict.
+        try { event[k] = effective[k]; } catch (e) {}
         }
       });
       var counter = { n: 0 };
@@ -6475,12 +6516,12 @@ var localStorageObj = makeStorage("local");
 var sessionStorageObj = makeStorage("session");
 function fireStorageEvent(local, key, oldValue, newValue, url) {
   var Ctor = globalThis.StorageEvent || EventCtor;
-  var event = new Ctor("storage", {});
-  event.key = key;
-  event.oldValue = oldValue;
-  event.newValue = newValue;
-  event.url = url;
-  event.storageArea = local ? globalThis.localStorage : globalThis.sessionStorage;
+  var event = new Ctor("storage", {
+    key: key, oldValue: oldValue, newValue: newValue,
+    url: url,
+    storageArea: local ? globalThis.localStorage
+      : globalThis.sessionStorage
+  });
   var counter = { n: 0 };
   dispatchCore(globalThis, event, "storage", counter);
   return counter.n;
@@ -11152,9 +11193,15 @@ S.b64Decode = b64Decode;
   }
   function bufferBytesOf(value) {
     // instanceof guard: tok-js WeakMap lookups through a
-    // Proxy (typed-array views) can false-hit.
+    // Proxy (typed-array views) can false-hit. R21:
+    // SharedArrayBuffer instances are ArrayBuffer-backed
+    // objects with the SAB prototype adopted, so also
+    // accept a direct bufferState brand (views carry
+    // __plutoViewRec and stay excluded).
     if (value && typeof value === "object" &&
-        value instanceof ArrayBufferCtor) {
+        value.__plutoViewRec === undefined &&
+        (value instanceof ArrayBufferCtor ||
+         bufferState.has(value))) {
       var bytes = bufferState.get(value);
       if (bytes) return bytes;
     }
@@ -11377,8 +11424,32 @@ S.b64Decode = b64Decode;
     } else {
       if (isNaN(n) || !isFinite(n)) n = 0;
       n = Math.floor(Math.abs(n)) * (n < 0 ? -1 : 1);
-      var mod = Math.pow(2, rec.size * 8);
-      n = ((n % mod) + mod) % mod;
+      if (rec.size < 8) {
+        var mod = Math.pow(2, rec.size * 8);
+        n = ((n % mod) + mod) % mod;
+      }
+    }
+    if (rec.size === 8 && !rec.clamped) {
+      // R21: ((n % 2^64) + 2^64) % 2^64 rounds small
+      // n to 2^64 in double precision, so every
+      // BigInt64Array write landed as 0. Write the
+      // magnitude bytes, then two's-complement if
+      // negative (exact below 2^53, like viewRead).
+      var neg = n < 0;
+      var mag = Math.abs(n);
+      for (i = 0; i < 8; i++) {
+        bytes[at + i] = mag % 256;
+        mag = Math.floor(mag / 256);
+      }
+      if (neg) {
+        var carry = 1;
+        for (i = 0; i < 8; i++) {
+          var inv = 255 - bytes[at + i] + carry;
+          bytes[at + i] = inv % 256;
+          carry = Math.floor(inv / 256);
+        }
+      }
+      return;
     }
     for (i = 0; i < rec.size; i++) {
       bytes[at + i] = n % 256;
@@ -14660,6 +14731,42 @@ S.b64Decode = b64Decode;
       hostJson(OP_IDB, 0, "abort", { token: String(token) });
     }
   };
+  // Round R16: OPFS host over op 1104 (the QuickJS
+  // registry.opfsHost shape; bindings/opfs.rs).
+  registry.opfsHost = {
+    origin: function () {
+      var answer = hostJson(1104, 0, "origin");
+      return answer ? answer.value : null;
+    },
+    load: function () {
+      var answer = hostJson(1104, 0, "load");
+      return answer ? answer.value : null;
+    },
+    begin: function () {
+      var answer = hostJson(1104, 0, "begin");
+      return answer ? answer.value : null;
+    },
+    commit: function (token, state) {
+      var answer = hostJson(1104, 0, "commit",
+        { token: String(token), state: state });
+      return answer ? answer.value : "UnknownError";
+    },
+    abort: function (token) {
+      hostJson(1104, 0, "abort", { token: String(token) });
+    }
+  };
+  // Round R19: WebCodecs host over op 1105 (the
+  // QuickJS registry.webCodecsHost shape;
+  // bindings/webcodecs.rs). call(kind, requestJson)
+  // answers a JSON string in both engines.
+  registry.webCodecsHost = {
+    call: function (kind, requestJson) {
+      var answer = hostJson(1105, 0, kind,
+        JSON.parse(requestJson || "{}"));
+      return JSON.stringify(answer ||
+        { ok: false, error: "webcodecs host absent" });
+    }
+  };
   Object.defineProperty(globalThis,
     Symbol.for("pluto.registry"),
     { value: registry, configurable: true });
@@ -16605,8 +16712,40 @@ S.b64Decode = b64Decode;
     illegalGlobal("SubtleCrypto", SubtleProto));
   if (M.cryptoObj && !M.cryptoObj.__subtle) {
     Object.defineProperty(M.cryptoObj, "__subtle",
-      { value: subtle, enumerable: true });
+      { value: subtle, enumerable: true, configurable: true });
   }
+  // Round R14: host bridge for crypto_family.js (prelude
+  // part 26), which captures and deletes this global.
+  // call() is the subtle dispatch (op 1085) with errors
+  // returned, not thrown; random() is op 1081 (the
+  // getRandomValues entropy source).
+  Object.defineProperty(globalThis, "__plutoCryptoHost", {
+    value: {
+      call: function (req, data, data2) {
+        try {
+          var out = subtleCall(req, data, data2);
+          return {
+            ok: true,
+            bytes: out.bytesB64 !== undefined
+              ? b64Decode(out.bytesB64 || "") : null,
+            json: out.json, bool: out.bool
+          };
+        } catch (e) {
+          return { ok: false, name: e && e.name,
+            message: e && e.message };
+        }
+      },
+      random: function (count) {
+        var text = hStr(1081, 0, String(count));
+        if (!text && count > 0) {
+          throw new TypeError(
+            "crypto: OS RNG unavailable: /dev/urandom");
+        }
+        return b64Decode(text || "");
+      }
+    },
+    writable: true, configurable: true
+  });
 
   // --- document.fonts (fonts.rs FONTS_SHIM shapes over
   // op 1090 DomHost::fonts_state) ---
@@ -17560,17 +17699,28 @@ S.b64Decode = b64Decode;
         EventTargetProto.removeEventListener;
       swWorkers.set(key, worker);
     }
-    worker.state = info.state;
+    // defineProperty: family getter-only state absorbs
+    // this own value (round R10).
+    Object.defineProperty(worker, "state", {
+      value: info.state, writable: true,
+      configurable: true, enumerable: true
+    });
     return worker;
   }
   function refreshRegistration(registration, info) {
-    registration.scope = info.scope;
-    registration.installing =
-      makeSwWorker(info.scope, info.installing);
-    registration.waiting =
-      makeSwWorker(info.scope, info.waiting);
-    registration.active =
-      makeSwWorker(info.scope, info.active);
+    function set(prop, value) {
+      Object.defineProperty(registration, prop, {
+        value: value, writable: true,
+        configurable: true, enumerable: true
+      });
+    }
+    set("scope", info.scope);
+    set("installing",
+      makeSwWorker(info.scope, info.installing));
+    set("waiting",
+      makeSwWorker(info.scope, info.waiting));
+    set("active",
+      makeSwWorker(info.scope, info.active));
     return registration;
   }
   function makeRegistration(info) {
@@ -17759,21 +17909,45 @@ S.b64Decode = b64Decode;
     var base = swCall("cacheBaseUrl");
     return new URL(raw, base ? base.value : "").href;
   }
+  function cacheHeaderPairs(headers) {
+    var pairs = [];
+    if (headers &&
+        typeof headers.forEach === "function") {
+      headers.forEach(function (v, k) {
+        pairs.push([String(k), String(v)]);
+      });
+    }
+    return pairs;
+  }
   function cacheReqInfo(input) {
     return {
       url: cacheResolveUrl(input),
       method: input && typeof input === "object" &&
           input.method
-        ? String(input.method).toUpperCase() : "GET"
+        ? String(input.method).toUpperCase() : "GET",
+      // Round R10: request headers cross to Rust for
+      // Vary matching (authoritative backend).
+      headers: input && typeof input === "object" &&
+          input.headers
+        ? cacheHeaderPairs(input.headers) : []
     };
   }
   function cacheResponse(entry) {
     if (!entry) return undefined;
-    return new globalThis.Response(
+    var response = new globalThis.Response(
       M.bytesToUint8(b64Decode(entry.bodyB64)), {
         status: entry.status, statusText: entry.statusText,
         headers: entry.headers
       });
+    // Response.url is the stored request URL (the ctor
+    // has no url init; the host sets it internally).
+    try {
+      Object.defineProperty(response, "url", {
+        value: entry.url || "", writable: true,
+        configurable: true, enumerable: true
+      });
+    } catch (e) { /* locked */ }
+    return response;
   }
   function cachePut(cache, info, response) {
     return response.arrayBuffer().then(function (buffer) {
@@ -17789,6 +17963,7 @@ S.b64Decode = b64Decode;
         status: response.status | 0,
         statusText: String(response.statusText || ""),
         headers: headers,
+        requestHeaders: info.headers || [],
         bodyB64: b64Encode(
           M.bytesOfBufferSource(buffer) || [])
       });
@@ -17872,7 +18047,9 @@ S.b64Decode = b64Decode;
     }
     var answer = swCall("cacheMatch", {
       name: this._name, url: info.url,
-      ignoreSearch: !!(options && options.ignoreSearch)
+      ignoreSearch: !!(options && options.ignoreSearch),
+      ignoreVary: !!(options && options.ignoreVary),
+      requestHeaders: info.headers
     });
     return Promise.resolve(cacheResponse(
       answer ? answer.value : null));
@@ -17881,7 +18058,8 @@ S.b64Decode = b64Decode;
     function (request, options) {
       if (request === undefined) {
         var all = swCall("cacheMatchAll", {
-          name: this._name, url: null, ignoreSearch: false
+          name: this._name, url: null, ignoreSearch: false,
+          ignoreVary: false, requestHeaders: []
         });
         return Promise.resolve((all ? all.value : [])
           .map(cacheResponse));
@@ -17893,7 +18071,9 @@ S.b64Decode = b64Decode;
       }
       var answer = swCall("cacheMatchAll", {
         name: this._name, url: info.url,
-        ignoreSearch: !!(options && options.ignoreSearch)
+        ignoreSearch: !!(options && options.ignoreSearch),
+        ignoreVary: !!(options && options.ignoreVary),
+        requestHeaders: info.headers
       });
       return Promise.resolve((answer ? answer.value : [])
         .map(cacheResponse));
@@ -17906,24 +18086,38 @@ S.b64Decode = b64Decode;
     }
     var answer = swCall("cacheDeleteEntry", {
       name: this._name, url: info.url,
-      ignoreSearch: !!(options && options.ignoreSearch)
+      ignoreSearch: !!(options && options.ignoreSearch),
+      ignoreVary: !!(options && options.ignoreVary),
+      requestHeaders: info.headers
     });
     return Promise.resolve(!!(answer && answer.value));
   });
   defMethod(CacheProto, "keys", function (request, options) {
-    var answer = swCall("cacheKeys", { name: this._name });
-    var urls = answer ? answer.value : [];
-    if (request !== undefined) {
+    var urls;
+    if (request === undefined) {
+      var all = swCall("cacheKeys", { name: this._name });
+      urls = all ? all.value : [];
+    } else {
       var info = cacheReqInfo(request);
-      var ignoreSearch = !!(options && options.ignoreSearch);
-      var strip = function (u) { return u.split(/[?#]/)[0]; };
-      urls = urls.filter(function (u) {
-        return u === info.url ||
-          (ignoreSearch && strip(u) === strip(info.url));
+      if (info.method !== "GET" &&
+          !(options && options.ignoreMethod)) {
+        return Promise.resolve([]);
+      }
+      var answer = swCall("cacheKeys", {
+        name: this._name, url: info.url,
+        ignoreSearch: !!(options && options.ignoreSearch),
+        ignoreVary: !!(options && options.ignoreVary),
+        requestHeaders: info.headers
       });
+      urls = answer ? answer.value : [];
     }
-    return Promise.resolve(urls.map(function (u) {
-      return new globalThis.Request(u);
+    return Promise.resolve(urls.map(function (entry) {
+      // Stored requests carry their headers.
+      if (entry && typeof entry === "object") {
+        return new globalThis.Request(entry.url,
+          { headers: entry.headers });
+      }
+      return new globalThis.Request(entry);
     }));
   });
   var CacheCtor = function Cache(name) {
@@ -17963,8 +18157,12 @@ S.b64Decode = b64Decode;
         return Promise.resolve(undefined);
       }
       var answer = swCall("cacheMatch", {
-        name: null, url: info.url,
-        ignoreSearch: !!(options && options.ignoreSearch)
+        name: options && options.cacheName !== undefined
+          ? String(options.cacheName) : null,
+        url: info.url,
+        ignoreSearch: !!(options && options.ignoreSearch),
+        ignoreVary: !!(options && options.ignoreVary),
+        requestHeaders: info.headers
       });
       return Promise.resolve(cacheResponse(
         answer ? answer.value : null));
@@ -18377,23 +18575,23 @@ S.b64Decode = b64Decode;
   });
   defMethod(MediaProto, "play", function () {
     var el = this;
+    // Round R11: play() rejects with a DOMException
+    // (media.rs twin); it used to throw a synchronous
+    // ReferenceError from a bogus constructor eval.
     if (!softHandle(el)) {
-      // media.rs reject_with evals `new NotSupportedError`
-      // -- not a global in either realm, so play() throws
-      // this ReferenceError synchronously. Mirrored.
-      throw new ReferenceError(
-        "NotSupportedError is not defined");
+      return Promise.reject(domError("NotSupportedError",
+        "the element is no longer in the document"));
     }
     var answer = mediaCall(el, "play");
     if (answer.blocked) {
-      throw new ReferenceError(
-        "NotAllowedError is not defined");
+      return Promise.reject(domError("NotAllowedError",
+        "play() was blocked by the autoplay policy"));
     }
     if (!answer.started) {
-      throw new ReferenceError(
-        "NotSupportedError is not defined");
+      return Promise.reject(domError("NotSupportedError",
+        "no media source is loaded"));
     }
-    return Promise.resolve(null);
+    return Promise.resolve(undefined);
   });
   defMethod(MediaProto, "pause", function () {
     handleOf(this);
@@ -19084,42 +19282,32 @@ S.b64Decode = b64Decode;
         var name;
         try { name = domString(kind); } catch (e) { name = ""; }
         if (name !== "webgl" &&
-            name !== "experimental-webgl") {
+            name !== "experimental-webgl" &&
+            name !== "webgl2") {
           return origGetContext.call(this, kind, attrs);
         }
+        var version = name === "webgl2" ? 2 : 1;
         var h = softHandle(this);
         if (!h) return null;
         var existing = webglContexts.get(h);
-        if (existing) return existing;
-        function attrBool(attrName, fallback) {
-          if (!attrs || typeof attrs !== "object") {
-            return fallback;
-          }
-          var value = attrs[attrName];
-          if (value === undefined || value === null) {
-            return fallback;
-          }
-          return typeof value === "boolean" ? value : fallback;
+        if (existing) {
+          // WebGL1 owns the canvas; webgl2 is another mode.
+          return version === 1 ? existing : null;
         }
-        var power = attrs && typeof attrs.powerPreference ===
-            "string" ? attrs.powerPreference : "default";
-        var created = webglDispatch(h, "createContext", [
-          attrBool("alpha", true), attrBool("depth", true),
-          attrBool("stencil", false),
-          attrBool("antialias", true),
-          attrBool("premultipliedAlpha", true),
-          attrBool("preserveDrawingBuffer", false),
-          power,
-          attrBool("failIfMajorPerformanceCaveat", false)
-        ]);
+        // Attribute validation is the shared shim's
+        // (webgl.js registry.webglParseAttrs, same code
+        // QuickJS runs); it throws TypeError on a bad
+        // dictionary/enum.
+        var parsed = registry.webglParseAttrs(attrs);
+        parsed.push(version);
+        var created = webglDispatch(h, "createContext",
+          parsed);
+        if (created === "mode") return null;
         if (created !== true) {
-          firePlain(this, "webglcontextcreationerror");
-          return null;
-        }
-        if (typeof registry.createWebGlContext !==
-            "function") {
-          // webgl.js shim not lazy-installed yet (the
-          // script never named a WebGL* global).
+          registry.webglCreationError(this,
+            version === 2
+              ? "WebGL2 is not supported"
+              : "WebGL context creation failed");
           return null;
         }
         var canvas = this;

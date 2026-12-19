@@ -67,7 +67,12 @@ fn codec_name(codec: symphonia::core::codecs::CodecType) -> String {
 pub fn decode_audio(bytes: Vec<u8>) -> Result<DecodedAudio, MediaError> {
     let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let probed = symphonia::default::get_probe()
-        .format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &Hint::new(),
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| match e {
             Error::Unsupported(msg) => MediaError::Unsupported(msg.to_string()),
             _ => MediaError::Demux(e.to_string()),

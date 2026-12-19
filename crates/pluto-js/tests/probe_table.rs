@@ -66,8 +66,11 @@ fn probe_table_tok_vs_quickjs() {
     ] {
         assert!(find(name).passed, "{name}: {}", find(name).detail);
     }
-    assert!(find("array-fromAsync").passed,
-            "array-fromAsync: {}", find("array-fromAsync").detail);
+    assert!(
+        find("array-fromAsync").passed,
+        "array-fromAsync: {}",
+        find("array-fromAsync").detail
+    );
     for name in ["temporal", "decorators"] {
         assert!(!find(name).passed, "{name} unexpectedly passes");
     }

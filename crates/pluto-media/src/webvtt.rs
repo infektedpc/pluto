@@ -172,13 +172,12 @@ fn parse_timings(line: &str) -> Result<(f64, f64, String), String> {
     let (left, right) = line
         .split_once("-->")
         .ok_or_else(|| format!("bad WebVTT timing line: {line}"))?;
-    let start = parse_timestamp(left.trim())
-        .ok_or_else(|| format!("bad WebVTT start time: {left}"))?;
+    let start =
+        parse_timestamp(left.trim()).ok_or_else(|| format!("bad WebVTT start time: {left}"))?;
     let right = right.trim();
     let mut parts = right.splitn(2, |c: char| c.is_whitespace());
     let end_s = parts.next().unwrap_or("");
-    let end = parse_timestamp(end_s)
-        .ok_or_else(|| format!("bad WebVTT end time: {end_s}"))?;
+    let end = parse_timestamp(end_s).ok_or_else(|| format!("bad WebVTT end time: {end_s}"))?;
     let settings = parts.next().unwrap_or("").trim().to_string();
     if end < start {
         return Err(format!("WebVTT cue ends before it starts: {line}"));
@@ -195,7 +194,11 @@ fn parse_timestamp(s: &str) -> Option<f64> {
     let ms: f64 = frac.parse().ok()?;
     let fields: Vec<&str> = main.split(':').collect();
     let (h, m, sec) = match fields.len() {
-        2 => (0.0, fields[0].parse::<f64>().ok()?, fields[1].parse::<f64>().ok()?),
+        2 => (
+            0.0,
+            fields[0].parse::<f64>().ok()?,
+            fields[1].parse::<f64>().ok()?,
+        ),
         3 => (
             fields[0].parse::<f64>().ok()?,
             fields[1].parse::<f64>().ok()?,

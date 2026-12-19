@@ -220,10 +220,7 @@ impl WebmDemux {
                     _ => WebmTrackKind::Other,
                 };
                 let (width, height) = match t.video() {
-                    Some(v) => (
-                        Some(v.pixel_width().get()),
-                        Some(v.pixel_height().get()),
-                    ),
+                    Some(v) => (Some(v.pixel_width().get()), Some(v.pixel_height().get())),
                     None => (None, None),
                 };
                 WebmTrackInfo {
@@ -264,10 +261,7 @@ mod tests {
         let avcc: &[u8] = &[0, 0, 0, 2, 0x65, 0x88, 0, 0, 0, 1, 0x41];
         let mut out = Vec::new();
         avcc_to_annexb(avcc, &mut out).expect("parses");
-        assert_eq!(
-            out,
-            vec![0, 0, 0, 1, 0x65, 0x88, 0, 0, 0, 1, 0x41]
-        );
+        assert_eq!(out, vec![0, 0, 0, 1, 0x65, 0x88, 0, 0, 0, 1, 0x41]);
     }
 
     #[test]

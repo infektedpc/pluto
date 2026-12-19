@@ -130,8 +130,8 @@ fn diff_async_quick(script: &str) -> String {
     // as ("error", stack) lines; tok-js records the bare
     // message in script_errors. Compare counts and levels,
     // not stack text.
-    let errors = tab.script_errors().len()
-        + console.iter().filter(|(level, _)| level == "error").count();
+    let errors =
+        tab.script_errors().len() + console.iter().filter(|(level, _)| level == "error").count();
     let console: Vec<_> = console
         .into_iter()
         .map(|(level, message)| {
@@ -260,8 +260,8 @@ fn diff_host_step_quick(script: &str) -> String {
         .eval_value("__diffOut.join('|')")
         .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
     let console = tab.take_console_lines();
-    let errors = tab.script_errors().len()
-        + console.iter().filter(|(level, _)| level == "error").count();
+    let errors =
+        tab.script_errors().len() + console.iter().filter(|(level, _)| level == "error").count();
     let console: Vec<_> = console
         .into_iter()
         .map(|(level, message)| {
@@ -354,11 +354,7 @@ fn async_match(quick: &str, tok: &str) -> bool {
     stripped.as_deref() == Some(tok)
 }
 
-fn report_differential(
-    stage: &str,
-    total: usize,
-    mismatches: &[(String, String, String)],
-) {
+fn report_differential(stage: &str, total: usize, mismatches: &[(String, String, String)]) {
     println!(
         "dom stage {stage} differential: {}/{} scripts match",
         total - mismatches.len(),
@@ -949,13 +945,8 @@ fn dom_stage_i_differential() {
             mismatches.push((name.to_string(), quick, tok));
         }
     }
-    mismatches.extend(run_differential_host_step(
-        &mut realm,
-        DOM_STAGE_I_HOST,
-    ));
-    let total = DOM_STAGE_I_SYNC.len()
-        + DOM_STAGE_I_ASYNC.len()
-        + DOM_STAGE_I_HOST.len();
+    mismatches.extend(run_differential_host_step(&mut realm, DOM_STAGE_I_HOST));
+    let total = DOM_STAGE_I_SYNC.len() + DOM_STAGE_I_ASYNC.len() + DOM_STAGE_I_HOST.len();
     report_differential("I", total, &mismatches);
 }
 
@@ -1799,7 +1790,7 @@ const DOM_STAGE_K_SYNC: &[(&str, &str)] = &[
       r.selectNodeContents(para);
       var rects = r.getClientRects();
       var box = r.getBoundingClientRect();
-      var out = [Array.isArray(rects), rects.length,
+      var out = [rects instanceof DOMRectList, rects.length,
         rects[0].x, rects[0].y, rects[0].width,
         rects[0].height, rects[0].right, rects[0].bottom,
         box.width, box.height];

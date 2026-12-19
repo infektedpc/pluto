@@ -1,4 +1,4 @@
-//! H.264 video decoding via openh264.
+//! H.264 video decoding + encoding via openh264.
 //!
 //! One [`H264Decoder`] owns one video stream. Feed it Annex B
 //! access units (see [`crate::demux::avcc_to_annexb`] for the
@@ -127,6 +127,105 @@ fn to_frame(
     }
 }
 
+/// One encoded access unit: Annex B bytes (SPS/PPS ride
+/// with keyframes) plus whether it is a keyframe.
+pub struct EncodedAccessUnit {
+    pub annexb: Vec<u8>,
+    pub keyframe: bool,
+}
+
+/// An H.264 encoder for one video stream (round R19
+/// WebCodecs: the host codec behind `VideoEncoder`
+/// avc1 configs — openh264 was already in the tree for
+/// decoding, its encoder is the same vendored library).
+/// Input is I420 planes at the configured dimensions
+/// (even width/height, the 4:2:0 constraint); output is
+/// Annex B. No other video codec exists in this tree
+/// (VP8/VP9/AV1/HEVC have no encoder here), and the JS
+/// family reports those configs unsupported honestly.
+pub struct H264Encoder {
+    inner: openh264::encoder::Encoder,
+    width: usize,
+    height: usize,
+}
+
+impl H264Encoder {
+    pub fn new(
+        width: u32,
+        height: u32,
+        bitrate_bps: u32,
+        framerate: f32,
+    ) -> Result<Self, MediaError> {
+        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+            return Err(MediaError::Unsupported(format!(
+                "h264 encoder dimensions must be even and non-zero, got {width}x{height}"
+            )));
+        }
+        let mut config = openh264::encoder::EncoderConfig::new().skip_frames(false);
+        if bitrate_bps > 0 {
+            config = config
+                .bitrate(openh264::encoder::BitRate::from_bps(bitrate_bps))
+                .rate_control_mode(openh264::encoder::RateControlMode::Bitrate);
+        }
+        if framerate > 0.0 {
+            config = config.max_frame_rate(openh264::encoder::FrameRate::from_hz(framerate));
+        }
+        let inner = openh264::encoder::Encoder::with_api_config(
+            openh264::OpenH264API::from_source(),
+            config,
+        )?;
+        Ok(Self {
+            inner,
+            width: width as usize,
+            height: height as usize,
+        })
+    }
+
+    /// Encode one I420 frame. `i420` is the packed planes
+    /// (Y `w*h`, then U and V `(w/2)*(h/2)` each, no
+    /// stride padding). `keyframe` forces an IDR.
+    pub fn encode_i420(
+        &mut self,
+        i420: &[u8],
+        keyframe: bool,
+    ) -> Result<EncodedAccessUnit, MediaError> {
+        let (w, h) = (self.width, self.height);
+        let y_len = w * h;
+        let uv_len = (w / 2) * (h / 2);
+        if i420.len() < y_len + 2 * uv_len {
+            return Err(MediaError::Decode(format!(
+                "i420 frame too small: {} bytes for {w}x{h}",
+                i420.len()
+            )));
+        }
+        if keyframe {
+            self.inner.force_intra_frame();
+        }
+        let yuv = openh264::formats::YUVSlices::new(
+            (
+                &i420[..y_len],
+                &i420[y_len..y_len + uv_len],
+                &i420[y_len + uv_len..y_len + 2 * uv_len],
+            ),
+            (w, h),
+            (w, w / 2, w / 2),
+        );
+        let stream = self.inner.encode(&yuv)?;
+        let annexb = stream.to_vec();
+        // Keyframe = an IDR slice NAL (type 5) is present.
+        let key = annexb
+            .windows(4)
+            .any(|win| win[0] == 0 && win[1] == 0 && win[2] == 0 && win[3] == 1)
+            && annexb
+                .windows(5)
+                .any(|win| win[..4] == [0, 0, 0, 1] && win[4] & 0x1f == 5);
+        Ok(EncodedAccessUnit {
+            annexb,
+            keyframe: key,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,17 +267,71 @@ mod tests {
                 decoded += 1;
             }
         }
-        let flushed = decoder.flush(1, 1000.0, 40.0, true).expect("flush succeeds");
+        let flushed = decoder
+            .flush(1, 1000.0, 40.0, true)
+            .expect("flush succeeds");
         decoded += flushed.len() as u32;
 
         assert!(decoded > 0, "at least one real frame decoded");
         let frame = first.expect("a first frame exists");
         assert_eq!(frame.width, 640);
         assert_eq!(frame.height, 360);
-        assert_eq!(frame.y.len(), frame.height as usize * frame.y_stride as usize);
-        assert_eq!(frame.u.len(), (frame.height as usize / 2) * frame.uv_stride as usize);
-        assert_eq!(frame.v.len(), (frame.height as usize / 2) * frame.uv_stride as usize);
-        assert_eq!(frame.payload_bytes(), frame.y.len() + frame.u.len() + frame.v.len());
+        assert_eq!(
+            frame.y.len(),
+            frame.height as usize * frame.y_stride as usize
+        );
+        assert_eq!(
+            frame.u.len(),
+            (frame.height as usize / 2) * frame.uv_stride as usize
+        );
+        assert_eq!(
+            frame.v.len(),
+            (frame.height as usize / 2) * frame.uv_stride as usize
+        );
+        assert_eq!(
+            frame.payload_bytes(),
+            frame.y.len() + frame.u.len() + frame.v.len()
+        );
         assert!(frame.origin_clean, "fixture is same-origin");
+    }
+
+    #[test]
+    fn h264_encoder_round_trips_through_decoder() {
+        // R19 WebCodecs host proof: encode solid I420
+        // frames, decode them back, luma survives.
+        let (w, h) = (64u32, 48u32);
+        let mut encoder = H264Encoder::new(w, h, 500_000, 30.0).expect("encoder creates");
+        let y_len = (w * h) as usize;
+        let uv_len = ((w / 2) * (h / 2)) as usize;
+        let mut i420 = vec![128u8; y_len + 2 * uv_len];
+        i420[..y_len].fill(200);
+        let first = encoder.encode_i420(&i420, true).expect("keyframe encodes");
+        assert!(first.keyframe, "first frame is a keyframe");
+        assert!(!first.annexb.is_empty());
+        let second = encoder.encode_i420(&i420, false).expect("delta encodes");
+        assert!(!second.annexb.is_empty());
+        let mut decoder = H264Decoder::new().expect("decoder creates");
+        let mut frames = Vec::new();
+        for unit in [&first, &second] {
+            if let Some(frame) = decoder
+                .decode(&unit.annexb, 1, 0.0, 33.0, true)
+                .expect("decode succeeds")
+            {
+                frames.push(frame);
+            }
+        }
+        frames.extend(decoder.flush(1, 66.0, 33.0, true).expect("flush"));
+        assert!(!frames.is_empty(), "at least one frame decoded");
+        let frame = &frames[0];
+        assert_eq!((frame.width, frame.height), (w, h));
+        let center = frame.y[(h as usize / 2) * frame.y_stride as usize + w as usize / 2];
+        assert!(
+            (i32::from(center) - 200).abs() <= 12,
+            "decoded luma {center} near encoded 200"
+        );
+        assert!(
+            H264Encoder::new(63, 48, 0, 0.0).is_err(),
+            "odd width rejected"
+        );
     }
 }

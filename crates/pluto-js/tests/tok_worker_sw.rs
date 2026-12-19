@@ -1038,7 +1038,10 @@ navigator.serviceWorker.register('/sw.js').then(function () {
             "https://example.com/api",
             pluto_ipc::Destination::Fetch,
         );
-        assert_eq!(outcome_text(&outcome), "200|content-type=text/plain;charset=UTF-8|with:1");
+        assert_eq!(
+            outcome_text(&outcome),
+            "200|content-type=text/plain;charset=UTF-8|with:1"
+        );
     }
 
     // SW crash/EOF: terminate during a pending fetch
@@ -1131,7 +1134,10 @@ navigator.serviceWorker.register('/sw.js').then(function () {
             "https://example.com/offline",
             pluto_ipc::Destination::Document,
         );
-        assert_eq!(outcome_text(&outcome), "200|content-type=text/plain;charset=UTF-8|from-persisted-tok-sw");
+        assert_eq!(
+            outcome_text(&outcome),
+            "200|content-type=text/plain;charset=UTF-8|from-persisted-tok-sw"
+        );
         assert!(manager2.unregister(ORIGIN));
     }
 }

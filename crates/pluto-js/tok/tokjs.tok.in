@@ -173,6 +173,154 @@ fn tokjsInstallDom() -> bool !io {
   // tok-js/runtime/wasm_family.js in the CLI prelude).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE18_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 19: WebAudio family (webaudio_family.js,
+  // verbatim in QuickJS via api178.rs; the worker overlay
+  // re-invokes __plutoWebAudioApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE19_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 20: Selection/Range/DataTransfer/clipboard
+  // family (selection_family.js, verbatim in QuickJS via
+  // api178.rs; the worker overlay re-invokes
+  // __plutoSelectionApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE20_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 21: Animation/WAAPI family
+  // (animation_family.js, verbatim in QuickJS via
+  // api178.rs; the worker overlay re-invokes
+  // __plutoAnimationApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE21_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 22: ServiceWorker/Cache family
+  // (service_worker_family.js, verbatim in QuickJS via
+  // api178.rs; the worker overlay re-invokes
+  // __plutoSwFamilyApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE22_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 23: Media + components family
+  // (media_components_family.js, verbatim in QuickJS
+  // via api178.rs; the worker overlay re-invokes
+  // __plutoMediaComponentsApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE23_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 24: Permissions + devices family
+  // (permissions_devices_family.js, verbatim in
+  // QuickJS via api178.rs; the worker overlay
+  // re-invokes __plutoPermissionsDevicesApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE24_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 25: WebRTC family (webrtc_family.js,
+  // verbatim in QuickJS via api178.rs; the worker
+  // overlay re-invokes __plutoWebRtcApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE25_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 26: Crypto/SubtleCrypto family
+  // (crypto_family.js, verbatim in QuickJS via
+  // api178.rs; captures the __plutoCryptoHost bridge the
+  // part-11 subtle section seeds over op 1085).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE26_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 27: File/payment/identity/speech family
+  // (file_payment_family.js, verbatim in QuickJS via
+  // api178.rs; OPFS host seeded in dom_prelude over
+  // op 1104; the worker overlay re-invokes
+  // __plutoFilePaymentApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE27_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Part 28: file/payment family tail (OffscreenCanvas
+  // + VideoFrame/AudioData + worker shaping; split at
+  // the family marker, see build.rs).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE28_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Parts 29/30/31: long-tail family (tail_family.js,
+  // verbatim in QuickJS via api178.rs; split at the
+  // family markers for bytecode budget, see build.rs;
+  // the worker overlay re-invokes
+  // __plutoTailApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE29_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE30_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE31_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Parts 32/33/34: CSS Typed OM + Houdini-ish +
+  // CSSOM tail family (typed_om_family.js, verbatim
+  // in QuickJS via api178.rs; split at the family
+  // markers for bytecode budget, see build.rs; the
+  // worker overlay re-invokes
+  // __plutoTypedOmApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE32_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE33_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE34_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Parts 35/36/37: WebCodecs family
+  // (webcodecs_family.js, verbatim in QuickJS via
+  // api178.rs; split at the family markers for
+  // bytecode budget, see build.rs; codec host seeded
+  // in dom_prelude over op 1105; the worker overlay
+  // re-invokes __plutoWebCodecsApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE35_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE36_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE37_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Parts 38/39/40: devices family
+  // (devices_family.js, verbatim in QuickJS via
+  // api178.rs; split at the family markers for
+  // bytecode budget, see build.rs; the worker
+  // overlay re-invokes __plutoDevicesApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE38_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE39_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE40_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  // Parts 41/42/43/44/45: popover/dialog depth +
+  // FileSystemObserver + SAB/Atomics family
+  // (popover_fsobs_family.js, verbatim in QuickJS
+  // via api178.rs; split at the family markers for
+  // bytecode budget, see build.rs; the worker
+  // overlay re-invokes
+  // __plutoPopoverFsobsApplyWorker).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE41_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE42_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE43_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE44_JS@")
+  if jsLastErrorKind() != 0 { ret false }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE45_JS@")
   ret jsLastErrorKind() == 0
 }
 

@@ -36,7 +36,10 @@ pub fn yuv420_to_rgba(frame: &VideoFrame) -> Option<Vec<u8>> {
         return None;
     }
     let uv_h = h.div_ceil(2);
-    if frame.y.len() < y_stride * h || frame.u.len() < uv_stride * uv_h || frame.v.len() < uv_stride * uv_h {
+    if frame.y.len() < y_stride * h
+        || frame.u.len() < uv_stride * uv_h
+        || frame.v.len() < uv_stride * uv_h
+    {
         return None;
     }
     let mut rgba = vec![0u8; w * h * 4];

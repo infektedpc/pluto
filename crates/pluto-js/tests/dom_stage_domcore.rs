@@ -1025,9 +1025,7 @@ fn dom_core_sync_differential() {
         mismatches.len(),
         mismatches
             .iter()
-            .map(|(name, quick, tok)| {
-                format!("--- {name}\nquick: {quick}\ntok:   {tok}")
-            })
+            .map(|(name, quick, tok)| { format!("--- {name}\nquick: {quick}\ntok:   {tok}") })
             .collect::<Vec<_>>()
             .join("\n")
     );
@@ -1043,9 +1041,7 @@ fn dom_core_async_differential() {
         mismatches.len(),
         mismatches
             .iter()
-            .map(|(name, quick, tok)| {
-                format!("--- {name}\nquick: {quick}\ntok:   {tok}")
-            })
+            .map(|(name, quick, tok)| { format!("--- {name}\nquick: {quick}\ntok:   {tok}") })
             .collect::<Vec<_>>()
             .join("\n")
     );
@@ -1066,6 +1062,3 @@ fn dom_core_reset_restores_shape() {
         "unexpected shape: {first}"
     );
 }
-
-
-

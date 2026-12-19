@@ -1144,9 +1144,7 @@ impl ParentHost {
         if let Some(endpoint) = slot.as_ref() {
             return endpoint.id;
         }
-        let endpoint = Arc::new(crate::broadcast::BroadcastEndpoint::register(
-            &self.origin,
-        ));
+        let endpoint = Arc::new(crate::broadcast::BroadcastEndpoint::register(&self.origin));
         let id = endpoint.id;
         *slot = Some(Arc::clone(&endpoint));
         drop(slot);
@@ -1297,7 +1295,18 @@ impl ParentHost {
     }
 
     fn idb(&self, payload: &Value) -> Result<Value, (String, String)> {
-        let backend = crate::bindings::indexed_db::global_backend();
+        self.store(payload, crate::bindings::indexed_db::global_backend())
+    }
+
+    fn opfs(&self, payload: &Value) -> Result<Value, (String, String)> {
+        self.store(payload, crate::bindings::opfs::global_backend())
+    }
+
+    fn store(
+        &self,
+        payload: &Value,
+        backend: std::sync::Arc<dyn crate::bindings::indexed_db::IdbBackend>,
+    ) -> Result<Value, (String, String)> {
         let origin = &self.origin;
         let op = json_text(payload, "op");
         let value = match op.as_str() {
@@ -1332,11 +1341,39 @@ impl ParentHost {
         payload: &Value,
         writer: &FrameWriter,
     ) -> Option<Result<Value, (String, String)>> {
-        use crate::bindings::service_worker::CachedResponseData;
+        use crate::bindings::service_worker::{CacheQuery, CachedResponseData};
         let kind = json_text(payload, "kind");
         let request = payload.get("request").cloned().unwrap_or(Value::Null);
         let origin = &self.origin;
         let backend = self.manager.backend();
+        let header_pairs = |name: &str| -> Vec<(String, String)> {
+            request
+                .get(name)
+                .and_then(|v| v.as_array())
+                .map(|pairs| {
+                    pairs
+                        .iter()
+                        .filter_map(|pair| {
+                            Some((
+                                pair.get(0)?.as_str()?.to_string(),
+                                pair.get(1)?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let query = CacheQuery {
+            ignore_search: request
+                .get("ignoreSearch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            ignore_vary: request
+                .get("ignoreVary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            request_headers: header_pairs("requestHeaders"),
+        };
         let entry_json = |entry: &CachedResponseData| {
             json!({
                 "url": entry.url, "status": entry.status,
@@ -1355,26 +1392,12 @@ impl ParentHost {
             "cacheHas" => json!(backend.cache_has(origin, &json_text(&request, "name"))),
             "cacheDelete" => json!(backend.cache_delete(origin, &json_text(&request, "name"))),
             "cachePut" => {
-                let headers: Vec<(String, String)> = request
-                    .get("headers")
-                    .and_then(|v| v.as_array())
-                    .map(|pairs| {
-                        pairs
-                            .iter()
-                            .filter_map(|pair| {
-                                Some((
-                                    pair.get(0)?.as_str()?.to_string(),
-                                    pair.get(1)?.as_str()?.to_string(),
-                                ))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let entry = CachedResponseData {
                     url: json_text(&request, "url"),
                     status: request.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
                     status_text: json_text(&request, "statusText"),
-                    headers,
+                    headers: header_pairs("headers"),
+                    request_headers: header_pairs("requestHeaders"),
                     body: b64_decode(&json_text(&request, "bodyB64")),
                 };
                 json!(
@@ -1388,10 +1411,7 @@ impl ParentHost {
                     origin,
                     request.get("name").and_then(|v| v.as_str()),
                     &json_text(&request, "url"),
-                    request
-                        .get("ignoreSearch")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
+                    &query,
                 );
                 match found {
                     Some(entry) => entry_json(&entry),
@@ -1403,25 +1423,34 @@ impl ParentHost {
                     origin,
                     &json_text(&request, "name"),
                     request.get("url").and_then(|v| v.as_str()),
-                    request
-                        .get("ignoreSearch")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
+                    &query,
                 );
                 json!(entries.iter().map(entry_json).collect::<Vec<_>>())
             }
-            "cacheDeleteEntry" => json!(
-                backend.cache_delete_entry(
+            "cacheDeleteEntry" => json!(backend.cache_delete_entry(
+                origin,
+                &json_text(&request, "name"),
+                &json_text(&request, "url"),
+                &query,
+            )),
+            "cacheKeys" => {
+                let name = json_text(&request, "name");
+                let entries = backend.cache_match_all(
                     origin,
-                    &json_text(&request, "name"),
-                    &json_text(&request, "url"),
-                    request
-                        .get("ignoreSearch")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
+                    &name,
+                    request.get("url").and_then(|v| v.as_str()),
+                    &query,
+                );
+                json!(
+                    entries
+                        .into_iter()
+                        .map(|entry| json!({
+                            "url": entry.url,
+                            "headers": entry.request_headers,
+                        }))
+                        .collect::<Vec<_>>()
                 )
-            ),
-            "cacheKeys" => json!(backend.cache_keys(origin, &json_text(&request, "name"))),
+            }
             "cacheBypassFetch" => {
                 // Async: blocking fetch on a helper thread,
                 // rpcResult when it lands (the child thread
@@ -1582,6 +1611,7 @@ impl RpcHost for ParentHost {
                 Some(Ok(Value::Null))
             }
             "idb" => Some(self.idb(payload)),
+            "opfs" => Some(self.opfs(payload)),
             "cache" => self.cache(payload, writer),
             "importScripts" => Some(self.import_scripts(payload)),
             "clientsClaim" => {
@@ -3449,11 +3479,14 @@ impl FetchBackend for ProxyFetchBackend {
 /// the reader thread delivers the reply.
 struct ProxyIdbBackend {
     rpc: ChildRpc,
+    /// RPC kind: "idb" (IndexedDB) or "opfs" (round
+    /// R16) — both are whole-state stores parent-side.
+    kind: &'static str,
 }
 
 impl crate::bindings::indexed_db::IdbBackend for ProxyIdbBackend {
     fn load(&self, _origin: &str) -> Option<String> {
-        let answer = self.rpc.call("idb", &json!({ "op": "load" })).ok()?;
+        let answer = self.rpc.call(self.kind, &json!({ "op": "load" })).ok()?;
         answer
             .get("value")
             .and_then(|v| v.as_str())
@@ -3461,7 +3494,7 @@ impl crate::bindings::indexed_db::IdbBackend for ProxyIdbBackend {
     }
 
     fn begin(&self, _origin: &str) -> Option<(u64, Option<String>)> {
-        let answer = self.rpc.call("idb", &json!({ "op": "begin" })).ok()?;
+        let answer = self.rpc.call(self.kind, &json!({ "op": "begin" })).ok()?;
         let value = answer.get("value")?;
         let token = value.get("token")?.as_str()?.parse::<u64>().ok()?;
         let state = value
@@ -3480,7 +3513,7 @@ impl crate::bindings::indexed_db::IdbBackend for ProxyIdbBackend {
         let answer = self
             .rpc
             .call(
-                "idb",
+                self.kind,
                 &json!({ "op": "commit", "token": token.to_string(), "state": state }),
             )
             .map_err(|_| crate::bindings::indexed_db::IdbError::Unknown)?;
@@ -3562,8 +3595,8 @@ impl ChildRpc {
                 crate::tok_host::queue_worker_close();
                 json!({ "ok": true }).to_string()
             }
-            "clientPostMessage" | "regUpdate" | "regUnregister"
-            | "broadcastPost" | "broadcastSubscribe" => {
+            "clientPostMessage" | "regUpdate" | "regUnregister" | "broadcastPost"
+            | "broadcastSubscribe" => {
                 self.event(kind, &payload);
                 json!({ "ok": true }).to_string()
             }
@@ -3683,7 +3716,14 @@ fn run_worker_child(fd: Option<i32>) -> i32 {
         origin: Some(pluto_ipc::Origin::from_url(&url)),
         senders: Arc::clone(&fetch_senders),
     }));
-    realm.set_idb_backend(Arc::new(ProxyIdbBackend { rpc: rpc.clone() }));
+    realm.set_idb_backend(Arc::new(ProxyIdbBackend {
+        rpc: rpc.clone(),
+        kind: "idb",
+    }));
+    realm.set_opfs_backend(Arc::new(ProxyIdbBackend {
+        rpc: rpc.clone(),
+        kind: "opfs",
+    }));
     {
         let bridge_rpc = rpc.clone();
         crate::tok_host::set_child_rpc_hook(Arc::new(move |kind, payload| {
@@ -3949,10 +3989,7 @@ fn run_worker_child(fd: Option<i32>) -> i32 {
                             .cloned()
                             .unwrap_or(Value::Null),
                     });
-                    let _ = realm.call_worker_host(
-                        "__plutoBcDeliver",
-                        &payload.to_string(),
-                    );
+                    let _ = realm.call_worker_host("__plutoBcDeliver", &payload.to_string());
                 }
                 ChildCommand::OpResult(frame) => {
                     let payload = json!({

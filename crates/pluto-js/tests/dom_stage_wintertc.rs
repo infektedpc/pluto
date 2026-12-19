@@ -30,7 +30,8 @@ fn realm() -> (std::sync::MutexGuard<'static, ()>, TokJsRealm) {
     (guard, TokJsRealm::new().expect("claim tok-js realm"))
 }
 
-const DIFF_DOC: &str = "<!doctype html><html><head><title>Test Page</title></head><body></body></html>";
+const DIFF_DOC: &str =
+    "<!doctype html><html><head><title>Test Page</title></head><body></body></html>";
 
 fn diff_host() -> pluto_js::bindings::test_host::TestHost {
     pluto_js::bindings::test_host::TestHost::from_html(DIFF_DOC)
@@ -46,9 +47,7 @@ impl pluto_js::bindings::fetch::FetchBackend for OriginBackend {
     fn start_fetch(
         &self,
         request: pluto_js::bindings::fetch::FetchRequest,
-        done: std::sync::mpsc::Sender<
-            pluto_js::bindings::fetch::FetchCompletion,
-        >,
+        done: std::sync::mpsc::Sender<pluto_js::bindings::fetch::FetchCompletion>,
     ) {
         let _ = done.send(pluto_js::bindings::fetch::FetchCompletion {
             id: request.id,
@@ -122,9 +121,7 @@ fn diff_async_wrap(script: &str) -> String {
     )
 }
 
-fn normalize_console(
-    console: Vec<(String, String)>,
-) -> Vec<(String, String)> {
+fn normalize_console(console: Vec<(String, String)>) -> Vec<(String, String)> {
     console
         .into_iter()
         .filter(|(level, _)| level != "error")
@@ -201,7 +198,9 @@ fn report(label: &str, total: usize, mismatches: &[(String, String, String)]) {
 }
 
 const SYNC: &[(&str, &str)] = &[
-    ("wintertc-presence", r##"
+    (
+        "wintertc-presence",
+        r##"
       var ifaces = ["AbortController","AbortSignal","Event",
         "EventTarget","CustomEvent","ErrorEvent",
         "MessageChannel","MessageEvent","MessagePort",
@@ -239,8 +238,11 @@ const SYNC: &[(&str, &str)] = &[
         "/" + globals.length + " missingG=" +
         missingG.join(",") + " ua=" +
         (navigator.userAgent.indexOf("Pluto/") === 0);
-    "##),
-    ("domexception-shape", r##"
+    "##,
+    ),
+    (
+        "domexception-shape",
+        r##"
       var out = [];
       var e = new DOMException("m", "AbortError");
       out.push([e instanceof DOMException, e instanceof Error,
@@ -281,8 +283,11 @@ const SYNC: &[(&str, &str)] = &[
           err.name + "/" + err.code);
       }
       return out.join("|");
-    "##),
-    ("promise-rejection-event-shape", r##"
+    "##,
+    ),
+    (
+        "promise-rejection-event-shape",
+        r##"
       var out = [];
       var p = Promise.resolve(1);
       var pre = new PromiseRejectionEvent("unhandledrejection",
@@ -313,8 +318,11 @@ const SYNC: &[(&str, &str)] = &[
         sub instanceof PromiseRejectionEvent, sub.reason]
         .join("/"));
       return out.join("|");
-    "##),
-    ("handler-props-shape", r##"
+    "##,
+    ),
+    (
+        "handler-props-shape",
+        r##"
       var out = [];
       ["onerror","onunhandledrejection",
        "onrejectionhandled"].forEach(function (prop) {
@@ -337,8 +345,11 @@ const SYNC: &[(&str, &str)] = &[
       globalThis.onrejectionhandled = null;
       out.push("clear=" + globalThis.onrejectionhandled);
       return out.join("|");
-    "##),
-    ("report-error", r##"
+    "##,
+    ),
+    (
+        "report-error",
+        r##"
       var out = [];
       window.addEventListener("error", function (e) {
         out.push("listener:" + e.type + ":" + e.message +
@@ -361,8 +372,11 @@ const SYNC: &[(&str, &str)] = &[
       out.push("after-nocancel");
       window.onerror = null;
       return out.join("|");
-    "##),
-    ("urlpattern-shape", r##"
+    "##,
+    ),
+    (
+        "urlpattern-shape",
+        r##"
       var out = [];
       var u = new URLPattern({ pathname: "/books/:id" });
       out.push([u.protocol, u.username, u.password,
@@ -398,8 +412,11 @@ const SYNC: &[(&str, &str)] = &[
         sub instanceof URLPattern,
         sub.test("https://e.com/x")].join("/"));
       return out.join("|");
-    "##),
-    ("urlpattern-string-base", r##"
+    "##,
+    ),
+    (
+        "urlpattern-string-base",
+        r##"
       var out = [];
       var u = new URLPattern(
         "https://*.example.com/books/:id");
@@ -434,8 +451,11 @@ const SYNC: &[(&str, &str)] = &[
       out.push("empty=" + JSON.stringify(empty.pathname) +
         "/" + empty.test("https://e.com/"));
       return out.join("|");
-    "##),
-    ("urlpattern-groups", r##"
+    "##,
+    ),
+    (
+        "urlpattern-groups",
+        r##"
       var out = [];
       function show(label, pattern, url) {
         var u = new URLPattern(pattern);
@@ -476,8 +496,11 @@ const SYNC: &[(&str, &str)] = &[
       out.push("port=" + JSON.stringify(
         port.exec("https://e.com:8080/").port));
       return out.join("|");
-    "##),
-    ("urlpattern-invalid", r##"
+    "##,
+    ),
+    (
+        "urlpattern-invalid",
+        r##"
       var out = [];
       function attempt(label, fn) {
         try { fn(); out.push(label + "=ok"); }
@@ -514,8 +537,11 @@ const SYNC: &[(&str, &str)] = &[
       out.push("exec-rel-base=" +
         u.test("/books/1", "https://e.com"));
       return out.join("|");
-    "##),
-    ("compression-shape", r##"
+    "##,
+    ),
+    (
+        "compression-shape",
+        r##"
       var out = [];
       ["CompressionStream","DecompressionStream"]
         .forEach(function (name) {
@@ -550,8 +576,11 @@ const SYNC: &[(&str, &str)] = &[
         sub instanceof CompressionStream,
         sub.readable instanceof ReadableStream].join("/"));
       return out.join("|");
-    "##),
-    ("byob-shape", r##"
+    "##,
+    ),
+    (
+        "byob-shape",
+        r##"
       var out = [];
       ["ReadableByteStreamController",
        "ReadableStreamBYOBReader",
@@ -593,11 +622,14 @@ const SYNC: &[(&str, &str)] = &[
       reader.releaseLock();
       out.push("unlocked=" + rs.locked);
       return out.join("|");
-    "##),
+    "##,
+    ),
 ];
 
 const ASYNC: &[(&str, &str)] = &[
-    ("rejection-unhandled-prevented", r##"
+    (
+        "rejection-unhandled-prevented",
+        r##"
       var log = [];
       globalThis.onunhandledrejection = function (e) {
         log.push("prop:" + e.type + ":" + e.reason + ":" +
@@ -614,8 +646,11 @@ const ASYNC: &[(&str, &str)] = &[
         out.push("log=" + log.join(","));
         globalThis.onunhandledrejection = null;
       }, 20);
-    "##),
-    ("rejection-unhandled-reported", r##"
+    "##,
+    ),
+    (
+        "rejection-unhandled-reported",
+        r##"
       var log = [];
       globalThis.onunhandledrejection = function (e) {
         log.push("prop:" + e.reason.name + ":" + e.reason.message + ":dp=" + e.defaultPrevented + ":can=" + e.cancelable);
@@ -627,16 +662,22 @@ const ASYNC: &[(&str, &str)] = &[
         out.push("log=" + log.join(","));
         globalThis.onunhandledrejection = null;
       }, 30);
-    "##),
-    ("rejection-no-handler", r##"
+    "##,
+    ),
+    (
+        "rejection-no-handler",
+        r##"
       setTimeout(function () {
         Promise.reject("silent");
       }, 5);
       setTimeout(function () {
         out.push("settled");
       }, 30);
-    "##),
-    ("rejection-handled-late", r##"
+    "##,
+    ),
+    (
+        "rejection-handled-late",
+        r##"
       var log = [];
       globalThis.onunhandledrejection = function (e) {
         log.push("unhandled:" + e.reason);
@@ -654,8 +695,11 @@ const ASYNC: &[(&str, &str)] = &[
           globalThis.onrejectionhandled = null;
         }, 20);
       }, 20);
-    "##),
-    ("rejection-handled-same-task", r##"
+    "##,
+    ),
+    (
+        "rejection-handled-same-task",
+        r##"
       var log = [];
       globalThis.onunhandledrejection = function (e) {
         log.push("unhandled");
@@ -671,8 +715,11 @@ const ASYNC: &[(&str, &str)] = &[
         globalThis.onunhandledrejection = null;
         globalThis.onrejectionhandled = null;
       }, 20);
-    "##),
-    ("rejection-handled-microtask", r##"
+    "##,
+    ),
+    (
+        "rejection-handled-microtask",
+        r##"
       var log = [];
       globalThis.onunhandledrejection = function (e) {
         log.push("unhandled");
@@ -689,9 +736,11 @@ const ASYNC: &[(&str, &str)] = &[
         globalThis.onunhandledrejection = null;
         globalThis.onrejectionhandled = null;
       }, 20);
-    "##),
-
-    ("compression-pipe-through", r##"
+    "##,
+    ),
+    (
+        "compression-pipe-through",
+        r##"
       var text = "pipe through wintertc ".repeat(20);
       var stream = new Blob([text]).stream()
         .pipeThrough(new CompressionStream("gzip"))
@@ -701,8 +750,11 @@ const ASYNC: &[(&str, &str)] = &[
       }).catch(function (e) {
         out.push("throw:" + e.name + ":" + e.message);
       });
-    "##),
-    ("compression-roundtrip", r##"
+    "##,
+    ),
+    (
+        "compression-roundtrip",
+        r##"
       function collect(stream) {
         var reader = stream.getReader();
         var chunks = [];
@@ -783,8 +835,11 @@ const ASYNC: &[(&str, &str)] = &[
       }).catch(function (e) {
         out.push("chain-throw:" + e.name + ":" + e.message);
       });
-    "##),
-    ("compression-known-vectors", r##"
+    "##,
+    ),
+    (
+        "compression-known-vectors",
+        r##"
       // Node 24 zlib bytes for "WinterTC tail RT2 " x30.
       var vectors = {
         "gzip": [31,139,8,0,0,0,0,0,0,3,11,207,204,43,73,
@@ -849,8 +904,11 @@ const ASYNC: &[(&str, &str)] = &[
       }).catch(function (e) {
         out.push("chain-throw:" + e.name + ":" + e.message);
       });
-    "##),
-    ("byob-read-queue", r##"
+    "##,
+    ),
+    (
+        "byob-read-queue",
+        r##"
       var rs = new ReadableStream({
         type: "bytes",
         start: function (c) {
@@ -879,8 +937,11 @@ const ASYNC: &[(&str, &str)] = &[
       }).catch(function (e) {
         out.push("throw:" + e.name + ":" + e.message);
       });
-    "##),
-    ("byob-pull-respond", r##"
+    "##,
+    ),
+    (
+        "byob-pull-respond",
+        r##"
       var pulls = 0;
       var rs = new ReadableStream({
         type: "bytes",
@@ -915,8 +976,11 @@ const ASYNC: &[(&str, &str)] = &[
       }).catch(function (e) {
         out.push("throw:" + e.name + ":" + e.message);
       });
-    "##),
-    ("byob-enqueue-fill-waiter", r##"
+    "##,
+    ),
+    (
+        "byob-enqueue-fill-waiter",
+        r##"
       var ctrl = null;
       var rs = new ReadableStream({
         type: "bytes",
@@ -940,8 +1004,11 @@ const ASYNC: &[(&str, &str)] = &[
             r.done);
         });
       }, 10);
-    "##),
-    ("byob-default-reader-cancel", r##"
+    "##,
+    ),
+    (
+        "byob-default-reader-cancel",
+        r##"
       var cancelled = null;
       var rs = new ReadableStream({
         type: "bytes",
@@ -968,8 +1035,11 @@ const ASYNC: &[(&str, &str)] = &[
       }).catch(function (e) {
         out.push("throw:" + e.name + ":" + e.message);
       });
-    "##),
-    ("onerror-timer-throw-suppressed", r##"
+    "##,
+    ),
+    (
+        "onerror-timer-throw-suppressed",
+        r##"
       window.onerror = function (msg) {
         out.push("onerror:" + (msg.indexOf("timer-boom") >= 0));
         return true;
@@ -981,8 +1051,11 @@ const ASYNC: &[(&str, &str)] = &[
         out.push("after");
         window.onerror = null;
       }, 20);
-    "##),
-    ("onerror-timer-throw-reported", r##"
+    "##,
+    ),
+    (
+        "onerror-timer-throw-reported",
+        r##"
       window.onerror = function (msg) {
         out.push("onerror:" + (msg.indexOf("timer-boom") >= 0));
         return false;
@@ -994,7 +1067,8 @@ const ASYNC: &[(&str, &str)] = &[
         out.push("after");
         window.onerror = null;
       }, 20);
-    "##),
+    "##,
+    ),
 ];
 
 #[test]
@@ -1131,9 +1205,7 @@ fn wintertc_worker_realm_differential() {
         if value == JsValue::Number(1.0) {
             break tab
                 .eval_value("__out.join('|')")
-                .unwrap_or_else(|e| {
-                    JsValue::String(format!("host-error:{e}"))
-                });
+                .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
         }
         assert!(
             start.elapsed() < deadline,
@@ -1154,14 +1226,9 @@ fn wintertc_worker_realm_differential() {
         if value == JsValue::Number(1.0) {
             break realm
                 .eval_expr("__out.join('|')")
-                .unwrap_or_else(|e| {
-                    JsValue::String(format!("host-error:{e}"))
-                });
+                .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
         }
-        assert!(
-            start.elapsed() < deadline,
-            "tok worker wintertc timed out"
-        );
+        assert!(start.elapsed() < deadline, "tok worker wintertc timed out");
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     tok_teardown(&mut realm);

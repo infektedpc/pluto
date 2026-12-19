@@ -145,16 +145,16 @@ impl AudioSink for NullSink {
         while q.len() > max {
             q.pop_front();
         }
-        self.state
-            .queued_frames
-            .store((q.len() / self.channels.max(1) as usize) as u64, Ordering::Relaxed);
+        self.state.queued_frames.store(
+            (q.len() / self.channels.max(1) as usize) as u64,
+            Ordering::Relaxed,
+        );
     }
 
     fn set_volume(&mut self, volume: f32) {
-        self.state.volume_bits.store(
-            volume.clamp(0.0, 1.0).to_bits() as u64,
-            Ordering::Relaxed,
-        );
+        self.state
+            .volume_bits
+            .store(volume.clamp(0.0, 1.0).to_bits() as u64, Ordering::Relaxed);
     }
 
     fn set_muted(&mut self, muted: bool) {
@@ -218,17 +218,18 @@ impl CpalSink {
         // fall back to the device default.
         let mut config = device.default_output_config().ok()?;
         if config.sample_rate().0 != media_rate
-            && let Ok(mut configs) = device.supported_output_configs() {
-                for range in configs.by_ref() {
-                    if range.channels() == channels
-                        && range.min_sample_rate().0 <= media_rate
-                        && media_rate <= range.max_sample_rate().0
-                    {
-                        config = range.with_sample_rate(cpal::SampleRate(media_rate));
-                        break;
-                    }
+            && let Ok(mut configs) = device.supported_output_configs()
+        {
+            for range in configs.by_ref() {
+                if range.channels() == channels
+                    && range.min_sample_rate().0 <= media_rate
+                    && media_rate <= range.max_sample_rate().0
+                {
+                    config = range.with_sample_rate(cpal::SampleRate(media_rate));
+                    break;
                 }
             }
+        }
         let device_rate = config.sample_rate().0;
         let state = SharedAudioState::new();
         let stream = match config.sample_format() {
@@ -315,21 +316,17 @@ where
     state
         .consumed_frames
         .fetch_add(frames as u64, Ordering::Relaxed);
-    state
-        .queued_frames
-        .store((q.len() / channels.max(1) as usize) as u64, Ordering::Relaxed);
+    state.queued_frames.store(
+        (q.len() / channels.max(1) as usize) as u64,
+        Ordering::Relaxed,
+    );
 }
 
 /// Linear resampling of interleaved PCM (`from_rate` →
 /// `to_rate`). A v1 quality trade — documented in the module
 /// docs — used only when the device cannot run at the media
 /// rate. Pure, so it is unit-tested.
-pub fn resample_linear(
-    samples: &[i16],
-    channels: u16,
-    from_rate: u32,
-    to_rate: u32,
-) -> Vec<i16> {
+pub fn resample_linear(samples: &[i16], channels: u16, from_rate: u32, to_rate: u32) -> Vec<i16> {
     if from_rate == to_rate || from_rate == 0 || to_rate == 0 || channels == 0 {
         return samples.to_vec();
     }
@@ -372,16 +369,16 @@ impl AudioSink for CpalSink {
         while q.len() > max {
             q.pop_front();
         }
-        self.state
-            .queued_frames
-            .store((q.len() / self.channels.max(1) as usize) as u64, Ordering::Relaxed);
+        self.state.queued_frames.store(
+            (q.len() / self.channels.max(1) as usize) as u64,
+            Ordering::Relaxed,
+        );
     }
 
     fn set_volume(&mut self, volume: f32) {
-        self.state.volume_bits.store(
-            volume.clamp(0.0, 1.0).to_bits() as u64,
-            Ordering::Relaxed,
-        );
+        self.state
+            .volume_bits
+            .store(volume.clamp(0.0, 1.0).to_bits() as u64, Ordering::Relaxed);
     }
 
     fn set_muted(&mut self, muted: bool) {
@@ -496,9 +493,10 @@ impl MediaClock {
             return self.anchor_media;
         }
         if self.audio_master
-            && let Some(sink) = audio {
-                return self.anchor_media + sink.position_secs();
-            }
+            && let Some(sink) = audio
+        {
+            return self.anchor_media + sink.position_secs();
+        }
         self.anchor_media + self.anchor_wall.elapsed().as_secs_f64()
     }
 
@@ -593,12 +591,7 @@ pub enum FrameDue {
 ///
 /// `slack_ms` is the late tolerance (one frame duration is the
 /// honest value — a frame that ended one frame ago is stale).
-pub fn frame_presentation(
-    pts_ms: f64,
-    duration_ms: f64,
-    now_ms: f64,
-    slack_ms: f64,
-) -> FrameDue {
+pub fn frame_presentation(pts_ms: f64, duration_ms: f64, now_ms: f64, slack_ms: f64) -> FrameDue {
     if now_ms < pts_ms {
         FrameDue::TooEarly
     } else if now_ms < pts_ms + duration_ms + slack_ms {

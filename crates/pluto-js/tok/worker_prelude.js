@@ -145,6 +145,7 @@
   ["userAgent", "language", "languages",
    "hardwareConcurrency", "platform", "vendor", "onLine",
    "storage", "permissions", "locks", "userAgentData",
+   "connection", "credentials",
    "scheduling"].forEach(function (key) {
     try {
       if (liveNavObj && liveNavObj[key] !== undefined) {
@@ -176,6 +177,7 @@
   // prelude navigator objects when present (same host
   // backends; origin is the script origin in the child).
   ["storage", "permissions", "locks", "userAgentData",
+   "connection", "credentials",
    "scheduling"].forEach(function (key) {
     if (pageNav[key] !== undefined) {
       Object.defineProperty(workerNavigator, key, {
@@ -749,8 +751,14 @@
     }
   });
   function makeClientRef(id) {
+    var info = null;
+    try {
+      info = rpc("clientsGet", { clientId: String(id) });
+    } catch (e) { info = null; }
     return {
-      id: id, type: "window", frameType: "top-level",
+      id: id, url: info && info.url ? info.url : "",
+      type: "window", frameType: "top-level",
+      focused: false, visibilityState: "visible",
       postMessage: function (data, transfer) {
         var encoded = encodeClone(data);
         detachTransfers(transfer);
@@ -778,4 +786,139 @@
       "function") {
     globalThis.__plutoWintertcApply();
   }
+  // Round R6 WebAudio (webaudio_family.js prelude
+  // part 19): AudioContext is Window-only; the worker
+  // realm keeps OfflineAudioContext + the node family.
+  if (typeof globalThis.__plutoWebAudioApplyWorker ===
+      "function") {
+    globalThis.__plutoWebAudioApplyWorker();
+  }
+  // Round R7 Selection/Range/DataTransfer/clipboard
+  // (selection_family.js prelude part 20): the whole
+  // family is Window-only.
+  if (typeof globalThis.__plutoSelectionApplyWorker ===
+      "function") {
+    globalThis.__plutoSelectionApplyWorker();
+  }
+  // Round R8 Animation/WAAPI (animation_family.js
+  // prelude part 21): the whole family is Window-only.
+  if (typeof globalThis.__plutoAnimationApplyWorker ===
+      "function") {
+    globalThis.__plutoAnimationApplyWorker();
+  }
+  // Round R10 ServiceWorker/Cache
+  // (service_worker_family.js prelude part 22): adopt
+  // registration/clients/caches + event shape in the
+  // SW realm; dedicated workers keep caches + the
+  // fetch classes and drop the SW-only surface.
+  if (typeof globalThis.__plutoSwFamilyApplyWorker ===
+      "function") {
+    globalThis.__plutoSwFamilyApplyWorker(
+      isSw ? "sw" : "worker");
+  }
+  // Round R11 Media + components
+  // (media_components_family.js prelude part 23): the
+  // whole family is Window-only.
+  if (typeof globalThis
+        .__plutoMediaComponentsApplyWorker ===
+      "function") {
+    globalThis.__plutoMediaComponentsApplyWorker();
+  }
+  // Round R12 Permissions + devices
+  // (permissions_devices_family.js prelude part 24):
+  // worker subset stays (Permissions/PermissionStatus,
+  // NetworkInformation, NavigatorUAData, credentials
+  // shape; Notification in the SW realm only), the
+  // Window-only device family leaves, and the worker
+  // navigator is shaped on WorkerNavigator.prototype.
+  if (typeof globalThis
+        .__plutoPermissionsDevicesApplyWorker ===
+      "function") {
+    globalThis.__plutoPermissionsDevicesApplyWorker(
+      isSw ? "sw" : "worker");
+  }
+  // Round R13 WebRTC (webrtc_family.js prelude part
+  // 25): the whole family is Window-only.
+  if (typeof globalThis.__plutoWebRtcApplyWorker ===
+      "function") {
+    globalThis.__plutoWebRtcApplyWorker();
+  }
+  // Round R15 WebGL (webgl.js prelude part 8):
+  // Window-only until OffscreenCanvas (R16).
+  if (typeof globalThis.__plutoWebGlApplyWorker ===
+      "function") {
+    globalThis.__plutoWebGlApplyWorker();
+  }
+  // Round R16 File/payment/identity/speech
+  // (file_payment_family.js prelude part 27): OPFS,
+  // OffscreenCanvas and ImageBitmap stay in workers
+  // (sync access handles become available); pickers,
+  // PaymentRequest and speech leave.
+  if (typeof globalThis
+        .__plutoFilePaymentApplyWorker ===
+      "function") {
+    globalThis.__plutoFilePaymentApplyWorker(
+      isSw ? "sw" : "worker");
+  }
+  // Round R17 long tail (tail_family.js prelude parts
+  // 29/30/31): Window-only surface leaves, dedicated
+  // workers gain FileReaderSync, navigator locks/
+  // scheduling/gpu singletons rebind to the worker
+  // navigator prototype.
+  if (typeof globalThis.__plutoTailApplyWorker ===
+      "function") {
+    globalThis.__plutoTailApplyWorker(
+      isSw ? "sw" : "worker");
+  }
+  // Round R18 CSS Typed OM (typed_om_family.js
+  // prelude parts 32/33/34): style maps, worklets and
+  // the CSSOM rule tail leave; numeric/transform
+  // values and the CSS namespace stay.
+  if (typeof globalThis.__plutoTypedOmApplyWorker ===
+      "function") {
+    globalThis.__plutoTypedOmApplyWorker(
+      isSw ? "sw" : "worker");
+  }
+  // Round R19 WebCodecs (webcodecs_family.js prelude
+  // parts 35/36/37): exposed in workers too, the
+  // shaping is a no-op kept for symmetry.
+  if (typeof globalThis
+        .__plutoWebCodecsApplyWorker ===
+      "function") {
+    globalThis.__plutoWebCodecsApplyWorker(
+      isSw ? "sw" : "worker");
+  }
+  // Round R20 Devices (devices_family.js prelude
+  // parts 38/39/40): Window-only device surface
+  // leaves; WebNN stays in dedicated workers
+  // (navigator.ml rebinds), leaves in SW.
+  if (typeof globalThis
+        .__plutoDevicesApplyWorker ===
+      "function") {
+    globalThis.__plutoDevicesApplyWorker(
+      isSw ? "sw" : "worker");
+  }
+  // Round R21 Popover/dialog + FileSystemObserver +
+  // SAB/Atomics (popover_fsobs_family.js prelude
+  // parts 41/42/43/44/45): Window-only surface
+  // leaves; FileSystemObserver, SAB/Atomics and
+  // structuredClone stay in dedicated workers,
+  // FileSystemObserver leaves in SW.
+  if (typeof globalThis
+        .__plutoPopoverFsobsApplyWorker ===
+      "function") {
+    globalThis.__plutoPopoverFsobsApplyWorker(
+      isSw ? "sw" : "worker");
+  }
+  // The R5 shape deletes Headers/Request/Response in
+  // dedicated workers and the R10 family restores the
+  // captured page-phase classes; Request must stay the
+  // overlay wrapper so relative URLs resolve against
+  // the worker script, not the (absent) document. Same
+  // in the SW realm, where the family reshapes the
+  // captured Request in place.
+  Object.defineProperty(globalThis, "Request", {
+    value: RequestWrapper, writable: true,
+    configurable: true, enumerable: false
+  });
 })();

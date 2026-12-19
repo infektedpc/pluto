@@ -90,8 +90,9 @@ fn codec_supported(codec: &str) -> Option<bool> {
     // Strip the avc1 profile suffix (`avc1.640028` → `avc1`).
     let base = c.split('.').next().unwrap_or("");
     match base {
-        "avc1" | "avc3" | "mp4a" | "mp3" | "flac" | "vorbis" | "pcm" | "lpcm" | "ulaw"
-        | "alaw" => Some(true),
+        "avc1" | "avc3" | "mp4a" | "mp3" | "flac" | "vorbis" | "pcm" | "lpcm" | "ulaw" | "alaw" => {
+            Some(true)
+        }
         // mp4a.40.2 is AAC-LC (decodes); mp4a.40.5 is HE-AAC
         // (symphonia's AAC handles it as AAC); anything else in
         // the mp4a family is unknown, so stay silent.
@@ -121,8 +122,8 @@ pub fn can_play_type(mime_type: &str) -> CanPlay {
     }
     match mime.as_str() {
         "video/mp4" | "video/x-m4v" => CanPlay::Probably,
-        "audio/mpeg" | "audio/mp3" | "audio/aac" | "audio/x-aac" | "audio/mp4"
-        | "audio/wav" | "audio/x-wav" | "audio/flac" | "audio/x-flac" => CanPlay::Probably,
+        "audio/mpeg" | "audio/mp3" | "audio/aac" | "audio/x-aac" | "audio/mp4" | "audio/wav"
+        | "audio/x-wav" | "audio/flac" | "audio/x-flac" => CanPlay::Probably,
         "audio/ogg" | "video/ogg" | "audio/webm" => CanPlay::Maybe,
         // WebM video is VP9 (or AV1) in practice and neither
         // decodes here — see the module docs.
@@ -135,7 +136,10 @@ pub fn can_play_type(mime_type: &str) -> CanPlay {
 /// `V_AV1` are not (see the module docs); `A_OPUS` is not
 /// either — symphonia 0.5 has no Opus decoder.
 pub fn webm_codec_supported(codec_id: &str) -> bool {
-    matches!(codec_id, "V_MPEG4/ISO/AVC" | "A_VORBIS" | "A_PCM/INT/LIT" | "A_FLAC" | "A_AAC")
+    matches!(
+        codec_id,
+        "V_MPEG4/ISO/AVC" | "A_VORBIS" | "A_PCM/INT/LIT" | "A_FLAC" | "A_AAC"
+    )
 }
 
 /// The unsupported-codec error the session raises for a WebM
@@ -158,10 +162,7 @@ mod tests {
             CanPlay::Probably
         );
         assert_eq!(can_play_type("video/webm"), CanPlay::Empty);
-        assert_eq!(
-            can_play_type("video/webm; codecs=\"vp9\""),
-            CanPlay::Empty
-        );
+        assert_eq!(can_play_type("video/webm; codecs=\"vp9\""), CanPlay::Empty);
         assert_eq!(
             can_play_type("video/mp4; codecs=\"vp9\""),
             CanPlay::Empty,
@@ -176,7 +177,10 @@ mod tests {
         assert_eq!(can_play_type("audio/flac"), CanPlay::Probably);
         assert_eq!(can_play_type("audio/ogg"), CanPlay::Maybe);
         assert_eq!(can_play_type("audio/ogg; codecs=\"opus\""), CanPlay::Empty);
-        assert_eq!(can_play_type("audio/ogg; codecs=\"vorbis\""), CanPlay::Probably);
+        assert_eq!(
+            can_play_type("audio/ogg; codecs=\"vorbis\""),
+            CanPlay::Probably
+        );
         assert_eq!(can_play_type("video/avi"), CanPlay::Empty);
         assert_eq!(can_play_type("application/octet-stream"), CanPlay::Empty);
     }

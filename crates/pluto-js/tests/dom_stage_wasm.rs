@@ -23,7 +23,8 @@ fn realm() -> (std::sync::MutexGuard<'static, ()>, TokJsRealm) {
     (guard, TokJsRealm::new().expect("claim tok-js realm"))
 }
 
-const DIFF_DOC: &str = "<!doctype html><html><head><title>Test Page</title></head><body></body></html>";
+const DIFF_DOC: &str =
+    "<!doctype html><html><head><title>Test Page</title></head><body></body></html>";
 
 fn diff_host() -> pluto_js::bindings::test_host::TestHost {
     pluto_js::bindings::test_host::TestHost::from_html(DIFF_DOC)
@@ -39,9 +40,7 @@ impl pluto_js::bindings::fetch::FetchBackend for OriginBackend {
     fn start_fetch(
         &self,
         request: pluto_js::bindings::fetch::FetchRequest,
-        done: std::sync::mpsc::Sender<
-            pluto_js::bindings::fetch::FetchCompletion,
-        >,
+        done: std::sync::mpsc::Sender<pluto_js::bindings::fetch::FetchCompletion>,
     ) {
         let _ = done.send(pluto_js::bindings::fetch::FetchCompletion {
             id: request.id,
@@ -115,9 +114,7 @@ fn diff_async_wrap(script: &str) -> String {
     )
 }
 
-fn normalize_console(
-    console: Vec<(String, String)>,
-) -> Vec<(String, String)> {
+fn normalize_console(console: Vec<(String, String)>) -> Vec<(String, String)> {
     console
         .into_iter()
         .filter(|(level, _)| level != "error")
@@ -248,7 +245,9 @@ fn with_builder(scripts: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 const SYNC: &[(&str, &str)] = &[
-    ("wasm-presence-shape", r##"
+    (
+        "wasm-presence-shape",
+        r##"
       var out = [];
       function T(label, fn) {
         try { out.push(label + ":" + fmt(fn())); }
@@ -314,8 +313,11 @@ const SYNC: &[(&str, &str)] = &[
         return exc.is(tag) + "/" + exc.getArg(tag, 0) + "/" +
           exc.getArg(tag, 1) + "/" + typeof exc.stack; });
       return out.join("|");
-    "##),
-    ("wasm-arith-control", r##"
+    "##,
+    ),
+    (
+        "wasm-arith-control",
+        r##"
       var out = [];
       function T(label, fn) {
         try { out.push(label + ":" + fmt(fn())); }
@@ -357,8 +359,11 @@ const SYNC: &[(&str, &str)] = &[
       T("swap", function () {
         return i.exports.swap(3, 4).join(","); });
       return out.join("|");
-    "##),
-    ("wasm-memory-bulk", r##"
+    "##,
+    ),
+    (
+        "wasm-memory-bulk",
+        r##"
       var out = [];
       function T(label, fn) {
         try { out.push(label + ":" + fmt(fn())); }
@@ -416,8 +421,11 @@ const SYNC: &[(&str, &str)] = &[
           Array.prototype.join.call(
             new Uint8Array(secs[0]), ","); });
       return out.join("|");
-    "##),
-    ("wasm-exceptions-tailcall", r##"
+    "##,
+    ),
+    (
+        "wasm-exceptions-tailcall",
+        r##"
       var out = [];
       function T(label, fn) {
         try { out.push(label + ":" + fmt(fn())); }
@@ -473,8 +481,11 @@ const SYNC: &[(&str, &str)] = &[
       T("jstag-payload", function () {
         return j.exports.run() === marker; });
       return out.join("|");
-    "##),
-    ("wasm-validate-link", r##"
+    "##,
+    ),
+    (
+        "wasm-validate-link",
+        r##"
       var out = [];
       function bad(label, bytes) {
         var v, c;
@@ -514,11 +525,14 @@ const SYNC: &[(&str, &str)] = &[
         out.push("link:ok");
       } catch (e) { out.push("link:throw:" + e.name); }
       return out.join("|");
-    "##),
+    "##,
+    ),
 ];
 
 const ASYNC: &[(&str, &str)] = &[
-    ("wasm-async-compile-instantiate", r##"
+    (
+        "wasm-async-compile-instantiate",
+        r##"
       var addBytes = mod({
         types: [funcType([I32, I32], [I32])],
         funcs: [[0]],
@@ -541,8 +555,11 @@ const ASYNC: &[(&str, &str)] = &[
       }, function (e) {
         out.push("compile-bad:throw:" + e.name);
       });
-    "##),
-    ("wasm-async-streaming", r##"
+    "##,
+    ),
+    (
+        "wasm-async-streaming",
+        r##"
       var addBytes = mod({
         types: [funcType([I32, I32], [I32])],
         funcs: [[0]],
@@ -567,7 +584,8 @@ const ASYNC: &[(&str, &str)] = &[
       }, function (e) {
         out.push("streaming-ct:throw:" + e.name);
       });
-    "##),
+    "##,
+    ),
 ];
 
 #[test]

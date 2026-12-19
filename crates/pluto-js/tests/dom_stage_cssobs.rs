@@ -26,16 +26,14 @@ const DIFF_DOC: &str = "<!doctype html><html><head><title>Test Page</title><styl
 
 fn diff_host() -> pluto_js::bindings::test_host::TestHost {
     use pluto_js::host::DomHost as _;
-    let mut host =
-        pluto_js::bindings::test_host::TestHost::from_html(DIFF_DOC);
+    let mut host = pluto_js::bindings::test_host::TestHost::from_html(DIFF_DOC);
     host.metrics_scroll_size.set(Some((400.0, 300.0)));
     if let Some(d) = host.get_element_by_id("d") {
         host.computed_styles.insert(
             d,
             vec![
                 ("color".to_string(), "red".to_string()),
-                ("background-color".to_string(),
-                 "rgb(1, 2, 3)".to_string()),
+                ("background-color".to_string(), "rgb(1, 2, 3)".to_string()),
                 ("font-size".to_string(), "16px".to_string()),
                 ("display".to_string(), "block".to_string()),
             ],
@@ -53,9 +51,7 @@ impl pluto_js::bindings::fetch::FetchBackend for OriginBackend {
     fn start_fetch(
         &self,
         request: pluto_js::bindings::fetch::FetchRequest,
-        done: std::sync::mpsc::Sender<
-            pluto_js::bindings::fetch::FetchCompletion,
-        >,
+        done: std::sync::mpsc::Sender<pluto_js::bindings::fetch::FetchCompletion>,
     ) {
         let _ = done.send(pluto_js::bindings::fetch::FetchCompletion {
             id: request.id,
@@ -75,19 +71,14 @@ impl pluto_js::bindings::fetch::FetchBackend for OkBackend {
     fn start_fetch(
         &self,
         request: pluto_js::bindings::fetch::FetchRequest,
-        done: std::sync::mpsc::Sender<
-            pluto_js::bindings::fetch::FetchCompletion,
-        >,
+        done: std::sync::mpsc::Sender<pluto_js::bindings::fetch::FetchCompletion>,
     ) {
         let _ = done.send(pluto_js::bindings::fetch::FetchCompletion {
             id: request.id,
             result: Ok(pluto_js::bindings::fetch::FetchResponse {
                 status: 200,
                 status_text: "OK".into(),
-                headers: vec![(
-                    "Content-Type".to_string(),
-                    "text/plain".to_string(),
-                )],
+                headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
                 body: b"hello".to_vec(),
                 response_type: pluto_js::bindings::fetch::ResponseType::Basic,
             }),
@@ -96,9 +87,7 @@ impl pluto_js::bindings::fetch::FetchBackend for OkBackend {
     fn start_stream_fetch(
         &self,
         request: pluto_js::bindings::fetch::FetchRequest,
-        stream_tx: std::sync::mpsc::Sender<
-            pluto_js::bindings::fetch::FetchStreamEvent,
-        >,
+        stream_tx: std::sync::mpsc::Sender<pluto_js::bindings::fetch::FetchStreamEvent>,
     ) {
         use pluto_js::bindings::fetch::{FetchStreamEvent, ResponseType};
         let id = request.id;
@@ -106,10 +95,7 @@ impl pluto_js::bindings::fetch::FetchBackend for OkBackend {
             id,
             status: 200,
             status_text: "OK".into(),
-            headers: vec![(
-                "Content-Type".to_string(),
-                "text/plain".to_string(),
-            )],
+            headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
             response_type: ResponseType::Basic,
         });
         let _ = stream_tx.send(FetchStreamEvent::Chunk {
@@ -183,9 +169,7 @@ fn diff_async_wrap(script: &str) -> String {
     )
 }
 
-fn normalize_console(
-    console: Vec<(String, String)>,
-) -> Vec<(String, String)> {
+fn normalize_console(console: Vec<(String, String)>) -> Vec<(String, String)> {
     console
         .into_iter()
         .filter(|(level, _)| level != "error")
@@ -240,9 +224,7 @@ fn diff_host_step_quick(script: &str) -> String {
     for _ in 0..2 {
         tab.run_resize_observers();
         let mut geometry = std::collections::HashMap::new();
-        for (id, target, root, margin) in
-            tab.intersection_observation_targets()
-        {
+        for (id, target, root, margin) in tab.intersection_observation_targets() {
             let root_rect = if root.is_some() {
                 [0.0, 0.0, 100.0, 50.0]
             } else {
@@ -265,15 +247,12 @@ fn diff_host_step_quick(script: &str) -> String {
             let target_rect: [f64; 4] = [0.0, 0.0, 100.0, 50.0];
             let x1 = target_rect[0].max(bounds[0]);
             let y1 = target_rect[1].max(bounds[1]);
-            let x2 =
-                (target_rect[0] + target_rect[2]).min(bounds[0] + bounds[2]);
-            let y2 =
-                (target_rect[1] + target_rect[3]).min(bounds[1] + bounds[3]);
+            let x2 = (target_rect[0] + target_rect[2]).min(bounds[0] + bounds[2]);
+            let y2 = (target_rect[1] + target_rect[3]).min(bounds[1] + bounds[3]);
             let (intersection_rect, ratio) = if x2 > x1 && y2 > y1 {
                 (
                     [x1, y1, x2 - x1, y2 - y1],
-                    ((x2 - x1) * (y2 - y1))
-                        / (target_rect[2] * target_rect[3]),
+                    ((x2 - x1) * (y2 - y1)) / (target_rect[2] * target_rect[3]),
                 )
             } else {
                 ([0.0, 0.0, 0.0, 0.0], 0.0)
@@ -289,11 +268,7 @@ fn diff_host_step_quick(script: &str) -> String {
                 },
             );
         }
-        tab.run_intersection_observers_with_geometry(
-            &geometry,
-            0.0,
-            (0.0, 0.0),
-        );
+        tab.run_intersection_observers_with_geometry(&geometry, 0.0, (0.0, 0.0));
         tab.deliver_pending_intersection_entries();
     }
     let idle = tab.run_until_idle();
@@ -355,29 +330,22 @@ fn run_differential(
     mismatches
 }
 
-fn report(
-    label: &str,
-    total: usize,
-    mismatches: &[(String, String, String)],
-) {
+fn report(label: &str, total: usize, mismatches: &[(String, String, String)]) {
     if mismatches.is_empty() {
         eprintln!("cssobs {label}: {total}/{total} identical");
         return;
     }
-    let mut msg = format!(
-        "{} {label} mismatches of {total}:",
-        mismatches.len()
-    );
+    let mut msg = format!("{} {label} mismatches of {total}:", mismatches.len());
     for (name, quick, tok) in mismatches {
-        msg.push_str(&format!(
-            "\n--- {name}\nquick: {quick}\ntok:   {tok}"
-        ));
+        msg.push_str(&format!("\n--- {name}\nquick: {quick}\ntok:   {tok}"));
     }
     panic!("{msg}");
 }
 
 const SYNC: &[(&str, &str)] = &[
- ("ctor-shape", r##"
+    (
+        "ctor-shape",
+        r##"
   var out=[];
   ["CSSStyleDeclaration","DOMTokenList","Storage","StorageManager",
    "IntersectionObserver","MutationObserver","ResizeObserver",
@@ -439,8 +407,11 @@ const SYNC: &[(&str, &str)] = &[
     ","+CSSRule.IMPORT_RULE+","+CSSRule.FONT_FACE_RULE+","+
     CSSRule.prototype.STYLE_RULE+","+CSSRule.KEYFRAMES_RULE);
   return out.join("\n");
- "##),
- ("illegal-and-subclass", r##"
+ "##,
+    ),
+    (
+        "illegal-and-subclass",
+        r##"
   var out=[];
   function T(l,f){try{out.push(l+"="+f());}
     catch(e){out.push(l+"=throw:"+e.name+":"+e.message);}}
@@ -511,8 +482,11 @@ const SYNC: &[(&str, &str)] = &[
     class S extends Storage {}
     return new S();});
   return out.join("\n");
- "##),
- ("instances-shape", r##"
+ "##,
+    ),
+    (
+        "instances-shape",
+        r##"
   var d=document.getElementById("d");
   function s(label,o){return label+" tag="+
     Object.prototype.toString.call(o)+" own="+
@@ -554,8 +528,11 @@ const SYNC: &[(&str, &str)] = &[
    "mqlET="+(matchMedia("all") instanceof EventTarget),
    "vvET="+(visualViewport instanceof EventTarget)
   ].join("\n");
- "##),
- ("style-behaviour", r##"
+ "##,
+    ),
+    (
+        "style-behaviour",
+        r##"
   var d=document.getElementById("d"); var st=d.style; var out=[];
   function T(l,f){try{out.push(l+"="+f());}
     catch(e){out.push(l+"=throw:"+e.name+":"+e.message);}}
@@ -610,8 +587,11 @@ const SYNC: &[(&str, &str)] = &[
       CSSStyleDeclaration.prototype,"cssText").get;
     return g.call({});});
   return out.join("\n");
- "##),
- ("computed-style", r##"
+ "##,
+    ),
+    (
+        "computed-style",
+        r##"
   var d=document.getElementById("d");
   var cs=getComputedStyle(d); var out=[];
   function T(l,f){try{out.push(l+"="+f());}
@@ -633,8 +613,11 @@ const SYNC: &[(&str, &str)] = &[
     return (cs instanceof CSSStyleDeclaration)+","+
       Object.prototype.toString.call(cs);});
   return out.join("\n");
- "##),
- ("tokenlist", r##"
+ "##,
+    ),
+    (
+        "tokenlist",
+        r##"
   var d=document.getElementById("d");
   var a=document.getElementById("a");
   var cl=d.classList; var out=[];
@@ -683,8 +666,11 @@ const SYNC: &[(&str, &str)] = &[
     return DOMTokenList.prototype.contains.call({},"c1");});
   T("argCount",function(){return cl.add();});
   return out.join("\n");
- "##),
- ("storage", r##"
+ "##,
+    ),
+    (
+        "storage",
+        r##"
   var out=[];
   function T(l,f){try{out.push(l+"="+f());}
     catch(e){out.push(l+"=throw:"+e.name+":"+e.message);}}
@@ -746,8 +732,11 @@ const SYNC: &[(&str, &str)] = &[
       (e instanceof StorageEvent)+","+(e instanceof Event)+","+
       e.bubbles+","+e.cancelable;});
   return out.join("\n");
- "##),
- ("storage-quota", r##"
+ "##,
+    ),
+    (
+        "storage-quota",
+        r##"
   localStorage.clear();
   var chunk="x".repeat(65536);
   var failedAt=-1, name="", message="";
@@ -759,8 +748,11 @@ const SYNC: &[(&str, &str)] = &[
   localStorage.clear();
   return "failedAt="+failedAt+",name="+name+",message="+
     message+",len="+len+",afterClear="+localStorage.length;
- "##),
- ("performance", r##"
+ "##,
+    ),
+    (
+        "performance",
+        r##"
   var out=[];
   function T(l,f){try{out.push(l+"="+f());}
     catch(e){out.push(l+"=throw:"+e.name+":"+e.message);}}
@@ -847,8 +839,11 @@ const SYNC: &[(&str, &str)] = &[
       new Event("resourcetimingbufferfull"));
     return n;});
   return out.join("\n");
- "##),
- ("observers-shape", r##"
+ "##,
+    ),
+    (
+        "observers-shape",
+        r##"
   var d=document.getElementById("d"); var out=[];
   function T(l,f){try{out.push(l+"="+f());}
     catch(e){out.push(l+"=throw:"+e.name+":"+e.message);}}
@@ -917,8 +912,11 @@ const SYNC: &[(&str, &str)] = &[
     return IntersectionObserver.prototype.takeRecords
       .call({});});
   return out.join("\n");
- "##),
- ("mql", r##"
+ "##,
+    ),
+    (
+        "mql",
+        r##"
   var out=[];
   function T(l,f){try{out.push(l+"="+f());}
     catch(e){out.push(l+"=throw:"+e.name+":"+e.message);}}
@@ -973,8 +971,11 @@ const SYNC: &[(&str, &str)] = &[
     var m=matchMedia();
     return m.media+","+m.matches;});
   return out.join("\n");
- "##),
- ("rect", r##"
+ "##,
+    ),
+    (
+        "rect",
+        r##"
   var d=document.getElementById("d"); var out=[];
   function T(l,f){try{out.push(l+"="+f());}
     catch(e){out.push(l+"=throw:"+e.name+":"+e.message);}}
@@ -1019,8 +1020,11 @@ const SYNC: &[(&str, &str)] = &[
       DOMRectReadOnly.prototype,"x").get;
     return g.call({});});
   return out.join("\n");
- "##),
- ("sheet", r##"
+ "##,
+    ),
+    (
+        "sheet",
+        r##"
   var out=[];
   function T(l,f){try{out.push(l+"="+f());}
     catch(e){out.push(l+"=throw:"+e.name+":"+e.message);}}
@@ -1130,8 +1134,11 @@ const SYNC: &[(&str, &str)] = &[
     return CSSStyleSheet.prototype.insertRule.call({},
       ".a {}");});
   return out.join("\n");
- "##),
- ("screen-vv", r##"
+ "##,
+    ),
+    (
+        "screen-vv",
+        r##"
   var out=[];
   function T(l,f){try{out.push(l+"="+f());}
     catch(e){out.push(l+"=throw:"+e.name+":"+e.message);}}
@@ -1160,8 +1167,11 @@ const SYNC: &[(&str, &str)] = &[
       VisualViewport.prototype,"width").get;
     return g.call({});});
   return out.join("\n");
- "##),
- ("brand-errors", r##"
+ "##,
+    ),
+    (
+        "brand-errors",
+        r##"
   var out=[];
   function T(l,f){try{out.push(l+"="+f());}
     catch(e){out.push(l+"=throw:"+e.name+":"+e.message);}}
@@ -1192,11 +1202,14 @@ const SYNC: &[(&str, &str)] = &[
   T("manager",function(){
     return StorageManager.prototype.estimate.call({});});
   return out.join("\n");
- "##),
+ "##,
+    ),
 ];
 
 const ASYNC: &[(&str, &str)] = &[
- ("mutation-delivery", r##"
+    (
+        "mutation-delivery",
+        r##"
   var d=document.getElementById("d");
   var para=document.getElementById("para");
   var mo=new MutationObserver(function(records,observer){
@@ -1219,8 +1232,11 @@ const ASYNC: &[(&str, &str)] = &[
   d.setAttribute("data-x","2");
   para.firstChild.data="bye";
   out.push("sync");
- "##),
- ("mutation-takerecords", r##"
+ "##,
+    ),
+    (
+        "mutation-takerecords",
+        r##"
   var d=document.getElementById("d");
   var mo=new MutationObserver(function(){
     out.push("cb-fired");
@@ -1234,8 +1250,11 @@ const ASYNC: &[(&str, &str)] = &[
   mo.disconnect();
   d.setAttribute("data-x","10");
   out.push("after:"+mo.takeRecords().length);
- "##),
- ("performance-observer", r##"
+ "##,
+    ),
+    (
+        "performance-observer",
+        r##"
   performance.mark("pre",{startTime:1});
   var po=new PerformanceObserver(function(list,observer){
     out.push("cb:this="+(this===po)+",observer="+
@@ -1254,8 +1273,11 @@ const ASYNC: &[(&str, &str)] = &[
     performance.mark("late",{startTime:3});
     out.push("taken:"+po.takeRecords().length);
   },0);
- "##),
- ("performance-observer-errors", r##"
+ "##,
+    ),
+    (
+        "performance-observer-errors",
+        r##"
   function T2(l,f){try{out.push(l+":"+f());}
     catch(e){out.push(l+":throw:"+e.name+":"+e.message);}}
   var po=new PerformanceObserver(function(){});
@@ -1269,8 +1291,11 @@ const ASYNC: &[(&str, &str)] = &[
     return "ok";});
   T2("noArgs",function(){return po.observe();});
   po.disconnect();
- "##),
- ("storage-no-self-event-and-manager", r##"
+ "##,
+    ),
+    (
+        "storage-no-self-event-and-manager",
+        r##"
   var n=0;
   window.addEventListener("storage",function(){n++;});
   localStorage.clear();
@@ -1286,8 +1311,11 @@ const ASYNC: &[(&str, &str)] = &[
     out.push("persist:"+p+",events:"+n);
     localStorage.clear();
   });
- "##),
- ("sheet-replace-promise", r##"
+ "##,
+    ),
+    (
+        "sheet-replace-promise",
+        r##"
   var s=new CSSStyleSheet();
   s.replace(".a { color: red; }").then(function(sheet){
     out.push("replaced:"+(sheet===s)+","+
@@ -1298,11 +1326,14 @@ const ASYNC: &[(&str, &str)] = &[
   },function(e){
     out.push("doc-replace:reject:"+e.name+":"+e.message);
   });
- "##),
+ "##,
+    ),
 ];
 
 const HOST_STEP: &[(&str, &str)] = &[
- ("resize-initial-entry", r##"
+    (
+        "resize-initial-entry",
+        r##"
   var d=document.getElementById("d");
   var ro=new ResizeObserver(function(entries,observer){
     var e=entries[0];
@@ -1323,8 +1354,11 @@ const HOST_STEP: &[(&str, &str)] = &[
   });
   ro.observe(d);
   out.push("sync");
- "##),
- ("resize-unobserve-disconnect", r##"
+ "##,
+    ),
+    (
+        "resize-unobserve-disconnect",
+        r##"
   var d=document.getElementById("d");
   var a=document.getElementById("a");
   var ro=new ResizeObserver(function(entries){
@@ -1340,8 +1374,11 @@ const HOST_STEP: &[(&str, &str)] = &[
   ro2.observe(d);
   ro2.disconnect();
   out.push("sync");
- "##),
- ("intersection-initial-entry", r##"
+ "##,
+    ),
+    (
+        "intersection-initial-entry",
+        r##"
   var d=document.getElementById("d");
   var io=new IntersectionObserver(function(entries,observer){
     var e=entries[0];
@@ -1362,8 +1399,11 @@ const HOST_STEP: &[(&str, &str)] = &[
   });
   io.observe(d);
   out.push("sync");
- "##),
- ("intersection-takerecords-unobserve", r##"
+ "##,
+    ),
+    (
+        "intersection-takerecords-unobserve",
+        r##"
   var d=document.getElementById("d");
   var io=new IntersectionObserver(function(){
     out.push("io-fired");
@@ -1377,7 +1417,8 @@ const HOST_STEP: &[(&str, &str)] = &[
   io2.observe(d);
   io2.unobserve(d);
   out.push("sync");
- "##),
+ "##,
+    ),
 ];
 
 #[test]
@@ -1469,13 +1510,8 @@ fn css_obs_storage_event_dispatch() {
     tab.set_fetch_backend(std::sync::Arc::new(OriginBackend));
     tab.eval_script(script, "storage.js")
         .expect("quick storage script");
-    tab.dispatch_storage_event(
-        Some("k"),
-        Some("old"),
-        Some("new"),
-        "https://example.com/",
-    )
-    .expect("quick dispatch_storage_event");
+    tab.dispatch_storage_event(Some("k"), Some("old"), Some("new"), "https://example.com/")
+        .expect("quick dispatch_storage_event");
     let quick = tab
         .eval_value("__out.join('|')")
         .unwrap_or_else(|e| JsValue::String(format!("host-error:{e}")));
@@ -1588,10 +1624,7 @@ fn css_obs_reset_restores_shape() {
         .expect("after reset");
     tok_teardown(&mut realm);
     assert_eq!(format!("{before:?}"), "String(\"1,function,true\")");
-    assert_eq!(
-        format!("{after:?}"),
-        "String(\"0,function,true,true\")"
-    );
+    assert_eq!(format!("{after:?}"), "String(\"0,function,true,true\")");
 }
 
 /// Opaque origin (no fetch backend): storage length reads

@@ -63,14 +63,14 @@
 use crate::audio::DecodedAudio;
 use crate::canplay::{unsupported_codec_error, webm_codec_supported};
 use crate::demux::{Mp4Demux, Mp4VideoTrack, WebmDemux, WebmTrackKind, avcc_to_annexb};
-use crate::sink::{AudioSink, CpalSink, FrameDue, MediaClock, NullSink, frame_presentation};
 use crate::mse::{MseCodec, MseReadyState, MseState, MseTrackKind, vorbis_extra_data};
+use crate::sink::{AudioSink, CpalSink, FrameDue, MediaClock, NullSink, frame_presentation};
 use crate::video::H264Decoder;
-use std::cell::RefCell;
-use std::rc::Rc;
 use crate::{MediaError, TextTrack};
 use pluto_ipc::VideoFrame;
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// `networkState` values (HTML Standard).
@@ -97,6 +97,11 @@ pub enum ReadyState {
 /// numeric code lives on the session (`error_code()`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaEvent {
+    /// Resource selection began (round R11): `loadstart`,
+    /// preceded by `Emptied` when a previous resource was
+    /// being presented / loaded.
+    LoadStart,
+    Emptied,
     LoadedMetadata,
     LoadedData,
     CanPlay,
@@ -274,7 +279,9 @@ struct MseAudioStream {
 
 impl MseAudioStream {
     fn open(track: &crate::mse::MseTrack) -> Option<Self> {
-        use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_VORBIS, CodecParameters, DecoderOptions};
+        use symphonia::core::codecs::{
+            CODEC_TYPE_AAC, CODEC_TYPE_VORBIS, CodecParameters, DecoderOptions,
+        };
         let mut params = CodecParameters::new();
         match track.codec {
             MseCodec::Aac => {
@@ -335,8 +342,7 @@ impl MseAudioStream {
         } else {
             let gap = pts - self.pcm_end_time();
             if gap > 0.1 && gap <= 2.0 && self.sample_rate > 0 && self.channels > 0 {
-                let silence =
-                    (gap * self.sample_rate as f64 * self.channels as f64) as usize;
+                let silence = (gap * self.sample_rate as f64 * self.channels as f64) as usize;
                 self.pcm.resize(self.pcm.len() + silence, 0);
             } else if gap > 2.0 {
                 self.pcm.clear();
@@ -391,7 +397,12 @@ impl AudioStream {
             Default::default(),
         );
         let probed = symphonia::default::get_probe()
-            .format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default())
+            .format(
+                &Hint::new(),
+                mss,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
             .map_err(|e| match e {
                 symphonia::core::errors::Error::Unsupported(msg) => {
                     MediaError::Unsupported(msg.to_string())
@@ -439,7 +450,9 @@ impl AudioStream {
         // packets are skipped inside); surface a total failure
         // only when nothing decoded at all.
         if decode_all && stream.pcm.is_empty() && stream.eof {
-            return Err(MediaError::Decode("audio file decoded no samples".to_string()));
+            return Err(MediaError::Decode(
+                "audio file decoded no samples".to_string(),
+            ));
         }
         Ok(stream)
     }
@@ -468,9 +481,7 @@ impl AudioStream {
         while !self.eof && self.pcm_end_time() < target_time {
             let packet = match self.reader.next_packet() {
                 Ok(packet) => packet,
-                Err(Error::IoError(e))
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
+                Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                     self.eof = true;
                     break;
                 }
@@ -695,6 +706,32 @@ impl MediaSession {
         ));
         self.events
             .push_back(MediaEvent::Error("no supported media source".to_string()));
+    }
+
+    /// Resource selection (re)started in the bindings
+    /// (round R11): drop the previous resource, report
+    /// NETWORK_LOADING, and queue `emptied` (only when a
+    /// previous resource existed) then `loadstart`. The
+    /// bindings then either fetch (stays Loading), park at
+    /// NETWORK_IDLE for preload="none"
+    /// ([`MediaSession::set_network_idle`]), or exhaust
+    /// selection ([`MediaSession::no_source`], which queues
+    /// the `error` after the `loadstart`).
+    pub fn begin_selection(&mut self) {
+        let had_resource = self.network_state != NetworkState::Empty;
+        self.reset_for_load();
+        self.network_state = NetworkState::Loading;
+        self.ready_state = ReadyState::HaveNothing;
+        if had_resource {
+            self.events.push_back(MediaEvent::Emptied);
+        }
+        self.events.push_back(MediaEvent::LoadStart);
+    }
+
+    /// A candidate was selected but preload="none" parks
+    /// the fetch: NETWORK_IDLE until load()/play().
+    pub fn set_network_idle(&mut self) {
+        self.network_state = NetworkState::Idle;
     }
 
     /// True once a frame has been presented for this element
@@ -958,7 +995,12 @@ impl MediaSession {
     /// SourceBuffers from here; `loadedmetadata` fires from
     /// [`MediaSession::sync_mse`] once an init segment lands.
     pub fn attach_mse(&mut self, state: Rc<RefCell<MseState>>) {
+        let had_resource = self.network_state != NetworkState::Empty;
         self.reset_for_load();
+        if had_resource {
+            self.events.push_back(MediaEvent::Emptied);
+        }
+        self.events.push_back(MediaEvent::LoadStart);
         self.origin_clean = true;
         self.network_state = NetworkState::Loading;
         self.ready_state = ReadyState::HaveNothing;
@@ -1068,9 +1110,7 @@ impl MediaSession {
             .map(|(_, end)| end - now)
             .fold(0.0, f64::max);
         if covers {
-            let target = if ready == MseReadyState::Ended
-                || ahead >= 2.0
-            {
+            let target = if ready == MseReadyState::Ended || ahead >= 2.0 {
                 ReadyState::HaveEnoughData
             } else if ahead >= 0.25 {
                 ReadyState::HaveFutureData
@@ -1173,6 +1213,14 @@ impl MediaSession {
     /// Range is involved.
     pub fn seek(&mut self, t: f64) {
         if self.source.is_none() {
+            // No resource yet (round R11): the official
+            // playback position still moves, so a detached
+            // element's currentTime reads back what was set.
+            // No seeking/seeked events until a resource
+            // exists to seek within.
+            if t.is_finite() {
+                self.paused_time = t.max(0.0);
+            }
             return;
         }
         let t = if t.is_nan() { 0.0 } else { t.max(0.0) };
@@ -1245,14 +1293,12 @@ impl MediaSession {
                     for (_, buffer) in &state.buffers {
                         let buffer = buffer.borrow();
                         for sample in &buffer.samples {
-                            let is_video = buffer
-                                .tracks
-                                .iter()
-                                .any(|tr| tr.id == sample.track_id && tr.kind == MseTrackKind::Video);
+                            let is_video = buffer.tracks.iter().any(|tr| {
+                                tr.id == sample.track_id && tr.kind == MseTrackKind::Video
+                            });
                             if is_video {
                                 if sample.keyframe
-                                    && (sample.pts <= t + 0.001
-                                        || video_cursor == f64::INFINITY)
+                                    && (sample.pts <= t + 0.001 || video_cursor == f64::INFINITY)
                                 {
                                     video_cursor = sample.dts;
                                 }
@@ -1517,8 +1563,7 @@ impl MediaSession {
                     if pts_ms / 1000.0 > horizon {
                         break;
                     }
-                    let Ok(Some(sample)) =
-                        demux.read_video_sample(track.track_id, sample_id)
+                    let Ok(Some(sample)) = demux.read_video_sample(track.track_id, sample_id)
                     else {
                         *eof = true;
                         break;
@@ -1566,7 +1611,9 @@ impl MediaSession {
                     // frames belong to the last samples, so they
                     // carry the last sample's pts.
                     let last_pts = index.last().map(|(pts, _)| *pts).unwrap_or(0.0);
-                    if let Ok(frames) = decoder.flush(self.element_id, last_pts, 40.0, self.origin_clean) {
+                    if let Ok(frames) =
+                        decoder.flush(self.element_id, last_pts, 40.0, self.origin_clean)
+                    {
                         for frame in frames {
                             if self.decoded.len() >= MAX_FRAMES_AHEAD {
                                 self.decoded.pop_front();
@@ -1674,7 +1721,9 @@ impl MediaSession {
                     .filter(|s| s.dts >= mse.video_cursor_dts - 0.001 && s.pts <= horizon)
                     .collect();
                 ordered.sort_by(|a, b| {
-                    a.dts.partial_cmp(&b.dts).unwrap_or(std::cmp::Ordering::Equal)
+                    a.dts
+                        .partial_cmp(&b.dts)
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 });
                 for sample in ordered {
                     if decoded_count >= MAX_FRAMES_AHEAD {
@@ -1724,11 +1773,9 @@ impl MediaSession {
                 // End of stream: flush the decoder remainder
                 // once every sample is consumed.
                 let ended = mse.state.borrow().ready_state == MseReadyState::Ended;
-                let all_consumed = work
-                    .samples
-                    .iter()
-                    .all(|s| s.dts < mse.video_cursor_dts);
-                if ended && all_consumed
+                let all_consumed = work.samples.iter().all(|s| s.dts < mse.video_cursor_dts);
+                if ended
+                    && all_consumed
                     && let Some(decoder) = &mut mse.decoder
                 {
                     let last_pts = work
@@ -1771,12 +1818,12 @@ impl MediaSession {
                 let mut ordered: Vec<&crate::mse::MseSample> = work
                     .samples
                     .iter()
-                    .filter(|s| {
-                        s.pts >= mse.audio_cursor_pts - 0.001 && s.pts <= horizon
-                    })
+                    .filter(|s| s.pts >= mse.audio_cursor_pts - 0.001 && s.pts <= horizon)
                     .collect();
                 ordered.sort_by(|a, b| {
-                    a.pts.partial_cmp(&b.pts).unwrap_or(std::cmp::Ordering::Equal)
+                    a.pts
+                        .partial_cmp(&b.pts)
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 });
                 for sample in ordered {
                     mse.audio_cursor_pts = sample.pts + sample.duration;
@@ -1802,9 +1849,9 @@ impl MediaSession {
             if audio.sample_rate == 0 || audio.channels == 0 {
                 return;
             }
-            let horizon_samples =
-                ((horizon - audio.pcm_start_time) * audio.sample_rate as f64 * audio.channels as f64)
-                    as usize;
+            let horizon_samples = ((horizon - audio.pcm_start_time)
+                * audio.sample_rate as f64
+                * audio.channels as f64) as usize;
             let end = horizon_samples.min(audio.pcm.len());
             if end > audio.pushed {
                 sink.write_pcm(&audio.pcm[audio.pushed..end]);
@@ -1823,8 +1870,7 @@ impl MediaSession {
                 {
                     let horizon_samples = ((horizon - audio.pcm_start_time)
                         * audio.sample_rate as f64
-                        * audio.channels as f64)
-                        as usize;
+                        * audio.channels as f64) as usize;
                     let end = horizon_samples.min(audio.pcm.len());
                     if end > audio.pushed {
                         sink.write_pcm(&audio.pcm[audio.pushed..end]);
@@ -1852,16 +1898,9 @@ impl MediaSession {
                 let max_dts = state
                     .buffers
                     .iter()
-                    .flat_map(|(_, b)| {
-                        b.borrow()
-                            .samples
-                            .iter()
-                            .map(|s| s.dts)
-                            .collect::<Vec<_>>()
-                    })
+                    .flat_map(|(_, b)| b.borrow().samples.iter().map(|s| s.dts).collect::<Vec<_>>())
                     .fold(f64::NEG_INFINITY, f64::max);
-                mse.video_cursor_dts > max_dts
-                    && mse.audio_cursor_pts > state.max_buffered_end()
+                mse.video_cursor_dts > max_dts && mse.audio_cursor_pts > state.max_buffered_end()
             }
             None => true,
         }
@@ -1972,7 +2011,10 @@ mod tests {
         assert_eq!(s.ready_state(), ReadyState::HaveEnoughData);
         assert_eq!(s.video_size(), Some((640, 360)));
         let duration = s.duration().expect("duration known");
-        assert!((9.0..11.0).contains(&duration), "duration ~10 s, got {duration}");
+        assert!(
+            (9.0..11.0).contains(&duration),
+            "duration ~10 s, got {duration}"
+        );
         assert!(s.buffered() == vec![(0.0, duration)]);
         assert!(s.origin_clean);
 
@@ -1997,7 +2039,10 @@ mod tests {
             }
             s.advance_manual_clock(0.016);
         }
-        assert!(presented > 5, "frames presented on the clock, got {presented}");
+        assert!(
+            presented > 5,
+            "frames presented on the clock, got {presented}"
+        );
         assert!(s.frames_presented() > 0);
         assert_eq!(s.ready_state(), ReadyState::HaveEnoughData);
         let t = s.current_time();
@@ -2067,7 +2112,10 @@ mod tests {
         // Audio-only decodes fully at load, so it is primed.
         assert_eq!(s.ready_state(), ReadyState::HaveEnoughData);
         let duration = s.duration().expect("duration");
-        assert!((2.5..3.5).contains(&duration), "duration ~3 s, got {duration}");
+        assert!(
+            (2.5..3.5).contains(&duration),
+            "duration ~3 s, got {duration}"
+        );
         let audio = s.decoded_audio().expect("pcm");
         assert_eq!(audio.sample_rate, 44_100);
         assert_eq!(audio.channels, 2);
@@ -2285,8 +2333,7 @@ mod tests {
             .expect("cluster in webm fixture");
         let state = Rc::new(RefCell::new(MseState::new()));
         let sb = Rc::new(RefCell::new(
-            crate::mse::SourceBufferState::new("audio/webm; codecs=\"vorbis\"")
-                .expect("supported"),
+            crate::mse::SourceBufferState::new("audio/webm; codecs=\"vorbis\"").expect("supported"),
         ));
         {
             let mut st = state.borrow_mut();

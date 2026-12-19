@@ -403,6 +403,10 @@ impl TokJsRealm {
         }
         crate::tok_host::reset_realm_host_state();
         self.sync_host_generation();
+        // Round R10: isSecureContext data property
+        // refresh (host cleared: about:blank reads false
+        // until set_dom_host refreshes again).
+        let _ = self.call_host("__plutoSwRefreshSecureContext", &[], false, true);
         self.synced_generation = None;
         self.synced_sources.clear();
         self.synced_aliases.clear();
@@ -493,6 +497,7 @@ impl TokJsRealm {
     ) -> Option<Box<dyn crate::host::DomHost + Send>> {
         let prev = crate::tok_host::set_dom_host(host);
         self.sync_host_generation();
+        let _ = self.call_host("__plutoSwRefreshSecureContext", &[], false, true);
         prev
     }
 
@@ -727,6 +732,22 @@ impl TokJsRealm {
         &mut self,
     ) -> Option<std::sync::Arc<dyn crate::bindings::indexed_db::IdbBackend>> {
         crate::tok_host::clear_idb_backend()
+    }
+
+    /// Install the OPFS backend override (tok worker
+    /// child proxy; round R16).
+    pub fn set_opfs_backend(
+        &mut self,
+        backend: std::sync::Arc<dyn crate::bindings::indexed_db::IdbBackend>,
+    ) -> Option<std::sync::Arc<dyn crate::bindings::indexed_db::IdbBackend>> {
+        crate::tok_host::set_opfs_backend(backend)
+    }
+
+    /// Remove the OPFS backend override.
+    pub fn clear_opfs_backend(
+        &mut self,
+    ) -> Option<std::sync::Arc<dyn crate::bindings::indexed_db::IdbBackend>> {
+        crate::tok_host::clear_opfs_backend()
     }
 
     /// Install the service worker manager (stage M): the
@@ -1276,6 +1297,79 @@ impl TokJsRealm {
     /// The differential harness calls this between scripts
     /// (QuickJS gets a fresh tab per script); a navigated
     /// document would want the same until realms are per-tab.
+    /// Reset media/components round state: host media
+    /// + MSE state (handles are host-generation-scoped,
+    /// so a fresh test host reuses them) and the family
+    /// JS slots (media session, track/internals maps).
+    pub fn reset_media_components(&mut self) {
+        crate::tok_host::reset_media_image_state();
+        let _ = self.call_host("__plutoResetMediaComponents", &[], false, false);
+    }
+
+    /// Reset permissions/devices round state: live
+    /// geolocation watches + permission-status registry
+    /// in the family JS (differential harness).
+    pub fn reset_permissions_devices(&mut self) {
+        let _ = self.call_host("__plutoResetPermissionsDevices", &[], false, false);
+    }
+
+    /// Reset WebRTC round state: close live peer
+    /// connections and clear the same-realm loopback
+    /// registry in the family JS (differential
+    /// harness).
+    pub fn reset_webrtc(&mut self) {
+        let _ = self.call_host("__plutoResetWebRtc", &[], false, false);
+    }
+
+    /// Reset file/payment round state: OPFS tree,
+    /// writable locks and the speech queue in the
+    /// family JS (differential harness).
+    pub fn reset_file_payment(&mut self) {
+        let _ = self.call_host("__plutoResetFilePayment", &[], false, false);
+    }
+
+    /// Reset long-tail round state: trusted-type
+    /// policies, lock queues, scheduler queues and
+    /// reporting observers in the family JS
+    /// (differential harness).
+    pub fn reset_tail(&mut self) {
+        let _ = self.call_host("__plutoResetTail", &[], false, false);
+    }
+
+    /// Reset Typed OM round state: @property
+    /// registrations in the family JS (differential
+    /// harness isolation).
+    pub fn reset_typed_om(&mut self) {
+        let _ = self.call_host("__plutoResetTypedOm", &[], false, false);
+    }
+
+    /// Reset WebCodecs round state: close live codec
+    /// instances in the family JS (differential
+    /// harness isolation).
+    pub fn reset_webcodecs(&mut self) {
+        let _ = self.call_host("__plutoResetWebCodecs", &[], false, false);
+    }
+
+    /// Reset devices round state: live pressure
+    /// observers in the family JS (differential
+    /// harness isolation).
+    pub fn reset_devices(&mut self) {
+        let _ = self.call_host("__plutoResetDevices", &[], false, false);
+    }
+
+    /// Reset popover/dialog + FileSystemObserver +
+    /// SAB/Atomics round state: open popovers/modals,
+    /// observers and waitAsync waiters in the family
+    /// JS (differential harness isolation).
+    pub fn reset_popover_fsobs(&mut self) {
+        let _ = self.call_host(
+            "__plutoResetPopoverFsobs",
+            &[],
+            false,
+            false,
+        );
+    }
+
     pub fn reset_observers_custom_elements_selection(&mut self) {
         self.intersection_queued = false;
         crate::tok_host::with_loop_state(|state| state.clear_scheduled());

@@ -58,9 +58,9 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
         let mut error = None;
         for event in rx {
             match event {
-                pluto_js::bindings::fetch::FetchStreamEvent::Headers {
-                    status: s, ..
-                } => status = s,
+                pluto_js::bindings::fetch::FetchStreamEvent::Headers { status: s, .. } => {
+                    status = s
+                }
                 pluto_js::bindings::fetch::FetchStreamEvent::Chunk { bytes, .. } => {
                     body.extend_from_slice(&bytes)
                 }
@@ -101,11 +101,7 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
             })
             .unwrap_or(&request.url)
             .to_string();
-        let path = path
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("/")
-            .to_string();
+        let path = path.split(['?', '#']).next().unwrap_or("/").to_string();
         let fmp4: Vec<u8>;
         let (status, body): (u16, &[u8]) = match path.as_str() {
             // MSE differential fixture (real fragmented MP4).
@@ -130,10 +126,7 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
             id,
             status,
             status_text: String::new(),
-            headers: vec![(
-                "Content-Type".to_string(),
-                "text/javascript".to_string(),
-            )],
+            headers: vec![("Content-Type".to_string(), "text/javascript".to_string())],
             response_type: ResponseType::Basic,
         });
         let _ = stream_tx.send(FetchStreamEvent::Chunk {
@@ -245,9 +238,7 @@ fn diff_async_wrap(script: &str) -> String {
     )
 }
 
-fn normalize_console(
-    console: Vec<(String, String)>,
-) -> Vec<(String, String)> {
+fn normalize_console(console: Vec<(String, String)>) -> Vec<(String, String)> {
     console
         .into_iter()
         .filter(|(level, _)| level != "error")
@@ -321,9 +312,17 @@ fn run_differential(
     let mut mismatches = Vec::new();
     for (name, script) in scripts {
         let (quick, tok) = if async_scripts {
-            { let q = diff_async_quick(script); let t = diff_async_tok(realm, script); (q, t) }
+            {
+                let q = diff_async_quick(script);
+                let t = diff_async_tok(realm, script);
+                (q, t)
+            }
         } else {
-            { let q = diff_quick(script); let t = diff_tok(realm, script); (q, t) }
+            {
+                let q = diff_quick(script);
+                let t = diff_tok(realm, script);
+                (q, t)
+            }
         };
         if quick != tok {
             mismatches.push((name.to_string(), quick, tok));
@@ -384,8 +383,20 @@ const DOM_STAGE_M_SYNC: &[(&str, &str)] = &[
         var v = document.getElementById("v");
         v.volume = 0.5; v.muted = true; v.currentTime = 5;
         var played;
-        try { v.play(); played = "no-throw"; }
-        catch (e) { played = e.name + ":" + e.message; }
+        try {
+          var promise = v.play();
+          // R15: play() with no source rejects
+          // NotSupportedError in both engines; leaving it
+          // unhandled made tok surface an
+          // UnhandledPromiseRejection host error while
+          // QuickJS swallowed it — catch and record.
+          if (promise && promise.catch) {
+            promise.catch(function (e) {
+              globalThis.__playRejected = e.name;
+            });
+          }
+          played = "no-throw:" + typeof (promise && promise.then);
+        } catch (e) { played = e.name + ":" + e.message; }
         return [v.volume, v.muted, v.currentTime, played]
           .join(",");
         "##,
@@ -452,10 +463,30 @@ const DOM_STAGE_M_SYNC: &[(&str, &str)] = &[
     (
         "webgl-shapes",
         r##"
+        // R15: no GPU adapter in the sandbox means an
+        // honest null + webglcontextcreationerror in both
+        // engines (the old script dereferenced the null,
+        // and engine TypeError text was the whole
+        // "differential"). With an adapter the real
+        // context is exercised the same way.
         var cv = document.getElementById("cv");
+        var events = [];
+        cv.addEventListener("webglcontextcreationerror",
+          function (e) {
+            events.push(e.type + ":" +
+              e.constructor.name + ":" +
+              (e.statusMessage.length > 0));
+          });
         var gl = cv.getContext("webgl");
         var again = cv.getContext("webgl");
         var named = typeof WebGLRenderingContext;
+        if (gl === null) {
+          return ["null", named, again === null,
+            events.join("+"),
+            typeof WebGL2RenderingContext,
+            cv.getContext("webgl2") === null,
+            events.length].join(",");
+        }
         var twoD = cv.getContext("2d");
         var px = new Uint8Array(4);
         gl.clearColor(1, 0, 0, 1);
@@ -469,7 +500,7 @@ const DOM_STAGE_M_SYNC: &[(&str, &str)] = &[
           gl.getParameter(gl.VENDOR),
           gl.getSupportedExtensions().join("+"),
           Array.from(px).join("."), again === gl,
-          String(twoD)].join(",");
+          String(twoD), events.length].join(",");
         "##,
     ),
     (
@@ -1400,6 +1431,9 @@ const DOM_STAGE_M_ASYNC: &[(&str, &str)] = &[
         var cv = document.getElementById("cv");
         var gl = cv.getContext("webgl");
         out.push("named:" + typeof WebGLBuffer);
+        if (gl === null) {
+          out.push("context:null");
+        } else {
         var vs = gl.createShader(gl.VERTEX_SHADER);
         gl.shaderSource(vs,
           "attribute vec2 p; void main() {" +
@@ -1439,6 +1473,7 @@ const DOM_STAGE_M_ASYNC: &[(&str, &str)] = &[
           gl.UNSIGNED_BYTE, px);
         out.push("pixel:" + Array.from(px).join("."));
         out.push("error:" + gl.getError());
+        }
         "##,
     ),
     (

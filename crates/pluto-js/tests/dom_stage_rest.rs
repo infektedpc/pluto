@@ -63,9 +63,9 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
         let mut error = None;
         for event in rx {
             match event {
-                pluto_js::bindings::fetch::FetchStreamEvent::Headers {
-                    status: s, ..
-                } => status = s,
+                pluto_js::bindings::fetch::FetchStreamEvent::Headers { status: s, .. } => {
+                    status = s
+                }
                 pluto_js::bindings::fetch::FetchStreamEvent::Chunk { bytes, .. } => {
                     body.extend_from_slice(&bytes)
                 }
@@ -175,12 +175,7 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
                     .as_deref()
                     .map(|b| String::from_utf8_lossy(b).into_owned())
                     .unwrap_or_else(|| "-".to_string());
-                let text = format!(
-                    "{}|{}|{}",
-                    request.method,
-                    interesting.join(","),
-                    body
-                );
+                let text = format!("{}|{}|{}", request.method, interesting.join(","), body);
                 send(FetchStreamEvent::Headers {
                     id,
                     status: 200,
@@ -205,7 +200,9 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
                 // "data: caf\u{e9}\r\nid: 9\r\n\r\n" split inside
                 // the two-byte UTF-8 for e-acute, then a named
                 // multi-line event; stay open until close().
-                let full = "data: caf\u{e9}\r\nid: 9\r\n\r\nevent: ping\ndata: one\ndata: two\n\n".as_bytes().to_vec();
+                let full = "data: caf\u{e9}\r\nid: 9\r\n\r\nevent: ping\ndata: one\ndata: two\n\n"
+                    .as_bytes()
+                    .to_vec();
                 let split = full.iter().position(|b| *b == 0xc3).unwrap() + 1;
                 send(FetchStreamEvent::Chunk {
                     id,
@@ -238,7 +235,12 @@ impl pluto_js::bindings::fetch::FetchBackend for MockFetchBackend {
 /// Deterministic WebSocket mock (stage L shape): /echo opens
 /// selecting the first subprotocol, greets, echoes sends.
 struct MockWsBackend {
-    senders: Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<pluto_js::bindings::websocket::WsEvent>>>,
+    senders: Mutex<
+        std::collections::HashMap<
+            u64,
+            std::sync::mpsc::Sender<pluto_js::bindings::websocket::WsEvent>,
+        >,
+    >,
 }
 
 impl MockWsBackend {
@@ -433,7 +435,8 @@ fn run_differential(
 const REST_SYNC: &[(&str, &str)] = &[
     (
         "ctor-shape-all",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         var names = ["Headers","Request","Response","URL",
           "URLSearchParams","FormData","Blob","File","FileReader",
@@ -465,11 +468,13 @@ const REST_SYNC: &[(&str, &str)] = &[
         out.push("subtle=" + typeof crypto.subtle + "/" +
           Object.prototype.toString.call(crypto.subtle));
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "illegal-and-no-new",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name); } }
@@ -486,11 +491,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           });
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "instanceof-tags",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function tag(v) { return Object.prototype.toString.call(v); }
         var f = new File(["x"], "a.txt", { type: "text/plain" });
@@ -535,11 +542,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           (Object.getPrototypeOf(XMLHttpRequest.prototype) === EventTarget.prototype));
         ws.close(); es.close();
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "proto-vs-instance-descriptors",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function probe(label, inst, C, members) {
           members.forEach(function (m) {
@@ -626,11 +635,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return m + ":" + typeof crypto.subtle[m];
         }).join(","));
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "subclassing",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -701,11 +712,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return (f instanceof F) + "/" + f.readyState;
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "headers-behaviour",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -779,11 +792,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return x.get("x-n") + "/" + x.get("123");
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "request-behaviour",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -877,11 +892,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           }).join(";");
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "response-behaviour",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -957,11 +974,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return Response.prototype.clone.call({});
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "url-edges",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1058,11 +1077,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return u.hostname + "/" + u.host + "/" + u.origin;
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "usp-edges",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1121,11 +1142,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return URLSearchParams.prototype.get.call({}, "a");
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "formdata-behaviour",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1192,11 +1215,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return FormData.prototype.get.call({}, "a");
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "blob-file-edges",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1248,11 +1273,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return Blob.prototype.slice.call({});
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "abort-behaviour",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1316,11 +1343,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return AbortController.prototype.abort.call({});
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "text-codec-edges",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1398,11 +1427,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return TextEncoder.prototype.encode.call({}, "a");
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "base64-edges",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1436,11 +1467,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return btoa(42) + "/" + atob(1234);
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "crypto-sync",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1479,11 +1512,13 @@ const REST_SYNC: &[(&str, &str)] = &[
             new Uint8Array(1));
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "xhr-shape",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1568,11 +1603,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           return XMLHttpRequest.prototype.open.call({}, "GET", "/text");
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "ws-es-shape",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1637,11 +1674,13 @@ const REST_SYNC: &[(&str, &str)] = &[
           }).join(";");
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
     (
         "streams-shape",
-        concat!(r##"
+        concat!(
+            r##"
         var out = [];
         function T(label, fn) { try { out.push(label + ":" + fn()); }
           catch (e) { out.push(label + ":throw:" + e.name + ":" + e.message); } }
@@ -1718,7 +1757,8 @@ const REST_SYNC: &[(&str, &str)] = &[
           return ReadableStream.prototype.getReader.call({});
         });
         return out.join(",");
-        "##),
+        "##
+        ),
     ),
 ];
 
@@ -2503,7 +2543,6 @@ const REST_ASYNC: &[(&str, &str)] = &[
         }).then(function (t) { out.push("resp-clone:" + t); });
         "##,
     ),
-
 ];
 
 #[test]
