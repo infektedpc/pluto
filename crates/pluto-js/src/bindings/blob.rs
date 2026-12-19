@@ -25,9 +25,7 @@ use rquickjs::function::{Opt, This};
 use rquickjs::{ArrayBuffer, Coerced, Ctx, FromJs, Function, Object, Promise, Symbol, Value};
 
 use super::dom::{def_getter, def_method};
-use super::{
-    js, registry, registry_map, throw_type_error, BindingState,
-};
+use super::{BindingState, js, registry, registry_map, throw_type_error};
 
 /// Symbol key for the registry id on a `Blob` JS object.
 pub const BLOB_SYMBOL: &str = "pluto.blob";
@@ -61,10 +59,7 @@ pub fn origin_of(url: &str) -> Option<String> {
 
 /// Make a `Blob` wrapper object for `id`, on the `blob`
 /// prototype.
-fn make_blob_object<'js>(
-    ctx: &Ctx<'js>,
-    id: u64,
-) -> rquickjs::Result<Object<'js>> {
+fn make_blob_object<'js>(ctx: &Ctx<'js>, id: u64) -> rquickjs::Result<Object<'js>> {
     let protos = registry_map(ctx, "prototypes")?;
     let proto: Object = protos.get("blob")?;
     let obj = Object::new_proto(ctx.clone(), Some(&proto))?;
@@ -94,11 +89,7 @@ fn normalize_mime(raw: &str) -> String {
             }
         })
         && slash;
-    if valid {
-        full
-    } else {
-        String::new()
-    }
+    if valid { full } else { String::new() }
 }
 
 /// Bytes for one `BlobPart`: a `Blob` contributes its bytes, an
@@ -154,7 +145,11 @@ fn part_bytes<'js>(
         return Ok(b"undefined".to_vec());
     }
     if let Some(b) = part.as_bool() {
-        return Ok(if b { b"true".to_vec() } else { b"false".to_vec() });
+        return Ok(if b {
+            b"true".to_vec()
+        } else {
+            b"false".to_vec()
+        });
     }
     if let Some(n) = part.as_number() {
         let text = if n == n.trunc() && n.abs() < 1e21 {
@@ -164,18 +159,16 @@ fn part_bytes<'js>(
         };
         return Ok(text.into_bytes());
     }
-    let s = String::from_js(ctx, part.clone())
-        .map_err(|e| rquickjs::Error::new_from_js_message("TypeError", "BlobPart", &e.to_string()))?;
+    let s = String::from_js(ctx, part.clone()).map_err(|e| {
+        rquickjs::Error::new_from_js_message("TypeError", "BlobPart", &e.to_string())
+    })?;
     Ok(s.into_bytes())
 }
 
 /// A promise already resolved with `value` (the data is in
 /// memory, so there is nothing to wait for; `await` still runs
 /// the continuation on the next microtask checkpoint).
-fn resolved_promise<'js>(
-    ctx: &Ctx<'js>,
-    value: Value<'js>,
-) -> rquickjs::Result<Value<'js>> {
+fn resolved_promise<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Value<'js>> {
     let (promise, resolve, _reject) = Promise::new(ctx)?;
     resolve.call::<_, ()>((value,))?;
     Ok(promise.into_value())
@@ -360,11 +353,7 @@ pub fn install_blob<'js>(
 
     // text() / arrayBuffer() / bytes(): resolved promises over a
     // copy of the bytes.
-    for (name, kind) in [
-        ("text", 0u8),
-        ("arrayBuffer", 1u8),
-        ("bytes", 2u8),
-    ] {
+    for (name, kind) in [("text", 0u8), ("arrayBuffer", 1u8), ("bytes", 2u8)] {
         let b = Rc::clone(bindings);
         let f = Function::new(
             ctx.clone(),
@@ -382,8 +371,10 @@ pub fn install_blob<'js>(
                         buf.into_value()
                     }
                     _ => {
-                        let arr =
-                            rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), data.bytes.as_slice())?;
+                        let arr = rquickjs::TypedArray::<u8>::new_copy(
+                            ctx.clone(),
+                            data.bytes.as_slice(),
+                        )?;
                         arr.into_value()
                     }
                 };
@@ -425,9 +416,10 @@ pub fn install_blob<'js>(
     let b = Rc::clone(bindings);
     let factory = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, parts: Opt<Value<'js>>, options: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-            blob_factory(&ctx, &b, parts, options)
-        },
+        move |ctx: Ctx<'js>,
+              parts: Opt<Value<'js>>,
+              options: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> { blob_factory(&ctx, &b, parts, options) },
     )
     .map_err(|e| format!("Blob factory: {e}"))?;
     let reg = registry(ctx).map_err(|e| format!("registry: {e}"))?;
@@ -440,6 +432,43 @@ pub fn install_blob<'js>(
          };",
     )
     .map_err(|e| format!("install Blob: {e}"))?;
+    // __plutoBodyBytes: synchronous bytes for structured
+    // clone into IndexedDB (round R9), mirroring the tok
+    // prelude hook of the same name. Returns
+    // { bytes: number[], type } for a Blob, else null.
+    // Non-enumerable host hook, not page API.
+    {
+        let b = Rc::clone(bindings);
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, value: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                let Some(id) = blob_id_of(&ctx, &value) else {
+                    return Ok(Value::new_null(ctx.clone()));
+                };
+                let Some(data) = b.borrow().blobs.get(&id).cloned() else {
+                    return Ok(Value::new_null(ctx.clone()));
+                };
+                let obj = Object::new(ctx.clone())?;
+                let bytes = rquickjs::Array::new(ctx.clone())?;
+                for (i, byte) in data.bytes.iter().enumerate() {
+                    bytes.set(i, *byte)?;
+                }
+                obj.set("bytes", bytes)?;
+                obj.set("type", data.mime)?;
+                Ok(obj.into_value())
+            },
+        )
+        .map_err(|e| format!("__plutoBodyBytes: {e}"))?;
+        let globals = ctx.globals();
+        globals
+            .set("__plutoBodyBytes", f)
+            .map_err(|e| format!("__plutoBodyBytes: {e}"))?;
+        ctx.eval::<(), _>(
+            "Object.defineProperty(globalThis, '__plutoBodyBytes', \
+             { writable: true, configurable: true, enumerable: false });",
+        )
+        .map_err(|e| format!("__plutoBodyBytes descriptor: {e}"))?;
+    }
     let globals = ctx.globals();
     let blob_ctor: Object = globals.get("Blob").map_err(|e| e.to_string())?;
     blob_ctor

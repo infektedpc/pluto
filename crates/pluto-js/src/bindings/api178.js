@@ -3640,121 +3640,13 @@
     urlReflect('HTMLTrackElement', 'src', 'src');
     urlReflect('HTMLInputElement', 'src', 'src');
 
-    // ---- WAAPI completion: finished promise, id, timeline,
-    // document.getAnimations registry.
-    const liveAnimations = new Set();
-    if (EP && EP.animate && !EP.__pluto178animate) {
-      const origAnimate = EP.animate;
-      EP.animate = function (keyframes, options) {
-        const anim = origAnimate.call(this, keyframes, options);
-        if (anim && typeof anim === 'object') {
-          if (!('id' in anim)) anim.id = '';
-          if (!('finished' in anim)) {
-            anim.finished = new Promise((resolve, reject) => {
-              anim._finishResolve = resolve;
-              anim._finishReject = reject;
-            });
-            anim.finished.catch(() => {});
-            const origCancel = anim.cancel && anim.cancel.bind(anim);
-            if (origCancel) {
-              anim.cancel = () => {
-                origCancel();
-                if (anim._finishReject) {
-                  anim._finishReject(new DOMException(
-                    'Animation cancelled', 'AbortError'));
-                }
-                liveAnimations.delete(anim);
-              };
-            }
-            const origFinish = anim.finish && anim.finish.bind(anim);
-            if (origFinish) {
-              anim.finish = () => {
-                origFinish();
-                if (anim._finishResolve) anim._finishResolve(anim);
-                liveAnimations.delete(anim);
-              };
-            }
-            // Natural finish: host has no finish event plumbed
-            // to JS yet, so check playState lazily — when
-            // someone actually observes `finished` (then/catch/
-            // await), and once at the expected end while
-            // running. No standing timer for unobserved or
-            // paused animations (a 100s poll timer would hold
-            // the page non-idle).
-            const duration = typeof options === 'number' ? options
-              : (options && options.duration) || 0;
-            const iterations = (options && options.iterations) || 1;
-            const total = duration * iterations;
-            let scheduled = false;
-            let checks = 0;
-            const checkFinished = () => {
-              scheduled = false;
-              if (!anim._finishResolve) return;
-              const elapsed = anim.currentTime || 0;
-              // Host playState does not flip on natural finish
-              // (only seek/finish ops), so a clamped
-              // currentTime at the total also counts.
-              if (anim.playState === 'finished' ||
-                  (anim.playState === 'running' && isFinite(total) &&
-                   elapsed >= total - 1)) {
-                anim._finishResolve(anim);
-                liveAnimations.delete(anim);
-              } else if (anim.playState === 'running' &&
-                         isFinite(total) && checks < 10) {
-                checks += 1;
-                scheduled = true;
-                setTimeout(checkFinished,
-                  Math.max(0, total - elapsed) + 50);
-              }
-            };
-            const origThen = anim.finished.then.bind(anim.finished);
-            anim.finished.then = (onFulfilled, onRejected) => {
-              if (!scheduled) checkFinished();
-              return origThen(onFulfilled, onRejected);
-            };
-          }
-          if (!('ready' in anim)) anim.ready = Promise.resolve(anim);
-          if (!('timeline' in anim)) anim.timeline = doc.timeline || null;
-          if (!('effect' in anim)) {
-            anim.effect = {
-              target: this,
-              getTiming: () => (typeof options === 'object' && options) || {},
-              getComputedTiming: () => ({
-                progress: null, currentIteration: null,
-              }),
-              getKeyframes: () => Array.isArray(keyframes) ? keyframes : [],
-              setKeyframes: () => {},
-            };
-          }
-          liveAnimations.add(anim);
-        }
-        return anim;
-      };
-      EP.__pluto178animate = true;
-    }
-    defGet(doc, 'timeline', () => ({
-      currentTime: G.performance ? G.performance.now() : 0,
-    }));
-    def(doc, 'getAnimations', () => Array.from(liveAnimations)
-      .filter((a) => a.playState === 'running' || a.playState === 'paused'));
-    def(G, 'Animation', illegal('Animation'));
-    def(G, 'AnimationTimeline', illegal('AnimationTimeline'));
-    def(G, 'DocumentTimeline', class DocumentTimeline {
-      get currentTime() { return G.performance ? G.performance.now() : 0; }
-    });
-    def(G, 'KeyframeEffect', class KeyframeEffect {
-      constructor(target, keyframes, options) {
-        this.target = target;
-        this._keyframes = keyframes;
-        this._options = options;
-      }
-      getKeyframes() { return Array.isArray(this._keyframes) ? this._keyframes : []; }
-      setKeyframes(k) { this._keyframes = k; }
-      getTiming() { return this._options || {}; }
-      getComputedTiming() { return { progress: null, currentIteration: null }; }
-    });
-    def(G, 'CSSAnimation', illegal('CSSAnimation'));
-    def(G, 'CSSTransition', illegal('CSSTransition'));
+    // ---- WAAPI: animation_family.js (round R8, installed
+    // after selection_family.js in api178.rs) owns
+    // Animation/KeyframeEffect/timelines/Element.animate/
+    // getAnimations/document.timeline, capturing the
+    // native Element.prototype.animate/getAnimations for
+    // host forwarding. The record-178 completion wrapper
+    // that used to live here is gone.
 
     // IntersectionObserver options surface (root/rootMargin/
     // thresholds were undefined in the probe).

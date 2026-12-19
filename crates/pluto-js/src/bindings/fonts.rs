@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use rquickjs::{Ctx, Function};
 
-use crate::bindings::{registry, BindingState};
+use crate::bindings::{BindingState, registry};
 
 /// Install the fonts bridge + shim into a fresh realm. Runs
 /// after `install_window` (the shim reads `document`).
@@ -58,11 +58,10 @@ pub fn install_fonts<'js>(
     let reg = registry(ctx).map_err(|e| format!("registry: {e}"))?;
     reg.set("fontsState", state)
         .map_err(|e| format!("install fonts bridge: {e}"))?;
-    ctx.eval::<(), _>(FONTS_SHIM)
-        .map_err(|e| {
-            let caught = ctx.catch();
-            format!("install document.fonts: {e}: {caught:?}")
-        })?;
+    ctx.eval::<(), _>(FONTS_SHIM).map_err(|e| {
+        let caught = ctx.catch();
+        format!("install document.fonts: {e}: {caught:?}")
+    })?;
     Ok(())
 }
 

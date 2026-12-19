@@ -152,6 +152,24 @@ cbc = { version = "0.2", features = ["alloc"] }
 hmac = "0.13"
 hkdf = "0.13"
 pbkdf2 = "0.13"
+# Round R14 (crypto depth): asymmetric + AES-KW/GHASH from the
+# same RustCrypto stack (fetched from crates.io 2026-12-18,
+# verified in a probe crate before depending): p256/p384/p521
+# 0.14 (ECDSA + ECDH; `digest` for arbitrary-hash prehash
+# signing), rsa 0.10 (OAEP/PSS/PKCS1-v1_5, keygen;
+# `pkcs1v15` for RSASSA, `hazmat` only for sub-1024 modulus
+# generation WebCrypto permits), ed25519-dalek 3 /
+# x25519-dalek 3 (static secrets for deriveBits), aes-kw 0.3
+# (RFC 3394), ghash 0.6 (AES-GCM non-96-bit IVs, which the
+# aes-gcm crate's fixed nonce types cannot express).
+p256 = { version = "0.14", features = ["ecdh", "digest"] }
+p384 = { version = "0.14", features = ["ecdh", "digest"] }
+p521 = { version = "0.14", features = ["ecdh", "digest"] }
+rsa = { version = "0.10", features = ["pkcs1v15", "hazmat"] }
+ed25519-dalek = "3"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+aes-kw = "0.3"
+ghash = "0.6"
 tracing = "0.1"
 # Stage 9 Rec 9: `libc` for the renderer spawn path — clearing
 # CLOEXEC on the IPC socketpair end the `--renderer` child inherits

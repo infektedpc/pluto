@@ -205,7 +205,7 @@ impl ResponseType {
             "cors" => ResponseType::Cors,
             "opaque" => ResponseType::Opaque,
             "opaqueredirect" => ResponseType::OpaqueRedirect,
-        "error" => ResponseType::Error,
+            "error" => ResponseType::Error,
             "default" => ResponseType::Default,
             _ => ResponseType::Basic,
         }
@@ -460,10 +460,23 @@ fn default_status_text(status: u16) -> &'static str {
 pub(crate) fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
-            matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\''
-                | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
-                | b'`' | b'|' | b'~')
-                || b.is_ascii_alphanumeric()
+            matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            ) || b.is_ascii_alphanumeric()
         })
 }
 
@@ -480,10 +493,7 @@ pub(crate) fn checked_header_pair<'js>(
     }
     let value = value.trim_matches([' ', '\t']);
     if value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
-        return Err(throw_type_error(
-            ctx,
-            "Headers: invalid header value",
-        ));
+        return Err(throw_type_error(ctx, "Headers: invalid header value"));
     }
     Ok((name.to_string(), value.to_string()))
 }
@@ -563,14 +573,8 @@ pub(crate) fn blob_or_buffer_bytes<'js>(
         .get::<_, Value>("buffer")
         .and_then(|b| ArrayBuffer::from_js(ctx, b))
     {
-        let offset = obj
-            .get::<_, f64>("byteOffset")
-            .unwrap_or(0.0)
-            .max(0.0) as usize;
-        let len = obj
-            .get::<_, f64>("byteLength")
-            .unwrap_or(0.0)
-            .max(0.0) as usize;
+        let offset = obj.get::<_, f64>("byteOffset").unwrap_or(0.0).max(0.0) as usize;
+        let len = obj.get::<_, f64>("byteLength").unwrap_or(0.0).max(0.0) as usize;
         let bytes = unsafe { buffer.as_bytes() }.unwrap_or(&[]);
         let start = offset.min(bytes.len());
         let end = offset.saturating_add(len).min(bytes.len());
@@ -579,10 +583,7 @@ pub(crate) fn blob_or_buffer_bytes<'js>(
     None
 }
 
-fn form_entries<'js>(
-    ctx: &Ctx<'js>,
-    value: &Value<'js>,
-) -> Option<Vec<(String, Value<'js>)>> {
+fn form_entries<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<Vec<(String, Value<'js>)>> {
     let obj = value.as_object()?;
     let entries = obj.get::<_, Value>("__entries").ok()?;
     let arr = entries.as_object()?.clone().into_array()?;
@@ -657,10 +658,7 @@ pub(crate) fn encode_multipart<'js>(
         bytes.extend_from_slice(b"\r\n");
     }
     bytes.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    Ok((
-        bytes,
-        format!("multipart/form-data; boundary={boundary}"),
-    ))
+    Ok((bytes, format!("multipart/form-data; boundary={boundary}")))
 }
 
 /// Fetch-spec body extraction: (bytes, content-type to add
@@ -668,8 +666,7 @@ pub(crate) fn encode_multipart<'js>(
 fn valid_http_url(url: &str) -> bool {
     url::Url::parse(url)
         .map(|u| {
-            matches!(u.scheme(), "http" | "https")
-                && u.host_str().is_some_and(|h| !h.is_empty())
+            matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())
         })
         .unwrap_or(false)
 }
@@ -698,10 +695,7 @@ pub(crate) fn extract_body<'js>(
         {
             return Ok((
                 text.into_bytes(),
-                Some(
-                    "application/x-www-form-urlencoded;charset=UTF-8"
-                        .to_string(),
-                ),
+                Some("application/x-www-form-urlencoded;charset=UTF-8".to_string()),
             ));
         }
         let text = match value
@@ -717,9 +711,7 @@ pub(crate) fn extract_body<'js>(
                         format!(
                             "{}={}",
                             form_url_encode(n),
-                            form_url_encode(
-                                &to_dom_string(ctx, v).unwrap_or_default()
-                            )
+                            form_url_encode(&to_dom_string(ctx, v).unwrap_or_default())
                         )
                     })
                     .collect::<Vec<_>>()
@@ -728,10 +720,7 @@ pub(crate) fn extract_body<'js>(
         };
         return Ok((
             text.into_bytes(),
-            Some(
-                "application/x-www-form-urlencoded;charset=UTF-8"
-                    .to_string(),
-            ),
+            Some("application/x-www-form-urlencoded;charset=UTF-8".to_string()),
         ));
     }
     if let Some((bytes, ty)) = blob_or_buffer_bytes(ctx, bindings, value) {
@@ -747,8 +736,9 @@ pub(crate) fn form_url_encode(text: &str) -> String {
     let mut out = String::new();
     for b in text.bytes() {
         match b {
-            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'*' | b'-'
-            | b'.' | b'_' => out.push(b as char),
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(b as char)
+            }
             b' ' => out.push('+'),
             _ => out.push_str(&format!("%{b:02X}")),
         }
@@ -841,10 +831,7 @@ pub(crate) fn parse_form_data_value<'js>(
             .next()
             .map(|b| b.trim_matches('"').to_string());
         let Some(boundary) = boundary else {
-            return Err(fail(
-                ctx,
-                "formData: multipart boundary is missing",
-            ));
+            return Err(fail(ctx, "formData: multipart boundary is missing"));
         };
         let fd = make_fd(ctx)?;
         let text = String::from_utf8_lossy(bytes).into_owned();
@@ -869,15 +856,9 @@ pub(crate) fn parse_form_data_value<'js>(
                     for part in line.split(';') {
                         let part = part.trim();
                         if let Some(v) = part.strip_prefix("name=") {
-                            name = Some(
-                                v.trim_matches('"').to_string(),
-                            );
-                        } else if let Some(v) =
-                            part.strip_prefix("filename=")
-                        {
-                            filename = Some(
-                                v.trim_matches('"').to_string(),
-                            );
+                            name = Some(v.trim_matches('"').to_string());
+                        } else if let Some(v) = part.strip_prefix("filename=") {
+                            filename = Some(v.trim_matches('"').to_string());
                         }
                     }
                 } else if lower.starts_with("content-type:") {
@@ -930,8 +911,7 @@ pub(crate) fn apply_request_init<'js>(
         && !m.is_undefined()
     {
         let m = to_dom_string(ctx, &m).map_err(err)?;
-        stored.method =
-            normalize_method(ctx, &m, what).map_err(err)?;
+        stored.method = normalize_method(ctx, &m, what).map_err(err)?;
     }
     if let Ok(h) = obj.get::<_, Value>("headers")
         && !h.is_undefined()
@@ -981,9 +961,7 @@ pub(crate) fn apply_request_init<'js>(
         {
             let value = to_dom_string(ctx, &v).map_err(err)?;
             if !allowed.contains(&value.as_str()) {
-                return Err(format!(
-                    "{what}: invalid {prop} {value:?}"
-                ));
+                return Err(format!("{what}: invalid {prop} {value:?}"));
             }
             match prop {
                 "mode" => stored.mode = value,
@@ -1016,9 +994,7 @@ pub(crate) fn apply_request_init<'js>(
         match s.as_object().and_then(|o| abort_signal_id_of(ctx, o)) {
             Some(id) => stored.signal_id = Some(id),
             None => {
-                return Err(format!(
-                    "{what}: signal is not an AbortSignal"
-                ));
+                return Err(format!("{what}: signal is not an AbortSignal"));
             }
         }
     }
@@ -1068,9 +1044,7 @@ fn fetch_impl<'js>(
                 .and_then(|o| o.get::<_, Value>("body").ok())
                 .is_some_and(|b| !b.is_null() && !b.is_undefined());
             if source.body.is_some() && !init_has_body {
-                if let Some(s) =
-                    bindings.borrow_mut().requests.get_mut(&req_id)
-                {
+                if let Some(s) = bindings.borrow_mut().requests.get_mut(&req_id) {
                     s.disturbed = true;
                 }
             }
@@ -1103,9 +1077,7 @@ fn fetch_impl<'js>(
         reject_with(ctx, "Request: invalid URL")?;
         return Ok(promise.into_value());
     }
-    if stored.body.is_some()
-        && (stored.method == "GET" || stored.method == "HEAD")
-    {
+    if stored.body.is_some() && (stored.method == "GET" || stored.method == "HEAD") {
         reject_with(ctx, "Request: GET/HEAD requests cannot have a body")?;
         return Ok(promise.into_value());
     }
@@ -1260,11 +1232,7 @@ fn parse_headers_init<'js>(
         for key in obj.keys::<String>() {
             let key = key?;
             let v: Value = obj.get(key.clone())?;
-            out.push(checked_header_pair(
-                ctx,
-                &key,
-                &to_dom_string(ctx, &v)?,
-            )?);
+            out.push(checked_header_pair(ctx, &key, &to_dom_string(ctx, &v)?)?);
         }
     }
     Ok(out)
@@ -1828,11 +1796,8 @@ fn body_value<'js>(
             parse_form_data_value(ctx, &bytes, &ct)
         }
         "bytes" => {
-            let arr = rquickjs::TypedArray::<u8>::new_copy(
-                ctx.clone(),
-                bytes.as_slice(),
-            )
-            .map_err(|_| js_null(ctx))?;
+            let arr = rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), bytes.as_slice())
+                .map_err(|_| js_null(ctx))?;
             Ok(arr.into_value())
         }
         "arrayBuffer" => {
@@ -2138,7 +2103,9 @@ fn install_response_prototype<'js>(
                     let _ = ctx;
                     Ok((200.0..300.0).contains(&status))
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("Response.ok: {e}"))?;
     // `status` / `statusText` are plain data properties on the
@@ -2155,7 +2122,9 @@ fn install_response_prototype<'js>(
                     let _ = ctx;
                     this.get("status")
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("Response.status: {e}"))?;
     proto
@@ -2168,7 +2137,9 @@ fn install_response_prototype<'js>(
                     let _ = ctx;
                     this.get("statusText")
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("Response.statusText: {e}"))?;
 
@@ -2186,7 +2157,9 @@ fn install_response_prototype<'js>(
                     let _ = ctx;
                     this.get("type")
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("Response.type: {e}"))?;
 
@@ -2198,19 +2171,15 @@ fn install_response_prototype<'js>(
         .prop(
             "bodyUsed",
             Accessor::from(
-                move |ctx: Ctx<'js>,
-                      This(this): This<Object<'js>>|
-                      -> rquickjs::Result<bool> {
-                    let Some(id) = body_id_of(&ctx, &this, RESPONSE_SYMBOL)
-                    else {
-                        return Err(throw_type_error(
-                            &ctx,
-                            "called on a non-Response object",
-                        ));
+                move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
+                    let Some(id) = body_id_of(&ctx, &this, RESPONSE_SYMBOL) else {
+                        return Err(throw_type_error(&ctx, "called on a non-Response object"));
                     };
                     Ok(b.borrow().body_disturbed.contains(&id))
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("Response.bodyUsed: {e}"))?;
     for prop in ["headers", "body"] {
@@ -2222,12 +2191,8 @@ fn install_response_prototype<'js>(
                     move |ctx: Ctx<'js>,
                           This(this): This<Object<'js>>|
                           -> rquickjs::Result<Value<'js>> {
-                        let Some(id) = body_id_of(&ctx, &this, RESPONSE_SYMBOL)
-                        else {
-                            return Err(throw_type_error(
-                                &ctx,
-                                "called on a non-Response object",
-                            ));
+                        let Some(id) = body_id_of(&ctx, &this, RESPONSE_SYMBOL) else {
+                            return Err(throw_type_error(&ctx, "called on a non-Response object"));
                         };
                         let map_name = if prop == "headers" {
                             "headers"
@@ -2247,7 +2212,9 @@ fn install_response_prototype<'js>(
                             Ok(js_null(&ctx))
                         }
                     },
-                ).enumerable().configurable(),
+                )
+                .enumerable()
+                .configurable(),
             )
             .map_err(|e| format!("Response.{prop}: {e}"))?;
     }
@@ -2263,15 +2230,12 @@ fn install_response_prototype<'js>(
             let (promise, resolve, reject) = ctx.promise()?;
             let body_id = body_id_of(&ctx, &this, RESPONSE_SYMBOL);
             let Some(body_id) = body_id else {
-                let err: Value = ctx.eval(
-                    "new TypeError('called on a non-Response object')",
-                )?;
+                let err: Value = ctx.eval("new TypeError('called on a non-Response object')")?;
                 let _: Value = reject.call((err,))?;
                 return Ok(promise.into_value());
             };
             if !b.borrow_mut().body_disturbed.insert(body_id) {
-                let err: Value =
-                    ctx.eval("new TypeError('Body is disturbed or locked')")?;
+                let err: Value = ctx.eval("new TypeError('Body is disturbed or locked')")?;
                 let _: Value = reject.call((err,))?;
                 return Ok(promise.into_value());
             }
@@ -2303,15 +2267,12 @@ fn install_response_prototype<'js>(
             let (promise, resolve, reject) = ctx.promise()?;
             let body_id = body_id_of(&ctx, &this, RESPONSE_SYMBOL);
             let Some(body_id) = body_id else {
-                let err: Value = ctx.eval(
-                    "new TypeError('called on a non-Response object')",
-                )?;
+                let err: Value = ctx.eval("new TypeError('called on a non-Response object')")?;
                 let _: Value = reject.call((err,))?;
                 return Ok(promise.into_value());
             };
             if !b.borrow_mut().body_disturbed.insert(body_id) {
-                let err: Value =
-                    ctx.eval("new TypeError('Body is disturbed or locked')")?;
+                let err: Value = ctx.eval("new TypeError('Body is disturbed or locked')")?;
                 let _: Value = reject.call((err,))?;
                 return Ok(promise.into_value());
             }
@@ -2367,7 +2328,9 @@ fn install_response_prototype<'js>(
                         let _ = ctx;
                         this.get(prop)
                     },
-                ).enumerable().configurable(),
+                )
+                .enumerable()
+                .configurable(),
             )
             .map_err(|e| format!("Response.{prop}: {e}"))?;
     }
@@ -2383,22 +2346,16 @@ fn install_response_prototype<'js>(
         let b = Rc::clone(bindings);
         let f = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>,
-                  This(this): This<Object<'js>>|
-                  -> rquickjs::Result<Value<'js>> {
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
                 let (promise, resolve, reject) = ctx.promise()?;
-                let Some(body_id) = body_id_of(&ctx, &this, RESPONSE_SYMBOL)
-                else {
-                    let err: Value = ctx.eval(
-                        "new TypeError('called on a non-Response object')",
-                    )?;
+                let Some(body_id) = body_id_of(&ctx, &this, RESPONSE_SYMBOL) else {
+                    let err: Value =
+                        ctx.eval("new TypeError('called on a non-Response object')")?;
                     let _: Value = reject.call((err,))?;
                     return Ok(promise.into_value());
                 };
                 if !b.borrow_mut().body_disturbed.insert(body_id) {
-                    let err: Value = ctx.eval(
-                        "new TypeError('Body is disturbed or locked')",
-                    )?;
+                    let err: Value = ctx.eval("new TypeError('Body is disturbed or locked')")?;
                     let _: Value = reject.call((err,))?;
                     return Ok(promise.into_value());
                 }
@@ -2432,15 +2389,12 @@ fn install_response_prototype<'js>(
             let (promise, resolve, reject) = ctx.promise()?;
             let body_id = body_id_of(&ctx, &this, RESPONSE_SYMBOL);
             let Some(body_id) = body_id else {
-                let err: Value = ctx.eval(
-                    "new TypeError('called on a non-Response object')",
-                )?;
+                let err: Value = ctx.eval("new TypeError('called on a non-Response object')")?;
                 let _: Value = reject.call((err,))?;
                 return Ok(promise.into_value());
             };
             if !b.borrow_mut().body_disturbed.insert(body_id) {
-                let err: Value =
-                    ctx.eval("new TypeError('Body is disturbed or locked')")?;
+                let err: Value = ctx.eval("new TypeError('Body is disturbed or locked')")?;
                 let _: Value = reject.call((err,))?;
                 return Ok(promise.into_value());
             }
@@ -2477,16 +2431,10 @@ fn install_response_prototype<'js>(
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
             let body_id = body_id_of(&ctx, &this, RESPONSE_SYMBOL);
             let Some(source_id) = body_id else {
-                return Err(throw_type_error(
-                    &ctx,
-                    "called on a non-Response object",
-                ));
+                return Err(throw_type_error(&ctx, "called on a non-Response object"));
             };
             if b.borrow().body_disturbed.contains(&source_id) {
-                return Err(throw_type_error(
-                    &ctx,
-                    "Body is disturbed or locked",
-                ));
+                return Err(throw_type_error(&ctx, "Body is disturbed or locked"));
             }
             let (status, status_text, ty, headers, body, url, redirected) = match body_id {
                 Some(id) => {
@@ -2558,9 +2506,7 @@ fn install_response_prototype<'js>(
               init: Opt<Value<'js>>|
               -> rquickjs::Result<Value<'js>> {
             let extracted = match body.0 {
-                Some(v) if !v.is_null() && !v.is_undefined() => {
-                    Some(extract_body(&ctx, &b, &v)?)
-                }
+                Some(v) if !v.is_null() && !v.is_undefined() => Some(extract_body(&ctx, &b, &v)?),
                 _ => None,
             };
             let mut status: i64 = 200;
@@ -2584,19 +2530,15 @@ fn install_response_prototype<'js>(
                 }
             }
             if !(200..=599).contains(&status) {
-                let err: Value = ctx.eval(
-                    "new RangeError('Response: status must be in the range 200-599')",
-                )?;
+                let err: Value =
+                    ctx.eval("new RangeError('Response: status must be in the range 200-599')")?;
                 return Err(ctx.throw(err));
             }
             if status_text
                 .bytes()
                 .any(|b| !(b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80))
             {
-                return Err(throw_type_error(
-                    &ctx,
-                    "Response: invalid statusText",
-                ));
+                return Err(throw_type_error(&ctx, "Response: invalid statusText"));
             }
             if extracted.is_some() && matches!(status, 204 | 205 | 304) {
                 return Err(throw_type_error(
@@ -2621,9 +2563,7 @@ fn install_response_prototype<'js>(
                 response_type: ResponseType::Default,
             };
             let obj = make_response(&ctx, &b, &response, "", false)?;
-            if !has_body
-                && let Some(id) = body_id_of(&ctx, &obj, RESPONSE_SYMBOL)
-            {
+            if !has_body && let Some(id) = body_id_of(&ctx, &obj, RESPONSE_SYMBOL) {
                 let body_map = registry_map(&ctx, "responseBodyStreams")?;
                 map_set(&ctx, &body_map, id, js_null(&ctx))?;
             }
@@ -2693,10 +2633,7 @@ fn install_headers_prototype<'js>(
               name: Coerced<String>|
               -> rquickjs::Result<Value<'js>> {
             let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
-                return Err(throw_type_error(
-                    &ctx,
-                    "called on a non-Headers object",
-                ));
+                return Err(throw_type_error(&ctx, "called on a non-Headers object"));
             };
             if !valid_header_name(&name) {
                 return Err(throw_type_error(
@@ -2738,10 +2675,7 @@ fn install_headers_prototype<'js>(
               name: Coerced<String>|
               -> rquickjs::Result<bool> {
             let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
-                return Err(throw_type_error(
-                    &ctx,
-                    "called on a non-Headers object",
-                ));
+                return Err(throw_type_error(&ctx, "called on a non-Headers object"));
             };
             if !valid_header_name(&name) {
                 return Err(throw_type_error(
@@ -2868,10 +2802,7 @@ fn install_headers_prototype<'js>(
             ctx.clone(),
             move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
                 let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
-                    return Err(throw_type_error(
-                        &ctx,
-                        "called on a non-Headers object",
-                    ));
+                    return Err(throw_type_error(&ctx, "called on a non-Headers object"));
                 };
                 let headers = b
                     .borrow()
@@ -2912,10 +2843,7 @@ fn install_headers_prototype<'js>(
               this_arg: Opt<Value<'js>>|
               -> rquickjs::Result<()> {
             let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
-                return Err(throw_type_error(
-                    &ctx,
-                    "called on a non-Headers object",
-                ));
+                return Err(throw_type_error(&ctx, "called on a non-Headers object"));
             };
             let headers = b
                 .borrow()
@@ -2946,10 +2874,7 @@ fn install_headers_prototype<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
             let Some(id) = body_id_of(&ctx, &this, HEADERS_SYMBOL) else {
-                return Err(throw_type_error(
-                    &ctx,
-                    "called on a non-Headers object",
-                ));
+                return Err(throw_type_error(&ctx, "called on a non-Headers object"));
             };
             let headers = b
                 .borrow()
@@ -3103,10 +3028,7 @@ fn install_request_prototype<'js>(
         let get =
             move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
                 let Some(id) = request_id_of(&ctx, &this) else {
-                    return Err(throw_type_error(
-                        &ctx,
-                        "called on a non-Request object",
-                    ));
+                    return Err(throw_type_error(&ctx, "called on a non-Request object"));
                 };
                 Ok(js(
                     &ctx,
@@ -3134,26 +3056,22 @@ fn install_request_prototype<'js>(
     }
     for prop in ["keepalive", "bodyUsed"] {
         let b = Rc::clone(bindings);
-        let get =
-            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
-                let Some(id) = request_id_of(&ctx, &this) else {
-                    return Err(throw_type_error(
-                        &ctx,
-                        "called on a non-Request object",
-                    ));
-                };
-                Ok(b.borrow()
-                    .requests
-                    .get(&id)
-                    .map(|r| {
-                        if prop == "keepalive" {
-                            r.keepalive
-                        } else {
-                            r.disturbed
-                        }
-                    })
-                    .unwrap_or(false))
+        let get = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
+            let Some(id) = request_id_of(&ctx, &this) else {
+                return Err(throw_type_error(&ctx, "called on a non-Request object"));
             };
+            Ok(b.borrow()
+                .requests
+                .get(&id)
+                .map(|r| {
+                    if prop == "keepalive" {
+                        r.keepalive
+                    } else {
+                        r.disturbed
+                    }
+                })
+                .unwrap_or(false))
+        };
         proto
             .prop(prop, Accessor::from(get).enumerable().configurable())
             .map_err(|e| format!("Request.{prop}: {e}"))?;
@@ -3163,30 +3081,20 @@ fn install_request_prototype<'js>(
     let get_body =
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
             let Some(id) = request_id_of(&ctx, &this) else {
-                return Err(throw_type_error(
-                    &ctx,
-                    "called on a non-Request object",
-                ));
+                return Err(throw_type_error(&ctx, "called on a non-Request object"));
             };
             let map = registry_map(&ctx, "requestBodies")?;
             let existing = map_get(&ctx, &map, id)?;
             if !existing.is_undefined() && !existing.is_null() {
                 return Ok(existing);
             }
-            let body = b
-                .borrow()
-                .requests
-                .get(&id)
-                .and_then(|r| r.body.clone());
+            let body = b.borrow().requests.get(&id).and_then(|r| r.body.clone());
             match body {
                 None => Ok(js_null(&ctx)),
                 Some(bytes) => {
-                    let (stream_obj, stream_id) =
-                        streams::new_stream(&ctx, &b, None)?;
+                    let (stream_obj, stream_id) = streams::new_stream(&ctx, &b, None)?;
                     if !bytes.is_empty() {
-                        streams::stream_push_chunk(
-                            &ctx, &b, stream_id, bytes,
-                        )?;
+                        streams::stream_push_chunk(&ctx, &b, stream_id, bytes)?;
                     }
                     streams::stream_close(&ctx, &b, stream_id)?;
                     let value = Value::from(stream_obj);
@@ -3203,14 +3111,10 @@ fn install_request_prototype<'js>(
         let b = Rc::clone(bindings);
         let f = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>,
-                  This(this): This<Object<'js>>|
-                  -> rquickjs::Result<Value<'js>> {
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
                 let (promise, resolve, reject) = ctx.promise()?;
                 let Some(id) = request_id_of(&ctx, &this) else {
-                    let err: Value = ctx.eval(
-                        "new TypeError('called on a non-Request object')",
-                    )?;
+                    let err: Value = ctx.eval("new TypeError('called on a non-Request object')")?;
                     let _: Value = reject.call((err,))?;
                     return Ok(promise.into_value());
                 };
@@ -3233,9 +3137,7 @@ fn install_request_prototype<'js>(
                     }
                 };
                 if disturbed {
-                    let err: Value = ctx.eval(
-                        "new TypeError('Body is disturbed or locked')",
-                    )?;
+                    let err: Value = ctx.eval("new TypeError('Body is disturbed or locked')")?;
                     let _: Value = reject.call((err,))?;
                     return Ok(promise.into_value());
                 }
@@ -3267,24 +3169,16 @@ fn install_request_prototype<'js>(
     let b = Rc::clone(bindings);
     let clone_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>,
-              This(this): This<Object<'js>>|
-              -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
             let Some(id) = request_id_of(&ctx, &this) else {
-                return Err(throw_type_error(
-                    &ctx,
-                    "called on a non-Request object",
-                ));
+                return Err(throw_type_error(&ctx, "called on a non-Request object"));
             };
             let source = b.borrow().requests.get(&id).cloned();
             let Some(mut stored) = source else {
                 return Err(throw_type_error(&ctx, "Request: invalid Request"));
             };
             if stored.disturbed {
-                return Err(throw_type_error(
-                    &ctx,
-                    "Body is disturbed or locked",
-                ));
+                return Err(throw_type_error(&ctx, "Body is disturbed or locked"));
             }
             stored.disturbed = false;
             let headers = b
@@ -3341,7 +3235,10 @@ fn install_request_prototype<'js>(
             Ok(Value::from(headers_obj))
         };
     proto
-        .prop("headers", Accessor::from(get_headers).enumerable().configurable())
+        .prop(
+            "headers",
+            Accessor::from(get_headers).enumerable().configurable(),
+        )
         .map_err(|e| format!("Request.headers: {e}"))?;
 
     // `signal`: the attached `AbortSignal` object (`null` when none).
@@ -3349,10 +3246,7 @@ fn install_request_prototype<'js>(
     let get_signal =
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
             let Some(id) = request_id_of(&ctx, &this) else {
-                return Err(throw_type_error(
-                    &ctx,
-                    "called on a non-Request object",
-                ));
+                return Err(throw_type_error(&ctx, "called on a non-Request object"));
             };
             let signal_id = b.borrow().requests.get(&id).and_then(|r| r.signal_id);
             match signal_id {
@@ -3362,15 +3256,12 @@ fn install_request_prototype<'js>(
                 }
                 None => {
                     // Spec: every Request has a signal.
-                    let controller: Value =
-                        ctx.eval("new AbortController()")?;
+                    let controller: Value = ctx.eval("new AbortController()")?;
                     let signal = controller
                         .as_object()
                         .and_then(|o| o.get::<_, Value>("signal").ok())
                         .unwrap_or_else(|| js_null(&ctx));
-                    if let Some(sid) = signal
-                        .as_object()
-                        .and_then(|o| abort_signal_id_of(&ctx, o))
+                    if let Some(sid) = signal.as_object().and_then(|o| abort_signal_id_of(&ctx, o))
                         && let Some(r) = b.borrow_mut().requests.get_mut(&id)
                     {
                         r.signal_id = Some(sid);
@@ -3380,7 +3271,10 @@ fn install_request_prototype<'js>(
             }
         };
     proto
-        .prop("signal", Accessor::from(get_signal).enumerable().configurable())
+        .prop(
+            "signal",
+            Accessor::from(get_signal).enumerable().configurable(),
+        )
         .map_err(|e| format!("Request.signal: {e}"))?;
 
     protos
@@ -3418,12 +3312,10 @@ fn install_request_prototype<'js>(
                     }
                 };
                 if source.disturbed {
-                    return Err(throw_type_error(
-                        &ctx,
-                        "Body is disturbed or locked",
-                    ));
+                    return Err(throw_type_error(&ctx, "Body is disturbed or locked"));
                 }
-                if source.body.is_some() && !init_has_body
+                if source.body.is_some()
+                    && !init_has_body
                     && let Some(r) = b.borrow_mut().requests.get_mut(&req_id)
                 {
                     r.disturbed = true;
@@ -3448,18 +3340,15 @@ fn install_request_prototype<'js>(
                 .cloned()
                 .unwrap_or_default();
             if let Some(init) = &init.0
-                && let Err(msg) = apply_request_init(
-                    &ctx, &b, &mut stored, &mut headers, init, "Request",
-                )
+                && let Err(msg) =
+                    apply_request_init(&ctx, &b, &mut stored, &mut headers, init, "Request")
             {
                 return Err(throw_type_error(&ctx, &msg));
             }
             if !valid_http_url(&stored.url) {
                 return Err(throw_type_error(&ctx, "Request: invalid URL"));
             }
-            if stored.body.is_some()
-                && (stored.method == "GET" || stored.method == "HEAD")
-            {
+            if stored.body.is_some() && (stored.method == "GET" || stored.method == "HEAD") {
                 return Err(throw_type_error(
                     &ctx,
                     "Request: GET/HEAD requests cannot have a body",
@@ -3531,7 +3420,10 @@ fn install_abort_prototypes<'js>(
             Ok(b.borrow().abort_signals.get(&id).is_some_and(|s| s.aborted))
         };
     signal_proto
-        .prop("aborted", Accessor::from(get_aborted).enumerable().configurable())
+        .prop(
+            "aborted",
+            Accessor::from(get_aborted).enumerable().configurable(),
+        )
         .map_err(|e| format!("AbortSignal.aborted: {e}"))?;
 
     // `throwIfAborted()`: throw an `AbortError` when aborted.

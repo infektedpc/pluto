@@ -38,6 +38,15 @@ cbc.workspace = true
 hmac.workspace = true
 hkdf.workspace = true
 pbkdf2.workspace = true
+# Round R14: asymmetric crypto depth (see workspace notes).
+p256.workspace = true
+p384.workspace = true
+p521.workspace = true
+rsa.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+aes-kw.workspace = true
+ghash.workspace = true
 serde_json.workspace = true
 url.workspace = true
 # Record 173: TextDecoder over the WHATWG encoding table

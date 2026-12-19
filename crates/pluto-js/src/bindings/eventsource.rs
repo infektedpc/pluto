@@ -119,9 +119,7 @@ impl SseParser {
             return Vec::new();
         }
         let line = std::mem::take(&mut self.buf);
-        self.handle_line(line)
-            .map(|e| vec![e])
-            .unwrap_or_default()
+        self.handle_line(line).map(|e| vec![e]).unwrap_or_default()
     }
 
     /// Handle one complete line (without its terminator).
@@ -150,10 +148,9 @@ impl SseParser {
                     self.last_event_id = Some(value.to_string());
                 }
             }
-            "retry"
-                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
-                    self.retry = value.parse().ok();
-                }
+            "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                self.retry = value.parse().ok();
+            }
             _ => {}
         }
         None
@@ -223,8 +220,7 @@ pub fn install_event_source<'js>(
     stream_tx: mpsc::Sender<FetchStreamEvent>,
 ) -> Result<(), String> {
     let globals = ctx.globals();
-    install_event_source_prototype(ctx, bindings)
-        .map_err(|e| format!("EventSource proto: {e}"))?;
+    install_event_source_prototype(ctx, bindings).map_err(|e| format!("EventSource proto: {e}"))?;
     // The constructor is a real JS function (a `Function::new`
     // closure is not constructible with `new` — QuickJS gives it
     // no [[Construct]]), following the `URL` pattern in dom.rs: a
@@ -233,7 +229,10 @@ pub fn install_event_source<'js>(
     let b = Rc::clone(bindings);
     let factory = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, url: Value<'js>, init: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              url: Value<'js>,
+              init: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             event_source_new(&ctx, &b, &stream_tx, url, init.0)
         },
     )
@@ -261,7 +260,9 @@ pub fn install_event_source<'js>(
     es_ctor
         .set("CONNECTING", ES_CONNECTING as f64)
         .map_err(|e| e.to_string())?;
-    es_ctor.set("OPEN", ES_OPEN as f64).map_err(|e| e.to_string())?;
+    es_ctor
+        .set("OPEN", ES_OPEN as f64)
+        .map_err(|e| e.to_string())?;
     es_ctor
         .set("CLOSED", ES_CLOSED as f64)
         .map_err(|e| e.to_string())?;
@@ -287,7 +288,13 @@ fn event_source_new<'js>(
     let parsed = url::Url::parse(&url_str)
         .ok()
         .or_else(|| url::Url::parse(&base).ok()?.join(&url_str).ok())
-        .ok_or_else(|| throw_dom(ctx, "SyntaxError", "EventSource: the URL could not be parsed"))?;
+        .ok_or_else(|| {
+            throw_dom(
+                ctx,
+                "SyntaxError",
+                "EventSource: the URL could not be parsed",
+            )
+        })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(throw_dom(
             ctx,
@@ -297,9 +304,10 @@ fn event_source_new<'js>(
     }
     let with_credentials = match init {
         Some(value) if value.is_object() => {
-            let obj: Object = value.as_object().cloned().ok_or_else(|| {
-                throw_type_error(ctx, "EventSource: init must be an object")
-            })?;
+            let obj: Object = value
+                .as_object()
+                .cloned()
+                .ok_or_else(|| throw_type_error(ctx, "EventSource: init must be an object"))?;
             obj.get::<_, bool>("withCredentials").unwrap_or(false)
         }
         // The JS constructor always passes two arguments, so a
@@ -346,24 +354,18 @@ fn event_source_new<'js>(
         install_event_handler_property(ctx, bindings, &obj, target_id, name)
             .map_err(|e| throw_type_error(ctx, &e))?;
     }
-    obj.prop(
-        "url",
-        rquickjs::object::Property::from(parsed.to_string()),
-    )?;
+    obj.prop("url", rquickjs::object::Property::from(parsed.to_string()))?;
     // The hidden reconnect entry point: the `setTimeout` callback
     // calls it (see `schedule_reconnect`). A script that finds it
     // can only restart the stream — the same thing a failed fetch
     // does on its own.
     let b = Rc::clone(bindings);
     let stream_tx_reconnect = stream_tx.clone();
-    let reconnect_fn = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
-            start_event_source_stream(&ctx, &b, &stream_tx_reconnect, id)
-                .map_err(|e| throw_type_error(&ctx, &e.to_string()))?;
-            Ok(())
-        },
-    )?;
+    let reconnect_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+        start_event_source_stream(&ctx, &b, &stream_tx_reconnect, id)
+            .map_err(|e| throw_type_error(&ctx, &e.to_string()))?;
+        Ok(())
+    })?;
     obj.set("__pluto_reconnect", reconnect_fn)?;
     start_event_source_stream(ctx, bindings, stream_tx, id)
         .map_err(|e| throw_type_error(ctx, &e.to_string()))?;
@@ -397,11 +399,16 @@ fn install_event_source_prototype<'js>(
                 move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
                     Ok(es_id_of(&ctx, &this)
                         .and_then(|id| {
-                            b.borrow().event_sources.get(&id).map(|s| s.ready_state as f64)
+                            b.borrow()
+                                .event_sources
+                                .get(&id)
+                                .map(|s| s.ready_state as f64)
                         })
                         .unwrap_or(ES_CLOSED as f64))
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("EventSource.readyState: {e}"))?;
 
@@ -414,11 +421,16 @@ fn install_event_source_prototype<'js>(
                 move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
                     Ok(es_id_of(&ctx, &this)
                         .and_then(|id| {
-                            b.borrow().event_sources.get(&id).map(|s| s.with_credentials)
+                            b.borrow()
+                                .event_sources
+                                .get(&id)
+                                .map(|s| s.with_credentials)
                         })
                         .unwrap_or(false))
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("EventSource.withCredentials: {e}"))?;
 
@@ -476,10 +488,7 @@ fn es_id_of<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Option<u64> {
 }
 
 /// The `EventSource` object for `id`, if it is still registered.
-pub fn event_source_object<'js>(
-    ctx: &Ctx<'js>,
-    id: u64,
-) -> rquickjs::Result<Option<Object<'js>>> {
+pub fn event_source_object<'js>(ctx: &Ctx<'js>, id: u64) -> rquickjs::Result<Option<Object<'js>>> {
     let map = registry_map(ctx, "eventSources")?;
     let value = map_get(ctx, &map, id)?;
     Ok(value.as_object().cloned())
@@ -567,7 +576,12 @@ pub fn resolve_event_source_stream_event<'js>(
     event: &FetchStreamEvent,
 ) -> rquickjs::Result<bool> {
     let fetch_id = event.fetch_id();
-    let Some(es_id) = bindings.borrow().event_source_fetches.get(&fetch_id).copied() else {
+    let Some(es_id) = bindings
+        .borrow()
+        .event_source_fetches
+        .get(&fetch_id)
+        .copied()
+    else {
         return Ok(false);
     };
     match event {
@@ -590,7 +604,13 @@ pub fn resolve_event_source_stream_event<'js>(
                     .trim()
                     .eq_ignore_ascii_case("text/event-stream");
             if !ok {
-                fail_connection(ctx, bindings, stream_tx, es_id, "EventSource: bad status or content type")?;
+                fail_connection(
+                    ctx,
+                    bindings,
+                    stream_tx,
+                    es_id,
+                    "EventSource: bad status or content type",
+                )?;
                 return Ok(true);
             }
             if let Some(state) = bindings.borrow_mut().event_sources.get_mut(&es_id) {
@@ -613,9 +633,7 @@ pub fn resolve_event_source_stream_event<'js>(
             // `SseParser::dispatch`).
             let retry = {
                 let mut s = bindings.borrow_mut();
-                s.sse_parsers
-                    .get_mut(&es_id)
-                    .and_then(|p| p.take_retry())
+                s.sse_parsers.get_mut(&es_id).and_then(|p| p.take_retry())
             };
             if let Some(retry) = retry
                 && let Some(state) = bindings.borrow_mut().event_sources.get_mut(&es_id)
@@ -627,7 +645,13 @@ pub fn resolve_event_source_stream_event<'js>(
             // The server closed the stream: a failure (spec) —
             // error + reconnect.
             finish_fetch(bindings, fetch_id, es_id);
-            fail_connection(ctx, bindings, stream_tx, es_id, "EventSource: stream closed by server")?;
+            fail_connection(
+                ctx,
+                bindings,
+                stream_tx,
+                es_id,
+                "EventSource: stream closed by server",
+            )?;
         }
         FetchStreamEvent::Error { error, .. } => {
             finish_fetch(bindings, fetch_id, es_id);
@@ -674,10 +698,7 @@ fn apply_sse_event<'js>(
         {
             state.last_event_id = id.clone();
         }
-        let retry = s
-            .sse_parsers
-            .get_mut(&es_id)
-            .and_then(|p| p.take_retry());
+        let retry = s.sse_parsers.get_mut(&es_id).and_then(|p| p.take_retry());
         if let Some(retry) = retry
             && let Some(state) = s.event_sources.get_mut(&es_id)
         {

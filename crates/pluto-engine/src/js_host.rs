@@ -799,10 +799,29 @@ impl BrowserDomHost {
         use pluto_paint::webgl::{GlArg, GlContextAttrs, WebGlContext};
 
         if op == "createContext" {
+            // Arg 8 is the requested version (1 or 2).
+            // Returns Bool(true) created/already this mode,
+            // Str("mode") when another context mode owns
+            // the canvas (getContext returns null silently),
+            // Bool(false) on creation failure (null +
+            // webglcontextcreationerror). There is no
+            // WebGL2 host, so version 2 always fails
+            // creation on a fresh canvas (round R15).
+            let version = match args.get(8) {
+                Some(WebGlArg::Num(v)) => *v as u32,
+                _ => 1,
+            };
             if self.webgl.contains_key(&key) {
-                return WebGlRet::Bool(true);
+                return if version == 1 {
+                    WebGlRet::Bool(true)
+                } else {
+                    WebGlRet::Str("mode".to_string())
+                };
             }
             if self.canvases.contains_key(&key) {
+                return WebGlRet::Str("mode".to_string());
+            }
+            if version != 1 {
                 return WebGlRet::Bool(false);
             }
             let bool_arg = |index: usize, default: bool| match args.get(index) {

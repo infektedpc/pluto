@@ -877,11 +877,7 @@ fn dispatch_event<'js>(
 /// a closed shadow tree are hidden from listeners outside that
 /// tree (the host is the first visible node); open trees expose
 /// their internals, as in browsers.
-fn composed_path_visible(
-    state: &Rc<RefCell<BindingState>>,
-    node: u64,
-    current: u64,
-) -> bool {
+fn composed_path_visible(state: &Rc<RefCell<BindingState>>, node: u64, current: u64) -> bool {
     if node == WINDOW_TARGET_ID {
         return true;
     }
@@ -1893,15 +1889,20 @@ pub fn dispatch_storage_event<'js>(
     new_value: Option<&str>,
     url: &str,
 ) -> rquickjs::Result<()> {
-    let event: Object = ctx.eval::<Object, _>(
-        "new StorageEvent('storage', { bubbles: false, \
-         cancelable: false, storageArea: localStorage })",
-    )?;
+    // R17: StorageEvent fields are readonly accessors;
+    // pass them through the init dict, never assign.
     // `Option<&str>` converts to a JS string or `null`.
-    event.set("key", key)?;
-    event.set("oldValue", old_value)?;
-    event.set("newValue", new_value)?;
-    event.set("url", url)?;
+    let init = Object::new(ctx.clone())?;
+    init.set("bubbles", false)?;
+    init.set("cancelable", false)?;
+    init.set("key", key)?;
+    init.set("oldValue", old_value)?;
+    init.set("newValue", new_value)?;
+    init.set("url", url)?;
+    let storage_area: Value = ctx.globals().get("localStorage")?;
+    init.set("storageArea", storage_area)?;
+    let ctor: Function = ctx.globals().get("StorageEvent")?;
+    let event = construct_event(ctx, ctor, "storage", init)?;
     dispatch_to_target(ctx, state, WINDOW_TARGET_ID, &event, "storage")?;
     Ok(())
 }
@@ -2206,6 +2207,22 @@ pub fn dispatch_window_load_event<'js>(
     Ok(())
 }
 
+/// Reflect.construct an event constructor with an init
+/// dict (R17 event fields are readonly accessors).
+fn construct_event<'js>(
+    ctx: &Ctx<'js>,
+    ctor: Function<'js>,
+    event_type: &str,
+    init: Object<'js>,
+) -> rquickjs::Result<Object<'js>> {
+    let reflect: Object = ctx.globals().get("Reflect")?;
+    let construct: Function = reflect.get("construct")?;
+    let args = Array::new(ctx.clone())?;
+    args.set(0, event_type)?;
+    args.set(1, init)?;
+    construct.call((ctor, args))
+}
+
 /// Dispatch a `popstate` event to the window (Stage 16 Phase 3,
 /// Rec 8/9): a `PopStateEvent` carrying the restored session
 /// state (`state_json` parsed back — `null` when there is no
@@ -2216,7 +2233,6 @@ pub fn dispatch_popstate_event<'js>(
     state: &Rc<RefCell<BindingState>>,
     state_json: Option<&str>,
 ) -> rquickjs::Result<()> {
-    let event: Object = ctx.eval("new PopStateEvent('popstate', {})")?;
     let state_value: Value = match state_json {
         Some(json) => {
             let json_obj: Object = ctx.globals().get("JSON")?;
@@ -2227,7 +2243,12 @@ pub fn dispatch_popstate_event<'js>(
         }
         None => js_null(ctx),
     };
-    event.set("state", state_value)?;
+    // R17: PopStateEvent.state is a readonly accessor;
+    // pass it through the init dict, never assign.
+    let init = Object::new(ctx.clone())?;
+    init.set("state", state_value)?;
+    let ctor: Function = ctx.globals().get("PopStateEvent")?;
+    let event = construct_event(ctx, ctor, "popstate", init)?;
     dispatch_to_target(ctx, state, WINDOW_TARGET_ID, &event, "popstate")?;
     Ok(())
 }
@@ -2241,9 +2262,13 @@ pub fn dispatch_hashchange_event<'js>(
     old_url: &str,
     new_url: &str,
 ) -> rquickjs::Result<()> {
-    let event: Object = ctx.eval("new HashChangeEvent('hashchange', {})")?;
-    event.set("oldURL", old_url)?;
-    event.set("newURL", new_url)?;
+    // R17: HashChangeEvent fields are readonly
+    // accessors; pass them through the init dict.
+    let init = Object::new(ctx.clone())?;
+    init.set("oldURL", old_url)?;
+    init.set("newURL", new_url)?;
+    let ctor: Function = ctx.globals().get("HashChangeEvent")?;
+    let event = construct_event(ctx, ctor, "hashchange", init)?;
     dispatch_to_target(ctx, state, WINDOW_TARGET_ID, &event, "hashchange")?;
     Ok(())
 }

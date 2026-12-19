@@ -23,14 +23,14 @@ use rquickjs::{Array, Coerced, Ctx, Function, Object, Value};
 
 use rquickjs::FromJs;
 
+use crate::bindings::dom::{
+    def_accessor, def_getter, def_method, elements_array, host_of, make_collection, resolve_url,
+    wrap_node,
+};
 use crate::bindings::events::dispatch_to_target;
 use crate::bindings::{
     BindingState, dom_key_of_this, dom_key_of_this_opt, install_entries_iterator, js, js_null,
     registry, throw_type_error, to_dom_string,
-};
-use crate::bindings::dom::{
-    def_accessor, def_getter, def_method, elements_array, host_of, make_collection,
-    resolve_url, wrap_node,
 };
 use crate::host::{DomHost, DomKey};
 
@@ -96,11 +96,12 @@ pub fn validity_of(host: &dyn DomHost, key: DomKey) -> Validity {
         return v;
     }
     if let Some(custom) = host.custom_validity(key)
-        && !custom.is_empty() {
-            v.custom_error = true;
-            v.message = custom;
-            return v;
-        }
+        && !custom.is_empty()
+    {
+        v.custom_error = true;
+        v.message = custom;
+        return v;
+    }
     let tag = host.tag_name(key).unwrap_or_default();
     let ty = host.input_type(key).unwrap_or_else(|| "text".to_string());
     let required = host.get_attribute(key, "required").is_some();
@@ -111,10 +112,7 @@ pub fn validity_of(host: &dyn DomHost, key: DomKey) -> Validity {
     // selection, empty text).
     v.value_missing = required
         && match tag.as_str() {
-            "select" => host
-                .form_selected_index(key)
-                .map(|i| i < 0)
-                .unwrap_or(true),
+            "select" => host.form_selected_index(key).map(|i| i < 0).unwrap_or(true),
             "input" if ty == "checkbox" || ty == "radio" => !checked,
             _ => value.is_empty(),
         };
@@ -128,8 +126,7 @@ pub fn validity_of(host: &dyn DomHost, key: DomKey) -> Validity {
     // typeMismatch: email / url.
     if tag == "input" && ty == "email" {
         let parts: Vec<&str> = value.split('@').collect();
-        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty()
-            || !parts[1].contains('.')
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || !parts[1].contains('.')
         {
             v.type_mismatch = true;
             v.message = "Please enter an email address.".to_string();
@@ -149,48 +146,53 @@ pub fn validity_of(host: &dyn DomHost, key: DomKey) -> Validity {
     // patternMismatch (full match).
     if let Some(pattern) = host.get_attribute(key, "pattern")
         && let Ok(re) = regex::Regex::new(&format!("^(?:{pattern})$"))
-            && !re.is_match(&value) {
-                v.pattern_mismatch = true;
-                v.message = "Please match the requested format.".to_string();
-                return v;
-            }
+        && !re.is_match(&value)
+    {
+        v.pattern_mismatch = true;
+        v.message = "Please match the requested format.".to_string();
+        return v;
+    }
     // tooLong / tooShort (char counts).
     let len = value.chars().count();
     if let Some(max) = host
         .get_attribute(key, "maxlength")
         .and_then(|m| m.parse::<usize>().ok())
-        && len > max {
-            v.too_long = true;
-            v.message = format!("Please shorten this text to {max} characters or less.");
-            return v;
-        }
+        && len > max
+    {
+        v.too_long = true;
+        v.message = format!("Please shorten this text to {max} characters or less.");
+        return v;
+    }
     if let Some(min) = host
         .get_attribute(key, "minlength")
         .and_then(|m| m.parse::<usize>().ok())
-        && len < min {
-            v.too_short = true;
-            v.message = format!("Please lengthen this text to {min} characters or more.");
-            return v;
-        }
+        && len < min
+    {
+        v.too_short = true;
+        v.message = format!("Please lengthen this text to {min} characters or more.");
+        return v;
+    }
     // rangeUnderflow / rangeOverflow / stepMismatch (numbers).
     if tag == "input" && (ty == "number" || ty == "range") {
         if let Ok(num) = value.parse::<f64>() {
             if let Some(min) = host
                 .get_attribute(key, "min")
                 .and_then(|m| m.parse::<f64>().ok())
-                && num < min {
-                    v.range_underflow = true;
-                    v.message = format!("Value must be {min} or more.");
-                    return v;
-                }
+                && num < min
+            {
+                v.range_underflow = true;
+                v.message = format!("Value must be {min} or more.");
+                return v;
+            }
             if let Some(max) = host
                 .get_attribute(key, "max")
                 .and_then(|m| m.parse::<f64>().ok())
-                && num > max {
-                    v.range_overflow = true;
-                    v.message = format!("Value must be {max} or less.");
-                    return v;
-                }
+                && num > max
+            {
+                v.range_overflow = true;
+                v.message = format!("Value must be {max} or less.");
+                return v;
+            }
             if let Some(step) = host
                 .get_attribute(key, "step")
                 .and_then(|s| s.parse::<f64>().ok())
@@ -216,17 +218,19 @@ pub fn validity_of(host: &dyn DomHost, key: DomKey) -> Validity {
     // Dates compare lexicographically (ISO-8601).
     if tag == "input" && matches!(ty.as_str(), "date" | "month" | "time" | "datetime-local") {
         if let Some(min) = host.get_attribute(key, "min")
-            && value.as_str() < min.as_str() {
-                v.range_underflow = true;
-                v.message = format!("Value must be {min} or later.");
-                return v;
-            }
+            && value.as_str() < min.as_str()
+        {
+            v.range_underflow = true;
+            v.message = format!("Value must be {min} or later.");
+            return v;
+        }
         if let Some(max) = host.get_attribute(key, "max")
-            && value.as_str() > max.as_str() {
-                v.range_overflow = true;
-                v.message = format!("Value must be {max} or earlier.");
-                return v;
-            }
+            && value.as_str() > max.as_str()
+        {
+            v.range_overflow = true;
+            v.message = format!("Value must be {max} or earlier.");
+            return v;
+        }
     }
     v
 }
@@ -308,28 +312,32 @@ pub fn install_form_methods<'js>(
 ) -> Result<(), String> {
     // .value / .defaultValue.
     let b = Rc::clone(bindings);
-    let get_value = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
+    let get_value =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            let host = host.borrow();
+            // Record 177: `option.value` is the value attribute or
+            // the option's text — `form_value` only covers listed
+            // controls, so options read `null`.
+            if host.tag_name(key).as_deref() == Some("option") {
+                return Ok(js(&ctx, option_value_of((*host).as_ref(), key)));
+            }
+            Ok(match host.form_value(key) {
+                Some(v) => js(&ctx, v),
+                None => js_null(&ctx),
+            })
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        let host = host.borrow();
-        // Record 177: `option.value` is the value attribute or
-        // the option's text — `form_value` only covers listed
-        // controls, so options read `null`.
-        if host.tag_name(key).as_deref() == Some("option") {
-            return Ok(js(&ctx, option_value_of((*host).as_ref(), key)));
-        }
-        Ok(match host.form_value(key) {
-            Some(v) => js(&ctx, v),
-            None => js_null(&ctx),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_value = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_value = move |ctx: Ctx<'js>,
+                          This(this): This<Object<'js>>,
+                          value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let text = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -363,21 +371,25 @@ pub fn install_form_methods<'js>(
     def_accessor(ctx, element, "value", get_value, set_value)?;
 
     let b = Rc::clone(bindings);
-    let get_default_value = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
+    let get_default_value =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            Ok(match host.borrow().form_default_value(key) {
+                Some(v) => js(&ctx, v),
+                None => js_null(&ctx),
+            })
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        Ok(match host.borrow().form_default_value(key) {
-            Some(v) => js(&ctx, v),
-            None => js_null(&ctx),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_default_value = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_default_value = move |ctx: Ctx<'js>,
+                                  This(this): This<Object<'js>>,
+                                  value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let text = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -386,25 +398,35 @@ pub fn install_form_methods<'js>(
         }
         Ok(())
     };
-    def_accessor(ctx, element, "defaultValue", get_default_value, set_default_value)?;
+    def_accessor(
+        ctx,
+        element,
+        "defaultValue",
+        get_default_value,
+        set_default_value,
+    )?;
 
     // .checked / .defaultChecked.
     let b = Rc::clone(bindings);
-    let get_checked = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
+    let get_checked =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            Ok(match host.borrow().form_checked(key) {
+                Some(c) => js(&ctx, c),
+                None => js_null(&ctx),
+            })
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        Ok(match host.borrow().form_checked(key) {
-            Some(c) => js(&ctx, c),
-            None => js_null(&ctx),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_checked = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_checked = move |ctx: Ctx<'js>,
+                            This(this): This<Object<'js>>,
+                            value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let checked = bool::from_js(&ctx, value).unwrap_or(false);
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -414,19 +436,23 @@ pub fn install_form_methods<'js>(
     def_accessor(ctx, element, "checked", get_checked, set_checked)?;
 
     let b = Rc::clone(bindings);
-    let get_default_checked = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
+    let get_default_checked =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            let has = host.borrow().get_attribute(key, "checked").is_some();
+            Ok(js(&ctx, has))
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        let has = host.borrow().get_attribute(key, "checked").is_some();
-        Ok(js(&ctx, has))
-    };
     let b = Rc::clone(bindings);
-    let set_default_checked = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_default_checked = move |ctx: Ctx<'js>,
+                                    This(this): This<Object<'js>>,
+                                    value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let checked = bool::from_js(&ctx, value).unwrap_or(false);
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -437,155 +463,200 @@ pub fn install_form_methods<'js>(
         }
         Ok(())
     };
-    def_accessor(ctx, element, "defaultChecked", get_default_checked, set_default_checked)?;
+    def_accessor(
+        ctx,
+        element,
+        "defaultChecked",
+        get_default_checked,
+        set_default_checked,
+    )?;
 
     // .selectedIndex / .selected / .options / .selectedOptions.
     let b = Rc::clone(bindings);
-    let get_selected_index = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
+    let get_selected_index =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            Ok(match host.borrow().form_selected_index(key) {
+                Some(i) => js(&ctx, i as f64),
+                None => js_null(&ctx),
+            })
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        Ok(match host.borrow().form_selected_index(key) {
-            Some(i) => js(&ctx, i as f64),
-            None => js_null(&ctx),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_selected_index = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_selected_index = move |ctx: Ctx<'js>,
+                                   This(this): This<Object<'js>>,
+                                   value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let idx = f64::from_js(&ctx, value).unwrap_or(-1.0) as i64;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
         host.borrow_mut().set_form_selected_index(key, idx);
         Ok(())
     };
-    def_accessor(ctx, element, "selectedIndex", get_selected_index, set_selected_index)?;
+    def_accessor(
+        ctx,
+        element,
+        "selectedIndex",
+        get_selected_index,
+        set_selected_index,
+    )?;
 
     let b = Rc::clone(bindings);
-    def_accessor(ctx, element, "selected", {
-        let b2 = Rc::clone(&b);
+    def_accessor(
+        ctx,
+        element,
+        "selected",
+        {
+            let b2 = Rc::clone(&b);
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                let Some(key) = dom_key_of_this_opt(&ctx, &b2, &this)? else {
+                    return Ok(js_null(&ctx));
+                };
+                let host = match host_of(&b2) {
+                    Ok(h) => h,
+                    Err(_) => return Ok(js_null(&ctx)),
+                };
+                let host = host.borrow();
+                if host.tag_name(key).as_deref() != Some("option") {
+                    return Ok(js_null(&ctx));
+                }
+                let mut cur = host.parent(key);
+                while let Some(n) = cur {
+                    if host.tag_name(n).as_deref() == Some("select") {
+                        let options = host.form_options(n);
+                        let idx = host.form_selected_index(n).unwrap_or(-1);
+                        let pos = options.iter().position(|&o| o == key).map(|i| i as i64);
+                        return Ok(js(&ctx, pos == Some(idx)));
+                    }
+                    cur = host.parent(n);
+                }
+                Ok(js(&ctx, false))
+            }
+        },
+        {
+            move |ctx: Ctx<'js>,
+                  This(this): This<Object<'js>>,
+                  value: Value<'js>|
+                  -> rquickjs::Result<()> {
+                let key = dom_key_of_this(&ctx, &b, &this)?;
+                let selected = bool::from_js(&ctx, value).unwrap_or(false);
+                let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                if host.borrow().tag_name(key).as_deref() != Some("option") {
+                    return Ok(());
+                }
+                let mut cur = host.borrow().parent(key);
+                while let Some(n) = cur {
+                    if host.borrow().tag_name(n).as_deref() == Some("select") {
+                        let options = host.borrow().form_options(n);
+                        let pos = options.iter().position(|&o| o == key).map(|i| i as i64);
+                        if selected {
+                            if let Some(p) = pos {
+                                host.borrow_mut().set_form_selected_index(n, p);
+                            }
+                        } else if host.borrow().form_selected_index(n) == pos {
+                            host.borrow_mut().set_form_selected_index(n, -1);
+                        }
+                        break;
+                    }
+                    cur = host.borrow().parent(n);
+                }
+                Ok(())
+            }
+        },
+    )?;
+
+    let b = Rc::clone(bindings);
+    def_getter(
+        ctx,
+        element,
+        "options",
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-            let Some(key) = dom_key_of_this_opt(&ctx, &b2, &this)? else {
-                return Ok(js_null(&ctx));
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(Value::from(Array::new(ctx.clone())?));
             };
-            let host = match host_of(&b2) {
+            if host_of(&b).is_err() {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            }
+            // Record 177: live HTMLOptionsCollection (namedItem /
+            // item / named access), not a snapshot Array.
+            make_collection(&ctx, &b, "form-options", key, "", "")
+        },
+    )?;
+
+    let b = Rc::clone(bindings);
+    def_getter(
+        ctx,
+        element,
+        "selectedOptions",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            };
+            let host = match host_of(&b) {
                 Ok(h) => h,
-                Err(_) => return Ok(js_null(&ctx)),
+                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
             };
             let host = host.borrow();
-            if host.tag_name(key).as_deref() != Some("option") {
-                return Ok(js_null(&ctx));
+            let idx = host.form_selected_index(key).unwrap_or(-1);
+            if idx < 0 {
+                return Ok(Value::from(Array::new(ctx.clone())?));
             }
-            let mut cur = host.parent(key);
-            while let Some(n) = cur {
-                if host.tag_name(n).as_deref() == Some("select") {
-                    let options = host.form_options(n);
-                    let idx = host.form_selected_index(n).unwrap_or(-1);
-                    let pos = options.iter().position(|&o| o == key).map(|i| i as i64);
-                    return Ok(js(&ctx, pos == Some(idx)));
-                }
-                cur = host.parent(n);
+            let options = host.form_options(key);
+            match options.get(idx as usize) {
+                Some(&opt) => elements_array(&ctx, &b, vec![opt]),
+                None => Ok(Value::from(Array::new(ctx.clone())?)),
             }
-            Ok(js(&ctx, false))
-        }
-    }, {
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
-            let key = dom_key_of_this(&ctx, &b, &this)?;
-            let selected = bool::from_js(&ctx, value).unwrap_or(false);
-            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            if host.borrow().tag_name(key).as_deref() != Some("option") {
-                return Ok(());
-            }
-            let mut cur = host.borrow().parent(key);
-            while let Some(n) = cur {
-                if host.borrow().tag_name(n).as_deref() == Some("select") {
-                    let options = host.borrow().form_options(n);
-                    let pos = options.iter().position(|&o| o == key).map(|i| i as i64);
-                    if selected {
-                        if let Some(p) = pos {
-                            host.borrow_mut().set_form_selected_index(n, p);
-                        }
-                    } else if host.borrow().form_selected_index(n) == pos {
-                        host.borrow_mut().set_form_selected_index(n, -1);
-                    }
-                    break;
-                }
-                cur = host.borrow().parent(n);
-            }
-            Ok(())
-        }
-    })?;
-
-    let b = Rc::clone(bindings);
-    def_getter(ctx, element, "options", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        };
-        if host_of(&b).is_err() {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        }
-        // Record 177: live HTMLOptionsCollection (namedItem /
-        // item / named access), not a snapshot Array.
-        make_collection(&ctx, &b, "form-options", key, "", "")
-    })?;
-
-    let b = Rc::clone(bindings);
-    def_getter(ctx, element, "selectedOptions", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-        };
-        let host = host.borrow();
-        let idx = host.form_selected_index(key).unwrap_or(-1);
-        if idx < 0 {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        }
-        let options = host.form_options(key);
-        match options.get(idx as usize) {
-            Some(&opt) => elements_array(&ctx, &b, vec![opt]),
-            None => Ok(Value::from(Array::new(ctx.clone())?)),
-        }
-    })?;
+        },
+    )?;
 
     // .form / .elements.
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "form", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        match host.borrow().form_owner(key) {
-            Some(form) => Ok(Value::from(wrap_node(&ctx, &b, form)?)),
-            None => Ok(js_null(&ctx)),
-        }
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "form",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            match host.borrow().form_owner(key) {
+                Some(form) => Ok(Value::from(wrap_node(&ctx, &b, form)?)),
+                None => Ok(js_null(&ctx)),
+            }
+        },
+    )?;
 
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "elements", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
-        };
-        if host.borrow().tag_name(key).as_deref() != Some("form") {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        }
-        // Record 177: live HTMLFormControlsCollection — the
-        // snapshot Array had no `namedItem`, which broke
-        // reddit.com's challenge form submission.
-        make_collection(&ctx, &b, "form-controls", key, "", "")
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "elements",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(Value::from(Array::new(ctx.clone())?)),
+            };
+            if host.borrow().tag_name(key).as_deref() != Some("form") {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            }
+            // Record 177: live HTMLFormControlsCollection — the
+            // snapshot Array had no `namedItem`, which broke
+            // reddit.com's challenge form submission.
+            make_collection(&ctx, &b, "form-controls", key, "", "")
+        },
+    )?;
 
     // .action (Record 95 — the probe found `form.action` returned
     // `undefined` on Google's fallback form, though submission
@@ -594,23 +665,28 @@ pub fn install_form_methods<'js>(
     // document's URL when the attribute is absent — `resolve_url`
     // of "" is the base URL, so one call covers both.
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "action", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        if host.borrow().tag_name(key).as_deref() != Some("form") {
-            return Ok(js(&ctx, ""));
-        }
-        let action = host
-            .borrow()
-            .get_attribute(key, "action")
-            .unwrap_or_default();
-        Ok(js(&ctx, resolve_url(&b, &action)))
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "action",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            if host.borrow().tag_name(key).as_deref() != Some("form") {
+                return Ok(js(&ctx, ""));
+            }
+            let action = host
+                .borrow()
+                .get_attribute(key, "action")
+                .unwrap_or_default();
+            Ok(js(&ctx, resolve_url(&b, &action)))
+        },
+    )?;
 
     // .name / .type / .disabled / .placeholder / .maxLength.
     // `name` is a reflecting accessor (record 177): it was
@@ -619,18 +695,25 @@ pub fn install_form_methods<'js>(
     // form submission and `elements.namedItem` read — never
     // changed.
     let b = Rc::clone(bindings);
-    let get_name = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
+    let get_name =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(js(
+                &ctx,
+                host.borrow().get_attribute(key, "name").unwrap_or_default(),
+            ))
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(js(&ctx, host.borrow().get_attribute(key, "name").unwrap_or_default()))
-    };
     let b = Rc::clone(bindings);
-    let set_name = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_name = move |ctx: Ctx<'js>,
+                         This(this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
         let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
             return Ok(());
         };
@@ -653,30 +736,41 @@ pub fn install_form_methods<'js>(
     // the attribute for `input` / `button` and ignores the
     // assignment for `select` / `textarea` (readonly there).
     let b = Rc::clone(bindings);
-    let get_type = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
+    let get_type =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            let host = host.borrow();
+            let tag = host.tag_name(key);
+            let ty = match tag.as_deref() {
+                Some("input") => host.input_type(key).unwrap_or_else(|| "text".to_string()),
+                Some("button") => match host
+                    .get_attribute(key, "type")
+                    .map(|t| t.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("submit") | Some("reset") | Some("button") => host
+                        .get_attribute(key, "type")
+                        .unwrap()
+                        .to_ascii_lowercase(),
+                    _ => "submit".to_string(),
+                },
+                Some("select") => "select-one".to_string(),
+                Some("textarea") => "textarea".to_string(),
+                _ => return Ok(js_null(&ctx)),
+            };
+            Ok(js(&ctx, ty))
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        let host = host.borrow();
-        let tag = host.tag_name(key);
-        let ty = match tag.as_deref() {
-            Some("input") => host.input_type(key).unwrap_or_else(|| "text".to_string()),
-            Some("button") => match host.get_attribute(key, "type").map(|t| t.to_ascii_lowercase()).as_deref() {
-                Some("submit") | Some("reset") | Some("button") => host.get_attribute(key, "type").unwrap().to_ascii_lowercase(),
-                _ => "submit".to_string(),
-            },
-            Some("select") => "select-one".to_string(),
-            Some("textarea") => "textarea".to_string(),
-            _ => return Ok(js_null(&ctx)),
-        };
-        Ok(js(&ctx, ty))
-    };
     let b = Rc::clone(bindings);
-    let set_type = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_type = move |ctx: Ctx<'js>,
+                         This(this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
         let tag = host.borrow().tag_name(key).unwrap_or_default();
@@ -689,7 +783,10 @@ pub fn install_form_methods<'js>(
     def_accessor(ctx, element, "type", get_type, set_type)?;
 
     let b = Rc::clone(bindings);
-    let set_disabled = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_disabled = move |ctx: Ctx<'js>,
+                             This(this): This<Object<'js>>,
+                             value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let disabled = bool::from_js(&ctx, value).unwrap_or(false);
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -704,51 +801,75 @@ pub fn install_form_methods<'js>(
         // Re-install `disabled` as a full accessor (getter above +
         // this setter): `def_accessor` replaces the property.
         let b = Rc::clone(bindings);
-        let get_disabled = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-                return Ok(js(&ctx, false));
+        let get_disabled =
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                    return Ok(js(&ctx, false));
+                };
+                let host = match host_of(&b) {
+                    Ok(h) => h,
+                    Err(_) => return Ok(js(&ctx, false)),
+                };
+                Ok(js(&ctx, host.borrow().is_disabled(key)))
             };
-            let host = match host_of(&b) {
-                Ok(h) => h,
-                Err(_) => return Ok(js(&ctx, false)),
-            };
-            Ok(js(&ctx, host.borrow().is_disabled(key)))
-        };
         def_accessor(ctx, element, "disabled", get_disabled, set_disabled)?;
     }
 
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "placeholder", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(js(&ctx, host.borrow().get_attribute(key, "placeholder").unwrap_or_default()))
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "placeholder",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(js(
+                &ctx,
+                host.borrow()
+                    .get_attribute(key, "placeholder")
+                    .unwrap_or_default(),
+            ))
+        },
+    )?;
 
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "maxLength", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, -1.0));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, -1.0)),
-        };
-        let host = host.borrow();
-        if !is_control_tag(host.tag_name(key).as_deref()) {
-            return Ok(js(&ctx, -1.0));
-        }
-        Ok(js(&ctx, host.get_attribute(key, "maxlength").and_then(|m| m.parse::<f64>().ok()).unwrap_or(524288.0)))
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "maxLength",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, -1.0));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, -1.0)),
+            };
+            let host = host.borrow();
+            if !is_control_tag(host.tag_name(key).as_deref()) {
+                return Ok(js(&ctx, -1.0));
+            }
+            Ok(js(
+                &ctx,
+                host.get_attribute(key, "maxlength")
+                    .and_then(|m| m.parse::<f64>().ok())
+                    .unwrap_or(524288.0),
+            ))
+        },
+    )?;
 
     // selectionStart / selectionEnd / setSelectionRange / select().
     for (prop, is_start) in [("selectionStart", true), ("selectionEnd", false)] {
         let b = Rc::clone(bindings);
-        let setter = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let setter = move |ctx: Ctx<'js>,
+                           This(this): This<Object<'js>>,
+                           value: Value<'js>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let v = f64::from_js(&ctx, value).unwrap_or(0.0).max(0.0) as usize;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -762,30 +883,39 @@ pub fn install_form_methods<'js>(
         };
         // Re-install as a full accessor (getter + setter).
         let b = Rc::clone(bindings);
-        let getter = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-                return Ok(js_null(&ctx));
+        let getter =
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                    return Ok(js_null(&ctx));
+                };
+                let host = match host_of(&b) {
+                    Ok(h) => h,
+                    Err(_) => return Ok(js_null(&ctx)),
+                };
+                Ok(match host.borrow().form_selection(key) {
+                    Some((s, e)) => js(&ctx, if is_start { s as f64 } else { e as f64 }),
+                    None => js_null(&ctx),
+                })
             };
-            let host = match host_of(&b) {
-                Ok(h) => h,
-                Err(_) => return Ok(js_null(&ctx)),
-            };
-            Ok(match host.borrow().form_selection(key) {
-                Some((s, e)) => js(&ctx, if is_start { s as f64 } else { e as f64 }),
-                None => js_null(&ctx),
-            })
-        };
         def_accessor(ctx, element, prop, getter, setter)?;
     }
 
     let b = Rc::clone(bindings);
     let set_range = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, start: f64, end: Opt<f64>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              start: f64,
+              end: Opt<f64>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             let end = end.0.unwrap_or(start);
-            host.borrow_mut().set_form_selection(key, start.max(0.0) as usize, end.max(0.0) as usize);
+            host.borrow_mut().set_form_selection(
+                key,
+                start.max(0.0) as usize,
+                end.max(0.0) as usize,
+            );
             Ok(())
         },
     )
@@ -798,7 +928,11 @@ pub fn install_form_methods<'js>(
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let len = host.borrow().form_value(key).map(|v| v.chars().count()).unwrap_or(0);
+            let len = host
+                .borrow()
+                .form_value(key)
+                .map(|v| v.chars().count())
+                .unwrap_or(0);
             host.borrow_mut().set_form_selection(key, 0, len);
             Ok(())
         },
@@ -844,52 +978,79 @@ pub fn install_form_methods<'js>(
 
     // Constraint validation (Rec 8).
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "validity", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js_null(&ctx)),
-        };
-        if !will_validate((*host.borrow()).as_ref(), key) && host.borrow().tag_name(key).as_deref() != Some("form") {
-            // Non-validatable elements have no `validity` object;
-            // controls always do.
-            if !is_control_tag(host.borrow().tag_name(key).as_deref()) {
+    def_getter(
+        ctx,
+        element,
+        "validity",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
                 return Ok(js_null(&ctx));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js_null(&ctx)),
+            };
+            if !will_validate((*host.borrow()).as_ref(), key)
+                && host.borrow().tag_name(key).as_deref() != Some("form")
+            {
+                // Non-validatable elements have no `validity` object;
+                // controls always do.
+                if !is_control_tag(host.borrow().tag_name(key).as_deref()) {
+                    return Ok(js_null(&ctx));
+                }
             }
-        }
-        Ok(Value::from(validity_object(&ctx, (*host.borrow()).as_ref(), key)?))
-    })?;
+            Ok(Value::from(validity_object(
+                &ctx,
+                (*host.borrow()).as_ref(),
+                key,
+            )?))
+        },
+    )?;
 
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "validationMessage", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(js(&ctx, validity_of((*host.borrow()).as_ref(), key).message))
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "validationMessage",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(js(
+                &ctx,
+                validity_of((*host.borrow()).as_ref(), key).message,
+            ))
+        },
+    )?;
 
     let b = Rc::clone(bindings);
-    def_getter(ctx, element, "willValidate", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, false));
-        };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, false)),
-        };
-        Ok(js(&ctx, will_validate((*host.borrow()).as_ref(), key)))
-    })?;
+    def_getter(
+        ctx,
+        element,
+        "willValidate",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, false));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, false)),
+            };
+            Ok(js(&ctx, will_validate((*host.borrow()).as_ref(), key)))
+        },
+    )?;
 
     let b = Rc::clone(bindings);
     let set_custom = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, message: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              message: Coerced<String>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             host.borrow_mut().set_custom_validity(key, &message);
@@ -947,7 +1108,10 @@ pub fn install_form_methods<'js>(
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             if host.borrow().tag_name(key).as_deref() != Some("form") {
-                return Err(throw_type_error(&ctx, "submit() called on a non-form element"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "submit() called on a non-form element",
+                ));
             }
             // No validation, no event — straight to the renderer.
             host.borrow_mut().request_form_submit(key, None);
@@ -964,7 +1128,10 @@ pub fn install_form_methods<'js>(
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             if host.borrow().tag_name(key).as_deref() != Some("form") {
-                return Err(throw_type_error(&ctx, "reset() called on a non-form element"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "reset() called on a non-form element",
+                ));
             }
             // Cancelable `reset` event; prevented => no reset.
             if dispatch_plain(&ctx, &b, key, "reset", true, true)? {
@@ -979,15 +1146,23 @@ pub fn install_form_methods<'js>(
     let b = Rc::clone(bindings);
     let request_submit = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, submitter: Opt<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              submitter: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
             if host.borrow().tag_name(key).as_deref() != Some("form") {
-                return Err(throw_type_error(&ctx, "requestSubmit() called on a non-form element"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "requestSubmit() called on a non-form element",
+                ));
             }
             let submitter_key = match submitter.0 {
                 Some(v) if !v.is_undefined() && !v.is_null() => {
-                    let obj = v.as_object().ok_or_else(|| throw_type_error(&ctx, "requestSubmit: submitter must be an element"))?;
+                    let obj = v.as_object().ok_or_else(|| {
+                        throw_type_error(&ctx, "requestSubmit: submitter must be an element")
+                    })?;
                     dom_key_of_this_opt(&ctx, &b, obj)?.filter(|&k| {
                         let h = host.borrow();
                         h.form_owner(k) == Some(key)
@@ -1030,15 +1205,21 @@ pub fn install_form_data<'js>(
             let entries: Vec<(String, String)> = if form.is_undefined() || form.is_null() {
                 Vec::new()
             } else {
-                let obj = form
-                    .as_object()
-                    .ok_or_else(|| throw_type_error(&ctx, "FormData: argument must be a form element"))?;
+                let obj = form.as_object().ok_or_else(|| {
+                    throw_type_error(&ctx, "FormData: argument must be a form element")
+                })?;
                 let Some(key) = dom_key_of_this_opt(&ctx, &b, obj)? else {
-                    return Err(throw_type_error(&ctx, "FormData: argument must be a form element"));
+                    return Err(throw_type_error(
+                        &ctx,
+                        "FormData: argument must be a form element",
+                    ));
                 };
                 let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
                 if host.borrow().tag_name(key).as_deref() != Some("form") {
-                    return Err(throw_type_error(&ctx, "FormData: argument must be a form element"));
+                    return Err(throw_type_error(
+                        &ctx,
+                        "FormData: argument must be a form element",
+                    ));
                 }
                 host.borrow().form_entries(key, None)
             };

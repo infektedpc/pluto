@@ -35,20 +35,18 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use pluto_ipc::VideoFrame;
-use pluto_media::{
-    CanPlay, MediaEvent, MediaSession, TrackKind, can_play_type,
-};
+use pluto_media::{CanPlay, MediaEvent, MediaSession, TrackKind, can_play_type};
 use rquickjs::function::This;
 use rquickjs::{Array, Ctx, FromJs, Function, Object, Value};
 use slotmap::Key as _;
 
 use crate::activation::{AutoplayDecision, AutoplayPolicy};
+use crate::bindings::dom::{def_accessor, def_getter, def_method, host_of, resolve_url};
+use crate::bindings::events::dispatch_to_target;
 use crate::bindings::{
     BindingState, dom_key_of_this, dom_key_of_this_opt, js, js_null, throw_type_error,
     to_dom_string,
 };
-use crate::bindings::dom::{def_accessor, def_getter, def_method, host_of, resolve_url};
-use crate::bindings::events::dispatch_to_target;
 use crate::host::DomKey;
 
 /// One resource-selection candidate: a resolved URL plus the
@@ -103,6 +101,9 @@ pub struct MediaState {
     /// (the getter returns that object; a blob-URL attach
     /// leaves this `None`).
     pub src_object_id: Option<u64>,
+    /// An explicit load() / play() overrides preload="none"
+    /// for the selection it starts (round R11).
+    pub load_forced: bool,
 }
 
 impl MediaState {
@@ -121,6 +122,7 @@ impl MediaState {
             track_elements: Vec::new(),
             mse_id: None,
             src_object_id: None,
+            load_forced: false,
         }
     }
 }
@@ -139,10 +141,7 @@ fn error_code(state: &MediaState) -> Option<(u32, String)> {
 
 /// Build the plain-object form of `el.error` (`{code, message}`)
 /// or `null` when there is no error.
-fn error_object<'js>(
-    ctx: &Ctx<'js>,
-    state: &MediaState,
-) -> rquickjs::Result<Value<'js>> {
+fn error_object<'js>(ctx: &Ctx<'js>, state: &MediaState) -> rquickjs::Result<Value<'js>> {
     let Some((code, message)) = error_code(state) else {
         return Ok(js_null(ctx));
     };
@@ -155,10 +154,7 @@ fn error_object<'js>(
 /// Build a `TimeRanges`-shaped plain object for `el.buffered`:
 /// `{length, start(i), end(i)}` over the session's buffered
 /// ranges (one whole-file range once loaded, interim).
-fn buffered_object<'js>(
-    ctx: &Ctx<'js>,
-    state: &MediaState,
-) -> rquickjs::Result<Value<'js>> {
+fn buffered_object<'js>(ctx: &Ctx<'js>, state: &MediaState) -> rquickjs::Result<Value<'js>> {
     let ranges = Rc::new(state.session.buffered());
     let obj = Object::new(ctx.clone())?;
     obj.set("length", ranges.len() as f64)?;
@@ -187,10 +183,7 @@ fn buffered_object<'js>(
 /// track — `{kind, label, language, mode, cues: [{startTime,
 /// endTime, text}]}`. Fresh objects each access (the session
 /// owns the tracks; JS never mutates them through this list).
-fn text_tracks_array<'js>(
-    ctx: &Ctx<'js>,
-    state: &MediaState,
-) -> rquickjs::Result<Value<'js>> {
+fn text_tracks_array<'js>(ctx: &Ctx<'js>, state: &MediaState) -> rquickjs::Result<Value<'js>> {
     let arr = Array::new(ctx.clone())?;
     for (i, track) in state.session.tracks().iter().enumerate() {
         let obj = Object::new(ctx.clone())?;
@@ -247,6 +240,8 @@ fn track_kind_from_str(s: &str) -> TrackKind {
 /// the message; the event itself is a plain `error`.
 fn media_event_name(event: &MediaEvent) -> &'static str {
     match event {
+        MediaEvent::LoadStart => "loadstart",
+        MediaEvent::Emptied => "emptied",
         MediaEvent::LoadedMetadata => "loadedmetadata",
         MediaEvent::LoadedData => "loadeddata",
         MediaEvent::CanPlay => "canplay",
@@ -338,26 +333,30 @@ pub fn install_media_methods<'js>(
     // src (getter: the resolved URL of the current candidate;
     // setter: set the attribute and restart resource selection).
     let b = Rc::clone(bindings);
-    let get_src = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
+    let get_src =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            if let Some(ms) = b.borrow().media_states.get(&key)
+                && !ms.current_src.is_empty()
+            {
+                return Ok(js(&ctx, ms.current_src.clone()));
+            }
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(match host.borrow().get_attribute(key, "src") {
+                Some(v) => js(&ctx, resolve_url(&b, &v)),
+                None => js(&ctx, ""),
+            })
         };
-        if let Some(ms) = b.borrow().media_states.get(&key)
-            && !ms.current_src.is_empty()
-        {
-            return Ok(js(&ctx, ms.current_src.clone()));
-        }
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(match host.borrow().get_attribute(key, "src") {
-            Some(v) => js(&ctx, resolve_url(&b, &v)),
-            None => js(&ctx, ""),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_src = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_src = move |ctx: Ctx<'js>,
+                        This(this): This<Object<'js>>,
+                        value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let src = to_dom_string(&ctx, &value)?;
         set_media_src(&ctx, &b, key, &src)
@@ -366,19 +365,24 @@ pub fn install_media_methods<'js>(
 
     // currentSrc ("" when no candidate has been selected).
     let b = Rc::clone(bindings);
-    def_getter(ctx, media, "currentSrc", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
-        };
-        Ok(js(
-            &ctx,
-            b.borrow()
-                .media_states
-                .get(&key)
-                .map(|ms| ms.current_src.clone())
-                .unwrap_or_default(),
-        ))
-    })?;
+    def_getter(
+        ctx,
+        media,
+        "currentSrc",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            Ok(js(
+                &ctx,
+                b.borrow()
+                    .media_states
+                    .get(&key)
+                    .map(|ms| ms.current_src.clone())
+                    .unwrap_or_default(),
+            ))
+        },
+    )?;
 
     // readyState / networkState (numeric, per spec).
     for (prop, is_ready) in [("readyState", true), ("networkState", false)] {
@@ -409,16 +413,21 @@ pub fn install_media_methods<'js>(
     // duration (NaN until metadata arrives), currentTime
     // (getter + setter → seek), paused / ended / seeking.
     let b = Rc::clone(bindings);
-    def_getter(ctx, media, "duration", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(f64::NAN);
-        };
-        Ok(b.borrow()
-            .media_states
-            .get(&key)
-            .and_then(|ms| ms.session.duration())
-            .unwrap_or(f64::NAN))
-    })?;
+    def_getter(
+        ctx,
+        media,
+        "duration",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(f64::NAN);
+            };
+            Ok(b.borrow()
+                .media_states
+                .get(&key)
+                .and_then(|ms| ms.session.duration())
+                .unwrap_or(f64::NAN))
+        },
+    )?;
     let b = Rc::clone(bindings);
     let get_time = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
         let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
@@ -431,13 +440,16 @@ pub fn install_media_methods<'js>(
             .unwrap_or(0.0))
     };
     let b = Rc::clone(bindings);
-    let set_time = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_time = move |ctx: Ctx<'js>,
+                         This(this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let t = value.as_number().unwrap_or(0.0);
         let mut s = b.borrow_mut();
-        if let Some(ms) = s.media_states.get_mut(&key) {
-            ms.session.seek(t);
-        }
+        // Round R11: a detached / unregistered element still
+        // owns media state (volume/muted/seek must stick).
+        s.media_states.entry(key).or_default().session.seek(t);
         drop(s);
         // The seek fires `seeking` / `seeked` from the session;
         // drain them now so JS sees the events in order.
@@ -481,12 +493,18 @@ pub fn install_media_methods<'js>(
             .unwrap_or(1.0))
     };
     let b = Rc::clone(bindings);
-    let set_volume = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_volume = move |ctx: Ctx<'js>,
+                           This(this): This<Object<'js>>,
+                           value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let v = value.as_number().unwrap_or(1.0) as f32;
-        if let Some(ms) = b.borrow_mut().media_states.get_mut(&key) {
-            ms.session.set_volume(v);
-        }
+        b.borrow_mut()
+            .media_states
+            .entry(key)
+            .or_default()
+            .session
+            .set_volume(v);
         Ok(())
     };
     def_accessor(ctx, media, "volume", get_volume, set_volume)?;
@@ -502,12 +520,18 @@ pub fn install_media_methods<'js>(
             .unwrap_or(false))
     };
     let b = Rc::clone(bindings);
-    let set_muted = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_muted = move |ctx: Ctx<'js>,
+                          This(this): This<Object<'js>>,
+                          value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let m = value.as_bool().unwrap_or(false);
-        if let Some(ms) = b.borrow_mut().media_states.get_mut(&key) {
-            ms.session.set_muted(m);
-        }
+        b.borrow_mut()
+            .media_states
+            .entry(key)
+            .or_default()
+            .session
+            .set_muted(m);
         Ok(())
     };
     def_accessor(ctx, media, "muted", get_muted, set_muted)?;
@@ -517,29 +541,52 @@ pub fn install_media_methods<'js>(
     // registration read them without a host round-trip.
     for prop in ["loop", "autoplay", "controls", "defaultMuted"] {
         let b = Rc::clone(bindings);
-        let get_bool = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
-            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-                return Ok(false);
+        let get_bool =
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
+                let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                    return Ok(false);
+                };
+                if let Some(v) = b.borrow().media_states.get(&key).map(|ms| match prop {
+                    "loop" => ms.session.loop_(),
+                    "autoplay" => ms.autoplay,
+                    "controls" => ms.controls,
+                    _ => ms.default_muted,
+                }) {
+                    return Ok(v);
+                }
+                // Unregistered: these are content-attribute
+                // reflections (round R11).
+                let attr = if prop == "defaultMuted" {
+                    "muted"
+                } else {
+                    prop
+                };
+                Ok(match host_of(&b) {
+                    Ok(host) => host.borrow().get_attribute(key, attr).is_some(),
+                    Err(_) => false,
+                })
             };
-            Ok(b.borrow().media_states.get(&key).map(|ms| match prop {
-                "loop" => ms.session.loop_(),
-                "autoplay" => ms.autoplay,
-                "controls" => ms.controls,
-                _ => ms.default_muted,
-            }).unwrap_or(false))
-        };
         let b = Rc::clone(bindings);
-        let set_bool = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+        let set_bool = move |ctx: Ctx<'js>,
+                             This(this): This<Object<'js>>,
+                             value: Value<'js>|
+              -> rquickjs::Result<()> {
             let key = dom_key_of_this(&ctx, &b, &this)?;
             let v = value.as_bool().unwrap_or(false);
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            let attr = if prop == "defaultMuted" { "muted" } else { prop };
+            let attr = if prop == "defaultMuted" {
+                "muted"
+            } else {
+                prop
+            };
             if v {
                 host.borrow_mut().set_attribute(key, attr, "");
             } else {
                 host.borrow_mut().remove_attribute(key, attr);
             }
-            if let Some(ms) = b.borrow_mut().media_states.get_mut(&key) {
+            {
+                let mut guard = b.borrow_mut();
+                let ms = guard.media_states.entry(key).or_default();
                 match prop {
                     "loop" => ms.session.set_loop(v),
                     "autoplay" => ms.autoplay = v,
@@ -557,115 +604,163 @@ pub fn install_media_methods<'js>(
         def_accessor(ctx, media, prop, get_bool, set_bool)?;
     }
     let b = Rc::clone(bindings);
-    let get_preload = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, "auto"));
-        };
-        Ok(js(
-            &ctx,
-            b.borrow()
+    let get_preload =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, "auto"));
+            };
+            if let Some(v) = b
+                .borrow()
                 .media_states
                 .get(&key)
                 .map(|ms| ms.preload.clone())
-                .unwrap_or_else(|| "auto".to_string()),
-        ))
-    };
+            {
+                return Ok(js(&ctx, v));
+            }
+            Ok(js(
+                &ctx,
+                match host_of(&b) {
+                    Ok(host) => host
+                        .borrow()
+                        .get_attribute(key, "preload")
+                        .unwrap_or_else(|| "auto".to_string()),
+                    Err(_) => "auto".to_string(),
+                },
+            ))
+        };
     let b = Rc::clone(bindings);
-    let set_preload = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_preload = move |ctx: Ctx<'js>,
+                            This(this): This<Object<'js>>,
+                            value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let v = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
         host.borrow_mut().set_attribute(key, "preload", &v);
-        if let Some(ms) = b.borrow_mut().media_states.get_mut(&key) {
-            ms.preload = v;
-        }
+        b.borrow_mut().media_states.entry(key).or_default().preload = v;
         Ok(())
     };
     def_accessor(ctx, media, "preload", get_preload, set_preload)?;
 
     // error / buffered / textTracks (getter-only, built fresh).
     let b = Rc::clone(bindings);
-    def_getter(ctx, media, "error", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let s = b.borrow();
-        let Some(ms) = s.media_states.get(&key) else {
-            return Ok(js_null(&ctx));
-        };
-        error_object(&ctx, ms)
-    })?;
+    def_getter(
+        ctx,
+        media,
+        "error",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let s = b.borrow();
+            let Some(ms) = s.media_states.get(&key) else {
+                return Ok(js_null(&ctx));
+            };
+            error_object(&ctx, ms)
+        },
+    )?;
     let b = Rc::clone(bindings);
-    def_getter(ctx, media, "buffered", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let s = b.borrow();
-        let Some(ms) = s.media_states.get(&key) else {
-            return Ok(js_null(&ctx));
-        };
-        buffered_object(&ctx, ms)
-    })?;
+    def_getter(
+        ctx,
+        media,
+        "buffered",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let s = b.borrow();
+            let Some(ms) = s.media_states.get(&key) else {
+                return Ok(js_null(&ctx));
+            };
+            buffered_object(&ctx, ms)
+        },
+    )?;
     let b = Rc::clone(bindings);
-    def_getter(ctx, media, "textTracks", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        };
-        let s = b.borrow();
-        let Some(ms) = s.media_states.get(&key) else {
-            return Ok(Value::from(Array::new(ctx.clone())?));
-        };
-        text_tracks_array(&ctx, ms)
-    })?;
+    def_getter(
+        ctx,
+        media,
+        "textTracks",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            };
+            let s = b.borrow();
+            let Some(ms) = s.media_states.get(&key) else {
+                return Ok(Value::from(Array::new(ctx.clone())?));
+            };
+            text_tracks_array(&ctx, ms)
+        },
+    )?;
 
     // seekable: the live seekable range when a MediaSource
     // set one, else the buffered ranges (whole-file loads
     // are seekable across their duration).
     let b = Rc::clone(bindings);
-    def_getter(ctx, media, "seekable", move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
-        };
-        let s = b.borrow();
-        let Some(ms) = s.media_states.get(&key) else {
-            return Ok(js_null(&ctx));
-        };
-        if let Some(mse_id) = ms.mse_id
-            && let Some(state) = s.media_sources.get(&mse_id)
-            && let Some((start, end)) = state.borrow().live_seekable
-        {
-            let ranges = Rc::new(vec![(start, end)]);
-            let obj = Object::new(ctx.clone())?;
-            obj.set("length", 1.0)?;
-            let r = Rc::clone(&ranges);
-            obj.set("start", Function::new(ctx.clone(), move |_ctx: Ctx<'js>, _i: f64| -> rquickjs::Result<f64> {
-                Ok(r[0].0)
-            })?)?;
-            let r = Rc::clone(&ranges);
-            obj.set("end", Function::new(ctx.clone(), move |_ctx: Ctx<'js>, _i: f64| -> rquickjs::Result<f64> {
-                Ok(r[0].1)
-            })?)?;
-            return Ok(Value::from(obj));
-        }
-        buffered_object(&ctx, ms)
-    })?;
+    def_getter(
+        ctx,
+        media,
+        "seekable",
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let s = b.borrow();
+            let Some(ms) = s.media_states.get(&key) else {
+                return Ok(js_null(&ctx));
+            };
+            if let Some(mse_id) = ms.mse_id
+                && let Some(state) = s.media_sources.get(&mse_id)
+                && let Some((start, end)) = state.borrow().live_seekable
+            {
+                let ranges = Rc::new(vec![(start, end)]);
+                let obj = Object::new(ctx.clone())?;
+                obj.set("length", 1.0)?;
+                let r = Rc::clone(&ranges);
+                obj.set(
+                    "start",
+                    Function::new(
+                        ctx.clone(),
+                        move |_ctx: Ctx<'js>, _i: f64| -> rquickjs::Result<f64> { Ok(r[0].0) },
+                    )?,
+                )?;
+                let r = Rc::clone(&ranges);
+                obj.set(
+                    "end",
+                    Function::new(
+                        ctx.clone(),
+                        move |_ctx: Ctx<'js>, _i: f64| -> rquickjs::Result<f64> { Ok(r[0].1) },
+                    )?,
+                )?;
+                return Ok(Value::from(obj));
+            }
+            buffered_object(&ctx, ms)
+        },
+    )?;
 
     // srcObject: a MediaSource (MSE) or null. Setting it
     // attaches/detaches; other objects (MediaStream — not
     // implemented) throw TypeError.
     let b = Rc::clone(bindings);
-    let get_src_object = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js_null(&ctx));
+    let get_src_object =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js_null(&ctx));
+            };
+            let id = b
+                .borrow()
+                .media_states
+                .get(&key)
+                .and_then(|ms| ms.src_object_id);
+            match id {
+                Some(id) => crate::bindings::mse::media_source_object(&ctx, id),
+                None => Ok(js_null(&ctx)),
+            }
         };
-        let id = b.borrow().media_states.get(&key).and_then(|ms| ms.src_object_id);
-        match id {
-            Some(id) => crate::bindings::mse::media_source_object(&ctx, id),
-            None => Ok(js_null(&ctx)),
-        }
-    };
     let b = Rc::clone(bindings);
-    let set_src_object = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_src_object = move |ctx: Ctx<'js>,
+                               This(this): This<Object<'js>>,
+                               value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         if value.is_null() || value.is_undefined() {
             if let Some(ms) = b.borrow_mut().media_states.get_mut(&key) {
@@ -692,7 +787,10 @@ pub fn install_media_methods<'js>(
 
     // canPlayType(type) → "" / "maybe" / "probably".
     let b = Rc::clone(bindings);
-    let can_play = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<Value<'js>> {
+    let can_play = move |ctx: Ctx<'js>,
+                         This(_this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<Value<'js>> {
         let _ = &b;
         let mime = to_dom_string(&ctx, &value)?;
         let out = match can_play_type(&mime) {
@@ -706,60 +804,71 @@ pub fn install_media_methods<'js>(
         ctx,
         media,
         "canPlayType",
-        Function::new(ctx.clone(), can_play)
-            .map_err(|e| format!("install canPlayType: {e}"))?,
+        Function::new(ctx.clone(), can_play).map_err(|e| format!("install canPlayType: {e}"))?,
     )?;
 
     // play() → Promise: rejects NotAllowedError when autoplay
     // blocks, NotSupportedError when there is nothing to play.
     let b = Rc::clone(bindings);
-    let play = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let (promise, resolve, reject) = ctx.promise()?;
-        let reject_with = |ctx: &Ctx<'js>, name: &str, msg: &str| -> rquickjs::Result<()> {
-            let value: Value = ctx.eval(format!("new {name}({msg:?})"))?;
-            let _: Value = reject.call((value,))?;
-            Ok(())
-        };
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            reject_with(&ctx, "NotSupportedError", "the element is no longer in the document")?;
-            return Ok(promise.into_value());
-        };
-        let muted = b
-            .borrow()
-            .media_states
-            .get(&key)
-            .map(|ms| ms.session.muted())
-            .unwrap_or(false);
-        match autoplay_decision(muted, &b) {
-            AutoplayDecision::Block => {
-                reject_with(&ctx, "NotAllowedError", "play() was blocked by the autoplay policy")?;
+    let play =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let (promise, resolve, reject) = ctx.promise()?;
+            let reject_with = |ctx: &Ctx<'js>, name: &str, msg: &str| -> rquickjs::Result<()> {
+                // Round R11: DOMException(message, name) — the
+                // old `new NotSupportedError(...)` eval threw a
+                // synchronous ReferenceError instead of rejecting.
+                let value: Value = ctx.eval(format!("new DOMException({msg:?}, {name:?})"))?;
+                let _: Value = reject.call((value,))?;
+                Ok(())
+            };
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                reject_with(
+                    &ctx,
+                    "NotSupportedError",
+                    "the element is no longer in the document",
+                )?;
+                return Ok(promise.into_value());
+            };
+            let muted = b
+                .borrow()
+                .media_states
+                .get(&key)
+                .map(|ms| ms.session.muted())
+                .unwrap_or(false);
+            match autoplay_decision(muted, &b) {
+                AutoplayDecision::Block => {
+                    reject_with(
+                        &ctx,
+                        "NotAllowedError",
+                        "play() was blocked by the autoplay policy",
+                    )?;
+                    return Ok(promise.into_value());
+                }
+                AutoplayDecision::MutedOnly if !muted => {
+                    // Sound would play without activation: start
+                    // muted instead of rejecting (spec: the play
+                    // request proceeds, muted).
+                    if let Some(ms) = b.borrow_mut().media_states.get_mut(&key) {
+                        ms.session.set_muted(true);
+                    }
+                }
+                _ => {}
+            }
+            let started = {
+                let mut s = b.borrow_mut();
+                match s.media_states.get_mut(&key) {
+                    Some(ms) => ms.session.play(),
+                    None => false,
+                }
+            };
+            if !started {
+                reject_with(&ctx, "NotSupportedError", "no media source is loaded")?;
                 return Ok(promise.into_value());
             }
-            AutoplayDecision::MutedOnly if !muted => {
-                // Sound would play without activation: start
-                // muted instead of rejecting (spec: the play
-                // request proceeds, muted).
-                if let Some(ms) = b.borrow_mut().media_states.get_mut(&key) {
-                    ms.session.set_muted(true);
-                }
-            }
-            _ => {}
-        }
-        let started = {
-            let mut s = b.borrow_mut();
-            match s.media_states.get_mut(&key) {
-                Some(ms) => ms.session.play(),
-                None => false,
-            }
+            let _: Value = resolve.call((Value::new_undefined(ctx.clone()),))?;
+            drain_and_fire(&ctx, &b, key)?;
+            Ok(promise.into_value())
         };
-        if !started {
-            reject_with(&ctx, "NotSupportedError", "no media source is loaded")?;
-            return Ok(promise.into_value());
-        }
-        let _: Value = resolve.call((js_null(&ctx),))?;
-        drain_and_fire(&ctx, &b, key)?;
-        Ok(promise.into_value())
-    };
     def_method(
         ctx,
         media,
@@ -788,6 +897,11 @@ pub fn install_media_methods<'js>(
     let b = Rc::clone(bindings);
     let load = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
+        b.borrow_mut()
+            .media_states
+            .entry(key)
+            .or_default()
+            .load_forced = true;
         start_media_load(&ctx, &b, key)?;
         drain_and_fire(&ctx, &b, key)
     };
@@ -828,21 +942,25 @@ pub fn install_video_methods<'js>(
         )?;
     }
     let b = Rc::clone(bindings);
-    let get_poster = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
-            return Ok(js(&ctx, ""));
+    let get_poster =
+        move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(js(&ctx, ""));
+            };
+            let host = match host_of(&b) {
+                Ok(h) => h,
+                Err(_) => return Ok(js(&ctx, "")),
+            };
+            Ok(match host.borrow().get_attribute(key, "poster") {
+                Some(v) => js(&ctx, resolve_url(&b, &v)),
+                None => js(&ctx, ""),
+            })
         };
-        let host = match host_of(&b) {
-            Ok(h) => h,
-            Err(_) => return Ok(js(&ctx, "")),
-        };
-        Ok(match host.borrow().get_attribute(key, "poster") {
-            Some(v) => js(&ctx, resolve_url(&b, &v)),
-            None => js(&ctx, ""),
-        })
-    };
     let b = Rc::clone(bindings);
-    let set_poster = move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+    let set_poster = move |ctx: Ctx<'js>,
+                           This(this): This<Object<'js>>,
+                           value: Value<'js>|
+          -> rquickjs::Result<()> {
         let key = dom_key_of_this(&ctx, &b, &this)?;
         let poster = to_dom_string(&ctx, &value)?;
         let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -877,7 +995,10 @@ fn set_media_src(
 ) -> rquickjs::Result<()> {
     let host = host_of(state).map_err(|e| throw_type_error(ctx, &e))?;
     if !host.borrow_mut().set_attribute(key, "src", src) {
-        return Err(throw_type_error(ctx, "the element is no longer in the document"));
+        return Err(throw_type_error(
+            ctx,
+            "the element is no longer in the document",
+        ));
     }
     start_media_load(ctx, state, key)
 }
@@ -887,10 +1008,7 @@ fn set_media_src(
 /// children in document order (each with its `type` hint).
 /// Candidates whose `type` names an unsupported codec/container
 /// are skipped here, before any fetch.
-fn collect_candidates(
-    state: &Rc<RefCell<BindingState>>,
-    key: DomKey,
-) -> Vec<MediaCandidate> {
+fn collect_candidates(state: &Rc<RefCell<BindingState>>, key: DomKey) -> Vec<MediaCandidate> {
     let host = match host_of(state) {
         Ok(h) => h,
         Err(_) => return Vec::new(),
@@ -915,9 +1033,7 @@ fn collect_candidates(
         if src.is_empty() {
             continue;
         }
-        let mime = host
-            .get_attribute(child, "type")
-            .unwrap_or_default();
+        let mime = host.get_attribute(child, "type").unwrap_or_default();
         if !mime.is_empty() && can_play_type(&mime) == CanPlay::Empty {
             continue; // Known-unsupported: skip before fetching.
         }
@@ -939,6 +1055,20 @@ pub fn start_media_load(
     state: &Rc<RefCell<BindingState>>,
     key: DomKey,
 ) -> rquickjs::Result<()> {
+    start_media_load_explicit(ctx, state, key, true)
+}
+
+/// `explicit` is false only for parser registration
+/// (round R11): a src-less parsed element stays
+/// NETWORK_EMPTY with no error until load()/src asks;
+/// an explicit selection with no candidates is
+/// NETWORK_NO_SOURCE + error, as before.
+pub fn start_media_load_explicit(
+    ctx: &Ctx<'_>,
+    state: &Rc<RefCell<BindingState>>,
+    key: DomKey,
+    explicit: bool,
+) -> rquickjs::Result<()> {
     // MSE attach paths first: `srcObject` wins, then a
     // `src` that is a MediaSource blob URL. Anything else
     // detaches a previously attached MediaSource
@@ -957,7 +1087,11 @@ pub fn start_media_load(
     };
     if let Some(src) = &src_attr {
         let resolved = resolve_url(state, src);
-        let mse_id = state.borrow().mse_blob_urls.get(&resolved).copied()
+        let mse_id = state
+            .borrow()
+            .mse_blob_urls
+            .get(&resolved)
+            .copied()
             .or_else(|| state.borrow().mse_blob_urls.get(src).copied());
         if let Some(mse_id) = mse_id {
             {
@@ -979,6 +1113,14 @@ pub fn start_media_load(
             host.get_attribute(key, "autoplay").is_some(),
         )
     };
+    if !explicit && candidates.is_empty() {
+        let mut s = state.borrow_mut();
+        let ms = s.media_states.entry(key).or_default();
+        ms.candidates = candidates;
+        ms.preload = preload;
+        ms.autoplay = autoplay;
+        return Ok(());
+    }
     {
         let mut s = state.borrow_mut();
         let ms = s.media_states.entry(key).or_default();
@@ -988,6 +1130,10 @@ pub fn start_media_load(
         ms.loading = false;
         ms.preload = preload;
         ms.autoplay = autoplay;
+        // Round R11: emptied/loadstart + NETWORK_LOADING;
+        // try_next parks preload="none" at NETWORK_IDLE or
+        // exhausts into NETWORK_NO_SOURCE + error.
+        ms.session.begin_selection();
     }
     try_next_candidate(ctx, state, key)
 }
@@ -1002,7 +1148,7 @@ fn try_next_candidate(
     state: &Rc<RefCell<BindingState>>,
     key: DomKey,
 ) -> rquickjs::Result<()> {
-    let (next_idx, preload) = {
+    let (next_idx, preload, forced) = {
         let s = state.borrow();
         let Some(ms) = s.media_states.get(&key) else {
             return Ok(());
@@ -1011,8 +1157,9 @@ fn try_next_candidate(
             None => 0,
             Some(i) => i + 1,
         };
-        (next, ms.preload.clone())
+        (next, ms.preload.clone(), ms.load_forced)
     };
+    let fetch = preload != "none" || forced;
     let (url, mime) = {
         let s = state.borrow();
         let Some(ms) = s.media_states.get(&key) else {
@@ -1029,6 +1176,7 @@ fn try_next_candidate(
                     ms.candidate_idx = None;
                     ms.current_src = String::new();
                     ms.loading = false;
+                    ms.load_forced = false;
                 }
                 return Ok(());
             }
@@ -1039,16 +1187,20 @@ fn try_next_candidate(
         if let Some(ms) = s.media_states.get_mut(&key) {
             ms.candidate_idx = Some(next_idx);
             ms.current_src = url.clone();
-            ms.loading = preload != "none";
+            ms.loading = fetch;
+            if fetch {
+                ms.load_forced = false;
+            } else {
+                ms.session.set_network_idle();
+            }
         }
     }
-    if preload == "none" {
+    if !fetch {
         return Ok(());
     }
     let host = host_of(state).map_err(|e| throw_type_error(ctx, &e))?;
     let base = host.borrow().document_url().unwrap_or_default();
-    host.borrow_mut()
-        .request_media(key, &url, &base, &mime);
+    host.borrow_mut().request_media(key, &url, &base, &mime);
     Ok(())
 }
 
@@ -1164,11 +1316,7 @@ pub fn deliver_track_bytes(
             return Ok(());
         };
         match ms.track_elements.get(track_idx) {
-            Some((_, k, l, lang)) => (
-                track_kind_from_str(k),
-                l.clone(),
-                lang.clone(),
-            ),
+            Some((_, k, l, lang)) => (track_kind_from_str(k), l.clone(), lang.clone()),
             None => return Ok(()),
         }
     };
@@ -1262,9 +1410,10 @@ pub fn register_media_elements(
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             if let Some(tag) = host.tag_name(id)
-                && (tag == "video" || tag == "audio") {
-                    found.push(id);
-                }
+                && (tag == "video" || tag == "audio")
+            {
+                found.push(id);
+            }
             stack.extend(host.children(id));
         }
         found
@@ -1311,9 +1460,7 @@ pub fn register_media_elements(
                     .get_attribute(child, "kind")
                     .unwrap_or_else(|| "subtitles".to_string());
                 let label = host.get_attribute(child, "label").unwrap_or_default();
-                let language = host
-                    .get_attribute(child, "srclang")
-                    .unwrap_or_default();
+                let language = host.get_attribute(child, "srclang").unwrap_or_default();
                 let src = host.get_attribute(child, "src").unwrap_or_default();
                 out.push((child, kind, label, language, src));
             }
@@ -1344,11 +1491,10 @@ pub fn register_media_elements(
                 let host = host_of(state).map_err(|e| throw_type_error(ctx, &e))?;
                 let base = host.borrow().document_url().unwrap_or_default();
                 let url = resolve_url(state, &src);
-                host.borrow_mut()
-                    .request_track(key, idx, &url, &base);
+                host.borrow_mut().request_track(key, idx, &url, &base);
             }
         }
-        start_media_load(ctx, state, key)?;
+        start_media_load_explicit(ctx, state, key, false)?;
         drain_and_fire(ctx, state, key)?;
     }
     Ok(())

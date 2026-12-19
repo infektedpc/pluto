@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use pluto_js::bindings::service_worker::{
-    CACHE_QUOTA_BYTES, CacheError, CachedResponseData, PersistedRegistration, SwBackend,
-    cache_url_matches,
+    CACHE_QUOTA_BYTES, CacheError, CacheQuery, CachedResponseData, PersistedRegistration,
+    SwBackend, cache_entry_matches, cache_put_replaces,
 };
 
 const REGISTRATIONS_FILE: &str = "service-workers.json";
@@ -124,11 +124,20 @@ impl ProfileSwBackend {
                                         .iter_mut()
                                         .find(|(n, _)| n == name)
                                     {
+                                        // Entry identity is (url,
+                                        // request headers): one URL
+                                        // may hold several entries
+                                        // differing by Vary (R10).
                                         merged_entries.retain(|e| {
-                                            current_entries
-                                                .iter()
-                                                .any(|c| c.url == e.url)
-                                                || !entries.iter().any(|b| b.url == e.url)
+                                            current_entries.iter().any(|c| {
+                                                c.url == e.url
+                                                    && c.request_headers
+                                                        == e.request_headers
+                                            }) || !entries.iter().any(|b| {
+                                                b.url == e.url
+                                                    && b.request_headers
+                                                        == e.request_headers
+                                            })
                                         });
                                     }
                                 }
@@ -172,7 +181,10 @@ impl ProfileSwBackend {
                         .find(|(n, _)| n == name)
                         .expect("cache ensured above")
                         .1;
-                    match merged_entries.iter_mut().find(|e| e.url == entry.url) {
+                    match merged_entries.iter_mut().find(|e| {
+                        e.url == entry.url
+                            && e.request_headers == entry.request_headers
+                    }) {
                         Some(old) => *old = entry.clone(),
                         None => merged_entries.push(entry.clone()),
                     }
@@ -217,6 +229,7 @@ fn caches_to_text(caches: &Caches) -> String {
                         "status": entry.status,
                         "status_text": entry.status_text,
                         "headers": entry.headers,
+                        "request_headers": entry.request_headers,
                         "body_b64": base64::engine::general_purpose::STANDARD
                             .encode(&entry.body),
                     })
@@ -322,6 +335,14 @@ fn load_caches_from(dir: &Path) -> Caches {
                                     .to_string(),
                                 headers: serde_json::from_value(
                                     item["headers"].clone(),
+                                )
+                                .unwrap_or_default(),
+                                // Pre-R10 files have no
+                                // request headers: Vary
+                                // matching treats them as
+                                // headerless requests.
+                                request_headers: serde_json::from_value(
+                                    item["request_headers"].clone(),
                                 )
                                 .unwrap_or_default(),
                                 body,
@@ -454,10 +475,10 @@ impl SwBackend for ProfileSwBackend {
                 .flat_map(|(_, entries)| entries.iter())
                 .map(|e| e.body.len())
                 .sum();
-            if let Some((_, entries)) = caches.iter().find(|(n, _)| n == name)
-                && let Some(old) = entries.iter().find(|e| e.url == entry.url)
-            {
-                total -= old.body.len();
+            if let Some((_, entries)) = caches.iter().find(|(n, _)| n == name) {
+                for old in entries.iter().filter(|e| cache_put_replaces(e, &entry)) {
+                    total -= old.body.len();
+                }
             }
             if total + entry.body.len() > CACHE_QUOTA_BYTES {
                 return Err(CacheError::QuotaExceeded);
@@ -467,11 +488,8 @@ impl SwBackend for ProfileSwBackend {
                 .find(|(n, _)| n == name)
                 .expect("cache created above")
                 .1;
-            if let Some(old) = entries.iter_mut().find(|e| e.url == entry.url) {
-                *old = entry;
-            } else {
-                entries.push(entry);
-            }
+            entries.retain(|e| !cache_put_replaces(e, &entry));
+            entries.push(entry);
             Self::save_caches_locked(store);
             Ok(())
         })
@@ -482,7 +500,7 @@ impl SwBackend for ProfileSwBackend {
         origin: &str,
         name: Option<&str>,
         url: &str,
-        ignore_search: bool,
+        query: &CacheQuery,
     ) -> Option<CachedResponseData> {
         self.with_store(|store| {
             let caches = store.caches.get(origin)?;
@@ -492,7 +510,7 @@ impl SwBackend for ProfileSwBackend {
                 }
                 if let Some(entry) = entries
                     .iter()
-                    .find(|e| cache_url_matches(&e.url, url, ignore_search))
+                    .find(|e| cache_entry_matches(e, url, query))
                 {
                     return Some(entry.clone());
                 }
@@ -506,7 +524,7 @@ impl SwBackend for ProfileSwBackend {
         origin: &str,
         name: &str,
         url: Option<&str>,
-        ignore_search: bool,
+        query: &CacheQuery,
     ) -> Vec<CachedResponseData> {
         self.with_store(|store| {
             let Some(caches) = store.caches.get(origin) else {
@@ -517,7 +535,7 @@ impl SwBackend for ProfileSwBackend {
             };
             entries
                 .iter()
-                .filter(|e| url.is_none_or(|u| cache_url_matches(&e.url, u, ignore_search)))
+                .filter(|e| url.is_none_or(|u| cache_entry_matches(e, u, query)))
                 .cloned()
                 .collect()
         })
@@ -528,14 +546,14 @@ impl SwBackend for ProfileSwBackend {
         origin: &str,
         name: &str,
         url: &str,
-        ignore_search: bool,
+        query: &CacheQuery,
     ) -> bool {
         self.with_store(|store| {
             let removed = match store.caches.get_mut(origin) {
                 Some(caches) => match caches.iter_mut().find(|(n, _)| n == name) {
                     Some((_, entries)) => {
                         let before = entries.len();
-                        entries.retain(|e| !cache_url_matches(&e.url, url, ignore_search));
+                        entries.retain(|e| !cache_entry_matches(e, url, query));
                         entries.len() != before
                     }
                     None => false,
@@ -585,6 +603,7 @@ mod tests {
     fn entry(url: &str, body: &str) -> CachedResponseData {
         CachedResponseData {
             url: url.to_string(),
+            request_headers: Vec::new(),
             status: 200,
             status_text: "OK".to_string(),
             headers: Vec::new(),
@@ -640,15 +659,15 @@ mod tests {
         b.cache_put("https://b.example", "v1", entry("https://b.example/", "B"))
             .unwrap();
         let fresh = backend(&dir);
-        assert!(fresh.cache_match("https://a.example", None, "https://a.example/", false).is_some());
-        assert!(fresh.cache_match("https://b.example", None, "https://b.example/", false).is_some());
+        assert!(fresh.cache_match("https://a.example", None, "https://a.example/", &CacheQuery::exact()).is_some());
+        assert!(fresh.cache_match("https://b.example", None, "https://b.example/", &CacheQuery::exact()).is_some());
         // Delete a's cache; b's next put must not resurrect it.
         assert!(a.cache_delete("https://a.example", "v1"));
         b.cache_put("https://b.example", "v1", entry("https://b.example/2", "B2"))
             .unwrap();
         let fresh = backend(&dir);
-        assert!(fresh.cache_match("https://a.example", None, "https://a.example/", false).is_none());
-        assert!(fresh.cache_match("https://b.example", None, "https://b.example/2", false).is_some());
+        assert!(fresh.cache_match("https://a.example", None, "https://a.example/", &CacheQuery::exact()).is_none());
+        assert!(fresh.cache_match("https://b.example", None, "https://b.example/2", &CacheQuery::exact()).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

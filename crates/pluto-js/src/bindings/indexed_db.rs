@@ -94,12 +94,7 @@ impl IdbError {
 pub trait IdbBackend: Send + Sync {
     fn load(&self, origin: &str) -> Option<String>;
     fn begin(&self, origin: &str) -> Option<(u64, Option<String>)>;
-    fn commit(
-        &self,
-        token: u64,
-        origin: &str,
-        state: Option<String>,
-    ) -> Result<(), IdbError>;
+    fn commit(&self, token: u64, origin: &str, state: Option<String>) -> Result<(), IdbError>;
     fn abort(&self, token: u64, origin: &str);
 }
 
@@ -149,12 +144,7 @@ impl IdbBackend for MemoryIdbBackend {
         Some((token, inner.states.get(origin).cloned()))
     }
 
-    fn commit(
-        &self,
-        token: u64,
-        origin: &str,
-        state: Option<String>,
-    ) -> Result<(), IdbError> {
+    fn commit(&self, token: u64, origin: &str, state: Option<String>) -> Result<(), IdbError> {
         let mut inner = self.inner.lock().unwrap();
         if inner.locks.get(origin) != Some(&token) {
             return Err(IdbError::Unknown);
@@ -188,9 +178,7 @@ impl IdbBackend for MemoryIdbBackend {
 /// service-worker-manager pattern, record 166).
 fn global_slot() -> &'static RwLock<Arc<dyn IdbBackend>> {
     static SLOT: OnceLock<RwLock<Arc<dyn IdbBackend>>> = OnceLock::new();
-    SLOT.get_or_init(|| {
-        RwLock::new(Arc::new(MemoryIdbBackend::new()) as Arc<dyn IdbBackend>)
-    })
+    SLOT.get_or_init(|| RwLock::new(Arc::new(MemoryIdbBackend::new()) as Arc<dyn IdbBackend>))
 }
 
 pub fn global_backend() -> Arc<dyn IdbBackend> {
@@ -261,10 +249,8 @@ pub fn install_indexed_db<'js>(
 
     {
         let resolve = Rc::clone(&resolve);
-        let f = Function::new(ctx.clone(), move || -> Option<String> {
-            resolve().1
-        })
-        .map_err(|e| format!("idbHost.origin: {e}"))?;
+        let f = Function::new(ctx.clone(), move || -> Option<String> { resolve().1 })
+            .map_err(|e| format!("idbHost.origin: {e}"))?;
         host.set("origin", f)
             .map_err(|e| format!("idbHost.origin: {e}"))?;
     }
@@ -275,7 +261,8 @@ pub fn install_indexed_db<'js>(
             origin.and_then(|origin| backend.load(&origin))
         })
         .map_err(|e| format!("idbHost.load: {e}"))?;
-        host.set("load", f).map_err(|e| format!("idbHost.load: {e}"))?;
+        host.set("load", f)
+            .map_err(|e| format!("idbHost.load: {e}"))?;
     }
     {
         let resolve = Rc::clone(&resolve);

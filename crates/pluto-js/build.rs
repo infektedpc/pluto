@@ -151,17 +151,652 @@ fn main() {
     println!("cargo:rerun-if-changed=src/bindings/wasm_family.js");
     let part18 = std::fs::read_to_string(manifest.join("src/bindings/wasm_family.js"))
         .expect("tok-js feature: read src/bindings/wasm_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/webaudio_family.js");
+    let part19 = std::fs::read_to_string(manifest.join("src/bindings/webaudio_family.js"))
+        .expect("tok-js feature: read src/bindings/webaudio_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/selection_family.js");
+    let part20 = std::fs::read_to_string(manifest.join("src/bindings/selection_family.js"))
+        .expect("tok-js feature: read src/bindings/selection_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/animation_family.js");
+    let part21 = std::fs::read_to_string(manifest.join("src/bindings/animation_family.js"))
+        .expect("tok-js feature: read src/bindings/animation_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/service_worker_family.js");
+    let part22 = std::fs::read_to_string(manifest.join("src/bindings/service_worker_family.js"))
+        .expect("tok-js feature: read src/bindings/service_worker_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/media_components_family.js");
+    let part23 = std::fs::read_to_string(manifest.join("src/bindings/media_components_family.js"))
+        .expect("tok-js feature: read src/bindings/media_components_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/permissions_devices_family.js");
+    let part24 =
+        std::fs::read_to_string(manifest.join("src/bindings/permissions_devices_family.js"))
+            .expect("tok-js feature: read src/bindings/permissions_devices_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/webrtc_family.js");
+    let part25 = std::fs::read_to_string(manifest.join("src/bindings/webrtc_family.js"))
+        .expect("tok-js feature: read src/bindings/webrtc_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/crypto_family.js");
+    let part26 = std::fs::read_to_string(manifest.join("src/bindings/crypto_family.js"))
+        .expect("tok-js feature: read src/bindings/crypto_family.js");
+    println!("cargo:rerun-if-changed=src/bindings/file_payment_family.js");
+    // Round R16: the family file runs whole in QuickJS
+    // but splits into tok prelude parts 27/28 at its
+    // marker — as one program its cumulative size
+    // broke large page scripts in tok-js (react_proof
+    // timed out; bisect proved size, not semantics).
+    // Part 27 exports the shared closure internals,
+    // part 28 re-imports them as locals.
+    let family27 = std::fs::read_to_string(manifest.join("src/bindings/file_payment_family.js"))
+        .expect("tok-js feature: read src/bindings/file_payment_family.js");
+    let split_marker = "  // === PRELUDE SPLIT (build.rs splits here) ===";
+    let (family_head, family_tail) = family27
+        .split_once(split_marker)
+        .expect("tok-js feature: file_payment split marker missing");
+    let internals = [
+        "G",
+        "realmKind",
+        "isPage",
+        "WINDOW_ONLY",
+        "deleteGlobals",
+        "defGlobal",
+        "setTag",
+        "finishCtor",
+        "illegalCtor",
+        "defGetter",
+        "defAccessor",
+        "defMethod",
+        "domError",
+        "domString",
+        "requireNew",
+        "brandError",
+        "protoIncludes",
+        "fixHasInstance",
+        "chainCtor",
+        "queueTask",
+        "fireEvent",
+        "defEventMethods",
+        "defHandler",
+        "newSlot",
+        "slotGetter",
+        "EventTargetProto",
+        "fieldInterface",
+        "eventCtor",
+        "bytesOf",
+        "b64EncodeBytes",
+        "b64DecodeBytes",
+        "isBlob",
+        "blobBytes",
+        "decodeImageBytes",
+        "opfsHost",
+        "opfsOrigin",
+        "emptyOpfsState",
+        "opfsLocks",
+        "synthSlots",
+        "speechSynthesisInstance",
+        "FileSystemSyncAccessHandleCtor",
+        "createSyncAccessHandleFn",
+        "FileSystemFileHandleProto",
+        "bitmapSlots",
+        "makeBitmap",
+        "cropResizePixels",
+        "encodePng",
+        "pixelsFromSource",
+        "sharedSlots",
+    ];
+    let export_list = internals
+        .iter()
+        .map(|name| format!("{name}: {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let part27 = format!(
+        "{family_head}  globalThis.__plutoFilePaymentInternals = {{ {export_list} }};\n}})();\n"
+    );
+    let import_list = internals
+        .iter()
+        .map(|name| format!("var {name} = I.{name};"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    let part28 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoFilePaymentInternals;\n  {import_list}\n{family_tail}"
+    );
+    println!("cargo:rerun-if-changed=src/bindings/tail_family.js");
+    // Round R17: tail family splits into tok prelude
+    // parts 29/30/31 at its markers (bytecode budget
+    // from the start, R16 lesson). Part 29 exports the
+    // shared closure internals, parts 30/31 re-import.
+    let tail = std::fs::read_to_string(manifest.join("src/bindings/tail_family.js"))
+        .expect("tok-js feature: read src/bindings/tail_family.js");
+    let (tail_head, tail_rest) = tail
+        .split_once("  // === TAIL SPLIT 1 (build.rs splits here) ===")
+        .expect("tok-js feature: tail split-1 marker missing");
+    let (tail_mid, tail_end) = tail_rest
+        .split_once("  // === TAIL SPLIT 2 (build.rs splits here) ===")
+        .expect("tok-js feature: tail split-2 marker missing");
+    let tail_internals = [
+        "G",
+        "realmKind",
+        "isPage",
+        "H",
+        "T",
+        "defGlobal",
+        "setTag",
+        "finishCtor",
+        "illegalCtor",
+        "defGetter",
+        "defAccessor",
+        "defMethod",
+        "defConst",
+        "domError",
+        "domString",
+        "requireNew",
+        "brandError",
+        "fixHasInstance",
+        "chainCtor",
+        "queueTask",
+        "fireEvent",
+        "defEventMethods",
+        "defHandler",
+        "newSlot",
+        "slotGetter",
+        "EventTargetProto",
+        "fieldInterface",
+        "eventCtor",
+        "bytesOf",
+        "isBlob",
+        "deleteGlobals",
+        "str",
+        "bool",
+        "num",
+        "ulong",
+        "any",
+        "nullableStr",
+        "enumOf",
+        "legalInterface",
+        "defNavGetter",
+        "tailState",
+    ];
+    let tail_export = tail_internals
+        .iter()
+        .map(|name| format!("{name}: {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let part29 =
+        format!("{tail_head}  globalThis.__plutoTailInternals = {{ {tail_export} }};\n}})();\n");
+    let tail_import = tail_internals
+        .iter()
+        .map(|name| format!("var {name} = I.{name};"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    let part30 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoTailInternals;\n  {tail_import}\n{tail_mid}  globalThis.__plutoTailInternals = I;\n}})();\n"
+    );
+    let part31 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoTailInternals;\n  {tail_import}\n{tail_end}"
+    );
+    println!("cargo:rerun-if-changed=src/bindings/typed_om_family.js");
+    // Round R18: typed-OM family splits into tok
+    // prelude parts 32/33/34 at its markers (bytecode
+    // budget from the start, R16/R17 lesson). Part 32
+    // exports the shared closure internals, parts
+    // 33/34 re-import them as locals.
+    let typed_om = std::fs::read_to_string(manifest.join("src/bindings/typed_om_family.js"))
+        .expect("tok-js feature: read src/bindings/typed_om_family.js");
+    let (typed_head, typed_rest) = typed_om
+        .split_once("  // === TYPED-OM SPLIT 1 (build.rs splits here) ===")
+        .expect("tok-js feature: typed-om split-1 marker missing");
+    let (typed_mid, typed_end) = typed_rest
+        .split_once("  // === TYPED-OM SPLIT 2 (build.rs splits here) ===")
+        .expect("tok-js feature: typed-om split-2 marker missing");
+    let typed_internals = [
+        "G",
+        "realmKind",
+        "isPage",
+        "H",
+        "defGlobal",
+        "setTag",
+        "finishCtor",
+        "illegalCtor",
+        "defGetter",
+        "defAccessor",
+        "defMethod",
+        "defConst",
+        "domError",
+        "domString",
+        "requireNew",
+        "brandError",
+        "protoIncludes",
+        "fixHasInstance",
+        "chainCtor",
+        "deleteGlobals",
+        "fmtNum",
+        "isIdent",
+        "makeIface",
+        "UNITS",
+        "unitInfo",
+        "validUnit",
+        "finiteNumber",
+        "valueSlots",
+        "slotOf",
+        "isStyleValue",
+        "isNumeric",
+        "StyleValueIface",
+        "serializeValue",
+        "NumericIface",
+        "UnitIface",
+        "makeUnit",
+        "KeywordIface",
+        "makeKeyword",
+        "MathIface",
+        "toNumeric",
+        "numericList",
+        "makeNumericArray",
+        "MATH_IFACES",
+        "makeMath",
+        "serializeMath",
+        "categoryOf",
+        "convertible",
+        "convertUnitValue",
+        "typeOf",
+        "sumCompatible",
+        "flattenSum",
+        "combineTerms",
+        "addValues",
+        "negateValue",
+        "scaleValue",
+        "isNumberValue",
+        "mulValues",
+        "invertValue",
+        "divValues",
+        "minMaxValues",
+        "numericEquals",
+        "toUnit",
+        "VarRefIface",
+        "makeVarRef",
+        "UnparsedIface",
+        "unparsedMember",
+        "makeUnparsed",
+        "toUnparsed",
+        "parseUnparsedText",
+        "topLevelComma",
+        "splitTopLevelText",
+        "balancedText",
+        "parseNumericText",
+        "tryParseNumeric",
+        "KNOWN_PROPERTIES",
+        "CSS_WIDE",
+        "isColorText",
+        "supportsDeclaration",
+        "supportsCondition",
+        "cssEscape",
+        "TransformComponentIface",
+        "componentIface",
+        "expectCategory",
+        "coerceComponentField",
+        "refreshIs2D",
+        "TranslateIface",
+        "RotateIface",
+        "ScaleIface",
+        "SkewIface",
+        "SkewXIface",
+        "SkewYIface",
+        "toDOMMatrix",
+        "MatrixIface",
+        "PerspectiveIface",
+        "makeComponent",
+        "serializeComponent",
+        "componentMatrix",
+        "TransformIface",
+        "makeTransform",
+        "parseTransformText",
+        "tryParseTransform",
+        "ImageIface",
+        "makeImage",
+        "isImageText",
+    ];
+    let typed_export = typed_internals
+        .iter()
+        .map(|name| format!("{name}: {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let part32 = format!(
+        "{typed_head}  globalThis.__plutoTypedOmInternals = {{ {typed_export} }};\n}})();\n"
+    );
+    let typed_import = typed_internals
+        .iter()
+        .map(|name| format!("var {name} = I.{name};"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    // Part 33 defines the registry/parser internals
+    // part 34 (style maps, CSS namespace, reset) also
+    // needs; export them onto the shared internals
+    // object (mutated in place, never reassigned).
+    let typed_mid_internals = [
+        "registeredProperties",
+        "parseSyntax",
+        "valueMatchesSyntax",
+        "parseBySyntax",
+        "registerProperty",
+        "makeGeneric",
+        "parseSingleComponent",
+        "normalizeProperty",
+        "parseValueForProperty",
+        "splitComponents",
+        "parseAllForProperty",
+    ];
+    let typed_mid_export = typed_mid_internals
+        .iter()
+        .map(|name| format!("I.{name} = {name};"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    let typed_mid_import = typed_mid_internals
+        .iter()
+        .map(|name| format!("var {name} = I.{name};"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    let part33 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoTypedOmInternals;\n  {typed_import}\n{typed_mid}  {typed_mid_export}\n  globalThis.__plutoTypedOmInternals = I;\n}})();\n"
+    );
+    let part34 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoTypedOmInternals;\n  {typed_import}\n  {typed_mid_import}\n{typed_end}"
+    );
+    println!("cargo:rerun-if-changed=src/bindings/webcodecs_family.js");
+    // Round R19: webcodecs family splits into tok
+    // prelude parts 35/36/37 at its markers (bytecode
+    // budget from the start, R16/R17 lesson). Part 35
+    // exports the shared closure internals, parts
+    // 36/37 re-import them as locals.
+    let webcodecs = std::fs::read_to_string(manifest.join("src/bindings/webcodecs_family.js"))
+        .expect("tok-js feature: read src/bindings/webcodecs_family.js");
+    let (wc_head, wc_rest) = webcodecs
+        .split_once("  // === WEBCODECS SPLIT 1 (build.rs splits here) ===")
+        .expect("tok-js feature: webcodecs split-1 marker missing");
+    let (wc_mid, wc_end) = wc_rest
+        .split_once("  // === WEBCODECS SPLIT 2 (build.rs splits here) ===")
+        .expect("tok-js feature: webcodecs split-2 marker missing");
+    let wc_internals = [
+        "G",
+        "realmKind",
+        "isPage",
+        "H",
+        "T",
+        "defGlobal",
+        "setTag",
+        "finishCtor",
+        "illegalCtor",
+        "defGetter",
+        "defAccessor",
+        "defMethod",
+        "domError",
+        "domString",
+        "requireNew",
+        "brandError",
+        "protoIncludes",
+        "fixHasInstance",
+        "chainCtor",
+        "queueTask",
+        "fireEvent",
+        "defEventMethods",
+        "defHandler",
+        "newSlot",
+        "slotGetter",
+        "EventTargetProto",
+        "bytesOf",
+        "isBlob",
+        "b64EncodeBytes",
+        "b64DecodeBytes",
+        "blobBytes",
+        "decodeImageBytes",
+        "sharedSlots",
+        "audioDataSlots",
+        "framePlaneSizes",
+        "frameRgba",
+        "deleteGlobals",
+        "isObject",
+        "reqDict",
+        "reqField",
+        "enumField",
+        "ulongField",
+        "doubleField",
+        "boolField",
+        "liveSlots",
+        "trackLive",
+        "colorSpaceInit",
+        "makeColorSpace",
+        "EncodedVideoChunkIface",
+        "EncodedAudioChunkIface",
+        "PCM_CODECS",
+        "codecHost",
+        "nextCodecId",
+        "hostCall",
+        "videoEncoderConfig",
+        "videoDecoderConfig",
+        "audioConfig",
+        "configEcho",
+    ];
+    let wc_export = wc_internals
+        .iter()
+        .map(|name| format!("{name}: {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let part35 =
+        format!("{wc_head}  globalThis.__plutoWebCodecsInternals = {{ {wc_export} }};\n}})();\n");
+    let wc_import = wc_internals
+        .iter()
+        .map(|name| format!("var {name} = I.{name};"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    // Part 36 defines the conversion/PCM internals
+    // part 37 (ImageDecoder, frame depth) also needs;
+    // export them onto the shared internals object.
+    let wc_mid_internals = [
+        "SAMPLE_BYTES",
+        "readSample",
+        "writeSample",
+        "audioSampleAt",
+        "frameToI420",
+    ];
+    let wc_mid_export = wc_mid_internals
+        .iter()
+        .map(|name| format!("I.{name} = {name};"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    let wc_mid_import = wc_mid_internals
+        .iter()
+        .map(|name| format!("var {name} = I.{name};"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    let part36 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoWebCodecsInternals;\n  {wc_import}\n{wc_mid}  {wc_mid_export}\n  globalThis.__plutoWebCodecsInternals = I;\n}})();\n"
+    );
+    let part37 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoWebCodecsInternals;\n  {wc_import}\n  {wc_mid_import}\n{wc_end}"
+    );
+    println!("cargo:rerun-if-changed=src/bindings/devices_family.js");
+    // Round R20: devices family splits into tok
+    // prelude parts 38/39/40 at its markers (bytecode
+    // budget from the start, R16/R17 lesson). Part 38
+    // exports the shared closure internals, parts
+    // 39/40 re-import them as locals; cross-part
+    // instances ride the D state object.
+    let devices = std::fs::read_to_string(manifest.join("src/bindings/devices_family.js"))
+        .expect("tok-js feature: read src/bindings/devices_family.js");
+    let (dev_head, dev_rest) = devices
+        .split_once("  // === DEVICES SPLIT 1 (build.rs splits here) ===")
+        .expect("tok-js feature: devices split-1 marker missing");
+    let (dev_mid, dev_end) = dev_rest
+        .split_once("  // === DEVICES SPLIT 2 (build.rs splits here) ===")
+        .expect("tok-js feature: devices split-2 marker missing");
+    let dev_internals = [
+        "G",
+        "realmKind",
+        "isPage",
+        "H",
+        "T",
+        "defGlobal",
+        "finishCtor",
+        "illegalCtor",
+        "defGetter",
+        "defAccessor",
+        "defMethod",
+        "defConst",
+        "domError",
+        "domString",
+        "requireNew",
+        "brandError",
+        "fixHasInstance",
+        "chainCtor",
+        "defEventMethods",
+        "defHandler",
+        "newSlot",
+        "slotGetter",
+        "EventTargetProto",
+        "eventCtor",
+        "bytesOf",
+        "D",
+        "deleteGlobals",
+        "isObject",
+        "dictArg",
+        "seqArg",
+        "ushortField",
+        "ulongField",
+        "enumField",
+        "denied",
+        "notFound",
+        "unsupported",
+        "defIface",
+        "addMethods",
+        "addHandlers",
+        "deviceOp",
+        "deviceOps",
+        "maplike",
+    ];
+    let dev_export = dev_internals
+        .iter()
+        .map(|name| format!("{name}: {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let part38 =
+        format!("{dev_head}  globalThis.__plutoDevicesInternals = {{ {dev_export} }};\n}})();\n");
+    let dev_import = dev_internals
+        .iter()
+        .map(|name| format!("var {name} = I.{name};"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    let part39 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoDevicesInternals;\n  {dev_import}\n{dev_mid}  globalThis.__plutoDevicesInternals = I;\n}})();\n"
+    );
+    let part40 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoDevicesInternals;\n  {dev_import}\n{dev_end}"
+    );
+    println!(
+        "cargo:rerun-if-changed=src/bindings/popover_fsobs_family.js"
+    );
+    // Round R21: popover/dialog + FileSystemObserver
+    // + SAB/Atomics family splits into tok prelude
+    // parts 41/42/43/44/45 at its markers (bytecode
+    // budget from the start, R16/R17 lesson). Part 41
+    // exports the shared closure internals, parts
+    // 42-45 re-import them as locals; cross-part
+    // state rides the D object.
+    let popover_fsobs = std::fs::read_to_string(
+        manifest.join("src/bindings/popover_fsobs_family.js"),
+    )
+    .expect("tok-js feature: read src/bindings/popover_fsobs_family.js");
+    let (pf_head, pf_rest) = popover_fsobs
+        .split_once(
+            "  // === POPOVER_FSOBS SPLIT 1 (build.rs splits here) ===",
+        )
+        .expect("tok-js feature: popover_fsobs split-1 marker missing");
+    let (pf_mid1, pf_rest) = pf_rest
+        .split_once(
+            "  // === POPOVER_FSOBS SPLIT 2 (build.rs splits here) ===",
+        )
+        .expect("tok-js feature: popover_fsobs split-2 marker missing");
+    let (pf_mid2, pf_rest) = pf_rest
+        .split_once(
+            "  // === POPOVER_FSOBS SPLIT 3 (build.rs splits here) ===",
+        )
+        .expect("tok-js feature: popover_fsobs split-3 marker missing");
+    let (pf_mid3, pf_end) = pf_rest
+        .split_once(
+            "  // === POPOVER_FSOBS SPLIT 4 (build.rs splits here) ===",
+        )
+        .expect("tok-js feature: popover_fsobs split-4 marker missing");
+    let pf_internals = [
+        "G",
+        "realmKind",
+        "isPage",
+        "H",
+        "T",
+        "defGlobal",
+        "finishCtor",
+        "illegalCtor",
+        "defGetter",
+        "defAccessor",
+        "defMethod",
+        "domError",
+        "domString",
+        "requireNew",
+        "brandError",
+        "fixHasInstance",
+        "chainCtor",
+        "queueTask",
+        "defEventMethods",
+        "defHandler",
+        "newSlot",
+        "slotGetter",
+        "EventTargetProto",
+        "eventCtor",
+        "bytesOf",
+        "isBlob",
+        "D",
+        "deleteGlobals",
+        "isObject",
+        "dictArg",
+        "defIface",
+        "addMethods",
+        "addHandlers",
+        "isElement",
+        "isConnected",
+        "contains",
+        "popoverMode",
+        "isPopoverOpen",
+        "showDisplay",
+        "hideDisplay",
+        "hidePopoverInternal",
+        "showPopoverInternal",
+        "closedByMode",
+        "closeDialogInternal",
+        "requestCloseInternal",
+        "openDialog",
+    ];
+    let pf_export = pf_internals
+        .iter()
+        .map(|name| format!("{name}: {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let part41 = format!(
+        "{pf_head}  globalThis.__plutoPopoverFsobsInternals = {{ {pf_export} }};\n}})();\n"
+    );
+    let pf_import = pf_internals
+        .iter()
+        .map(|name| format!("var {name} = I.{name};"))
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    let pf_wrap = |body: &str| {
+        format!(
+            "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoPopoverFsobsInternals;\n  {pf_import}\n{body}  globalThis.__plutoPopoverFsobsInternals = I;\n}})();\n"
+        )
+    };
+    let part42 = pf_wrap(pf_mid1);
+    let part43 = pf_wrap(pf_mid2);
+    let part44 = pf_wrap(pf_mid3);
+    let part45 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoPopoverFsobsInternals;\n  {pf_import}\n{pf_end}"
+    );
+    // Round R9: indexed_db.js is written to the tok-js
+    // subset directly (no Object.is, no slice(0, Infinity)),
+    // so it runs verbatim in both engines with no rewrites.
     let part9 = std::fs::read_to_string(manifest.join("src/bindings/indexed_db.js"))
-        .expect("tok-js feature: read src/bindings/indexed_db.js")
-        // tok-js has no Object.is and its builtins are
-        // immutable; part 7 installs __plutoObjectIs.
-        .replace("Object.is(", "__plutoObjectIs(")
-        // tok-js slice(0, Infinity) is empty; getAll's
-        // unlimited limit rides a filter instead.
-        .replace(
-            ".slice(0, limit)",
-            ".filter(function (_, __i) { return __i < limit; })",
-        );
+        .expect("tok-js feature: read src/bindings/indexed_db.js");
     let escape = |s: &str| {
         let mut escaped = String::with_capacity(s.len());
         for c in s.chars() {
@@ -195,7 +830,34 @@ fn main() {
         .replace("@DOM_PRELUDE15_JS@", &escape(&part15))
         .replace("@DOM_PRELUDE16_JS@", &escape(&part16))
         .replace("@DOM_PRELUDE17_JS@", &escape(&part17))
-        .replace("@DOM_PRELUDE18_JS@", &escape(&part18));
+        .replace("@DOM_PRELUDE18_JS@", &escape(&part18))
+        .replace("@DOM_PRELUDE19_JS@", &escape(&part19))
+        .replace("@DOM_PRELUDE20_JS@", &escape(&part20))
+        .replace("@DOM_PRELUDE21_JS@", &escape(&part21))
+        .replace("@DOM_PRELUDE22_JS@", &escape(&part22))
+        .replace("@DOM_PRELUDE23_JS@", &escape(&part23))
+        .replace("@DOM_PRELUDE24_JS@", &escape(&part24))
+        .replace("@DOM_PRELUDE25_JS@", &escape(&part25))
+        .replace("@DOM_PRELUDE26_JS@", &escape(&part26))
+        .replace("@DOM_PRELUDE27_JS@", &escape(&part27))
+        .replace("@DOM_PRELUDE28_JS@", &escape(&part28))
+        .replace("@DOM_PRELUDE29_JS@", &escape(&part29))
+        .replace("@DOM_PRELUDE30_JS@", &escape(&part30))
+        .replace("@DOM_PRELUDE31_JS@", &escape(&part31))
+        .replace("@DOM_PRELUDE32_JS@", &escape(&part32))
+        .replace("@DOM_PRELUDE33_JS@", &escape(&part33))
+        .replace("@DOM_PRELUDE34_JS@", &escape(&part34))
+        .replace("@DOM_PRELUDE35_JS@", &escape(&part35))
+        .replace("@DOM_PRELUDE36_JS@", &escape(&part36))
+        .replace("@DOM_PRELUDE37_JS@", &escape(&part37))
+        .replace("@DOM_PRELUDE38_JS@", &escape(&part38))
+        .replace("@DOM_PRELUDE39_JS@", &escape(&part39))
+        .replace("@DOM_PRELUDE40_JS@", &escape(&part40))
+        .replace("@DOM_PRELUDE41_JS@", &escape(&part41))
+        .replace("@DOM_PRELUDE42_JS@", &escape(&part42))
+        .replace("@DOM_PRELUDE43_JS@", &escape(&part43))
+        .replace("@DOM_PRELUDE44_JS@", &escape(&part44))
+        .replace("@DOM_PRELUDE45_JS@", &escape(&part45));
     let wrapper_path = out.join("tokjs.tok");
     std::fs::write(&wrapper_path, wrapper).expect("tok-js feature: write wrapper");
 
@@ -262,6 +924,23 @@ fn main() {
         manifest.join("src/bindings/worker_canvas_family.js"),
         manifest.join("src/bindings/wintertc_family.js"),
         manifest.join("src/bindings/wasm_family.js"),
+        manifest.join("src/bindings/webaudio_family.js"),
+        manifest.join("src/bindings/selection_family.js"),
+        manifest.join("src/bindings/animation_family.js"),
+        manifest.join("src/bindings/service_worker_family.js"),
+        manifest.join("src/bindings/media_components_family.js"),
+        manifest.join("src/bindings/permissions_devices_family.js"),
+        manifest.join("src/bindings/webrtc_family.js"),
+        manifest.join("src/bindings/crypto_family.js"),
+        manifest.join("src/bindings/file_payment_family.js"),
+        manifest.join("src/bindings/tail_family.js"),
+        manifest.join("src/bindings/typed_om_family.js"),
+        manifest.join("src/bindings/webcodecs_family.js"),
+        manifest.join("src/bindings/devices_family.js"),
+        manifest.join("src/bindings/popover_fsobs_family.js"),
+        manifest.join("src/bindings/css_obs_family.js"),
+        manifest.join("src/bindings/webgl.js"),
+        manifest.join("src/bindings/indexed_db.js"),
     ] {
         let bytes = std::fs::read(&path).unwrap_or_default();
         for b in bytes {

@@ -66,8 +66,18 @@ impl ProfileIdbBackend {
 
     /// Bind to a specific profile dir (tests).
     pub fn with_profile_dir(profile: Option<PathBuf>) -> Self {
+        Self::with_profile_subdir(profile, "indexeddb")
+    }
+
+    /// The OPFS store (round R16): the same whole-state
+    /// backend over `<profile>/opfs/`.
+    pub fn new_opfs() -> Self {
+        Self::with_profile_subdir(profile_dir(), "opfs")
+    }
+
+    fn with_profile_subdir(profile: Option<PathBuf>, subdir: &str) -> Self {
         Self {
-            dir: profile.map(|dir| dir.join("indexeddb")),
+            dir: profile.map(|dir| dir.join(subdir)),
             locks: Mutex::new(HashMap::new()),
             memory: Mutex::new(MemoryFallback::default()),
             next_token: AtomicU64::new(0),

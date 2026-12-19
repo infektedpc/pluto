@@ -39,13 +39,10 @@ pub fn realm_origin(bindings: &Rc<RefCell<BindingState>>) -> String {
         return origin.clone();
     }
     match &state.host {
-        Some(host) => {
-            match host.borrow().document_url() {
-                Some(url) => super::blob::origin_of(&url)
-                    .unwrap_or_else(|| "null".to_string()),
-                None => "null".to_string(),
-            }
-        }
+        Some(host) => match host.borrow().document_url() {
+            Some(url) => super::blob::origin_of(&url).unwrap_or_else(|| "null".to_string()),
+            None => "null".to_string(),
+        },
         None => "null".to_string(),
     }
 }
@@ -60,16 +57,18 @@ pub fn install_broadcast<'js>(
     let endpoint_id = {
         let mut state = bindings.borrow_mut();
         if state.bc_endpoint.is_none() {
-            let origin = state.bc_fixed_origin.clone().unwrap_or_else(|| {
-                match &state.host {
+            let origin = state
+                .bc_fixed_origin
+                .clone()
+                .unwrap_or_else(|| match &state.host {
                     Some(host) => match host.borrow().document_url() {
-                        Some(url) => super::blob::origin_of(&url)
-                            .unwrap_or_else(|| "null".to_string()),
+                        Some(url) => {
+                            super::blob::origin_of(&url).unwrap_or_else(|| "null".to_string())
+                        }
                         None => "null".to_string(),
                     },
                     None => "null".to_string(),
-                }
-            });
+                });
             state.bc_endpoint = Some(BroadcastEndpoint::register(&origin));
         }
         state.bc_endpoint.as_ref().map(|e| e.id).unwrap_or(0)
@@ -77,22 +76,20 @@ pub fn install_broadcast<'js>(
     let post_bindings = Rc::clone(bindings);
     let post = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, name: String, data: Value<'js>, object_id: f64| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              name: String,
+              data: Value<'js>,
+              object_id: f64|
+              -> rquickjs::Result<()> {
             // api178.js structuredClones first (proper
             // DataCloneError); this clone only serializes.
-            let value = clone_from_js(&ctx, &data)
-                .map_err(|message| rquickjs::Error::new_from_js_message("clone", "broadcast", message))?;
+            let value = clone_from_js(&ctx, &data).map_err(|message| {
+                rquickjs::Error::new_from_js_message("clone", "broadcast", message)
+            })?;
             let data_json = crate::tok_host::clone_value_json(&value).to_string();
             refresh_origin(&post_bindings);
             let origin = realm_origin(&post_bindings);
-            broadcast::publish(
-                &origin,
-                &name,
-                data_json,
-                endpoint_id,
-                object_id as u64,
-                0,
-            );
+            broadcast::publish(&origin, &name, data_json, endpoint_id, object_id as u64, 0);
             Ok(())
         },
     )

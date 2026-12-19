@@ -3430,6 +3430,7 @@
       layerName: null, supportsText: null,
       namespaceURI: "", prefix: "", encoding: "",
       keyText: "", name: "", mediaText: "",
+      atName: "", prelude: "", statement: false,
       parentStyleSheet: parentStyleSheet || null,
       parentRule: parentRule || null,
       styleProxy: null, mediaList: null, ruleObj: null,
@@ -3497,6 +3498,24 @@
             rest.replace(/url\(|\)|["']/g, "");
         }
         iface = CSSNamespaceRuleIface;
+      } else if (G.__plutoExtraRuleTypes &&
+                 G.__plutoExtraRuleTypes[atName]) {
+        // Round R18 rule tail (typed_om_family.js
+        // registers counter-style/property/layer/
+        // container/scope/... prototypes here; lazy
+        // lookup so install order does not matter).
+        var extra = G.__plutoExtraRuleTypes[atName];
+        slot.type = extra.type;
+        slot.atName = atName;
+        slot.prelude = rest.replace(/;$/, "").trim();
+        slot.name = slot.prelude;
+        slot.statement = brace < 0;
+        if (extra.condition) {
+          slot.conditionText = slot.prelude;
+        }
+        iface = { proto: slot.statement &&
+                  extra.statementProto
+                  ? extra.statementProto : extra.proto };
       } else if (atName === "counter-style") {
         slot.type = 11;
         slot.name = rest;
@@ -3538,6 +3557,11 @@
       } else if (slot.type === 3) {
         slot.cssText = "@import url(\"" + slot.href + "\")" +
           (slot.mediaText ? " " + slot.mediaText : "") + ";";
+      } else if (slot.atName) {
+        slot.cssText = "@" + slot.atName +
+          (slot.prelude ? " " + slot.prelude : "") +
+          (slot.statement ? ";"
+            : " { " + slot.bodyText + " }");
       }
       slot.commit(slot);
     };
@@ -4210,6 +4234,18 @@
       ], EventTargetProto);
     }
   })();
+
+  // Shared with R18 typed_om_family.js (rule tail +
+  // CSSStyleRule.styleMap): rule slot/style access and
+  // declaration parsing, so the tail does not duplicate
+  // the CSSOM machinery.
+  Object.defineProperty(G, "__plutoCssomHelpers", {
+    value: { ruleSlot: ruleSlot, ruleStyle: ruleStyle,
+      parseDecls: parseDecls,
+      serializeDecls: serializeDecls,
+      makeRuleList: makeRuleList },
+    writable: true, configurable: true
+  });
 
   // ---------- reset (differential harness / navigation) --
   function resetCssObs() {

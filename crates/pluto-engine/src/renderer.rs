@@ -3432,6 +3432,11 @@ impl TabState {
             pluto_js::bindings::indexed_db::set_global_backend(std::sync::Arc::new(
                 crate::indexed_db::ProfileIdbBackend::new(),
             ));
+            // Round R16: OPFS profile backend
+            // (`<profile>/opfs/`), same discipline.
+            pluto_js::bindings::opfs::set_global_backend(std::sync::Arc::new(
+                crate::indexed_db::ProfileIdbBackend::new_opfs(),
+            ));
             self.sw_bypass_backend = Some(bypass);
             // Stage 16 Phase 3 (Rec 11): the `WebSocket` backend —
             // the realm's sockets open through the shell, never

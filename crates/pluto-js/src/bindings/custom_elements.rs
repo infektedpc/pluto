@@ -157,11 +157,7 @@ fn shadow_roots_in(bindings: &Rc<RefCell<BindingState>>, key: DomKey) -> Vec<Dom
 /// `document.createElement` / `createElementNS` (HTML
 /// namespace) created `key`: upgrade it now (constructor runs;
 /// detached, so no `connectedCallback` yet).
-pub(crate) fn ce_created<'js>(
-    ctx: &Ctx<'js>,
-    bindings: &Rc<RefCell<BindingState>>,
-    key: DomKey,
-) {
+pub(crate) fn ce_created<'js>(ctx: &Ctx<'js>, bindings: &Rc<RefCell<BindingState>>, key: DomKey) {
     if !ce_active(bindings) {
         return;
     }
@@ -208,11 +204,7 @@ pub(crate) fn ce_subtree<'js>(
 /// The subtree at `key` was just removed: fire
 /// `disconnectedCallback` for upgraded elements in it that were
 /// connected.
-pub(crate) fn ce_removed<'js>(
-    ctx: &Ctx<'js>,
-    bindings: &Rc<RefCell<BindingState>>,
-    key: DomKey,
-) {
+pub(crate) fn ce_removed<'js>(ctx: &Ctx<'js>, bindings: &Rc<RefCell<BindingState>>, key: DomKey) {
     if !ce_active(bindings) {
         return;
     }

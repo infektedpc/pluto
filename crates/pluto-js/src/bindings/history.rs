@@ -30,9 +30,7 @@ use rquickjs::function::{Opt, This};
 use rquickjs::{Ctx, Function, Object, Value};
 
 use crate::bindings::dom::host_of;
-use crate::bindings::{
-    BindingState, js_null, throw_dom, throw_type_error, to_dom_string,
-};
+use crate::bindings::{BindingState, js_null, throw_dom, throw_type_error, to_dom_string};
 
 /// Install `window.history` on the global object.
 pub fn install_history<'js>(
@@ -52,7 +50,9 @@ pub fn install_history<'js>(
                     let _ = ctx;
                     Ok(b.borrow().history_length as f64)
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("history.length: {e}"))?;
 
@@ -63,7 +63,9 @@ pub fn install_history<'js>(
         .prop(
             "state",
             rquickjs::object::Accessor::from(
-                move |ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      This(_this): This<Value<'js>>|
+                      -> rquickjs::Result<Value<'js>> {
                     match b.borrow().history_state_json.clone() {
                         Some(json) => {
                             let json_obj: Object = ctx.globals().get("JSON")?;
@@ -75,7 +77,9 @@ pub fn install_history<'js>(
                         None => Ok(js_null(&ctx)),
                     }
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("history.state: {e}"))?;
 
@@ -103,16 +107,13 @@ pub fn install_history<'js>(
     // navigates itself).
     for (name, delta) in [("back", -1i32), ("forward", 1i32)] {
         let b = Rc::clone(bindings);
-        let func = Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
-                if let Ok(host) = host_of(&b) {
-                    host.borrow_mut().request_history_traversal(delta);
-                }
-                let _ = ctx;
-                Ok(())
-            },
-        )
+        let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+            if let Ok(host) = host_of(&b) {
+                host.borrow_mut().request_history_traversal(delta);
+            }
+            let _ = ctx;
+            Ok(())
+        })
         .map_err(|e| format!("history.{name}: {e}"))?;
         history
             .set(name, func)
@@ -171,7 +172,11 @@ fn history_push_replace<'js>(
         Some(value) => {
             let input = to_dom_string(ctx, &value)?;
             let base = url::Url::parse(&effective).map_err(|_| {
-                throw_dom(ctx, "SecurityError", "history: current URL is not parseable")
+                throw_dom(
+                    ctx,
+                    "SecurityError",
+                    "history: current URL is not parseable",
+                )
             })?;
             base.join(&input).map_err(|_| {
                 throw_dom(
@@ -182,14 +187,22 @@ fn history_push_replace<'js>(
             })?
         }
         None => url::Url::parse(&current).map_err(|_| {
-            throw_dom(ctx, "SecurityError", "history: current URL is not parseable")
+            throw_dom(
+                ctx,
+                "SecurityError",
+                "history: current URL is not parseable",
+            )
         })?,
     };
     // Same-origin check (spec: the URL's origin must equal the
     // document's, else `SecurityError`). Compared as parsed
     // origins (scheme + host + port), never as strings.
     let current_url = url::Url::parse(&current).map_err(|_| {
-        throw_dom(ctx, "SecurityError", "history: current URL is not parseable")
+        throw_dom(
+            ctx,
+            "SecurityError",
+            "history: current URL is not parseable",
+        )
     })?;
     if target.origin() != current_url.origin() {
         return Err(throw_dom(

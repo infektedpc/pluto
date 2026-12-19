@@ -623,10 +623,7 @@ pub fn wrap_node<'js>(
                 // HTMLElements, other namespaces plain Elements
                 // (round R3; "" is the host's HTML convention).
                 match host.borrow().namespace_uri(key) {
-                    Some(ref ns)
-                        if !ns.is_empty()
-                            && ns != "http://www.w3.org/1999/xhtml" =>
-                    {
+                    Some(ref ns) if !ns.is_empty() && ns != "http://www.w3.org/1999/xhtml" => {
                         "element"
                     }
                     _ => "htmlElement",
@@ -3128,6 +3125,14 @@ fn animation_object<'js>(
     }
     let obj = Object::new(ctx.clone())?;
 
+    // CSS animations carry their name (round R8:
+    // animation_family.js adopts these objects as
+    // CSSAnimation instances and reads the name here;
+    // WAAPI objects have no animationName).
+    if let Some(css_name) = &name {
+        obj.set("animationName", css_name.as_str())?;
+    }
+
     // playState (live from the local bookkeeping).
     let b = Rc::clone(bindings);
     let get_state =
@@ -3140,7 +3145,10 @@ fn animation_object<'js>(
                 .unwrap_or_else(|| "idle".to_string());
             Ok(js(&ctx, state))
         };
-    obj.prop("playState", Accessor::from(get_state).enumerable().configurable())?;
+    obj.prop(
+        "playState",
+        Accessor::from(get_state).enumerable().configurable(),
+    )?;
 
     // currentTime (ms since start, less paused time; null for CSS).
     // Settable (record 126): `animation.currentTime = t` seeks the
@@ -3234,7 +3242,9 @@ fn animation_object<'js>(
     };
     obj.prop(
         "currentTime",
-        rquickjs::object::Accessor::new(get_time, set_time).enumerable().configurable(),
+        rquickjs::object::Accessor::new(get_time, set_time)
+            .enumerable()
+            .configurable(),
     )?;
 
     // pause / play / cancel / finish — each forwards to the host
@@ -5538,10 +5548,11 @@ fn install_canvas_methods<'js>(
     }
 
     // getContext(kind, attrs): '2d' (cached 2D context),
-    // 'webgl' / 'experimental-webgl' (record 170), or `null` for
-    // any other kind ('webgl2' included — not faked), a host
-    // without support, or a canvas already owned by the other
-    // context mode.
+    // 'webgl' / 'experimental-webgl' (record 170), 'webgl2'
+    // (round R15: shape only, creation always fails
+    // honestly — no WebGL2 host), or `null` for any other
+    // kind, a host without support, or a canvas already
+    // owned by another context mode.
     let b = Rc::clone(bindings);
     let get_context = move |ctx: Ctx<'js>,
                             This(this): This<Object<'js>>,
@@ -5558,9 +5569,12 @@ fn install_canvas_methods<'js>(
                 Ok(_) => Ok(Value::from(get_or_create_context(&ctx, &b, key)?)),
                 Err(e) => Err(e),
             },
-            "webgl" | "experimental-webgl" => {
+            "webgl" | "experimental-webgl" | "webgl2" => {
+                let version = if kind == "webgl2" { 2 } else { 1 };
                 let attrs = attrs.0.unwrap_or_else(|| js_null(&ctx));
-                crate::bindings::webgl::get_or_create_webgl_context(&ctx, &b, key, &this, &attrs)
+                crate::bindings::webgl::get_or_create_webgl_context(
+                    &ctx, &b, key, &this, &attrs, version,
+                )
             }
             _ => Ok(js_null(&ctx)),
         }
@@ -9261,7 +9275,9 @@ pub fn install_window<'js>(
     globals
         .prop(
             "name",
-            Accessor::new(get_name, set_name).enumerable().configurable()
+            Accessor::new(get_name, set_name)
+                .enumerable()
+                .configurable()
                 .enumerable()
                 .configurable(),
         )
@@ -9499,7 +9515,12 @@ fn install_location<'js>(
         Ok(())
     };
     location
-        .prop("href", Accessor::new(get_href, set_href).enumerable().configurable())
+        .prop(
+            "href",
+            Accessor::new(get_href, set_href)
+                .enumerable()
+                .configurable(),
+        )
         .map_err(|e| format!("location.href: {e}"))?;
 
     // Read-only parts.
@@ -10262,7 +10283,12 @@ pub fn install_url<'js>(
         Ok(())
     };
     url_proto
-        .prop("href", Accessor::new(get_href, set_href).enumerable().configurable())
+        .prop(
+            "href",
+            Accessor::new(get_href, set_href)
+                .enumerable()
+                .configurable(),
+        )
         .map_err(|e| format!("URL.href: {e}"))?;
 
     // Read-only parts + their setters (invalid values ignored).
@@ -10359,7 +10385,10 @@ pub fn install_url<'js>(
             Ok(Value::from(obj))
         };
     url_proto
-        .prop("searchParams", Accessor::from(get_params).enumerable().configurable())
+        .prop(
+            "searchParams",
+            Accessor::from(get_params).enumerable().configurable(),
+        )
         .map_err(|e| format!("URL.searchParams: {e}"))?;
 
     // toString().
@@ -10663,7 +10692,10 @@ fn install_search_params_prototype<'js>(
               name: Coerced<String>|
               -> rquickjs::Result<Value<'js>> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "called on a non-URLSearchParams object",
+                ));
             };
             Ok(
                 match params_of(&b, id)
@@ -10690,7 +10722,10 @@ fn install_search_params_prototype<'js>(
               name: Coerced<String>|
               -> rquickjs::Result<Value<'js>> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "called on a non-URLSearchParams object",
+                ));
             };
             let arr = Array::new(ctx.clone())?;
             let mut i = 0;
@@ -10718,7 +10753,10 @@ fn install_search_params_prototype<'js>(
               value: Opt<Value<'js>>|
               -> rquickjs::Result<bool> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "called on a non-URLSearchParams object",
+                ));
             };
             let want = match value.0 {
                 Some(v) if !v.is_undefined() => Some(to_dom_string(&ctx, &v)?),
@@ -10744,7 +10782,10 @@ fn install_search_params_prototype<'js>(
               value: Coerced<String>|
               -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "called on a non-URLSearchParams object",
+                ));
             };
             let mut params = params_of(&b, id);
             match params.iter().position(|(n, _)| *n == name.as_str()) {
@@ -10780,7 +10821,10 @@ fn install_search_params_prototype<'js>(
               value: Coerced<String>|
               -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "called on a non-URLSearchParams object",
+                ));
             };
             let mut params = params_of(&b, id);
             params.push((name.to_string(), value.to_string()));
@@ -10803,16 +10847,17 @@ fn install_search_params_prototype<'js>(
               value: Opt<Value<'js>>|
               -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "called on a non-URLSearchParams object",
+                ));
             };
             let want = match value.0 {
                 Some(v) if !v.is_undefined() => Some(to_dom_string(&ctx, &v)?),
                 _ => None,
             };
             let mut params = params_of(&b, id);
-            params.retain(|(n, v)| {
-                *n != name.as_str() || want.as_ref().is_some_and(|w| v != w)
-            });
+            params.retain(|(n, v)| *n != name.as_str() || want.as_ref().is_some_and(|w| v != w));
             set_params(&b, id, &params);
             Ok(())
         },
@@ -10828,7 +10873,10 @@ fn install_search_params_prototype<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "called on a non-URLSearchParams object",
+                ));
             };
             let text = b
                 .borrow()
@@ -10894,7 +10942,10 @@ fn install_search_params_prototype<'js>(
               this_arg: Opt<Value<'js>>|
               -> rquickjs::Result<()> {
             let Some(id) = url_id_of(&ctx, &this) else {
-                return Err(throw_type_error(&ctx, "called on a non-URLSearchParams object"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "called on a non-URLSearchParams object",
+                ));
             };
             let this_value = this_arg.0.unwrap_or_else(|| Value::from(this.clone()));
             for (n, v) in params_of(&b, id) {
