@@ -31,8 +31,8 @@
 //! has no cluster id to key on yet).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 
 /// One broadcast in flight. `data_json` is tagged
@@ -107,7 +107,11 @@ impl BroadcastEndpoint {
                 },
             );
         });
-        Self { id, rx: Mutex::new(rx), pending }
+        Self {
+            id,
+            rx: Mutex::new(rx),
+            pending,
+        }
     }
 
     /// Update the endpoint's origin (page navigation).
@@ -117,10 +121,16 @@ impl BroadcastEndpoint {
 
     /// Drain queued messages (the realm loop's task source).
     pub fn drain(&self) -> Vec<BroadcastMessage> {
-        let messages: Vec<BroadcastMessage> =
-            self.rx.lock().unwrap_or_else(|e| e.into_inner()).try_iter().collect();
-        self.pending
-            .fetch_sub(messages.len().min(self.pending.load(Ordering::Relaxed)), Ordering::Relaxed);
+        let messages: Vec<BroadcastMessage> = self
+            .rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_iter()
+            .collect();
+        self.pending.fetch_sub(
+            messages.len().min(self.pending.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
         messages
     }
 
@@ -131,9 +141,16 @@ impl BroadcastEndpoint {
     /// Blocking receive for forwarder threads (tok worker
     /// children). `None` when the endpoint unregisters.
     pub fn recv(&self) -> Option<BroadcastMessage> {
-        let message = self.rx.lock().unwrap_or_else(|e| e.into_inner()).recv().ok()?;
-        self.pending
-            .fetch_sub(1.min(self.pending.load(Ordering::Relaxed)), Ordering::Relaxed);
+        let message = self
+            .rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv()
+            .ok()?;
+        self.pending.fetch_sub(
+            1.min(self.pending.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
         Some(message)
     }
 }
@@ -167,9 +184,7 @@ fn remember(bus: &mut Bus, id: &str) -> bool {
 
 fn deliver(bus: &Bus, message: &BroadcastMessage) {
     for endpoint in bus.endpoints.values() {
-        if endpoint.origin == message.origin
-            && endpoint.tx.send(message.clone()).is_ok()
-        {
+        if endpoint.origin == message.origin && endpoint.tx.send(message.clone()).is_ok() {
             endpoint.pending.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -235,9 +250,20 @@ mod tests {
         let a = BroadcastEndpoint::register(origin);
         let b = BroadcastEndpoint::register(origin);
         let other = BroadcastEndpoint::register("https://bc-test-other.example");
-        publish(origin, "room", "{\"t\":\"string\",\"v\":\"hi\"}".into(), a.id, 7, 0);
+        publish(
+            origin,
+            "room",
+            "{\"t\":\"string\",\"v\":\"hi\"}".into(),
+            a.id,
+            7,
+            0,
+        );
         let a_msgs = a.drain();
-        assert_eq!(a_msgs.len(), 1, "sender endpoint hears it (JS skips the object)");
+        assert_eq!(
+            a_msgs.len(),
+            1,
+            "sender endpoint hears it (JS skips the object)"
+        );
         assert_eq!(a_msgs[0].source_object, 7);
         assert_eq!(b.drain().len(), 1, "same-origin peer hears it");
         assert!(other.drain().is_empty(), "cross-origin never hears it");

@@ -134,7 +134,10 @@ fn webgl_context_identity_attributes_and_mode_exclusivity() {
         "WEBGL_lose_context",
         "WEBGL_debug_renderer_info",
     ] {
-        assert!(extensions.contains(expected), "missing {expected}: {extensions}");
+        assert!(
+            extensions.contains(expected),
+            "missing {expected}: {extensions}"
+        );
     }
     assert!(read_bool(&mut tab, "__float_ext_null"));
     assert!(read_bool(&mut tab, "__instanced_null"));
@@ -428,7 +431,10 @@ fn webgl_framebuffer_renderbuffer_and_readback() {
     if !require_context(&mut tab) {
         return;
     }
-    assert_eq!(read_num(&mut tab, "__status"), read_num(&mut tab, "__complete"));
+    assert_eq!(
+        read_num(&mut tab, "__status"),
+        read_num(&mut tab, "__complete")
+    );
     assert_eq!(read_str(&mut tab, "__fbo_pixel"), "0,255,0,255");
     assert_eq!(read_str(&mut tab, "__sampled"), "0,255,0,255");
     assert_eq!(read_num(&mut tab, "__error"), 0.0);

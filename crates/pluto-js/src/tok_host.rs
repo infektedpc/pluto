@@ -2649,6 +2649,137 @@ fn idb_op(kind: &str, request_json: &str) -> String {
     answer.to_string()
 }
 
+// --- OPFS (op 1104, round R16) ---
+
+/// Op 1104: the OPFS host object kinds, mirroring op 1084
+/// (IndexedDB) over the separate OPFS store
+/// (`bindings::opfs::global_backend` — memory until the
+/// engine attaches the `<profile>/opfs/` backend). Origin
+/// is the fetch backend's tracked document origin, opaque
+/// filtered, never from JS.
+static OPFS_BACKEND: Mutex<Option<Arc<dyn crate::bindings::indexed_db::IdbBackend>>> =
+    Mutex::new(None);
+
+/// Install the OPFS backend override (tok worker child
+/// proxy to the parent's store, like `set_idb_backend`).
+pub fn set_opfs_backend(
+    backend: Arc<dyn crate::bindings::indexed_db::IdbBackend>,
+) -> Option<Arc<dyn crate::bindings::indexed_db::IdbBackend>> {
+    OPFS_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(backend)
+}
+
+/// Remove the OPFS backend override (test isolation).
+pub fn clear_opfs_backend() -> Option<Arc<dyn crate::bindings::indexed_db::IdbBackend>> {
+    OPFS_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+fn opfs_op(kind: &str, request_json: &str) -> String {
+    let value: serde_json::Value =
+        serde_json::from_str(request_json).unwrap_or(serde_json::Value::Null);
+    let backend = OPFS_BACKEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(crate::bindings::opfs::global_backend);
+    let origin = fetch_document_origin()
+        .filter(|origin| !origin.is_opaque())
+        .map(|origin| origin.serialize());
+    let answer = match kind {
+        "origin" => serde_json::json!({ "value": origin }),
+        "load" => {
+            let state = origin.and_then(|origin| backend.load(&origin));
+            serde_json::json!({ "value": state })
+        }
+        "begin" => {
+            let begun = origin.and_then(|origin| backend.begin(&origin));
+            match begun {
+                Some((token, state)) => serde_json::json!({
+                    "value": { "token": token.to_string(), "state": state }
+                }),
+                None => serde_json::json!({ "value": null }),
+            }
+        }
+        "commit" => {
+            let token = json_text(&value, "token").parse::<u64>().unwrap_or(0);
+            let state = value
+                .get("state")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let result = match origin {
+                Some(origin) => match backend.commit(token, &origin, state) {
+                    Ok(()) => String::new(),
+                    Err(error) => error.name().to_string(),
+                },
+                None => crate::bindings::indexed_db::IdbError::Unknown
+                    .name()
+                    .to_string(),
+            };
+            serde_json::json!({ "value": result })
+        }
+        "abort" => {
+            let token = json_text(&value, "token").parse::<u64>().unwrap_or(0);
+            if let Some(origin) = origin {
+                backend.abort(token, &origin);
+            }
+            serde_json::json!({ "value": null })
+        }
+        _ => serde_json::json!({ "value": null }),
+    };
+    answer.to_string()
+}
+
+// --- WebCodecs (op 1105, round R19) ---
+
+thread_local! {
+    static WEBCODECS_STATE: std::cell::RefCell<
+        crate::bindings::webcodecs::CodecState,
+    > = std::cell::RefCell::new(
+        crate::bindings::webcodecs::CodecState::default(),
+    );
+}
+
+/// Op 1105: one WebCodecs host call (`b` = kind, `c` =
+/// request JSON) through `bindings::webcodecs::dispatch`
+/// — the identical openh264 avc1 codec state QuickJS
+/// realms install as `registry.webCodecsHost`. Worker
+/// children run this same host in their own process, so
+/// codecs work in workers with per-process state.
+fn webcodecs_op(kind: &str, request_json: &str) -> String {
+    // Answer cache for the host ABI buffer-retry: an
+    // answer over the engine's 8192-byte copy-out
+    // buffer re-invokes this op with the identical
+    // (kind, request) — including the family's
+    // per-call `_seq` nonce — and a stateful codec
+    // operation must not run twice (a duplicated
+    // decode corrupts the stream). Identical repeat
+    // = retry; a new logical call carries a new seq.
+    thread_local! {
+        static LAST: std::cell::RefCell<
+            Option<(String, String, String)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(answer) = LAST.with(|last| {
+        last.borrow()
+            .as_ref()
+            .and_then(|(k, r, a)| (k == kind && r == request_json).then(|| a.clone()))
+    }) {
+        return answer;
+    }
+    let answer = WEBCODECS_STATE.with(|state| {
+        crate::bindings::webcodecs::dispatch(&mut state.borrow_mut(), kind, request_json)
+    });
+    LAST.with(|last| {
+        *last.borrow_mut() = Some((kind.to_string(), request_json.to_string(), answer.clone()));
+    });
+    answer
+}
+
 // --- crypto.subtle (op 1085) ---
 
 thread_local! {
@@ -2807,7 +2938,7 @@ pub fn register_media_elements() {
     })
     .unwrap_or_default();
     for key in keys {
-        media_start_load(encode_key(Some(key)), key);
+        media_start_load(encode_key(Some(key)), key, false);
     }
 }
 
@@ -2871,6 +3002,8 @@ fn media_event_names(state: &mut crate::bindings::media::MediaState) -> Vec<Stri
         .iter()
         .map(|event| {
             match event {
+                MediaEvent::LoadStart => "loadstart",
+                MediaEvent::Emptied => "emptied",
                 MediaEvent::LoadedMetadata => "loadedmetadata",
                 MediaEvent::LoadedData => "loadeddata",
                 MediaEvent::CanPlay => "canplay",
@@ -2899,12 +3032,16 @@ fn media_event_names(state: &mut crate::bindings::media::MediaState) -> Vec<Stri
 fn media_start_load(
     handle: i64,
     key: crate::host::DomKey,
+    explicit: bool,
 ) -> (Vec<String>, Vec<(i64, String)>) {
     // MSE attach paths first (bindings/media.rs
     // start_media_load shape): srcObject, then a MediaSource
     // blob URL in src; otherwise detach and select normally.
     let src_object_id = with_media_states(|states| {
-        states.get(&handle).and_then(|s| s.src_object_id).map(|i| i as i64)
+        states
+            .get(&handle)
+            .and_then(|s| s.src_object_id)
+            .map(|i| i as i64)
     });
     if let Some(id) = src_object_id {
         let (notes, events) = mse_attach(handle, id);
@@ -2915,7 +3052,9 @@ fn media_start_load(
         let resolved = resolve_url(src);
         let mse_id = MSE_BLOB_URLS.with(|urls| {
             let urls = urls.borrow();
-            urls.get(&resolved).copied().or_else(|| urls.get(src).copied())
+            urls.get(&resolved)
+                .copied()
+                .or_else(|| urls.get(src).copied())
         });
         if let Some(id) = mse_id {
             with_media_states(|states| {
@@ -2985,20 +3124,31 @@ fn media_start_load(
         if muted_attr {
             state.session.set_muted(true);
         }
+        // Round R11: parser registration of a src-less
+        // element stays NETWORK_EMPTY, no error.
+        if !explicit && state.candidates.is_empty() {
+            return None;
+        }
+        state.session.begin_selection();
         // try_next_candidate: first candidate or no-source.
+        // An explicit load() overrides preload="none".
+        let fetch = preload != "none" || state.load_forced;
         match state.candidates.first().cloned() {
             Some(candidate) => {
                 state.candidate_idx = Some(0);
                 state.current_src = candidate.url.clone();
-                state.loading = preload != "none";
-                if preload == "none" {
-                    None
-                } else {
+                state.loading = fetch;
+                if fetch {
+                    state.load_forced = false;
                     Some(candidate)
+                } else {
+                    state.session.set_network_idle();
+                    None
                 }
             }
             None => {
                 state.session.no_source();
+                state.load_forced = false;
                 None
             }
         }
@@ -3049,13 +3199,16 @@ fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
                     with_dom_host(|host| host.set_attribute(key, "src", &src)).unwrap_or(false);
                 extra["written"] = serde_json::json!(written);
                 if written {
-                    (events, mse_notes) = media_start_load(handle, key);
+                    (events, mse_notes) = media_start_load(handle, key, true);
                 }
             }
         }
         "load" => {
             if let Some(key) = key {
-                (events, mse_notes) = media_start_load(handle, key);
+                with_media_states(|states| {
+                    states.entry(handle).or_default().load_forced = true;
+                });
+                (events, mse_notes) = media_start_load(handle, key, true);
             }
         }
         "play" => {
@@ -3104,25 +3257,19 @@ fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
         }
         "pause" => {
             with_media_states(|states| {
-                if let Some(state) = states.get_mut(&handle) {
-                    state.session.pause();
-                }
+                states.entry(handle).or_default().session.pause();
             });
         }
         "seek" => {
             let time = value.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0);
             with_media_states(|states| {
-                if let Some(state) = states.get_mut(&handle) {
-                    state.session.seek(time);
-                }
+                states.entry(handle).or_default().session.seek(time);
             });
         }
         "volume" => {
             let volume = value.get("value").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
             with_media_states(|states| {
-                if let Some(state) = states.get_mut(&handle) {
-                    state.session.set_volume(volume);
-                }
+                states.entry(handle).or_default().session.set_volume(volume);
             });
         }
         "muted" => {
@@ -3131,9 +3278,7 @@ fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             with_media_states(|states| {
-                if let Some(state) = states.get_mut(&handle) {
-                    state.session.set_muted(muted);
-                }
+                states.entry(handle).or_default().session.set_muted(muted);
             });
         }
         "bool" => {
@@ -3157,12 +3302,9 @@ fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
                 });
             }
             with_media_states(|states| {
-                // No state creation: QuickJS setters write the
-                // attribute and touch the state only when the
-                // element was registered (media.rs).
-                let Some(state) = states.get_mut(&handle) else {
-                    return;
-                };
+                // Round R11: detached elements own state too
+                // (media.rs twin).
+                let state = states.entry(handle).or_default();
                 match prop.as_str() {
                     "loop" => state.session.set_loop(flag),
                     "autoplay" => state.autoplay = flag,
@@ -3184,9 +3326,7 @@ fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
                 });
             }
             with_media_states(|states| {
-                if let Some(state) = states.get_mut(&handle) {
-                    state.preload = preload;
-                }
+                states.entry(handle).or_default().preload = preload;
             });
         }
         _ => {}
@@ -3216,7 +3356,6 @@ fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
     extra["mseEvents"] = mse_notes_json(&mse_notes);
     extra.to_string()
 }
-
 
 // --- MediaSource Extensions (op 1099; MSE record) ---
 //
@@ -3278,9 +3417,8 @@ fn mse_sync_element(id: i64) -> (i64, Vec<String>) {
 /// notifications [(id, "sourceopen"|"sourceclose")] plus
 /// element events.
 fn mse_attach(handle: i64, id: i64) -> (Vec<(i64, String)>, Vec<String>) {
-    let current = with_media_states(|states| {
-        states.get(&handle).and_then(|s| s.mse_id).map(|i| i as i64)
-    });
+    let current =
+        with_media_states(|states| states.get(&handle).and_then(|s| s.mse_id).map(|i| i as i64));
     if current == Some(id) {
         let (_, events) = mse_sync_element(id);
         return (Vec::new(), events);
@@ -3316,9 +3454,8 @@ fn mse_attach(handle: i64, id: i64) -> (Vec<(i64, String)>, Vec<String>) {
 
 /// Detach the MediaSource on element `handle`, if any.
 fn mse_detach(handle: i64) -> (Vec<(i64, String)>, Vec<String>) {
-    let current = with_media_states(|states| {
-        states.get(&handle).and_then(|s| s.mse_id).map(|i| i as i64)
-    });
+    let current =
+        with_media_states(|states| states.get(&handle).and_then(|s| s.mse_id).map(|i| i as i64));
     let Some(id) = current else {
         return (Vec::new(), Vec::new());
     };
@@ -3428,9 +3565,10 @@ fn mse_op(kind: &str, request_json: &str) -> String {
                         let (next_mse, next_sb) = MSE_COUNTERS.with(|c| c.get());
                         MSE_COUNTERS.with(|c| c.set((next_mse, next_sb + 1)));
                         SB_OWNER.with(|o| o.borrow_mut().insert(next_sb, id));
-                        mse.borrow_mut()
-                            .buffers
-                            .push((next_sb as u64, std::rc::Rc::new(std::cell::RefCell::new(buffer))));
+                        mse.borrow_mut().buffers.push((
+                            next_sb as u64,
+                            std::rc::Rc::new(std::cell::RefCell::new(buffer)),
+                        ));
                         serde_json::json!({ "sbId": next_sb })
                     }
                     _ => mse_error_json("InvalidStateError", "MediaSource readyState is closed"),
@@ -3453,7 +3591,10 @@ fn mse_op(kind: &str, request_json: &str) -> String {
                 None => f64::NAN,
             };
             if duration.is_nan() || duration < 0.0 {
-                mse_error_json("TypeError", "duration must be a non-negative number or Infinity")
+                mse_error_json(
+                    "TypeError",
+                    "duration must be a non-negative number or Infinity",
+                )
             } else if let Some(mse) = mse_state_of(id) {
                 let mut mse = mse.borrow_mut();
                 if mse.ready_state == MseReadyState::Closed {
@@ -3506,9 +3647,7 @@ fn mse_op(kind: &str, request_json: &str) -> String {
             serde_json::json!({})
         }
         "registerBlobUrl" => {
-            MSE_BLOB_URLS.with(|urls| {
-                urls.borrow_mut().insert(json_text(&value, "url"), id)
-            });
+            MSE_BLOB_URLS.with(|urls| urls.borrow_mut().insert(json_text(&value, "url"), id));
             serde_json::json!({})
         }
         "revokeBlobUrl" => {
@@ -4192,6 +4331,43 @@ pub(crate) fn clone_value_from_json(
     }
 }
 
+/// Header pairs from a cache-op JSON field (`[[k, v], …]`,
+/// the CACHE_SHIM `headersJson` shape parsed).
+fn cache_header_pairs(value: &serde_json::Value, name: &str) -> Vec<(String, String)> {
+    value
+        .get(name)
+        .and_then(|v| v.as_array())
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|pair| {
+                    Some((
+                        pair.get(0)?.as_str()?.to_string(),
+                        pair.get(1)?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The `CacheQuery` a cache-op JSON request carries
+/// (round R10: ignoreSearch/ignoreVary + the query
+/// request's headers for Vary matching in Rust).
+fn cache_query_of(value: &serde_json::Value) -> crate::bindings::service_worker::CacheQuery {
+    crate::bindings::service_worker::CacheQuery {
+        ignore_search: value
+            .get("ignoreSearch")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        ignore_vary: value
+            .get("ignoreVary")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        request_headers: cache_header_pairs(value, "requestHeaders"),
+    }
+}
+
 /// Op 1088. SW kinds mirror the PAGE_SHIM host object
 /// (register/update/unregister async via the event queue,
 /// getRegistration/getRegistrations/registrationInfo/
@@ -4486,26 +4662,12 @@ fn sw_op(kind: &str, request_json: &str) -> String {
         })
         .to_string(),
         "cachePut" => {
-            let headers: Vec<(String, String)> = value
-                .get("headers")
-                .and_then(|v| v.as_array())
-                .map(|pairs| {
-                    pairs
-                        .iter()
-                        .filter_map(|pair| {
-                            Some((
-                                pair.get(0)?.as_str()?.to_string(),
-                                pair.get(1)?.as_str()?.to_string(),
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
             let entry = CachedResponseData {
                 url: json_text(&value, "url"),
                 status: value.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
                 status_text: json_text(&value, "statusText"),
-                headers,
+                headers: cache_header_pairs(&value, "headers"),
+                request_headers: cache_header_pairs(&value, "requestHeaders"),
                 body: b64_decode(&json_text(&value, "bodyB64")),
             };
             let ok = manager
@@ -4520,10 +4682,7 @@ fn sw_op(kind: &str, request_json: &str) -> String {
                 &origin,
                 name,
                 &json_text(&value, "url"),
-                value
-                    .get("ignoreSearch")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                &cache_query_of(&value),
             );
             serde_json::json!({
                 "value": found.map(|entry| serde_json::json!({
@@ -4541,10 +4700,7 @@ fn sw_op(kind: &str, request_json: &str) -> String {
                 &origin,
                 &json_text(&value, "name"),
                 url,
-                value
-                    .get("ignoreSearch")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                &cache_query_of(&value),
             );
             serde_json::json!({
                 "value": entries.iter().map(|entry| serde_json::json!({
@@ -4561,14 +4717,30 @@ fn sw_op(kind: &str, request_json: &str) -> String {
                 &origin,
                 &json_text(&value, "name"),
                 &json_text(&value, "url"),
-                value.get("ignoreSearch").and_then(|v| v.as_bool()).unwrap_or(false),
+                &cache_query_of(&value),
             )
         })
         .to_string(),
-        "cacheKeys" => serde_json::json!({
-            "value": manager.backend().cache_keys(&origin, &json_text(&value, "name"))
-        })
-        .to_string(),
+        "cacheKeys" => {
+            let backend = manager.backend();
+            let name = json_text(&value, "name");
+            let entries = backend.cache_match_all(
+                &origin,
+                &name,
+                value.get("url").and_then(|v| v.as_str()),
+                &cache_query_of(&value),
+            );
+            let keys: Vec<serde_json::Value> = entries
+                .into_iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "url": entry.url,
+                        "headers": entry.request_headers,
+                    })
+                })
+                .collect();
+            serde_json::json!({ "value": keys }).to_string()
+        }
         "cacheBypassFetch" => {
             let Some(backend) = sw_bypass_backend() else {
                 return reject("TypeError", "cache add: no fetch backend attached");
@@ -5743,13 +5915,8 @@ fn shadow_op(host: &mut (dyn DomHost + Send), key: DomKey, kind: &str, arg: &str
                 Ok(()) => json!({ "ok": true }),
                 Err(e) => {
                     let (name, message) = match e {
-                        DomHostError::NotFound => {
-                            ("NotFoundError", "the node was not found")
-                        }
-                        _ => (
-                            "NotSupportedError",
-                            "the operation is not supported",
-                        ),
+                        DomHostError::NotFound => ("NotFoundError", "the node was not found"),
+                        _ => ("NotSupportedError", "the operation is not supported"),
                     };
                     json!({ "error": name, "message": message })
                 }
@@ -5975,6 +6142,108 @@ fn dispatch(host: &mut (dyn DomHost + Send), op: i64, a: i64, b: &str, c: &str) 
         // 1097/1098 insert_nodes/replace_all_children, 1099
         // MSE, 1100 BroadcastChannel, 1101 svg_geometry)
         1102 => HostOut::Num(encode_key(host.create_element_ns(b, c))),
+        // 1103 WAAPI (round R8): b = kind, c = JSON.
+        // "animate" {steps:[[offset,[[prop,value],...]],...],
+        // duration, delay, easing, iterations (null =
+        // infinite), direction, fill} -> host anim id or
+        // -1; "control" [id, op, arg] / "cssControl"
+        // [name, op, arg] with op pause/play/cancel/
+        // finish/seek -> 1; "list" -> JSON
+        // [[id|null, name|null, finished], ...]. The same
+        // DomHost animation engine the QuickJS bindings
+        // forward to (bindings/dom.rs).
+        1103 => {
+            use crate::host::{AnimateSpec, WaapiOp};
+            let key = need_key!();
+            let parse_op = |op: &str, arg: &serde_json::Value| match op {
+                "pause" => Some(WaapiOp::Pause),
+                "play" => Some(WaapiOp::Play),
+                "cancel" => Some(WaapiOp::Cancel),
+                "finish" => Some(WaapiOp::Finish),
+                "seek" => arg.as_f64().map(|ms| WaapiOp::Seek(ms as f32)),
+                _ => None,
+            };
+            match b {
+                "animate" => {
+                    let Ok(spec) = serde_json::from_str::<serde_json::Value>(c) else {
+                        return HostOut::Num(-1);
+                    };
+                    let steps = spec["steps"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|step| {
+                                    let offset = step[0].as_f64()? as f32;
+                                    let decls = step[1]
+                                        .as_array()
+                                        .map(|pairs| {
+                                            pairs
+                                                .iter()
+                                                .filter_map(|pair| {
+                                                    Some((
+                                                        pair[0].as_str()?.to_string(),
+                                                        pair[1].as_str()?.to_string(),
+                                                    ))
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    Some((offset, decls))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let animate_spec = AnimateSpec {
+                        steps,
+                        duration_ms: spec["duration"].as_f64().unwrap_or(0.0) as f32,
+                        delay_ms: spec["delay"].as_f64().unwrap_or(0.0) as f32,
+                        easing: spec["easing"].as_str().unwrap_or("linear").to_string(),
+                        iterations: spec["iterations"].as_f64().map(|n| n as f32),
+                        direction: spec["direction"].as_str().unwrap_or("normal").to_string(),
+                        fill: spec["fill"].as_str().unwrap_or("none").to_string(),
+                    };
+                    match host.request_animate(key, animate_spec) {
+                        Some(id) => HostOut::Num(id as i64),
+                        None => HostOut::Num(-1),
+                    }
+                }
+                "control" => {
+                    let Ok(payload) = serde_json::from_str::<serde_json::Value>(c) else {
+                        return HostOut::Num(0);
+                    };
+                    if let (Some(id), Some(op)) = (
+                        payload[0].as_u64(),
+                        payload[1].as_str().and_then(|op| parse_op(op, &payload[2])),
+                    ) {
+                        host.waapi_control(key, id, op);
+                    }
+                    HostOut::Num(1)
+                }
+                "cssControl" => {
+                    let Ok(payload) = serde_json::from_str::<serde_json::Value>(c) else {
+                        return HostOut::Num(0);
+                    };
+                    if let (Some(name), Some(op)) = (
+                        payload[0].as_str(),
+                        payload[1].as_str().and_then(|op| parse_op(op, &payload[2])),
+                    ) {
+                        host.css_animation_control(key, name, op);
+                    }
+                    HostOut::Num(1)
+                }
+                "list" => {
+                    let infos: Vec<serde_json::Value> = host
+                        .get_animations(key)
+                        .into_iter()
+                        .map(|info| serde_json::json!([info.id, info.name, info.finished]))
+                        .collect();
+                    HostOut::Str(Some(
+                        serde_json::to_string(&infos).unwrap_or_else(|_| "[]".to_string()),
+                    ))
+                }
+                _ => HostOut::Num(0),
+            }
+        }
         // 1097 insert_nodes(a=parent,b=before handle|"",c=handles)
         // status; 1098 replace_all_children(a=parent,c=handles)
         // status (observer record: coalesced ParentNode ops).
@@ -6220,6 +6489,10 @@ pub extern "C" fn pluto_host_call(
         1099 => Some(HostOut::Str(Some(mse_op(&b, &c)))),
         // Record 182: BroadcastChannel bus bridge.
         1100 => Some(HostOut::Str(Some(broadcast_op(&b, &c)))),
+        // Round R16: OPFS host (registry.opfsHost).
+        1104 => Some(HostOut::Str(Some(opfs_op(&b, &c)))),
+        // Round R19: WebCodecs host (registry.webCodecsHost).
+        1105 => Some(HostOut::Str(Some(webcodecs_op(&b, &c)))),
         _ => None,
     };
     if let Some(out_value) = realm_out {
@@ -6354,16 +6627,20 @@ fn media_try_next_candidate(handle: i64, key: DomKey) -> Vec<String> {
             Some(candidate) => {
                 state.candidate_idx = Some(next);
                 state.current_src = candidate.url.clone();
-                state.loading = state.preload != "none";
-                if state.preload == "none" {
-                    None
-                } else {
+                let fetch = state.preload != "none" || state.load_forced;
+                state.loading = fetch;
+                if fetch {
+                    state.load_forced = false;
                     Some(candidate)
+                } else {
+                    state.session.set_network_idle();
+                    None
                 }
             }
             None => {
                 state.loading = false;
                 state.session.no_source();
+                state.load_forced = false;
                 None
             }
         }

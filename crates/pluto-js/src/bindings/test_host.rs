@@ -25,8 +25,7 @@ use pluto_html::{Dom, NodeId, NodeKind, SeedKey, parse, parse_fragment};
 use crate::host::{
     AnimateSpec, AnimationInfo, BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
     CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry, QueryCache,
-    ShadowInit,
-    WaapiOp, WebGlArg, WebGlRet, WindowOpenRequest,
+    ShadowInit, WaapiOp, WebGlArg, WebGlRet, WindowOpenRequest,
 };
 
 /// `ShadowInit` (host seam) -> `pluto_html` options.
@@ -179,8 +178,7 @@ pub struct TestHost {
     /// (`(width, height, rgba, origin_clean)` — set via
     /// `SetImagePixels`, as the production host is fed by the
     /// tab thread when an image loads).
-    pub canvas_image_pixels:
-        std::collections::HashMap<DomKey, (u32, u32, Vec<u8>, bool)>,
+    pub canvas_image_pixels: std::collections::HashMap<DomKey, (u32, u32, Vec<u8>, bool)>,
     /// Scroll offsets recorded by `set_scroll_offset` (record 102):
     /// the binding's read-your-writes — a getter after a setter in
     /// the same script reads the new value back.
@@ -426,23 +424,23 @@ impl TestHost {
     /// Deep-clone a node from a fragment `Dom` into this `Dom`,
     /// returning the new key. `<script>` elements are cloned like any
     /// other element — they are inert (never executed).
-    fn clone_from(&mut self, frag: &Dom, id: NodeId) -> Option<DomKey> {        let node = frag.get(id)?;
+    fn clone_from(&mut self, frag: &Dom, id: NodeId) -> Option<DomKey> {
+        let node = frag.get(id)?;
         let new_key = match &node.kind {
             // Stage 15 (M7 Phase 1, Rec 1): a clone keeps its
             // namespace — a cloned `<svg><path>` stays SVG.
-            NodeKind::Element { tag } => self.dom.create_element_with_attrs_ns(
-                tag,
-                node.attrs.clone(),
-                &node.ns,
-            ),
+            NodeKind::Element { tag } => {
+                self.dom
+                    .create_element_with_attrs_ns(tag, node.attrs.clone(), &node.ns)
+            }
             NodeKind::Text(data) => self.dom.create_text(data),
             NodeKind::Comment(data) => self.dom.create_comment(data),
-            NodeKind::Doctype { name, public_id, system_id } => {
-                self.dom.create_doctype(name, public_id, system_id)
-            }
-            NodeKind::ProcessingInstruction { target, data } => {
-                self.dom.create_pi(target, data)
-            }
+            NodeKind::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => self.dom.create_doctype(name, public_id, system_id),
+            NodeKind::ProcessingInstruction { target, data } => self.dom.create_pi(target, data),
             NodeKind::Document => self.dom.create_document(),
             // WHATWG fix round 3: a template's `content` fragment
             // clones as a fragment, not a document.
@@ -489,17 +487,15 @@ impl TestHost {
         let new_key = match &kind {
             // Stage 15 (M7 Phase 1, Rec 1): a clone keeps its
             // namespace — a cloned `<svg><path>` stays SVG.
-            NodeKind::Element { tag } => {
-                self.dom.create_element_with_attrs_ns(tag, attrs, &ns)
-            }
+            NodeKind::Element { tag } => self.dom.create_element_with_attrs_ns(tag, attrs, &ns),
             NodeKind::Text(data) => self.dom.create_text(data),
             NodeKind::Comment(data) => self.dom.create_comment(data),
-            NodeKind::Doctype { name, public_id, system_id } => {
-                self.dom.create_doctype(name, public_id, system_id)
-            }
-            NodeKind::ProcessingInstruction { target, data } => {
-                self.dom.create_pi(target, data)
-            }
+            NodeKind::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => self.dom.create_doctype(name, public_id, system_id),
+            NodeKind::ProcessingInstruction { target, data } => self.dom.create_pi(target, data),
             NodeKind::Document => self.dom.create_document(),
             NodeKind::DocumentFragment => self.dom.create_document_fragment(),
         };
@@ -514,7 +510,11 @@ impl TestHost {
         // WHATWG fix round 3: a cloned template always gets a
         // content fragment — the cloned contents on a deep clone,
         // an empty fragment on a shallow one.
-        if self.dom.tag(new_key).is_some_and(|t| t.eq_ignore_ascii_case("template")) {
+        if self
+            .dom
+            .tag(new_key)
+            .is_some_and(|t| t.eq_ignore_ascii_case("template"))
+        {
             let contents = if deep {
                 self.dom
                     .template_content(id)
@@ -623,7 +623,9 @@ impl TestHost {
 }
 
 fn escape_text(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn escape_attr(s: &str) -> String {
@@ -633,8 +635,19 @@ fn escape_attr(s: &str) -> String {
 fn is_void(tag: &str) -> bool {
     matches!(
         tag,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
-            | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
@@ -646,14 +659,7 @@ fn is_void(tag: &str) -> bool {
 fn is_raw_text(tag: &str) -> bool {
     matches!(
         tag,
-        "script"
-            | "style"
-            | "xmp"
-            | "iframe"
-            | "noembed"
-            | "noframes"
-            | "noscript"
-            | "plaintext"
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext"
     )
 }
 
@@ -663,20 +669,11 @@ impl TestHost {
     /// pre-Round-2 algorithm (parse + full walk + match), for
     /// before/after numbers in the same binary.
     #[cfg(test)]
-    pub(crate) fn query_selector_all_unseeded(
-        &self,
-        scope: DomKey,
-        selector: &str,
-    ) -> Vec<DomKey> {
+    pub(crate) fn query_selector_all_unseeded(&self, scope: DomKey, selector: &str) -> Vec<DomKey> {
         self.query_selector_all_impl(scope, selector, false)
     }
 
-    fn query_selector_all_impl(
-        &self,
-        scope: DomKey,
-        selector: &str,
-        seed: bool,
-    ) -> Vec<DomKey> {
+    fn query_selector_all_impl(&self, scope: DomKey, selector: &str, seed: bool) -> Vec<DomKey> {
         if self.dom.get(scope).is_none() {
             return Vec::new();
         }
@@ -696,8 +693,7 @@ impl TestHost {
         // tag) and the union stays under the cap; otherwise walk
         // the scope subtree as before. Seeding only narrows the
         // candidate set — the matcher below still decides.
-        let keys: Option<Vec<SeedKey>> =
-            selectors.iter().map(test_seed_key).collect();
+        let keys: Option<Vec<SeedKey>> = selectors.iter().map(test_seed_key).collect();
         let seeded = if seed {
             keys.as_ref()
                 .and_then(|keys| self.dom.seed_candidates(scope, keys))
@@ -767,16 +763,12 @@ impl TestHost {
         self.canvases.get_mut(&key).expect("just ensured")
     }
 
-
     /// Resolve pixels for a WebGL texture source or a canvas
     /// `drawImage` source: a WebGL canvas, a 2D canvas, decoded
     /// `<img>` pixels, or a blank canvas that has no context yet.
     /// Returns `(width, height, rgba, origin_clean)`. Video and
     /// other unsupported sources return `None`.
-    fn webgl_source_pixels(
-        &mut self,
-        src: DomKey,
-    ) -> Option<(u32, u32, Vec<u8>, bool)> {
+    fn webgl_source_pixels(&mut self, src: DomKey) -> Option<(u32, u32, Vec<u8>, bool)> {
         if let Some(gl) = self.webgl.get_mut(&src) {
             let img = gl.bitmap();
             return Some((img.width, img.height, img.rgba, gl.origin_clean()));
@@ -790,9 +782,7 @@ impl TestHost {
         }
         if self.dom.tag(src) == Some("canvas") {
             let (mut w, mut h) = self.canvas_attr_size(src);
-            if (w as usize).saturating_mul(h as usize)
-                > pluto_paint::svg::MAX_RASTER_PIXELS
-            {
+            if (w as usize).saturating_mul(h as usize) > pluto_paint::svg::MAX_RASTER_PIXELS {
                 (w, h) = (300, 150);
             }
             let len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
@@ -841,10 +831,29 @@ impl TestHost {
         use pluto_paint::webgl::{GlArg, GlContextAttrs, WebGlContext};
 
         if op == "createContext" {
+            // Arg 8 is the requested version (1 or 2).
+            // Returns Bool(true) created/already this mode,
+            // Str("mode") when another context mode owns
+            // the canvas (getContext returns null silently),
+            // Bool(false) on creation failure (null +
+            // webglcontextcreationerror). There is no
+            // WebGL2 host, so version 2 always fails
+            // creation on a fresh canvas (round R15).
+            let version = match args.get(8) {
+                Some(WebGlArg::Num(v)) => *v as u32,
+                _ => 1,
+            };
             if self.webgl.contains_key(&key) {
-                return WebGlRet::Bool(true);
+                return if version == 1 {
+                    WebGlRet::Bool(true)
+                } else {
+                    WebGlRet::Str("mode".to_string())
+                };
             }
             if self.canvases.contains_key(&key) {
+                return WebGlRet::Str("mode".to_string());
+            }
+            if version != 1 {
                 return WebGlRet::Bool(false);
             }
             let bool_arg = |index: usize, default: bool| match args.get(index) {
@@ -866,9 +875,7 @@ impl TestHost {
                 fail_if_major_performance_caveat: bool_arg(7, false),
             };
             let (mut w, mut h) = self.canvas_attr_size(key);
-            if (w as usize).saturating_mul(h as usize)
-                > pluto_paint::svg::MAX_RASTER_PIXELS
-            {
+            if (w as usize).saturating_mul(h as usize) > pluto_paint::svg::MAX_RASTER_PIXELS {
                 (w, h) = (300, 150);
             }
             return match WebGlContext::new(w, h, attrs) {
@@ -892,8 +899,7 @@ impl TestHost {
                 return WebGlRet::Null;
             }
             let src = NodeId::from(slotmap::KeyData::from_ffi(*source_value as u64));
-            let Some((w, h, rgba, origin_clean)) = self.webgl_source_pixels(src)
-            else {
+            let Some((w, h, rgba, origin_clean)) = self.webgl_source_pixels(src) else {
                 return WebGlRet::Null;
             };
             let Some(context) = self.webgl.get_mut(&key) else {
@@ -902,10 +908,8 @@ impl TestHost {
             if !origin_clean {
                 context.taint();
             }
-            let converted: Vec<GlArg> = args[..args.len() - 1]
-                .iter()
-                .map(Self::webgl_arg)
-                .collect();
+            let converted: Vec<GlArg> =
+                args[..args.len() - 1].iter().map(Self::webgl_arg).collect();
             let (paint_op, paint_args) = if op == "texImage2DSource" {
                 if converted.len() != 5 {
                     return WebGlRet::Null;
@@ -973,10 +977,7 @@ impl TestHost {
 
     /// A paint as a [`CanvasPaintSpec`] (a gradient resolves back
     /// to its host id by value).
-    fn paint_to_spec(
-        &self,
-        paint: &pluto_paint::canvas::CanvasPaint,
-    ) -> CanvasPaintSpec {
+    fn paint_to_spec(&self, paint: &pluto_paint::canvas::CanvasPaint) -> CanvasPaintSpec {
         use pluto_paint::canvas::CanvasPaint;
         match paint {
             CanvasPaint::Solid(c) => CanvasPaintSpec::Color(*c),
@@ -1144,8 +1145,7 @@ impl DomHost for TestHost {
         let key = self.dom.delegated_focus_target(key).unwrap_or(key);
         let focusable = self.dom.is_form_control(key)
             || matches!(self.dom.tag(key), Some("button"))
-            || (self.dom.tag(key) == Some("a")
-                && self.dom.attr(key, "href").is_some())
+            || (self.dom.tag(key) == Some("a") && self.dom.attr(key, "href").is_some())
             || self.dom.attr(key, "tabindex").is_some();
         if !focusable {
             return false;
@@ -1201,11 +1201,7 @@ impl DomHost for TestHost {
         self.dom.template_content(key)
     }
 
-    fn attach_shadow(
-        &mut self,
-        key: DomKey,
-        init: &ShadowInit,
-    ) -> Result<DomKey, DomHostError> {
+    fn attach_shadow(&mut self, key: DomKey, init: &ShadowInit) -> Result<DomKey, DomHostError> {
         self.dom
             .attach_shadow_with_options(key, shadow_options_of(init))
             .map_err(|_| DomHostError::NotSupported)
@@ -1213,11 +1209,7 @@ impl DomHost for TestHost {
     fn shadow_options(&self, key: DomKey) -> Option<ShadowInit> {
         self.dom.shadow_options(key).map(shadow_init_of)
     }
-    fn assign_slot(
-        &mut self,
-        key: DomKey,
-        nodes: &[DomKey],
-    ) -> Result<(), DomHostError> {
+    fn assign_slot(&mut self, key: DomKey, nodes: &[DomKey]) -> Result<(), DomHostError> {
         self.dom.assign_slot(key, nodes).map_err(|e| match e {
             pluto_html::AssignSlotError::NotSupported => DomHostError::NotSupported,
             pluto_html::AssignSlotError::NotFound => DomHostError::NotFound,
@@ -1727,10 +1719,7 @@ impl DomHost for TestHost {
     fn content_size(&mut self, key: DomKey) -> Option<(f64, f64)> {
         self.dom.get(key)?;
         let growth = self.geometry_growth.get();
-        Some((
-            100.0 + growth * (self.flushes as f64 - 1.0).max(0.0),
-            50.0,
-        ))
+        Some((100.0 + growth * (self.flushes as f64 - 1.0).max(0.0), 50.0))
     }
 
     fn depth(&self, key: DomKey) -> Option<usize> {
@@ -1824,11 +1813,7 @@ impl DomHost for TestHost {
     }
 
     fn request_history_traversal(&mut self, delta: i32) {
-        self.log
-            .lock()
-            .unwrap()
-            .history_traversals
-            .push(delta);
+        self.log.lock().unwrap().history_traversals.push(delta);
     }
 
     // --- Record 107: `window.open` / `window.close` / `window.name`
@@ -1843,13 +1828,17 @@ impl DomHost for TestHost {
     ) -> u64 {
         let open_id = self.next_open_id;
         self.next_open_id += 1;
-        self.log.lock().unwrap().window_opens.push(WindowOpenRequest {
-            open_id,
-            url: url.to_string(),
-            target: target.to_string(),
-            noopener,
-            noreferrer,
-        });
+        self.log
+            .lock()
+            .unwrap()
+            .window_opens
+            .push(WindowOpenRequest {
+                open_id,
+                url: url.to_string(),
+                target: target.to_string(),
+                noopener,
+                noreferrer,
+            });
         open_id
     }
 
@@ -1863,11 +1852,7 @@ impl DomHost for TestHost {
         // shell answered: a queued close, then queued messages,
         // in call order.
         if self.open_close_pending.remove(&open_id) {
-            self.log
-                .lock()
-                .unwrap()
-                .window_closes
-                .push(Some(tab_id));
+            self.log.lock().unwrap().window_closes.push(Some(tab_id));
         }
         let mut kept = Vec::new();
         for (oid, data_json, target_origin, source_origin) in
@@ -1925,22 +1910,14 @@ impl DomHost for TestHost {
                 ));
             }
             None => {
-                self.open_message_pending.push((
-                    open_id,
-                    data_json,
-                    target_origin,
-                    source_origin,
-                ));
+                self.open_message_pending
+                    .push((open_id, data_json, target_origin, source_origin));
             }
         }
     }
 
     fn request_window_close(&mut self, target_tab_id: Option<u64>) {
-        self.log
-            .lock()
-            .unwrap()
-            .window_closes
-            .push(target_tab_id);
+        self.log.lock().unwrap().window_closes.push(target_tab_id);
     }
 
     fn take_pending_window_closes(&mut self) -> Vec<Option<u64>> {
@@ -1954,11 +1931,7 @@ impl DomHost for TestHost {
     fn set_window_name(&mut self, name: &str) {
         self.window_name = name.to_string();
         self.pending_window_name = Some(name.to_string());
-        self.log
-            .lock()
-            .unwrap()
-            .window_names
-            .push(name.to_string());
+        self.log.lock().unwrap().window_names.push(name.to_string());
     }
 
     fn take_pending_window_name(&mut self) -> Option<String> {
@@ -2105,9 +2078,10 @@ impl DomHost for TestHost {
             .css_controls
             .push((key, name.to_string(), op));
         if op == WaapiOp::Cancel
-            && let Some(names) = self.css_animations.get_mut(&key) {
-                names.retain(|n| n != name);
-            }
+            && let Some(names) = self.css_animations.get_mut(&key)
+        {
+            names.retain(|n| n != name);
+        }
     }
 
     fn request_image(&mut self, url: &str, base_url: &str) {
@@ -2121,10 +2095,10 @@ impl DomHost for TestHost {
     // --- Stage 15 (M7 Phase 3, Rec 8/9): 2D canvas ---
 
     fn canvas_call(&mut self, key: DomKey, call: CanvasCall) -> CanvasOutcome {
+        use pluto_paint::DecodedImage;
         use pluto_paint::canvas::{
             Canvas2d, CanvasGradient, CanvasGradientKind, CanvasPaint, parse_canvas_color,
         };
-        use pluto_paint::DecodedImage;
         match call {
             CanvasCall::Ensure => {
                 // A size query only: it must not establish 2D
@@ -2144,9 +2118,7 @@ impl DomHost for TestHost {
                     return CanvasOutcome::Size(c.width(), c.height());
                 }
                 let (w, h) = self.canvas_attr_size(key);
-                if (w as usize).saturating_mul(h as usize)
-                    > pluto_paint::svg::MAX_RASTER_PIXELS
-                {
+                if (w as usize).saturating_mul(h as usize) > pluto_paint::svg::MAX_RASTER_PIXELS {
                     CanvasOutcome::Size(300, 150)
                 } else {
                     CanvasOutcome::Size(w, h)
@@ -2307,12 +2279,8 @@ impl DomHost for TestHost {
                 CanvasOutcome::None
             }
             CanvasCall::QuadraticCurveTo(cpx, cpy, x, y) => {
-                self.canvas_ensure(key).quadratic_curve_to(
-                    cpx as f32,
-                    cpy as f32,
-                    x as f32,
-                    y as f32,
-                );
+                self.canvas_ensure(key)
+                    .quadratic_curve_to(cpx as f32, cpy as f32, x as f32, y as f32);
                 CanvasOutcome::None
             }
             CanvasCall::BezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) => {
@@ -2376,24 +2344,17 @@ impl DomHost for TestHost {
             CanvasCall::GetTransform => {
                 let m = self.canvas_ensure(key).transform();
                 CanvasOutcome::Transform([
-                    m.a as f64,
-                    m.b as f64,
-                    m.c as f64,
-                    m.d as f64,
-                    m.e as f64,
-                    m.f as f64,
+                    m.a as f64, m.b as f64, m.c as f64, m.d as f64, m.e as f64, m.f as f64,
                 ])
             }
             CanvasCall::CreateGradient(spec) => {
                 let kind = match spec.kind {
-                    CanvasGradientKindSpec::Linear(x1, y1, x2, y2) => {
-                        CanvasGradientKind::Linear {
-                            x1: x1 as f32,
-                            y1: y1 as f32,
-                            x2: x2 as f32,
-                            y2: y2 as f32,
-                        }
-                    }
+                    CanvasGradientKindSpec::Linear(x1, y1, x2, y2) => CanvasGradientKind::Linear {
+                        x1: x1 as f32,
+                        y1: y1 as f32,
+                        x2: x2 as f32,
+                        y2: y2 as f32,
+                    },
                     CanvasGradientKindSpec::Radial(x1, y1, r1, x2, y2, r2) => {
                         CanvasGradientKind::Radial {
                             x1: x1 as f32,
@@ -2452,8 +2413,7 @@ impl DomHost for TestHost {
                 if self.webgl.contains_key(&key) {
                     return CanvasOutcome::Bool(false);
                 }
-                let Some((src_w, src_h, src_rgba, src_clean)) =
-                    self.webgl_source_pixels(src)
+                let Some((src_w, src_h, src_rgba, src_clean)) = self.webgl_source_pixels(src)
                 else {
                     return CanvasOutcome::Bool(false);
                 };
@@ -2487,8 +2447,7 @@ impl DomHost for TestHost {
                 if self.webgl.contains_key(&key) {
                     return CanvasOutcome::Bool(false);
                 }
-                let Some((w, h, rgba, origin_clean)) =
-                    self.canvas_image_pixels.get(&src).cloned()
+                let Some((w, h, rgba, origin_clean)) = self.canvas_image_pixels.get(&src).cloned()
                 else {
                     return CanvasOutcome::Bool(false);
                 };
@@ -2556,9 +2515,7 @@ impl DomHost for TestHost {
                 if self.canvases.contains_key(&key) {
                     return match self.canvas_ensure(key).to_data_url() {
                         Ok(url) => CanvasOutcome::Text(url),
-                        Err(pluto_paint::canvas::CanvasError::Tainted) => {
-                            CanvasOutcome::Tainted
-                        }
+                        Err(pluto_paint::canvas::CanvasError::Tainted) => CanvasOutcome::Tainted,
                         Err(_) => CanvasOutcome::Text("data:,".to_string()),
                     };
                 }
@@ -2613,9 +2570,7 @@ impl DomHost for TestHost {
         self.dom
             .all_node_ids()
             .into_iter()
-            .filter(|id| {
-                self.canvases.contains_key(id) || self.webgl.contains_key(id)
-            })
+            .filter(|id| self.canvases.contains_key(id) || self.webgl.contains_key(id))
             .collect()
     }
 
@@ -2902,11 +2857,7 @@ fn parse_compound(chars: &[char], i: &mut usize) -> Option<Compound> {
             _ => break,
         }
     }
-    if any {
-        Some(compound)
-    } else {
-        None
-    }
+    if any { Some(compound) } else { None }
 }
 
 fn parse_attr_value(chars: &[char], i: &mut usize) -> Option<String> {
@@ -2997,13 +2948,15 @@ impl TestHost {
 
     fn match_compound(&self, compound: &Compound, node: DomKey) -> bool {
         if let Some(tag) = &compound.tag
-            && self.dom.tag(node) != Some(tag.as_str()) {
-                return false;
-            }
+            && self.dom.tag(node) != Some(tag.as_str())
+        {
+            return false;
+        }
         if let Some(id) = &compound.id
-            && self.dom.attr(node, "id") != Some(id.as_str()) {
-                return false;
-            }
+            && self.dom.attr(node, "id") != Some(id.as_str())
+        {
+            return false;
+        }
         let classes = self
             .dom
             .attr(node, "class")
@@ -3098,7 +3051,10 @@ impl TestHost {
 
     fn element_index(&self, node: DomKey) -> usize {
         let sibs = self.element_siblings(node);
-        sibs.iter().position(|&s| s == node).map(|i| i + 1).unwrap_or(0)
+        sibs.iter()
+            .position(|&s| s == node)
+            .map(|i| i + 1)
+            .unwrap_or(0)
     }
 }
 

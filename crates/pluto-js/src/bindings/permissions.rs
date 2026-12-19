@@ -31,13 +31,17 @@
 //! # Deferred device access
 //!
 //! Geolocation (no location provider), camera/mic (no capture
-//! pipeline until M8), notifications (no backend), MIDI, and
-//! clipboard-read: `query()` returns `prompt` for these and the
-//! feature call fails with `NotAllowedError` (`getUserMedia`,
+//! pipeline), notifications (no backend), MIDI, and
+//! clipboard-read: the feature call fails with
+//! `NotAllowedError` (`getUserMedia`,
 //! `clipboard.readText`/`writeText` reject; `geolocation`
 //! invokes the error callback). No device access is implemented
 //! here — the stubs exist only so a page gets the honest failure
-//! instead of a silent nothing.
+//! instead of a silent nothing. Round R12
+//! (permissions_devices_family.js) presents `query()` for
+//! these as `denied`, matching the failing feature call,
+//! instead of this backend's raw `prompt` record; only
+//! `persistent-storage` surfaces the recorded state.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -396,13 +400,17 @@ fn make_permission_status<'js>(
     let obj = Object::new(ctx.clone())?;
     let backend = Arc::clone(&bindings.borrow().permissions_backend);
     let origin_for_state = origin.clone();
-    let get_state = move |_ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<String> {
-        Ok(backend
-            .query(&origin_for_state, name, sysex)
-            .as_str()
-            .to_string())
-    };
-    obj.prop("state", Accessor::from(get_state).enumerable().configurable())?;
+    let get_state =
+        move |_ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<String> {
+            Ok(backend
+                .query(&origin_for_state, name, sysex)
+                .as_str()
+                .to_string())
+        };
+    obj.prop(
+        "state",
+        Accessor::from(get_state).enumerable().configurable(),
+    )?;
     obj.prop("onchange", Property::from(rquickjs::Null).writable())?;
     let id = {
         let mut b = bindings.borrow_mut();
@@ -470,7 +478,9 @@ pub fn install_permissions<'js>(
                     .and_then(|h| h.borrow().document_url())
                     .unwrap_or_default();
                 Ok(pluto_net::user_agent_for_url(&url).to_string())
-            }).enumerable().configurable(),
+            })
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("navigator.userAgent: {e}"))?;
     navigator
@@ -517,17 +527,44 @@ fn install_user_activation_object<'js>(
     let get_active = move |_ctx: Ctx<'js>| -> rquickjs::Result<bool> {
         Ok(b.borrow().user_activation.borrow().is_active())
     };
-    ua.prop("isActive", Accessor::from(get_active).enumerable().configurable())
-        .map_err(|e| format!("userActivation.isActive: {e}"))?;
+    ua.prop(
+        "isActive",
+        Accessor::from(get_active).enumerable().configurable(),
+    )
+    .map_err(|e| format!("userActivation.isActive: {e}"))?;
     let b = Rc::clone(bindings);
     let get_been = move |_ctx: Ctx<'js>| -> rquickjs::Result<bool> {
         Ok(b.borrow().user_activation.borrow().has_been_active())
     };
-    ua.prop("hasBeenActive", Accessor::from(get_been).enumerable().configurable())
-        .map_err(|e| format!("userActivation.hasBeenActive: {e}"))?;
+    ua.prop(
+        "hasBeenActive",
+        Accessor::from(get_been).enumerable().configurable(),
+    )
+    .map_err(|e| format!("userActivation.hasBeenActive: {e}"))?;
     navigator
         .set("userActivation", ua)
         .map_err(|e| format!("install userActivation: {e}"))?;
+    Ok(())
+}
+
+/// Install `navigator.permissions` + `navigator.storage`
+/// onto an existing navigator object (dedicated-worker
+/// and service-worker realms, round R12): the same
+/// backend objects the page gets, so the shared
+/// permissions/devices family can adopt them there.
+/// The origin comes from the realm's fetch backend
+/// (creator/scope origin); the permission store is
+/// this realm's `BindingState` backend.
+pub fn install_navigator_permissions_storage<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+) -> Result<(), String> {
+    let globals = ctx.globals();
+    let navigator: Object = globals
+        .get("navigator")
+        .map_err(|e| format!("navigator: {e}"))?;
+    install_permissions_object(ctx, bindings, &navigator)?;
+    install_storage_object(ctx, bindings, &navigator)?;
     Ok(())
 }
 
@@ -663,9 +700,8 @@ fn install_storage_object<'js>(
             let (promise, resolve, _reject) = ctx.promise()?;
             let backend = Arc::clone(&b.borrow().storage_backend);
             let (usage, quota) = backend.usage_bytes();
-            let estimate = Object::new(ctx.clone()).map_err(|_| {
-                rquickjs::Error::new_from_js("TypeError", "storage.estimate")
-            })?;
+            let estimate = Object::new(ctx.clone())
+                .map_err(|_| rquickjs::Error::new_from_js("TypeError", "storage.estimate"))?;
             estimate.set("usage", usage as f64)?;
             estimate.set("quota", quota as f64)?;
             let _: Value = resolve.call((estimate,))?;
@@ -697,20 +733,24 @@ fn install_geolocation_stub<'js>(
     let b = Rc::clone(bindings);
     let get_current = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, _success: Opt<Value<'js>>, error: Opt<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              _success: Opt<Value<'js>>,
+              error: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
             let _ = &b;
             if let Some(cb) = error.0
-                && cb.is_function() {
-                    let func = Function::from_js(&ctx, cb)?;
-                    let err = Object::new(ctx.clone())?;
-                    err.set("code", 1)?;
-                    err.set("name", "NotAllowedError")?;
-                    err.set(
-                        "message",
-                        "geolocation is not available in this build (no location provider)",
-                    )?;
-                    let _: Value = func.call((Value::from(err),))?;
-                }
+                && cb.is_function()
+            {
+                let func = Function::from_js(&ctx, cb)?;
+                let err = Object::new(ctx.clone())?;
+                err.set("code", 1)?;
+                err.set("name", "NotAllowedError")?;
+                err.set(
+                    "message",
+                    "geolocation is not available in this build (no location provider)",
+                )?;
+                let _: Value = func.call((Value::from(err),))?;
+            }
             Ok(())
         },
     )
@@ -720,19 +760,23 @@ fn install_geolocation_stub<'js>(
         .map_err(|e| format!("geolocation.getCurrentPosition: {e}"))?;
     let watch = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, _success: Opt<Value<'js>>, error: Opt<Value<'js>>| -> rquickjs::Result<f64> {
+        move |ctx: Ctx<'js>,
+              _success: Opt<Value<'js>>,
+              error: Opt<Value<'js>>|
+              -> rquickjs::Result<f64> {
             if let Some(cb) = error.0
-                && cb.is_function() {
-                    let func = Function::from_js(&ctx, cb)?;
-                    let err = Object::new(ctx.clone())?;
-                    err.set("code", 1)?;
-                    err.set("name", "NotAllowedError")?;
-                    err.set(
-                        "message",
-                        "geolocation is not available in this build (no location provider)",
-                    )?;
-                    let _: Value = func.call((Value::from(err),))?;
-                }
+                && cb.is_function()
+            {
+                let func = Function::from_js(&ctx, cb)?;
+                let err = Object::new(ctx.clone())?;
+                err.set("code", 1)?;
+                err.set("name", "NotAllowedError")?;
+                err.set(
+                    "message",
+                    "geolocation is not available in this build (no location provider)",
+                )?;
+                let _: Value = func.call((Value::from(err),))?;
+            }
             // No watch is ever registered: 0 is the (unused) id.
             Ok(0.0)
         },
@@ -828,9 +872,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    use crate::bindings::fetch::{
-        FetchBackend, FetchCompletion, FetchError, FetchRequest,
-    };
+    use crate::bindings::fetch::{FetchBackend, FetchCompletion, FetchError, FetchRequest};
     use crate::bindings::test_host::TestHost;
     use crate::engine::JsValue;
     use crate::realm::RealmConfig;
@@ -850,7 +892,9 @@ mod tests {
         fn start_fetch(&self, request: FetchRequest, done: mpsc::Sender<FetchCompletion>) {
             let _ = done.send(FetchCompletion {
                 id: request.id,
-                result: Err(FetchError::Network("no network in permission tests".to_string())),
+                result: Err(FetchError::Network(
+                    "no network in permission tests".to_string(),
+                )),
             });
         }
     }
@@ -1032,16 +1076,19 @@ mod tests {
     #[test]
     fn query_never_asked_returns_prompt() {
         let mut tab = tab_with_origin(Some(example_origin()));
+        // Round R12: ungrantable features report
+        // "denied" at the JS surface, matching the
+        // failing feature call (no prompt UI exists).
         run(
             &mut tab,
             "navigator.permissions.query({name: 'geolocation'}).then(s => { globalThis.__r = s.state; });",
         );
-        assert_eq!(read_str(&mut tab, "__r"), "prompt");
+        assert_eq!(read_str(&mut tab, "__r"), "denied");
         run(
             &mut tab,
             "navigator.permissions.query({name: 'midi', sysex: true}).then(s => { globalThis.__r = s.state; });",
         );
-        assert_eq!(read_str(&mut tab, "__r"), "prompt");
+        assert_eq!(read_str(&mut tab, "__r"), "denied");
     }
 
     #[test]
@@ -1096,9 +1143,7 @@ mod tests {
 
     #[test]
     fn persisted_is_false_before_persist() {
-        let mut tab = tab_with_origin(Some(Origin::from_url(
-            "https://perm-fresh.example/page",
-        )));
+        let mut tab = tab_with_origin(Some(Origin::from_url("https://perm-fresh.example/page")));
         run(
             &mut tab,
             "navigator.storage.persisted().then(v => { globalThis.__r = String(v); });",
@@ -1116,12 +1161,12 @@ mod tests {
                (e) => { globalThis.__r = e.name + ':' + e.code; });",
         );
         assert_eq!(read_str(&mut tab, "__r"), "NotAllowedError:1");
-        // ...and query() still only reports prompt for it.
+        // ...and query() reports denied for it (R12).
         run(
             &mut tab,
             "navigator.permissions.query({name: 'geolocation'}).then(s => { globalThis.__r = s.state; });",
         );
-        assert_eq!(read_str(&mut tab, "__r"), "prompt");
+        assert_eq!(read_str(&mut tab, "__r"), "denied");
     }
 
     #[test]

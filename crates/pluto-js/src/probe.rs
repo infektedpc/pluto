@@ -64,7 +64,11 @@ pub fn probe_engine_with<E: JsEngine>(realm: &mut E) -> Vec<ProbeItem> {
     ) {
         Ok(_) => {
             let ok = realm
-                .eval(EvalKind::Classic, "globalThis.__probe_answer === 42", "probe.js")
+                .eval(
+                    EvalKind::Classic,
+                    "globalThis.__probe_answer === 42",
+                    "probe.js",
+                )
                 .map(|v| v == JsValue::Bool(true))
                 .unwrap_or(false);
             items.push(ProbeItem {
@@ -180,11 +184,7 @@ pub fn probe_engine_with<E: JsEngine>(realm: &mut E) -> Vec<ProbeItem> {
         "probe.js",
     );
     let _ = realm.drain_jobs();
-    match realm.eval(
-        EvalKind::Classic,
-        "__probe_order.join(',')",
-        "probe.js",
-    ) {
+    match realm.eval(EvalKind::Classic, "__probe_order.join(',')", "probe.js") {
         Ok(JsValue::String(s)) => items.push(ProbeItem {
             name: "test262: promise-ordering",
             passed: s == "sync,micro",
@@ -274,7 +274,12 @@ pub fn probe_engine_with<E: JsEngine>(realm: &mut E) -> Vec<ProbeItem> {
 }
 
 /// Evaluate a classic script that must produce `true`.
-fn check_bool<E: JsEngine>(realm: &mut E, items: &mut Vec<ProbeItem>, name: &'static str, source: &str) {
+fn check_bool<E: JsEngine>(
+    realm: &mut E,
+    items: &mut Vec<ProbeItem>,
+    name: &'static str,
+    source: &str,
+) {
     match realm.eval(EvalKind::Classic, source, "probe.js") {
         Ok(JsValue::Bool(true)) => items.push(ProbeItem {
             name,
@@ -424,8 +429,11 @@ mod tests {
     #[test]
     fn probe_survives_a_throwing_item() {
         let mut realm = TabRealm::new(&RealmConfig::default()).unwrap();
-        let err: Result<JsValue, JsError> =
-            realm.eval(EvalKind::Classic, "throw new Error('probe-boom')", "probe.js");
+        let err: Result<JsValue, JsError> = realm.eval(
+            EvalKind::Classic,
+            "throw new Error('probe-boom')",
+            "probe.js",
+        );
         assert!(matches!(err, Err(JsError::Exception(_))));
         assert_eq!(
             realm.eval(EvalKind::Classic, "6 * 7", "probe.js").unwrap(),

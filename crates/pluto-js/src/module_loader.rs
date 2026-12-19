@@ -195,7 +195,8 @@ impl ImportMap {
                 map.scopes
                     .push((scope_url, parse_specifier_map(entries, base_url)));
             }
-            map.scopes.sort_by_key(|(scope, _)| std::cmp::Reverse(scope.len()));
+            map.scopes
+                .sort_by_key(|(scope, _)| std::cmp::Reverse(scope.len()));
         }
         Ok(map)
     }
@@ -219,7 +220,8 @@ impl ImportMap {
                 None => self.scopes.push((scope, entries)),
             }
         }
-        self.scopes.sort_by_key(|(scope, _)| std::cmp::Reverse(scope.len()));
+        self.scopes
+            .sort_by_key(|(scope, _)| std::cmp::Reverse(scope.len()));
     }
 
     /// Resolve `spec` imported from `referrer`, or `None` when
@@ -265,10 +267,7 @@ fn resolve_address(base_url: &str, address: &str) -> Option<String> {
     Some(joined.to_string())
 }
 
-fn parse_specifier_map(
-    value: &serde_json::Value,
-    base_url: &str,
-) -> Vec<(String, String)> {
+fn parse_specifier_map(value: &serde_json::Value, base_url: &str) -> Vec<(String, String)> {
     let Some(object) = value.as_object() else {
         return Vec::new();
     };
@@ -307,10 +306,7 @@ pub fn is_bare_specifier(spec: &str) -> bool {
     if spec.is_empty() {
         return true;
     }
-    if spec.starts_with("./")
-        || spec.starts_with("../")
-        || spec.starts_with('/')
-    {
+    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
         return false;
     }
     if spec.contains("://") || spec.starts_with("//") {
@@ -353,12 +349,15 @@ pub fn resolve_module_specifier(base: &str, spec: &str) -> Result<String, String
         return Err("data: module specifiers are not supported in M4".to_string());
     }
     if let Ok(base_url) = url::Url::parse(base) {
-        return base_url.join(spec).map(|mut u| {
-            u.set_fragment(None);
-            u.to_string()
-        }).map_err(|e| {
-            format!("cannot resolve module specifier '{spec}' against '{base}': {e}")
-        });
+        return base_url
+            .join(spec)
+            .map(|mut u| {
+                u.set_fragment(None);
+                u.to_string()
+            })
+            .map_err(|e| {
+                format!("cannot resolve module specifier '{spec}' against '{base}': {e}")
+            });
     }
     // Unparseable base (e.g. `about:blank`): the same naive join
     // the preload scanner uses, then strip the fragment.
@@ -454,11 +453,7 @@ pub fn scan_module_imports(source: &str) -> Vec<String> {
     // (or a bare string literal right after `import`); returns the
     // specifier when found. `import.meta` and `export default …`
     // yield nothing.
-    fn scan_from_spec(
-        source: &str,
-        mut i: usize,
-        after_import: bool,
-    ) -> Option<(String, usize)> {
+    fn scan_from_spec(source: &str, mut i: usize, after_import: bool) -> Option<(String, usize)> {
         let bytes = source.as_bytes();
         i = skip_ws_comments(bytes, i);
         if after_import && i < bytes.len() && (bytes[i] == b'\'' || bytes[i] == b'"') {
@@ -587,12 +582,14 @@ pub fn scan_module_imports(source: &str) -> Vec<String> {
                         // Dynamic import(): only a string literal
                         // can be pre-fetched.
                         j = skip_ws_comments(bytes, j + 1);
-                        if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"')
-                            && let Some((spec, after)) = scan_string(source, j, bytes[j]) {
-                                push_spec(&mut out, spec);
-                                i = after;
-                                continue;
-                            }
+                        if j < bytes.len()
+                            && (bytes[j] == b'\'' || bytes[j] == b'"')
+                            && let Some((spec, after)) = scan_string(source, j, bytes[j])
+                        {
+                            push_spec(&mut out, spec);
+                            i = after;
+                            continue;
+                        }
                         i = next;
                         continue;
                     }
@@ -672,14 +669,15 @@ impl Loader for PlutoLoader {
     ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
         if let Some(attrs) = &attributes
             && let Ok(Some(t)) = attrs.get_type()
-                && t != "javascript" {
-                    return Err(Error::new_loading_message(
-                        name,
-                        format!(
-                            "import attribute type '{t}' is not supported in M4 (only JavaScript modules)"
-                        ),
-                    ));
-                }
+            && t != "javascript"
+        {
+            return Err(Error::new_loading_message(
+                name,
+                format!(
+                    "import attribute type '{t}' is not supported in M4 (only JavaScript modules)"
+                ),
+            ));
+        }
         let Some(source) = self.sources.get(name) else {
             return Err(Error::new_loading_message(
                 name,
@@ -751,10 +749,7 @@ mod tests {
     #[test]
     fn scan_dedups_and_keeps_order() {
         let src = "import './a.mjs'; import './b.mjs'; import './a.mjs';";
-        assert_eq!(
-            scan_module_imports(src),
-            vec!["./a.mjs", "./b.mjs"]
-        );
+        assert_eq!(scan_module_imports(src), vec!["./a.mjs", "./b.mjs"]);
     }
 
     #[test]
@@ -779,10 +774,7 @@ mod tests {
             Ok("https://cdn.example.com/lib.mjs".to_string())
         );
         assert_eq!(
-            resolve_module_specifier(
-                "https://example.com/app/main.mjs",
-                "./frag.mjs#section"
-            ),
+            resolve_module_specifier("https://example.com/app/main.mjs", "./frag.mjs#section"),
             Ok("https://example.com/app/frag.mjs".to_string())
         );
     }
@@ -795,9 +787,12 @@ mod tests {
                 .contains("import map")
         );
         assert!(
-            resolve_module_specifier("https://example.com/main.mjs", "data:text/javascript,export default 1")
-                .unwrap_err()
-                .contains("data:")
+            resolve_module_specifier(
+                "https://example.com/main.mjs",
+                "data:text/javascript,export default 1"
+            )
+            .unwrap_err()
+            .contains("data:")
         );
         assert!(is_bare_specifier("react"));
         assert!(is_bare_specifier("@scope/pkg"));
@@ -830,27 +825,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            map.resolve("react", "https://example.com/main.mjs").as_deref(),
+            map.resolve("react", "https://example.com/main.mjs")
+                .as_deref(),
             Some("https://cdn.example.com/react.js")
         );
         assert_eq!(
-            map.resolve("react", "https://example.com/app/main.mjs").as_deref(),
+            map.resolve("react", "https://example.com/app/main.mjs")
+                .as_deref(),
             Some("https://cdn.example.com/react-app.js"),
             "scope wins over top-level"
         );
         assert_eq!(
-            map.resolve("react-dom/client", "https://example.com/main.mjs").as_deref(),
+            map.resolve("react-dom/client", "https://example.com/main.mjs")
+                .as_deref(),
             Some("https://cdn.example.com/react-dom/client"),
             "trailing-slash prefix mapping"
         );
         assert_eq!(
-            map.resolve("local", "https://example.com/main.mjs").as_deref(),
+            map.resolve("local", "https://example.com/main.mjs")
+                .as_deref(),
             Some("https://example.com/vendor/local.js"),
             "relative address resolves against document base"
         );
         assert_eq!(map.resolve("bad/x", "https://example.com/main.mjs"), None);
         assert_eq!(map.resolve("num", "https://example.com/main.mjs"), None);
-        assert_eq!(map.resolve("unmapped", "https://example.com/main.mjs"), None);
+        assert_eq!(
+            map.resolve("unmapped", "https://example.com/main.mjs"),
+            None
+        );
         assert!(ImportMap::parse("not json", "https://example.com/").is_err());
     }
 

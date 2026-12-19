@@ -49,13 +49,11 @@ use crate::bindings::events::{
     dispatch_to_target, install_event_handler_property, mint_standalone_target,
 };
 use crate::bindings::fetch::{
-    BODY_BUFFER_CAP, FetchRequest, FetchStreamEvent, check_fetch_allowed,
-    report_resource_entry,
+    BODY_BUFFER_CAP, FetchRequest, FetchStreamEvent, check_fetch_allowed, report_resource_entry,
 };
 use crate::bindings::{
-    BindingState, js, js_null, map_delete, map_get, map_set, registry,
-    registry_map,
-    throw_dom, throw_type_error,
+    BindingState, js, js_null, map_delete, map_get, map_set, registry, registry_map, throw_dom,
+    throw_type_error,
 };
 use crate::event_loop::LoopState;
 use pluto_ipc::{CredentialsMode, RequestMode};
@@ -135,27 +133,22 @@ fn xhr_xml_document<'js>(
     id: u64,
 ) -> rquickjs::Result<Value<'js>> {
     let docs = registry_map(ctx, "xhrXmlDocs")?;
-    let (ready, response_type, body, mime, parsed) =
-        match bindings.borrow().xhr_states.get(&id) {
-            Some(st) => (
-                st.ready_state,
-                st.response_type.clone(),
-                st.response_body.clone(),
-                st.mime_override.clone().or_else(|| {
-                    st.response_headers
-                        .iter()
-                        .find(|(n, _)| {
-                            n.eq_ignore_ascii_case("content-type")
-                        })
-                        .map(|(_, v)| v.clone())
-                }),
-                st.xml_doc_parsed,
-            ),
-            None => return Ok(js_null(ctx)),
-        };
-    if ready != XHR_DONE
-        || !(response_type.is_empty() || response_type == "document")
-    {
+    let (ready, response_type, body, mime, parsed) = match bindings.borrow().xhr_states.get(&id) {
+        Some(st) => (
+            st.ready_state,
+            st.response_type.clone(),
+            st.response_body.clone(),
+            st.mime_override.clone().or_else(|| {
+                st.response_headers
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.clone())
+            }),
+            st.xml_doc_parsed,
+        ),
+        None => return Ok(js_null(ctx)),
+    };
+    if ready != XHR_DONE || !(response_type.is_empty() || response_type == "document") {
         return Ok(js_null(ctx));
     }
     if parsed {
@@ -178,10 +171,9 @@ fn xhr_xml_document<'js>(
     } else {
         let parse: Value = ctx.globals().get("__plutoXmlParseForXhr")?;
         match parse.as_function() {
-            Some(parse) => parse.call::<_, Value>((
-                String::from_utf8_lossy(&body).into_owned(),
-                mime,
-            ))?,
+            Some(parse) => {
+                parse.call::<_, Value>((String::from_utf8_lossy(&body).into_owned(), mime))?
+            }
             None => js_null(ctx),
         }
     };
@@ -217,11 +209,7 @@ fn fire_event<'js>(
 /// (wheel entry + registry callback). Best effort: a fired timer
 /// is already gone, and the timeout callback itself is a no-op
 /// once `send_flag` is clear.
-fn cancel_xhr_timer<'js>(
-    ctx: &Ctx<'js>,
-    bindings: &Rc<RefCell<BindingState>>,
-    xhr_id: u64,
-) {
+fn cancel_xhr_timer<'js>(ctx: &Ctx<'js>, bindings: &Rc<RefCell<BindingState>>, xhr_id: u64) {
     let timer_id = bindings
         .borrow_mut()
         .xhr_states
@@ -300,9 +288,12 @@ fn fire_xhr_timeout<'js>(
     bindings: &Rc<RefCell<BindingState>>,
     xhr_id: u64,
 ) -> rquickjs::Result<()> {
-    let Some((target_id, in_flight)) = bindings.borrow().xhr_states.get(&xhr_id).map(|st| {
-        (st.target_id, st.send_flag)
-    }) else {
+    let Some((target_id, in_flight)) = bindings
+        .borrow()
+        .xhr_states
+        .get(&xhr_id)
+        .map(|st| (st.target_id, st.send_flag))
+    else {
         return Ok(());
     };
     if !in_flight {
@@ -378,9 +369,7 @@ fn is_forbidden_header_name(name: &str) -> bool {
         "via",
     ];
     let lower = name.to_ascii_lowercase();
-    FORBIDDEN.contains(&lower.as_str())
-        || lower.starts_with("proxy-")
-        || lower.starts_with("sec-")
+    FORBIDDEN.contains(&lower.as_str()) || lower.starts_with("proxy-") || lower.starts_with("sec-")
 }
 
 /// Total response size for progress events: the `Content-Length`
@@ -441,9 +430,10 @@ pub fn install_xhr<'js>(
     install_xhr_prototype(ctx, bindings, stream_tx.clone(), Rc::clone(state))?;
     let globals = ctx.globals();
     let b = Rc::clone(bindings);
-    let factory = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
-        xhr_new(&ctx, &b)
-    })
+    let factory = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> { xhr_new(&ctx, &b) },
+    )
     .map_err(|e| format!("XMLHttpRequest factory: {e}"))?;
     let reg = registry(ctx).map_err(|e| format!("install XMLHttpRequest factory: {e}"))?;
     reg.set("xhrFactory", factory)
@@ -455,9 +445,7 @@ pub fn install_xhr<'js>(
          };",
     )
     .map_err(|e| format!("install XMLHttpRequest: {e}"))?;
-    let ctor: Object = globals
-        .get("XMLHttpRequest")
-        .map_err(|e| e.to_string())?;
+    let ctor: Object = globals.get("XMLHttpRequest").map_err(|e| e.to_string())?;
     ctor.set(
         "prototype",
         registry_map(ctx, "prototypes")
@@ -501,7 +489,15 @@ fn xhr_new<'js>(
     let upload_proto: Object = protos.get("xmlHttpRequestUpload")?;
     let upload_obj = Object::new_proto(ctx.clone(), Some(&upload_proto))?;
     let upload_target_id = mint_standalone_target(ctx, bindings, &upload_obj)?;
-    for name in ["loadstart", "progress", "abort", "error", "load", "loadend", "timeout"] {
+    for name in [
+        "loadstart",
+        "progress",
+        "abort",
+        "error",
+        "load",
+        "loadend",
+        "timeout",
+    ] {
         install_event_handler_property(ctx, bindings, &upload_obj, upload_target_id, name)
             .map_err(|e| throw_type_error(ctx, &e))?;
     }
@@ -580,7 +576,9 @@ fn install_xhr_prototype<'js>(
                         })
                         .unwrap_or(XHR_UNSENT as f64))
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.readyState: {e}"))?;
 
@@ -592,12 +590,12 @@ fn install_xhr_prototype<'js>(
             Accessor::from(
                 move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
                     Ok(xhr_id_of(&ctx, &this)
-                        .and_then(|id| {
-                            b.borrow().xhr_states.get(&id).map(|st| st.status as f64)
-                        })
+                        .and_then(|id| b.borrow().xhr_states.get(&id).map(|st| st.status as f64))
                         .unwrap_or(0.0))
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.status: {e}"))?;
 
@@ -617,7 +615,9 @@ fn install_xhr_prototype<'js>(
                         })
                         .unwrap_or_default())
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.statusText: {e}"))?;
 
@@ -637,7 +637,9 @@ fn install_xhr_prototype<'js>(
                         })
                         .unwrap_or_default())
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.responseURL: {e}"))?;
 
@@ -666,13 +668,17 @@ fn install_xhr_prototype<'js>(
                             "responseText is only available for text responses",
                         ));
                     }
-                    Ok(if st.ready_state == XHR_LOADING || st.ready_state == XHR_DONE {
-                        String::from_utf8_lossy(&st.response_body).into_owned()
-                    } else {
-                        String::new()
-                    })
+                    Ok(
+                        if st.ready_state == XHR_LOADING || st.ready_state == XHR_DONE {
+                            String::from_utf8_lossy(&st.response_body).into_owned()
+                        } else {
+                            String::new()
+                        },
+                    )
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.responseText: {e}"))?;
 
@@ -683,30 +689,31 @@ fn install_xhr_prototype<'js>(
         .prop(
             "response",
             Accessor::from(
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      This(this): This<Object<'js>>|
+                      -> rquickjs::Result<Value<'js>> {
                     let Some(id) = xhr_id_of(&ctx, &this) else {
                         return Ok(js_null(&ctx));
                     };
-                    let Some((response_type, body, mime, ready)) = b.borrow().xhr_states.get(&id).map(|st| {
-                        (
-                            st.response_type.clone(),
-                            st.response_body.clone(),
-                            st.mime_override.clone().or_else(|| {
-                                st.response_headers
-                                    .iter()
-                                    .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
-                                    .map(|(_, v)| v.clone())
-                            }),
-                            st.ready_state,
-                        )
-                    }) else {
+                    let Some((response_type, body, mime, ready)) =
+                        b.borrow().xhr_states.get(&id).map(|st| {
+                            (
+                                st.response_type.clone(),
+                                st.response_body.clone(),
+                                st.mime_override.clone().or_else(|| {
+                                    st.response_headers
+                                        .iter()
+                                        .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                                        .map(|(_, v)| v.clone())
+                                }),
+                                st.ready_state,
+                            )
+                        })
+                    else {
                         return Ok(js_null(&ctx));
                     };
                     match response_type.as_str() {
-                        "" | "text" => Ok(js(
-                            &ctx,
-                            String::from_utf8_lossy(&body).into_owned(),
-                        )),
+                        "" | "text" => Ok(js(&ctx, String::from_utf8_lossy(&body).into_owned())),
                         "json" => {
                             if body.is_empty() {
                                 return Ok(js_null(&ctx));
@@ -741,14 +748,15 @@ fn install_xhr_prototype<'js>(
                             if ready != XHR_DONE {
                                 return Ok(js_null(&ctx));
                             }
-                            let id = xhr_id_of(&ctx, &this)
-                                .unwrap_or(0);
+                            let id = xhr_id_of(&ctx, &this).unwrap_or(0);
                             xhr_xml_document(&ctx, &b, id)
                         }
                         _ => Ok(js_null(&ctx)),
                     }
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.response: {e}"))?;
 
@@ -764,16 +772,21 @@ fn install_xhr_prototype<'js>(
                 move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<String> {
                     Ok(xhr_id_of(&ctx, &this)
                         .and_then(|id| {
-                            b_get.borrow()
+                            b_get
+                                .borrow()
                                 .xhr_states
                                 .get(&id)
                                 .map(|st| st.response_type.clone())
                         })
                         .unwrap_or_default())
                 },
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Coerced<String>| -> rquickjs::Result<()> {
-                    let id = xhr_id_of(&ctx, &this)
-                        .ok_or_else(|| throw_type_error(&ctx, "called on a non-XMLHttpRequest object"))?;
+                move |ctx: Ctx<'js>,
+                      This(this): This<Object<'js>>,
+                      value: Coerced<String>|
+                      -> rquickjs::Result<()> {
+                    let id = xhr_id_of(&ctx, &this).ok_or_else(|| {
+                        throw_type_error(&ctx, "called on a non-XMLHttpRequest object")
+                    })?;
                     match value.0.as_str() {
                         "" | "text" | "json" | "arraybuffer" | "blob" | "document" => {}
                         other => {
@@ -797,7 +810,9 @@ fn install_xhr_prototype<'js>(
                     st.response_type = value.0;
                     Ok(())
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.responseType: {e}"))?;
 
@@ -813,16 +828,21 @@ fn install_xhr_prototype<'js>(
                 move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
                     Ok(xhr_id_of(&ctx, &this)
                         .and_then(|id| {
-                            b_get.borrow()
+                            b_get
+                                .borrow()
                                 .xhr_states
                                 .get(&id)
                                 .map(|st| st.timeout_ms as f64)
                         })
                         .unwrap_or(0.0))
                 },
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: f64| -> rquickjs::Result<()> {
-                    let id = xhr_id_of(&ctx, &this)
-                        .ok_or_else(|| throw_type_error(&ctx, "called on a non-XMLHttpRequest object"))?;
+                move |ctx: Ctx<'js>,
+                      This(this): This<Object<'js>>,
+                      value: f64|
+                      -> rquickjs::Result<()> {
+                    let id = xhr_id_of(&ctx, &this).ok_or_else(|| {
+                        throw_type_error(&ctx, "called on a non-XMLHttpRequest object")
+                    })?;
                     let mut s = b.borrow_mut();
                     let Some(st) = s.xhr_states.get_mut(&id) else {
                         return Err(throw_type_error(&ctx, "XMLHttpRequest object is gone"));
@@ -837,7 +857,9 @@ fn install_xhr_prototype<'js>(
                     st.timeout_ms = value as u32;
                     Ok(())
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.timeout: {e}"))?;
 
@@ -852,16 +874,21 @@ fn install_xhr_prototype<'js>(
                 move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<bool> {
                     Ok(xhr_id_of(&ctx, &this)
                         .and_then(|id| {
-                            b_get.borrow()
+                            b_get
+                                .borrow()
                                 .xhr_states
                                 .get(&id)
                                 .map(|st| st.with_credentials)
                         })
                         .unwrap_or(false))
                 },
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: bool| -> rquickjs::Result<()> {
-                    let id = xhr_id_of(&ctx, &this)
-                        .ok_or_else(|| throw_type_error(&ctx, "called on a non-XMLHttpRequest object"))?;
+                move |ctx: Ctx<'js>,
+                      This(this): This<Object<'js>>,
+                      value: bool|
+                      -> rquickjs::Result<()> {
+                    let id = xhr_id_of(&ctx, &this).ok_or_else(|| {
+                        throw_type_error(&ctx, "called on a non-XMLHttpRequest object")
+                    })?;
                     let mut s = b.borrow_mut();
                     let Some(st) = s.xhr_states.get_mut(&id) else {
                         return Err(throw_type_error(&ctx, "XMLHttpRequest object is gone"));
@@ -876,7 +903,9 @@ fn install_xhr_prototype<'js>(
                     st.with_credentials = value;
                     Ok(())
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.withCredentials: {e}"))?;
 
@@ -946,10 +975,8 @@ fn install_xhr_prototype<'js>(
                     let pass = password.0.map(|p| p.0).unwrap_or_default();
                     let creds = base64::engine::general_purpose::STANDARD
                         .encode(format!("{}:{pass}", user.0));
-                    st.request_headers.push((
-                        "Authorization".to_string(),
-                        format!("Basic {creds}"),
-                    ));
+                    st.request_headers
+                        .push(("Authorization".to_string(), format!("Basic {creds}")));
                 }
                 st.ready_state = XHR_OPENED;
                 st.target_id
@@ -1019,7 +1046,10 @@ fn install_xhr_prototype<'js>(
     let loop_state_send = Rc::clone(&loop_state);
     let send = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, body: Opt<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              body: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
             let id = xhr_id_of(&ctx, &this)
                 .ok_or_else(|| throw_type_error(&ctx, "called on a non-XMLHttpRequest object"))?;
             let (url, method, with_credentials) = {
@@ -1041,11 +1071,7 @@ fn install_xhr_prototype<'js>(
                         "send: request already sent",
                     ));
                 }
-                (
-                    st.url.clone(),
-                    st.method.clone(),
-                    st.with_credentials,
-                )
+                (st.url.clone(), st.method.clone(), st.with_credentials)
             };
             let (body_bytes, content_type) = if method == "GET" || method == "HEAD" {
                 (None, None)
@@ -1153,10 +1179,38 @@ fn install_xhr_prototype<'js>(
                 .map(|st| st.upload_target_id)
                 .unwrap_or(0);
             if upload_len > 0 {
-                fire_event(&ctx, &b, upload_target, "loadstart", Some(0), Some(upload_len))?;
-                fire_event(&ctx, &b, upload_target, "progress", Some(upload_len), Some(upload_len))?;
-                fire_event(&ctx, &b, upload_target, "load", Some(upload_len), Some(upload_len))?;
-                fire_event(&ctx, &b, upload_target, "loadend", Some(upload_len), Some(upload_len))?;
+                fire_event(
+                    &ctx,
+                    &b,
+                    upload_target,
+                    "loadstart",
+                    Some(0),
+                    Some(upload_len),
+                )?;
+                fire_event(
+                    &ctx,
+                    &b,
+                    upload_target,
+                    "progress",
+                    Some(upload_len),
+                    Some(upload_len),
+                )?;
+                fire_event(
+                    &ctx,
+                    &b,
+                    upload_target,
+                    "load",
+                    Some(upload_len),
+                    Some(upload_len),
+                )?;
+                fire_event(
+                    &ctx,
+                    &b,
+                    upload_target,
+                    "loadend",
+                    Some(upload_len),
+                    Some(upload_len),
+                )?;
             }
             Ok(())
         },
@@ -1175,9 +1229,12 @@ fn install_xhr_prototype<'js>(
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<()> {
             let id = xhr_id_of(&ctx, &this)
                 .ok_or_else(|| throw_type_error(&ctx, "called on a non-XMLHttpRequest object"))?;
-            let Some((in_flight, target_id)) = b.borrow().xhr_states.get(&id).map(|st| {
-                (st.send_flag, st.target_id)
-            }) else {
+            let Some((in_flight, target_id)) = b
+                .borrow()
+                .xhr_states
+                .get(&id)
+                .map(|st| (st.send_flag, st.target_id))
+            else {
                 return Err(throw_type_error(&ctx, "XMLHttpRequest object is gone"));
             };
             if !in_flight {
@@ -1205,7 +1262,10 @@ fn install_xhr_prototype<'js>(
     let b = Rc::clone(bindings);
     let get_header = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, name: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              name: Coerced<String>|
+              -> rquickjs::Result<Value<'js>> {
             let id = xhr_id_of(&ctx, &this)
                 .ok_or_else(|| throw_type_error(&ctx, "called on a non-XMLHttpRequest object"))?;
             let s = b.borrow();
@@ -1295,7 +1355,9 @@ fn install_xhr_prototype<'js>(
         .prop(
             "upload",
             Accessor::from(
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      This(this): This<Object<'js>>|
+                      -> rquickjs::Result<Value<'js>> {
                     let _ = &b;
                     let id = xhr_id_of(&ctx, &this).ok_or_else(|| {
                         throw_type_error(&ctx, "called on a non-XMLHttpRequest object")
@@ -1303,7 +1365,9 @@ fn install_xhr_prototype<'js>(
                     let uploads = registry_map(&ctx, "xhrUploads")?;
                     crate::bindings::map_get(&ctx, &uploads, id)
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.upload: {e}"))?;
     let b = Rc::clone(bindings);
@@ -1311,7 +1375,9 @@ fn install_xhr_prototype<'js>(
         .prop(
             "responseXML",
             Accessor::from(
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      This(this): This<Object<'js>>|
+                      -> rquickjs::Result<Value<'js>> {
                     let Some(id) = xhr_id_of(&ctx, &this) else {
                         return Err(throw_type_error(
                             &ctx,
@@ -1320,13 +1386,18 @@ fn install_xhr_prototype<'js>(
                     };
                     xhr_xml_document(&ctx, &b, id)
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("XMLHttpRequest.responseXML: {e}"))?;
     let b = Rc::clone(bindings);
     let override_mime = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, mime: Coerced<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              mime: Coerced<String>|
+              -> rquickjs::Result<()> {
             let id = xhr_id_of(&ctx, &this)
                 .ok_or_else(|| throw_type_error(&ctx, "called on a non-XMLHttpRequest object"))?;
             let mut s = b.borrow_mut();
@@ -1350,8 +1421,8 @@ fn install_xhr_prototype<'js>(
         .map_err(|e| format!("XMLHttpRequest.overrideMimeType: {e}"))?;
     let upload_proto = Object::new_proto(ctx.clone(), Some(&event_target_proto))
         .map_err(|e| format!("XMLHttpRequestUpload proto: {e}"))?;
-    let protos = registry_map(ctx, "prototypes")
-        .map_err(|e| format!("prototypes xmlHttpRequest: {e}"))?;
+    let protos =
+        registry_map(ctx, "prototypes").map_err(|e| format!("prototypes xmlHttpRequest: {e}"))?;
     protos
         .set("xmlHttpRequestUpload", upload_proto)
         .map_err(|e| format!("prototypes xmlHttpRequestUpload: {e}"))?;
@@ -1381,12 +1452,11 @@ pub fn resolve_xhr_stream_event<'js>(
             headers,
             ..
         } => {
-            let Some((target_id, in_flight)) =
-                bindings
-                    .borrow()
-                    .xhr_states
-                    .get(&xhr_id)
-                    .map(|st| (st.target_id, st.send_flag))
+            let Some((target_id, in_flight)) = bindings
+                .borrow()
+                .xhr_states
+                .get(&xhr_id)
+                .map(|st| (st.target_id, st.send_flag))
             else {
                 return Ok(true);
             };
@@ -1405,12 +1475,11 @@ pub fn resolve_xhr_stream_event<'js>(
             fire_event(ctx, bindings, target_id, "readystatechange", None, None)?;
         }
         FetchStreamEvent::Chunk { bytes, .. } => {
-            let Some((target_id, in_flight)) =
-                bindings
-                    .borrow()
-                    .xhr_states
-                    .get(&xhr_id)
-                    .map(|st| (st.target_id, st.send_flag))
+            let Some((target_id, in_flight)) = bindings
+                .borrow()
+                .xhr_states
+                .get(&xhr_id)
+                .map(|st| (st.target_id, st.send_flag))
             else {
                 return Ok(true);
             };
@@ -1467,12 +1536,11 @@ pub fn resolve_xhr_stream_event<'js>(
             )?;
         }
         FetchStreamEvent::Done { .. } => {
-            let Some((target_id, in_flight)) =
-                bindings
-                    .borrow()
-                    .xhr_states
-                    .get(&xhr_id)
-                    .map(|st| (st.target_id, st.send_flag))
+            let Some((target_id, in_flight)) = bindings
+                .borrow()
+                .xhr_states
+                .get(&xhr_id)
+                .map(|st| (st.target_id, st.send_flag))
             else {
                 bindings.borrow_mut().xhr_fetches.remove(&fetch_id);
                 return Ok(true);
@@ -1506,8 +1574,7 @@ pub fn resolve_xhr_stream_event<'js>(
                 let s = bindings.borrow();
                 let st = s.xhr_states.get(&xhr_id);
                 (
-                    st.map(|st| st.response_url.clone())
-                        .unwrap_or_default(),
+                    st.map(|st| st.response_url.clone()).unwrap_or_default(),
                     st.map(|st| st.status).unwrap_or(0),
                 )
             };
@@ -1522,15 +1589,21 @@ pub fn resolve_xhr_stream_event<'js>(
             );
             fire_event(ctx, bindings, target_id, "readystatechange", None, None)?;
             fire_event(ctx, bindings, target_id, "load", Some(loaded), Some(total))?;
-            fire_event(ctx, bindings, target_id, "loadend", Some(loaded), Some(total))?;
+            fire_event(
+                ctx,
+                bindings,
+                target_id,
+                "loadend",
+                Some(loaded),
+                Some(total),
+            )?;
         }
         FetchStreamEvent::Error { .. } => {
-            let Some((target_id, in_flight)) =
-                bindings
-                    .borrow()
-                    .xhr_states
-                    .get(&xhr_id)
-                    .map(|st| (st.target_id, st.send_flag))
+            let Some((target_id, in_flight)) = bindings
+                .borrow()
+                .xhr_states
+                .get(&xhr_id)
+                .map(|st| (st.target_id, st.send_flag))
             else {
                 bindings.borrow_mut().xhr_fetches.remove(&fetch_id);
                 return Ok(true);

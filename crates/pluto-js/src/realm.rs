@@ -57,13 +57,13 @@ use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use rquickjs::context::EvalOptions;
+use rquickjs::function::This;
 use rquickjs::qjs;
 use rquickjs::{
     AsyncContext, AsyncRuntime, CatchResultExt, Ctx, FromJs, Function, IntoJs, Module, Object,
     Promise, Type, Value, WriteOptions,
 };
-use rquickjs::context::EvalOptions;
-use rquickjs::function::This;
 
 use crate::engine::{EvalKind, JsEngine, JsValue};
 use crate::error::JsError;
@@ -285,8 +285,7 @@ impl TabRealm {
 
     /// Arm the wall-clock deadline for one evaluation, `budget` from now.
     pub(crate) fn arm_budget(&self, budget: Duration) {
-        let deadline = self.created.elapsed().as_millis() as u64
-            + budget.as_millis() as u64;
+        let deadline = self.created.elapsed().as_millis() as u64 + budget.as_millis() as u64;
         self.deadline_ms.store(deadline, Ordering::Relaxed);
     }
 
@@ -440,8 +439,7 @@ impl TabRealm {
             }
             let func = Function::from_js(&ctx, value)
                 .map_err(|e| format!("callback is not a function: {e}"))?;
-            let deadline = Object::new(ctx.clone())
-                .map_err(|e| format!("deadline object: {e}"))?;
+            let deadline = Object::new(ctx.clone()).map_err(|e| format!("deadline object: {e}"))?;
             deadline
                 .set("didTimeout", did_timeout)
                 .map_err(|e| format!("deadline didTimeout: {e}"))?;
@@ -453,8 +451,7 @@ impl TabRealm {
             deadline
                 .set("timeRemaining", time_remaining)
                 .map_err(|e| format!("deadline timeRemaining: {e}"))?;
-            let result: rquickjs::Result<Value> =
-                func.call((This(ctx.globals()), deadline));
+            let result: rquickjs::Result<Value> = func.call((This(ctx.globals()), deadline));
             match result.catch(&ctx) {
                 Ok(value) => Ok(value_to_js(&ctx, value)),
                 Err(caught) => Err(caught.to_string()),
@@ -478,8 +475,7 @@ impl TabRealm {
                 && let Ok(delete) = map.get::<_, Function>("delete")
             {
                 // Unbound Map method: pass the map as `this`.
-                let _: rquickjs::Result<Value> =
-                    delete.call((This(map.clone()), id as f64));
+                let _: rquickjs::Result<Value> = delete.call((This(map.clone()), id as f64));
             }
         });
     }
@@ -505,7 +501,8 @@ impl TabRealm {
         self.arm_budget(self.script_budget);
         let result = self.with_ctx(|ctx| {
             let promise = match declare_module_with_meta(ctx.clone(), url, source)
-                .and_then(|module| module.eval().map(|(_, promise)| promise)) {
+                .and_then(|module| module.eval().map(|(_, promise)| promise))
+            {
                 Ok(promise) => promise,
                 Err(e) => return Err(map_plain_error(&ctx, e)),
             };
@@ -586,9 +583,7 @@ impl TabRealm {
     /// handler, which fires while jobs run.
     fn await_promise<F>(&mut self, make: F) -> Result<JsValue, JsError>
     where
-        F: for<'js> FnOnce(
-            Ctx<'js>,
-        ) -> rquickjs::Result<rquickjs::Promise<'js>>,
+        F: for<'js> FnOnce(Ctx<'js>) -> rquickjs::Result<rquickjs::Promise<'js>>,
     {
         self.check_usable()?;
         self.arm_budget(self.script_budget);
@@ -681,8 +676,7 @@ impl TabRealm {
         let result = self.with_ctx(|ctx| {
             // The REPL is a classic-script console: sloppy, like
             // a browser's (see `sloppy_eval_options`).
-            let r: rquickjs::Result<Value> =
-                ctx.eval_with_options(source, sloppy_eval_options());
+            let r: rquickjs::Result<Value> = ctx.eval_with_options(source, sloppy_eval_options());
             match r.catch(&ctx) {
                 Ok(value) => Ok(crate::bindings::format_console_arg(&ctx, &value)),
                 Err(caught) => Err(caught.to_string()),
@@ -835,12 +829,7 @@ impl JsEngine for TabRealm {
             }
             let mut len: u64 = 0;
             let buf = unsafe {
-                qjs::JS_WriteObject(
-                    ctx_ptr,
-                    &mut len,
-                    func,
-                    qjs::JS_WRITE_OBJ_BYTECODE as i32,
-                )
+                qjs::JS_WriteObject(ctx_ptr, &mut len, func, qjs::JS_WRITE_OBJ_BYTECODE as i32)
             };
             unsafe { qjs::JS_FreeValue(ctx_ptr, func) };
             if buf.is_null() {
@@ -986,7 +975,6 @@ fn block_on_sync<F: Future>(mut fut: F) -> F::Output {
     }
 }
 
-
 /// Convert an engine `Value` to the engine-neutral [`JsValue`].
 /// Structured values cross as markers; primitives cross by value.
 /// Format the exception pending on `ctx` after a raw QuickJS call
@@ -1078,10 +1066,7 @@ fn make_rejection_tracker(
             // when the event dispatched unprevented. Realms
             // without the family (none in Pluto today) fall
             // back to the direct sink report.
-            if let Ok(hook) = ctx
-                .globals()
-                .get::<_, Function>("__plutoFireRejection")
-            {
+            if let Ok(hook) = ctx.globals().get::<_, Function>("__plutoFireRejection") {
                 let text = if handled {
                     String::new()
                 } else {
@@ -1098,8 +1083,7 @@ fn make_rejection_tracker(
                     }
                 });
                 if let Ok(report) = report {
-                    let _: rquickjs::Result<Value> =
-                        hook.call((reason, promise, handled, report));
+                    let _: rquickjs::Result<Value> = hook.call((reason, promise, handled, report));
                     return;
                 }
             }
@@ -1255,7 +1239,9 @@ mod tests {
             JsValue::Number(3.0)
         );
         assert_eq!(
-            realm.eval(EvalKind::Classic, "'a' + 'b'", "test.js").unwrap(),
+            realm
+                .eval(EvalKind::Classic, "'a' + 'b'", "test.js")
+                .unwrap(),
             JsValue::String("ab".to_string())
         );
         assert_eq!(
@@ -1263,7 +1249,9 @@ mod tests {
             JsValue::Bool(true)
         );
         assert_eq!(
-            realm.eval(EvalKind::Classic, "undefined", "test.js").unwrap(),
+            realm
+                .eval(EvalKind::Classic, "undefined", "test.js")
+                .unwrap(),
             JsValue::Undefined
         );
         assert_eq!(
@@ -1380,9 +1368,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            realm.eval(EvalKind::Classic, "globalThis.__got", "test.js").unwrap(),
+            realm
+                .eval(EvalKind::Classic, "globalThis.__got", "test.js")
+                .unwrap(),
             JsValue::Number(42.0)
         );
     }
 }
-

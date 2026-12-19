@@ -260,7 +260,12 @@ mod tests {
     }
 
     impl JsEngine for CountingEngine {
-        fn eval(&mut self, _kind: EvalKind, _source: &str, _filename: &str) -> Result<JsValue, JsError> {
+        fn eval(
+            &mut self,
+            _kind: EvalKind,
+            _source: &str,
+            _filename: &str,
+        ) -> Result<JsValue, JsError> {
             Ok(JsValue::Number(1.0))
         }
 
@@ -273,7 +278,11 @@ mod tests {
             Ok(format!("bytecode:{source}").into_bytes())
         }
 
-        fn eval_module_bytecode(&mut self, _url: &str, _bytecode: &[u8]) -> Result<JsValue, JsError> {
+        fn eval_module_bytecode(
+            &mut self,
+            _url: &str,
+            _bytecode: &[u8],
+        ) -> Result<JsValue, JsError> {
             self.bytecode_evals += 1;
             Ok(JsValue::Undefined)
         }
@@ -283,10 +292,16 @@ mod tests {
             Ok(format!("bytecode:{source}").into_bytes())
         }
 
-        fn eval_script_bytecode(&mut self, _url: &str, _bytecode: &[u8]) -> Result<JsValue, JsError> {
+        fn eval_script_bytecode(
+            &mut self,
+            _url: &str,
+            _bytecode: &[u8],
+        ) -> Result<JsValue, JsError> {
             self.bytecode_evals += 1;
             if self.fail_bytecode {
-                return Err(JsError::Internal("stored bytecode would not read".to_string()));
+                return Err(JsError::Internal(
+                    "stored bytecode would not read".to_string(),
+                ));
             }
             Ok(JsValue::Number(1.0))
         }
@@ -333,10 +348,18 @@ mod tests {
             fail_bytecode: false,
         };
         cache
-            .load_or_compile(&mut engine, "https://example.com/a.mjs", "export const x = 1;")
+            .load_or_compile(
+                &mut engine,
+                "https://example.com/a.mjs",
+                "export const x = 1;",
+            )
             .unwrap();
         let (_, hit) = cache
-            .load_or_compile(&mut engine, "https://example.com/a.mjs", "export const x = 2;")
+            .load_or_compile(
+                &mut engine,
+                "https://example.com/a.mjs",
+                "export const x = 2;",
+            )
             .unwrap();
         assert_eq!(hit, CacheHit::Miss);
         assert_eq!(engine.compiles, 2);
@@ -363,12 +386,20 @@ mod tests {
         assert!(cache.stats().evictions >= 1);
         // The first entry was least-recently-used: loading it again misses.
         let (_, hit) = cache
-            .load_or_compile(&mut engine, "https://example.com/a.mjs", "export const a = 1;")
+            .load_or_compile(
+                &mut engine,
+                "https://example.com/a.mjs",
+                "export const a = 1;",
+            )
             .unwrap();
         assert_eq!(hit, CacheHit::Miss);
         // The most recent entry is still cached.
         let (_, hit) = cache
-            .load_or_compile(&mut engine, "https://example.com/c.mjs", "export const c = 3;")
+            .load_or_compile(
+                &mut engine,
+                "https://example.com/c.mjs",
+                "export const c = 3;",
+            )
             .unwrap();
         assert_eq!(hit, CacheHit::Hit);
     }
@@ -376,7 +407,11 @@ mod tests {
     #[test]
     fn oversized_entry_is_not_stored() {
         let mut cache = BytecodeCache::new(4);
-        cache.put("https://example.com/big.mjs", "export const x = 1;", vec![0u8; 100]);
+        cache.put(
+            "https://example.com/big.mjs",
+            "export const x = 1;",
+            vec![0u8; 100],
+        );
         assert_eq!(cache.stats().entries, 0);
         assert_eq!(cache.stats().used_bytes, 0);
     }
@@ -405,7 +440,11 @@ mod tests {
         let v2 = cache
             .load_classic(&mut engine, "https://example.com/a.js", source)
             .unwrap();
-        assert_eq!(v2, JsValue::Number(1.0), "second load evaluates the bytecode");
+        assert_eq!(
+            v2,
+            JsValue::Number(1.0),
+            "second load evaluates the bytecode"
+        );
         assert_eq!(engine.compiles, 1, "second load must not recompile");
         assert_eq!(engine.bytecode_evals, 1);
         assert_eq!(cache.stats().hits, 1);
@@ -421,13 +460,24 @@ mod tests {
             fail_bytecode: false,
         };
         cache
-            .load_classic(&mut engine, "https://example.com/a.js", "globalThis.__x = 1;")
+            .load_classic(
+                &mut engine,
+                "https://example.com/a.js",
+                "globalThis.__x = 1;",
+            )
             .unwrap();
         cache
-            .load_classic(&mut engine, "https://example.com/a.js", "globalThis.__x = 2;")
+            .load_classic(
+                &mut engine,
+                "https://example.com/a.js",
+                "globalThis.__x = 2;",
+            )
             .unwrap();
         assert_eq!(engine.compiles, 2);
-        assert_eq!(engine.bytecode_evals, 0, "changed source is a miss, not a hit");
+        assert_eq!(
+            engine.bytecode_evals, 0,
+            "changed source is a miss, not a hit"
+        );
         assert_eq!(cache.stats().entries, 2);
     }
 

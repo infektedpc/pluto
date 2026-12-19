@@ -341,6 +341,13 @@ impl TabJs {
                 "globalThis.__pluto_install_page178 && \
                  globalThis.__pluto_install_page178()",
             );
+            // Round R10: isSecureContext is a data
+            // property (tok typeof-accessor limit), so
+            // refresh it now the document URL is known.
+            let _ = ctx.eval::<(), _>(
+                "globalThis.__plutoSwRefreshSecureContext && \
+                 globalThis.__plutoSwRefreshSecureContext()",
+            );
         });
     }
 
@@ -1342,6 +1349,12 @@ impl TabJs {
             worker_tx.clone(),
             sw_tx.clone(),
         )?;
+        new_realm.with_ctx(|ctx| {
+            let _ = ctx.eval::<(), _>(
+                "globalThis.__plutoSwRefreshSecureContext && \
+                 globalThis.__plutoSwRefreshSecureContext()",
+            );
+        });
         // Drop the old realm after the new one is installed: its
         // host-function closures hold `Rc` clones of the old state
         // and old bindings, and dropping the realm frees them. The

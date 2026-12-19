@@ -553,11 +553,7 @@ pub trait DomHost {
     /// Attach a shadow root (init validated by the binding).
     /// `Err(NotSupported)` for an invalid host or a second
     /// attach.
-    fn attach_shadow(
-        &mut self,
-        _key: DomKey,
-        _init: &ShadowInit,
-    ) -> Result<DomKey, DomHostError> {
+    fn attach_shadow(&mut self, _key: DomKey, _init: &ShadowInit) -> Result<DomKey, DomHostError> {
         Err(DomHostError::NotSupported)
     }
 
@@ -571,11 +567,7 @@ pub trait DomHost {
     /// `slot.assign(...nodes)` (manual assignment).
     /// `Err(NotSupported)` outside a manual shadow tree,
     /// `Err(NotFound)` for a node that is not a host child.
-    fn assign_slot(
-        &mut self,
-        _key: DomKey,
-        _nodes: &[DomKey],
-    ) -> Result<(), DomHostError> {
+    fn assign_slot(&mut self, _key: DomKey, _nodes: &[DomKey]) -> Result<(), DomHostError> {
         Err(DomHostError::NotSupported)
     }
 
@@ -752,9 +744,7 @@ pub trait DomHost {
                 "tagNS" => {
                     let ns_ok = arg2 == "*"
                         || match self.namespace_uri(key) {
-                            Some(ns) if ns.is_empty() => {
-                                arg2 == "http://www.w3.org/1999/xhtml"
-                            }
+                            Some(ns) if ns.is_empty() => arg2 == "http://www.w3.org/1999/xhtml",
                             Some(ns) => ns == arg2,
                             None => false,
                         };
@@ -767,8 +757,7 @@ pub trait DomHost {
                 "class" => {
                     let classes = self.get_attribute(key, "class").unwrap_or_default();
                     let have: Vec<&str> = classes.split_ascii_whitespace().collect();
-                    arg.split_ascii_whitespace()
-                        .all(|tok| have.contains(&tok))
+                    arg.split_ascii_whitespace().all(|tok| have.contains(&tok))
                 }
                 "name" => self.get_attribute(key, "name").as_deref() == Some(arg),
                 _ => false,
@@ -1627,9 +1616,13 @@ pub trait DomHost {
     /// carries the requested context attributes as
     /// `[alpha, depth, stencil, antialias, premultipliedAlpha,
     /// preserveDrawingBuffer, powerPreference,
-    /// failIfMajorPerformanceCaveat]` and answers `Bool` —
-    /// `false` makes `getContext('webgl')` return `null` (no GPU,
-    /// or the canvas already has a 2D context). `"texImage2DSource"`
+    /// failIfMajorPerformanceCaveat, version]` (version 1 or
+    /// 2, round R15) and answers `Bool(true)` created,
+    /// `Str("mode")` when another context mode owns the
+    /// canvas (silent `null`), or `Bool(false)` on creation
+    /// failure (`null` + `webglcontextcreationerror`; no GPU,
+    /// or version 2 — there is no WebGL2 host).
+    /// `"texImage2DSource"`
     /// / `"texSubImage2DSource"` carry a source element key in
     /// place of pixels; the host resolves its bitmap.
     /// Default: `Null` (no WebGL support).

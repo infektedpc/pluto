@@ -60,8 +60,8 @@ use rquickjs::{Array, Ctx, Function, Object, Symbol, Value};
 
 use super::dom::{ancestor_chain, def_getter, def_method, host_of, wrap_node};
 use super::{
-    js, js_null, map_get, map_set, registry_map, throw_dom, throw_host_error, throw_type_error,
-    wrapper_id_of, BindingState,
+    BindingState, js, js_null, map_get, map_set, registry_map, throw_dom, throw_host_error,
+    throw_type_error, wrapper_id_of,
 };
 use crate::host::{DomHost, DomKey};
 
@@ -160,7 +160,11 @@ fn node_length(host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey) -> Option<usiz
     }
 }
 
-fn child_index(host: &Rc<RefCell<Box<dyn DomHost>>>, parent: DomKey, child: DomKey) -> Option<usize> {
+fn child_index(
+    host: &Rc<RefCell<Box<dyn DomHost>>>,
+    parent: DomKey,
+    child: DomKey,
+) -> Option<usize> {
     children_of(host, parent).iter().position(|k| *k == child)
 }
 
@@ -187,7 +191,11 @@ fn validate_boundary(
 
 fn boundary_error(ctx: &Ctx<'_>, err: &'static str) -> rquickjs::Error {
     match err {
-        "type" => throw_dom(ctx, "InvalidNodeTypeError", "the node cannot be a range boundary"),
+        "type" => throw_dom(
+            ctx,
+            "InvalidNodeTypeError",
+            "the node cannot be a range boundary",
+        ),
         "size" => throw_dom(ctx, "IndexSizeError", "the offset is outside the node"),
         _ => throw_type_error(ctx, "the node is no longer in the document"),
     }
@@ -268,11 +276,7 @@ fn compare_boundaries(
 
 /// The deepest node that contains both `a` and `b` (`None` when
 /// they are in different trees).
-fn common_ancestor(
-    host: &Rc<RefCell<Box<dyn DomHost>>>,
-    a: DomKey,
-    b: DomKey,
-) -> Option<DomKey> {
+fn common_ancestor(host: &Rc<RefCell<Box<dyn DomHost>>>, a: DomKey, b: DomKey) -> Option<DomKey> {
     let ca = ancestor_chain(host, a);
     let cb = ancestor_chain(host, b);
     ca.iter().find(|x| cb.contains(x)).copied()
@@ -366,9 +370,7 @@ fn clone_into(
                     .borrow_mut()
                     .create_text_node(&slice)
                     .ok_or_else(|| "could not create a text node".to_string())?;
-                host.borrow_mut()
-                    .append_child(out, tn)
-                    .map_err(host_err)?;
+                host.borrow_mut().append_child(out, tn).map_err(host_err)?;
             }
         } else if compare_boundaries(host, (child, 0), start) != Some(Ordering::Less)
             && compare_boundaries(host, (child, len), end) != Some(Ordering::Greater)
@@ -416,9 +418,7 @@ fn clone_contents(
             .borrow_mut()
             .create_text_node(&slice)
             .ok_or_else(|| "could not create a text node".to_string())?;
-        host.borrow_mut()
-            .append_child(frag, tn)
-            .map_err(host_err)?;
+        host.borrow_mut().append_child(frag, tn).map_err(host_err)?;
         return Ok(frag);
     }
     if let Some(ca) = common_ancestor(host, start.0, end.0) {
@@ -542,12 +542,12 @@ fn insert_node_at(
             let tail = split_text(host, boundary.0, boundary.1)?;
             (parent_of(host, boundary.0).unwrap(), Some(tail))
         } else if boundary.1 == 0 {
-            let parent = parent_of(host, boundary.0)
-                .ok_or_else(|| "text node has no parent".to_string())?;
+            let parent =
+                parent_of(host, boundary.0).ok_or_else(|| "text node has no parent".to_string())?;
             (parent, Some(boundary.0))
         } else {
-            let parent = parent_of(host, boundary.0)
-                .ok_or_else(|| "text node has no parent".to_string())?;
+            let parent =
+                parent_of(host, boundary.0).ok_or_else(|| "text node has no parent".to_string())?;
             let kids = children_of(host, parent);
             let pos = kids
                 .iter()
@@ -609,10 +609,7 @@ pub fn range_id_of<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<u64> {
 
 /// The wrapper for range `id`, cached in the registry's `ranges`
 /// Map so the same Range reads `===` to itself.
-fn range_object<'js>(
-    ctx: &Ctx<'js>,
-    id: u64,
-) -> rquickjs::Result<Object<'js>> {
+fn range_object<'js>(ctx: &Ctx<'js>, id: u64) -> rquickjs::Result<Object<'js>> {
     let map = registry_map(ctx, "ranges")?;
     if let Some(obj) = map_get(ctx, &map, id)?.as_object() {
         return Ok(obj.clone());
@@ -627,10 +624,7 @@ fn range_object<'js>(
 }
 
 /// Create a fresh range collapsed at the document node.
-fn new_range(
-    ctx: &Ctx<'_>,
-    bindings: &Rc<RefCell<BindingState>>,
-) -> rquickjs::Result<u64> {
+fn new_range(ctx: &Ctx<'_>, bindings: &Rc<RefCell<BindingState>>) -> rquickjs::Result<u64> {
     let host = host_of(bindings).map_err(|e| throw_type_error(ctx, &e))?;
     let doc = host
         .borrow()
@@ -639,7 +633,13 @@ fn new_range(
     let mut s = bindings.borrow_mut();
     let id = s.next_range_id;
     s.next_range_id += 1;
-    s.ranges.insert(id, RangeData { start: (doc, 0), end: (doc, 0) });
+    s.ranges.insert(
+        id,
+        RangeData {
+            start: (doc, 0),
+            end: (doc, 0),
+        },
+    );
     Ok(id)
 }
 
@@ -748,7 +748,10 @@ fn boundary_getter<'js>(
     if is_node {
         let host = host_of(bindings).map_err(|e| throw_type_error(ctx, &e))?;
         if !host.borrow().validate(key) {
-            return Err(throw_type_error(ctx, "the boundary node is no longer in the document"));
+            return Err(throw_type_error(
+                ctx,
+                "the boundary node is no longer in the document",
+            ));
         }
         wrap_node(ctx, bindings, key).map(Value::from)
     } else {
@@ -847,7 +850,10 @@ pub fn install_range_methods<'js>(
         let b = Rc::clone(bindings);
         let f = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, This(this): This<Object<'js>>, node: Value<'js>| -> rquickjs::Result<()> {
+            move |ctx: Ctx<'js>,
+                  This(this): This<Object<'js>>,
+                  node: Value<'js>|
+                  -> rquickjs::Result<()> {
                 let id = range_id_of_this(&ctx, &this)?;
                 let key = node_arg_range(&ctx, &b, &node)?;
                 let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -867,7 +873,10 @@ pub fn install_range_methods<'js>(
                     ));
                 };
                 let Some(idx) = child_index(&host, parent, key) else {
-                    return Err(throw_type_error(&ctx, "the node is not among its parent's children"));
+                    return Err(throw_type_error(
+                        &ctx,
+                        "the node is not among its parent's children",
+                    ));
                 };
                 let offset = if is_after { idx + 1 } else { idx } as u32;
                 set_boundary(&host, &b, id, is_start, parent, offset)
@@ -884,7 +893,10 @@ pub fn install_range_methods<'js>(
         let b = Rc::clone(bindings);
         let f = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, This(this): This<Object<'js>>, node: Value<'js>| -> rquickjs::Result<()> {
+            move |ctx: Ctx<'js>,
+                  This(this): This<Object<'js>>,
+                  node: Value<'js>|
+                  -> rquickjs::Result<()> {
                 let id = range_id_of_this(&ctx, &this)?;
                 let key = node_arg_range(&ctx, &b, &node)?;
                 let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
@@ -926,12 +938,20 @@ pub fn install_range_methods<'js>(
     let b = Rc::clone(bindings);
     let collapse = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, to_start: Opt<Value<'js>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              to_start: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
             let id = range_id_of_this(&ctx, &this)?;
             let Some(mut data) = range_data(&b, id) else {
                 return Err(throw_type_error(&ctx, "the range is no longer valid"));
             };
-            if to_start.0.as_ref().and_then(|v| v.as_bool()).unwrap_or(false) {
+            if to_start
+                .0
+                .as_ref()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 data.end = data.start;
             } else {
                 data.start = data.end;
@@ -997,7 +1017,14 @@ pub fn install_range_methods<'js>(
                 if mode == 2 {
                     delete_contents(&host, data.start, data.end)
                         .map_err(|e| throw_type_error(&ctx, &e))?;
-                    set_range_data(&b, id, RangeData { start: data.start, end: data.start });
+                    set_range_data(
+                        &b,
+                        id,
+                        RangeData {
+                            start: data.start,
+                            end: data.start,
+                        },
+                    );
                     return Ok(js_null(&ctx));
                 }
                 let frag = clone_contents(&host, data.start, data.end)
@@ -1005,7 +1032,14 @@ pub fn install_range_methods<'js>(
                 if mode == 1 {
                     delete_contents(&host, data.start, data.end)
                         .map_err(|e| throw_type_error(&ctx, &e))?;
-                    set_range_data(&b, id, RangeData { start: data.start, end: data.start });
+                    set_range_data(
+                        &b,
+                        id,
+                        RangeData {
+                            start: data.start,
+                            end: data.start,
+                        },
+                    );
                 }
                 wrap_node(&ctx, &b, frag).map(Value::from)
             },
@@ -1018,7 +1052,10 @@ pub fn install_range_methods<'js>(
     let b = Rc::clone(bindings);
     let insert_node = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, node: Value<'js>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              node: Value<'js>|
+              -> rquickjs::Result<()> {
             let id = range_id_of_this(&ctx, &this)?;
             let key = node_arg_range(&ctx, &b, &node)?;
             let Some(data) = range_data(&b, id) else {
@@ -1087,7 +1124,10 @@ pub fn install_range_methods<'js>(
     let b = Rc::clone(bindings);
     let surround = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, node: Value<'js>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              node: Value<'js>|
+              -> rquickjs::Result<()> {
             let id = range_id_of_this(&ctx, &this)?;
             let key = node_arg_range(&ctx, &b, &node)?;
             let Some(data) = range_data(&b, id) else {
@@ -1110,9 +1150,15 @@ pub fn install_range_methods<'js>(
             }
             let frag = clone_contents(&host, data.start, data.end)
                 .map_err(|e| throw_type_error(&ctx, &e))?;
-            delete_contents(&host, data.start, data.end)
-                .map_err(|e| throw_type_error(&ctx, &e))?;
-            set_range_data(&b, id, RangeData { start: data.start, end: data.start });
+            delete_contents(&host, data.start, data.end).map_err(|e| throw_type_error(&ctx, &e))?;
+            set_range_data(
+                &b,
+                id,
+                RangeData {
+                    start: data.start,
+                    end: data.start,
+                },
+            );
             insert_node_at(&host, data.start, key).map_err(|e| throw_type_error(&ctx, &e))?;
             for kid in children_of(&host, frag) {
                 host.borrow_mut()
@@ -1120,15 +1166,25 @@ pub fn install_range_methods<'js>(
                     .map_err(|e| throw_host_error(&ctx, e))?;
             }
             let Some(parent) = parent_of(&host, key) else {
-                return Err(throw_dom(&ctx, "InvalidNodeTypeError", "the node has no parent"));
+                return Err(throw_dom(
+                    &ctx,
+                    "InvalidNodeTypeError",
+                    "the node has no parent",
+                ));
             };
             let Some(idx) = child_index(&host, parent, key) else {
-                return Err(throw_type_error(&ctx, "the node is not among its parent's children"));
+                return Err(throw_type_error(
+                    &ctx,
+                    "the node is not among its parent's children",
+                ));
             };
             set_range_data(
                 &b,
                 id,
-                RangeData { start: (parent, idx as u32), end: (parent, (idx + 1) as u32) },
+                RangeData {
+                    start: (parent, idx as u32),
+                    end: (parent, (idx + 1) as u32),
+                },
             );
             Ok(())
         },
@@ -1200,14 +1256,17 @@ pub fn install_range_methods<'js>(
                 };
                 let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
                 let mut rects: Vec<(f64, f64, f64, f64)> = Vec::new();
-                let push_rect = |host: &Rc<RefCell<Box<dyn DomHost>>>, key: DomKey, rects: &mut Vec<(f64, f64, f64, f64)>| {
-                    if let Some(g) = host.borrow_mut().geometry(key) {
-                        let r = (g.x, g.y, g.width, g.height);
-                        if !rects.contains(&r) {
-                            rects.push(r);
+                let push_rect =
+                    |host: &Rc<RefCell<Box<dyn DomHost>>>,
+                     key: DomKey,
+                     rects: &mut Vec<(f64, f64, f64, f64)>| {
+                        if let Some(g) = host.borrow_mut().geometry(key) {
+                            let r = (g.x, g.y, g.width, g.height);
+                            if !rects.contains(&r) {
+                                rects.push(r);
+                            }
                         }
-                    }
-                };
+                    };
                 for (t, _, _) in text_nodes_in_range(&host, data.start, data.end) {
                     push_rect(&host, t, &mut rects);
                 }
@@ -1215,8 +1274,10 @@ pub fn install_range_methods<'js>(
                     let mut stack = vec![ca];
                     while let Some(k) = stack.pop() {
                         let len = node_length(&host, k).unwrap_or(0) as u32;
-                        let inside = compare_boundaries(&host, (k, 0), data.start) != Some(Ordering::Less)
-                            && compare_boundaries(&host, (k, len), data.end) != Some(Ordering::Greater);
+                        let inside = compare_boundaries(&host, (k, 0), data.start)
+                            != Some(Ordering::Less)
+                            && compare_boundaries(&host, (k, len), data.end)
+                                != Some(Ordering::Greater);
                         if inside && node_type_of(&host, k) == Some(1) {
                             push_rect(&host, k, &mut rects);
                         }
@@ -1225,18 +1286,19 @@ pub fn install_range_methods<'js>(
                         }
                     }
                 }
-                let make_rect = |ctx: &Ctx<'js>, r: (f64, f64, f64, f64)| -> rquickjs::Result<Object<'js>> {
-                    let out = Object::new(ctx.clone())?;
-                    out.set("x", r.0)?;
-                    out.set("y", r.1)?;
-                    out.set("width", r.2)?;
-                    out.set("height", r.3)?;
-                    out.set("top", r.1)?;
-                    out.set("left", r.0)?;
-                    out.set("right", r.0 + r.2)?;
-                    out.set("bottom", r.1 + r.3)?;
-                    Ok(out)
-                };
+                let make_rect =
+                    |ctx: &Ctx<'js>, r: (f64, f64, f64, f64)| -> rquickjs::Result<Object<'js>> {
+                        let out = Object::new(ctx.clone())?;
+                        out.set("x", r.0)?;
+                        out.set("y", r.1)?;
+                        out.set("width", r.2)?;
+                        out.set("height", r.3)?;
+                        out.set("top", r.1)?;
+                        out.set("left", r.0)?;
+                        out.set("right", r.0 + r.2)?;
+                        out.set("bottom", r.1 + r.3)?;
+                        Ok(out)
+                    };
                 if want_list {
                     let arr = Array::new(ctx.clone())?;
                     for (i, r) in rects.iter().enumerate() {
@@ -1332,7 +1394,11 @@ fn sync_primary(
 fn sync_anchor_focus_from_primary(bindings: &Rc<RefCell<BindingState>>) {
     let (anchor, focus) = {
         let s = bindings.borrow();
-        match s.selection.primary.and_then(|id| s.ranges.get(&id).copied()) {
+        match s
+            .selection
+            .primary
+            .and_then(|id| s.ranges.get(&id).copied())
+        {
             Some(data) => (Some(data.start), Some(data.end)),
             None => (None, None),
         }
@@ -1409,7 +1475,11 @@ pub fn install_selection_methods<'js>(
             move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
                 let _ = this;
                 let s = b.borrow();
-                let boundary = if is_anchor { s.selection.anchor } else { s.selection.focus };
+                let boundary = if is_anchor {
+                    s.selection.anchor
+                } else {
+                    s.selection.focus
+                };
                 let Some((key, offset)) = boundary else {
                     return Ok(js_null(&ctx));
                 };
@@ -1510,12 +1580,19 @@ pub fn install_selection_methods<'js>(
     let b = Rc::clone(bindings);
     let get_range_at = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, index: Value<'js>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              index: Value<'js>|
+              -> rquickjs::Result<Value<'js>> {
             let _ = this;
             let ids = selection_range_ids(&b);
             let i = index.as_number().unwrap_or(0.0) as i64;
             if i < 0 || (i as usize) >= ids.len() {
-                return Err(throw_dom(&ctx, "IndexSizeError", "getRangeAt: index out of range"));
+                return Err(throw_dom(
+                    &ctx,
+                    "IndexSizeError",
+                    "getRangeAt: index out of range",
+                ));
             }
             range_object(&ctx, ids[i as usize]).map(Value::from)
         },
@@ -1527,7 +1604,10 @@ pub fn install_selection_methods<'js>(
     let b = Rc::clone(bindings);
     let add_range = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, range: Value<'js>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              range: Value<'js>|
+              -> rquickjs::Result<()> {
             let _ = this;
             let Some(id) = range_id_of(&ctx, &range) else {
                 return Err(throw_type_error(&ctx, "argument is not a Range"));
@@ -1553,7 +1633,10 @@ pub fn install_selection_methods<'js>(
     let b = Rc::clone(bindings);
     let remove_range = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, range: Value<'js>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              range: Value<'js>|
+              -> rquickjs::Result<()> {
             let _ = this;
             let Some(id) = range_id_of(&ctx, &range) else {
                 return Err(throw_type_error(&ctx, "argument is not a Range"));
@@ -1689,7 +1772,10 @@ pub fn install_selection_methods<'js>(
     let b = Rc::clone(bindings);
     let select_all = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, node: Value<'js>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              node: Value<'js>|
+              -> rquickjs::Result<()> {
             let _ = this;
             let key = node_arg_range(&ctx, &b, &node)?;
             let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;

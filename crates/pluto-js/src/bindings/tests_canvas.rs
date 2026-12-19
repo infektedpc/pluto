@@ -1,4 +1,3 @@
-
 use crate::bindings::test_host::TestHost;
 use crate::bindings::tests::{DOC, read_bool, read_num, read_str, run, test_tab};
 use crate::host::{CanvasCall, DomHost, DomKey};
@@ -97,16 +96,22 @@ fn canvas_gradient_fill_and_save_restore_and_transform() {
     let right = read_str(&mut tab, "__right");
     let l: Vec<u8> = left.split(',').map(|s| s.parse().unwrap()).collect();
     let r: Vec<u8> = right.split(',').map(|s| s.parse().unwrap()).collect();
-    assert!(l[0] > 200 && l[2] < 60, "left end should be red, got {left}");
-    assert!(r[2] > 200 && r[0] < 60, "right end should be blue, got {right}");
+    assert!(
+        l[0] > 200 && l[2] < 60,
+        "left end should be red, got {left}"
+    );
+    assert!(
+        r[2] > 200 && r[0] < 60,
+        "right end should be blue, got {right}"
+    );
     // After restore the fill is the gradient again (not the green
     // set inside the save), so the bottom-left pixel is red-ish.
     let restored = read_str(&mut tab, "__restored");
-    let rs: Vec<u8> = restored
-        .split(',')
-        .map(|s| s.parse().unwrap())
-        .collect();
-    assert!(rs[0] > 200, "restored fill should be red-ish, got {restored}");
+    let rs: Vec<u8> = restored.split(',').map(|s| s.parse().unwrap()).collect();
+    assert!(
+        rs[0] > 200,
+        "restored fill should be red-ish, got {restored}"
+    );
     assert_eq!(read_str(&mut tab, "__m"), "1,0,0,1,3,4");
     assert_eq!(read_num(&mut tab, "__lw"), 2.5);
 }
@@ -209,20 +214,19 @@ fn canvas_taint_setup(origin_clean: bool) -> (TabJs, DomKey) {
          };",
     );
     tab.notify_image_loaded(img_key, 2, 2);
-    let red = vec![255u8, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255];
-    tab.dom_host()
-        .unwrap()
-        .borrow_mut()
-        .canvas_call(
-            img_key,
-            CanvasCall::SetImagePixels {
-                key: img_key,
-                width: 2,
-                height: 2,
-                data: red,
-                origin_clean,
-            },
-        );
+    let red = vec![
+        255u8, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+    ];
+    tab.dom_host().unwrap().borrow_mut().canvas_call(
+        img_key,
+        CanvasCall::SetImagePixels {
+            key: img_key,
+            width: 2,
+            height: 2,
+            data: red,
+            origin_clean,
+        },
+    );
     (tab, img_key)
 }
 

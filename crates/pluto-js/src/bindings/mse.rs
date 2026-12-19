@@ -47,10 +47,7 @@ pub fn media_source_id_of<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<u64
 }
 
 /// The JS `MediaSource` object for `id` (for `srcObject`).
-pub fn media_source_object<'js>(
-    ctx: &Ctx<'js>,
-    id: u64,
-) -> rquickjs::Result<Value<'js>> {
+pub fn media_source_object<'js>(ctx: &Ctx<'js>, id: u64) -> rquickjs::Result<Value<'js>> {
     let reg = registry(ctx)?;
     let lookup: Function = reg.get("mseObjectForId")?;
     lookup.call((id as f64,))
@@ -175,10 +172,7 @@ pub fn detach_mse<'js>(
 /// Extract bytes from an ArrayBuffer / typed array / DataView
 /// (the `blob.rs` part-bytes shape, without Blob/string
 /// coercion: `appendBuffer` takes a BufferSource only).
-fn buffer_source_bytes<'js>(
-    ctx: &Ctx<'js>,
-    value: &Value<'js>,
-) -> rquickjs::Result<Vec<u8>> {
+fn buffer_source_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<Vec<u8>> {
     if let Ok(buf) = rquickjs::ArrayBuffer::from_js(ctx, value.clone()) {
         // Synchronous copy; the slice cannot be invalidated.
         let bytes = unsafe { buf.as_bytes() }.unwrap_or(&[]);
@@ -274,8 +268,8 @@ pub fn install_mse<'js>(
     host_fn!("addSourceBuffer", |b: Rc<RefCell<BindingState>>| {
         move |ctx: Ctx<'js>, id: f64, mime: Value<'js>| -> rquickjs::Result<f64> {
             let mime = to_dom_string(&ctx, &mime)?;
-            let buffer = SourceBufferState::new(&mime)
-                .map_err(|e| throw_dom(&ctx, e.name, &e.message))?;
+            let buffer =
+                SourceBufferState::new(&mime).map_err(|e| throw_dom(&ctx, e.name, &e.message))?;
             let mut s = b.borrow_mut();
             let Some(state) = s.media_sources.get(&(id as u64)).cloned() else {
                 return Err(throw_dom(&ctx, "InvalidStateError", "unknown MediaSource"));
@@ -345,9 +339,7 @@ pub fn install_mse<'js>(
     host_fn!("endOfStream", |b: Rc<RefCell<BindingState>>| {
         move |ctx: Ctx<'js>, id: f64, error: Opt<Value<'js>>| -> rquickjs::Result<()> {
             let error = match error.0 {
-                Some(v) if !v.is_null() && !v.is_undefined() => {
-                    Some(to_dom_string(&ctx, &v)?)
-                }
+                Some(v) if !v.is_null() && !v.is_undefined() => Some(to_dom_string(&ctx, &v)?),
                 _ => None,
             };
             {
@@ -373,12 +365,15 @@ pub fn install_mse<'js>(
         }
     });
     host_fn!("setLiveSeekableRange", |b: Rc<RefCell<BindingState>>| {
-        move |_ctx: Ctx<'js>, id: f64, start: Opt<Value<'js>>, end: Opt<Value<'js>>| -> rquickjs::Result<()> {
+        move |_ctx: Ctx<'js>,
+              id: f64,
+              start: Opt<Value<'js>>,
+              end: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
             let range = match (start.0, end.0) {
-                (Some(s), Some(e)) if !s.is_null() && !e.is_null() => Some((
-                    s.as_number().unwrap_or(0.0),
-                    e.as_number().unwrap_or(0.0),
-                )),
+                (Some(s), Some(e)) if !s.is_null() && !e.is_null() => {
+                    Some((s.as_number().unwrap_or(0.0), e.as_number().unwrap_or(0.0)))
+                }
                 _ => None,
             };
             let s = b.borrow();

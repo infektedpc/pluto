@@ -117,7 +117,10 @@ pub fn scriptlet_source(name: &str, args: &[String]) -> Option<String> {
         }
         "set-constant" | "setConstant" => {
             let prop = args.first()?;
-            let value = args.get(1).map(|a| constant_expr(a)).unwrap_or_else(|| "undefined".to_string());
+            let value = args
+                .get(1)
+                .map(|a| constant_expr(a))
+                .unwrap_or_else(|| "undefined".to_string());
             let prop_json = js_string(prop);
             Some(format!(
                 "(function(){{try{{{walk}Object.defineProperty(__owner,__prop,\
@@ -189,8 +192,7 @@ mod tests {
 
     #[test]
     fn abort_on_property_write_uses_a_setter() {
-        let src =
-            scriptlet_source("abort-on-property-write", &["evil".to_string()]).unwrap();
+        let src = scriptlet_source("abort-on-property-write", &["evil".to_string()]).unwrap();
         assert!(src.contains("set:function"));
         assert!(src.contains("\"evil\""));
     }
@@ -242,11 +244,8 @@ mod tests {
 
     #[test]
     fn a_quote_in_an_argument_cannot_break_out() {
-        let src = scriptlet_source(
-            "abort-on-property-read",
-            &["x\"); evil();//".to_string()],
-        )
-        .unwrap();
+        let src =
+            scriptlet_source("abort-on-property-read", &["x\"); evil();//".to_string()]).unwrap();
         // The argument appears only inside an escaped JSON string.
         assert!(src.contains("x\\\"); evil();//"));
         // The raw, unescaped argument never appears: the quote
@@ -280,11 +279,7 @@ mod tests {
         tab.eval_script("adblock = true;", "test.js").unwrap();
         assert_eq!(tab.eval_value("adblock").unwrap(), JsValue::Bool(false));
 
-        let src = scriptlet_source(
-            "abort-on-property-read",
-            &["ads.tracker".to_string()],
-        )
-        .unwrap();
+        let src = scriptlet_source("abort-on-property-read", &["ads.tracker".to_string()]).unwrap();
         tab.eval_script(&src, "pluto-scriptlet:abort-on-property-read")
             .unwrap();
         assert_eq!(

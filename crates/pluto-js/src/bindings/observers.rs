@@ -234,8 +234,7 @@ fn call_observer_callback<'js>(
     let instance = map_get(ctx, &instances, observer_id)
         .map_err(|e| format!("{instance_map_name} lookup: {e}"))?;
     // Spec: the callback's `this` is the observer itself.
-    let result: rquickjs::Result<Value> =
-        func.call((This(instance.clone()), arg, instance));
+    let result: rquickjs::Result<Value> = func.call((This(instance.clone()), arg, instance));
     match result.catch(ctx) {
         Ok(_) => Ok(()),
         Err(caught) => Err(caught.to_string()),
@@ -642,7 +641,10 @@ fn intersection_entry_to_js<'js>(
     obj.set("target", wrap_or_null(ctx, state, entry.target))?;
     obj.set("time", entry.time)?;
     obj.set("rootBounds", dom_rect(ctx, entry.root_bounds))?;
-    obj.set("boundingClientRect", dom_rect(ctx, entry.bounding_client_rect))?;
+    obj.set(
+        "boundingClientRect",
+        dom_rect(ctx, entry.bounding_client_rect),
+    )?;
     obj.set("intersectionRect", dom_rect(ctx, entry.intersection_rect))?;
     obj.set("intersectionRatio", entry.ratio)?;
     obj.set("isIntersecting", entry.is_intersecting)?;
@@ -765,9 +767,12 @@ fn install_intersection_observer<'js>(
                     ts
                 }
             };
-            b.borrow_mut()
-                .intersection_registry
-                .configure_observer(id, root, root_margin, thresholds);
+            b.borrow_mut().intersection_registry.configure_observer(
+                id,
+                root,
+                root_margin,
+                thresholds,
+            );
             let map = registry_map(&ctx, "intersectionObservers")?;
             map_set(&ctx, &map, id, js(&ctx, cb))?;
             let instances = registry_map(&ctx, "intersectionObserverInstances")?;
@@ -808,7 +813,9 @@ fn install_intersection_observer<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, id: f64, target: Value<'js>| -> rquickjs::Result<()> {
             let key = dom_key_of_value(&ctx, &b, &target)?;
-            b.borrow_mut().intersection_registry.unobserve(id as u64, key);
+            b.borrow_mut()
+                .intersection_registry
+                .unobserve(id as u64, key);
             Ok(())
         },
     )

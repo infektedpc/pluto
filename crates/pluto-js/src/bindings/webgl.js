@@ -1,21 +1,149 @@
-// WebGL 1.0 page-visible API (record 170).
+// WebGL 1.0 + WebGL2 shape (record 170; round R15,
+// Erin 2026-12-18 "continue to do rounds and rounds of
+// js api's" — WebGL depth 80 in tok-js/docs/
+// WEB-API-NEXT.md).
 //
-// The shim owns the API shape — WebGLRenderingContext, the object
-// classes, constants, overload resolution, typed-array packing —
-// and forwards every operation to one native dispatch function
-// per context, which crosses to the host's WebGlContext in
-// pluto-paint (real wgpu rendering; see crates/pluto-paint/src/
-// webgl.rs). Object wrappers hold only the native integer id.
+// ONE implementation, run verbatim in both engines (the
+// family precedent): QuickJS evals it in
+// bindings/webgl.rs install_webgl; tok-js evals it as
+// prelude part 8 (build.rs). The native crossing is one
+// dispatch function per context (QuickJS closure / tok
+// host op 1087) into DomHost::webgl_call, whose host
+// owns the real pluto-paint WebGlContext (wgpu; GLSL ES
+// 1.00 translated to WGSL). This file owns the
+// page-visible WebIDL shape: interface prototypes,
+// constants, brand checks, argument conversion,
+// extension objects, context-lost defaults.
 //
-// Honest limits, matching the native side: WebGL2 does not exist
-// (getContext('webgl2') returns null), no instancing / MRT /
-// compressed or float textures. Extensions that return non-null
-// are real: OES_standard_derivatives, OES_element_index_uint,
-// WEBGL_lose_context, WEBGL_debug_renderer_info.
-(() => {
-  const registry = globalThis[Symbol.for('pluto.registry')];
+// Probe first (2026-12-18, sandbox): no Vulkan ICD, so
+// no wgpu adapter — getContext('webgl') returned null
+// in BOTH engines and fired webglcontextcreationerror;
+// the dom_stage_m "WebGL error-text differential" was
+// the test script dereferencing that null (engine
+// TypeError text differs, behaviour did not). On a
+// host with an adapter (Joel's box) the same path
+// creates the real context; differential scripts
+// branch on null identically and exercise the real
+// pipeline when a context exists. Never fake pixels.
+//
+// Honest limits, matching the native side: there is no
+// WebGL2 host, so WebGL2RenderingContext + friends are
+// shape only and getContext('webgl2') fails creation
+// (null + webglcontextcreationerror on a fresh canvas,
+// silent null on a canvas another mode owns). No
+// instancing / MRT / compressed or float textures in
+// WebGL1 either. Extensions that return non-null are
+// real: OES_standard_derivatives,
+// OES_element_index_uint, WEBGL_lose_context,
+// WEBGL_debug_renderer_info; everything else is null
+// and absent from getSupportedExtensions.
+(function () {
+  "use strict";
+  var G = globalThis;
+  var registry = G[Symbol.for("pluto.registry")];
+  if (!registry) return;
 
-  const CONSTANTS = {
+  // ---------- WebIDL helpers ----------
+  function defGlobal(name, value) {
+    Object.defineProperty(G, name, {
+      value: value, writable: true, enumerable: false,
+      configurable: true
+    });
+  }
+  function finishCtor(ctor, name, length, proto) {
+    Object.defineProperty(ctor, "name", {
+      value: name, configurable: true
+    });
+    Object.defineProperty(ctor, "length", {
+      value: length, configurable: true
+    });
+    Object.defineProperty(ctor, "prototype", {
+      value: proto, writable: false, enumerable: false,
+      configurable: false
+    });
+    Object.defineProperty(proto, "constructor", {
+      value: ctor, writable: true, enumerable: false,
+      configurable: true
+    });
+    Object.defineProperty(proto, Symbol.toStringTag, {
+      value: name, configurable: true
+    });
+    return ctor;
+  }
+  function illegalCtor(name, parentProto) {
+    var proto = parentProto
+      ? Object.create(parentProto) : {};
+    var ctor = function () {
+      throw new TypeError("Failed to construct '" + name +
+        "': Illegal constructor");
+    };
+    finishCtor(ctor, name, 0, proto);
+    defGlobal(name, ctor);
+    return ctor;
+  }
+  function defMethod(proto, name, length, fn) {
+    Object.defineProperty(fn, "name", {
+      value: name, configurable: true
+    });
+    Object.defineProperty(fn, "length", {
+      value: length, configurable: true
+    });
+    Object.defineProperty(proto, name, {
+      value: fn, writable: true, enumerable: false,
+      configurable: true
+    });
+  }
+  function defGetter(proto, name, fn) {
+    Object.defineProperty(fn, "name", {
+      value: "get " + name, configurable: true
+    });
+    Object.defineProperty(proto, name, {
+      get: fn, enumerable: true, configurable: true
+    });
+  }
+  function defConstants(ctor, table) {
+    Object.keys(table).forEach(function (name) {
+      var desc = {
+        value: table[name], writable: false,
+        enumerable: true, configurable: false
+      };
+      Object.defineProperty(ctor, name, desc);
+      Object.defineProperty(ctor.prototype, name, desc);
+    });
+  }
+  function illegalInvocation(iface, method) {
+    return new TypeError("Failed to execute '" + method +
+      "' on '" + iface + "': Illegal invocation");
+  }
+  function argCount(iface, method, args, required) {
+    if (args.length < required) {
+      throw new TypeError("Failed to execute '" + method +
+        "' on '" + iface + "': " + required +
+        " arguments required, but only " + args.length +
+        " present.");
+    }
+  }
+  function toNumber(v) {
+    if (typeof v === "bigint") {
+      throw new TypeError(
+        "Cannot convert a BigInt value to a number");
+    }
+    return Number(v);
+  }
+  function toInt(v) { return toNumber(v) | 0; }
+  function toUint(v) { return toNumber(v) >>> 0; }
+  function toFloat(v) { return toNumber(v); }
+  function domString(v) {
+    if (typeof v === "symbol") {
+      throw new TypeError(
+        "Cannot convert a Symbol value to a string");
+    }
+    return String(v);
+  }
+
+  // ---------- constants ----------
+  var CONSTANTS = {
+
     DEPTH_BUFFER_BIT: 0x0100, STENCIL_BUFFER_BIT: 0x0400, COLOR_BUFFER_BIT: 0x4000,
     POINTS: 0x0000, LINES: 0x0001, LINE_LOOP: 0x0002, LINE_STRIP: 0x0003,
     TRIANGLES: 0x0004, TRIANGLE_STRIP: 0x0005, TRIANGLE_FAN: 0x0006,
@@ -124,438 +252,1526 @@
     CONTEXT_LOST_WEBGL: 0x9242, IMPLEMENTATION_COLOR_READ_TYPE: 0x8B9A,
     IMPLEMENTATION_COLOR_READ_FORMAT: 0x8B9B,
   };
-  for (let i = 1; i < 32; i++) CONSTANTS['TEXTURE' + i] = 0x84C0 + i;
-
-  function illegalConstructor(name) {
-    const ctor = function () {
-      throw new TypeError(name + ' constructor: Illegal constructor');
-    };
-    Object.defineProperty(ctor, 'name', { value: name });
-    return ctor;
+  for (var ti = 1; ti < 32; ti++) {
+    CONSTANTS["TEXTURE" + ti] = 0x84C0 + ti;
   }
 
-  const WebGLBuffer = illegalConstructor('WebGLBuffer');
-  const WebGLTexture = illegalConstructor('WebGLTexture');
-  const WebGLProgram = illegalConstructor('WebGLProgram');
-  const WebGLShader = illegalConstructor('WebGLShader');
-  const WebGLFramebuffer = illegalConstructor('WebGLFramebuffer');
-  const WebGLRenderbuffer = illegalConstructor('WebGLRenderbuffer');
-  const WebGLUniformLocation = illegalConstructor('WebGLUniformLocation');
-  const WebGLActiveInfo = illegalConstructor('WebGLActiveInfo');
-  const WebGLShaderPrecisionFormat = illegalConstructor('WebGLShaderPrecisionFormat');
-  const WebGLRenderingContext = illegalConstructor('WebGLRenderingContext');
-  for (const [name, value] of Object.entries(CONSTANTS)) {
-    WebGLRenderingContext[name] = value;
-    WebGLRenderingContext.prototype[name] = value;
+  // WebGL2-only constants (shape; no WebGL2 host — see
+  // header). Values are the Khronos WebGL2 IDL enums.
+  var CONSTANTS2 = {
+    READ_BUFFER: 0x0C02, UNPACK_ROW_LENGTH: 0x0CF2,
+    UNPACK_SKIP_ROWS: 0x0CF3, UNPACK_SKIP_PIXELS: 0x0CF4,
+    PACK_ROW_LENGTH: 0x0D02, PACK_SKIP_ROWS: 0x0D03,
+    PACK_SKIP_PIXELS: 0x0D04, COLOR: 0x1800,
+    DEPTH: 0x1801, STENCIL: 0x1802, RED: 0x1903,
+    RGB8: 0x8051, RGBA8: 0x8058, RGB10_A2: 0x8059,
+    TEXTURE_BINDING_3D: 0x806A, UNPACK_SKIP_IMAGES: 0x806B,
+    UNPACK_IMAGE_HEIGHT: 0x806C, TEXTURE_3D: 0x806F,
+    TEXTURE_WRAP_R: 0x8072, MAX_3D_TEXTURE_SIZE: 0x8073,
+    UNSIGNED_INT_2_10_10_10_REV: 0x8368,
+    MAX_ELEMENTS_VERTICES: 0x80E8,
+    MAX_ELEMENTS_INDICES: 0x80E9, TEXTURE_MIN_LOD: 0x813A,
+    TEXTURE_MAX_LOD: 0x813B, TEXTURE_BASE_LEVEL: 0x813C,
+    TEXTURE_MAX_LEVEL: 0x813D, MIN: 0x8007, MAX: 0x8008,
+    DEPTH_COMPONENT24: 0x81A6, MAX_TEXTURE_LOD_BIAS: 0x84FD,
+    TEXTURE_COMPARE_MODE: 0x884C,
+    TEXTURE_COMPARE_FUNC: 0x884D, CURRENT_QUERY: 0x8865,
+    QUERY_RESULT: 0x8866, QUERY_RESULT_AVAILABLE: 0x8867,
+    STREAM_READ: 0x88E1, STREAM_COPY: 0x88E2,
+    STATIC_READ: 0x88E5, STATIC_COPY: 0x88E6,
+    DYNAMIC_READ: 0x88E9, DYNAMIC_COPY: 0x88EA,
+    MAX_DRAW_BUFFERS: 0x8824,
+    MAX_FRAGMENT_UNIFORM_COMPONENTS: 0x8B49,
+    MAX_VERTEX_UNIFORM_COMPONENTS: 0x8B4A,
+    SAMPLER_3D: 0x8B5F, SAMPLER_2D_SHADOW: 0x8B62,
+    FRAGMENT_SHADER_DERIVATIVE_HINT: 0x8B8B,
+    PIXEL_PACK_BUFFER: 0x88EB, PIXEL_UNPACK_BUFFER: 0x88EC,
+    PIXEL_PACK_BUFFER_BINDING: 0x88ED,
+    PIXEL_UNPACK_BUFFER_BINDING: 0x88EF,
+    FLOAT_MAT2x3: 0x8B65, FLOAT_MAT2x4: 0x8B66,
+    FLOAT_MAT3x2: 0x8B67, FLOAT_MAT3x4: 0x8B68,
+    FLOAT_MAT4x2: 0x8B69, FLOAT_MAT4x3: 0x8B6A,
+    SRGB: 0x8C40, SRGB8: 0x8C41, SRGB8_ALPHA8: 0x8C43,
+    COMPARE_REF_TO_TEXTURE: 0x884E, RGBA32F: 0x8814,
+    RGB32F: 0x8815, RGBA16F: 0x881A, RGB16F: 0x881B,
+    VERTEX_ATTRIB_ARRAY_INTEGER: 0x88FD,
+    MAX_ARRAY_TEXTURE_LAYERS: 0x88FF,
+    MIN_PROGRAM_TEXEL_OFFSET: 0x8904,
+    MAX_PROGRAM_TEXEL_OFFSET: 0x8905,
+    MAX_VARYING_COMPONENTS: 0x8B4B,
+    TEXTURE_2D_ARRAY: 0x8C1A,
+    TEXTURE_BINDING_2D_ARRAY: 0x8C1D,
+    R11F_G11F_B10F: 0x8C3A,
+    UNSIGNED_INT_10F_11F_11F_REV: 0x8C3B,
+    RGB9_E5: 0x8C3D, UNSIGNED_INT_5_9_9_9_REV: 0x8C3E,
+    TRANSFORM_FEEDBACK_BUFFER_MODE: 0x8C7F,
+    MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: 0x8C80,
+    TRANSFORM_FEEDBACK_VARYINGS: 0x8C83,
+    TRANSFORM_FEEDBACK_BUFFER_START: 0x8C84,
+    TRANSFORM_FEEDBACK_BUFFER_SIZE: 0x8C85,
+    TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN: 0x8C88,
+    RASTERIZER_DISCARD: 0x8C89,
+    MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: 0x8C8A,
+    MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: 0x8C8B,
+    INTERLEAVED_ATTRIBS: 0x8C8C, SEPARATE_ATTRIBS: 0x8C8D,
+    TRANSFORM_FEEDBACK_BUFFER: 0x8C8E,
+    TRANSFORM_FEEDBACK_BUFFER_BINDING: 0x8C8F,
+    RGBA32UI: 0x8D70, RGB32UI: 0x8D71, RGBA16UI: 0x8D76,
+    RGB16UI: 0x8D77, RGBA8UI: 0x8D7C, RGB8UI: 0x8D7D,
+    RGBA32I: 0x8D82, RGB32I: 0x8D83, RGBA16I: 0x8D88,
+    RGB16I: 0x8D89, RGBA8I: 0x8D8E, RGB8I: 0x8D8F,
+    RED_INTEGER: 0x8D94, RGB_INTEGER: 0x8D98,
+    RGBA_INTEGER: 0x8D99, SAMPLER_2D_ARRAY: 0x8DC1,
+    SAMPLER_2D_ARRAY_SHADOW: 0x8DC4,
+    SAMPLER_CUBE_SHADOW: 0x8DC5,
+    UNSIGNED_INT_VEC2: 0x8DC6, UNSIGNED_INT_VEC3: 0x8DC7,
+    UNSIGNED_INT_VEC4: 0x8DC8, INT_SAMPLER_2D: 0x8DCA,
+    INT_SAMPLER_3D: 0x8DCB, INT_SAMPLER_CUBE: 0x8DCC,
+    INT_SAMPLER_2D_ARRAY: 0x8DCF,
+    UNSIGNED_INT_SAMPLER_2D: 0x8DD2,
+    UNSIGNED_INT_SAMPLER_3D: 0x8DD3,
+    UNSIGNED_INT_SAMPLER_CUBE: 0x8DD4,
+    UNSIGNED_INT_SAMPLER_2D_ARRAY: 0x8DD7,
+    DEPTH_COMPONENT32F: 0x8CAC, DEPTH32F_STENCIL8: 0x8CAD,
+    FLOAT_32_UNSIGNED_INT_24_8_REV: 0x8DAD,
+    FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: 0x8210,
+    FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE: 0x8211,
+    FRAMEBUFFER_ATTACHMENT_RED_SIZE: 0x8212,
+    FRAMEBUFFER_ATTACHMENT_GREEN_SIZE: 0x8213,
+    FRAMEBUFFER_ATTACHMENT_BLUE_SIZE: 0x8214,
+    FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE: 0x8215,
+    FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE: 0x8216,
+    FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE: 0x8217,
+    FRAMEBUFFER_DEFAULT: 0x8218,
+    UNSIGNED_INT_24_8: 0x84FA, DEPTH24_STENCIL8: 0x88F0,
+    UNSIGNED_NORMALIZED: 0x8C17,
+    DRAW_FRAMEBUFFER_BINDING: 0x8CA6,
+    READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9,
+    READ_FRAMEBUFFER_BINDING: 0x8CAA,
+    RENDERBUFFER_SAMPLES: 0x8CAB,
+    FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER: 0x8CD4,
+    MAX_COLOR_ATTACHMENTS: 0x8CDF, SAMPLER_BINDING: 0x8919,
+    R8: 0x8229, RG8: 0x822B, R16F: 0x822D, R32F: 0x822E,
+    RG16F: 0x822F, RG32F: 0x8230, R8I: 0x8231,
+    R8UI: 0x8232, R16I: 0x8233, R16UI: 0x8234,
+    R32I: 0x8235, R32UI: 0x8236, RG8I: 0x8237,
+    RG8UI: 0x8238, RG16I: 0x8239, RG16UI: 0x823A,
+    RG32I: 0x823B, RG32UI: 0x823C,
+    VERTEX_ARRAY_BINDING: 0x85B5, R8_SNORM: 0x8F94,
+    RG8_SNORM: 0x8F95, RGB8_SNORM: 0x8F96,
+    RGBA8_SNORM: 0x8F97, SIGNED_NORMALIZED: 0x8F9C,
+    COPY_READ_BUFFER: 0x8F36, COPY_WRITE_BUFFER: 0x8F37,
+    COPY_READ_BUFFER_BINDING: 0x8F36,
+    COPY_WRITE_BUFFER_BINDING: 0x8F37,
+    UNIFORM_BUFFER: 0x8A11, UNIFORM_BUFFER_BINDING: 0x8A28,
+    UNIFORM_BUFFER_START: 0x8A29,
+    UNIFORM_BUFFER_SIZE: 0x8A2A,
+    MAX_VERTEX_UNIFORM_BLOCKS: 0x8A2B,
+    MAX_FRAGMENT_UNIFORM_BLOCKS: 0x8A2D,
+    MAX_COMBINED_UNIFORM_BLOCKS: 0x8A2E,
+    MAX_UNIFORM_BUFFER_BINDINGS: 0x8A2F,
+    MAX_UNIFORM_BLOCK_SIZE: 0x8A30,
+    MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS: 0x8A31,
+    MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS: 0x8A33,
+    UNIFORM_BUFFER_OFFSET_ALIGNMENT: 0x8A34,
+    ACTIVE_UNIFORM_BLOCKS: 0x8A36, UNIFORM_TYPE: 0x8A37,
+    UNIFORM_SIZE: 0x8A38, UNIFORM_BLOCK_INDEX: 0x8A3A,
+    UNIFORM_OFFSET: 0x8A3B, UNIFORM_ARRAY_STRIDE: 0x8A3C,
+    UNIFORM_MATRIX_STRIDE: 0x8A3D,
+    UNIFORM_IS_ROW_MAJOR: 0x8A3E,
+    UNIFORM_BLOCK_BINDING: 0x8A3F,
+    UNIFORM_BLOCK_DATA_SIZE: 0x8A40,
+    UNIFORM_BLOCK_ACTIVE_UNIFORMS: 0x8A42,
+    UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: 0x8A43,
+    UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: 0x8A44,
+    UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: 0x8A46,
+    INVALID_INDEX: 0xFFFFFFFF,
+    MAX_VERTEX_OUTPUT_COMPONENTS: 0x9122,
+    MAX_FRAGMENT_INPUT_COMPONENTS: 0x9125,
+    MAX_SERVER_WAIT_TIMEOUT: 0x9111,
+    OBJECT_TYPE: 0x9112, SYNC_CONDITION: 0x9113,
+    SYNC_STATUS: 0x9114, SYNC_FLAGS: 0x9115,
+    SYNC_FENCE: 0x9116, SYNC_GPU_COMMANDS_COMPLETE: 0x9117,
+    UNSIGNALED: 0x9118, SIGNALED: 0x9119,
+    ALREADY_SIGNALED: 0x911A, TIMEOUT_EXPIRED: 0x911B,
+    CONDITION_SATISFIED: 0x911C, WAIT_FAILED: 0x911D,
+    SYNC_FLUSH_COMMANDS_BIT: 0x00000001,
+    VERTEX_ATTRIB_ARRAY_DIVISOR: 0x88FE,
+    ANY_SAMPLES_PASSED: 0x8C2F,
+    ANY_SAMPLES_PASSED_CONSERVATIVE: 0x8D6A,
+    TRANSFORM_FEEDBACK: 0x8E22,
+    TRANSFORM_FEEDBACK_PAUSED: 0x8E23,
+    TRANSFORM_FEEDBACK_ACTIVE: 0x8E24,
+    TRANSFORM_FEEDBACK_BINDING: 0x8E25,
+    TEXTURE_IMMUTABLE_FORMAT: 0x912F,
+    MAX_ELEMENT_INDEX: 0x8D6B,
+    TEXTURE_IMMUTABLE_LEVELS: 0x82DF,
+    TIMEOUT_IGNORED: -1,
+    MAX_CLIENT_WAIT_TIMEOUT_WEBGL: 0x9247,
+    RG: 0x8227, RG_INTEGER: 0x8228
+  };
+  for (var di = 0; di < 16; di++) {
+    CONSTANTS2["DRAW_BUFFER" + di] = 0x8825 + di;
+    if (di > 0) {
+      CONSTANTS2["COLOR_ATTACHMENT" + di] = 0x8CE0 + di;
+    }
   }
 
-  globalThis.WebGLBuffer = WebGLBuffer;
-  globalThis.WebGLTexture = WebGLTexture;
-  globalThis.WebGLProgram = WebGLProgram;
-  globalThis.WebGLShader = WebGLShader;
-  globalThis.WebGLFramebuffer = WebGLFramebuffer;
-  globalThis.WebGLRenderbuffer = WebGLRenderbuffer;
-  globalThis.WebGLUniformLocation = WebGLUniformLocation;
-  globalThis.WebGLActiveInfo = WebGLActiveInfo;
-  globalThis.WebGLShaderPrecisionFormat = WebGLShaderPrecisionFormat;
-  globalThis.WebGLRenderingContext = WebGLRenderingContext;
+  // ---------- interfaces ----------
+  var WebGLObject = illegalCtor("WebGLObject");
+  var objProto = WebGLObject.prototype;
+  function objectCtor(name) {
+    return illegalCtor(name, objProto);
+  }
+  var WebGLBuffer = objectCtor("WebGLBuffer");
+  var WebGLTexture = objectCtor("WebGLTexture");
+  var WebGLProgram = objectCtor("WebGLProgram");
+  var WebGLShader = objectCtor("WebGLShader");
+  var WebGLFramebuffer = objectCtor("WebGLFramebuffer");
+  var WebGLRenderbuffer = objectCtor("WebGLRenderbuffer");
+  var WebGLUniformLocation =
+    illegalCtor("WebGLUniformLocation");
+  var WebGLActiveInfo = illegalCtor("WebGLActiveInfo");
+  ["name", "size", "type"].forEach(function (field) {
+    defGetter(WebGLActiveInfo.prototype, field, function () {
+      var slot = infoSlots.get(this);
+      if (!slot) {
+        throw illegalInvocation("WebGLActiveInfo", field);
+      }
+      return slot[field];
+    });
+  });
+  var WebGLShaderPrecisionFormat =
+    illegalCtor("WebGLShaderPrecisionFormat");
+  ["rangeMin", "rangeMax", "precision"].forEach(
+    function (field) {
+      defGetter(WebGLShaderPrecisionFormat.prototype, field,
+        function () {
+          var slot = infoSlots.get(this);
+          if (!slot) {
+            throw illegalInvocation(
+              "WebGLShaderPrecisionFormat", field);
+          }
+          return slot[field];
+        });
+    });
+  var infoSlots = new WeakMap();
 
-  // Factory called from Rust getContext('webgl'): `dispatch(op,
-  // argsArray)` is the native crossing; `canvas` is the element.
-  registry.createWebGlContext = function (canvas, dispatch) {
-    const ctx = Object.create(WebGLRenderingContext.prototype);
-    const objects = new Map(); // id -> wrapper
-    const locations = new Map(); // programId:name -> location
-    const extensions = new Map();
-    let lost = false;
+  // WebGL2 object interfaces (shape only).
+  var WebGLVertexArrayObject =
+    objectCtor("WebGLVertexArrayObject");
+  var WebGLQuery = objectCtor("WebGLQuery");
+  var WebGLSampler = objectCtor("WebGLSampler");
+  var WebGLSync = objectCtor("WebGLSync");
+  var WebGLTransformFeedback =
+    objectCtor("WebGLTransformFeedback");
 
-    const call = (op, ...args) => dispatch(op, args);
-    const id = (obj) => (obj == null ? null : obj.__glId);
-    const wrap = (ctor, nativeId) => {
-      if (nativeId == null) return null;
-      let obj = objects.get(nativeId);
+  var WebGLRenderingContext =
+    illegalCtor("WebGLRenderingContext");
+  var WebGL2RenderingContext =
+    illegalCtor("WebGL2RenderingContext");
+  defConstants(WebGLRenderingContext, CONSTANTS);
+  defConstants(WebGL2RenderingContext, CONSTANTS);
+  defConstants(WebGL2RenderingContext, CONSTANTS2);
+
+  // Extension interfaces.
+  var extSlots = new WeakMap();
+  var OES_standard_derivatives =
+    illegalCtor("OES_standard_derivatives");
+  defConstants(OES_standard_derivatives, {
+    FRAGMENT_SHADER_DERIVATIVE_HINT_OES: 0x8B8B
+  });
+  var OES_element_index_uint =
+    illegalCtor("OES_element_index_uint");
+  var WEBGL_debug_renderer_info =
+    illegalCtor("WEBGL_debug_renderer_info");
+  defConstants(WEBGL_debug_renderer_info, {
+    UNMASKED_VENDOR_WEBGL: 0x9245,
+    UNMASKED_RENDERER_WEBGL: 0x9246
+  });
+  var WEBGL_lose_context = illegalCtor("WEBGL_lose_context");
+  defMethod(WEBGL_lose_context.prototype, "loseContext", 0,
+    function () {
+      var state = extSlots.get(this);
+      if (!state) {
+        throw illegalInvocation("WEBGL_lose_context",
+          "loseContext");
+      }
+      loseContext(state);
+    });
+  defMethod(WEBGL_lose_context.prototype, "restoreContext",
+    0, function () {
+      var state = extSlots.get(this);
+      if (!state) {
+        throw illegalInvocation("WEBGL_lose_context",
+          "restoreContext");
+      }
+      restoreContext(state);
+    });
+
+  // WebGLContextEvent: legal ctor, Event chain.
+  var ctxEventSlots = new WeakMap();
+  var WebGLContextEvent = function (type, init) {
+    if (!(this instanceof WebGLContextEvent)) {
+      throw new TypeError("Failed to construct " +
+        "'WebGLContextEvent': Please use the 'new' " +
+        "operator, this DOM object constructor cannot be " +
+        "called as a function.");
+    }
+    var dict = init && typeof init === "object" ? init : {};
+    var message = dict.statusMessage === undefined
+      ? "" : domString(dict.statusMessage);
+    var ev = new G.Event(domString(type), dict);
+    var thisProto = Object.getPrototypeOf(this);
+    try {
+      Object.setPrototypeOf(ev,
+        thisProto || WebGLContextEvent.prototype);
+    } catch (e) { /* locked */ }
+    ctxEventSlots.set(ev, message);
+    if (this !== ev) {
+      // tok-js derived ctors ignore the return override;
+      // initialise the subclass `this` the same way.
+      ctxEventSlots.set(this, message);
+      ["type", "bubbles", "cancelable", "composed",
+       "isTrusted", "eventPhase", "defaultPrevented",
+       "timeStamp"].forEach(function (field) {
+        try {
+          if (ev[field] !== undefined) this[field] = ev[field];
+        } catch (e) { /* read-only field */ }
+      }.bind(this));
+    }
+    return ev;
+  };
+  var ctxEventProto = Object.create(
+    G.Event ? G.Event.prototype : Object.prototype);
+  finishCtor(WebGLContextEvent, "WebGLContextEvent", 1,
+    ctxEventProto);
+  if (G.Event) {
+    try { Object.setPrototypeOf(WebGLContextEvent, G.Event); }
+    catch (e) { /* locked */ }
+  }
+  defGetter(ctxEventProto, "statusMessage", function () {
+    if (!ctxEventSlots.has(this)) {
+      throw illegalInvocation("WebGLContextEvent",
+        "statusMessage");
+    }
+    return ctxEventSlots.get(this);
+  });
+  defGlobal("WebGLContextEvent", WebGLContextEvent);
+
+  // ---------- context state ----------
+  var ctxSlots = new WeakMap(); // ctx -> state
+  var objSlots = new WeakMap(); // wrapper -> {state,id,kind}
+  var locSlots = new WeakMap(); // location -> {state,program,leaf}
+
+  function fireContextEvent(canvas, type, cancelable,
+      message) {
+    var ev = new WebGLContextEvent(type, {
+      cancelable: !!cancelable,
+      statusMessage: message || ""
+    });
+    canvas.dispatchEvent(ev);
+    return ev;
+  }
+  function loseContext(state) {
+    if (state.lost) return;
+    state.dispatch("loseContext", []);
+    state.lost = true;
+    var ev = fireContextEvent(state.canvas,
+      "webglcontextlost", true, "");
+    // Spec: an uncanceled lost event means the context
+    // will not be restored.
+    state.restoreAllowed = ev.defaultPrevented;
+  }
+  function restoreContext(state) {
+    if (!state.lost || !state.restoreAllowed) return;
+    state.dispatch("restoreContext", []);
+    state.lost = false;
+    state.objects.clear();
+    state.locations.clear();
+    state.jsErrors = [];
+    fireContextEvent(state.canvas, "webglcontextrestored",
+      false, "");
+  }
+
+  // ---------- context methods ----------
+  // One table installed on both context prototypes. Only
+  // WebGL1 instances carry a brand slot (there is no
+  // WebGL2 host), so WebGL2 prototype methods always
+  // throw Illegal invocation — no fake context exists
+  // for them to run on.
+  function defineContextMethods(proto, iface) {
+    function brand(self, method) {
+      var state = ctxSlots.get(self);
+      if (!state) throw illegalInvocation(iface, method);
+      return state;
+    }
+    function method(name, length, fn) {
+      defMethod(proto, name, length, function () {
+        var state = brand(this, name);
+        return fn(state, arguments);
+      });
+    }
+    // Object argument: null/undefined per nullable,
+    // branded wrapper of the right kind, else TypeError.
+    // A wrapper from another context queues
+    // INVALID_OPERATION and yields the CROSS sentinel.
+    var CROSS = { cross: true };
+    function objArg(state, methodName, value, kind,
+        nullable) {
+      if (value === null || value === undefined) {
+        if (nullable) return null;
+        throw new TypeError("Failed to execute '" +
+          methodName + "' on '" + iface +
+          "': parameter 1 is not of type '" + kind + "'.");
+      }
+      var slot = (typeof value === "object" ||
+        typeof value === "function")
+        ? objSlots.get(value) : undefined;
+      if (!slot || slot.kind !== kind) {
+        throw new TypeError("Failed to execute '" +
+          methodName + "' on '" + iface +
+          "': parameter 1 is not of type '" + kind + "'.");
+      }
+      if (slot.state !== state) {
+        state.jsErrors.push(CONSTANTS.INVALID_OPERATION);
+        return CROSS;
+      }
+      return slot.id;
+    }
+    function wrap(state, ctor, kind, nativeId) {
+      if (nativeId === null || nativeId === undefined) {
+        return null;
+      }
+      var obj = state.objects.get(nativeId);
       if (!obj) {
         obj = Object.create(ctor.prototype);
-        obj.__glId = nativeId;
-        objects.set(nativeId, obj);
+        objSlots.set(obj,
+          { state: state, id: nativeId, kind: kind });
+        state.objects.set(nativeId, obj);
       }
       return obj;
-    };
-    const unwrapResult = (ctor) => (nativeId) =>
-      nativeId == null ? null : wrap(ctor, nativeId);
-
-    Object.defineProperty(ctx, 'canvas', { value: canvas, enumerable: true });
-    Object.defineProperty(ctx, 'drawingBufferWidth', {
-      enumerable: true,
-      get() { return call('drawingBufferSize')[0]; },
-    });
-    Object.defineProperty(ctx, 'drawingBufferHeight', {
-      enumerable: true,
-      get() { return call('drawingBufferSize')[1]; },
-    });
-
-    ctx.getContextAttributes = function () {
-      if (lost) return null;
-      return call('getContextAttributes');
-    };
-    ctx.isContextLost = function () { return call('isContextLost'); };
-    ctx.getSupportedExtensions = function () {
-      if (lost) return null;
-      return call('getSupportedExtensions');
-    };
-    ctx.getExtension = function (name) {
-      const key = String(name);
-      if (extensions.has(key)) return extensions.get(key);
-      if (!call('getExtension', key)) return null;
-      let ext = {};
-      if (key === 'WEBGL_lose_context') {
-        ext = {
-          loseContext() {
-            if (lost) return;
-            call('loseContext');
-            lost = true;
-            canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
-          },
-          restoreContext() {
-            if (!lost) return;
-            call('restoreContext');
-            lost = false;
-            objects.clear();
-            locations.clear();
-            canvas.dispatchEvent(new Event('webglcontextrestored'));
-          },
-        };
-      } else if (key === 'OES_standard_derivatives') {
-        ext = { FRAGMENT_SHADER_DERIVATIVE_HINT_OES: 0x8B8B };
-      } else if (key === 'WEBGL_debug_renderer_info') {
-        ext = { UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246 };
-      }
-      extensions.set(key, ext);
-      return ext;
-    };
-    ctx.getError = function () { return call('getError'); };
-
-    const objectParams = {
-      [CONSTANTS.ARRAY_BUFFER_BINDING]: WebGLBuffer,
-      [CONSTANTS.ELEMENT_ARRAY_BUFFER_BINDING]: WebGLBuffer,
-      [CONSTANTS.CURRENT_PROGRAM]: WebGLProgram,
-      [CONSTANTS.FRAMEBUFFER_BINDING]: WebGLFramebuffer,
-      [CONSTANTS.RENDERBUFFER_BINDING]: WebGLRenderbuffer,
-      [CONSTANTS.TEXTURE_BINDING_2D]: WebGLTexture,
-      [CONSTANTS.TEXTURE_BINDING_CUBE_MAP]: WebGLTexture,
-    };
-    const int32Params = new Set([
-      CONSTANTS.VIEWPORT, CONSTANTS.SCISSOR_BOX, CONSTANTS.MAX_VIEWPORT_DIMS,
-    ]);
-    const float32Params = new Set([
-      CONSTANTS.COLOR_CLEAR_VALUE, CONSTANTS.BLEND_COLOR, CONSTANTS.DEPTH_RANGE,
-      CONSTANTS.ALIASED_LINE_WIDTH_RANGE, CONSTANTS.ALIASED_POINT_SIZE_RANGE,
-    ]);
-    ctx.getParameter = function (pname) {
-      const value = call('getParameter', pname);
-      if (value == null) return null;
-      if (objectParams[pname]) return wrap(objectParams[pname], value);
-      if (int32Params.has(pname)) return new Int32Array(value);
-      if (float32Params.has(pname)) return new Float32Array(value);
-      if (pname === CONSTANTS.COLOR_WRITEMASK) return value.map((v) => !!v);
-      if (pname === CONSTANTS.COMPRESSED_TEXTURE_FORMATS) return new Uint32Array(value);
-      return value;
-    };
-    ctx.isEnabled = function (cap) { return call('isEnabled', cap); };
-    ctx.enable = function (cap) { call('enable', cap); };
-    ctx.disable = function (cap) { call('disable', cap); };
-
-    // Plain forwarding methods (numbers/bools only).
-    for (const name of [
-      'viewport', 'scissor', 'clearColor', 'clearDepth', 'clearStencil',
-      'clear', 'colorMask', 'depthMask', 'depthFunc', 'depthRange',
-      'blendFunc', 'blendFuncSeparate', 'blendEquation',
-      'blendEquationSeparate', 'blendColor', 'cullFace', 'frontFace',
-      'stencilFunc', 'stencilFuncSeparate', 'stencilOp',
-      'stencilOpSeparate', 'stencilMask', 'stencilMaskSeparate',
-      'polygonOffset', 'lineWidth', 'hint', 'pixelStorei',
-      'activeTexture', 'generateMipmap', 'drawArrays', 'drawElements',
-      'flush', 'finish', 'checkFramebufferStatus',
-    ]) {
-      ctx[name] = function (...args) { return call(name, ...args); };
     }
+    function call(state, op) {
+      var args = [];
+      for (var i = 2; i < arguments.length; i++) {
+        args.push(arguments[i]);
+      }
+      return state.dispatch(op, args);
+    }
+
+    defGetter(proto, "canvas", function () {
+      return brand(this, "canvas").canvas;
+    });
+    defGetter(proto, "drawingBufferWidth", function () {
+      var state = brand(this, "drawingBufferWidth");
+      if (state.lost) return 0;
+      var size = call(state, "drawingBufferSize");
+      return size ? size[0] : 0;
+    });
+    defGetter(proto, "drawingBufferHeight", function () {
+      var state = brand(this, "drawingBufferHeight");
+      if (state.lost) return 0;
+      var size = call(state, "drawingBufferSize");
+      return size ? size[1] : 0;
+    });
+
+    method("getContextAttributes", 0, function (state) {
+      if (state.lost) return null;
+      return call(state, "getContextAttributes");
+    });
+    method("isContextLost", 0, function (state) {
+      return !!call(state, "isContextLost");
+    });
+    method("getSupportedExtensions", 0, function (state) {
+      if (state.lost) return null;
+      return call(state, "getSupportedExtensions");
+    });
+    method("getExtension", 1, function (state, args) {
+      argCount(iface, "getExtension", args, 1);
+      if (state.lost) return null;
+      var raw = domString(args[0]);
+      var lower = raw.toLowerCase()
+        .replace(/^(webkit_|moz_)/, "");
+      var canonical = {
+        "oes_standard_derivatives":
+          "OES_standard_derivatives",
+        "oes_element_index_uint": "OES_element_index_uint",
+        "webgl_lose_context": "WEBGL_lose_context",
+        "webgl_debug_renderer_info":
+          "WEBGL_debug_renderer_info"
+      }[lower];
+      if (!canonical) return null;
+      if (state.extensions.has(canonical)) {
+        return state.extensions.get(canonical);
+      }
+      if (!call(state, "getExtension", canonical)) {
+        return null;
+      }
+      var ctor = {
+        "OES_standard_derivatives": OES_standard_derivatives,
+        "OES_element_index_uint": OES_element_index_uint,
+        "WEBGL_lose_context": WEBGL_lose_context,
+        "WEBGL_debug_renderer_info":
+          WEBGL_debug_renderer_info
+      }[canonical];
+      var ext = Object.create(ctor.prototype);
+      extSlots.set(ext, state);
+      state.extensions.set(canonical, ext);
+      return ext;
+    });
+    method("getError", 0, function (state) {
+      if (state.jsErrors.length) {
+        return state.jsErrors.shift();
+      }
+      return call(state, "getError");
+    });
+
+    var objectParams = {};
+    objectParams[CONSTANTS.ARRAY_BUFFER_BINDING] =
+      [WebGLBuffer, "WebGLBuffer"];
+    objectParams[CONSTANTS.ELEMENT_ARRAY_BUFFER_BINDING] =
+      [WebGLBuffer, "WebGLBuffer"];
+    objectParams[CONSTANTS.CURRENT_PROGRAM] =
+      [WebGLProgram, "WebGLProgram"];
+    objectParams[CONSTANTS.FRAMEBUFFER_BINDING] =
+      [WebGLFramebuffer, "WebGLFramebuffer"];
+    objectParams[CONSTANTS.RENDERBUFFER_BINDING] =
+      [WebGLRenderbuffer, "WebGLRenderbuffer"];
+    objectParams[CONSTANTS.TEXTURE_BINDING_2D] =
+      [WebGLTexture, "WebGLTexture"];
+    objectParams[CONSTANTS.TEXTURE_BINDING_CUBE_MAP] =
+      [WebGLTexture, "WebGLTexture"];
+    var int32Params = {};
+    [CONSTANTS.VIEWPORT, CONSTANTS.SCISSOR_BOX,
+     CONSTANTS.MAX_VIEWPORT_DIMS].forEach(function (p) {
+      int32Params[p] = true;
+    });
+    var float32Params = {};
+    [CONSTANTS.COLOR_CLEAR_VALUE, CONSTANTS.BLEND_COLOR,
+     CONSTANTS.DEPTH_RANGE,
+     CONSTANTS.ALIASED_LINE_WIDTH_RANGE,
+     CONSTANTS.ALIASED_POINT_SIZE_RANGE].forEach(
+      function (p) { float32Params[p] = true; });
+    method("getParameter", 1, function (state, args) {
+      argCount(iface, "getParameter", args, 1);
+      if (state.lost) return null;
+      var pname = toUint(args[0]);
+      var value = call(state, "getParameter", pname);
+      if (value === null || value === undefined) return null;
+      if (objectParams[pname]) {
+        return wrap(state, objectParams[pname][0],
+          objectParams[pname][1], value);
+      }
+      if (int32Params[pname]) return new Int32Array(value);
+      if (float32Params[pname]) {
+        return new Float32Array(value);
+      }
+      if (pname === CONSTANTS.COLOR_WRITEMASK) {
+        return value.map(function (v) { return !!v; });
+      }
+      if (pname === CONSTANTS.COMPRESSED_TEXTURE_FORMATS) {
+        return new Uint32Array(value);
+      }
+      return value;
+    });
+    method("isEnabled", 1, function (state, args) {
+      argCount(iface, "isEnabled", args, 1);
+      if (state.lost) return false;
+      return !!call(state, "isEnabled", toUint(args[0]));
+    });
+
+    // Plain forwarding: [name, length, converters] where
+    // each converter is u (GLenum/uint), i (GLint),
+    // f (GLfloat), b (boolean). Lost context: no-op,
+    // except checkFramebufferStatus returns 0.
+    var plain = [
+      ["enable", 1, "u"], ["disable", 1, "u"],
+      ["viewport", 4, "iiii"], ["scissor", 4, "iiii"],
+      ["clearColor", 4, "ffff"], ["clearDepth", 1, "f"],
+      ["clearStencil", 1, "i"], ["clear", 1, "u"],
+      ["colorMask", 4, "bbbb"], ["depthMask", 1, "b"],
+      ["depthFunc", 1, "u"], ["depthRange", 2, "ff"],
+      ["blendFunc", 2, "uu"],
+      ["blendFuncSeparate", 4, "uuuu"],
+      ["blendEquation", 1, "u"],
+      ["blendEquationSeparate", 2, "uu"],
+      ["blendColor", 4, "ffff"], ["cullFace", 1, "u"],
+      ["frontFace", 1, "u"], ["stencilFunc", 3, "uiu"],
+      ["stencilFuncSeparate", 4, "uuiu"],
+      ["stencilOp", 3, "uuu"],
+      ["stencilOpSeparate", 4, "uuuu"],
+      ["stencilMask", 1, "u"],
+      ["stencilMaskSeparate", 2, "uu"],
+      ["polygonOffset", 2, "ff"], ["lineWidth", 1, "f"],
+      ["hint", 2, "uu"], ["pixelStorei", 2, "ui"],
+      ["activeTexture", 1, "u"],
+      ["generateMipmap", 1, "u"],
+      ["drawArrays", 3, "uii"],
+      ["drawElements", 4, "uiiu"],
+      ["flush", 0, ""], ["finish", 0, ""],
+      ["checkFramebufferStatus", 1, "u"]
+    ];
+    plain.forEach(function (spec) {
+      var name = spec[0], length = spec[1], conv = spec[2];
+      method(name, length, function (state, args) {
+        argCount(iface, name, args, length);
+        if (state.lost) {
+          return name === "checkFramebufferStatus"
+            ? 0 : undefined;
+        }
+        var out = [state, name];
+        for (var i = 0; i < length; i++) {
+          var c = conv.charAt(i);
+          out.push(c === "u" ? toUint(args[i])
+            : c === "i" ? toInt(args[i])
+            : c === "f" ? toFloat(args[i]) : !!args[i]);
+        }
+        return call.apply(null, out);
+      });
+    });
 
     // Buffers
-    ctx.createBuffer = function () { return wrap(WebGLBuffer, call('createBuffer')); };
-    ctx.deleteBuffer = function (b) { if (b) { call('deleteBuffer', id(b)); objects.delete(id(b)); } };
-    ctx.isBuffer = function (b) { return !!b && call('isBuffer', id(b)); };
-    ctx.bindBuffer = function (target, b) { call('bindBuffer', target, id(b)); };
-    ctx.bufferData = function (target, data, usage) {
-      call('bufferData', target, data == null ? null : data, usage);
-    };
-    ctx.bufferSubData = function (target, offset, data) {
-      call('bufferSubData', target, offset, data);
-    };
-    ctx.getBufferParameter = function (target, pname) {
-      return call('getBufferParameter', target, pname);
-    };
+    method("createBuffer", 0, function (state) {
+      if (state.lost) return null;
+      return wrap(state, WebGLBuffer, "WebGLBuffer",
+        call(state, "createBuffer"));
+    });
+    method("deleteBuffer", 1, function (state, args) {
+      argCount(iface, "deleteBuffer", args, 1);
+      var id = objArg(state, "deleteBuffer", args[0],
+        "WebGLBuffer", true);
+      if (id === null || id === CROSS || state.lost) return;
+      call(state, "deleteBuffer", id);
+      state.objects.delete(id);
+    });
+    method("isBuffer", 1, function (state, args) {
+      argCount(iface, "isBuffer", args, 1);
+      var id = objArg(state, "isBuffer", args[0],
+        "WebGLBuffer", true);
+      if (id === null || id === CROSS || state.lost) {
+        return false;
+      }
+      return !!call(state, "isBuffer", id);
+    });
+    method("bindBuffer", 2, function (state, args) {
+      argCount(iface, "bindBuffer", args, 2);
+      var id = objArg(state, "bindBuffer", args[1],
+        "WebGLBuffer", true);
+      if (id === CROSS || state.lost) return;
+      call(state, "bindBuffer", toUint(args[0]), id);
+    });
+    method("bufferData", 3, function (state, args) {
+      argCount(iface, "bufferData", args, 3);
+      if (state.lost) return;
+      var data = args[1];
+      if (data !== null && data !== undefined &&
+          typeof data !== "number" &&
+          !(data instanceof ArrayBuffer) &&
+          !ArrayBuffer.isView(data)) {
+        throw new TypeError("Failed to execute " +
+          "'bufferData' on '" + iface + "': parameter 2 " +
+          "is not of type 'BufferSource'.");
+      }
+      call(state, "bufferData", toUint(args[0]),
+        data === undefined ? null : data,
+        toUint(args[2]));
+    });
+    method("bufferSubData", 3, function (state, args) {
+      argCount(iface, "bufferSubData", args, 3);
+      if (state.lost) return;
+      call(state, "bufferSubData", toUint(args[0]),
+        toInt(args[1]), args[2]);
+    });
+    method("getBufferParameter", 2, function (state, args) {
+      argCount(iface, "getBufferParameter", args, 2);
+      if (state.lost) return null;
+      return call(state, "getBufferParameter",
+        toUint(args[0]), toUint(args[1]));
+    });
 
     // Vertex attribs
-    ctx.vertexAttribPointer = function (index, size, type, normalized, stride, offset) {
-      call('vertexAttribPointer', index, size, type, !!normalized, stride, offset);
-    };
-    ctx.enableVertexAttribArray = function (index) {
-      call('enableVertexAttribArray', index);
-    };
-    ctx.disableVertexAttribArray = function (index) {
-      call('disableVertexAttribArray', index);
-    };
-    for (const n of [1, 2, 3, 4]) {
-      ctx['vertexAttrib' + n + 'f'] = function (index, ...values) {
-        call('vertexAttrib', index, values.slice(0, n));
-      };
-      ctx['vertexAttrib' + n + 'fv'] = function (index, values) {
-        call('vertexAttrib', index, Array.from(values).slice(0, n));
-      };
-    }
-    ctx.getVertexAttrib = function (index, pname) {
-      const value = call('getVertexAttrib', index, pname);
-      if (pname === CONSTANTS.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) {
-        return value == null ? null : wrap(WebGLBuffer, value);
+    method("vertexAttribPointer", 6, function (state, args) {
+      argCount(iface, "vertexAttribPointer", args, 6);
+      if (state.lost) return;
+      call(state, "vertexAttribPointer", toUint(args[0]),
+        toInt(args[1]), toUint(args[2]), !!args[3],
+        toInt(args[4]), toInt(args[5]));
+    });
+    method("enableVertexAttribArray", 1,
+      function (state, args) {
+        argCount(iface, "enableVertexAttribArray", args, 1);
+        if (state.lost) return;
+        call(state, "enableVertexAttribArray",
+          toUint(args[0]));
+      });
+    method("disableVertexAttribArray", 1,
+      function (state, args) {
+        argCount(iface, "disableVertexAttribArray", args, 1);
+        if (state.lost) return;
+        call(state, "disableVertexAttribArray",
+          toUint(args[0]));
+      });
+    [1, 2, 3, 4].forEach(function (n) {
+      method("vertexAttrib" + n + "f", n + 1,
+        function (state, args) {
+          argCount(iface, "vertexAttrib" + n + "f", args,
+            n + 1);
+          if (state.lost) return;
+          var values = [];
+          for (var i = 0; i < n; i++) {
+            values.push(toFloat(args[i + 1]));
+          }
+          call(state, "vertexAttrib", toUint(args[0]),
+            values);
+        });
+      method("vertexAttrib" + n + "fv", 2,
+        function (state, args) {
+          argCount(iface, "vertexAttrib" + n + "fv", args,
+            2);
+          if (state.lost) return;
+          call(state, "vertexAttrib", toUint(args[0]),
+            seqFloats(args[1], n));
+        });
+    });
+    function seqFloats(value, limit) {
+      if (value === null || value === undefined ||
+          typeof value === "number" ||
+          typeof value.length !== "number") {
+        throw new TypeError("Failed to execute on '" +
+          iface + "': parameter is not a sequence.");
       }
-      if (pname === CONSTANTS.CURRENT_VERTEX_ATTRIB && value != null) {
+      var out = [];
+      var count = limit === undefined
+        ? value.length : Math.min(limit, value.length);
+      for (var i = 0; i < count; i++) {
+        out.push(toFloat(value[i]));
+      }
+      return out;
+    }
+    function seqInts(value) {
+      if (value === null || value === undefined ||
+          typeof value === "number" ||
+          typeof value.length !== "number") {
+        throw new TypeError("Failed to execute on '" +
+          iface + "': parameter is not a sequence.");
+      }
+      var out = [];
+      for (var i = 0; i < value.length; i++) {
+        out.push(toInt(value[i]));
+      }
+      return out;
+    }
+    method("getVertexAttrib", 2, function (state, args) {
+      argCount(iface, "getVertexAttrib", args, 2);
+      if (state.lost) return null;
+      var pname = toUint(args[1]);
+      var value = call(state, "getVertexAttrib",
+        toUint(args[0]), pname);
+      if (pname ===
+          CONSTANTS.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) {
+        return wrap(state, WebGLBuffer, "WebGLBuffer",
+          value);
+      }
+      if (pname === CONSTANTS.CURRENT_VERTEX_ATTRIB &&
+          value !== null && value !== undefined) {
         return new Float32Array(value);
       }
-      return value;
-    };
-    ctx.getVertexAttribOffset = function (index, pname) {
-      return call('getVertexAttribOffset', index, pname);
-    };
+      return value === undefined ? null : value;
+    });
+    method("getVertexAttribOffset", 2,
+      function (state, args) {
+        argCount(iface, "getVertexAttribOffset", args, 2);
+        if (state.lost) return 0;
+        return call(state, "getVertexAttribOffset",
+          toUint(args[0]), toUint(args[1]));
+      });
 
     // Shaders and programs
-    ctx.createShader = function (type) {
-      return wrap(WebGLShader, call('createShader', type));
-    };
-    ctx.shaderSource = function (shader, source) {
-      call('shaderSource', id(shader), String(source));
-    };
-    ctx.compileShader = function (shader) { call('compileShader', id(shader)); };
-    ctx.getShaderParameter = function (shader, pname) {
-      return call('getShaderParameter', id(shader), pname);
-    };
-    ctx.getShaderInfoLog = function (shader) {
-      return call('getShaderInfoLog', id(shader));
-    };
-    ctx.getShaderSource = function (shader) {
-      return call('getShaderSource', id(shader));
-    };
-    ctx.deleteShader = function (shader) {
-      if (shader) { call('deleteShader', id(shader)); objects.delete(id(shader)); }
-    };
-    ctx.isShader = function (shader) { return !!shader && call('isShader', id(shader)); };
-    ctx.getShaderPrecisionFormat = function (shaderType, precisionType) {
-      const value = call('getShaderPrecisionFormat', shaderType, precisionType);
-      if (value == null) return null;
-      const obj = Object.create(WebGLShaderPrecisionFormat.prototype);
-      obj.rangeMin = value.rangeMin;
-      obj.rangeMax = value.rangeMax;
-      obj.precision = value.precision;
-      return obj;
-    };
-    ctx.createProgram = function () { return wrap(WebGLProgram, call('createProgram')); };
-    ctx.deleteProgram = function (p) {
-      if (p) { call('deleteProgram', id(p)); objects.delete(id(p)); }
-    };
-    ctx.isProgram = function (p) { return !!p && call('isProgram', id(p)); };
-    ctx.attachShader = function (p, s) { call('attachShader', id(p), id(s)); };
-    ctx.detachShader = function (p, s) { call('detachShader', id(p), id(s)); };
-    ctx.linkProgram = function (p) { call('linkProgram', id(p)); };
-    ctx.useProgram = function (p) { call('useProgram', id(p)); };
-    ctx.getProgramParameter = function (p, pname) {
-      return call('getProgramParameter', id(p), pname);
-    };
-    ctx.getProgramInfoLog = function (p) { return call('getProgramInfoLog', id(p)); };
-    ctx.validateProgram = function (p) { call('validateProgram', id(p)); };
-    ctx.getAttachedShaders = function (p) {
-      const ids = call('getAttachedShaders', id(p));
-      return ids == null ? null : ids.map((shaderId) => wrap(WebGLShader, shaderId));
-    };
-    ctx.bindAttribLocation = function (p, index, name) {
-      call('bindAttribLocation', id(p), index, String(name));
-    };
-    ctx.getAttribLocation = function (p, name) {
-      return call('getAttribLocation', id(p), String(name));
-    };
-    ctx.getUniformLocation = function (p, name) {
-      const key = id(p) + ':' + name;
-      if (locations.has(key)) return locations.get(key);
-      const leaf = call('getUniformLocation', id(p), String(name));
-      if (leaf == null) return null;
-      const loc = Object.create(WebGLUniformLocation.prototype);
-      loc.__program = id(p);
-      loc.__leaf = leaf;
-      locations.set(key, loc);
+    function shaderArg(state, name, value) {
+      return objArg(state, name, value, "WebGLShader",
+        false);
+    }
+    function programArg(state, name, value, nullable) {
+      return objArg(state, name, value, "WebGLProgram",
+        !!nullable);
+    }
+    method("createShader", 1, function (state, args) {
+      argCount(iface, "createShader", args, 1);
+      if (state.lost) return null;
+      return wrap(state, WebGLShader, "WebGLShader",
+        call(state, "createShader", toUint(args[0])));
+    });
+    method("shaderSource", 2, function (state, args) {
+      argCount(iface, "shaderSource", args, 2);
+      var id = shaderArg(state, "shaderSource", args[0]);
+      if (id === CROSS || state.lost) return;
+      call(state, "shaderSource", id, domString(args[1]));
+    });
+    method("compileShader", 1, function (state, args) {
+      argCount(iface, "compileShader", args, 1);
+      var id = shaderArg(state, "compileShader", args[0]);
+      if (id === CROSS || state.lost) return;
+      call(state, "compileShader", id);
+    });
+    method("getShaderParameter", 2, function (state, args) {
+      argCount(iface, "getShaderParameter", args, 2);
+      var id = shaderArg(state, "getShaderParameter",
+        args[0]);
+      if (id === CROSS || state.lost) return null;
+      return call(state, "getShaderParameter", id,
+        toUint(args[1]));
+    });
+    method("getShaderInfoLog", 1, function (state, args) {
+      argCount(iface, "getShaderInfoLog", args, 1);
+      var id = shaderArg(state, "getShaderInfoLog", args[0]);
+      if (id === CROSS || state.lost) return null;
+      return call(state, "getShaderInfoLog", id);
+    });
+    method("getShaderSource", 1, function (state, args) {
+      argCount(iface, "getShaderSource", args, 1);
+      var id = shaderArg(state, "getShaderSource", args[0]);
+      if (id === CROSS || state.lost) return null;
+      return call(state, "getShaderSource", id);
+    });
+    method("deleteShader", 1, function (state, args) {
+      argCount(iface, "deleteShader", args, 1);
+      var id = objArg(state, "deleteShader", args[0],
+        "WebGLShader", true);
+      if (id === null || id === CROSS || state.lost) return;
+      call(state, "deleteShader", id);
+      state.objects.delete(id);
+    });
+    method("isShader", 1, function (state, args) {
+      argCount(iface, "isShader", args, 1);
+      var id = objArg(state, "isShader", args[0],
+        "WebGLShader", true);
+      if (id === null || id === CROSS || state.lost) {
+        return false;
+      }
+      return !!call(state, "isShader", id);
+    });
+    method("getShaderPrecisionFormat", 2,
+      function (state, args) {
+        argCount(iface, "getShaderPrecisionFormat", args, 2);
+        if (state.lost) return null;
+        var value = call(state, "getShaderPrecisionFormat",
+          toUint(args[0]), toUint(args[1]));
+        if (value === null || value === undefined) {
+          return null;
+        }
+        var obj = Object.create(
+          WebGLShaderPrecisionFormat.prototype);
+        infoSlots.set(obj, {
+          rangeMin: value.rangeMin,
+          rangeMax: value.rangeMax,
+          precision: value.precision
+        });
+        return obj;
+      });
+    method("createProgram", 0, function (state) {
+      if (state.lost) return null;
+      return wrap(state, WebGLProgram, "WebGLProgram",
+        call(state, "createProgram"));
+    });
+    method("deleteProgram", 1, function (state, args) {
+      argCount(iface, "deleteProgram", args, 1);
+      var id = programArg(state, "deleteProgram", args[0],
+        true);
+      if (id === null || id === CROSS || state.lost) return;
+      call(state, "deleteProgram", id);
+      state.objects.delete(id);
+    });
+    method("isProgram", 1, function (state, args) {
+      argCount(iface, "isProgram", args, 1);
+      var id = programArg(state, "isProgram", args[0],
+        true);
+      if (id === null || id === CROSS || state.lost) {
+        return false;
+      }
+      return !!call(state, "isProgram", id);
+    });
+    method("attachShader", 2, function (state, args) {
+      argCount(iface, "attachShader", args, 2);
+      var p = programArg(state, "attachShader", args[0]);
+      var s = shaderArg(state, "attachShader", args[1]);
+      if (p === CROSS || s === CROSS || state.lost) return;
+      call(state, "attachShader", p, s);
+    });
+    method("detachShader", 2, function (state, args) {
+      argCount(iface, "detachShader", args, 2);
+      var p = programArg(state, "detachShader", args[0]);
+      var s = shaderArg(state, "detachShader", args[1]);
+      if (p === CROSS || s === CROSS || state.lost) return;
+      call(state, "detachShader", p, s);
+    });
+    method("linkProgram", 1, function (state, args) {
+      argCount(iface, "linkProgram", args, 1);
+      var p = programArg(state, "linkProgram", args[0]);
+      if (p === CROSS || state.lost) return;
+      call(state, "linkProgram", p);
+    });
+    method("useProgram", 1, function (state, args) {
+      argCount(iface, "useProgram", args, 1);
+      var p = programArg(state, "useProgram", args[0],
+        true);
+      if (p === CROSS || state.lost) return;
+      call(state, "useProgram", p);
+    });
+    method("getProgramParameter", 2, function (state, args) {
+      argCount(iface, "getProgramParameter", args, 2);
+      var p = programArg(state, "getProgramParameter",
+        args[0]);
+      if (p === CROSS || state.lost) return null;
+      return call(state, "getProgramParameter", p,
+        toUint(args[1]));
+    });
+    method("getProgramInfoLog", 1, function (state, args) {
+      argCount(iface, "getProgramInfoLog", args, 1);
+      var p = programArg(state, "getProgramInfoLog",
+        args[0]);
+      if (p === CROSS || state.lost) return null;
+      return call(state, "getProgramInfoLog", p);
+    });
+    method("validateProgram", 1, function (state, args) {
+      argCount(iface, "validateProgram", args, 1);
+      var p = programArg(state, "validateProgram", args[0]);
+      if (p === CROSS || state.lost) return;
+      call(state, "validateProgram", p);
+    });
+    method("getAttachedShaders", 1, function (state, args) {
+      argCount(iface, "getAttachedShaders", args, 1);
+      var p = programArg(state, "getAttachedShaders",
+        args[0]);
+      if (p === CROSS || state.lost) return null;
+      var ids = call(state, "getAttachedShaders", p);
+      if (ids === null || ids === undefined) return null;
+      return ids.map(function (shaderId) {
+        return wrap(state, WebGLShader, "WebGLShader",
+          shaderId);
+      });
+    });
+    method("bindAttribLocation", 3, function (state, args) {
+      argCount(iface, "bindAttribLocation", args, 3);
+      var p = programArg(state, "bindAttribLocation",
+        args[0]);
+      if (p === CROSS || state.lost) return;
+      call(state, "bindAttribLocation", p,
+        toUint(args[1]), domString(args[2]));
+    });
+    method("getAttribLocation", 2, function (state, args) {
+      argCount(iface, "getAttribLocation", args, 2);
+      var p = programArg(state, "getAttribLocation",
+        args[0]);
+      if (p === CROSS || state.lost) return -1;
+      return call(state, "getAttribLocation", p,
+        domString(args[1]));
+    });
+    method("getUniformLocation", 2, function (state, args) {
+      argCount(iface, "getUniformLocation", args, 2);
+      var p = programArg(state, "getUniformLocation",
+        args[0]);
+      if (p === CROSS || state.lost) return null;
+      var name = domString(args[1]);
+      var key = p + ":" + name;
+      if (state.locations.has(key)) {
+        return state.locations.get(key);
+      }
+      var leaf = call(state, "getUniformLocation", p, name);
+      if (leaf === null || leaf === undefined) return null;
+      var loc = Object.create(
+        WebGLUniformLocation.prototype);
+      locSlots.set(loc,
+        { state: state, program: p, leaf: leaf });
+      state.locations.set(key, loc);
       return loc;
-    };
-    const activeInfo = (value) => {
-      if (value == null) return null;
-      const obj = Object.create(WebGLActiveInfo.prototype);
-      obj.name = value.name;
-      obj.size = value.size;
-      obj.type = value.type;
+    });
+    function activeInfo(value) {
+      if (value === null || value === undefined) {
+        return null;
+      }
+      var obj = Object.create(WebGLActiveInfo.prototype);
+      infoSlots.set(obj, {
+        name: value.name, size: value.size, type: value.type
+      });
       return obj;
-    };
-    ctx.getActiveAttrib = function (p, index) {
-      return activeInfo(call('getActiveAttrib', id(p), index));
-    };
-    ctx.getActiveUniform = function (p, index) {
-      return activeInfo(call('getActiveUniform', id(p), index));
-    };
+    }
+    method("getActiveAttrib", 2, function (state, args) {
+      argCount(iface, "getActiveAttrib", args, 2);
+      var p = programArg(state, "getActiveAttrib", args[0]);
+      if (p === CROSS || state.lost) return null;
+      return activeInfo(call(state, "getActiveAttrib", p,
+        toUint(args[1])));
+    });
+    method("getActiveUniform", 2, function (state, args) {
+      argCount(iface, "getActiveUniform", args, 2);
+      var p = programArg(state, "getActiveUniform",
+        args[0]);
+      if (p === CROSS || state.lost) return null;
+      return activeInfo(call(state, "getActiveUniform", p,
+        toUint(args[1])));
+    });
 
     // Uniforms
-    const setUniform = (loc, kind, values, transpose) => {
-      if (loc == null) return;
-      call('uniform', loc.__program, loc.__leaf, kind, values, !!transpose);
-    };
-    for (const n of [1, 2, 3, 4]) {
-      ctx['uniform' + n + 'f'] = function (loc, ...values) {
-        setUniform(loc, 'f', values.slice(0, n));
-      };
-      ctx['uniform' + n + 'fv'] = function (loc, values) {
-        setUniform(loc, 'f', Array.from(values));
-      };
-      ctx['uniform' + n + 'i'] = function (loc, ...values) {
-        setUniform(loc, 'i', values.slice(0, n).map((v) => v | 0));
-      };
-      ctx['uniform' + n + 'iv'] = function (loc, values) {
-        setUniform(loc, 'i', Array.from(values, (v) => v | 0));
-      };
+    function locArg(state, name, value) {
+      if (value === null || value === undefined) return null;
+      var slot = (typeof value === "object" ||
+        typeof value === "function")
+        ? locSlots.get(value) : undefined;
+      if (!slot) {
+        throw new TypeError("Failed to execute '" + name +
+          "' on '" + iface + "': parameter 1 is not of " +
+          "type 'WebGLUniformLocation'.");
+      }
+      if (slot.state !== state) {
+        state.jsErrors.push(CONSTANTS.INVALID_OPERATION);
+        return CROSS;
+      }
+      return slot;
     }
-    for (const n of [2, 3, 4]) {
-      ctx['uniformMatrix' + n + 'fv'] = function (loc, transpose, values) {
-        setUniform(loc, 'matrix', Array.from(values), transpose);
-      };
+    function setUniform(state, loc, kind, values,
+        transpose) {
+      if (loc === null || loc === CROSS || state.lost) {
+        return;
+      }
+      call(state, "uniform", loc.program, loc.leaf, kind,
+        values, !!transpose);
     }
-    ctx.getUniform = function (p, loc) {
-      if (loc == null) return null;
-      const value = call('getUniform', id(p), loc.__leaf);
+    [1, 2, 3, 4].forEach(function (n) {
+      method("uniform" + n + "f", n + 1,
+        function (state, args) {
+          argCount(iface, "uniform" + n + "f", args, n + 1);
+          var loc = locArg(state, "uniform" + n + "f",
+            args[0]);
+          var values = [];
+          for (var i = 0; i < n; i++) {
+            values.push(toFloat(args[i + 1]));
+          }
+          setUniform(state, loc, "f", values);
+        });
+      method("uniform" + n + "fv", 2,
+        function (state, args) {
+          argCount(iface, "uniform" + n + "fv", args, 2);
+          var loc = locArg(state, "uniform" + n + "fv",
+            args[0]);
+          setUniform(state, loc, "f", seqFloats(args[1]));
+        });
+      method("uniform" + n + "i", n + 1,
+        function (state, args) {
+          argCount(iface, "uniform" + n + "i", args, n + 1);
+          var loc = locArg(state, "uniform" + n + "i",
+            args[0]);
+          var values = [];
+          for (var i = 0; i < n; i++) {
+            values.push(toInt(args[i + 1]));
+          }
+          setUniform(state, loc, "i", values);
+        });
+      method("uniform" + n + "iv", 2,
+        function (state, args) {
+          argCount(iface, "uniform" + n + "iv", args, 2);
+          var loc = locArg(state, "uniform" + n + "iv",
+            args[0]);
+          setUniform(state, loc, "i", seqInts(args[1]));
+        });
+    });
+    [2, 3, 4].forEach(function (n) {
+      method("uniformMatrix" + n + "fv", 3,
+        function (state, args) {
+          argCount(iface, "uniformMatrix" + n + "fv", args,
+            3);
+          var loc = locArg(state,
+            "uniformMatrix" + n + "fv", args[0]);
+          setUniform(state, loc, "matrix",
+            seqFloats(args[2]), args[1]);
+        });
+    });
+    method("getUniform", 2, function (state, args) {
+      argCount(iface, "getUniform", args, 2);
+      var p = programArg(state, "getUniform", args[0]);
+      var loc = locArg(state, "getUniform", args[1]);
+      if (p === CROSS || loc === null || loc === CROSS ||
+          state.lost) {
+        return null;
+      }
+      if (loc.program !== p) {
+        state.jsErrors.push(CONSTANTS.INVALID_OPERATION);
+        return null;
+      }
+      var value = call(state, "getUniform", p, loc.leaf);
       if (Array.isArray(value)) {
         if (value.length === 1) return value[0];
-        // Float vs int arrays are indistinguishable here; the
-        // native side returns numbers either way and pages read
-        // them numerically. Float32Array is the common case.
+        // Float vs int arrays are indistinguishable at
+        // this crossing; Float32Array is the common case
+        // (record 170 note, unchanged).
         return new Float32Array(value);
       }
-      return value;
-    };
+      return value === undefined ? null : value;
+    });
 
     // Textures
-    ctx.createTexture = function () { return wrap(WebGLTexture, call('createTexture')); };
-    ctx.deleteTexture = function (t) {
-      if (t) { call('deleteTexture', id(t)); objects.delete(id(t)); }
-    };
-    ctx.isTexture = function (t) { return !!t && call('isTexture', id(t)); };
-    ctx.bindTexture = function (target, t) { call('bindTexture', target, id(t)); };
-    ctx.texParameteri = function (target, pname, param) {
-      call('texParameteri', target, pname, param);
-    };
-    ctx.texParameterf = function (target, pname, param) {
-      call('texParameterf', target, pname, param);
-    };
-    ctx.getTexParameter = function (target, pname) {
-      return call('getTexParameter', target, pname);
-    };
-    const isImageSource = (value) =>
-      value != null && typeof value === 'object' &&
-      (value instanceof globalThis.HTMLCanvasElement ||
-       value instanceof globalThis.HTMLImageElement ||
-       (typeof globalThis.HTMLVideoElement !== 'undefined' &&
-        value instanceof globalThis.HTMLVideoElement) ||
-       (value.width !== undefined && value.height !== undefined &&
-        value.data !== undefined));
-    ctx.texImage2D = function (...args) {
-      if (args.length === 9) {
-        const [target, level, internal, w, h, border, format, type, pixels] = args;
-        call('texImage2D', target, level, internal, w, h, border, format, type,
-             pixels == null ? null : pixels);
-      } else if (args.length === 6) {
-        const [target, level, internal, format, type, source] = args;
-        if (source && source.data !== undefined && source.width !== undefined) {
-          // ImageData
-          call('texImage2D', target, level, internal, source.width,
-               source.height, 0, format, type, source.data);
-        } else {
-          call('texImage2DSource', target, level, internal, format, type, source);
-        }
+    method("createTexture", 0, function (state) {
+      if (state.lost) return null;
+      return wrap(state, WebGLTexture, "WebGLTexture",
+        call(state, "createTexture"));
+    });
+    method("deleteTexture", 1, function (state, args) {
+      argCount(iface, "deleteTexture", args, 1);
+      var id = objArg(state, "deleteTexture", args[0],
+        "WebGLTexture", true);
+      if (id === null || id === CROSS || state.lost) return;
+      call(state, "deleteTexture", id);
+      state.objects.delete(id);
+    });
+    method("isTexture", 1, function (state, args) {
+      argCount(iface, "isTexture", args, 1);
+      var id = objArg(state, "isTexture", args[0],
+        "WebGLTexture", true);
+      if (id === null || id === CROSS || state.lost) {
+        return false;
       }
-    };
-    ctx.texSubImage2D = function (...args) {
-      if (args.length === 9) {
-        const [target, level, x, y, w, h, format, type, pixels] = args;
-        call('texSubImage2D', target, level, x, y, w, h, format, type, pixels);
-      } else if (args.length === 7) {
-        const [target, level, x, y, format, type, source] = args;
-        if (source && source.data !== undefined && source.width !== undefined) {
-          call('texSubImage2D', target, level, x, y, source.width,
-               source.height, format, type, source.data);
-        } else {
-          call('texSubImage2DSource', target, level, x, y, format, type, source);
-        }
+      return !!call(state, "isTexture", id);
+    });
+    method("bindTexture", 2, function (state, args) {
+      argCount(iface, "bindTexture", args, 2);
+      var id = objArg(state, "bindTexture", args[1],
+        "WebGLTexture", true);
+      if (id === CROSS || state.lost) return;
+      call(state, "bindTexture", toUint(args[0]), id);
+    });
+    method("texParameteri", 3, function (state, args) {
+      argCount(iface, "texParameteri", args, 3);
+      if (state.lost) return;
+      call(state, "texParameteri", toUint(args[0]),
+        toUint(args[1]), toInt(args[2]));
+    });
+    method("texParameterf", 3, function (state, args) {
+      argCount(iface, "texParameterf", args, 3);
+      if (state.lost) return;
+      call(state, "texParameterf", toUint(args[0]),
+        toUint(args[1]), toFloat(args[2]));
+    });
+    method("getTexParameter", 2, function (state, args) {
+      argCount(iface, "getTexParameter", args, 2);
+      if (state.lost) return null;
+      return call(state, "getTexParameter",
+        toUint(args[0]), toUint(args[1]));
+    });
+    function isImageData(value) {
+      return value !== null && typeof value === "object" &&
+        value.data !== undefined &&
+        typeof value.width === "number" &&
+        typeof value.height === "number" &&
+        (typeof G.ImageData === "undefined" ||
+          value instanceof G.ImageData ||
+          ArrayBuffer.isView(value.data) ||
+          Array.isArray(value.data));
+    }
+    method("texImage2D", 6, function (state, args) {
+      if (args.length !== 6 && args.length !== 9) {
+        throw new TypeError("Failed to execute " +
+          "'texImage2D' on '" + iface + "': 6 or 9 " +
+          "arguments required, but only " + args.length +
+          " present.");
       }
-    };
-    ctx.copyTexImage2D = function (...args) { call('copyTexImage2D', ...args); };
-    ctx.copyTexSubImage2D = function (...args) { call('copyTexSubImage2D', ...args); };
+      if (state.lost) return;
+      if (args.length === 9) {
+        call(state, "texImage2D", toUint(args[0]),
+          toInt(args[1]), toInt(args[2]), toInt(args[3]),
+          toInt(args[4]), toInt(args[5]), toUint(args[6]),
+          toUint(args[7]),
+          args[8] === undefined ? null : args[8]);
+      } else if (isImageData(args[5])) {
+        call(state, "texImage2D", toUint(args[0]),
+          toInt(args[1]), toInt(args[2]), args[5].width,
+          args[5].height, 0, toUint(args[3]),
+          toUint(args[4]), args[5].data);
+      } else {
+        call(state, "texImage2DSource", toUint(args[0]),
+          toInt(args[1]), toInt(args[2]), toUint(args[3]),
+          toUint(args[4]), args[5]);
+      }
+    });
+    method("texSubImage2D", 7, function (state, args) {
+      if (args.length !== 7 && args.length !== 9) {
+        throw new TypeError("Failed to execute " +
+          "'texSubImage2D' on '" + iface + "': 7 or 9 " +
+          "arguments required, but only " + args.length +
+          " present.");
+      }
+      if (state.lost) return;
+      if (args.length === 9) {
+        call(state, "texSubImage2D", toUint(args[0]),
+          toInt(args[1]), toInt(args[2]), toInt(args[3]),
+          toInt(args[4]), toInt(args[5]), toUint(args[6]),
+          toUint(args[7]),
+          args[8] === undefined ? null : args[8]);
+      } else if (isImageData(args[6])) {
+        call(state, "texSubImage2D", toUint(args[0]),
+          toInt(args[1]), toInt(args[2]), toInt(args[3]),
+          args[6].width, args[6].height, toUint(args[4]),
+          toUint(args[5]), args[6].data);
+      } else {
+        call(state, "texSubImage2DSource", toUint(args[0]),
+          toInt(args[1]), toInt(args[2]), toInt(args[3]),
+          toUint(args[4]), toUint(args[5]), args[6]);
+      }
+    });
+    method("copyTexImage2D", 8, function (state, args) {
+      argCount(iface, "copyTexImage2D", args, 8);
+      if (state.lost) return;
+      call(state, "copyTexImage2D", toUint(args[0]),
+        toInt(args[1]), toUint(args[2]), toInt(args[3]),
+        toInt(args[4]), toInt(args[5]), toInt(args[6]),
+        toInt(args[7]));
+    });
+    method("copyTexSubImage2D", 8, function (state, args) {
+      argCount(iface, "copyTexSubImage2D", args, 8);
+      if (state.lost) return;
+      call(state, "copyTexSubImage2D", toUint(args[0]),
+        toInt(args[1]), toInt(args[2]), toInt(args[3]),
+        toInt(args[4]), toInt(args[5]), toInt(args[6]),
+        toInt(args[7]));
+    });
+    method("compressedTexImage2D", 7,
+      function (state, args) {
+        argCount(iface, "compressedTexImage2D", args, 7);
+        if (state.lost) return;
+        // No compressed-texture support host-side: the
+        // host queues INVALID_OPERATION for the op.
+        call(state, "compressedTexImage2D",
+          toUint(args[0]), toInt(args[1]), toUint(args[2]),
+          toInt(args[3]), toInt(args[4]), toInt(args[5]),
+          args[6]);
+      });
+    method("compressedTexSubImage2D", 8,
+      function (state, args) {
+        argCount(iface, "compressedTexSubImage2D", args, 8);
+        if (state.lost) return;
+        call(state, "compressedTexSubImage2D",
+          toUint(args[0]), toInt(args[1]), toInt(args[2]),
+          toInt(args[3]), toInt(args[4]), toInt(args[5]),
+          toUint(args[6]), args[7]);
+      });
 
     // Framebuffers / renderbuffers
-    ctx.createFramebuffer = function () {
-      return wrap(WebGLFramebuffer, call('createFramebuffer'));
-    };
-    ctx.deleteFramebuffer = function (f) {
-      if (f) { call('deleteFramebuffer', id(f)); objects.delete(id(f)); }
-    };
-    ctx.isFramebuffer = function (f) { return !!f && call('isFramebuffer', id(f)); };
-    ctx.bindFramebuffer = function (target, f) {
-      call('bindFramebuffer', target, id(f));
-    };
-    ctx.framebufferTexture2D = function (target, attachment, textarget, texture, level) {
-      call('framebufferTexture2D', target, attachment, textarget, id(texture), level);
-    };
-    ctx.framebufferRenderbuffer = function (target, attachment, rbtarget, rb) {
-      call('framebufferRenderbuffer', target, attachment, rbtarget, id(rb));
-    };
-    ctx.getFramebufferAttachmentParameter = function (target, attachment, pname) {
-      const value = call('getFramebufferAttachmentParameter', target, attachment, pname);
-      if (pname === CONSTANTS.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME && value != null) {
-        const type = call('getFramebufferAttachmentParameter', target, attachment,
-                          CONSTANTS.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
-        return wrap(type === CONSTANTS.TEXTURE ? WebGLTexture : WebGLRenderbuffer, value);
+    method("createFramebuffer", 0, function (state) {
+      if (state.lost) return null;
+      return wrap(state, WebGLFramebuffer,
+        "WebGLFramebuffer", call(state, "createFramebuffer"));
+    });
+    method("deleteFramebuffer", 1, function (state, args) {
+      argCount(iface, "deleteFramebuffer", args, 1);
+      var id = objArg(state, "deleteFramebuffer", args[0],
+        "WebGLFramebuffer", true);
+      if (id === null || id === CROSS || state.lost) return;
+      call(state, "deleteFramebuffer", id);
+      state.objects.delete(id);
+    });
+    method("isFramebuffer", 1, function (state, args) {
+      argCount(iface, "isFramebuffer", args, 1);
+      var id = objArg(state, "isFramebuffer", args[0],
+        "WebGLFramebuffer", true);
+      if (id === null || id === CROSS || state.lost) {
+        return false;
       }
-      return value;
-    };
-    ctx.createRenderbuffer = function () {
-      return wrap(WebGLRenderbuffer, call('createRenderbuffer'));
-    };
-    ctx.deleteRenderbuffer = function (r) {
-      if (r) { call('deleteRenderbuffer', id(r)); objects.delete(id(r)); }
-    };
-    ctx.isRenderbuffer = function (r) { return !!r && call('isRenderbuffer', id(r)); };
-    ctx.bindRenderbuffer = function (target, r) {
-      call('bindRenderbuffer', target, id(r));
-    };
-    ctx.renderbufferStorage = function (...args) {
-      call('renderbufferStorage', ...args);
-    };
-    ctx.getRenderbufferParameter = function (target, pname) {
-      return call('getRenderbufferParameter', target, pname);
-    };
+      return !!call(state, "isFramebuffer", id);
+    });
+    method("bindFramebuffer", 2, function (state, args) {
+      argCount(iface, "bindFramebuffer", args, 2);
+      var id = objArg(state, "bindFramebuffer", args[1],
+        "WebGLFramebuffer", true);
+      if (id === CROSS || state.lost) return;
+      call(state, "bindFramebuffer", toUint(args[0]), id);
+    });
+    method("framebufferTexture2D", 5,
+      function (state, args) {
+        argCount(iface, "framebufferTexture2D", args, 5);
+        var id = objArg(state, "framebufferTexture2D",
+          args[3], "WebGLTexture", true);
+        if (id === CROSS || state.lost) return;
+        call(state, "framebufferTexture2D",
+          toUint(args[0]), toUint(args[1]), toUint(args[2]),
+          id, toInt(args[4]));
+      });
+    method("framebufferRenderbuffer", 4,
+      function (state, args) {
+        argCount(iface, "framebufferRenderbuffer", args, 4);
+        var id = objArg(state, "framebufferRenderbuffer",
+          args[3], "WebGLRenderbuffer", true);
+        if (id === CROSS || state.lost) return;
+        call(state, "framebufferRenderbuffer",
+          toUint(args[0]), toUint(args[1]), toUint(args[2]),
+          id);
+      });
+    method("getFramebufferAttachmentParameter", 3,
+      function (state, args) {
+        argCount(iface,
+          "getFramebufferAttachmentParameter", args, 3);
+        if (state.lost) return null;
+        var pname = toUint(args[2]);
+        var value = call(state,
+          "getFramebufferAttachmentParameter",
+          toUint(args[0]), toUint(args[1]), pname);
+        if (pname ===
+            CONSTANTS.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME &&
+            value !== null && value !== undefined) {
+          var type = call(state,
+            "getFramebufferAttachmentParameter",
+            toUint(args[0]), toUint(args[1]),
+            CONSTANTS.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
+          return type === CONSTANTS.TEXTURE
+            ? wrap(state, WebGLTexture, "WebGLTexture",
+                value)
+            : wrap(state, WebGLRenderbuffer,
+                "WebGLRenderbuffer", value);
+        }
+        return value === undefined ? null : value;
+      });
+    method("createRenderbuffer", 0, function (state) {
+      if (state.lost) return null;
+      return wrap(state, WebGLRenderbuffer,
+        "WebGLRenderbuffer",
+        call(state, "createRenderbuffer"));
+    });
+    method("deleteRenderbuffer", 1, function (state, args) {
+      argCount(iface, "deleteRenderbuffer", args, 1);
+      var id = objArg(state, "deleteRenderbuffer", args[0],
+        "WebGLRenderbuffer", true);
+      if (id === null || id === CROSS || state.lost) return;
+      call(state, "deleteRenderbuffer", id);
+      state.objects.delete(id);
+    });
+    method("isRenderbuffer", 1, function (state, args) {
+      argCount(iface, "isRenderbuffer", args, 1);
+      var id = objArg(state, "isRenderbuffer", args[0],
+        "WebGLRenderbuffer", true);
+      if (id === null || id === CROSS || state.lost) {
+        return false;
+      }
+      return !!call(state, "isRenderbuffer", id);
+    });
+    method("bindRenderbuffer", 2, function (state, args) {
+      argCount(iface, "bindRenderbuffer", args, 2);
+      var id = objArg(state, "bindRenderbuffer", args[1],
+        "WebGLRenderbuffer", true);
+      if (id === CROSS || state.lost) return;
+      call(state, "bindRenderbuffer", toUint(args[0]), id);
+    });
+    method("renderbufferStorage", 4, function (state, args) {
+      argCount(iface, "renderbufferStorage", args, 4);
+      if (state.lost) return;
+      call(state, "renderbufferStorage", toUint(args[0]),
+        toUint(args[1]), toInt(args[2]), toInt(args[3]));
+    });
+    method("getRenderbufferParameter", 2,
+      function (state, args) {
+        argCount(iface, "getRenderbufferParameter", args, 2);
+        if (state.lost) return null;
+        return call(state, "getRenderbufferParameter",
+          toUint(args[0]), toUint(args[1]));
+      });
 
-    ctx.readPixels = function (x, y, w, h, format, type, dst) {
-      const bytes = call('readPixels', x, y, w, h, format, type);
-      if (typeof bytes === 'string') {
-        const err = new Error('readPixels: the canvas is tainted by cross-origin data');
+    method("readPixels", 7, function (state, args) {
+      argCount(iface, "readPixels", args, 7);
+      if (state.lost) return;
+      var dst = args[6];
+      if (dst === null || dst === undefined ||
+          !ArrayBuffer.isView(dst)) {
+        throw new TypeError("Failed to execute " +
+          "'readPixels' on '" + iface + "': parameter 7 " +
+          "is not of type 'ArrayBufferView'.");
+      }
+      var bytes = call(state, "readPixels", toInt(args[0]),
+        toInt(args[1]), toInt(args[2]), toInt(args[3]),
+        toUint(args[4]), toUint(args[5]));
+      if (typeof bytes === "string") {
+        var err = new Error("readPixels: the canvas is " +
+          "tainted by cross-origin data");
         err.name = bytes;
         throw err;
       }
-      if (bytes && dst) {
-        dst.set(bytes.subarray(0, Math.min(bytes.length, dst.length)));
+      if (bytes) {
+        var count = Math.min(bytes.length, dst.length);
+        for (var i = 0; i < count; i++) dst[i] = bytes[i];
       }
-    };
+    });
+  }
+  defineContextMethods(WebGLRenderingContext.prototype,
+    "WebGLRenderingContext");
+  defineContextMethods(WebGL2RenderingContext.prototype,
+    "WebGL2RenderingContext");
 
+  // WebGL2-only methods: shape on the prototype. No
+  // instance can exist (no WebGL2 host), so every call
+  // is an Illegal invocation, never a fake result.
+  var WEBGL2_METHODS = [
+    ["copyBufferSubData", 5], ["getBufferSubData", 3],
+    ["blitFramebuffer", 10], ["framebufferTextureLayer", 5],
+    ["invalidateFramebuffer", 2],
+    ["invalidateSubFramebuffer", 6],
+    ["readBuffer", 1],
+    ["getInternalformatParameter", 3],
+    ["renderbufferStorageMultisample", 5],
+    ["texStorage2D", 5], ["texStorage3D", 6],
+    ["texImage3D", 10], ["texSubImage3D", 11],
+    ["copyTexSubImage3D", 9],
+    ["compressedTexImage3D", 9],
+    ["compressedTexSubImage3D", 10],
+    ["getFragDataLocation", 2],
+    ["uniform1ui", 2], ["uniform2ui", 3],
+    ["uniform3ui", 4], ["uniform4ui", 5],
+    ["uniform1uiv", 2], ["uniform2uiv", 2],
+    ["uniform3uiv", 2], ["uniform4uiv", 2],
+    ["uniformMatrix2x3fv", 3], ["uniformMatrix3x2fv", 3],
+    ["uniformMatrix2x4fv", 3], ["uniformMatrix4x2fv", 3],
+    ["uniformMatrix3x4fv", 3], ["uniformMatrix4x3fv", 3],
+    ["vertexAttribI4i", 5], ["vertexAttribI4iv", 2],
+    ["vertexAttribI4ui", 5], ["vertexAttribI4uiv", 2],
+    ["vertexAttribIPointer", 5],
+    ["vertexAttribDivisor", 2],
+    ["drawArraysInstanced", 4],
+    ["drawElementsInstanced", 5],
+    ["drawRangeElements", 6],
+    ["drawBuffers", 1], ["clearBufferfv", 3],
+    ["clearBufferiv", 3], ["clearBufferuiv", 3],
+    ["clearBufferfi", 4],
+    ["createQuery", 0], ["deleteQuery", 1],
+    ["isQuery", 1], ["beginQuery", 2], ["endQuery", 1],
+    ["getQuery", 2], ["getQueryParameter", 2],
+    ["createSampler", 0], ["deleteSampler", 1],
+    ["isSampler", 1], ["bindSampler", 2],
+    ["samplerParameteri", 3], ["samplerParameterf", 3],
+    ["getSamplerParameter", 2],
+    ["fenceSync", 2], ["isSync", 1], ["deleteSync", 1],
+    ["clientWaitSync", 3], ["waitSync", 3],
+    ["getSyncParameter", 2],
+    ["createTransformFeedback", 0],
+    ["deleteTransformFeedback", 1],
+    ["isTransformFeedback", 1],
+    ["bindTransformFeedback", 2],
+    ["beginTransformFeedback", 1],
+    ["endTransformFeedback", 0],
+    ["transformFeedbackVaryings", 3],
+    ["getTransformFeedbackVarying", 2],
+    ["pauseTransformFeedback", 0],
+    ["resumeTransformFeedback", 0],
+    ["bindBufferBase", 3], ["bindBufferRange", 5],
+    ["getIndexedParameter", 2],
+    ["getUniformIndices", 2], ["getActiveUniforms", 3],
+    ["getUniformBlockIndex", 2],
+    ["getActiveUniformBlockParameter", 3],
+    ["getActiveUniformBlockName", 2],
+    ["uniformBlockBinding", 3],
+    ["createVertexArray", 0], ["deleteVertexArray", 1],
+    ["isVertexArray", 1], ["bindVertexArray", 1]
+  ];
+  WEBGL2_METHODS.forEach(function (spec) {
+    var name = spec[0];
+    defMethod(WebGL2RenderingContext.prototype, name,
+      spec[1], function () {
+        throw illegalInvocation("WebGL2RenderingContext",
+          name);
+      });
+  });
+
+  // ---------- context creation ----------
+  // Shared by both engines' getContext: QuickJS
+  // (bindings/webgl.rs) and tok (dom_prelude getContext)
+  // call webglParseAttrs so validation cannot diverge.
+  // Returns the host createContext argument array:
+  // [alpha, depth, stencil, antialias,
+  //  premultipliedAlpha, preserveDrawingBuffer,
+  //  powerPreference, failIfMajorPerformanceCaveat].
+  registry.webglParseAttrs = function (attrs) {
+    if (attrs === undefined || attrs === null) {
+      attrs = {};
+    }
+    if (typeof attrs !== "object" &&
+        typeof attrs !== "function") {
+      throw new TypeError("Failed to execute " +
+        "'getContext' on 'HTMLCanvasElement': parameter " +
+        "2 is not of type 'WebGLContextAttributes'.");
+    }
+    function boolField(name, fallback) {
+      var value = attrs[name];
+      return value === undefined ? fallback : !!value;
+    }
+    var power = attrs.powerPreference;
+    if (power === undefined) {
+      power = "default";
+    } else {
+      power = domString(power);
+      if (power !== "default" && power !== "low-power" &&
+          power !== "high-performance") {
+        throw new TypeError("Failed to execute " +
+          "'getContext' on 'HTMLCanvasElement': The " +
+          "provided value '" + power + "' is not a valid " +
+          "enum value of type WebGLPowerPreference.");
+      }
+    }
+    // desynchronized is accepted and ignored: the host
+    // reports desynchronized:false in
+    // getContextAttributes, which is the truth.
+    void attrs.desynchronized;
+    return [
+      boolField("alpha", true),
+      boolField("depth", true),
+      boolField("stencil", false),
+      boolField("antialias", true),
+      boolField("premultipliedAlpha", true),
+      boolField("preserveDrawingBuffer", false),
+      power,
+      boolField("failIfMajorPerformanceCaveat", false)
+    ];
+  };
+  registry.webglCreationError = function (canvas, message) {
+    fireContextEvent(canvas, "webglcontextcreationerror",
+      false, message || "");
+  };
+
+  // Factory called from getContext('webgl') once the
+  // host created the context: `dispatch(op, argsArray)`
+  // is the native crossing; `canvas` is the element.
+  // Worker/SW realms: WebGL is Window-only until
+  // OffscreenCanvas lands (R16), matching QuickJS where
+  // the shim is never installed in a worker. The tok
+  // worker overlay re-invokes this after turning the
+  // page realm into a worker scope.
+  Object.defineProperty(G, "__plutoWebGlApplyWorker", {
+    writable: true, configurable: true,
+    value: function () {
+      ["WebGLObject", "WebGLBuffer", "WebGLTexture",
+       "WebGLProgram", "WebGLShader", "WebGLFramebuffer",
+       "WebGLRenderbuffer", "WebGLUniformLocation",
+       "WebGLActiveInfo", "WebGLShaderPrecisionFormat",
+       "WebGLRenderingContext", "WebGL2RenderingContext",
+       "WebGLVertexArrayObject", "WebGLQuery",
+       "WebGLSampler", "WebGLSync",
+       "WebGLTransformFeedback", "WebGLContextEvent",
+       "OES_standard_derivatives",
+       "OES_element_index_uint", "WEBGL_lose_context",
+       "WEBGL_debug_renderer_info"].forEach(
+        function (name) {
+          try { delete G[name]; } catch (e) { /* locked */ }
+        });
+    }
+  });
+
+  registry.createWebGlContext = function (canvas, dispatch) {
+    var ctx = Object.create(
+      WebGLRenderingContext.prototype);
+    var state = {
+      canvas: canvas,
+      dispatch: dispatch,
+      objects: new Map(),
+      locations: new Map(),
+      extensions: new Map(),
+      jsErrors: [],
+      lost: false,
+      restoreAllowed: false
+    };
+    ctxSlots.set(ctx, state);
     return ctx;
   };
 })();

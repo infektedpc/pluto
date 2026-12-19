@@ -61,17 +61,40 @@
 //! script's directory rejects unless the script response
 //! carries a `Service-Worker-Allowed` header widening it.
 //!
+//! # Shape (round R10)
+//!
+//! The JS faces are spec-shaped by
+//! `service_worker_family.js` (one implementation verbatim
+//! in both engines; tok-js prelude part 22): container /
+//! registration / worker / cache / clients / managers /
+//! ExtendableEvent family with illegal ctors, interface
+//! prototypes, tags, descriptors and brand checks over the
+//! native objects this module creates. Cache matching is
+//! Vary-aware in the backend (stored request headers;
+//! `ignoreSearch` / `ignoreMethod` / `ignoreVary` honoured,
+//! multiple same-URL entries differing by Vary coexist), and
+//! dedicated workers get Cache Storage sharing the tab's
+//! store. `isSecureContext` reports the truth for the
+//! current location; gating is still not enforced (above).
+//!
 //! # What is NOT built (named, not faked)
 //!
 //! Push notifications, background/periodic sync, navigation
 //! preload (`event.preloadResponse` is a promise of
-//! `undefined`), `client.navigate()`, module service workers
-//! (classic only), `updateViaCache`, idle worker stop/restart,
-//! `waitUntil` lifetime extension on fetch events (the
-//! response is not held for it), redirect following for
-//! `respondWith` 3xx responses, and cross-process coordination
-//! (two renderer processes with the same scope each run their
-//! own realm; the profile files are last-writer-wins).
+//! `undefined`; the managers exist with honest
+//! `NotSupportedError` rejections), notifications,
+//! `clients.openWindow`, `WindowClient.focus` /
+//! `client.navigate()`, module service workers (classic
+//! only; registering one rejects), `updateViaCache`
+//! (validated, host always behaves as `imports`), idle
+//! worker stop/restart, `waitUntil` lifetime extension on
+//! fetch/message events (the response is not held for it),
+//! message-port transfer (`event.ports` is `[]`), redirect
+//! following for `respondWith` 3xx responses, Cache
+//! `addAll` atomicity against quota failure mid-batch, and
+//! cross-process coordination (two renderer processes with
+//! the same scope each run their own realm; the profile
+//! files are last-writer-wins).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -132,15 +155,36 @@ pub struct PersistedRegistration {
 }
 
 /// One Cache Storage entry: a stored request/response pair.
-/// The request is keyed by URL (method is always GET — `put`
-/// rejects non-GET, per spec).
+/// The request method is always GET (`put` rejects non-GET,
+/// per spec); its headers are kept so `Vary` matching (round
+/// R10) compares the stored request against the query
+/// request in Rust, never in page JS. Entries persisted
+/// before R10 load with empty request headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedResponseData {
     pub url: String,
     pub status: u16,
     pub status_text: String,
     pub headers: Vec<(String, String)>,
+    pub request_headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+/// One Cache Storage query (`CacheQueryOptions` plus the
+/// query request's headers for `Vary` matching).
+/// `ignore_method` is resolved JS-side (a non-GET query
+/// never reaches the backend unless it is set).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheQuery {
+    pub ignore_search: bool,
+    pub ignore_vary: bool,
+    pub request_headers: Vec<(String, String)>,
+}
+
+impl CacheQuery {
+    pub fn exact() -> Self {
+        Self::default()
+    }
 }
 
 /// Why a cache write failed.
@@ -175,16 +219,16 @@ pub trait SwBackend: Send + Sync {
         origin: &str,
         name: Option<&str>,
         url: &str,
-        ignore_search: bool,
+        query: &CacheQuery,
     ) -> Option<CachedResponseData>;
     fn cache_match_all(
         &self,
         origin: &str,
         name: &str,
         url: Option<&str>,
-        ignore_search: bool,
+        query: &CacheQuery,
     ) -> Vec<CachedResponseData>;
-    fn cache_delete_entry(&self, origin: &str, name: &str, url: &str, ignore_search: bool) -> bool;
+    fn cache_delete_entry(&self, origin: &str, name: &str, url: &str, query: &CacheQuery) -> bool;
     fn cache_keys(&self, origin: &str, name: &str) -> Vec<String>;
 }
 
@@ -199,6 +243,62 @@ pub fn cache_url_matches(stored: &str, query: &str, ignore_search: bool) -> bool
     }
     let strip = |u: &str| u.split(['?', '#']).next().unwrap_or(u).to_string();
     strip(stored) == strip(query)
+}
+
+/// Combined value of `name` in a header list (duplicates
+/// join with ", ", names case-insensitive), or `None` when
+/// absent — absent and present-but-empty stay distinct for
+/// `Vary` comparison.
+fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
+    let mut values = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim());
+    let first = values.next()?;
+    let mut combined = first.to_string();
+    for value in values {
+        combined.push_str(", ");
+        combined.push_str(value);
+    }
+    Some(combined)
+}
+
+/// `Vary` matching: the stored response's `Vary` field
+/// names must read identically on the stored request and
+/// the query request. `Vary: *` never matches (`put`
+/// rejects storing it; a persisted entry could carry it).
+pub fn cache_vary_matches(entry: &CachedResponseData, query_headers: &[(String, String)]) -> bool {
+    let Some(vary) = header_value(&entry.headers, "vary") else {
+        return true;
+    };
+    for field in vary.split(',') {
+        let field = field.trim().to_ascii_lowercase();
+        if field.is_empty() {
+            continue;
+        }
+        if field == "*" {
+            return false;
+        }
+        if header_value(&entry.request_headers, &field) != header_value(query_headers, &field) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Full query match for one entry: URL (with
+/// `ignore_search`) plus `Vary` (unless `ignore_vary`).
+pub fn cache_entry_matches(entry: &CachedResponseData, url: &str, query: &CacheQuery) -> bool {
+    cache_url_matches(&entry.url, url, query.ignore_search)
+        && (query.ignore_vary || cache_vary_matches(entry, &query.request_headers))
+}
+
+/// Whether `cache_put` replaces `old` with `entry`: same
+/// URL and the stored response's `Vary` matches the new
+/// request (spec batch-cache delete-then-add, so entries
+/// for one URL that differ only by `Vary` coexist).
+pub fn cache_put_replaces(old: &CachedResponseData, entry: &CachedResponseData) -> bool {
+    old.url == entry.url && cache_vary_matches(old, &entry.request_headers)
 }
 
 /// The in-memory [`SwBackend`]: the default until the engine
@@ -297,16 +397,16 @@ impl SwBackend for MemorySwBackend {
             caches.push((name.to_string(), Vec::new()));
         }
         // Quota: total body bytes for the origin, with the
-        // entry being replaced not double-counted.
+        // entries being replaced not double-counted.
         let mut total: usize = caches
             .iter()
             .flat_map(|(_, entries)| entries.iter())
             .map(|e| e.body.len())
             .sum();
-        if let Some((_, entries)) = caches.iter().find(|(n, _)| n == name)
-            && let Some(old) = entries.iter().find(|e| e.url == entry.url)
-        {
-            total -= old.body.len();
+        if let Some((_, entries)) = caches.iter().find(|(n, _)| n == name) {
+            for old in entries.iter().filter(|e| cache_put_replaces(e, &entry)) {
+                total -= old.body.len();
+            }
         }
         if total + entry.body.len() > CACHE_QUOTA_BYTES {
             return Err(CacheError::QuotaExceeded);
@@ -316,11 +416,8 @@ impl SwBackend for MemorySwBackend {
             .find(|(n, _)| n == name)
             .expect("cache created above")
             .1;
-        if let Some(old) = entries.iter_mut().find(|e| e.url == entry.url) {
-            *old = entry;
-        } else {
-            entries.push(entry);
-        }
+        entries.retain(|e| !cache_put_replaces(e, &entry));
+        entries.push(entry);
         Ok(())
     }
 
@@ -329,7 +426,7 @@ impl SwBackend for MemorySwBackend {
         origin: &str,
         name: Option<&str>,
         url: &str,
-        ignore_search: bool,
+        query: &CacheQuery,
     ) -> Option<CachedResponseData> {
         let inner = self.inner.lock().unwrap();
         let caches = inner.caches.get(origin)?;
@@ -337,10 +434,7 @@ impl SwBackend for MemorySwBackend {
             if name.is_some_and(|n| n != cache_name) {
                 continue;
             }
-            if let Some(entry) = entries
-                .iter()
-                .find(|e| cache_url_matches(&e.url, url, ignore_search))
-            {
+            if let Some(entry) = entries.iter().find(|e| cache_entry_matches(e, url, query)) {
                 return Some(entry.clone());
             }
         }
@@ -352,7 +446,7 @@ impl SwBackend for MemorySwBackend {
         origin: &str,
         name: &str,
         url: Option<&str>,
-        ignore_search: bool,
+        query: &CacheQuery,
     ) -> Vec<CachedResponseData> {
         let inner = self.inner.lock().unwrap();
         let Some(caches) = inner.caches.get(origin) else {
@@ -363,12 +457,12 @@ impl SwBackend for MemorySwBackend {
         };
         entries
             .iter()
-            .filter(|e| url.is_none_or(|u| cache_url_matches(&e.url, u, ignore_search)))
+            .filter(|e| url.is_none_or(|u| cache_entry_matches(e, u, query)))
             .cloned()
             .collect()
     }
 
-    fn cache_delete_entry(&self, origin: &str, name: &str, url: &str, ignore_search: bool) -> bool {
+    fn cache_delete_entry(&self, origin: &str, name: &str, url: &str, query: &CacheQuery) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let Some(caches) = inner.caches.get_mut(origin) else {
             return false;
@@ -377,7 +471,7 @@ impl SwBackend for MemorySwBackend {
             return false;
         };
         let before = entries.len();
-        entries.retain(|e| !cache_url_matches(&e.url, url, ignore_search));
+        entries.retain(|e| !cache_entry_matches(e, url, query));
         entries.len() != before
     }
 
@@ -886,7 +980,7 @@ impl SwManager {
     pub fn match_clients(&self, scope: &str, include_uncontrolled: bool) -> Vec<(String, String)> {
         let inner = self.inner.lock().unwrap();
         let scope_origin = Origin::from_url(scope);
-        inner
+        let mut clients: Vec<(u64, String)> = inner
             .clients
             .iter()
             .filter(|(_, client)| {
@@ -894,7 +988,14 @@ impl SwManager {
                     || (include_uncontrolled
                         && Origin::from_url(&client.url).is_same_origin(&scope_origin))
             })
-            .map(|(id, client)| (id.to_string(), client.url.clone()))
+            .map(|(id, client)| (*id, client.url.clone()))
+            .collect();
+        // Deterministic order (the map is unordered): by
+        // client id, the tab creation order the ids encode.
+        clients.sort_by_key(|(id, _)| *id);
+        clients
+            .into_iter()
+            .map(|(id, url)| (id.to_string(), url))
             .collect()
     }
 
@@ -1255,7 +1356,12 @@ impl SwManager {
     pub fn all_registrations(&self) -> Vec<RegistrationInfo> {
         let mut inner = self.inner.lock().unwrap();
         Self::ensure_loaded(&mut inner);
-        inner.registrations.values().map(|r| r.info()).collect()
+        // Deterministic order (the map is unordered): by
+        // scope. Registration order is not tracked.
+        let mut infos: Vec<RegistrationInfo> =
+            inner.registrations.values().map(|r| r.info()).collect();
+        infos.sort_by(|a, b| a.scope.cmp(&b.scope));
+        infos
     }
 
     /// `navigator.serviceWorker.ready`: the active registration
@@ -2536,8 +2642,19 @@ fn dispatch_sw_message(
             .globals()
             .get("__pluto_sw_make_client")
             .map_err(|e| e.to_string())?;
+        let client_url = client_id
+            .as_deref()
+            .and_then(|id| {
+                start
+                    .manager
+                    .match_clients(&start.scope, true)
+                    .into_iter()
+                    .find(|(client_id, _)| client_id == id)
+                    .map(|(_, url)| url)
+            })
+            .unwrap_or_default();
         let source: Value = make_source
-            .call((client_id.clone().unwrap_or_default(), ""))
+            .call((client_id.clone().unwrap_or_default(), client_url))
             .map_err(|e| e.to_string())?;
         event_obj.set("source", source).map_err(|e| e.to_string())?;
         let dispatch: Function = ctx
@@ -2665,6 +2782,8 @@ const CACHE_SHIM_JS: &str = r#"
     url: resolveUrl(input),
     method: (input && typeof input === 'object' && input.method)
       ? String(input.method).toUpperCase() : 'GET',
+    headers: (input && typeof input === 'object' && input.headers)
+      ? headersJson(input.headers) : '[]',
   });
   const headersJson = (headers) => {
     const out = [];
@@ -2721,7 +2840,11 @@ const CACHE_SHIM_JS: &str = r#"
     async _put(info, response) {
       const body = await response.arrayBuffer();
       const ok = host().put(this._name, info.url, response.status | 0,
-        String(response.statusText || ''), headersJson(response.headers), body);
+        String(response.statusText || ''),
+        JSON.stringify({
+          headers: JSON.parse(headersJson(response.headers)),
+          requestHeaders: JSON.parse(info.headers || '[]'),
+        }), body);
       if (!ok) {
         throw new DOMException('Cache Storage quota exceeded', 'QuotaExceededError');
       }
@@ -2732,19 +2855,21 @@ const CACHE_SHIM_JS: &str = r#"
         return undefined;
       }
       const found = host().match(this._name, info.url,
-        !!(options && options.ignoreSearch));
+        !!(options && options.ignoreSearch),
+        !!(options && options.ignoreVary), info.headers);
       return found === null || found === undefined ? undefined : found;
     }
     async matchAll(request, options) {
       if (request === undefined) {
-        return host().matchAll(this._name, null, false);
+        return host().matchAll(this._name, null, false, false, '[]');
       }
       const info = reqInfo(request);
       if (info.method !== 'GET' && !(options && options.ignoreMethod)) {
         return [];
       }
       return host().matchAll(this._name, info.url,
-        !!(options && options.ignoreSearch));
+        !!(options && options.ignoreSearch),
+        !!(options && options.ignoreVary), info.headers);
     }
     async delete(request, options) {
       const info = reqInfo(request);
@@ -2752,18 +2877,32 @@ const CACHE_SHIM_JS: &str = r#"
         return false;
       }
       return host().deleteEntry(this._name, info.url,
-        !!(options && options.ignoreSearch));
+        !!(options && options.ignoreSearch),
+        !!(options && options.ignoreVary), info.headers);
     }
     async keys(request, options) {
-      let urls = JSON.parse(host().keys(this._name));
-      if (request !== undefined) {
+      let urls;
+      if (request === undefined) {
+        urls = JSON.parse(host().keys(this._name, null, false, false, '[]'));
+      } else {
         const info = reqInfo(request);
-        const ignoreSearch = !!(options && options.ignoreSearch);
-        const strip = (u) => u.split(/[?#]/)[0];
-        urls = urls.filter((u) => u === info.url ||
-          (ignoreSearch && strip(u) === strip(info.url)));
+        if (info.method !== 'GET' && !(options && options.ignoreMethod)) {
+          return [];
+        }
+        urls = JSON.parse(host().keys(this._name, info.url,
+          !!(options && options.ignoreSearch),
+          !!(options && options.ignoreVary), info.headers));
       }
-      return urls.map((u) => host().makeRequest(u));
+      return urls.map((entry) => {
+        // Stored requests carry their headers (Vary
+        // entries differ only by them).
+        try {
+          return new Request(entry.url,
+            { headers: entry.headers });
+        } catch (e) {
+          return host().makeRequest(entry.url);
+        }
+      });
     }
   }
   class CacheStorage {
@@ -2780,8 +2919,11 @@ const CACHE_SHIM_JS: &str = r#"
       if (info.method !== 'GET' && !(options && options.ignoreMethod)) {
         return undefined;
       }
-      const found = host().match(null, info.url,
-        !!(options && options.ignoreSearch));
+      const cacheName = options && options.cacheName !== undefined
+        ? String(options.cacheName) : null;
+      const found = host().match(cacheName, info.url,
+        !!(options && options.ignoreSearch),
+        !!(options && options.ignoreVary), info.headers);
       return found === null || found === undefined ? undefined : found;
     }
   }
@@ -2914,6 +3056,8 @@ fn install_caches<'js>(
                     unsafe { buf.as_bytes() }.map(|b| b.to_vec())
                 })
                 .unwrap_or_default();
+            let headers_value: serde_json::Value =
+                serde_json::from_str(&headers_json).unwrap_or_default();
             manager
                 .manager()
                 .backend()
@@ -2924,7 +3068,10 @@ fn install_caches<'js>(
                         url,
                         status: status as u16,
                         status_text,
-                        headers: parse_headers_json(&headers_json),
+                        headers: parse_headers_json(&headers_value["headers"].to_string()),
+                        request_headers: parse_headers_json(
+                            &headers_value["requestHeaders"].to_string(),
+                        ),
                         body: bytes,
                     },
                 )
@@ -2938,16 +3085,22 @@ fn install_caches<'js>(
         host_fn!("match", move |ctx: Ctx<'js>,
                                 name: Value<'js>,
                                 url: String,
-                                ignore_search: bool|
+                                ignore_search: bool,
+                                ignore_vary: bool,
+                                request_headers_json: String|
               -> rquickjs::Result<Value<'js>> {
             let (origin, _) = origin.origin_and_base();
             let name = name.as_string().and_then(|s| s.to_string().ok());
-            match manager.manager().backend().cache_match(
-                &origin,
-                name.as_deref(),
-                &url,
+            let query = CacheQuery {
                 ignore_search,
-            ) {
+                ignore_vary,
+                request_headers: parse_headers_json(&request_headers_json),
+            };
+            match manager
+                .manager()
+                .backend()
+                .cache_match(&origin, name.as_deref(), &url, &query)
+            {
                 Some(entry) => make_response(&ctx, &entry),
                 None => Ok(js_null(&ctx)),
             }
@@ -2960,16 +3113,22 @@ fn install_caches<'js>(
         host_fn!("matchAll", move |ctx: Ctx<'js>,
                                    name: String,
                                    url: Value<'js>,
-                                   ignore_search: bool|
+                                   ignore_search: bool,
+                                   ignore_vary: bool,
+                                   request_headers_json: String|
               -> rquickjs::Result<Value<'js>> {
             let (origin, _) = origin.origin_and_base();
             let url = url.as_string().and_then(|s| s.to_string().ok());
-            let entries = manager.manager().backend().cache_match_all(
-                &origin,
-                &name,
-                url.as_deref(),
+            let query = CacheQuery {
                 ignore_search,
-            );
+                ignore_vary,
+                request_headers: parse_headers_json(&request_headers_json),
+            };
+            let entries =
+                manager
+                    .manager()
+                    .backend()
+                    .cache_match_all(&origin, &name, url.as_deref(), &query);
             let arr = Array::new(ctx.clone())?;
             for (i, entry) in entries.iter().enumerate() {
                 arr.set(i, make_response(&ctx, entry)?)?;
@@ -2982,22 +3141,53 @@ fn install_caches<'js>(
         let origin = Rc::clone(&origin);
         host_fn!("deleteEntry", move |name: String,
                                       url: String,
-                                      ignore_search: bool|
+                                      ignore_search: bool,
+                                      ignore_vary: bool,
+                                      request_headers_json: String|
               -> bool {
             let (origin, _) = origin.origin_and_base();
+            let query = CacheQuery {
+                ignore_search,
+                ignore_vary,
+                request_headers: parse_headers_json(&request_headers_json),
+            };
             manager
                 .manager()
                 .backend()
-                .cache_delete_entry(&origin, &name, &url, ignore_search)
+                .cache_delete_entry(&origin, &name, &url, &query)
         });
     }
     {
         let manager = manager.clone();
         let origin = Rc::clone(&origin);
-        host_fn!("keys", move |name: String| -> String {
+        host_fn!("keys", move |name: String,
+                               url: Value<'js>,
+                               ignore_search: bool,
+                               ignore_vary: bool,
+                               request_headers_json: String|
+              -> String {
             let (origin, _) = origin.origin_and_base();
-            serde_json::to_string(&manager.manager().backend().cache_keys(&origin, &name))
-                .unwrap_or_else(|_| "[]".to_string())
+            let backend = manager.manager().backend();
+            // Stored requests with their headers, in
+            // insertion order; filtered keys are the
+            // entries the query matches (Vary included).
+            let query = CacheQuery {
+                ignore_search,
+                ignore_vary,
+                request_headers: parse_headers_json(&request_headers_json),
+            };
+            let url_text = url.as_string().and_then(|s| s.to_string().ok());
+            let entries = backend.cache_match_all(&origin, &name, url_text.as_deref(), &query);
+            let keys: Vec<serde_json::Value> = entries
+                .into_iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "url": entry.url,
+                        "headers": entry.request_headers,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&keys).unwrap_or_else(|_| "[]".to_string())
         });
     }
     host.set("bypassFetch", bypass_fetch)
@@ -3009,6 +3199,49 @@ fn install_caches<'js>(
     ctx.eval::<(), _>(CACHE_SHIM_JS)
         .map_err(|e| format!("cache shim: {e}"))?;
     Ok(())
+}
+
+/// Install `caches` in a dedicated-worker realm (round
+/// R10: the tok worker realm always had the prelude
+/// caches; QuickJS workers had none). Origin is the
+/// creator origin and the manager is the tab's, both
+/// Rust-side; `add`/`addAll` ride the worker `fetch`
+/// (the tab backend, so a controlling service worker
+/// intercepts exactly as it intercepts worker fetch).
+/// The family shape is applied by the caller afterwards
+/// (`__plutoSwFamilyApplyWorker`).
+pub fn install_worker_caches<'js>(
+    ctx: &Ctx<'js>,
+    bindings: &Rc<RefCell<BindingState>>,
+    creator_origin: &str,
+    script_url: &str,
+) -> Result<(), String> {
+    let bypass_fetch: Function = ctx
+        .eval("(url) => fetch(url, { headers: { 'cache-control': 'no-cache' } })")
+        .map_err(|e| format!("worker cache bypass fetch: {e}"))?;
+    let make_request: Function = ctx
+        .eval("(url) => new Request(url)")
+        .map_err(|e| format!("worker cache makeRequest: {e}"))?;
+    install_caches(
+        ctx,
+        ManagerSource::Page(Rc::clone(bindings)),
+        CacheOrigin::Fixed {
+            origin: creator_origin.to_string(),
+            base_url: script_url.to_string(),
+        },
+        |ctx: &Ctx<'js>, entry: &CachedResponseData| {
+            let make: Function = ctx.globals().get("__pluto_worker_response")?;
+            let body = ArrayBuffer::new_copy(ctx.clone(), entry.body.as_slice())?;
+            make.call((
+                entry.status as f64,
+                entry.status_text.clone(),
+                serde_json::to_string(&entry.headers).unwrap_or_else(|_| "[]".to_string()),
+                body.into_value(),
+            ))
+        },
+        bypass_fetch,
+        make_request,
+    )
 }
 
 // ------------------------------------------------- SW global scope
@@ -3523,6 +3756,14 @@ fn install_sw_globals_in<'js>(
         crate::bindings::indexed_db::IdbOrigin::Fixed(Origin::from_url(&script_url).serialize()),
     )
     .map_err(|e| format!("install indexedDB: {e}"))?;
+    crate::bindings::opfs::install_opfs_host(
+        &ctx,
+        &bindings,
+        crate::bindings::indexed_db::IdbOrigin::Fixed(Origin::from_url(&script_url).serialize()),
+    )
+    .map_err(|e| format!("install OPFS host: {e}"))?;
+    crate::bindings::webcodecs::install_webcodecs_host(&ctx)
+        .map_err(|e| format!("install WebCodecs host: {e}"))?;
 
     // --- scope shape shim (self/location/navigator/console) ---
     let parsed = url::Url::parse(&script_url).ok();
@@ -3608,7 +3849,9 @@ globalThis.btoa = function (input) {{
   const str = String(input);
   let out = '';
   for (let i = 0; i < str.length; i += 3) {{
-    const a = str.charCodeAt(i), b = str.charCodeAt(i + 1), c = str.charCodeAt(i + 2);
+    const a = str.charCodeAt(i);
+    const b = i + 1 < str.length ? str.charCodeAt(i + 1) : undefined;
+    const c = i + 2 < str.length ? str.charCodeAt(i + 2) : undefined;
     if (a > 255 || (b !== undefined && b > 255) || (c !== undefined && c > 255)) {{
       throw new DOMException('btoa: string contains characters outside Latin1', 'InvalidCharacterError');
     }}
@@ -3632,6 +3875,13 @@ globalThis.btoa = function (input) {{
         Some(crate::bindings::blob::origin_of(&scope).unwrap_or_else(|| "null".to_string()));
     crate::bindings::broadcast::install_broadcast(&ctx, &bindings)
         .map_err(|e| format!("install BroadcastChannel bridge: {e}"))?;
+    // Round R12: navigator.permissions/storage in the
+    // SW realm, same adoption path as workers.
+    if fetch_backend.is_some() {
+        bindings.borrow_mut().fetch_backend = fetch_backend.clone();
+    }
+    crate::bindings::permissions::install_navigator_permissions_storage(&ctx, &bindings)
+        .map_err(|e| format!("install sw permissions/storage: {e}"))?;
     crate::bindings::api178::install_api178(&ctx, "sw")
         .map_err(|e| format!("install record-178 API surface: {e}"))?;
 
@@ -4039,6 +4289,15 @@ globalThis.btoa = function (input) {{
             make_request,
         )?;
     }
+    // Round R10 shape family (service_worker_family.js,
+    // installed by api178 before the SW globals existed):
+    // adopt registration/clients/caches + the event
+    // classes now that the native objects are in place.
+    ctx.eval::<(), _>(
+        "globalThis.__plutoSwFamilyApplySw && \
+         globalThis.__plutoSwFamilyApplySw()",
+    )
+    .map_err(|e| format!("sw family apply: {e}"))?;
     Ok(())
 }
 
@@ -4094,15 +4353,27 @@ const PAGE_SHIM_JS: &str = r#"
       });
       workers.set(key, worker);
     }
-    worker.state = info.state;
+    // defineProperty, not assignment: the round-R10
+    // family prototype has getter-only state, and its
+    // getter absorbs this own value.
+    Object.defineProperty(worker, 'state', {
+      value: info.state, writable: true,
+      configurable: true, enumerable: true,
+    });
     return worker;
   };
 
   const refreshRegistration = (registration, info) => {
-    registration.scope = info.scope;
-    registration.installing = makeWorker(info.scope, info.installing);
-    registration.waiting = makeWorker(info.scope, info.waiting);
-    registration.active = makeWorker(info.scope, info.active);
+    // defineProperty for the same getter-only reason.
+    const set = (prop, value) => Object.defineProperty(
+      registration, prop, {
+        value, writable: true, configurable: true,
+        enumerable: true,
+      });
+    set('scope', info.scope);
+    set('installing', makeWorker(info.scope, info.installing));
+    set('waiting', makeWorker(info.scope, info.waiting));
+    set('active', makeWorker(info.scope, info.active));
     return registration;
   };
 

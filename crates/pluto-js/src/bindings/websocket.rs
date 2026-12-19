@@ -80,10 +80,7 @@ pub enum WsEvent {
     },
     /// Handshake / protocol failure before `Opened` (after `Opened`,
     /// failures arrive as `Closed { clean: false }`).
-    Error {
-        id: u64,
-        message: String,
-    },
+    Error { id: u64, message: String },
 }
 
 /// The socket backend. Implemented by the integration wave
@@ -140,7 +137,10 @@ pub fn install_websocket<'js>(
     let b = Rc::clone(bindings);
     let factory = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, url: Value<'js>, protocols: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>,
+              url: Value<'js>,
+              protocols: Opt<Value<'js>>|
+              -> rquickjs::Result<Value<'js>> {
             websocket_new(&ctx, &b, &ws_tx, url, protocols.0)
         },
     )
@@ -169,7 +169,9 @@ pub fn install_websocket<'js>(
     ws_ctor
         .set("CONNECTING", WS_CONNECTING as f64)
         .map_err(|e| e.to_string())?;
-    ws_ctor.set("OPEN", WS_OPEN as f64).map_err(|e| e.to_string())?;
+    ws_ctor
+        .set("OPEN", WS_OPEN as f64)
+        .map_err(|e| e.to_string())?;
     ws_ctor
         .set("CLOSING", WS_CLOSING as f64)
         .map_err(|e| e.to_string())?;
@@ -243,7 +245,23 @@ fn websocket_new<'js>(
         let valid = !proto_name.is_empty()
             && proto_name.bytes().all(|b| {
                 b.is_ascii_alphanumeric()
-                    || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
             });
         if !valid {
             return Err(throw_dom(
@@ -292,10 +310,7 @@ fn websocket_new<'js>(
             .map_err(|e| throw_type_error(ctx, &e))?;
     }
     // `url`: the resolved URL, as a plain data property.
-    obj.prop(
-        "url",
-        rquickjs::object::Property::from(parsed.to_string()),
-    )?;
+    obj.prop("url", rquickjs::object::Property::from(parsed.to_string()))?;
     backend.connect(
         WsConnectRequest {
             id,
@@ -335,7 +350,9 @@ fn install_websocket_prototype<'js>(
                         .and_then(|id| b.borrow().ws_states.get(&id).map(|s| s.ready_state as f64))
                         .unwrap_or(WS_CLOSED as f64))
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("WebSocket.readyState: {e}"))?;
 
@@ -349,10 +366,19 @@ fn install_websocket_prototype<'js>(
             Accessor::new(
                 move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<String> {
                     Ok(ws_id_of(&ctx, &this)
-                        .and_then(|id| b_get.borrow().ws_states.get(&id).map(|s| s.binary_type.clone()))
+                        .and_then(|id| {
+                            b_get
+                                .borrow()
+                                .ws_states
+                                .get(&id)
+                                .map(|s| s.binary_type.clone())
+                        })
                         .unwrap_or_else(|| "arraybuffer".to_string()))
                 },
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>, value: Value<'js>| -> rquickjs::Result<()> {
+                move |ctx: Ctx<'js>,
+                      This(this): This<Object<'js>>,
+                      value: Value<'js>|
+                      -> rquickjs::Result<()> {
                     let _ = ctx;
                     if let Some(s) = value.as_string().and_then(|s| s.to_string().ok())
                         && matches!(s.as_str(), "blob" | "arraybuffer")
@@ -363,7 +389,9 @@ fn install_websocket_prototype<'js>(
                     }
                     Ok(())
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("WebSocket.binaryType: {e}"))?;
 
@@ -377,7 +405,9 @@ fn install_websocket_prototype<'js>(
                     let _ = ctx;
                     Ok(0.0)
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("WebSocket.bufferedAmount: {e}"))?;
 
@@ -392,7 +422,9 @@ fn install_websocket_prototype<'js>(
                         .and_then(|id| b.borrow().ws_states.get(&id).map(|s| s.protocol.clone()))
                         .unwrap_or_default())
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("WebSocket.protocol: {e}"))?;
 
@@ -405,7 +437,9 @@ fn install_websocket_prototype<'js>(
                     let _ = ctx;
                     Ok(String::new())
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("WebSocket.extensions: {e}"))?;
 
@@ -417,7 +451,10 @@ fn install_websocket_prototype<'js>(
     let b = Rc::clone(bindings);
     let send_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, data: Value<'js>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              data: Value<'js>|
+              -> rquickjs::Result<()> {
             let Some(id) = ws_id_of(&ctx, &this) else {
                 return Err(throw_type_error(&ctx, "send: not a WebSocket"));
             };
@@ -456,7 +493,11 @@ fn install_websocket_prototype<'js>(
     let b = Rc::clone(bindings);
     let close_fn = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, This(this): This<Object<'js>>, code: Opt<f64>, reason: Opt<String>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              code: Opt<f64>,
+              reason: Opt<String>|
+              -> rquickjs::Result<()> {
             let Some(id) = ws_id_of(&ctx, &this) else {
                 return Err(throw_type_error(&ctx, "close: not a WebSocket"));
             };
@@ -546,9 +587,10 @@ fn ws_message_bytes<'js>(
             .unwrap_or_default();
         return Ok((raw, true));
     }
-    if let Some(buf) = data.as_object().and_then(|o| {
-        rquickjs::ArrayBuffer::from_js(ctx, Value::from(o.clone())).ok()
-    }) {
+    if let Some(buf) = data
+        .as_object()
+        .and_then(|o| rquickjs::ArrayBuffer::from_js(ctx, Value::from(o.clone())).ok())
+    {
         return Ok((unsafe { buf.as_bytes() }.unwrap_or_default().to_vec(), true));
     }
     Err(throw_type_error(
@@ -592,8 +634,7 @@ pub fn resolve_ws_event<'js>(
                 if binary_type == "blob" {
                     crate::bindings::fetch::make_blob_value(ctx, &data, "")?
                 } else {
-                    let buffer =
-                        rquickjs::ArrayBuffer::new_copy(ctx.clone(), data.as_slice())?;
+                    let buffer = rquickjs::ArrayBuffer::new_copy(ctx.clone(), data.as_slice())?;
                     rquickjs::IntoJs::into_js(buffer, ctx)?
                 }
             } else {
@@ -655,10 +696,7 @@ fn transition(
 }
 
 /// The `WebSocket` object for `id`, if it is still registered.
-pub fn ws_object<'js>(
-    ctx: &Ctx<'js>,
-    id: u64,
-) -> rquickjs::Result<Option<Object<'js>>> {
+pub fn ws_object<'js>(ctx: &Ctx<'js>, id: u64) -> rquickjs::Result<Option<Object<'js>>> {
     let map = registry_map(ctx, "webSockets")?;
     let value = map_get(ctx, &map, id)?;
     Ok(value.as_object().cloned())

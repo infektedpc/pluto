@@ -66,8 +66,8 @@
 //! the binding surface grows (forms, storage, workers).
 
 pub mod api178;
-pub mod broadcast;
 pub mod blob;
+pub mod broadcast;
 pub mod custom_elements;
 pub mod dom;
 pub mod events;
@@ -80,6 +80,7 @@ pub mod indexed_db;
 pub mod media;
 pub mod mse;
 pub mod observers;
+pub mod opfs;
 pub mod performance;
 pub mod permissions;
 pub mod range;
@@ -88,6 +89,7 @@ pub mod storage;
 pub mod streams;
 pub mod subtle;
 pub mod text_encoding;
+pub mod webcodecs;
 pub mod webgl;
 pub mod websocket;
 pub mod worker;
@@ -1168,7 +1170,14 @@ fn install_bindings_in<'js>(
         .map_err(|e| format!("install serviceWorker: {e}"))?;
     indexed_db::install_indexed_db(&ctx, bindings, indexed_db::IdbOrigin::Document)
         .map_err(|e| format!("install indexedDB: {e}"))?;
+    // Round R16: OPFS host object (registry.opfsHost),
+    // same origin authority as IndexedDB.
+    opfs::install_opfs_host(&ctx, bindings, indexed_db::IdbOrigin::Document)
+        .map_err(|e| format!("install OPFS host: {e}"))?;
     webgl::install_webgl(&ctx, bindings).map_err(|e| format!("install WebGL: {e}"))?;
+    // Round R19: WebCodecs host (registry.webCodecsHost,
+    // openh264 avc1 encode/decode in pluto-media).
+    webcodecs::install_webcodecs_host(&ctx).map_err(|e| format!("install WebCodecs host: {e}"))?;
     text_encoding::install_text_encoding(&ctx)
         .map_err(|e| format!("install TextEncoder/TextDecoder: {e}"))?;
     broadcast::install_broadcast(&ctx, bindings)

@@ -559,7 +559,9 @@ fn parse_margin_value(token: &str) -> Option<MarginValue> {
     if let Some(num) = token.strip_suffix("px") {
         num.parse::<f64>().ok().map(MarginValue::Px)
     } else if let Some(num) = token.strip_suffix('%') {
-        num.parse::<f64>().ok().map(|v| MarginValue::Percent(v / 100.0))
+        num.parse::<f64>()
+            .ok()
+            .map(|v| MarginValue::Percent(v / 100.0))
     } else {
         match token.parse::<f64>() {
             Ok(0.0) => Some(MarginValue::Px(0.0)),
@@ -949,7 +951,9 @@ mod intersection_tests {
         }
     }
 
-    fn geo_map(pairs: Vec<(DomKey, ComputedIntersection)>) -> std::collections::HashMap<DomKey, ComputedIntersection> {
+    fn geo_map(
+        pairs: Vec<(DomKey, ComputedIntersection)>,
+    ) -> std::collections::HashMap<DomKey, ComputedIntersection> {
         pairs.into_iter().collect()
     }
 
@@ -966,16 +970,22 @@ mod intersection_tests {
         assert_eq!(two.bottom, MarginValue::Px(10.0));
         assert_eq!(two.left, MarginValue::Percent(0.2));
         let three = RootMargin::parse("1px 2px 3px").expect("three values");
-        assert_eq!((three.top, three.right, three.bottom, three.left), (
-            MarginValue::Px(1.0),
-            MarginValue::Px(2.0),
-            MarginValue::Px(3.0),
-            MarginValue::Px(2.0),
-        ));
+        assert_eq!(
+            (three.top, three.right, three.bottom, three.left),
+            (
+                MarginValue::Px(1.0),
+                MarginValue::Px(2.0),
+                MarginValue::Px(3.0),
+                MarginValue::Px(2.0),
+            )
+        );
         let four = RootMargin::parse("1px 2px 3px 4px").expect("four values");
         assert_eq!(four.left, MarginValue::Px(4.0));
         // Bare zero is a valid length; negative values are allowed.
-        assert_eq!(RootMargin::parse("0").expect("bare zero").top, MarginValue::Px(0.0));
+        assert_eq!(
+            RootMargin::parse("0").expect("bare zero").top,
+            MarginValue::Px(0.0)
+        );
         assert_eq!(
             RootMargin::parse("-5px").expect("negative").top,
             MarginValue::Px(-5.0)
@@ -994,7 +1004,10 @@ mod intersection_tests {
         let expanded = m.expand([100.0, 100.0, 200.0, 100.0]);
         assert_eq!(expanded, [80.0, 90.0, 240.0, 120.0]);
         let shrink = RootMargin::parse("-10px").expect("negative margin");
-        assert_eq!(shrink.expand([0.0, 0.0, 100.0, 100.0]), [10.0, 10.0, 80.0, 80.0]);
+        assert_eq!(
+            shrink.expand([0.0, 0.0, 100.0, 100.0]),
+            [10.0, 10.0, 80.0, 80.0]
+        );
     }
 
     #[test]
@@ -1036,18 +1049,27 @@ mod intersection_tests {
         assert!(!reg.gather(&|_, k| map.get(&k).copied(), 32.0));
         // 0.6: crosses 0.5 upward — fires.
         map.insert(a, geo(0.6, true));
-        assert!(reg.gather(&|_, k| map.get(&k).copied(), 48.0), "crossing up fires");
+        assert!(
+            reg.gather(&|_, k| map.get(&k).copied(), 48.0),
+            "crossing up fires"
+        );
         reg.take_pending();
         // 0.55: same band — quiet.
         map.insert(a, geo(0.55, true));
         assert!(!reg.gather(&|_, k| map.get(&k).copied(), 64.0));
         // 0.4: crosses 0.5 downward — fires.
         map.insert(a, geo(0.4, true));
-        assert!(reg.gather(&|_, k| map.get(&k).copied(), 80.0), "crossing down fires");
+        assert!(
+            reg.gather(&|_, k| map.get(&k).copied(), 80.0),
+            "crossing down fires"
+        );
         reg.take_pending();
         // 0.0: flips back to not intersecting — fires.
         map.insert(a, geo(0.0, false));
-        assert!(reg.gather(&|_, k| map.get(&k).copied(), 96.0), "flip back fires");
+        assert!(
+            reg.gather(&|_, k| map.get(&k).copied(), 96.0),
+            "flip back fires"
+        );
         let batches = reg.take_pending();
         assert_eq!(batches[0].1[0].ratio, 0.0);
         assert!(!batches[0].1[0].is_intersecting);
@@ -1163,11 +1185,17 @@ mod intersection_tests {
         reg.configure_observer(1, None, RootMargin::default(), vec![0.0, 0.5]);
         reg.observe(1, a);
         let mut map = geo_map(vec![(a, geo(0.0, false))]);
-        assert!(reg.gather(&|_, k| map.get(&k).copied(), 0.0), "first gather queues a task");
+        assert!(
+            reg.gather(&|_, k| map.get(&k).copied(), 0.0),
+            "first gather queues a task"
+        );
         // A second gather before the task runs: the new entry joins
         // the pending queue, and no second task is requested.
         map.insert(a, geo(1.0, true));
-        assert!(!reg.gather(&|_, k| map.get(&k).copied(), 16.0), "task already queued");
+        assert!(
+            !reg.gather(&|_, k| map.get(&k).copied(), 16.0),
+            "task already queued"
+        );
         let batches = reg.take_pending();
         assert_eq!(batches.len(), 1, "one batch per observer per task");
         assert_eq!(batches[0].1.len(), 2, "both entries in the one batch");

@@ -45,13 +45,11 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pluto_ipc::Origin;
-use rquickjs::function::{This};
+use rquickjs::function::This;
 use rquickjs::object::Accessor;
 use rquickjs::{Coerced, Ctx, Function, Object, Value};
 
-use crate::bindings::{
-    BindingState, js, js_null, throw_dom, to_dom_string,
-};
+use crate::bindings::{BindingState, js, js_null, throw_dom, to_dom_string};
 
 /// Bytes of storage per [`StorageKey`], per storage kind
 /// (WHATWG Storage §4.1: `localStorage` and `sessionStorage` are
@@ -228,10 +226,7 @@ struct StorageBucket {
 
 impl StorageBucket {
     fn byte_len(&self) -> usize {
-        self.entries
-            .iter()
-            .map(|(k, v)| k.len() + v.len())
-            .sum()
+        self.entries.iter().map(|(k, v)| k.len() + v.len()).sum()
     }
 
     fn get(&self, name: &str) -> Option<String> {
@@ -284,8 +279,7 @@ pub struct MemoryStorageBackend {
 
 /// The process-wide shared `localStorage` map (see
 /// [`MemoryStorageBackend`]).
-static SHARED_LOCAL: OnceLock<Arc<Mutex<HashMap<StorageKey, StorageBucket>>>> =
-    OnceLock::new();
+static SHARED_LOCAL: OnceLock<Arc<Mutex<HashMap<StorageKey, StorageBucket>>>> = OnceLock::new();
 
 fn shared_local() -> Arc<Mutex<HashMap<StorageKey, StorageBucket>>> {
     Arc::clone(SHARED_LOCAL.get_or_init(|| Arc::new(Mutex::new(HashMap::new()))))
@@ -412,9 +406,7 @@ fn throw_storage_error(ctx: &Ctx<'_>, err: StorageError) -> rquickjs::Error {
 /// same origin the fetch gate checks). `None` means no backend
 /// is attached yet: storage is unavailable. An opaque origin
 /// means storage throws `SecurityError` (report §f).
-fn storage_key(
-    bindings: &Rc<RefCell<BindingState>>,
-) -> Result<StorageKey, StorageError> {
+fn storage_key(bindings: &Rc<RefCell<BindingState>>) -> Result<StorageKey, StorageError> {
     let origin = bindings
         .borrow()
         .fetch_backend
@@ -457,15 +449,19 @@ fn make_storage_object<'js>(
 
     // `length`: a live accessor over the backend.
     let b = Rc::clone(bindings);
-    let get_length = move |_ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<f64> {
-        let key = match storage_key(&b) {
-            Ok(key) => key,
-            Err(_) => return Ok(0.0),
+    let get_length =
+        move |_ctx: Ctx<'js>, This(_this): This<Value<'js>>| -> rquickjs::Result<f64> {
+            let key = match storage_key(&b) {
+                Ok(key) => key,
+                Err(_) => return Ok(0.0),
+            };
+            Ok(b.borrow().storage_backend.len(kind, &key) as f64)
         };
-        Ok(b.borrow().storage_backend.len(kind, &key) as f64)
-    };
-    obj.prop("length", Accessor::from(get_length).enumerable().configurable())
-        .map_err(|e| format!("Storage.length: {e}"))?;
+    obj.prop(
+        "length",
+        Accessor::from(get_length).enumerable().configurable(),
+    )
+    .map_err(|e| format!("Storage.length: {e}"))?;
 
     // `getItem(name)`: `null` when absent (or when storage is
     // unavailable — no, unavailable throws; see below).
@@ -522,15 +518,12 @@ fn make_storage_object<'js>(
 
     // `clear()`.
     let b = Rc::clone(bindings);
-    let clear = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
-            let key = storage_key(&b).map_err(|e| throw_storage_error(&ctx, e))?;
-            let backend = Arc::clone(&b.borrow().storage_backend);
-            backend.clear(kind, &key);
-            Ok(())
-        },
-    )
+    let clear = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<()> {
+        let key = storage_key(&b).map_err(|e| throw_storage_error(&ctx, e))?;
+        let backend = Arc::clone(&b.borrow().storage_backend);
+        backend.clear(kind, &key);
+        Ok(())
+    })
     .map_err(|e| format!("Storage.clear: {e}"))?;
     obj.set("clear", clear)
         .map_err(|e| format!("Storage.clear: {e}"))?;
@@ -571,9 +564,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    use crate::bindings::fetch::{
-        FetchBackend, FetchCompletion, FetchError, FetchRequest,
-    };
+    use crate::bindings::fetch::{FetchBackend, FetchCompletion, FetchError, FetchRequest};
     use crate::bindings::test_host::TestHost;
     use crate::engine::JsValue;
     use crate::realm::RealmConfig;
@@ -596,7 +587,9 @@ mod tests {
         fn start_fetch(&self, request: FetchRequest, done: mpsc::Sender<FetchCompletion>) {
             let _ = done.send(FetchCompletion {
                 id: request.id,
-                result: Err(FetchError::Network("no network in storage tests".to_string())),
+                result: Err(FetchError::Network(
+                    "no network in storage tests".to_string(),
+                )),
             });
         }
     }
@@ -831,9 +824,15 @@ mod tests {
              ].join('|');",
         );
         assert_eq!(read_str(&mut tab, "__r"), "pluto|42|null|2|name|n|null");
-        run(&mut tab, "localStorage.removeItem('n'); globalThis.__r = localStorage.length;");
+        run(
+            &mut tab,
+            "localStorage.removeItem('n'); globalThis.__r = localStorage.length;",
+        );
         assert_eq!(read_num(&mut tab, "__r"), 1.0);
-        run(&mut tab, "localStorage.clear(); globalThis.__r = localStorage.length;");
+        run(
+            &mut tab,
+            "localStorage.clear(); globalThis.__r = localStorage.length;",
+        );
         assert_eq!(read_num(&mut tab, "__r"), 0.0);
     }
 
@@ -869,9 +868,8 @@ mod tests {
         );
         assert_eq!(read_str(&mut tab, "__r"), "yes");
         // A different origin does not see it.
-        let mut other = tab_with_origin(Some(Origin::from_url(
-            "https://storage-other.example/page",
-        )));
+        let mut other =
+            tab_with_origin(Some(Origin::from_url("https://storage-other.example/page")));
         run(
             &mut other,
             "globalThis.__r = String(localStorage.getItem('shared'));",
@@ -901,9 +899,7 @@ mod tests {
 
     #[test]
     fn storage_throws_quota_exceeded_error_through_js() {
-        let mut tab = tab_with_origin(Some(Origin::from_url(
-            "https://storage-quota.example/page",
-        )));
+        let mut tab = tab_with_origin(Some(Origin::from_url("https://storage-quota.example/page")));
         run(
             &mut tab,
             "localStorage.setItem('k', 'x'.repeat(5 * 1024 * 1024 - 1));",
@@ -915,10 +911,7 @@ mod tests {
         );
         assert_eq!(read_str(&mut tab, "__r"), "QuotaExceededError");
         // The failed write left the bucket intact.
-        run(
-            &mut tab,
-            "globalThis.__r = localStorage.length;",
-        );
+        run(&mut tab, "globalThis.__r = localStorage.length;");
         assert_eq!(read_num(&mut tab, "__r"), 1.0);
     }
 

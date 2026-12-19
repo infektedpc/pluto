@@ -162,7 +162,11 @@ impl std::fmt::Debug for TaskKind {
                 .field("source", source)
                 .field("url", url)
                 .finish(),
-            TaskKind::Timer { id, nesting, repeats } => f
+            TaskKind::Timer {
+                id,
+                nesting,
+                repeats,
+            } => f
                 .debug_struct("Timer")
                 .field("id", id)
                 .field("nesting", nesting)

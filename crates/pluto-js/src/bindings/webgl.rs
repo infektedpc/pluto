@@ -8,14 +8,17 @@
 //! owns the actual `WebGlContext` (pluto-paint, wgpu) — pluto-js
 //! never imports paint, exactly like 2D canvas.
 
-use std::rc::Rc;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use rquickjs::{Ctx, Function, Object, Value};
 use slotmap::Key as _;
 
 use crate::bindings::dom::host_of;
-use crate::bindings::{BindingState, dom_key_of_this_opt, js, js_null, registry, registry_map, map_get, map_set, throw_named, throw_type_error};
+use crate::bindings::{
+    BindingState, dom_key_of_this_opt, js, js_null, map_get, map_set, registry, registry_map,
+    throw_named, throw_type_error,
+};
 use crate::host::{DomKey, WebGlArg, WebGlRet};
 
 /// Install the shim (globals + `registry.createWebGlContext`).
@@ -25,18 +28,24 @@ pub fn install_webgl(ctx: &Ctx<'_>, _bindings: &Rc<RefCell<BindingState>>) -> Re
     Ok(())
 }
 
-/// `canvas.getContext('webgl' | 'experimental-webgl', attrs)`:
-/// the cached context object, a fresh one, or `null` (no GPU, a
-/// 2D context already owns the canvas, or
-/// `failIfMajorPerformanceCaveat` met a CPU adapter — the host
-/// decides). Creation failure fires `webglcontextcreationerror`
-/// on the canvas, per spec.
+/// `canvas.getContext('webgl' | 'experimental-webgl' |
+/// 'webgl2', attrs)`: the cached context object, a fresh
+/// one, or `null`. Attribute validation is the shared
+/// shim's (`registry.webglParseAttrs`, same code tok-js
+/// runs) and throws TypeError on a bad dictionary/enum.
+/// The host decides creation: another mode owning the
+/// canvas answers `Str("mode")` (silent null, per spec),
+/// creation failure (no GPU adapter,
+/// `failIfMajorPerformanceCaveat` on a CPU adapter, or
+/// version 2 — no WebGL2 host, round R15) fires
+/// `webglcontextcreationerror` and returns null.
 pub fn get_or_create_webgl_context<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<BindingState>>,
     key: DomKey,
     canvas: &Object<'js>,
     attrs: &Value<'js>,
+    version: u32,
 ) -> rquickjs::Result<Value<'js>> {
     let wid = state
         .borrow()
@@ -47,46 +56,40 @@ pub fn get_or_create_webgl_context<'js>(
     let map = registry_map(ctx, "webglContexts")?;
     let existing = map_get(ctx, &map, wid)?;
     if let Some(obj) = existing.as_object() {
-        return Ok(Value::from(obj.clone()));
+        // A WebGL1 context already owns the canvas; a
+        // WebGL2 request is a different mode.
+        return Ok(if version == 1 {
+            Value::from(obj.clone())
+        } else {
+            js_null(ctx)
+        });
     }
-    // Parse context attributes (WebGL defaults when absent).
-    let attr_bool = |name: &str, default: bool| -> bool {
-        attrs
-            .as_object()
-            .and_then(|obj| obj.get::<_, Value>(name).ok())
-            .map(|value| {
-                if value.is_undefined() || value.is_null() {
-                    default
-                } else {
-                    value.as_bool().unwrap_or(default)
-                }
-            })
-            .unwrap_or(default)
-    };
-    let power_preference = attrs
-        .as_object()
-        .and_then(|obj| obj.get::<_, Value>("powerPreference").ok())
-        .and_then(|value| value.as_string().map(|s| s.to_string().ok()))
-        .flatten()
-        .unwrap_or_else(|| "default".to_string());
-    let create_args = vec![
-        WebGlArg::Bool(attr_bool("alpha", true)),
-        WebGlArg::Bool(attr_bool("depth", true)),
-        WebGlArg::Bool(attr_bool("stencil", false)),
-        WebGlArg::Bool(attr_bool("antialias", true)),
-        WebGlArg::Bool(attr_bool("premultipliedAlpha", true)),
-        WebGlArg::Bool(attr_bool("preserveDrawingBuffer", false)),
-        WebGlArg::Str(power_preference),
-        WebGlArg::Bool(attr_bool("failIfMajorPerformanceCaveat", false)),
-    ];
+    let reg = registry(ctx)?;
+    let parse: Function = reg
+        .get("webglParseAttrs")
+        .map_err(|e| throw_named(ctx, "TypeError", &format!("webgl attrs: {e}")))?;
+    let parsed: rquickjs::Array = parse.call((attrs.clone(),))?;
+    let mut create_args = Vec::with_capacity(9);
+    for item in parsed.iter::<Value>() {
+        create_args.push(convert_arg(ctx, state, &item?)?);
+    }
+    create_args.push(WebGlArg::Num(version as f64));
     let host = host_of(state).map_err(|e| throw_type_error(ctx, &e))?;
-    let created = host.borrow_mut().webgl_call(key, "createContext", &create_args);
+    let created = host
+        .borrow_mut()
+        .webgl_call(key, "createContext", &create_args);
+    if created == WebGlRet::Str("mode".to_string()) {
+        return Ok(js_null(ctx));
+    }
     if created != WebGlRet::Bool(true) {
         // Spec: fire webglcontextcreationerror, return null.
-        if let Ok(f) = ctx.eval::<Function, _>(
-            "(canvas) => { try { canvas.dispatchEvent(new Event('webglcontextcreationerror')); } catch (e) {} }",
-        ) {
-            let _ = f.call::<_, ()>((canvas.clone(),));
+        if let Ok(fire) = reg.get::<_, Function>("webglCreationError") {
+            let message = if version == 2 {
+                "WebGL2 is not supported"
+            } else {
+                "WebGL context creation failed"
+            };
+            let _ = fire.call::<_, ()>((canvas.clone(), message));
         }
         return Ok(js_null(ctx));
     }
@@ -102,7 +105,6 @@ pub fn get_or_create_webgl_context<'js>(
         },
     )
     .map_err(|e| throw_named(ctx, "TypeError", &format!("webgl dispatch: {e}")))?;
-    let reg = registry(ctx)?;
     let factory: Function = reg
         .get("createWebGlContext")
         .map_err(|e| throw_named(ctx, "TypeError", &format!("webgl factory: {e}")))?;
@@ -170,7 +172,9 @@ fn convert_arg<'js>(
         if let Some(typed) = bytes.as_object()
             && let Ok(array) = rquickjs::TypedArray::<u8>::from_object(typed.clone())
         {
-            return Ok(WebGlArg::Bytes(unsafe { array.as_bytes() }.unwrap_or_default().to_vec()));
+            return Ok(WebGlArg::Bytes(
+                unsafe { array.as_bytes() }.unwrap_or_default().to_vec(),
+            ));
         }
         // Element wrapper (texImage source) → DomKey ffi.
         if let Ok(Some(key)) = dom_key_of_this_opt(ctx, state, obj) {

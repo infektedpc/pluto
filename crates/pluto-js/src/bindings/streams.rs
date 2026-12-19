@@ -90,8 +90,8 @@ pub fn install_streams<'js>(
     let factory = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
-            let (obj, _id) = new_stream(&ctx, &b, None)
-                .map_err(|e| throw_type_error(&ctx, &e.to_string()))?;
+            let (obj, _id) =
+                new_stream(&ctx, &b, None).map_err(|e| throw_type_error(&ctx, &e.to_string()))?;
             Ok(Value::from(obj))
         },
     )
@@ -106,9 +106,7 @@ pub fn install_streams<'js>(
          };",
     )
     .map_err(|e| format!("install ReadableStream: {e}"))?;
-    let stream_ctor: Object = globals
-        .get("ReadableStream")
-        .map_err(|e| e.to_string())?;
+    let stream_ctor: Object = globals.get("ReadableStream").map_err(|e| e.to_string())?;
     stream_ctor
         .set(
             "prototype",
@@ -193,7 +191,9 @@ fn install_stream_prototype<'js>(
                         .unwrap_or(false);
                     Ok(locked)
                 },
-            ).enumerable().configurable(),
+            )
+            .enumerable()
+            .configurable(),
         )
         .map_err(|e| format!("ReadableStream.locked: {e}"))?;
 
@@ -266,11 +266,8 @@ fn make_reader<'js>(
             }
             Ok(promise.into_value())
         },
-    )
-    ?;
-    reader
-        .set("read", read_fn)
-        ?;
+    )?;
+    reader.set("read", read_fn)?;
 
     // `releaseLock()`: drop the lock so another reader can attach.
     // Pending `read()` promises stay pending — they resolve when a
@@ -281,16 +278,14 @@ fn make_reader<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<()> {
             if let Some(id) = stream_id_of(&ctx, &this)
-                && let Some(state) = b.borrow_mut().stream_states.get_mut(&id) {
-                    state.locked = false;
-                }
+                && let Some(state) = b.borrow_mut().stream_states.get_mut(&id)
+            {
+                state.locked = false;
+            }
             Ok(())
         },
-    )
-    ?;
-    reader
-        .set("releaseLock", release_fn)
-        ?;
+    )?;
+    reader.set("releaseLock", release_fn)?;
 
     // `cancel()`: cancel the stream (same as the stream's own
     // `cancel()`), then release the lock.
@@ -308,52 +303,49 @@ fn make_reader<'js>(
             let _: Value = resolve.call(((),))?;
             Ok(promise.into_value())
         },
-    )
-    ?;
-    reader
-        .set("cancel", cancel_fn)
-        ?;
+    )?;
+    reader.set("cancel", cancel_fn)?;
 
     // `closed`: one promise per reader (cached on the reader under
     // a symbol), resolved on close, rejected on error.
     let b = Rc::clone(bindings);
-    reader
-        .prop(
-            "closed",
-            Accessor::from(
-                move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-                    let sym = Symbol::new_global(ctx.clone(), STREAM_CLOSED_SYMBOL)?;
-                    if let Ok(existing) = this.get::<_, Value>(sym.as_atom())
-                        && !existing.is_undefined()
-                    {
-                        return Ok(existing);
+    reader.prop(
+        "closed",
+        Accessor::from(
+            move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+                let sym = Symbol::new_global(ctx.clone(), STREAM_CLOSED_SYMBOL)?;
+                if let Ok(existing) = this.get::<_, Value>(sym.as_atom())
+                    && !existing.is_undefined()
+                {
+                    return Ok(existing);
+                }
+                let (promise, resolve, reject) = ctx.promise()?;
+                let Some(id) = stream_id_of(&ctx, &this) else {
+                    return Ok(promise.into_value());
+                };
+                let (done, error) = {
+                    let s = b.borrow();
+                    match s.stream_states.get(&id) {
+                        Some(state) => (state.done, state.error.clone()),
+                        None => (true, Some("unknown stream".to_string())),
                     }
-                    let (promise, resolve, reject) = ctx.promise()?;
-                    let Some(id) = stream_id_of(&ctx, &this) else {
-                        return Ok(promise.into_value());
-                    };
-                    let (done, error) = {
-                        let s = b.borrow();
-                        match s.stream_states.get(&id) {
-                            Some(state) => (state.done, state.error.clone()),
-                            None => (true, Some("unknown stream".to_string())),
-                        }
-                    };
-                    if done {
-                        let _: Value = resolve.call(((),))?;
-                    } else if let Some(msg) = error {
-                        let reason: Value = ctx.eval(format!("new TypeError({msg:?})"))?;
-                        let _: Value = reject.call((reason,))?;
-                    } else {
-                        push_waiter(&ctx, id, resolve, reject, "closed")?;
-                    }
-                    let value = promise.into_value();
-                    this.set(sym.as_atom(), value.clone())?;
-                    Ok(value)
-                },
-            ).enumerable().configurable(),
+                };
+                if done {
+                    let _: Value = resolve.call(((),))?;
+                } else if let Some(msg) = error {
+                    let reason: Value = ctx.eval(format!("new TypeError({msg:?})"))?;
+                    let _: Value = reject.call((reason,))?;
+                } else {
+                    push_waiter(&ctx, id, resolve, reject, "closed")?;
+                }
+                let value = promise.into_value();
+                this.set(sym.as_atom(), value.clone())?;
+                Ok(value)
+            },
         )
-        ?;
+        .enumerable()
+        .configurable(),
+    )?;
     Ok(reader)
 }
 
@@ -593,10 +585,7 @@ pub fn cancel_stream<'js>(
 }
 
 /// The stream object for `stream_id`, if it is still registered.
-pub fn stream_object<'js>(
-    ctx: &Ctx<'js>,
-    stream_id: u64,
-) -> rquickjs::Result<Option<Object<'js>>> {
+pub fn stream_object<'js>(ctx: &Ctx<'js>, stream_id: u64) -> rquickjs::Result<Option<Object<'js>>> {
     let map = registry_map(ctx, "streams")?;
     let value = map_get(ctx, &map, stream_id)?;
     Ok(value.as_object().cloned())

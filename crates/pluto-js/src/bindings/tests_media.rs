@@ -16,9 +16,9 @@
 use crate::bindings::test_host::TestHost;
 use crate::bindings::tests::{DOC, read_bool, read_num, read_str, run};
 use crate::host::DomHost;
-use slotmap::Key as _;
 use crate::realm::RealmConfig;
 use crate::tab::TabJs;
+use slotmap::Key as _;
 use std::sync::LazyLock;
 
 /// Fixtures are stored base64-encoded (`.b64`) because the
@@ -104,10 +104,7 @@ fn video_tab(
 
 #[test]
 fn video_loads_real_mp4_and_reports_metadata() {
-    let (mut tab, video) = video_tab(
-        &[("src", "https://example.com/bbb-360-10s.mp4")],
-        &[],
-    );
+    let (mut tab, video) = video_tab(&[("src", "https://example.com/bbb-360-10s.mp4")], &[]);
     run(
         &mut tab,
         "const v = document.getElementById('vid'); \
@@ -116,13 +113,7 @@ fn video_loads_real_mp4_and_reports_metadata() {
            v.addEventListener(e, () => seen.push(e)); \
          globalThis.__seen = seen; globalThis.__v = v;",
     );
-    tab.deliver_media(
-        video,
-        BBB_MP4.to_vec(),
-        "video/mp4".to_string(),
-        true,
-        true,
-    );
+    tab.deliver_media(video, BBB_MP4.to_vec(), "video/mp4".to_string(), true, true);
     tab.run_until_idle().unwrap();
     // HAVE_ENOUGH_DATA (4) / NETWORK_IDLE (1): the load primed
     // decode-ahead, so metadata + data + canplay all fired.
@@ -147,17 +138,8 @@ fn video_loads_real_mp4_and_reports_metadata() {
 
 #[test]
 fn video_play_presents_real_frames_on_the_audio_clock() {
-    let (mut tab, video) = video_tab(
-        &[("src", "https://example.com/bbb-360-10s.mp4")],
-        &[],
-    );
-    tab.deliver_media(
-        video,
-        BBB_MP4.to_vec(),
-        "video/mp4".to_string(),
-        true,
-        true,
-    );
+    let (mut tab, video) = video_tab(&[("src", "https://example.com/bbb-360-10s.mp4")], &[]);
+    tab.deliver_media(video, BBB_MP4.to_vec(), "video/mp4".to_string(), true, true);
     tab.run_until_idle().unwrap();
     run(
         &mut tab,
@@ -206,7 +188,13 @@ fn video_unsupported_source_falls_through_to_next_source() {
     let (mut tab, video) = video_tab(
         &[],
         &[
-            ("source", &[("src", "https://example.com/bad.webm"), ("type", "video/mp4")]),
+            (
+                "source",
+                &[
+                    ("src", "https://example.com/bad.webm"),
+                    ("type", "video/mp4"),
+                ],
+            ),
             ("source", &[("src", "https://example.com/good.mp4")]),
         ],
     );
@@ -224,7 +212,13 @@ fn video_unsupported_source_falls_through_to_next_source() {
          let errors = 0; v.addEventListener('error', () => { errors += 1; }); \
          globalThis.__errors = () => errors; globalThis.__v = v;",
     );
-    tab.deliver_media(video, BBB_WEBM.to_vec(), "video/webm".to_string(), true, true);
+    tab.deliver_media(
+        video,
+        BBB_WEBM.to_vec(),
+        "video/webm".to_string(),
+        true,
+        true,
+    );
     tab.run_until_idle().unwrap();
     assert_eq!(
         read_str(&mut tab, "__v.currentSrc"),
@@ -232,13 +226,7 @@ fn video_unsupported_source_falls_through_to_next_source() {
     );
     assert_eq!(read_num(&mut tab, "__errors()"), 0.0);
     // The good candidate loads: metadata arrives, no error.
-    tab.deliver_media(
-        video,
-        BBB_MP4.to_vec(),
-        "video/mp4".to_string(),
-        true,
-        true,
-    );
+    tab.deliver_media(video, BBB_MP4.to_vec(), "video/mp4".to_string(), true, true);
     tab.run_until_idle().unwrap();
     assert_eq!(read_num(&mut tab, "__v.readyState"), 4.0);
     assert_eq!(read_num(&mut tab, "__v.videoWidth"), 640.0);
@@ -249,7 +237,13 @@ fn video_unsupported_source_falls_through_to_next_source() {
 fn video_no_supported_source_fires_error_with_no_source() {
     let (mut tab, video) = video_tab(
         &[],
-        &[("source", &[("src", "https://example.com/bad.webm"), ("type", "video/mp4")])],
+        &[(
+            "source",
+            &[
+                ("src", "https://example.com/bad.webm"),
+                ("type", "video/mp4"),
+            ],
+        )],
     );
     run(
         &mut tab,
@@ -257,7 +251,13 @@ fn video_no_supported_source_fires_error_with_no_source() {
          let errors = 0; v.addEventListener('error', () => { errors += 1; }); \
          globalThis.__errors = () => errors; globalThis.__v = v;",
     );
-    tab.deliver_media(video, BBB_WEBM.to_vec(), "video/webm".to_string(), true, true);
+    tab.deliver_media(
+        video,
+        BBB_WEBM.to_vec(),
+        "video/webm".to_string(),
+        true,
+        true,
+    );
     tab.run_until_idle().unwrap();
     assert_eq!(read_num(&mut tab, "__errors()"), 1.0);
     // NETWORK_NO_SOURCE (3) / HAVE_NOTHING (0), error code 4
@@ -298,7 +298,10 @@ fn audio_mp3_loads_and_canplaytype_is_honest() {
     assert!((2.5..3.5).contains(&duration), "duration={duration}");
     // Proven on fixtures → "probably"; no decoder → "".
     assert_eq!(
-        read_str(&mut tab, "__v.canPlayType('video/mp4; codecs=\"avc1.42E01E\"')"),
+        read_str(
+            &mut tab,
+            "__v.canPlayType('video/mp4; codecs=\"avc1.42E01E\"')"
+        ),
         "probably"
     );
     assert_eq!(
@@ -314,7 +317,10 @@ fn audio_mp3_loads_and_canplaytype_is_honest() {
         ""
     );
     assert_eq!(
-        read_str(&mut tab, "__v.canPlayType('video/mp4; codecs=\"av01.0.05M.08\"')"),
+        read_str(
+            &mut tab,
+            "__v.canPlayType('video/mp4; codecs=\"av01.0.05M.08\"')"
+        ),
         ""
     );
 }
@@ -325,12 +331,15 @@ fn track_data_url_parses_cues_into_text_tracks() {
     let src = format!("data:text/vtt,{vtt}");
     let (mut tab, _video) = video_tab(
         &[("src", "https://example.com/bbb-360-10s.mp4")],
-        &[("track", &[
-            ("kind", "subtitles"),
-            ("label", "English"),
-            ("srclang", "en"),
-            ("src", src.as_str()),
-        ])],
+        &[(
+            "track",
+            &[
+                ("kind", "subtitles"),
+                ("label", "English"),
+                ("srclang", "en"),
+                ("src", src.as_str()),
+            ],
+        )],
     );
     run(
         &mut tab,
@@ -340,12 +349,19 @@ fn track_data_url_parses_cues_into_text_tracks() {
     assert_eq!(read_str(&mut tab, "__v.textTracks[0].kind"), "subtitles");
     assert_eq!(read_str(&mut tab, "__v.textTracks[0].label"), "English");
     assert_eq!(read_str(&mut tab, "__v.textTracks[0].language"), "en");
+    // R11: cues is null while the track mode is
+    // disabled (spec); hidden exposes the cue list.
+    assert_eq!(read_str(&mut tab, "String(__v.textTracks[0].cues)"), "null");
+    run(&mut tab, "__v.textTracks[0].mode = 'hidden';");
     assert_eq!(read_num(&mut tab, "__v.textTracks[0].cues.length"), 1.0);
     assert_eq!(
         read_str(&mut tab, "__v.textTracks[0].cues[0].text"),
         "Hello track"
     );
-    assert_eq!(read_num(&mut tab, "__v.textTracks[0].cues[0].startTime"), 0.0);
+    assert_eq!(
+        read_num(&mut tab, "__v.textTracks[0].cues[0].startTime"),
+        0.0
+    );
     assert_eq!(read_num(&mut tab, "__v.textTracks[0].cues[0].endTime"), 1.0);
 }
 

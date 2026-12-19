@@ -13,15 +13,15 @@ use std::sync::mpsc;
 
 use pluto_ipc::{Origin, RequestMode};
 
+use crate::bindings::events::TypedEventKind;
 use crate::bindings::fetch::FetchStreamEvent;
 use crate::bindings::fetch::{
     FetchBackend, FetchCompletion, FetchError, FetchRequest, FetchResponse, ResponseType,
 };
-use crate::bindings::websocket::{WebSocketBackend, WsConnectRequest, WsEvent};
-use crate::bindings::events::TypedEventKind;
-use crate::host::DomHost;
 use crate::bindings::test_host::{TestHost, TestHostLog};
+use crate::bindings::websocket::{WebSocketBackend, WsConnectRequest, WsEvent};
 use crate::engine::JsValue;
+use crate::host::DomHost;
 use crate::observers::ComputedIntersection;
 use crate::realm::RealmConfig;
 use crate::tab::TabJs;
@@ -503,10 +503,7 @@ fn query_selector_seeded_results_match() {
            document.getElementById('main').querySelectorAll('.body').length,
          ].join('|');",
     );
-    assert_eq!(
-        read_str(&mut tab, "__r"),
-        "MAIN|2|4|a|2|3|4|1|c|2|2"
-    );
+    assert_eq!(read_str(&mut tab, "__r"), "MAIN|2|4|a|2|3|4|1|c|2|2");
 }
 
 #[test]
@@ -590,7 +587,9 @@ fn query_selector_cache_invalidates_on_mutation() {
 /// (timing is a measurement, not a contract).
 #[test]
 fn query_selector_lookup_reports_timing() {
-    let mut html = String::from("<!DOCTYPE html><html><head><title>bench</title></head><body><main id=\"main\">");
+    let mut html = String::from(
+        "<!DOCTYPE html><html><head><title>bench</title></head><body><main id=\"main\">",
+    );
     for i in 0..2000 {
         if i % 10 == 0 {
             html.push_str(&format!(
@@ -609,7 +608,10 @@ fn query_selector_lookup_reports_timing() {
     assert_eq!(host.query_selector_all(root, ".item").len(), 1800);
     assert_eq!(host.query_selector_all(root, ".card").len(), 200);
     assert!(host.query_selector(root, "#sec-1500").is_some());
-    assert_eq!(host.get_element_by_id("sec-1990").map(|k| host.dom.tag(k)), Some(Some("section")));
+    assert_eq!(
+        host.get_element_by_id("sec-1990").map(|k| host.dom.tag(k)),
+        Some(Some("section"))
+    );
     assert_eq!(host.query_selector_all(root, "main .body").len(), 200);
     assert_eq!(host.query_selector_all(root, "[data-n]").len(), 1800);
 
@@ -714,7 +716,10 @@ fn create_element_and_append() {
          globalThis.__r = document.getElementById('new').textContent;",
     );
     assert_eq!(read_str(&mut tab, "__r"), "made");
-    assert_eq!(read_num(&mut tab, "document.getElementById('app').childNodes.length"), 3.0);
+    assert_eq!(
+        read_num(&mut tab, "document.getElementById('app').childNodes.length"),
+        3.0
+    );
 }
 
 #[test]
@@ -849,7 +854,10 @@ fn class_list() {
          const forced = cl.toggle('c', true); \
          globalThis.__r = [same, cl.contains('b'), t1, t2, forced, cl.value, p.className].join('|');",
     );
-    assert_eq!(read_str(&mut tab, "__r"), "true|true|false|true|true|b c|b c");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "true|true|false|true|true|b c|b c"
+    );
 }
 
 #[test]
@@ -863,7 +871,10 @@ fn class_list_rejects_bad_tokens() {
          try { cl.add('a b'); } catch (e) { names.push(e.name); } \
          globalThis.__r = names.join(',');",
     );
-    assert_eq!(read_str(&mut tab, "__r"), "SyntaxError,InvalidCharacterError");
+    assert_eq!(
+        read_str(&mut tab, "__r"),
+        "SyntaxError,InvalidCharacterError"
+    );
 }
 
 #[test]
@@ -948,7 +959,8 @@ fn record129_event_subclass_constructors() {
          out.push(new KeyboardEvent('keydown') instanceof UIEvent); \
          out.push(new CompositionEvent('compositionstart') instanceof UIEvent); \
          out.push(new TouchEvent('touchstart') instanceof UIEvent); \
-         out.push(new GamepadEvent('gamepadconnected') instanceof Event); \
+         let gamepadThrew = false; try { new GamepadEvent('gamepadconnected'); } catch (e) { gamepadThrew = e instanceof TypeError; } \
+         out.push(gamepadThrew); \
          const m = new MouseEvent('click', {ctrlKey: true, shiftKey: true, altKey: true, metaKey: true, screenX: 40, screenY: 40, clientX: 40, clientY: 40, button: 40, buttons: 40, relatedTarget: document, view: window, detail: 7}); \
          out.push(m.ctrlKey && m.shiftKey && m.altKey && m.metaKey && m.screenX === 40 && m.clientX === 40 && m.button === 40 && m.buttons === 40 && m.relatedTarget === document && m.view === window && m.detail === 7); \
          out.push(m.getModifierState('Control') && m.getModifierState('Shift') && !m.getModifierState('AltGraph')); \
@@ -957,8 +969,8 @@ fn record129_event_subclass_constructors() {
          const w = new WheelEvent('wheel', {deltaX: 3.1, deltaY: 3.1, deltaZ: 3.1, deltaMode: 40}); \
          out.push(w.deltaX === 3.1 && w.deltaY === 3.1 && w.deltaZ === 3.1 && w.deltaMode === 40); \
          out.push(new CompositionEvent('compositionstart', {data: 'foo'}).data === 'foo'); \
-         out.push(Array.isArray(new TouchEvent('touchstart').touches)); \
-         out.push(new GamepadEvent('gamepadconnected').gamepad === null); \
+         out.push(new TouchEvent('touchstart').touches instanceof TouchList); \
+         out.push(new TouchEvent('touchstart').touches.length === 0); \
          let threw = false; try { new UIEvent('x', {view: 7}); } catch (e) { threw = e instanceof TypeError; } \
          out.push(threw); \
          class Sub extends Event {}; out.push(new Sub('x') instanceof Event); \
@@ -1184,7 +1196,10 @@ fn record177_performance_timeline_mark_measure_observer() {
         "mark:start,mark:mid,measure:span,measure:dur"
     );
     assert_eq!(
-        read_str(&mut tab, "[performance.getEntriesByType('mark').length, performance.getEntriesByName('mid')[0].detail, performance.getEntriesByName('span')[0] instanceof PerformanceMeasure, performance.getEntriesByName('dur')[0].duration, typeof performance.timeOrigin, performance.timeOrigin > 0].join(',')"),
+        read_str(
+            &mut tab,
+            "[performance.getEntriesByType('mark').length, performance.getEntriesByName('mid')[0].detail, performance.getEntriesByName('span')[0] instanceof PerformanceMeasure, performance.getEntriesByName('dur')[0].duration, typeof performance.timeOrigin, performance.timeOrigin > 0].join(',')"
+        ),
         "2,7,true,5,number,true"
     );
     // Buffered observer sees past entries; takeRecords drains.
@@ -1500,7 +1515,10 @@ fn navigator_user_agent_vendor_platform() {
          globalThis.__vendor = navigator.vendor; \
          globalThis.__platform = navigator.platform;",
     );
-    assert_eq!(read_str(&mut tab, "__ua"), format!("Pluto/{}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        read_str(&mut tab, "__ua"),
+        format!("Pluto/{}", env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(read_str(&mut tab, "__vendor"), "");
     assert_eq!(read_str(&mut tab, "__platform"), "Linux x86_64");
     // Apple's detection shape: the object it builds must have
@@ -1714,9 +1732,7 @@ fn record156_define_upgrades_existing_and_lifecycle() {
         &mut tab,
         "document.getElementById('host').appendChild(__el);",
     );
-    assert!(
-        read_str(&mut tab, "__log.join(',')").ends_with(",connected,disconnected,connected")
-    );
+    assert!(read_str(&mut tab, "__log.join(',')").ends_with(",connected,disconnected,connected"));
 }
 
 /// Record 156: elements created after `define` upgrade at
@@ -1986,7 +2002,6 @@ fn record160_event_retargeting_and_composed() {
     );
 }
 
-
 /// Shadow DOM completion: manual slot assignment + assign()
 /// errors, delegatesFocus focus delegation, init flags read
 /// back, clonable roots clone (non-clonable do not).
@@ -2194,7 +2209,10 @@ fn example_com_script_injects_translations() {
         &mut tab,
         "document.querySelector('a[href*=\"iana.org\"]') !== null"
     ));
-    assert!(read_bool(&mut tab, "document.querySelector('svg') !== null"));
+    assert!(read_bool(
+        &mut tab,
+        "document.querySelector('svg') !== null"
+    ));
     assert!(read_bool(
         &mut tab,
         "document.querySelector('use') !== null"
@@ -2312,7 +2330,9 @@ fn throwing_listener_does_not_stop_dispatch() {
     );
     assert_eq!(read_str(&mut tab, "__r"), "second");
     assert!(
-        tab.script_errors().iter().any(|e| e.contains("listener-boom")),
+        tab.script_errors()
+            .iter()
+            .any(|e| e.contains("listener-boom")),
         "listener error recorded: {:?}",
         tab.script_errors()
     );
@@ -2445,9 +2465,7 @@ fn console_drain_carries_uncaught_errors_as_error_lines() {
     let mut tab = test_tab();
     run(&mut tab, "throw new Error('kaboom');");
     assert!(
-        tab.script_errors()
-            .iter()
-            .any(|e| e.contains("kaboom")),
+        tab.script_errors().iter().any(|e| e.contains("kaboom")),
         "expected kaboom in errors: {:?}",
         tab.script_errors()
     );
@@ -2512,11 +2530,9 @@ fn window_onerror_can_suppress_the_report() {
 #[test]
 fn window_onerror_returning_false_keeps_the_report() {
     let mut tab = test_tab();
-    run(
-        &mut tab,
-        "window.onerror = () => false;",
-    );
-    tab.eval_script("throw new Error('kept-boom');", "s.js").unwrap();
+    run(&mut tab, "window.onerror = () => false;");
+    tab.eval_script("throw new Error('kept-boom');", "s.js")
+        .unwrap();
     tab.run_until_idle().unwrap();
     assert!(
         tab.script_errors().iter().any(|e| e.contains("kept-boom")),
@@ -2575,7 +2591,10 @@ fn microtask_runs_before_timeout_with_dom() {
     );
     // The microtasks drain in the checkpoint after the script task;
     // the timeout fires on a later turn.
-    assert_eq!(read_str(&mut tab, "__order.join(',')"), "micro,promise,timeout");
+    assert_eq!(
+        read_str(&mut tab, "__order.join(',')"),
+        "micro,promise,timeout"
+    );
 }
 
 // ---------------------------------------------------------------- Record 95: requestIdleCallback + indexedDB stub
@@ -2588,10 +2607,7 @@ fn microtask_runs_before_timeout_with_dom() {
 #[test]
 fn record95_request_idle_callback_runs_with_deadline() {
     let mut tab = test_tab();
-    assert_eq!(
-        read_str(&mut tab, "typeof requestIdleCallback"),
-        "function"
-    );
+    assert_eq!(read_str(&mut tab, "typeof requestIdleCallback"), "function");
     run(
         &mut tab,
         "window.__idle = null; window.__ranSync = false; \
@@ -2692,7 +2708,10 @@ fn fetch_json_loader_updates_the_dom() {
     assert_eq!(read_num(&mut tab, "__status"), 200.0);
     assert!(read_bool(&mut tab, "__ok"));
     assert_eq!(requests.lock().unwrap().len(), 1);
-    assert_eq!(requests.lock().unwrap()[0].url, "https://example.com/api/items");
+    assert_eq!(
+        requests.lock().unwrap()[0].url,
+        "https://example.com/api/items"
+    );
     assert_eq!(requests.lock().unwrap()[0].method, "GET");
 }
 
@@ -2759,8 +2778,9 @@ fn fetch_backend_error_unhandled_rejection_is_recorded() {
     )));
     run(&mut tab, "fetch('/x');");
     assert!(
-        tab.script_errors().iter().any(|e| e.contains("Uncaught (in promise)")
-            && e.contains("connection refused")),
+        tab.script_errors()
+            .iter()
+            .any(|e| e.contains("Uncaught (in promise)") && e.contains("connection refused")),
         "expected an Uncaught (in promise) report naming the failure, got: {:?}",
         tab.script_errors()
     );
@@ -2808,10 +2828,8 @@ fn fetch_json_parse_error_rejects() {
 
 #[test]
 fn fetch_absolute_same_origin_allowed() {
-    let (backend, requests) = FakeBackend::ok_with_origin(
-        "ok",
-        Some(Origin::from_url("https://example.com/page")),
-    );
+    let (backend, requests) =
+        FakeBackend::ok_with_origin("ok", Some(Origin::from_url("https://example.com/page")));
     let mut tab = test_tab();
     tab.set_fetch_backend(backend);
     run(
@@ -2830,10 +2848,8 @@ fn fetch_absolute_same_origin_default_port_allowed() {
     // `https://example.com:443` is the same origin as
     // `https://example.com` (default-port normalization) — the
     // gate must not falsely reject it.
-    let (backend, requests) = FakeBackend::ok_with_origin(
-        "ok",
-        Some(Origin::from_url("https://example.com")),
-    );
+    let (backend, requests) =
+        FakeBackend::ok_with_origin("ok", Some(Origin::from_url("https://example.com")));
     let mut tab = test_tab();
     tab.set_fetch_backend(backend);
     run(
@@ -2854,10 +2870,8 @@ fn fetch_absolute_cross_origin_passes_through_to_backend() {
     // A default-mode (`cors`) cross-origin fetch therefore
     // reaches the backend; the backend decides (here the fake
     // answers 200, so the promise resolves).
-    let (backend, requests) = FakeBackend::ok_with_origin(
-        "ok",
-        Some(Origin::from_url("https://example.com/page")),
-    );
+    let (backend, requests) =
+        FakeBackend::ok_with_origin("ok", Some(Origin::from_url("https://example.com/page")));
     let mut tab = test_tab();
     tab.set_fetch_backend(backend);
     run(
@@ -2878,10 +2892,8 @@ fn fetch_absolute_cross_origin_port_passes_through_to_backend() {
     // A different port is a different origin, even on the same
     // host — but at the realm the fetch still passes through;
     // the origin distinction is enforced browser-side.
-    let (backend, requests) = FakeBackend::ok_with_origin(
-        "ok",
-        Some(Origin::from_url("https://example.com/")),
-    );
+    let (backend, requests) =
+        FakeBackend::ok_with_origin("ok", Some(Origin::from_url("https://example.com/")));
     let mut tab = test_tab();
     tab.set_fetch_backend(backend);
     run(
@@ -2902,10 +2914,8 @@ fn fetch_absolute_cross_origin_port_passes_through_to_backend() {
 fn fetch_relative_allowed_with_origin_tracked() {
     // Relative URLs resolve against the document base browser-side,
     // so the realm-side gate passes them through.
-    let (backend, requests) = FakeBackend::ok_with_origin(
-        "ok",
-        Some(Origin::from_url("https://example.com/page")),
-    );
+    let (backend, requests) =
+        FakeBackend::ok_with_origin("ok", Some(Origin::from_url("https://example.com/page")));
     let mut tab = test_tab();
     tab.set_fetch_backend(backend);
     run(
@@ -2940,7 +2950,6 @@ fn performance_now_advances() {
     let t1 = read_num(&mut tab, "performance.now()");
     assert!(t1 > read_num(&mut tab, "__t0"));
 }
-
 
 #[test]
 fn geometry_reads_force_a_flush_and_return_the_box() {
@@ -3309,7 +3318,10 @@ fn mutation_observer_records_in_order_one_callback_per_turn() {
     assert!(read_bool(&mut tab, "__recs[0].addedNodes[0] === p"));
     assert_eq!(read_str(&mut tab, "__recs[1].attributeName"), "class");
     assert_eq!(read_str(&mut tab, "__recs[1].oldValue"), "root");
-    assert!(read_bool(&mut tab, "__recs[2].target === para.childNodes[0]"));
+    assert!(read_bool(
+        &mut tab,
+        "__recs[2].target === para.childNodes[0]"
+    ));
     assert_eq!(read_str(&mut tab, "__recs[2].oldValue"), "Hello");
     assert_eq!(read_str(&mut tab, "para.textContent"), "Bye");
 }
@@ -3466,7 +3478,6 @@ fn resize_observer_loop_error_when_sizes_keep_changing() {
     );
 }
 
-
 // ---------------------------------------------------------------- IntersectionObserver (Stage 8 Rec 10)
 
 /// Geometry for one observed target, as the worker step would
@@ -3576,16 +3587,17 @@ fn intersection_observer_options_validation_take_records_and_threshold() {
     // a `run()` here would drive the loop and the delivery task —
     // DomManipulation outranks Script — would deliver first.
     assert_eq!(
-        read_num(
-            &mut tab,
-            "(globalThis.__taken = io.takeRecords()).length"
-        ),
+        read_num(&mut tab, "(globalThis.__taken = io.takeRecords()).length"),
         1.0
     );
     assert_eq!(read_num(&mut tab, "__taken[0].intersectionRatio"), 0.0);
     assert!(!read_bool(&mut tab, "__taken[0].isIntersecting"));
     tab.run_until_idle().unwrap();
-    assert_eq!(read_num(&mut tab, "__entries.length"), 0.0, "taken, not delivered");
+    assert_eq!(
+        read_num(&mut tab, "__entries.length"),
+        0.0,
+        "taken, not delivered"
+    );
     // 25% visible: isIntersecting flips, so an entry fires even
     // though threshold 0.5 was not crossed.
     let mut quarter = full_geometry();
@@ -3656,14 +3668,8 @@ fn intersection_observer_rects_are_viewport_relative_after_scroll() {
         100.0
     );
     assert_eq!(read_num(&mut tab, "__entries[0].rootBounds.y"), 0.0);
-    assert_eq!(
-        read_num(&mut tab, "__entries[0].rootBounds.top"),
-        0.0
-    );
-    assert_eq!(
-        read_num(&mut tab, "__entries[0].intersectionRect.y"),
-        100.0
-    );
+    assert_eq!(read_num(&mut tab, "__entries[0].rootBounds.top"), 0.0);
+    assert_eq!(read_num(&mut tab, "__entries[0].intersectionRect.y"), 100.0);
     // A within-band move (1.0 -> 0.75, still above the 0.5
     // threshold) delivers nothing.
     let mut seventy_five = geo;
@@ -3706,10 +3712,8 @@ fn intersection_observer_disconnect_and_unobserve_drop_pending_entries() {
     // (it never runs tasks), so the disconnect lands first — a
     // `run()` here would drive the loop and the queued delivery
     // task (DomManipulation) would outrank the Script task.
-    tab.eval_value(
-        "(io.disconnect(), io2.unobserve(document.getElementById('app')), 0)",
-    )
-    .unwrap();
+    tab.eval_value("(io.disconnect(), io2.unobserve(document.getElementById('app')), 0)")
+        .unwrap();
     tab.run_until_idle().unwrap();
     assert_eq!(
         read_num(&mut tab, "__entries.length"),
@@ -3717,10 +3721,7 @@ fn intersection_observer_disconnect_and_unobserve_drop_pending_entries() {
         "no entry may be delivered after disconnect/unobserve"
     );
     // takeRecords() agrees: the pending entries are gone too.
-    assert_eq!(
-        read_num(&mut tab, "io.takeRecords().length"),
-        0.0
-    );
+    assert_eq!(read_num(&mut tab, "io.takeRecords().length"), 0.0);
 }
 
 // ---------------------------------------------------------------- Stage 16 Phase 1, Rec 7
@@ -3807,7 +3808,10 @@ impl FetchBackend for LateBackend {
 fn location_parts_and_assign_records_navigation() {
     let log = Arc::new(Mutex::new(TestHostLog::default()));
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
-    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
     run(
         &mut tab,
         "globalThis.__r = [location.href, location.protocol, location.host, location.hostname, location.port, location.pathname, location.search, location.hash, location.origin, String(location)].join('|'); \
@@ -3924,7 +3928,10 @@ fn get_elements_by_tag_class_name() {
 fn image_constructor_and_document_images() {
     let log = Arc::new(Mutex::new(TestHostLog::default()));
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
-    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
     run(
         &mut tab,
         "const img = new Image(640, 480); \
@@ -4018,7 +4025,10 @@ fn record119_loading_idl_and_lazy_src_defers_fetch() {
     // Absent attribute reads as the missing-value default.
     assert_eq!(read_str(&mut tab, "__dflt"), "eager");
     assert_eq!(read_str(&mut tab, "__lazy"), "lazy");
-    assert_eq!(read_str(&mut tab, "__src"), "https://example.com/dir/pic.png");
+    assert_eq!(
+        read_str(&mut tab, "__src"),
+        "https://example.com/dir/pic.png"
+    );
     assert_eq!(read_str(&mut tab, "__eager"), "eager");
     // The attribute form reflects too (case/whitespace tolerant).
     assert_eq!(read_str(&mut tab, "__attr"), "lazy");
@@ -4040,7 +4050,10 @@ fn record119_loading_idl_and_lazy_src_defers_fetch() {
 fn record107_open_records_request_and_returns_proxy() {
     let log = Arc::new(Mutex::new(TestHostLog::default()));
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
-    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
     run(
         &mut tab,
         "globalThis.__w = window.open('https://example.com/next', '_blank'); \
@@ -4068,7 +4081,10 @@ fn record107_open_records_request_and_returns_proxy() {
 fn record107_open_no_url_opens_about_blank() {
     let log = Arc::new(Mutex::new(TestHostLog::default()));
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
-    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
     run(
         &mut tab,
         "window.open(); window.open('/rel'); window.open('https://a.example/x', '');",
@@ -4089,7 +4105,10 @@ fn record107_open_no_url_opens_about_blank() {
 fn record107_open_self_navigates_current_tab() {
     let log = Arc::new(Mutex::new(TestHostLog::default()));
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
-    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
     run(
         &mut tab,
         "globalThis.__w = window.open('https://example.com/self', '_self'); \
@@ -4118,7 +4137,10 @@ fn record107_open_self_navigates_current_tab() {
 fn record107_open_features_noopener_and_noreferrer() {
     let log = Arc::new(Mutex::new(TestHostLog::default()));
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
-    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
     run(
         &mut tab,
         "window.open('https://a.example/1', '_blank', 'width=800,height=600,NoOpener'); \
@@ -4142,7 +4164,10 @@ fn record107_open_features_noopener_and_noreferrer() {
 fn record107_open_proxy_close_and_postmessage_queue() {
     let log = Arc::new(Mutex::new(TestHostLog::default()));
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
-    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
     run(
         &mut tab,
         "globalThis.__w = window.open('https://a.example/x', '_blank'); \
@@ -4269,7 +4294,10 @@ fn record116_top_level_let_closed_still_declares() {
 fn record107_window_name_set_get_and_pending() {
     let log = Arc::new(Mutex::new(TestHostLog::default()));
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
-    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
     run(
         &mut tab,
         "window.name = 'chat'; globalThis.__n0 = window.name; \
@@ -4289,7 +4317,10 @@ fn record107_window_name_set_get_and_pending() {
 fn record107_window_close_requests_own_tab() {
     let log = Arc::new(Mutex::new(TestHostLog::default()));
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
-    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
     run(&mut tab, "window.close();");
     assert_eq!(log.lock().unwrap().window_closes, vec![None]);
 }
@@ -4408,7 +4439,10 @@ fn typed_keyboard_event_dispatch() {
         },
     );
     tab.run_until_idle().unwrap();
-    assert_eq!(read_str(&mut tab, "__seen[0].join(',')"), "Enter,Enter,true,true");
+    assert_eq!(
+        read_str(&mut tab, "__seen[0].join(',')"),
+        "Enter,Enter,true,true"
+    );
 }
 
 #[test]
@@ -4480,7 +4514,12 @@ fn request_round_trip_through_fetch() {
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].url, "https://example.com/api");
     assert_eq!(recorded[0].method, "POST");
-    assert!(recorded[0].headers.iter().any(|(n, v)| n == "x-a" && v == "1"));
+    assert!(
+        recorded[0]
+            .headers
+            .iter()
+            .any(|(n, v)| n == "x-a" && v == "1")
+    );
     assert_eq!(recorded[0].body, Some(b"hi".to_vec()));
 }
 
@@ -4508,10 +4547,7 @@ fn abort_before_completion_rejects_with_abort_error() {
     assert_eq!(read_num(&mut tab, "__onabort()"), 1.0);
     assert_eq!(requests.lock().unwrap().len(), 1);
     assert_eq!(cancelled.lock().unwrap().len(), 1);
-    assert_eq!(
-        cancelled.lock().unwrap()[0],
-        requests.lock().unwrap()[0].id
-    );
+    assert_eq!(cancelled.lock().unwrap()[0], requests.lock().unwrap()[0].id);
 }
 
 #[test]
@@ -4614,7 +4650,10 @@ fn response_clone_blob_and_array_buffer() {
            globalThis.__ab = ab.byteLength + ':' + new Uint8Array(ab)[0]; \
          });",
     );
-    assert_eq!(read_str(&mut tab, "__meta"), "https://example.com/x|false|200|true");
+    assert_eq!(
+        read_str(&mut tab, "__meta"),
+        "https://example.com/x|false|200|true"
+    );
     assert_eq!(read_str(&mut tab, "__texts"), "hello|hello");
     assert_eq!(read_str(&mut tab, "__blob"), "5:application/json");
     assert_eq!(read_str(&mut tab, "__ab"), "5:104");
@@ -4669,7 +4708,10 @@ fn console_extended_methods() {
         .iter()
         .find(|m| m.contains("(index)"))
         .expect("table line missing");
-    assert!(table.contains('a') && table.contains('b') && table.contains('4'), "{table}");
+    assert!(
+        table.contains('a') && table.contains('b') && table.contains('4'),
+        "{table}"
+    );
     assert!(messages.contains(&"g"));
     assert!(messages.contains(&"  inner"));
     assert!(messages.contains(&"outer"));
@@ -4733,7 +4775,10 @@ fn form_checked_and_select_apis() {
     assert!(read_bool(&mut tab, "sel.options[1].selected"));
     run(&mut tab, "sel.selectedIndex = 0;");
     assert_eq!(read_str(&mut tab, "sel.value"), "a");
-    assert_eq!(read_str(&mut tab, "sel.options[0].selected ? 'y' : 'n'"), "y");
+    assert_eq!(
+        read_str(&mut tab, "sel.options[0].selected ? 'y' : 'n'"),
+        "y"
+    );
     assert_eq!(read_str(&mut tab, "q.form.id"), "f");
     assert_eq!(read_num(&mut tab, "document.forms.length"), 1.0);
     assert_eq!(read_num(&mut tab, "f.elements.length"), 7.0);
@@ -4761,7 +4806,10 @@ fn form_data_reads_entry_list() {
     assert_eq!(read_str(&mut tab, "new FormData(f).get('sel')"), "b");
     assert_eq!(read_str(&mut tab, "new FormData(f).get('ta')"), "dflt");
     assert!(read_bool(&mut tab, "new FormData(f).has('req')"));
-    run(&mut tab, "var fd = new FormData(f); fd.append('x', '1'); fd.set('q', 'z');");
+    run(
+        &mut tab,
+        "var fd = new FormData(f); fd.append('x', '1'); fd.set('q', 'z');",
+    );
     assert_eq!(read_str(&mut tab, "fd.get('x')"), "1");
     assert_eq!(read_str(&mut tab, "fd.get('q')"), "z");
     assert_eq!(read_num(&mut tab, "fd.getAll('q').length"), 1.0);
@@ -4811,7 +4859,10 @@ fn record177_form_elements_live_collection_named_item() {
     assert_eq!(read_str(&mut tab, "window.__grp.value"), "r2");
     assert!(read_bool(&mut tab, "window.__grp[1].checked === true"));
     // select.options is a live HTMLOptionsCollection too.
-    assert_eq!(read_str(&mut tab, "typeof sel.options.namedItem"), "function");
+    assert_eq!(
+        read_str(&mut tab, "typeof sel.options.namedItem"),
+        "function"
+    );
     assert_eq!(read_num(&mut tab, "sel.options.length"), 3.0);
     assert_eq!(read_str(&mut tab, "sel.options.item(2).value"), "c");
 }
@@ -4823,7 +4874,10 @@ fn form_validation_required_and_email() {
     assert!(!read_bool(&mut tab, "req.checkValidity()"));
     assert!(read_bool(&mut tab, "req.validity.valueMissing"));
     assert!(!read_bool(&mut tab, "req.validity.valid"));
-    assert_eq!(read_str(&mut tab, "req.validationMessage"), "Please fill out this field.");
+    assert_eq!(
+        read_str(&mut tab, "req.validationMessage"),
+        "Please fill out this field."
+    );
     run(&mut tab, "req.value = 'x';");
     assert!(read_bool(&mut tab, "req.checkValidity()"));
     assert!(read_bool(&mut tab, "em.checkValidity()"));
@@ -4870,7 +4924,10 @@ fn form_submit_event_and_validation_gate() {
 fn form_reset_restores_defaults() {
     let mut tab = form_tab();
     run(&mut tab, FORM_SETUP);
-    run(&mut tab, "q.value = 'typed'; cb.checked = false; sel.selectedIndex = 2;");
+    run(
+        &mut tab,
+        "q.value = 'typed'; cb.checked = false; sel.selectedIndex = 2;",
+    );
     run(&mut tab, "f.reset();");
     assert_eq!(read_str(&mut tab, "q.value"), "orig");
     assert!(read_bool(&mut tab, "cb.checked"));
@@ -4916,17 +4973,17 @@ fn anim_tab() -> (TabJs, Arc<Mutex<TestHostLog>>) {
 #[test]
 fn get_computed_style_reads_host_cache() {
     let (mut tab, _log) = anim_tab();
-    run(&mut tab, "window.__cs = getComputedStyle(document.getElementById('app'));");
+    run(
+        &mut tab,
+        "window.__cs = getComputedStyle(document.getElementById('app'));",
+    );
     assert_eq!(read_str(&mut tab, "window.__cs.opacity"), "0.5");
     assert_eq!(
         read_str(&mut tab, "window.__cs.backgroundColor"),
         "rgb(255, 0, 0)"
     );
     assert_eq!(
-        read_str(
-            &mut tab,
-            "window.__cs.getPropertyValue('background-color')"
-        ),
+        read_str(&mut tab, "window.__cs.getPropertyValue('background-color')"),
         "rgb(255, 0, 0)"
     );
     assert_eq!(
@@ -4945,7 +5002,10 @@ fn element_animate_returns_animation_with_play_state() {
     assert_eq!(read_str(&mut tab, "window.__a.playState"), "running");
     assert!(read_num(&mut tab, "window.__a.currentTime") >= 0.0);
     assert_eq!(
-        read_num(&mut tab, "document.getElementById('app').getAnimations().length"),
+        read_num(
+            &mut tab,
+            "document.getElementById('app').getAnimations().length"
+        ),
         1.0
     );
     assert!(read_bool(
@@ -4963,7 +5023,10 @@ fn element_animate_returns_animation_with_play_state() {
     assert_eq!(spec.fill, "none");
     let offsets: Vec<f32> = spec.steps.iter().map(|(o, _)| *o).collect();
     assert_eq!(offsets, vec![0.0, 0.5, 1.0]);
-    assert_eq!(spec.steps[1].1, vec![("opacity".to_string(), "0.5".to_string())]);
+    assert_eq!(
+        spec.steps[1].1,
+        vec![("opacity".to_string(), "0.5".to_string())]
+    );
 }
 
 #[test]
@@ -4985,21 +5048,27 @@ fn animation_pause_play_finish_cancel() {
         "window.__b = document.getElementById('app').animate([{opacity: '0'}, {opacity: '1'}], 500); window.__b.cancel();",
     );
     assert_eq!(read_str(&mut tab, "window.__b.playState"), "idle");
-    // Only the finished animation is still reported — the
-    // cancelled one does not resurrect in `getAnimations`.
+    // Neither is reported: the cancelled one does not
+    // resurrect, and a finished fill-none animation is
+    // not relevant (round R8 spec shape; persist() or a
+    // forwards fill would keep it listed).
     assert_eq!(
-        read_num(&mut tab, "document.getElementById('app').getAnimations().length"),
-        1.0
+        read_num(
+            &mut tab,
+            "document.getElementById('app').getAnimations().length"
+        ),
+        0.0
     );
-    assert!(read_bool(
-        &mut tab,
-        "document.getElementById('app').getAnimations()[0] === window.__a"
-    ));
     let logged = log.lock().unwrap();
     let ops: Vec<WaapiOp> = logged.waapi_controls.iter().map(|(_, _, op)| *op).collect();
     assert_eq!(
         ops,
-        vec![WaapiOp::Pause, WaapiOp::Play, WaapiOp::Finish, WaapiOp::Cancel]
+        vec![
+            WaapiOp::Pause,
+            WaapiOp::Play,
+            WaapiOp::Finish,
+            WaapiOp::Cancel
+        ]
     );
 }
 
@@ -5016,26 +5085,24 @@ fn record126_animation_current_time_setter_seeks() {
     run(&mut tab, "window.__a.pause();");
     run(&mut tab, "window.__a.currentTime = 50000;");
     let t = read_num(&mut tab, "window.__a.currentTime");
-    assert!(
-        (t - 50000.0).abs() < 50.0,
-        "seek to 50000 read back {t}"
-    );
+    assert!((t - 50000.0).abs() < 50.0, "seek to 50000 read back {t}");
     assert_eq!(read_str(&mut tab, "window.__a.playState"), "paused");
-    // Seeking past the end finishes the animation.
+    // Seeking past the end finishes the animation; the
+    // seek time itself is kept (round R8: currentTime is
+    // not clamped to the end time).
     run(&mut tab, "window.__a.currentTime = 200000;");
     assert_eq!(read_str(&mut tab, "window.__a.playState"), "finished");
-    assert!(
-        (read_num(&mut tab, "window.__a.currentTime") - 100000.0).abs() < 50.0
-    );
+    assert!((read_num(&mut tab, "window.__a.currentTime") - 200000.0).abs() < 50.0);
     // `null` clears the start time: the animation becomes idle.
     run(&mut tab, "window.__a.currentTime = null;");
     assert_eq!(read_str(&mut tab, "window.__a.playState"), "idle");
     assert!(read_bool(&mut tab, "window.__a.currentTime === null"));
-    // NaN and `undefined` are no-ops, not throws.
-    run(
+    // NaN / `undefined` throw (WebIDL restricted double).
+    assert!(read_bool(
         &mut tab,
-        "window.__a.currentTime = NaN; window.__a.currentTime = undefined;",
-    );
+        "(() => { try { window.__a.currentTime = NaN; return false; } \
+           catch (e) { return e.name === 'TypeError'; } })()"
+    ));
     assert_eq!(read_str(&mut tab, "window.__a.playState"), "idle");
 }
 
@@ -5048,13 +5115,23 @@ fn css_animation_in_get_animations() {
     host.css_animations.insert(app, vec!["fade".to_string()]);
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
     tab.set_dom_host(Box::new(host));
-    run(&mut tab, "window.__anims = document.getElementById('app').getAnimations();");
+    run(
+        &mut tab,
+        "window.__anims = document.getElementById('app').getAnimations();",
+    );
     assert_eq!(read_num(&mut tab, "window.__anims.length"), 1.0);
     assert_eq!(read_str(&mut tab, "window.__anims[0].playState"), "running");
-    // CSS animations have no JS-visible currentTime in v1.
-    assert!(matches!(
-        tab.eval_value("window.__anims[0].currentTime").unwrap(),
-        JsValue::Null
+    // Round R8: adopted as a CSSAnimation with its name;
+    // currentTime runs from adoption (host timing is
+    // opaque — AnimationInfo carries name + finished).
+    assert_eq!(
+        read_str(&mut tab, "window.__anims[0].animationName"),
+        "fade"
+    );
+    assert!(read_bool(
+        &mut tab,
+        "window.__anims[0] instanceof CSSAnimation && \
+         typeof window.__anims[0].currentTime === 'number'"
     ));
     run(&mut tab, "window.__anims[0].pause();");
     assert_eq!(read_str(&mut tab, "window.__anims[0].playState"), "paused");
@@ -5063,10 +5140,6 @@ fn css_animation_in_get_animations() {
     assert_eq!(logged.css_controls[0].1, "fade");
 }
 
-
-
-
-
 // ---------------------------------------------------------------- Stage 16 Phase 3: history, streams, WebSocket, EventSource
 
 /// A tab whose host records side effects into a shared log the test
@@ -5074,7 +5147,10 @@ fn css_animation_in_get_animations() {
 fn test_tab_with_log() -> (TabJs, Arc<Mutex<TestHostLog>>) {
     let log = Arc::new(Mutex::new(TestHostLog::default()));
     let mut tab = TabJs::new(&RealmConfig::default()).unwrap();
-    tab.set_dom_host(Box::new(TestHost::from_html_with_log(DOC, Arc::clone(&log))));
+    tab.set_dom_host(Box::new(TestHost::from_html_with_log(
+        DOC,
+        Arc::clone(&log),
+    )));
     (tab, log)
 }
 
@@ -5124,11 +5200,7 @@ impl FetchBackend for ChunkedBackend {
         });
     }
 
-    fn start_stream_fetch(
-        &self,
-        request: FetchRequest,
-        stream_tx: mpsc::Sender<FetchStreamEvent>,
-    ) {
+    fn start_stream_fetch(&self, request: FetchRequest, stream_tx: mpsc::Sender<FetchStreamEvent>) {
         let id = request.id;
         self.requests.lock().unwrap().push(request);
         let _ = stream_tx.send(FetchStreamEvent::Headers {
@@ -5188,17 +5260,21 @@ impl WebSocketBackend for FakeWsBackend {
     }
 
     fn send(&self, id: u64, data: Vec<u8>, is_binary: bool) {
-        self.sends.lock().unwrap().push((id, data.clone(), is_binary));
+        self.sends
+            .lock()
+            .unwrap()
+            .push((id, data.clone(), is_binary));
         if let Some(tx) = self.senders.lock().unwrap().get(&id) {
-            let _ = tx.send(WsEvent::Message { id, data, is_binary });
+            let _ = tx.send(WsEvent::Message {
+                id,
+                data,
+                is_binary,
+            });
         }
     }
 
     fn close(&self, id: u64, code: Option<u16>, reason: String) {
-        self.closes
-            .lock()
-            .unwrap()
-            .push((id, code, reason.clone()));
+        self.closes.lock().unwrap().push((id, code, reason.clone()));
         if let Some(tx) = self.senders.lock().unwrap().get(&id) {
             let _ = tx.send(WsEvent::Closed {
                 id,
@@ -5399,10 +5475,7 @@ fn websocket_echo_round_trip() {
     assert_eq!(read_str(&mut tab, "__ws.binaryType"), "arraybuffer");
     tab.eval_value("__ws.send('hi')").unwrap();
     tab.run_until_idle().unwrap();
-    assert_eq!(
-        read_str(&mut tab, "__log.join(',')"),
-        "open:chat:1,msg:hi"
-    );
+    assert_eq!(read_str(&mut tab, "__log.join(',')"), "open:chat:1,msg:hi");
     tab.eval_value("__ws.send(new Uint8Array([104, 105]).buffer)")
         .unwrap();
     tab.run_until_idle().unwrap();
@@ -5490,13 +5563,14 @@ fn event_source_receives_streamed_events() {
     assert!(requests.len() >= 2, "expected a reconnect fetch");
     let second = &requests[1];
     assert!(
-        second.headers.iter().any(|(n, v)| n == "Last-Event-ID" && v == "42"),
+        second
+            .headers
+            .iter()
+            .any(|(n, v)| n == "Last-Event-ID" && v == "42"),
         "reconnect must send Last-Event-ID: 42 (headers: {:?})",
         second.headers
     );
 }
-
-
 
 #[test]
 fn location_hash_setter_requests_navigation() {
@@ -5574,7 +5648,10 @@ fn host_boundary_benchmark_reports_timing() {
     );
     let by_id_ms = start.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(read_str(&mut tab, "__el.textContent"), "Hello");
-    assert!(read_bool(&mut tab, "__el === document.getElementById('para')"));
+    assert!(read_bool(
+        &mut tab,
+        "__el === document.getElementById('para')"
+    ));
 
     // getAttribute: string crossing out of the host.
     let mut tab = test_tab();
@@ -5660,19 +5737,19 @@ fn host_boundary_benchmark_reports_timing() {
     );
 }
 
-    /// Record 91, Bug A: the shape of jQuery 1.9.1's
-    /// support-detection IIFE — `document.createDocumentFragment`
-    /// with `appendChild`, deep `cloneNode`, and the `on*` /
-    /// `attributes[c].expando` event-bubbling check — must run
-    /// without throwing so `$` gets defined. Before the fix it
-    /// threw "TypeError: not a function" (no
-    /// `createDocumentFragment`) and then "cannot read property
-    /// 'onsubmit' of undefined" (no `Element.attributes`). Small
-    /// stand-in for the real jQuery file, not a vendored copy.
-    #[test]
-    fn jquery_support_shape_defines_dollar_in_hosted_realm() {
-        let mut tab = test_tab();
-        let shape = r#"(function () {
+/// Record 91, Bug A: the shape of jQuery 1.9.1's
+/// support-detection IIFE — `document.createDocumentFragment`
+/// with `appendChild`, deep `cloneNode`, and the `on*` /
+/// `attributes[c].expando` event-bubbling check — must run
+/// without throwing so `$` gets defined. Before the fix it
+/// threw "TypeError: not a function" (no
+/// `createDocumentFragment`) and then "cannot read property
+/// 'onsubmit' of undefined" (no `Element.attributes`). Small
+/// stand-in for the real jQuery file, not a vendored copy.
+#[test]
+fn jquery_support_shape_defines_dollar_in_hosted_realm() {
+    let mut tab = test_tab();
+    let shape = r#"(function () {
             var input = document.createElement("input");
             input.setAttribute("type", "radio");
             input.value = "t";
@@ -5691,92 +5768,92 @@ fn host_boundary_benchmark_reports_timing() {
             void bubbles;
             window.$ = function () { return 1; };
         })();"#;
-        tab.eval_script(shape, "jquery-support-shape.js").unwrap();
-        tab.run_until_idle().unwrap();
-        assert!(
-            tab.script_errors().is_empty(),
-            "support shape must not throw: {:?}",
-            tab.script_errors()
-        );
-        assert_eq!(read_str(&mut tab, "typeof $"), "function");
-    }
+    tab.eval_script(shape, "jquery-support-shape.js").unwrap();
+    tab.run_until_idle().unwrap();
+    assert!(
+        tab.script_errors().is_empty(),
+        "support shape must not throw: {:?}",
+        tab.script_errors()
+    );
+    assert_eq!(read_str(&mut tab, "typeof $"), "function");
+}
 
-    /// Record 91, Bug A: `document.createDocumentFragment` and
-    /// `Element.attributes` were unimplemented, which made jQuery
-    /// 1.9.1 throw at init. Pins the API shapes jQuery needs: a
-    /// nodeType-11 fragment with working `appendChild` /
-    /// `cloneNode`, and a NamedNodeMap-shaped `attributes` with
-    /// named + indexed access, `item` / `getNamedItem`, and
-    /// Attr-shaped entries.
-    #[test]
-    fn document_create_document_fragment_and_attributes() {
-        let mut tab = test_tab();
-        assert_eq!(
-            read_str(&mut tab, "typeof document.createDocumentFragment"),
-            "function"
-        );
-        assert_eq!(
-            read_num(
-                &mut tab,
-                "(function(){var f=document.createDocumentFragment();return f.nodeType;})()"
-            ),
-            11.0
-        );
-        assert_eq!(
-            read_str(
-                &mut tab,
-                "(function(){try{var f=document.createDocumentFragment();var d=document.createElement('div');f.appendChild(d);var c=f.cloneNode(true);return typeof c;}catch(e){return 'THREW:'+String(e);}})()"
-            ),
-            "object"
-        );
-        assert_eq!(
-            read_str(
-                &mut tab,
-                "(function(){var d=document.createElement('div');return typeof d.attributes;})()"
-            ),
-            "object"
-        );
-        assert_eq!(
-            read_str(
-                &mut tab,
-                "(function(){var d=document.createElement('div');d.setAttribute('onsubmit','t');return d.attributes['onsubmit'].value;})()"
-            ),
-            "t"
-        );
-        assert_eq!(
-            read_str(
-                &mut tab,
-                "(function(){var d=document.createElement('div');d.setAttribute('onsubmit','t');return typeof d.attributes['onsubmit'].expando;})()"
-            ),
-            "undefined"
-        );
-        assert_eq!(
-            read_num(
-                &mut tab,
-                "(function(){var d=document.createElement('div');d.setAttribute('id','a');d.setAttribute('class','b');return d.attributes.length;})()"
-            ),
-            2.0
-        );
-        assert_eq!(
-            read_str(
-                &mut tab,
-                "(function(){var d=document.createElement('div');d.setAttribute('id','a');return d.attributes.item(0).name;})()"
-            ),
-            "id"
-        );
-        assert_eq!(
-            read_str(
-                &mut tab,
-                "(function(){var d=document.createElement('div');d.setAttribute('id','a');return d.attributes.getNamedItem('id').value;})()"
-            ),
-            "a"
-        );
-        assert!(
-            tab.script_errors().is_empty(),
-            "fragment/attributes probes must not throw: {:?}",
-            tab.script_errors()
-        );
-    }
+/// Record 91, Bug A: `document.createDocumentFragment` and
+/// `Element.attributes` were unimplemented, which made jQuery
+/// 1.9.1 throw at init. Pins the API shapes jQuery needs: a
+/// nodeType-11 fragment with working `appendChild` /
+/// `cloneNode`, and a NamedNodeMap-shaped `attributes` with
+/// named + indexed access, `item` / `getNamedItem`, and
+/// Attr-shaped entries.
+#[test]
+fn document_create_document_fragment_and_attributes() {
+    let mut tab = test_tab();
+    assert_eq!(
+        read_str(&mut tab, "typeof document.createDocumentFragment"),
+        "function"
+    );
+    assert_eq!(
+        read_num(
+            &mut tab,
+            "(function(){var f=document.createDocumentFragment();return f.nodeType;})()"
+        ),
+        11.0
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(function(){try{var f=document.createDocumentFragment();var d=document.createElement('div');f.appendChild(d);var c=f.cloneNode(true);return typeof c;}catch(e){return 'THREW:'+String(e);}})()"
+        ),
+        "object"
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(function(){var d=document.createElement('div');return typeof d.attributes;})()"
+        ),
+        "object"
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(function(){var d=document.createElement('div');d.setAttribute('onsubmit','t');return d.attributes['onsubmit'].value;})()"
+        ),
+        "t"
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(function(){var d=document.createElement('div');d.setAttribute('onsubmit','t');return typeof d.attributes['onsubmit'].expando;})()"
+        ),
+        "undefined"
+    );
+    assert_eq!(
+        read_num(
+            &mut tab,
+            "(function(){var d=document.createElement('div');d.setAttribute('id','a');d.setAttribute('class','b');return d.attributes.length;})()"
+        ),
+        2.0
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(function(){var d=document.createElement('div');d.setAttribute('id','a');return d.attributes.item(0).name;})()"
+        ),
+        "id"
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "(function(){var d=document.createElement('div');d.setAttribute('id','a');return d.attributes.getNamedItem('id').value;})()"
+        ),
+        "a"
+    );
+    assert!(
+        tab.script_errors().is_empty(),
+        "fragment/attributes probes must not throw: {:?}",
+        tab.script_errors()
+    );
+}
 
 // ------------------------------------------------------------------ record 101
 //
@@ -5966,7 +6043,10 @@ fn record101_create_comment_and_attribute_names() {
 #[test]
 fn record101_navigator_user_agent_per_origin() {
     let mut tab = test_tab();
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), format!("Pluto/{}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        read_str(&mut tab, "navigator.userAgent"),
+        format!("Pluto/{}", env!("CARGO_PKG_VERSION"))
+    );
     let host = tab.dom_host().expect("test tab has a host");
     host.borrow_mut()
         .set_document_url("https://www.google.com/search?q=rust");
@@ -5975,7 +6055,10 @@ fn record101_navigator_user_agent_per_origin() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     );
     host.borrow_mut().set_document_url("https://example.com/");
-    assert_eq!(read_str(&mut tab, "navigator.userAgent"), format!("Pluto/{}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        read_str(&mut tab, "navigator.userAgent"),
+        format!("Pluto/{}", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,
@@ -6036,10 +6119,12 @@ fn record101_xhr_get_round_trip() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].url, "https://example.com/api/data");
     assert_eq!(reqs[0].method, "GET");
-    assert!(reqs[0]
-        .headers
-        .iter()
-        .any(|(n, v)| n.eq_ignore_ascii_case("x-custom") && v == "yes"));
+    assert!(
+        reqs[0]
+            .headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("x-custom") && v == "yes")
+    );
 }
 
 /// Record 101: XHR POST with a `FormData` body — the body is
@@ -6063,7 +6148,10 @@ fn record101_xhr_post_form_data() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].method, "POST");
     assert_eq!(
-        reqs[0].body.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()),
+        reqs[0]
+            .body
+            .as_ref()
+            .map(|b| String::from_utf8_lossy(b).into_owned()),
         Some(
             "------plutoFormBoundary7MA4YWxkTrZu0gW\r\n\
              Content-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n\
@@ -6074,8 +6162,13 @@ fn record101_xhr_post_form_data() {
                 .to_string(),
         )
     );
-    assert!(reqs[0].headers.iter().any(|(n, v)| n.eq_ignore_ascii_case("content-type")
-        && v == "multipart/form-data; boundary=----plutoFormBoundary7MA4YWxkTrZu0gW"));
+    assert!(
+        reqs[0]
+            .headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("content-type")
+                && v == "multipart/form-data; boundary=----plutoFormBoundary7MA4YWxkTrZu0gW")
+    );
 }
 
 /// Record 101: a network failure fires `error` + `loadend` (no
@@ -6238,14 +6331,14 @@ fn record101_jquery_ajax_probe() {
     assert!(tab.script_errors().is_empty());
 }
 
-    /// Record 102 audit probe (ignored): print the typeof / presence of
-    /// every API candidate in the hosted realm, so the round can verify
-    /// each gap is real before fixing it. Run with `-- --ignored`.
-    #[test]
-    #[ignore]
-    fn record102_audit_probe() {
-        let mut tab = test_tab();
-        let probe = r#"
+/// Record 102 audit probe (ignored): print the typeof / presence of
+/// every API candidate in the hosted realm, so the round can verify
+/// each gap is real before fixing it. Run with `-- --ignored`.
+#[test]
+#[ignore]
+fn record102_audit_probe() {
+    let mut tab = test_tab();
+    let probe = r#"
             const d = document.createElement('div');
             const names = [
                 ['div.clientWidth', typeof d.clientWidth],
@@ -6273,49 +6366,49 @@ fn record101_jquery_ajax_probe() {
             ];
             names.map(([n, t]) => n + '=' + t).join('\n')
         "#;
-        let out = read_str(&mut tab, probe);
-        eprintln!("RECORD102 AUDIT:\n{out}");
-    }
+    let out = read_str(&mut tab, probe);
+    eprintln!("RECORD102 AUDIT:\n{out}");
+}
 
-    /// Record 108: a fresh range is collapsed at the document.
-    #[test]
-    fn record108_range_defaults() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: a fresh range is collapsed at the document.
+#[test]
+fn record108_range_defaults() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const r = document.createRange();
             window.__a = (r.startContainer === document) + '|' + r.startOffset + '|' + r.endOffset + '|' + r.collapsed + '|' + r.toString() + '|' + (r.commonAncestorContainer === document);
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "true|0|0|true||true");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "true|0|0|true||true");
+}
 
-    /// Record 108: setStart / setEnd + toString on one text node.
-    #[test]
-    fn record108_range_set_and_to_string() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: setStart / setEnd + toString on one text node.
+#[test]
+fn record108_range_set_and_to_string() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const text = document.getElementById('para').firstChild;
             const r = document.createRange();
             r.setStart(text, 1);
             r.setEnd(text, 4);
             window.__a = r.toString() + '|' + r.startOffset + '|' + r.endOffset + '|' + r.collapsed + '|' + (r.startContainer === text);
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "ell|1|4|false|true");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "ell|1|4|false|true");
+}
 
-    /// Record 108: a range spanning two text nodes, and the
-    /// normalisation when a new boundary crosses the other end.
-    #[test]
-    fn record108_range_spanning_text() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: a range spanning two text nodes, and the
+/// normalisation when a new boundary crosses the other end.
+#[test]
+fn record108_range_spanning_text() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const div = document.createElement('div');
             const t1 = document.createTextNode('Hello ');
             const t2 = document.createTextNode('world');
@@ -6331,20 +6424,20 @@ fn record101_jquery_ajax_probe() {
             r.setEnd(t1, 2);
             window.__c = r.collapsed + '|' + r.toString();
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "Hello world");
-        assert_eq!(read_str(&mut tab, "window.__b"), "3|5|false|ld");
-        assert_eq!(read_str(&mut tab, "window.__c"), "true|");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "Hello world");
+    assert_eq!(read_str(&mut tab, "window.__b"), "3|5|false|ld");
+    assert_eq!(read_str(&mut tab, "window.__c"), "true|");
+}
 
-    /// Record 108: commonAncestorContainer inside one text node
-    /// and across two elements.
-    #[test]
-    fn record108_range_common_ancestor() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: commonAncestorContainer inside one text node
+/// and across two elements.
+#[test]
+fn record108_range_common_ancestor() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const para = document.getElementById('para');
             const text = para.firstChild;
             const r1 = document.createRange();
@@ -6357,19 +6450,19 @@ fn record101_jquery_ajax_probe() {
             r2.setEnd(btn.firstChild, 2);
             window.__b = (r2.commonAncestorContainer === document.getElementById('app'));
         "#,
-        );
-        assert!(read_bool(&mut tab, "window.__a"));
-        assert!(read_bool(&mut tab, "window.__b"));
-    }
+    );
+    assert!(read_bool(&mut tab, "window.__a"));
+    assert!(read_bool(&mut tab, "window.__b"));
+}
 
-    /// Record 108: cloneContents leaves the original alone,
-    /// deleteContents removes the text, extractContents moves it.
-    #[test]
-    fn record108_range_clone_delete_extract() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: cloneContents leaves the original alone,
+/// deleteContents removes the text, extractContents moves it.
+#[test]
+fn record108_range_clone_delete_extract() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const para = document.getElementById('para');
             const text = para.firstChild;
             const r = document.createRange();
@@ -6385,21 +6478,21 @@ fn record101_jquery_ajax_probe() {
             const frag2 = r2.extractContents();
             window.__c = frag2.textContent + '|' + para.textContent;
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "ell|Hello");
-        assert_eq!(read_str(&mut tab, "window.__b"), "Ho");
-        assert_eq!(read_str(&mut tab, "window.__c"), "H|o");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "ell|Hello");
+    assert_eq!(read_str(&mut tab, "window.__b"), "Ho");
+    assert_eq!(read_str(&mut tab, "window.__c"), "H|o");
+}
 
-    /// Record 108: insertNode splits the text at the boundary;
-    /// surroundContents wraps the selection; a partially
-    /// selected non-text node throws BadBoundaryPointsError.
-    #[test]
-    fn record108_range_insert_surround() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: insertNode splits the text at the boundary;
+/// surroundContents wraps the selection; a partially
+/// selected non-text node throws BadBoundaryPointsError.
+#[test]
+fn record108_range_insert_surround() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const para = document.getElementById('para');
             const text = para.firstChild;
             const r = document.createRange();
@@ -6422,21 +6515,21 @@ fn record101_jquery_ajax_probe() {
             r3.setEnd(para.childNodes[3], 1);
             try { r3.surroundContents(document.createElement('u')); window.__e = 'no-throw'; } catch (e) { window.__e = e.name; }
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "HeXllo");
-        assert_eq!(read_str(&mut tab, "window.__b"), "3|B");
-        assert_eq!(read_str(&mut tab, "window.__c"), "HeXllo");
-        assert_eq!(read_str(&mut tab, "window.__d"), "I|ll");
-        assert_eq!(read_str(&mut tab, "window.__e"), "BadBoundaryPointsError");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "HeXllo");
+    assert_eq!(read_str(&mut tab, "window.__b"), "3|B");
+    assert_eq!(read_str(&mut tab, "window.__c"), "HeXllo");
+    assert_eq!(read_str(&mut tab, "window.__d"), "I|ll");
+    assert_eq!(read_str(&mut tab, "window.__e"), "BadBoundaryPointsError");
+}
 
-    /// Record 108: compareBoundaryPoints + the Range constants.
-    #[test]
-    fn record108_range_compare_boundary_points() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: compareBoundaryPoints + the Range constants.
+#[test]
+fn record108_range_compare_boundary_points() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const text = document.getElementById('para').firstChild;
             const r1 = document.createRange();
             r1.setStart(text, 1);
@@ -6448,19 +6541,19 @@ fn record101_jquery_ajax_probe() {
             window.__b = [r1.compareBoundaryPoints(0, r2), r1.compareBoundaryPoints(1, r2), r1.compareBoundaryPoints(2, r2), r1.compareBoundaryPoints(3, r2)].join(',');
             window.__c = [r2.compareBoundaryPoints(0, r1), r1.compareBoundaryPoints(0, r1)].join(',');
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "0,1,2,3");
-        assert_eq!(read_str(&mut tab, "window.__b"), "-1,-1,1,1");
-        assert_eq!(read_str(&mut tab, "window.__c"), "1,0");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "0,1,2,3");
+    assert_eq!(read_str(&mut tab, "window.__b"), "-1,-1,1,1");
+    assert_eq!(read_str(&mut tab, "window.__c"), "1,0");
+}
 
-    /// Record 108: selectNode / selectNodeContents.
-    #[test]
-    fn record108_range_select_node() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: selectNode / selectNodeContents.
+#[test]
+fn record108_range_select_node() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const para = document.getElementById('para');
             const app = document.getElementById('app');
             const r = document.createRange();
@@ -6469,18 +6562,18 @@ fn record101_jquery_ajax_probe() {
             r.selectNodeContents(para);
             window.__b = (r.startContainer === para) + '|' + r.startOffset + '|' + r.endOffset + '|' + r.toString();
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "true|0|1");
-        assert_eq!(read_str(&mut tab, "window.__b"), "true|0|1|Hello");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "true|0|1");
+    assert_eq!(read_str(&mut tab, "window.__b"), "true|0|1|Hello");
+}
 
-    /// Record 108: collapse + cloneRange independence.
-    #[test]
-    fn record108_range_collapse_clone() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: collapse + cloneRange independence.
+#[test]
+fn record108_range_collapse_clone() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const text = document.getElementById('para').firstChild;
             const r = document.createRange();
             r.setStart(text, 1);
@@ -6492,20 +6585,20 @@ fn record101_jquery_ajax_probe() {
             r.collapse(false);
             window.__c = r.startOffset + '|' + r.endOffset;
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "true|ell|true");
-        assert_eq!(read_str(&mut tab, "window.__b"), "true||ell");
-        assert_eq!(read_str(&mut tab, "window.__c"), "4|4");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "true|ell|true");
+    assert_eq!(read_str(&mut tab, "window.__b"), "true||ell");
+    assert_eq!(read_str(&mut tab, "window.__c"), "4|4");
+}
 
-    /// Record 108: out-of-range offsets and non-nodes throw the
-    /// right DOMException names.
-    #[test]
-    fn record108_range_invalid_boundary() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: out-of-range offsets and non-nodes throw the
+/// right DOMException names.
+#[test]
+fn record108_range_invalid_boundary() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const text = document.getElementById('para').firstChild;
             const r = document.createRange();
             const names = [];
@@ -6515,36 +6608,39 @@ fn record101_jquery_ajax_probe() {
             try { r.selectNode(document); } catch (e) { names.push(e.name); }
             window.__a = names.join(',');
         "#,
-        );
-        assert_eq!(
-            read_str(&mut tab, "window.__a"),
-            "IndexSizeError,TypeError,IndexSizeError,InvalidNodeTypeError"
-        );
-    }
+    );
+    assert_eq!(
+        read_str(&mut tab, "window.__a"),
+        "IndexSizeError,TypeError,IndexSizeError,InvalidNodeTypeError"
+    );
+}
 
-    /// Record 108: the selection is a singleton, empty at first.
-    #[test]
-    fn record108_selection_basics() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: the selection is a singleton, empty at first.
+#[test]
+fn record108_selection_basics() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const s1 = window.getSelection();
             const s2 = document.getSelection();
             const s3 = window.getSelection();
             window.__a = (s1 === s2) + '|' + (s1 === s3) + '|' + s1.rangeCount + '|' + s1.type + '|' + s1.isCollapsed + '|' + s1.toString() + '|' + (s1.anchorNode === null);
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "true|true|0|None|true||true");
-    }
+    );
+    assert_eq!(
+        read_str(&mut tab, "window.__a"),
+        "true|true|0|None|true||true"
+    );
+}
 
-    /// Record 108: collapse / extend, direction, collapseToEnd.
-    #[test]
-    fn record108_selection_collapse_extend() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: collapse / extend, direction, collapseToEnd.
+#[test]
+fn record108_selection_collapse_extend() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const s = window.getSelection();
             const text = document.getElementById('para').firstChild;
             s.collapse(text, 1);
@@ -6555,20 +6651,23 @@ fn record101_jquery_ajax_probe() {
             s.collapseToEnd();
             window.__c = s.anchorOffset + '|' + s.isCollapsed + '|' + s.type;
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "ell|1|1|4|Range|forward|false");
-        assert_eq!(read_str(&mut tab, "window.__b"), "H|backward|1|0");
-        assert_eq!(read_str(&mut tab, "window.__c"), "1|true|Caret");
-    }
+    );
+    assert_eq!(
+        read_str(&mut tab, "window.__a"),
+        "ell|1|1|4|Range|forward|false"
+    );
+    assert_eq!(read_str(&mut tab, "window.__b"), "H|backward|1|0");
+    assert_eq!(read_str(&mut tab, "window.__c"), "1|true|Caret");
+}
 
-    /// Record 108: addRange / getRangeAt identity / removeRange /
-    /// removeAllRanges.
-    #[test]
-    fn record108_selection_add_remove_ranges() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: addRange / getRangeAt identity / removeRange /
+/// removeAllRanges.
+#[test]
+fn record108_selection_add_remove_ranges() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const s = window.getSelection();
             const text = document.getElementById('para').firstChild;
             const r1 = document.createRange();
@@ -6587,22 +6686,22 @@ fn record101_jquery_ajax_probe() {
             s.removeAllRanges();
             window.__e = s.rangeCount + '|' + s.type;
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "1|true|He");
-        assert_eq!(read_str(&mut tab, "window.__b"), "2|true|Hello");
-        assert_eq!(read_str(&mut tab, "window.__c"), "1|true|llo");
-        assert_eq!(read_str(&mut tab, "window.__d"), "IndexSizeError");
-        assert_eq!(read_str(&mut tab, "window.__e"), "0|None");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "1|true|He");
+    assert_eq!(read_str(&mut tab, "window.__b"), "2|true|Hello");
+    assert_eq!(read_str(&mut tab, "window.__c"), "1|true|llo");
+    assert_eq!(read_str(&mut tab, "window.__d"), "IndexSizeError");
+    assert_eq!(read_str(&mut tab, "window.__e"), "0|None");
+}
 
-    /// Record 108: selectAllChildren + containsNode (full and
-    /// partial).
-    #[test]
-    fn record108_selection_select_all_children_contains() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: selectAllChildren + containsNode (full and
+/// partial).
+#[test]
+fn record108_selection_select_all_children_contains() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const s = window.getSelection();
             const para = document.getElementById('para');
             const btn = document.getElementById('btn');
@@ -6612,21 +6711,21 @@ fn record101_jquery_ajax_probe() {
             window.__c = s.containsNode(document.getElementById('app'));
             window.__d = s.containsNode(document.getElementById('app'), true);
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "Hello|1");
-        assert_eq!(read_str(&mut tab, "window.__b"), "true,true,false,false");
-        assert!(!read_bool(&mut tab, "window.__c"));
-        assert!(read_bool(&mut tab, "window.__d"));
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "Hello|1");
+    assert_eq!(read_str(&mut tab, "window.__b"), "true,true,false,false");
+    assert!(!read_bool(&mut tab, "window.__c"));
+    assert!(read_bool(&mut tab, "window.__d"));
+}
 
-    /// Record 108: deleteFromDocument removes the selected text
-    /// and collapses the selection to the start.
-    #[test]
-    fn record108_selection_delete_from_document() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: deleteFromDocument removes the selected text
+/// and collapses the selection to the start.
+#[test]
+fn record108_selection_delete_from_document() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const s = window.getSelection();
             const para = document.getElementById('para');
             const text = para.firstChild;
@@ -6637,18 +6736,18 @@ fn record101_jquery_ajax_probe() {
             s.deleteFromDocument();
             window.__a = para.textContent + '|' + s.isCollapsed + '|' + s.anchorOffset;
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "Ho|true|1");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "Ho|true|1");
+}
 
-    /// Record 108: range rects come back through the geometry
-    /// path (the test host reports a 100x50 box per node).
-    #[test]
-    fn record108_range_rects() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: range rects come back through the geometry
+/// path (the test host reports a 100x50 box per node).
+#[test]
+fn record108_range_rects() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const text = document.getElementById('para').firstChild;
             const r = document.createRange();
             r.setStart(text, 0);
@@ -6658,19 +6757,19 @@ fn record101_jquery_ajax_probe() {
             const rects = r.getClientRects();
             window.__b = rects.length + '|' + rects[0].width;
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "number,number,100,50");
-        assert_eq!(read_str(&mut tab, "window.__b"), "1|100");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "number,number,100,50");
+    assert_eq!(read_str(&mut tab, "window.__b"), "1|100");
+}
 
-    /// Record 108: setStartBefore / setEndAfter + setBaseAndExtent
-    /// (backward direction).
-    #[test]
-    fn record108_range_set_before_after() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: setStartBefore / setEndAfter + setBaseAndExtent
+/// (backward direction).
+#[test]
+fn record108_range_set_before_after() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             const para = document.getElementById('para');
             const app = document.getElementById('app');
             const r = document.createRange();
@@ -6681,19 +6780,19 @@ fn record101_jquery_ajax_probe() {
             s.setBaseAndExtent(para.firstChild, 4, para.firstChild, 1);
             window.__b = s.toString() + '|' + s.direction + '|' + s.anchorOffset + '|' + s.focusOffset;
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "true|0|1|Hello");
-        assert_eq!(read_str(&mut tab, "window.__b"), "ell|backward|4|1");
-    }
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "true|0|1|Hello");
+    assert_eq!(read_str(&mut tab, "window.__b"), "ell|backward|4|1");
+}
 
-    /// Record 108: a rangy-style "select the word at the offset"
-    /// helper, then wrap the word — the shape real libraries use.
-    #[test]
-    fn record108_real_script_select_word() {
-        let mut tab = test_tab();
-        run(
-            &mut tab,
-            r#"
+/// Record 108: a rangy-style "select the word at the offset"
+/// helper, then wrap the word — the shape real libraries use.
+#[test]
+fn record108_real_script_select_word() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
             function selectWord(node, offset) {
               const text = node.data;
               let s = offset, e = offset;
@@ -6713,18 +6812,10 @@ fn record101_jquery_ajax_probe() {
             r.surroundContents(b);
             window.__b = document.getElementById('para').innerHTML;
         "#,
-        );
-        assert_eq!(read_str(&mut tab, "window.__a"), "Hello|0|5");
-        assert_eq!(read_str(&mut tab, "window.__b"), "<b>Hello</b>");
-    }
-
-
-
-
-
-
-
-
+    );
+    assert_eq!(read_str(&mut tab, "window.__a"), "Hello|0|5");
+    assert_eq!(read_str(&mut tab, "window.__b"), "<b>Hello</b>");
+}
 
 #[test]
 fn record129_onclick_handler_runs_and_blocks_activation() {
@@ -6775,8 +6866,6 @@ fn record129_window_event_replaceable_survives_dispatch() {
     );
 }
 
-
-
 #[test]
 fn record129_legacy_canceled_microtask_sees_restored_state() {
     // Record 129: a microtask queued by a click handler must run
@@ -6815,7 +6904,8 @@ fn record129_text_and_comment_constructors() {
            && c.nodeType === 8 && c.data === 'note' && c instanceof Comment \
            && e.textContent === 'hello' && threw);",
         "test.js",
-    ).unwrap();
+    )
+    .unwrap();
     tab.run_until_idle().unwrap();
     assert!(read_bool(&mut tab, "__r"));
 }
@@ -7031,9 +7121,9 @@ fn record164_subtle_derive() {
 
 #[test]
 fn record164_subtle_errors() {
-    // Record 164: unbuilt surface rejects honestly —
-    // asymmetric generateKey and wrapKey reject
-    // NotSupportedError, empty usages reject SyntaxError, a
+    // Record 164 + round R14: ECDSA generateKey now
+    // succeeds (asymmetric depth), wrapKey with fake keys
+    // rejects TypeError, empty usages reject SyntaxError, a
     // fake CryptoKey rejects TypeError, and `new CryptoKey()`
     // throws.
     let mut tab = test_tab();
@@ -7062,7 +7152,7 @@ fn record164_subtle_errors() {
     );
     assert_eq!(
         read_str(&mut tab, "__r"),
-        "NotSupportedError|NotSupportedError|SyntaxError|TypeError|TypeError|function"
+        "ok|TypeError|SyntaxError|TypeError|TypeError|function"
     );
 }
 
@@ -7489,9 +7579,7 @@ fn record165_navigation_terminates_workers() {
 
 // ---------------------------------------------------------- record 166
 
-use crate::bindings::service_worker::{
-    MemorySwBackend, SwBackend, SwFetchOutcome, SwManager,
-};
+use crate::bindings::service_worker::{MemorySwBackend, SwBackend, SwFetchOutcome, SwManager};
 
 /// A mutable per-URL backend for service worker tests: routes
 /// carry headers (Service-Worker-Allowed) and can change
@@ -7504,9 +7592,7 @@ struct SwRouteBackend {
 }
 
 impl SwRouteBackend {
-    fn new(
-        routes: &[(&str, u16, &str)],
-    ) -> (Arc<Self>, SwRouteMap) {
+    fn new(routes: &[(&str, u16, &str)]) -> (Arc<Self>, SwRouteMap) {
         let map: HashMap<String, SwRoute> = routes
             .iter()
             .map(|(url, status, body)| {
@@ -7514,10 +7600,7 @@ impl SwRouteBackend {
                     url.to_string(),
                     (
                         *status,
-                        vec![(
-                            "content-type".to_string(),
-                            "text/javascript".to_string(),
-                        )],
+                        vec![("content-type".to_string(), "text/javascript".to_string())],
                         body.to_string(),
                     ),
                 )
@@ -7564,9 +7647,7 @@ type SwRoutes = Arc<Mutex<HashMap<String, (u16, Vec<(String, String)>, String)>>
 
 /// A tab with a fresh service worker manager (memory backend)
 /// and client id 7 at https://example.com/.
-fn sw_tab(
-    routes: &[(&str, u16, &str)],
-) -> (TabJs, Arc<SwManager>, SwRoutes, Arc<MemorySwBackend>) {
+fn sw_tab(routes: &[(&str, u16, &str)]) -> (TabJs, Arc<SwManager>, SwRoutes, Arc<MemorySwBackend>) {
     let mut tab = test_tab();
     let (backend, routes) = SwRouteBackend::new(routes);
     tab.set_fetch_backend(backend);
@@ -7696,7 +7777,11 @@ fn record166_fetch_interception_synthetic_cache_fallthrough() {
     assert_eq!(read_str(&mut tab, "__r"), "registered");
 
     // Synthetic respondWith.
-    match sw_intercept(&manager, "https://example.com/api", pluto_ipc::Destination::Fetch) {
+    match sw_intercept(
+        &manager,
+        "https://example.com/api",
+        pluto_ipc::Destination::Fetch,
+    ) {
         SwFetchOutcome::Response {
             status,
             headers,
@@ -7723,17 +7808,29 @@ fn record166_fetch_interception_synthetic_cache_fallthrough() {
     }
     // No respondWith: fall through to the network.
     assert!(matches!(
-        sw_intercept(&manager, "https://example.com/other", pluto_ipc::Destination::Fetch),
+        sw_intercept(
+            &manager,
+            "https://example.com/other",
+            pluto_ipc::Destination::Fetch
+        ),
         SwFetchOutcome::Fallthrough
     ));
     // Rejected respondWith: network error.
     assert!(matches!(
-        sw_intercept(&manager, "https://example.com/boom", pluto_ipc::Destination::Fetch),
+        sw_intercept(
+            &manager,
+            "https://example.com/boom",
+            pluto_ipc::Destination::Fetch
+        ),
         SwFetchOutcome::Error(_)
     ));
     // Navigation under scope is intercepted too.
     assert!(matches!(
-        sw_intercept(&manager, "https://example.com/api", pluto_ipc::Destination::Document),
+        sw_intercept(
+            &manager,
+            "https://example.com/api",
+            pluto_ipc::Destination::Document
+        ),
         SwFetchOutcome::Response { .. }
     ));
 }
@@ -7752,8 +7849,7 @@ fn record166_update_waits_then_skip_waiting_activates() {
                 if (new URL(e.request.url).pathname === '/version') \
                   e.respondWith(new Response('v2')); \
               });";
-    let (mut tab, manager, routes, _memory) =
-        sw_tab(&[("https://example.com/sw.js", 200, v1)]);
+    let (mut tab, manager, routes, _memory) = sw_tab(&[("https://example.com/sw.js", 200, v1)]);
     run(
         &mut tab,
         "globalThis.__r = 'pending'; globalThis.__events = []; \
@@ -7795,10 +7891,7 @@ fn record166_update_waits_then_skip_waiting_activates() {
 
     // Tell the waiting worker to skipWaiting: it activates,
     // controllerchange fires, v2 serves.
-    run(
-        &mut tab,
-        "globalThis.__reg.waiting.postMessage('skip');",
-    );
+    run(&mut tab, "globalThis.__reg.waiting.postMessage('skip');");
     wait_for(
         &mut tab,
         "__events.includes('controllerchange')",
@@ -7842,7 +7935,11 @@ fn record166_unregister_removes_control() {
     assert_eq!(read_str(&mut tab, "__r"), "true|true|true|true");
     // No interception after unregister, document included.
     assert!(matches!(
-        sw_intercept(&manager, "https://example.com/", pluto_ipc::Destination::Document),
+        sw_intercept(
+            &manager,
+            "https://example.com/",
+            pluto_ipc::Destination::Document
+        ),
         SwFetchOutcome::Fallthrough
     ));
 }
@@ -7850,8 +7947,16 @@ fn record166_unregister_removes_control() {
 #[test]
 fn record166_cross_origin_and_scope_rules() {
     let (mut tab, _manager, routes, _memory) = sw_tab(&[
-        ("https://example.com/app/sw.js", 200, "self.addEventListener('fetch', () => {});"),
-        ("https://example.com/wide/sw.js", 200, "self.addEventListener('fetch', () => {});"),
+        (
+            "https://example.com/app/sw.js",
+            200,
+            "self.addEventListener('fetch', () => {});",
+        ),
+        (
+            "https://example.com/wide/sw.js",
+            200,
+            "self.addEventListener('fetch', () => {});",
+        ),
     ]);
     // Cross-origin script rejects with SecurityError.
     run(
@@ -7911,11 +8016,8 @@ fn record166_cross_origin_and_scope_rules() {
 
 #[test]
 fn record166_cache_storage_page_api() {
-    let (mut tab, _manager, _routes, _memory) = sw_tab(&[(
-        "https://example.com/data.txt",
-        200,
-        "from-network",
-    )]);
+    let (mut tab, _manager, _routes, _memory) =
+        sw_tab(&[("https://example.com/data.txt", 200, "from-network")]);
     run(
         &mut tab,
         "globalThis.__r = 'pending'; globalThis.__err = ''; \
@@ -7965,6 +8067,7 @@ fn record166_cache_quota_bound() {
             "c",
             crate::bindings::service_worker::CachedResponseData {
                 url: "https://example.com/big".to_string(),
+                request_headers: Vec::new(),
                 status: 200,
                 status_text: "OK".to_string(),
                 headers: Vec::new(),
@@ -7977,6 +8080,7 @@ fn record166_cache_quota_bound() {
         "c",
         crate::bindings::service_worker::CachedResponseData {
             url: "https://example.com/one-more".to_string(),
+            request_headers: Vec::new(),
             status: 200,
             status_text: "OK".to_string(),
             headers: Vec::new(),
@@ -7994,6 +8098,7 @@ fn record166_cache_quota_bound() {
             "c",
             crate::bindings::service_worker::CachedResponseData {
                 url: "https://other.example/x".to_string(),
+                request_headers: Vec::new(),
                 status: 200,
                 status_text: "OK".to_string(),
                 headers: Vec::new(),
@@ -8033,8 +8138,7 @@ fn record166_registration_persists_and_respawns() {
     // the navigation fetch event.
     let manager2 = SwManager::new(Arc::clone(&memory) as Arc<dyn SwBackend>);
     manager2.note_navigation(9, "https://example.com/offline", None);
-    let mut request =
-        pluto_ipc::ResourceRequest::navigate(1, 9, 0, "https://example.com/offline");
+    let mut request = pluto_ipc::ResourceRequest::navigate(1, 9, 0, "https://example.com/offline");
     request.destination = pluto_ipc::Destination::Document;
     let (tx, rx) = mpsc::channel();
     assert!(manager2.intercept(
@@ -8112,16 +8216,12 @@ fn record166_install_failure_rejects_registration() {
 /// A tab with a document origin and a fresh in-memory
 /// IndexedDB backend (shared with the caller so a second tab
 /// can model another realm over the same profile).
-fn idb_tab(
-    backend: &Arc<crate::bindings::indexed_db::MemoryIdbBackend>,
-) -> TabJs {
+fn idb_tab(backend: &Arc<crate::bindings::indexed_db::MemoryIdbBackend>) -> TabJs {
     let mut tab = test_tab();
     let (fetch, _requests) =
         FakeBackend::ok_with_origin("{}", Some(Origin::from_url("https://example.com/")));
     tab.set_fetch_backend(fetch);
-    tab.set_idb_backend(
-        Arc::clone(backend) as Arc<dyn crate::bindings::indexed_db::IdbBackend>
-    );
+    tab.set_idb_backend(Arc::clone(backend) as Arc<dyn crate::bindings::indexed_db::IdbBackend>);
     tab
 }
 
@@ -8608,7 +8708,6 @@ fn record178_api_surface_in_worker_realm() {
     );
 }
 
-
 #[test]
 fn record176_window_named_access_by_id_and_name() {
     // Bare identifiers resolve to elements by id (and by
@@ -8627,18 +8726,12 @@ fn record176_window_named_access_by_id_and_name() {
     assert_eq!(read_str(&mut tab, "__r"), "true|IMG|true|2");
     // Removal drops the global; a page assignment shadows it
     // for the rest of the realm.
-    run(
-        &mut tab,
-        "document.getElementById('test1').remove();",
-    );
+    run(&mut tab, "document.getElementById('test1').remove();");
     // The sync runs at task boundaries, so the name drops on
     // the next task, not mid-script (named limit).
     run(&mut tab, "globalThis.__r = typeof test1;");
     assert_eq!(read_str(&mut tab, "__r"), "undefined");
-    run(
-        &mut tab,
-        "pic = 42; globalThis.__r = String(pic);",
-    );
+    run(&mut tab, "pic = 42; globalThis.__r = String(pic);");
     assert_eq!(read_str(&mut tab, "__r"), "42");
 }
 
@@ -8703,50 +8796,79 @@ fn record176_waapi_css_float_keyframe_maps_to_float() {
     assert_eq!(props, vec!["float", "float"]);
 }
 
-
 // ---------------------------------------------------------------- Record 178: deep JS API surface
 
 #[test]
 fn record178_intl_formats() {
     let mut tab = test_tab();
     assert_eq!(
-        read_str(&mut tab, "new Intl.DateTimeFormat('en-US', {dateStyle: 'medium', timeZone: 'UTC'}).format(new Date(Date.UTC(2026, 11, 15)))"),
+        read_str(
+            &mut tab,
+            "new Intl.DateTimeFormat('en-US', {dateStyle: 'medium', timeZone: 'UTC'}).format(new Date(Date.UTC(2026, 11, 15)))"
+        ),
         "Dec 15, 2026"
     );
     assert_eq!(
-        read_str(&mut tab, "new Intl.DateTimeFormat('en-US', {year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC'}).format(new Date(Date.UTC(2026, 0, 2)))"),
+        read_str(
+            &mut tab,
+            "new Intl.DateTimeFormat('en-US', {year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC'}).format(new Date(Date.UTC(2026, 0, 2)))"
+        ),
         "January 2, 2026"
     );
     assert_eq!(
-        read_str(&mut tab, "new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'}).format(1234.5)"),
+        read_str(
+            &mut tab,
+            "new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'}).format(1234.5)"
+        ),
         "$1,234.50"
     );
     assert_eq!(
-        read_str(&mut tab, "new Intl.NumberFormat('en-US', {style: 'percent', maximumFractionDigits: 1}).format(0.1234)"),
+        read_str(
+            &mut tab,
+            "new Intl.NumberFormat('en-US', {style: 'percent', maximumFractionDigits: 1}).format(0.1234)"
+        ),
         "12.3%"
     );
     assert_eq!(
-        read_str(&mut tab, "new Intl.NumberFormat('en-US', {notation: 'compact'}).format(1234567)"),
+        read_str(
+            &mut tab,
+            "new Intl.NumberFormat('en-US', {notation: 'compact'}).format(1234567)"
+        ),
         "1.2M"
     );
     assert_eq!(
-        read_str(&mut tab, "new Intl.RelativeTimeFormat('en', {numeric: 'auto'}).format(-1, 'day')"),
+        read_str(
+            &mut tab,
+            "new Intl.RelativeTimeFormat('en', {numeric: 'auto'}).format(-1, 'day')"
+        ),
         "yesterday"
     );
     assert_eq!(
-        read_str(&mut tab, "new Intl.ListFormat('en').format(['a', 'b', 'c'])"),
+        read_str(
+            &mut tab,
+            "new Intl.ListFormat('en').format(['a', 'b', 'c'])"
+        ),
         "a, b, and c"
     );
     assert_eq!(
-        read_str(&mut tab, "new Intl.PluralRules('en').select(1) + '/' + new Intl.PluralRules('en').select(2)"),
+        read_str(
+            &mut tab,
+            "new Intl.PluralRules('en').select(1) + '/' + new Intl.PluralRules('en').select(2)"
+        ),
         "one/other"
     );
     assert_eq!(
-        read_str(&mut tab, "Array.from(new Intl.Segmenter('en', {granularity: 'word'}).segment('hi there')).filter(s => s.isWordLike).map(s => s.segment).join('|')"),
+        read_str(
+            &mut tab,
+            "Array.from(new Intl.Segmenter('en', {granularity: 'word'}).segment('hi there')).filter(s => s.isWordLike).map(s => s.segment).join('|')"
+        ),
         "hi|there"
     );
     assert_eq!(
-        read_str(&mut tab, "new Intl.DisplayNames(['en'], {type: 'language'}).of('fr')"),
+        read_str(
+            &mut tab,
+            "new Intl.DisplayNames(['en'], {type: 'language'}).of('fr')"
+        ),
         "French"
     );
     assert_eq!(
@@ -8754,7 +8876,10 @@ fn record178_intl_formats() {
         "en-US"
     );
     assert_eq!(
-        read_str(&mut tab, "(1234.5).toLocaleString('en-US', {minimumFractionDigits: 2})"),
+        read_str(
+            &mut tab,
+            "(1234.5).toLocaleString('en-US', {minimumFractionDigits: 2})"
+        ),
         "1,234.50"
     );
 }
@@ -8763,17 +8888,26 @@ fn record178_intl_formats() {
 fn record178_abort_url_fetch_extras() {
     let mut tab = test_tab();
     assert_eq!(
-        read_str(&mut tab, "(() => { const c = new AbortController(); c.abort(new Error('nope')); return c.signal.reason.message; })()"),
+        read_str(
+            &mut tab,
+            "(() => { const c = new AbortController(); c.abort(new Error('nope')); return c.signal.reason.message; })()"
+        ),
         "nope"
     );
     assert_eq!(
         read_str(&mut tab, "AbortSignal.abort().reason.name"),
         "AbortError"
     );
-    assert!(read_bool(&mut tab, "URL.canParse('https://example.com') && !URL.canParse('::')"));
+    assert!(read_bool(
+        &mut tab,
+        "URL.canParse('https://example.com') && !URL.canParse('::')"
+    ));
     assert!(read_bool(&mut tab, "URL.parse('::') === null"));
     assert_eq!(
-        read_str(&mut tab, "new URL('https://user:pass@example.com/').username"),
+        read_str(
+            &mut tab,
+            "new URL('https://user:pass@example.com/').username"
+        ),
         "user"
     );
     assert_eq!(
@@ -8781,19 +8915,31 @@ fn record178_abort_url_fetch_extras() {
         2.0
     );
     assert_eq!(
-        read_str(&mut tab, "(() => { const u = new URLSearchParams('b=2&a=1'); u.sort(); return u.toString(); })()"),
+        read_str(
+            &mut tab,
+            "(() => { const u = new URLSearchParams('b=2&a=1'); u.sort(); return u.toString(); })()"
+        ),
         "a=1&b=2"
     );
     assert_eq!(
-        read_str(&mut tab, "Response.json({a: 1}).headers.get('content-type')"),
+        read_str(
+            &mut tab,
+            "Response.json({a: 1}).headers.get('content-type')"
+        ),
         "application/json"
     );
     assert_eq!(
-        read_num(&mut tab, "Response.redirect('https://example.com/', 301).status"),
+        read_num(
+            &mut tab,
+            "Response.redirect('https://example.com/', 301).status"
+        ),
         301.0
     );
     assert_eq!(
-        read_str(&mut tab, "new Request('https://example.com/x', {method: 'POST'}).clone().method"),
+        read_str(
+            &mut tab,
+            "new Request('https://example.com/x', {method: 'POST'}).clone().method"
+        ),
         "POST"
     );
 }
@@ -8821,7 +8967,10 @@ fn record178_streams_and_messaging() {
     // Record 182: BroadcastChannel delivery is a task, so it
     // lands after the stream microtasks (was a microtask in
     // the same-realm record-178 shape).
-    assert_eq!(read_str(&mut tab, "window.__out.join('|')"), "msg:hello|A|B|done|bc:ping");
+    assert_eq!(
+        read_str(&mut tab, "window.__out.join('|')"),
+        "msg:hello|A|B|done|bc:ping"
+    );
 }
 
 #[test]
@@ -8956,7 +9105,10 @@ fn record182_svg_get_bbox_and_text_length() {
 fn record178_file_domparser_geometry() {
     let mut tab = test_tab();
     assert_eq!(
-        read_str(&mut tab, "(() => { const f = new File(['hi'], 'a.txt', {type: 'text/plain'}); return f.name + '/' + f.size + '/' + (f instanceof Blob); })()"),
+        read_str(
+            &mut tab,
+            "(() => { const f = new File(['hi'], 'a.txt', {type: 'text/plain'}); return f.name + '/' + f.size + '/' + (f instanceof Blob); })()"
+        ),
         "a.txt/2/true"
     );
     run(
@@ -8967,65 +9119,98 @@ fn record178_file_domparser_geometry() {
     );
     assert_eq!(read_str(&mut tab, "window.__fr"), "file-body");
     assert_eq!(
-        read_str(&mut tab, "new DOMParser().parseFromString('<p>parsed</p>', 'text/html').body.innerHTML"),
+        read_str(
+            &mut tab,
+            "new DOMParser().parseFromString('<p>parsed</p>', 'text/html').body.innerHTML"
+        ),
         "<p>parsed</p>"
     );
     assert_eq!(
-        read_str(&mut tab, "new XMLSerializer().serializeToString(document.getElementById('para'))"),
+        read_str(
+            &mut tab,
+            "new XMLSerializer().serializeToString(document.getElementById('para'))"
+        ),
         "<p id=\"para\">Hello</p>"
     );
     assert_eq!(
-        read_str(&mut tab, "(() => { const m = new DOMMatrix().translate(10, 20).scale(2); const p = m.transformPoint(new DOMPoint(1, 1)); return p.x + ',' + p.y; })()"),
+        read_str(
+            &mut tab,
+            "(() => { const m = new DOMMatrix().translate(10, 20).scale(2); const p = m.transformPoint(new DOMPoint(1, 1)); return p.x + ',' + p.y; })()"
+        ),
         "12,22"
     );
     assert_eq!(
-        read_str(&mut tab, "(() => { const r = new DOMRect(10, 10, -4, 6); return r.left + ',' + r.right + ',' + r.bottom; })()"),
+        read_str(
+            &mut tab,
+            "(() => { const r = new DOMRect(10, 10, -4, 6); return r.left + ',' + r.right + ',' + r.bottom; })()"
+        ),
         "6,10,16"
     );
-    assert_eq!(
-        read_num(&mut tab, "new ImageData(2, 3).data.length"),
-        24.0
-    );
+    assert_eq!(read_num(&mut tab, "new ImageData(2, 3).data.length"), 24.0);
 }
 
 #[test]
 fn record178_document_and_element_surface() {
     let mut tab = test_tab();
     assert_eq!(read_str(&mut tab, "document.readyState"), "loading");
-    run(&mut tab, "document.dispatchEvent(new Event('DOMContentLoaded'));");
+    run(
+        &mut tab,
+        "document.dispatchEvent(new Event('DOMContentLoaded'));",
+    );
     assert_eq!(read_str(&mut tab, "document.readyState"), "interactive");
     assert_eq!(read_str(&mut tab, "document.characterSet"), "UTF-8");
     assert_eq!(read_str(&mut tab, "document.compatMode"), "CSS1Compat");
-    assert!(read_bool(&mut tab, "document.hidden === false && document.visibilityState === 'visible'"));
-    assert!(read_bool(&mut tab, "document.scrollingElement === document.documentElement"));
+    assert!(read_bool(
+        &mut tab,
+        "document.hidden === false && document.visibilityState === 'visible'"
+    ));
+    assert!(read_bool(
+        &mut tab,
+        "document.scrollingElement === document.documentElement"
+    ));
     assert!(read_bool(&mut tab, "document.defaultView === window"));
     assert_eq!(
-        read_str(&mut tab, "(() => { const a = document.createElement('a'); a.href = '/x'; return a.href; })()"),
+        read_str(
+            &mut tab,
+            "(() => { const a = document.createElement('a'); a.href = '/x'; return a.href; })()"
+        ),
         "https://example.com/x"
     );
-    assert_eq!(
-        read_num(&mut tab, "document.body.childElementCount"),
-        2.0
-    );
+    assert_eq!(read_num(&mut tab, "document.body.childElementCount"), 2.0);
     assert_eq!(
         read_str(&mut tab, "document.body.firstElementChild.id"),
         "app"
     );
     assert_eq!(
-        read_str(&mut tab, "(() => { const d = document.createElement('div'); d.title = 'T'; d.hidden = true; d.tabIndex = 3; return d.title + '/' + d.hidden + '/' + d.tabIndex + '/' + d.getAttribute('title'); })()"),
+        read_str(
+            &mut tab,
+            "(() => { const d = document.createElement('div'); d.title = 'T'; d.hidden = true; d.tabIndex = 3; return d.title + '/' + d.hidden + '/' + d.tabIndex + '/' + d.getAttribute('title'); })()"
+        ),
         "T/true/3/T"
     );
     assert_eq!(
-        read_str(&mut tab, "(() => { const d = document.createElement('div'); d.ariaLabel = 'hi'; return d.getAttribute('aria-label'); })()"),
+        read_str(
+            &mut tab,
+            "(() => { const d = document.createElement('div'); d.ariaLabel = 'hi'; return d.getAttribute('aria-label'); })()"
+        ),
         "hi"
     );
-    assert!(read_bool(&mut tab, "document.getElementById('app').checkVisibility()"));
+    assert!(read_bool(
+        &mut tab,
+        "document.getElementById('app').checkVisibility()"
+    ));
     assert_eq!(
-        read_str(&mut tab, "document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT).nextNode().tagName"),
+        read_str(
+            &mut tab,
+            "document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT).nextNode().tagName"
+        ),
         "DIV"
     );
     assert_eq!(
-        read_str(&mut tab, "document.importNode(document.getElementById('para'), true).textContent"),
+        read_str(
+            &mut tab,
+            "document.importNode(document.getElementById('para'), true).textContent"
+        ),
         "Hello"
     );
 }
@@ -9053,19 +9238,31 @@ fn record178_stylesheets_dialog_popover_details() {
          document.adoptedStyleSheets = [adopted];",
     );
     assert_eq!(
-        read_str(&mut tab, "document.querySelector('style[data-pluto-adopted]').textContent"),
+        read_str(
+            &mut tab,
+            "document.querySelector('style[data-pluto-adopted]').textContent"
+        ),
         ".adopted178 { color: green; }"
     );
     assert_eq!(
-        read_str(&mut tab, "(() => { const d = document.createElement('dialog'); document.body.appendChild(d); d.showModal(); const open = d.open; d.close('done'); return open + '/' + d.open + '/' + d.returnValue; })()"),
+        read_str(
+            &mut tab,
+            "(() => { const d = document.createElement('dialog'); document.body.appendChild(d); d.showModal(); const open = d.open; d.close('done'); return open + '/' + d.open + '/' + d.returnValue; })()"
+        ),
         "true/false/done"
     );
     assert_eq!(
-        read_str(&mut tab, "(() => { const d = document.createElement('div'); d.setAttribute('popover', ''); document.body.appendChild(d); d.showPopover(); const shown = d.style.display; d.hidePopover(); return shown + '/' + d.style.display; })()"),
+        read_str(
+            &mut tab,
+            "(() => { const d = document.createElement('div'); d.setAttribute('popover', ''); document.body.appendChild(d); d.showPopover(); const shown = d.style.display; d.hidePopover(); return shown + '/' + d.style.display; })()"
+        ),
         "block/"
     );
     assert_eq!(
-        read_str(&mut tab, "(() => { const d = document.createElement('details'); d.innerHTML = '<summary>s</summary>body'; document.body.appendChild(d); d.querySelector('summary').click(); return String(d.open); })()"),
+        read_str(
+            &mut tab,
+            "(() => { const d = document.createElement('details'); d.innerHTML = '<summary>s</summary>body'; document.body.appendChild(d); d.querySelector('summary').click(); return String(d.open); })()"
+        ),
         "true"
     );
 }
@@ -9074,9 +9271,21 @@ fn record178_stylesheets_dialog_popover_details() {
 fn record178_navigator_scheduler_locks_waapi() {
     let mut tab = test_tab();
     assert!(read_bool(&mut tab, "navigator.hardwareConcurrency >= 1"));
-    assert!(read_bool(&mut tab, "navigator.cookieEnabled === true && navigator.maxTouchPoints === 0"));
-    assert_eq!(read_str(&mut tab, "typeof navigator.sendBeacon"), "function");
-    assert_eq!(read_str(&mut tab, "typeof navigator.userAgentData.getHighEntropyValues"), "function");
+    assert!(read_bool(
+        &mut tab,
+        "navigator.cookieEnabled === true && navigator.maxTouchPoints === 0"
+    ));
+    assert_eq!(
+        read_str(&mut tab, "typeof navigator.sendBeacon"),
+        "function"
+    );
+    assert_eq!(
+        read_str(
+            &mut tab,
+            "typeof navigator.userAgentData.getHighEntropyValues"
+        ),
+        "function"
+    );
     run(
         &mut tab,
         "window.__seq = []; \
@@ -9097,8 +9306,14 @@ fn record178_navigator_scheduler_locks_waapi() {
     let seq = read_str(&mut tab, "window.__seq.join('|')");
     assert!(seq.contains("a-start"), "locks ran: {seq}");
     assert!(seq.contains("task"), "scheduler ran: {seq}");
-    assert_eq!(read_str(&mut tab, "typeof window.__anim.finished.then"), "function");
-    assert_eq!(read_str(&mut tab, "typeof document.getAnimations"), "function");
+    assert_eq!(
+        read_str(&mut tab, "typeof window.__anim.finished.then"),
+        "function"
+    );
+    assert_eq!(
+        read_str(&mut tab, "typeof document.getAnimations"),
+        "function"
+    );
     assert_eq!(read_str(&mut tab, "typeof visualViewport.width"), "number");
     assert_eq!(read_str(&mut tab, "typeof isSecureContext"), "boolean");
 }

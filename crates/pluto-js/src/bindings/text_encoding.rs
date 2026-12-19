@@ -159,8 +159,7 @@ pub fn install_text_encoding<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
                 .unwrap_or_default();
             let out = Object::new(ctx.clone())?;
             let flags = flags as u32;
-            let (fatal, ignore_bom, stream) =
-                (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+            let (fatal, ignore_bom, stream) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
             let result = match op.as_str() {
                 "new" => op_new_decoder(&store, &next_id, &label, fatal, ignore_bom)
                     .map(|(id, name)| (Some(id), Some(name), None)),

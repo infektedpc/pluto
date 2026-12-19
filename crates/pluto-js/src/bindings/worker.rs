@@ -756,6 +756,9 @@ struct WorkerStart {
     /// The creator document's serialized origin.
     creator_origin: String,
     backend: Option<Arc<dyn FetchBackend>>,
+    /// The tab's service worker manager (round R10:
+    /// worker Cache Storage shares the page store).
+    sw_manager: Arc<crate::bindings::service_worker::SwManager>,
     event_tx: mpsc::Sender<WorkerEvent>,
     terminate: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -880,6 +883,7 @@ fn worker_new<'js>(
         name: name.clone(),
         creator_origin: creator_origin.serialize(),
         backend: bindings.borrow().fetch_backend.clone(),
+        sw_manager: Arc::clone(&bindings.borrow().sw_manager),
         event_tx: worker_tx.clone(),
         terminate: Arc::clone(&terminate),
         alive: Arc::clone(&alive),
@@ -1204,6 +1208,7 @@ fn worker_main(start: WorkerStart, cmd_rx: mpsc::Receiver<WorkerCommand>) {
     // A fresh BindingState for the reused installs (Blob, URL,
     // structuredClone): its maps are this realm's alone.
     let bindings = Rc::new(RefCell::new(BindingState::new()));
+    bindings.borrow_mut().sw_manager = Arc::clone(&start.sw_manager);
     let (fetch_tx, fetch_rx) = mpsc::channel::<FetchCompletion>();
     if let Err(e) = install_worker_globals(&mut realm, &start, &loop_state, &bindings, &fetch_tx) {
         report_error(&start, format!("Worker: globals failed to install: {e}"));
@@ -1709,6 +1714,14 @@ fn install_worker_globals_in<'js>(ctx: Ctx<'js>, params: WorkerGlobals) -> Resul
         crate::bindings::indexed_db::IdbOrigin::Fixed(creator_origin.clone()),
     )
     .map_err(|e| format!("install indexedDB: {e}"))?;
+    crate::bindings::opfs::install_opfs_host(
+        &ctx,
+        &bindings,
+        crate::bindings::indexed_db::IdbOrigin::Fixed(creator_origin.clone()),
+    )
+    .map_err(|e| format!("install OPFS host: {e}"))?;
+    crate::bindings::webcodecs::install_webcodecs_host(&ctx)
+        .map_err(|e| format!("install WebCodecs host: {e}"))?;
 
     // --- JS shim: scope shape, listeners, console, atob/btoa ---
     let parsed = url::Url::parse(&script_url).ok();
@@ -1861,7 +1874,9 @@ globalThis.btoa = function (input) {{
   const str = String(input);
   let out = '';
   for (let i = 0; i < str.length; i += 3) {{
-    const a = str.charCodeAt(i), b = str.charCodeAt(i + 1), c = str.charCodeAt(i + 2);
+    const a = str.charCodeAt(i);
+    const b = i + 1 < str.length ? str.charCodeAt(i + 1) : undefined;
+    const c = i + 2 < str.length ? str.charCodeAt(i + 2) : undefined;
     if (a > 255 || (b !== undefined && b > 255) || (c !== undefined && c > 255)) {{
       throw new DOMException('btoa: string contains characters outside Latin1', 'InvalidCharacterError');
     }}
@@ -1885,6 +1900,16 @@ globalThis.btoa = function (input) {{
     bindings.borrow_mut().bc_fixed_origin = Some(creator_origin.clone());
     crate::bindings::broadcast::install_broadcast(&ctx, &bindings)
         .map_err(|e| format!("install BroadcastChannel bridge: {e}"))?;
+    // Round R12: navigator.permissions/storage in the
+    // worker realm (tok workers share the page objects;
+    // QuickJS workers had neither). Origin is the
+    // creator origin via the fetch backend; the store
+    // is this realm's memory backend.
+    if backend.is_some() {
+        bindings.borrow_mut().fetch_backend = backend.clone();
+    }
+    crate::bindings::permissions::install_navigator_permissions_storage(&ctx, &bindings)
+        .map_err(|e| format!("install worker permissions/storage: {e}"))?;
     crate::bindings::api178::install_api178(&ctx, "worker")
         .map_err(|e| format!("install record-178 API surface: {e}"))?;
 
@@ -2206,5 +2231,22 @@ globalThis.btoa = function (input) {{
             .set("fetch", fetch_fn)
             .map_err(|e| format!("worker fetch: {e}"))?;
     }
+
+    // Round R10: Cache Storage in the dedicated-worker
+    // realm (tok workers always had the prelude caches;
+    // QuickJS workers had none), then the family shape
+    // over caches/fetch.
+    crate::bindings::service_worker::install_worker_caches(
+        &ctx,
+        &bindings,
+        &creator_origin,
+        &script_url,
+    )
+    .map_err(|e| format!("install worker caches: {e}"))?;
+    ctx.eval::<(), _>(
+        "globalThis.__plutoSwFamilyApplyWorker && \
+         globalThis.__plutoSwFamilyApplyWorker('worker')",
+    )
+    .map_err(|e| format!("worker sw family apply: {e}"))?;
     Ok(())
 }
