@@ -23,7 +23,14 @@
 //
 // Engine: binary parser + full validation (abstract operand
 // stack + control frames, the spec algorithm) + a
-// deterministic interpreter. Implemented: MVP numeric ops
+// deterministic interpreter, plus tok-wasm: when the tok-js
+// host provides the __tokWasm bridge, eligible instances
+// run as native x86-64 code emitted by a translator
+// written in Tok (tok-js/wasm_jit.tok) and ineligible ones
+// fall back to the interpreter with a logged reason code
+// (see the tok-wasm section below). QuickJS has no bridge
+// and always interprets; observables are identical either
+// way (differential-tested). Implemented: MVP numeric ops
 // (i32/i64-BigInt/f32/f64, conversions, reinterpret,
 // sign-extension, saturating truncation), multi-value,
 // block/loop/if/else/br/br_if/br_table/return/unreachable,
@@ -64,6 +71,19 @@
   var G = globalThis;
   if (G.WebAssembly && typeof G.WebAssembly.compile === "function")
     return;
+  // tok-wasm bridge (tok-js engine only): capture + delete
+  // before any page/user code runs, the __tokHost shape.
+  // __tokWasmBytes is the prelude hook returning the JS
+  // byte array (small buffer) or native-buffer handle
+  // number (large buffer, >= 64 KiB) behind an ArrayBuffer
+  // for bulk memory sync; absent it, sync uses a
+  // JS-copied shadow array.
+  var tokWasm = typeof G.__tokWasm === "function"
+    ? G.__tokWasm : null;
+  if (tokWasm) delete G.__tokWasm;
+  var tokWasmBytes = typeof G.__tokWasmBytes === "function"
+    ? G.__tokWasmBytes : null;
+  if (tokWasmBytes) delete G.__tokWasmBytes;
 
   // ---------- small helpers ----------
   function def(obj, name, value) {
@@ -922,13 +942,17 @@
     }
     var instrs = [];
     var stack = [];
+    var maxDepth = 0; // tok-wasm translator frame sizing
     var ctrls = [{
       op: "block", params: [], results: funcType.results,
       height: 0, unreachable: false, startPc: -1,
       branch: { ret: true, arity: funcType.results.length }
     }];
     function ctrl() { return ctrls[ctrls.length - 1]; }
-    function push(t) { stack.push(t); }
+    function push(t) {
+      stack.push(t);
+      if (stack.length > maxDepth) maxDepth = stack.length;
+    }
     function popExpect(expected) {
       var c = ctrl();
       if (stack.length === c.height) {
@@ -1056,7 +1080,9 @@
           if (op === 0x04) popExpect("i32");
           popParams(bt.params);
           var blockArg = { elseTo: -1, endTo: -1,
-                           catches: catches, endPc: -1 };
+                           catches: catches, endPc: -1,
+                           params: bt.params.length,
+                           results: bt.results.length };
           var newCtrl = {
             op: op === 0x03 ? "loop" : op === 0x04 ? "if" :
                 "block",
@@ -1066,7 +1092,7 @@
             branch: null
           };
           newCtrl.branch = {
-            ret: false,
+            ret: false, kind: op === 0x03 ? 1 : 0,
             to: op === 0x03 ? pc + 1 : -1,
             height: newCtrl.height,
             arity: op === 0x03 ? bt.params.length
@@ -1139,7 +1165,7 @@
             if (r.pos !== r.end)
               compileFail("trailing bytes in function body");
             return { locals: locals, instrs: instrs,
-                     type: funcType };
+                     type: funcType, maxDepth: maxDepth };
           }
           pushAll(xc.results);
           break;
@@ -1534,6 +1560,8 @@
         return toWasmValue(result[k], t);
       });
     }
+    if (record.instance && record.instance.nat)
+      return wjNativeInvoke(record.instance, record, args);
     if (wasmDepth >= MAX_DEPTH)
       trap("call stack exhausted");
     wasmDepth++;
@@ -1972,7 +2000,7 @@
     if (signed) fhi = 9223372036854775808; // 2^63
     if (t < flo || t >= fhi) {
       if (!saturate) trap("integer overflow");
-      return t < flo ? blo : bhi;
+      return t < flo ? blo : i64(bhi);
     }
     return i64(BigInt(t));
   }
@@ -2690,6 +2718,580 @@
     enumerable: true, configurable: true
   });
 
+  // ---------- tok-wasm (baseline JIT in Tok) ----------
+  // When the host provides the __tokWasm bridge (tok-js
+  // engine only; captured + deleted at family load, absent
+  // in QuickJS), each instance is offered for native
+  // compilation at instantiate time: eligible modules run
+  // as x86-64 code emitted by wasm_jit.tok, ineligible
+  // ones fall back to the interpreter above with a reason
+  // code (host-logged once per module by the bridge,
+  // counted in __tokWasmStats; page console stays silent
+  // so QuickJS-vs-tok observables are identical). The
+  // serializer below turns the validator's decoded IR
+  // into the flat packed-double stream wasm_jit.tok
+  // range-checks as untrusted input. IR v2 layout:
+  //   header [2, nTypes, nFuncs, nImpFuncs, nGlobals,
+  //           nImpGlobals, nMemories, nTables, startFunc,
+  //           nTags]
+  //   types [nParams, nResults, paramCodes, resultCodes]
+  //   funcs [typeIdx, defined]; globals [typeCode,
+  //     mutable, initKind, lo, hi] (initKind 0 imported,
+  //     1 const bits, 2 global.get idx, 9 unsupported);
+  //   memories [initial, maximum|-1, imported];
+  //   tables [elemTypeCode, initial, maximum|-1, imported]
+  //   defined funcs [funcIdx, nLocals, maxDepth, nInstrs,
+  //     localTypeCodes, instrs]; instr [op,a,b,c,d] except
+  //     br_table [0x0e, n, (to,height,arity,kind)*(n+1)];
+  //     block/loop/if a=params b=results c=elseTo d=endTo;
+  //     else a=endTo; br/br_if a=to b=height c=arity
+  //     d=kind (0 block 1 loop 2 return); consts split
+  //     lo/hi u32; select/ref.null a=typeCode; misc ops
+  //     0x100+sub with validator a/b.
+  //   data segs [n, (mode, memIdx, offKind, offVal, len,
+  //     packed u32 words)]; elem segs [n, (mode, tableIdx,
+  //     offKind, offVal, nItems, items)] item = funcIdx |
+  //     -1 null | -2 unsupported expr; trailer [999999].
+  // Type codes: 0 i32 1 i64 2 f32 3 f64 4 funcref
+  // 5 externref 6 exnref. Every field is exact in a double.
+  var WJ_TC = { i32: 0, i64: 1, f32: 2, f64: 3,
+                funcref: 4, externref: 5, exnref: 6 };
+  var WJ_TRAP_MSG = {
+    1: "unreachable", 2: "out of bounds memory access",
+    3: "integer divide by zero", 4: "integer overflow",
+    5: "undefined element", 6: "uninitialized element",
+    7: "indirect call type mismatch",
+    8: "call stack exhausted",
+    9: "invalid conversion to integer",
+    20: "data segment out of bounds"
+  };
+  var wjStats = { deopts: 0, fallbacks: 0, lastReason: 0 };
+  var wjSigCache = new WeakMap(); // type object -> sigId
+
+  function wjF64LoHi(x) {
+    scratchView().setFloat64(0, x, true);
+    return [scratchView().getUint32(0, true),
+            scratchView().getUint32(4, true)];
+  }
+  function wjI64LoHi(x) {
+    var u = BigInt.asUintN(64, x);
+    return [Number(u & 0xffffffffn), Number(u >> 32n)];
+  }
+  // Const expr -> {kind:1,lo,hi} | {kind:2,idx} | {kind:9}
+  function wjEvalConstExpr(expr, type) {
+    if (expr.length === 1 && expr[0][0] === 0x23)
+      return { kind: 2, idx: expr[0][1] };
+    var st = [];
+    for (var i = 0; i < expr.length; i++) {
+      var ins = expr[i], op = ins[0];
+      if (op === 0x41) st.push(BigInt(ins[1]));
+      else if (op === 0x42) st.push(ins[1]);
+      else if (op === 0x43) st.push({ f32: ins[1] });
+      else if (op === 0x44) st.push({ f64: ins[1] });
+      else if (op === 0x6a || op === 0x6b || op === 0x6c ||
+               op === 0x7c || op === 0x7d || op === 0x7e) {
+        var b = st.pop(), a = st.pop();
+        if (typeof a !== "bigint" || typeof b !== "bigint")
+          return { kind: 9 };
+        var r = (op === 0x6a || op === 0x7c) ? a + b :
+                (op === 0x6b || op === 0x7d) ? a - b : a * b;
+        st.push(op <= 0x6c ? BigInt.asIntN(32, r)
+                           : BigInt.asIntN(64, r));
+      } else return { kind: 9 };
+    }
+    if (st.length !== 1) return { kind: 9 };
+    var v = st[0];
+    if (type === "i32" && typeof v === "bigint") {
+      var s = Number(BigInt.asIntN(32, v));
+      return { kind: 1, lo: s >>> 0,
+               hi: s < 0 ? 0xffffffff : 0 };
+    }
+    if (type === "i64" && typeof v === "bigint") {
+      var lh = wjI64LoHi(v);
+      return { kind: 1, lo: lh[0], hi: lh[1] };
+    }
+    if (type === "f32" && v && v.f32 !== undefined)
+      return { kind: 1, lo: f32Bits(v.f32) >>> 0, hi: 0 };
+    if (type === "f64" && v && v.f64 !== undefined) {
+      var lh2 = wjF64LoHi(v.f64);
+      return { kind: 1, lo: lh2[0], hi: lh2[1] };
+    }
+    return { kind: 9 };
+  }
+  function wjBranchFields(br) {
+    if (br.ret) return [-1, br.height || 0, br.arity, 2];
+    return [br.to, br.height, br.arity, br.kind || 0];
+  }
+  function wjSerialize(mod) {
+    var ctx = mod.ctx, ir = [];
+    ir.push(2, mod.types.length, ctx.funcs.length,
+            ctx.importedFuncs, ctx.globals.length,
+            ctx.importedGlobals, ctx.memories.length,
+            ctx.tables.length,
+            mod.start === null ? -1 : mod.start,
+            ctx.tags.length);
+    mod.types.forEach(function (t) {
+      ir.push(t.params.length, t.results.length);
+      t.params.forEach(function (p) { ir.push(WJ_TC[p]); });
+      t.results.forEach(function (r) { ir.push(WJ_TC[r]); });
+    });
+    ctx.funcs.forEach(function (f, i) {
+      ir.push(mod.types.indexOf(f.type),
+              i >= ctx.importedFuncs ? 1 : 0);
+    });
+    for (var gi = 0; gi < ctx.importedGlobals; gi++) {
+      var ig = ctx.globals[gi];
+      ir.push(WJ_TC[ig.type], ig.mutable ? 1 : 0, 0, 0, 0);
+    }
+    mod.globals.forEach(function (g) {
+      var ev = wjEvalConstExpr(g.init, g.type);
+      if (ev.kind === 1)
+        ir.push(WJ_TC[g.type], g.mutable ? 1 : 0, 1,
+                ev.lo, ev.hi);
+      else if (ev.kind === 2)
+        ir.push(WJ_TC[g.type], g.mutable ? 1 : 0, 2,
+                ev.idx, 0);
+      else
+        ir.push(WJ_TC[g.type], g.mutable ? 1 : 0, 9, 0, 0);
+    });
+    ctx.memories.forEach(function (m, i) {
+      ir.push(m.initial,
+              m.maximum === null ? -1 : m.maximum,
+              i < ctx.importedMemories ? 1 : 0);
+    });
+    ctx.tables.forEach(function (t, i) {
+      ir.push(WJ_TC[t.elemType], t.initial,
+              t.maximum === null ? -1 : t.maximum,
+              i < ctx.importedTables ? 1 : 0);
+    });
+    mod.funcs.forEach(function (fd, di) {
+      ir.push(ctx.importedFuncs + di, fd.locals.length,
+              fd.maxDepth || 0, fd.instrs.length);
+      fd.locals.forEach(function (lt) { ir.push(WJ_TC[lt]); });
+      fd.instrs.forEach(function (ins) {
+        var op = ins[0], a = ins[1], b = ins[2];
+        if (op === 0x02 || op === 0x03 || op === 0x04 ||
+            op === 0x1f) {
+          ir.push(op, a.params, a.results, a.elseTo,
+                  a.endTo);
+        } else if (op === 0x05) {
+          ir.push(op, a.endTo, 0, 0, 0);
+        } else if (op === 0x0c || op === 0x0d) {
+          var bf = wjBranchFields(a);
+          ir.push(op, bf[0], bf[1], bf[2], bf[3]);
+        } else if (op === 0x0e) {
+          ir.push(op, a.targets.length);
+          a.targets.forEach(function (t) {
+            var tf = wjBranchFields(t);
+            ir.push(tf[0], tf[1], tf[2], tf[3]);
+          });
+          var df = wjBranchFields(a.def);
+          ir.push(df[0], df[1], df[2], df[3]);
+        } else if (op === 0x41) {
+          ir.push(op, a, 0, 0, 0);
+        } else if (op === 0x42) {
+          var lh = wjI64LoHi(a);
+          ir.push(op, lh[0], lh[1], 0, 0);
+        } else if (op === 0x43) {
+          ir.push(op, f32Bits(a) >>> 0, 0, 0, 0);
+        } else if (op === 0x44) {
+          var lh2 = wjF64LoHi(a);
+          ir.push(op, lh2[0], lh2[1], 0, 0);
+        } else if (op === 0x1b || op === 0x1c ||
+                   op === 0xd0) {
+          ir.push(op, WJ_TC[a], 0, 0, 0);
+        } else {
+          ir.push(op, a === undefined ? 0 : a,
+                  b === undefined ? 0 : b, 0, 0);
+        }
+      });
+    });
+    ir.push(mod.datas.length);
+    mod.datas.forEach(function (seg) {
+      var mode = seg.mode === "passive" ? 1 : 0;
+      var offKind = 0, offVal = 0;
+      if (mode === 0) {
+        var ev = wjEvalConstExpr(seg.offset, "i32");
+        if (ev.kind === 1) { offKind = 0; offVal = ev.lo; }
+        else if (ev.kind === 2) {
+          offKind = 1; offVal = ev.idx;
+        } else offKind = 9;
+      }
+      ir.push(mode, seg.memory, offKind, offVal,
+              seg.bytes.length);
+      for (var i = 0; i < seg.bytes.length; i += 4) {
+        var w = 0;
+        for (var j = 0; j < 4 && i + j < seg.bytes.length;
+             j++)
+          w |= seg.bytes[i + j] << (8 * j);
+        ir.push(w >>> 0);
+      }
+    });
+    ir.push(mod.elems.length);
+    mod.elems.forEach(function (seg) {
+      var mode = seg.mode === "passive" ? 1 :
+                 seg.mode === "declarative" ? 2 : 0;
+      var offKind = 0, offVal = 0;
+      if (mode === 0) {
+        var ev = wjEvalConstExpr(seg.offset, "i32");
+        if (ev.kind === 1) { offKind = 0; offVal = ev.lo; }
+        else if (ev.kind === 2) {
+          offKind = 1; offVal = ev.idx;
+        } else offKind = 9;
+      }
+      ir.push(mode, seg.table, offKind, offVal,
+              seg.items.length);
+      seg.items.forEach(function (item) {
+        if (item.func !== undefined) ir.push(item.func);
+        else if (item.expr.length === 1 &&
+                 item.expr[0][0] === 0xd2)
+          ir.push(item.expr[0][1]);
+        else if (item.expr.length === 1 &&
+                 item.expr[0][0] === 0xd0)
+          ir.push(-1);
+        else ir.push(-2);
+      });
+    });
+    ir.push(999999);
+    return ir;
+  }
+
+  // wasm value <-> lo/hi u32 pair in a packed array
+  function wjValToArr(v, t, arr, i) {
+    if (t === "i32") {
+      arr[i] = v >>> 0;
+      arr[i + 1] = v < 0 ? 0xffffffff : 0;
+    } else if (t === "i64") {
+      var lh = wjI64LoHi(v);
+      arr[i] = lh[0]; arr[i + 1] = lh[1];
+    } else if (t === "f32") {
+      arr[i] = f32Bits(v) >>> 0; arr[i + 1] = 0;
+    } else {
+      var lh2 = wjF64LoHi(v);
+      arr[i] = lh2[0]; arr[i + 1] = lh2[1];
+    }
+  }
+  function wjArrToVal(arr, i, t) {
+    if (t === "i32") return arr[i] | 0;
+    if (t === "i64")
+      return i64(BigInt(arr[i] >>> 0) |
+                 (BigInt(arr[i + 1] >>> 0) << 32n));
+    if (t === "f32") return bitsF32(arr[i] | 0);
+    scratchView().setUint32(0, arr[i] >>> 0, true);
+    scratchView().setUint32(4, arr[i + 1] >>> 0, true);
+    return scratchView().getFloat64(0, true);
+  }
+  // Packed-double zero array (push-built: the bridge reads
+  // the f64 element region directly, so element kind must
+  // stay packed-double; fill/length-extension may not).
+  function wjZeros(n) {
+    var a = [];
+    for (var i = 0; i < n; i++) a.push(0);
+    return a;
+  }
+  function wjSigId(type) {
+    var id = wjSigCache.get(type);
+    if (id !== undefined) return id;
+    var codes = [type.params.length, type.results.length];
+    type.params.forEach(function (p) {
+      codes.push(WJ_TC[p]);
+    });
+    type.results.forEach(function (r) {
+      codes.push(WJ_TC[r]);
+    });
+    id = tokWasm(5, codes);
+    if (id >= 0) wjSigCache.set(type, id);
+    return id;
+  }
+  // Memory buffer storage: direct via the prelude hook
+  // when present -- a JS byte array for small memories or
+  // a native-buffer handle number for large ones (Tok
+  // bulk-copies/memcpys either) -- else a shadow array
+  // copied in/out in JS (correct, slower).
+  function wjMemBytes(inst, nat, mi) {
+    var mb = memoryBrand.get(inst.memories[mi]);
+    if (tokWasmBytes) {
+      var direct = tokWasmBytes(mb.buffer);
+      if (typeof direct === "number" && direct > 0) {
+        nat.memDirect[mi] = true;
+        nat.memArrs[mi] = direct;
+        return direct;
+      }
+      if (direct && direct.length === mb.bytes.length) {
+        nat.memDirect[mi] = true;
+        nat.memArrs[mi] = direct;
+        return direct;
+      }
+    }
+    nat.memDirect[mi] = false;
+    var shadow = nat.memShadow[mi];
+    if (!shadow) shadow = nat.memShadow[mi] = [];
+    shadow.length = mb.bytes.length;
+    for (var i = 0; i < mb.bytes.length; i++)
+      shadow[i] = mb.bytes[i];
+    nat.memArrs[mi] = shadow;
+    return shadow;
+  }
+  function wjMemBytesOut(inst, nat, mi) {
+    if (nat.memDirect[mi]) return;
+    var mb = memoryBrand.get(inst.memories[mi]);
+    var shadow = nat.memShadow[mi];
+    if (!shadow) return;
+    var n = Math.min(shadow.length, mb.bytes.length);
+    for (var i = 0; i < n; i++) mb.bytes[i] = shadow[i];
+  }
+  // Encode JS table elements into the sync array triples
+  // [kind, index, sigId]: kind 1 own defined func, 2 host
+  // entry (import or foreign record), 0 null.
+  function wjTableSyncIn(inst, nat, ti) {
+    var tb = tableBrand.get(inst.tables[ti]);
+    var sync = nat.tabArrs[ti];
+    sync.length = 0;
+    sync.push(tb.elements.length);
+    for (var z = 0; z < tb.elements.length * 3; z++)
+      sync.push(0);
+    for (var i = 0; i < tb.elements.length; i++) {
+      var rec = tb.elements[i];
+      if (!rec) {
+        sync[1 + i * 3] = 0;
+        sync[2 + i * 3] = 0;
+        sync[3 + i * 3] = 0;
+        continue;
+      }
+      var sig = wjSigId(rec.type);
+      if (sig < 0)
+        throw new RuntimeError(
+          "tok-wasm: signature table full");
+      if (rec.instance === inst && rec.index >= 0 &&
+          inst.funcs[rec.funcIdx] === rec) {
+        sync[1 + i * 3] = 1;
+        sync[2 + i * 3] = rec.funcIdx;
+      } else {
+        var hid = nat.hostEntryMap.get(rec);
+        if (hid === undefined) {
+          hid = nat.hostEntries.length;
+          nat.hostEntries.push(rec);
+          nat.hostEntryMap.set(rec, hid);
+        }
+        sync[1 + i * 3] = 2;
+        sync[2 + i * 3] = hid;
+      }
+      sync[3 + i * 3] = sig;
+    }
+  }
+  // Rebuild JS table elements from the sync array after a
+  // native call / host callback (handles native grow via
+  // the overflow marker + bridge re-sync).
+  function wjTableSyncOut(inst, nat, ti) {
+    var tb = tableBrand.get(inst.tables[ti]);
+    var sync = nat.tabArrs[ti];
+    if (sync[0] < 0) {
+      var need = 1 + (-sync[0]) * 3;
+      while (sync.length < need) sync.push(0);
+      tokWasm(8, nat.id, nat.tabArrs);
+    }
+    var len = sync[0];
+    tb.elements.length = len;
+    for (var i = 0; i < len; i++) {
+      var kind = sync[1 + i * 3];
+      var a = sync[2 + i * 3];
+      if (kind === 1) tb.elements[i] = inst.funcs[a];
+      else if (kind === 2)
+        tb.elements[i] = nat.hostEntries[a] || null;
+      else tb.elements[i] = null;
+    }
+  }
+  // Refresh sync-in arrays from JS state (visible globals,
+  // memories, tables) before a native call, and after a
+  // host callback returns (callback mutations included).
+  function wjPrepareSyncIn(inst, nat) {
+    var ctx = inst.module.ctx;
+    for (var gi = 0; gi < ctx.globals.length; gi++) {
+      if (!nat.globVis[gi]) continue;
+      var gb = globalBrand.get(inst.globals[gi]);
+      wjValToArr(gb.value, gb.type, nat.globSync, gi * 2);
+    }
+    for (var mi = 0; mi < ctx.memories.length; mi++)
+      if (nat.memVis[mi]) wjMemBytes(inst, nat, mi);
+    for (var ti = 0; ti < ctx.tables.length; ti++)
+      if (nat.tabVis[ti]) wjTableSyncIn(inst, nat, ti);
+  }
+  // Apply sync-out arrays to JS state after a native call,
+  // and before a host callback runs (so the callback sees
+  // current memory/globals/tables).
+  function wjApplySyncOut(inst, nat) {
+    var ctx = inst.module.ctx;
+    for (var gi = 0; gi < ctx.globals.length; gi++) {
+      if (!nat.globVis[gi]) continue;
+      var gb = globalBrand.get(inst.globals[gi]);
+      gb.value = wjArrToVal(nat.globSync, gi * 2, gb.type);
+    }
+    for (var mi = 0; mi < ctx.memories.length; mi++)
+      if (nat.memVis[mi]) wjMemBytesOut(inst, nat, mi);
+    for (var ti = 0; ti < ctx.tables.length; ti++)
+      if (nat.tabVis[ti]) wjTableSyncOut(inst, nat, ti);
+  }
+  // Host callback from native code (dispatch events 1/2):
+  // memory.grow and import/host-entry calls with exact
+  // interpreter semantics via invokeRecord.
+  function wjHostFn(inst, nat, event, index, hostArgs,
+                    hostRes) {
+    wjApplySyncOut(inst, nat);
+    var status = 0;
+    if (event === 1) {
+      var mb = memoryBrand.get(inst.memories[index]);
+      hostRes[0] = growMemory(mb, hostArgs[0] >>> 0, false);
+      if (nat.memVis[index]) wjMemBytes(inst, nat, index);
+    } else {
+      var rec = nat.hostEntries[index];
+      if (!rec) {
+        status = 12;
+      } else {
+        var args = rec.type.params.map(function (t, i) {
+          return wjArrToVal(hostArgs, i * 2, t);
+        });
+        try {
+          var results = invokeRecord(rec, args);
+          rec.type.results.forEach(function (t, i) {
+            wjValToArr(results[i], t, hostRes, i * 2);
+          });
+        } catch (e) {
+          if (e && e.__jsThrown) {
+            nat.thrown = e.value;
+            status = 10;
+          } else if (e && e.__wasmTrap) {
+            status = 13;
+            for (var code in WJ_TRAP_MSG) {
+              if (WJ_TRAP_MSG[code] === e.message)
+                status = Number(code);
+            }
+            if (status === 13) nat.thrown = e;
+          } else {
+            nat.thrown = e;
+            status = 13;
+          }
+        }
+      }
+    }
+    wjPrepareSyncIn(inst, nat);
+    return status;
+  }
+  function wjTryNative(inst) {
+    if (!tokWasm) return;
+    if (G.__tokWasmForceFallback) {
+      wjStats.fallbacks++;
+      return;
+    }
+    var mod = inst.module, ctx = mod.ctx;
+    if (mod.natModuleId === undefined) {
+      var id;
+      try {
+        id = tokWasm(0, wjSerialize(mod));
+      } catch (e) {
+        id = -1; // serializer guard: interpreter fallback
+      }
+      mod.natModuleId = id;
+      if (id <= 0) {
+        wjStats.deopts++;
+        wjStats.lastReason = -id;
+      }
+    }
+    if (mod.natModuleId <= 0) {
+      wjStats.fallbacks++;
+      return;
+    }
+    var exported = { memory: {}, table: {}, global: {} };
+    mod.exports.forEach(function (e) {
+      if (exported[e.kind]) exported[e.kind][e.index] = true;
+    });
+    var nat = {
+      id: 0, thrown: undefined,
+      hostEntries: [], hostEntryMap: new Map(),
+      argArr: wjZeros(64), resArr: wjZeros(64),
+      hostArgs: wjZeros(64), hostRes: wjZeros(64),
+      globSync: wjZeros(ctx.globals.length * 2),
+      globVis: [], memVis: [], tabVis: [],
+      memArrs: [], memDirect: [], memShadow: [],
+      tabArrs: []
+    };
+    for (var fi = 0; fi < ctx.importedFuncs; fi++) {
+      nat.hostEntryMap.set(inst.funcs[fi], fi);
+      nat.hostEntries.push(inst.funcs[fi]);
+    }
+    var spec = [ctx.globals.length];
+    ctx.globals.forEach(function (g, gi) {
+      var vis = gi < ctx.importedGlobals ||
+                !!exported.global[gi];
+      nat.globVis.push(vis);
+      var gb = globalBrand.get(inst.globals[gi]);
+      var pair = [0, 0];
+      wjValToArr(gb.value, gb.type, pair, 0);
+      spec.push(vis ? 1 : 0, pair[0], pair[1]);
+    });
+    spec.push(ctx.memories.length);
+    ctx.memories.forEach(function (m, mi) {
+      var vis = mi < ctx.importedMemories ||
+                !!exported.memory[mi];
+      nat.memVis.push(vis);
+      var mb = memoryBrand.get(inst.memories[mi]);
+      spec.push(vis ? 1 : 0, mb.bytes.length / 65536,
+                mb.maximum === null ? -1 : mb.maximum);
+      wjMemBytes(inst, nat, mi);
+    });
+    spec.push(ctx.tables.length);
+    ctx.tables.forEach(function (t, ti) {
+      var vis = ti < ctx.importedTables ||
+                !!exported.table[ti];
+      nat.tabVis.push(vis);
+      var tb = tableBrand.get(inst.tables[ti]);
+      spec.push(vis ? 1 : 0, tb.elements.length,
+                tb.maximum === null ? -1 : tb.maximum);
+      nat.tabArrs.push([]);
+      wjTableSyncIn(inst, nat, ti);
+    });
+    var hostFn = function (event, index, hostArgs, hostRes) {
+      return wjHostFn(inst, nat, event, index, hostArgs,
+                      hostRes);
+    };
+    // The bridge registry holds only the object id: keep
+    // the closure (and every sync array, above) reachable
+    // from nat for the instance's lifetime or GC reuses it.
+    nat.hostFn = hostFn;
+    var instId = tokWasm(1, mod.natModuleId, spec, hostFn,
+                         nat.globSync, nat.memArrs,
+                         nat.tabArrs, nat.hostArgs,
+                         nat.hostRes);
+    if (instId <= 0) {
+      wjStats.deopts++;
+      wjStats.fallbacks++;
+      wjStats.lastReason = -instId;
+      return;
+    }
+    nat.id = instId;
+    inst.nat = nat;
+  }
+  function wjNativeInvoke(inst, record, args) {
+    var nat = inst.nat;
+    record.type.params.forEach(function (t, i) {
+      wjValToArr(args[i], t, nat.argArr, i * 2);
+    });
+    wjPrepareSyncIn(inst, nat);
+    var status = tokWasm(2, nat.id, record.funcIdx,
+                         nat.argArr, nat.resArr,
+                         nat.globSync, nat.memArrs,
+                         nat.tabArrs);
+    wjApplySyncOut(inst, nat);
+    if (status === 0) {
+      return record.type.results.map(function (t, i) {
+        return wjArrToVal(nat.resArr, i * 2, t);
+      });
+    }
+    if (status === 10) throw { __jsThrown: true,
+                               value: nat.thrown };
+    if (status === 13) throw nat.thrown;
+    trap(WJ_TRAP_MSG[status] || "host/internal error");
+  }
+
   // ---------- compile / instantiate ----------
   function bufferBytes(source) {
     var U8 = G.Uint8Array;
@@ -2925,8 +3527,15 @@
       });
     });
     inst.exports = Object.freeze(exportsObj);
-    if (mod.start !== null)
-      invokeFromJs(inst.funcs[mod.start], []);
+    wjTryNative(inst);
+    if (mod.start !== null) {
+      try {
+        invokeFromJs(inst.funcs[mod.start], []);
+      } catch (e) {
+        if (inst.nat) tokWasm(6, inst.nat.id);
+        throw e;
+      }
+    }
     return inst;
   }
 
@@ -3050,4 +3659,23 @@
     value: WA, writable: true, enumerable: false,
     configurable: true
   });
+  if (tokWasm) {
+    // Test hook: tok-wasm counters (compiled modules,
+    // instances, native calls, host events, deopts, last
+    // reason, traps, sync bytes) + family fallback count.
+    Object.defineProperty(G, "__tokWasmStats", {
+      value: function () {
+        var arr = [0, 0, 0, 0, 0, 0, 0, 0];
+        tokWasm(7, arr);
+        return {
+          modulesCompiled: arr[0], instances: arr[1],
+          nativeCalls: arr[2], hostEvents: arr[3],
+          deopts: arr[4], lastReason: arr[5],
+          traps: arr[6], syncBytes: arr[7],
+          fallbacks: wjStats.fallbacks
+        };
+      },
+      writable: true, enumerable: false, configurable: true
+    });
+  }
 })();

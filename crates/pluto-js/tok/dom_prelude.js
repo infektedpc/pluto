@@ -11181,14 +11181,98 @@ S.b64Decode = b64Decode;
   }
 
   // --- ArrayBuffer + TypedArrays + DataView (engine gap) ---
-  var bufferState = new WeakMap(); // ArrayBuffer -> [bytes]
+  // Storage: small buffers (< 64 KiB) are a JS byte array
+  // (packed doubles); large buffers are native mmap via
+  // the __tokBytes bridge (wasm_jit.tok nbOp). The byte
+  // array alone trapped the engine at ~1 MiB (dv pool
+  // doubling growth past CAP_DBL), capping wasm linear
+  // memory there. Record: {bytes:[]|null, nb:handle, len}.
+  var bufferState = new WeakMap(); // ArrayBuffer -> record
   var detachedBuffers = new WeakSet();
   var ArrayBufferProto = {};
   Object.defineProperty(ArrayBufferProto, Symbol.toStringTag,
     { value: "ArrayBuffer", configurable: true });
-  function makeArrayBuffer(bytes) {
+  var tokBytes = typeof globalThis.__tokBytes === "function"
+    ? globalThis.__tokBytes : null;
+  if (tokBytes) delete globalThis.__tokBytes;
+  var NB_THRESHOLD = 65536;
+  function bufMake(len) {
+    if (len >= NB_THRESHOLD && tokBytes) {
+      var h = tokBytes(0, len);
+      if (h < 0)
+        throw domError("RangeError",
+          "Invalid array buffer length");
+      return { bytes: null, nb: h, len: len };
+    }
+    if (len >= 1048576)
+      throw domError("RangeError",
+        "Invalid array buffer length");
+    var bytes = [];
+    for (var i = 0; i < len; i++) bytes.push(0);
+    return { bytes: bytes, nb: 0, len: len };
+  }
+  // A native handle can go stale across a startup snapshot
+  // restore (registry freed + generation bumped;
+  // prelude-created buffers ride the snapshot). Reallocate
+  // zeroed at the recorded length instead of dangling.
+  function bufEnsure(b) {
+    if (b.nb && tokBytes && tokBytes(9, b.nb) < 0) {
+      var h = tokBytes(0, b.len);
+      if (h < 0)
+        throw domError("RangeError",
+          "Invalid array buffer length");
+      b.nb = h;
+    }
+  }
+  function bufGet(b, i) {
+    if (b.bytes) return b.bytes[i];
+    bufEnsure(b);
+    var v = tokBytes(2, b.nb, i);
+    return v < 0 ? 0 : v;
+  }
+  function bufSet(b, i, v) {
+    if (b.bytes) { b.bytes[i] = v & 255; return; }
+    bufEnsure(b);
+    tokBytes(3, b.nb, i, v & 255);
+  }
+  function bufSliceArray(b, from, to) {
+    if (b.bytes) return b.bytes.slice(from, to);
+    bufEnsure(b);
+    var out = [];
+    if (tokBytes(7, b.nb, from, to - from, 0, 0, out) < 0)
+      throw domError("RangeError",
+        "buffer too large to copy into a JS array " +
+        "(tok-js partial)");
+    return out;
+  }
+  function bufWriteArray(b, off, arr, srcOff, n) {
+    if (b.bytes) {
+      for (var i = 0; i < n; i++)
+        b.bytes[off + i] = arr[srcOff + i] & 255;
+      return;
+    }
+    bufEnsure(b);
+    tokBytes(8, b.nb, off, srcOff, n, 0, arr);
+  }
+  function bufCopy(dstB, dstOff, srcB, srcOff, n) {
+    if (n <= 0) return;
+    if (!dstB.bytes && !srcB.bytes) {
+      bufEnsure(dstB); bufEnsure(srcB);
+      tokBytes(5, dstB.nb, dstOff, srcB.nb, srcOff, n);
+      return;
+    }
+    var tmp = bufSliceArray(srcB, srcOff, srcOff + n);
+    bufWriteArray(dstB, dstOff, tmp, 0, n);
+  }
+  function makeArrayBufferLen(len) {
     var obj = Object.create(ArrayBufferProto);
-    bufferState.set(obj, bytes.slice());
+    bufferState.set(obj, bufMake(len));
+    return obj;
+  }
+  function makeArrayBuffer(bytes) {
+    var obj = makeArrayBufferLen(bytes.length);
+    bufWriteArray(bufferState.get(obj), 0, bytes, 0,
+                  bytes.length);
     return obj;
   }
   function bufferBytesOf(value) {
@@ -11197,16 +11281,27 @@ S.b64Decode = b64Decode;
     // SharedArrayBuffer instances are ArrayBuffer-backed
     // objects with the SAB prototype adopted, so also
     // accept a direct bufferState brand (views carry
-    // __plutoViewRec and stay excluded).
+    // __plutoViewRec and stay excluded). Returns the
+    // storage record {bytes, nb, len}, not a byte array.
     if (value && typeof value === "object" &&
         value.__plutoViewRec === undefined &&
         (value instanceof ArrayBufferCtor ||
          bufferState.has(value))) {
-      var bytes = bufferState.get(value);
-      if (bytes) return bytes;
+      var rec = bufferState.get(value);
+      if (rec) return rec;
     }
     return null;
   }
+  // tok-wasm memory sync hook: the wasm family (prelude
+  // part 18) captures + deletes this before page code runs.
+  // Returns the JS byte array (small memory) or the native
+  // handle number (large memory); Tok bulk-copies either.
+  globalThis.__tokWasmBytes = function (buffer) {
+    var rec = bufferBytesOf(buffer);
+    if (!rec || detachedBuffers.has(buffer)) return null;
+    bufEnsure(rec);
+    return rec.nb ? rec.nb : rec.bytes;
+  };
   var ArrayBufferCtor = function ArrayBuffer(length) {
     if (!(this instanceof ArrayBufferCtor)) {
       throw new TypeError("ArrayBuffer constructor requires new");
@@ -11214,51 +11309,55 @@ S.b64Decode = b64Decode;
     var n = Number(length);
     if (isNaN(n) || n < 0) n = 0;
     n = Math.floor(n);
-    var bytes = [];
-    for (var i = 0; i < n; i++) bytes.push(0);
-    return makeArrayBuffer(bytes);
+    return makeArrayBufferLen(n);
   };
   ArrayBufferCtor.prototype = ArrayBufferProto;
   Object.defineProperty(ArrayBufferProto, "constructor",
     { value: ArrayBufferCtor, writable: true,
       configurable: true });
   defGetter(ArrayBufferProto, "byteLength", function () {
-    var bytes = bufferBytesOf(this);
-    return bytes ? bytes.length : 0;
+    var rec = bufferBytesOf(this);
+    return rec ? rec.len : 0;
   });
   defGetter(ArrayBufferProto, "detached", function () {
     return !!(this && typeof this === "object" &&
       detachedBuffers.has(this));
   });
-  // Detach (worker/SW postMessage transfer): empty the byte
-  // array in place so views over it read detached too.
+  // Detach (worker/SW postMessage transfer): free native
+  // storage / empty the byte array in place so views over
+  // it read detached too.
   function detachArrayBuffer(value) {
-    var bytes = bufferBytesOf(value);
-    if (!bytes) return false;
-    bytes.length = 0;
+    var rec = bufferBytesOf(value);
+    if (!rec) return false;
+    if (rec.nb && tokBytes) tokBytes(1, rec.nb);
+    rec.nb = 0;
+    rec.bytes = [];
+    rec.len = 0;
     detachedBuffers.add(value);
     return true;
   }
   defMethod(ArrayBufferProto, "slice", function (begin, end) {
-    var bytes = bufferBytesOf(this);
-    if (!bytes) {
+    var rec = bufferBytesOf(this);
+    if (!rec) {
       throw new TypeError("slice called on a non-ArrayBuffer");
     }
-    var len = bytes.length;
+    var len = rec.len;
     var from = begin === undefined ? 0 : Math.floor(Number(begin)) || 0;
     var to = end === undefined ? len : Math.floor(Number(end)) || 0;
     if (from < 0) from = Math.max(len + from, 0);
     if (to < 0) to = Math.max(len + to, 0);
     from = Math.min(from, len);
     to = Math.min(Math.max(to, from), len);
-    return makeArrayBuffer(bytes.slice(from, to));
+    var out = makeArrayBufferLen(to - from);
+    bufCopy(bufferState.get(out), 0, rec, from, to - from);
+    return out;
   });
   // transfer / transferToFixedLength (RT3: WebAssembly
   // Memory.grow detaches the old buffer through this;
   // QuickJS has it natively).
   function transferArrayBuffer(self, newLength) {
-    var bytes = bufferBytesOf(self);
-    if (!bytes) {
+    var rec = bufferBytesOf(self);
+    if (!rec) {
       throw new TypeError(
         "transfer called on a non-ArrayBuffer");
     }
@@ -11266,18 +11365,17 @@ S.b64Decode = b64Decode;
       throw new TypeError(
         "transfer called on a detached ArrayBuffer");
     }
-    var len = newLength === undefined ? bytes.length
+    var len = newLength === undefined ? rec.len
       : Math.floor(Number(newLength));
     if (isNaN(len)) len = 0;
     if (len < 0) {
       throw new RangeError("transfer length must be >= 0");
     }
-    var out = [];
-    for (var i = 0; i < len; i++) {
-      out.push(i < bytes.length ? bytes[i] : 0);
-    }
+    var out = makeArrayBufferLen(len);
+    bufCopy(bufferState.get(out), 0, rec, 0,
+            Math.min(len, rec.len));
     detachArrayBuffer(self);
-    return makeArrayBuffer(out);
+    return out;
   }
   defMethod(ArrayBufferProto, "transfer", function (newLength) {
     return transferArrayBuffer(this, newLength);
@@ -11329,6 +11427,10 @@ S.b64Decode = b64Decode;
       else {
         var av = Math.abs(value);
         var exp = Math.floor(Math.log(av) / Math.LN2);
+        // log can round up at exact powers of two:
+        // renormalise so av / 2^exp is in [1, 2).
+        while (av >= Math.pow(2, exp + 1)) exp++;
+        while (av < Math.pow(2, exp)) exp--;
         var mant = av / Math.pow(2, exp) - 1;
         if (exp < -126) { // subnormal
           bits = Math.round(av / Math.pow(2, -149));
@@ -11352,6 +11454,8 @@ S.b64Decode = b64Decode;
     else {
       var av8 = Math.abs(value);
       var exp8 = Math.floor(Math.log(av8) / Math.LN2);
+      while (av8 >= Math.pow(2, exp8 + 1)) exp8++;
+      while (av8 < Math.pow(2, exp8)) exp8--;
       var mant8 = av8 / Math.pow(2, exp8) - 1;
       var frac = mant8 * 4503599627370496; // 2^52
       hi = ((exp8 + 1023) << 20) + Math.floor(frac / 4294967296);
@@ -11396,12 +11500,14 @@ S.b64Decode = b64Decode;
       Math.pow(2, exp8 - 1023);
   }
   function viewRead(rec, index) {
-    var bytes = bufferState.get(rec.buffer);
+    var b = bufferState.get(rec.buffer);
     var at = rec.byteOffset + index * rec.size;
-    if (rec.float) return bytesToFloat(bytes, at, rec.size);
+    if (rec.float)
+      return bytesToFloat(bufSliceArray(b, at, at + rec.size),
+                          0, rec.size);
     var value = 0;
     for (var i = rec.size - 1; i >= 0; i--) {
-      value = value * 256 + bytes[at + i];
+      value = value * 256 + bufGet(b, at + i);
     }
     if (rec.signed) {
       var limit = Math.pow(2, rec.size * 8 - 1);
@@ -11410,12 +11516,12 @@ S.b64Decode = b64Decode;
     return value;
   }
   function viewWrite(rec, index, value) {
-    var bytes = bufferState.get(rec.buffer);
+    var b = bufferState.get(rec.buffer);
     var at = rec.byteOffset + index * rec.size;
     var i;
     if (rec.float) {
       var encoded = floatToBytes(Number(value), rec.size);
-      for (i = 0; i < rec.size; i++) bytes[at + i] = encoded[i];
+      bufWriteArray(b, at, encoded, 0, rec.size);
       return;
     }
     var n = Number(value);
@@ -11438,21 +11544,21 @@ S.b64Decode = b64Decode;
       var neg = n < 0;
       var mag = Math.abs(n);
       for (i = 0; i < 8; i++) {
-        bytes[at + i] = mag % 256;
+        bufSet(b, at + i, mag % 256);
         mag = Math.floor(mag / 256);
       }
       if (neg) {
         var carry = 1;
         for (i = 0; i < 8; i++) {
-          var inv = 255 - bytes[at + i] + carry;
-          bytes[at + i] = inv % 256;
+          var inv = 255 - bufGet(b, at + i) + carry;
+          bufSet(b, at + i, inv % 256);
           carry = Math.floor(inv / 256);
         }
       }
       return;
     }
     for (i = 0; i < rec.size; i++) {
-      bytes[at + i] = n % 256;
+      bufSet(b, at + i, n % 256);
       n = Math.floor(n / 256);
     }
   }
@@ -11522,8 +11628,8 @@ S.b64Decode = b64Decode;
     return obj;
   }
   function viewBytes(rec) {
-    var bytes = bufferState.get(rec.buffer);
-    return bytes.slice(rec.byteOffset,
+    return bufSliceArray(bufferState.get(rec.buffer),
+      rec.byteOffset,
       rec.byteOffset + rec.length * rec.size);
   }
   var TYPED_KINDS = [
@@ -11565,6 +11671,35 @@ S.b64Decode = b64Decode;
     if (!rec) throw new TypeError("set: not a typed array");
     var at = offset === undefined ? 0
       : Math.floor(Number(offset)) || 0;
+    // Bulk path: Uint8Array.set(Uint8Array) is a byte copy
+    // (wasm Memory.grow copies the whole memory this way).
+    if (rec.kind && rec.kind.name === "Uint8Array" &&
+        source && typeof source === "object" &&
+        viewState.has(source)) {
+      var srcRec = viewState.get(source);
+      if (srcRec.kind && srcRec.kind.name === "Uint8Array") {
+        if (at < 0 || at + srcRec.length > rec.length) {
+          throw domError("RangeError",
+            "offset is out of bounds");
+        }
+        bufCopy(bufferState.get(rec.buffer),
+                rec.byteOffset + at,
+                bufferState.get(srcRec.buffer),
+                srcRec.byteOffset, srcRec.length);
+        return;
+      }
+    }
+    if (rec.kind && rec.kind.name === "Uint8Array" &&
+        Array.isArray(source)) {
+      if (at < 0 || at + source.length > rec.length) {
+        throw domError("RangeError",
+          "offset is out of bounds");
+      }
+      bufWriteArray(bufferState.get(rec.buffer),
+                    rec.byteOffset + at, source, 0,
+                    source.length);
+      return;
+    }
     var values = [];
     if (source && typeof source === "object" &&
         viewState.has(source)) {
@@ -11620,8 +11755,21 @@ S.b64Decode = b64Decode;
       : Math.floor(Number(end)) || 0;
     if (from < 0) from = Math.max(len + from, 0);
     if (to < 0) to = Math.max(len + to, 0);
-    for (var i = Math.min(from, len);
-         i < Math.min(to, len); i++) {
+    var lo = Math.min(from, len), hi = Math.min(to, len);
+    if (rec.kind && rec.kind.name === "Uint8Array" &&
+        hi > lo) {
+      var b = bufferState.get(rec.buffer);
+      if (b.bytes) {
+        for (var k = lo; k < hi; k++)
+          b.bytes[rec.byteOffset + k] = Number(value) & 255;
+      } else {
+        bufEnsure(b);
+        tokBytes(6, b.nb, rec.byteOffset + lo, hi - lo,
+                 Number(value) & 255);
+      }
+      return this;
+    }
+    for (var i = lo; i < hi; i++) {
       viewWrite(rec, i, value);
     }
     return this;
@@ -11642,8 +11790,8 @@ S.b64Decode = b64Decode;
       var result = Array.prototype[name].apply(plain,
         arguments);
       if (name === "map" || name === "filter") {
-        var buffer = makeArrayBuffer(
-          new Array(result.length * rec.size).fill(0));
+        var buffer = makeArrayBufferLen(
+          result.length * rec.size);
         var out = makeView(rec.kind, buffer, 0, result.length);
         var outRec = viewState.get(out);
         result.forEach(function (v, at) {
@@ -11700,13 +11848,13 @@ S.b64Decode = b64Decode;
         buffer = arg;
         offset = byteOffset === undefined ? 0
           : Math.floor(Number(byteOffset)) || 0;
-        var available = bufferBytesOf(buffer).length - offset;
+        var available = bufferBytesOf(buffer).len - offset;
         count = length === undefined
           ? Math.floor(available / kind.size)
           : Math.floor(Number(length)) || 0;
         if (offset < 0 || count < 0 ||
             offset + count * kind.size >
-              bufferBytesOf(buffer).length) {
+              bufferBytesOf(buffer).len) {
           throw domError("RangeError",
             kind.name + ": length out of range of buffer");
         }
@@ -11714,8 +11862,7 @@ S.b64Decode = b64Decode;
                  viewState.has(arg)) {
         var src = viewState.get(arg);
         count = src.length;
-        buffer = makeArrayBuffer(
-          new Array(count * kind.size).fill(0));
+        buffer = makeArrayBufferLen(count * kind.size);
         var out = makeView(kind, buffer, 0, count);
         var outRec = viewState.get(out);
         for (var i = 0; i < count; i++) {
@@ -11725,8 +11872,7 @@ S.b64Decode = b64Decode;
       } else if (arg && typeof arg === "object" &&
                  typeof arg.length === "number") {
         count = arg.length;
-        buffer = makeArrayBuffer(
-          new Array(count * kind.size).fill(0));
+        buffer = makeArrayBufferLen(count * kind.size);
         var made = makeView(kind, buffer, 0, count);
         var madeRec = viewState.get(made);
         for (var j = 0; j < count; j++) {
@@ -11736,8 +11882,7 @@ S.b64Decode = b64Decode;
       } else {
         count = arg === undefined ? 0
           : Math.max(0, Math.floor(Number(arg)) || 0);
-        buffer = makeArrayBuffer(
-          new Array(count * kind.size).fill(0));
+        buffer = makeArrayBufferLen(count * kind.size);
       }
       return makeView(kind, buffer, offset, count);
     };
@@ -11805,7 +11950,7 @@ S.b64Decode = b64Decode;
     }
     var offset = byteOffset === undefined ? 0
       : Math.floor(Number(byteOffset)) || 0;
-    var total = bufferBytesOf(buffer).length;
+    var total = bufferBytesOf(buffer).len;
     var len = byteLength === undefined ? total - offset
       : Math.floor(Number(byteLength)) || 0;
     if (offset < 0 || len < 0 || offset + len > total) {
@@ -11842,8 +11987,8 @@ S.b64Decode = b64Decode;
         if (!rec) throw new TypeError(spec[0] + ": not a DataView");
         var at = rec.byteOffset +
           (Math.floor(Number(offset)) || 0);
-        var bytes = bufferState.get(rec.buffer);
-        var slice = bytes.slice(at, at + spec[1]);
+        var slice = bufSliceArray(
+          bufferState.get(rec.buffer), at, at + spec[1]);
         if (!littleEndian && spec[1] > 1) slice.reverse();
         var fake = {
           buffer: makeArrayBuffer(slice), byteOffset: 0,
@@ -11859,20 +12004,18 @@ S.b64Decode = b64Decode;
         if (!rec) throw new TypeError(setter + ": not a DataView");
         var at = rec.byteOffset +
           (Math.floor(Number(offset)) || 0);
-        var bytes = bufferState.get(rec.buffer);
-        var fakeBuffer = makeArrayBuffer(
-          new Array(spec[1]).fill(0));
+        var fakeBuffer = makeArrayBufferLen(spec[1]);
         var fake = {
           buffer: fakeBuffer, byteOffset: 0, length: 1,
           size: spec[1], signed: spec[2], float: spec[3],
           clamped: false
         };
         viewWrite(fake, 0, value);
-        var encoded = bufferState.get(fakeBuffer).slice();
+        var encoded = bufSliceArray(
+          bufferState.get(fakeBuffer), 0, spec[1]);
         if (!littleEndian && spec[1] > 1) encoded.reverse();
-        for (var i = 0; i < spec[1]; i++) {
-          bytes[at + i] = encoded[i];
-        }
+        bufWriteArray(bufferState.get(rec.buffer), at,
+                      encoded, 0, spec[1]);
       });
   });
   defineGlobal("ArrayBuffer", ArrayBufferCtor);
@@ -11883,13 +12026,13 @@ S.b64Decode = b64Decode;
   function bytesOfBufferSource(value) {
     if (!value || typeof value !== "object") return null;
     var direct = bufferBytesOf(value);
-    if (direct) return direct.slice();
+    if (direct) return bufSliceArray(direct, 0, direct.len);
     var rec = viewState.get(value);
     if (rec) {
-      var bytes = bufferState.get(rec.buffer);
       var len = rec.dataView ? rec.length
         : rec.length * rec.size;
-      return bytes.slice(rec.byteOffset, rec.byteOffset + len);
+      return bufSliceArray(bufferState.get(rec.buffer),
+        rec.byteOffset, rec.byteOffset + len);
     }
     return null;
   }
@@ -12185,7 +12328,8 @@ S.b64Decode = b64Decode;
     }
     Promise.resolve(makeArrayBuffer(rec.bytes)).then(
       function (buf) {
-        var bytes = bufferBytesOf(buf);
+        var bufRec = bufferBytesOf(buf);
+        var bytes = bufSliceArray(bufRec, 0, bufRec.len);
         firePlain(self, "progress",
           { loaded: bytes.length, total: bytes.length,
             lengthComputable: true });
@@ -14117,7 +14261,10 @@ S.b64Decode = b64Decode;
         return out;
       }
       if (bufferBytesOf(v)) {
-        out = makeArrayBuffer(bufferBytesOf(v));
+        var srcRec = bufferBytesOf(v);
+        out = makeArrayBufferLen(srcRec.len);
+        bufCopy(bufferState.get(out), 0, srcRec, 0,
+                srcRec.len);
         seen.set(v, out);
         return out;
       }
@@ -14186,10 +14333,8 @@ S.b64Decode = b64Decode;
           "getRandomValues: byte length exceeds 65536");
       }
       var bytes = randomBytes(byteLength);
-      var buffer = bufferState.get(rec.buffer);
-      for (var i = 0; i < byteLength; i++) {
-        buffer[rec.byteOffset + i] = bytes[i];
-      }
+      bufWriteArray(bufferState.get(rec.buffer),
+                    rec.byteOffset, bytes, 0, byteLength);
       return array;
     },
     randomUUID: function () {

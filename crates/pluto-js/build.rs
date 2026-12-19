@@ -72,6 +72,7 @@ fn main() {
         );
     }
     println!("cargo:rerun-if-changed={}", js_tok.display());
+    println!("cargo:rerun-if-changed={}", tok_js_dir.join("wasm_jit.tok").display());
     println!("cargo:rerun-if-changed=tok/tokjs.tok.in");
     println!("cargo:rerun-if-changed=tok/dom_prelude.js");
 
@@ -880,7 +881,7 @@ fn main() {
         Command::new(&tokc)
     };
     cmd.arg(&wrapper_path)
-        .args(["--target", "x86_64", "--lib", "--arena-mib", "288", "-o"])
+        .args(["--target", "x86_64", "--lib", "--arena-mib", "320", "-o"])
         .arg(out.join("tokjs"));
     run(&mut cmd, "tokc --lib");
 
@@ -916,6 +917,7 @@ fn main() {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for path in [
         js_tok.clone(),
+        tok_js_dir.join("wasm_jit.tok"),
         manifest.join("tok/dom_prelude.js"),
         manifest.join("tok/tokjs.tok.in"),
         manifest.join("src/bindings/xml_family.js"),

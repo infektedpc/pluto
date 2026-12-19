@@ -745,6 +745,206 @@ pub extern "C" fn tok_libm_addr(id: i64) -> i64 {
     p as i64
 }
 
+// ---- tok-wasm host trampolines (wasm_jit.tok) ----
+// Mirrors tok-js/jit_shim.c: native wasm entry is
+// status = fn(ctx, args, results); host events from native
+// code forward to the exported Tok dispatch
+// (tok_wasm_dispatch: imports, memory.grow, deadline,
+// table ops). W^X as the JS JIT: code via tok_jit_alloc/
+// seal, linear memories/registry data plain RW mmap.
+// The dispatch reference is cfg'd on the tok-js feature so
+// feature-off builds (QuickJS only) still link; without
+// tok-js nothing calls these symbols.
+
+#[cfg(feature = "tok-js")]
+unsafe extern "C" {
+    fn tok_wasm_dispatch(
+        ctx: i64,
+        event: i64,
+        index: i64,
+        args: i64,
+        results: i64,
+    ) -> i64;
+}
+
+/// Whether the JIT (JS + tok-wasm) can emit for this host.
+#[unsafe(no_mangle)]
+pub extern "C" fn tok_jit_supported() -> i64 {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        1
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        0
+    }
+}
+
+/// Call a sealed tok-wasm function: `status = fn(ctx, args,
+/// results)` over canonical i64 slots.
+///
+/// # Safety (caller contract, inherited from the C shim)
+/// `func` must point at sealed RX tok-wasm code; ctx/args/
+/// results must hold the slots that code reads/writes.
+/// wasm_jit.tok's codegen is the only producer.
+#[unsafe(no_mangle)]
+pub extern "C" fn tok_wasm_call(func: i64, ctx: i64, args: i64, results: i64) -> i64 {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        if func == 0 {
+            return 12;
+        }
+        // SAFETY: see the caller contract above.
+        let f: unsafe extern "C" fn(i64, i64, i64) -> i64 =
+            unsafe { core::mem::transmute(func as usize) };
+        unsafe { f(ctx, args, results) }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (func, ctx, args, results);
+        12
+    }
+}
+
+extern "C" fn tok_wasm_host(ctx: i64, event: i64, index: i64, args: i64, results: i64) -> i64 {
+    #[cfg(feature = "tok-js")]
+    {
+        // SAFETY: ctx/args/results are the live native frame's
+        // instance ctx and scratch slots; dispatch validates
+        // the instance id and ctx pointer before use.
+        unsafe { tok_wasm_dispatch(ctx, event, index, args, results) }
+    }
+    #[cfg(not(feature = "tok-js"))]
+    {
+        let _ = (ctx, event, index, args, results);
+        12
+    }
+}
+
+/// Address of the host-event trampoline native tok-wasm
+/// code calls (ctx[16]).
+#[unsafe(no_mangle)]
+pub extern "C" fn tok_wasm_host_addr() -> i64 {
+    tok_wasm_host as *const () as usize as i64
+}
+
+/// Allocate RW native memory (linear memory / registry
+/// data), page-rounded. NULL on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn tok_wasm_mem_alloc(bytes: i64) -> *mut c_void {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let n = if bytes <= 0 { 4096 } else { bytes };
+        imp::alloc(n, imp::PROT_READ | imp::PROT_WRITE)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = bytes;
+        core::ptr::null_mut()
+    }
+}
+
+/// Free a tok_wasm_mem_alloc mapping (same byte count).
+#[unsafe(no_mangle)]
+pub extern "C" fn tok_wasm_mem_free(ptr: i64, bytes: i64) -> i64 {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        if ptr == 0 {
+            return 0;
+        }
+        let n = if bytes <= 0 { 4096 } else { bytes };
+        // SAFETY: ptr/bytes are a live tok_wasm_mem_alloc
+        // mapping (caller contract, same as the C shim).
+        unsafe { munmap(ptr as *mut c_void, imp::page_round(n)) as i64 }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (ptr, bytes);
+        0
+    }
+}
+
+/// Host log (tok-wasm deopt lines): host stderr, never the
+/// page console, so QuickJS-vs-tok console observables stay
+/// identical.
+#[unsafe(no_mangle)]
+pub extern "C" fn tok_wasm_log(msg: *const u8, len: i64) {
+    if msg.is_null() || len <= 0 {
+        return;
+    }
+    // SAFETY: msg/len are a live Tok byte slice for the call.
+    let bytes = unsafe { core::slice::from_raw_parts(msg, len as usize) };
+    eprintln!("{}", String::from_utf8_lossy(bytes));
+}
+
+/// Linear-memory sync in: JS byte array (packed doubles,
+/// one byte value each) -> native memory.
+///
+/// # Safety (caller contract)
+/// dst must hold n writable bytes; src n readable f64s.
+#[unsafe(no_mangle)]
+pub extern "C" fn tok_wasm_sync_in(dst: i64, src: *const f64, n: i64) -> i64 {
+    if dst == 0 || src.is_null() || n <= 0 {
+        return 0;
+    }
+    // SAFETY: see the caller contract above.
+    let d = unsafe { core::slice::from_raw_parts_mut(dst as *mut u8, n as usize) };
+    let s = unsafe { core::slice::from_raw_parts(src, n as usize) };
+    for i in 0..n as usize {
+        d[i] = s[i] as u8;
+    }
+    0
+}
+
+/// Linear-memory sync out: native memory -> JS byte array.
+///
+/// # Safety (caller contract)
+/// dst must hold n writable f64s; src n readable bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn tok_wasm_sync_out(dst: *mut f64, src: i64, n: i64) -> i64 {
+    if dst.is_null() || src == 0 || n <= 0 {
+        return 0;
+    }
+    // SAFETY: see the caller contract above.
+    let d = unsafe { core::slice::from_raw_parts_mut(dst, n as usize) };
+    let s = unsafe { core::slice::from_raw_parts(src as *const u8, n as usize) };
+    for i in 0..n as usize {
+        d[i] = f64::from(s[i]);
+    }
+    0
+}
+
+/// Fill n i64 table entries at dst with v (table.fill/grow).
+///
+/// # Safety (caller contract)
+/// dst must hold n writable i64s.
+#[unsafe(no_mangle)]
+pub extern "C" fn tok_wasm_entries_fill(dst: i64, n: i64, v: i64) -> i64 {
+    if dst == 0 || n <= 0 {
+        return 0;
+    }
+    // SAFETY: see the caller contract above.
+    let d = unsafe { core::slice::from_raw_parts_mut(dst as *mut i64, n as usize) };
+    d.fill(v);
+    0
+}
+
+/// Fill n bytes at dst with v (native byte buffers,
+/// __tokBytes op 6 in wasm_jit.tok).
+///
+/// # Safety (caller contract)
+/// dst must hold n writable bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn tok_wasm_fill_bytes(dst: i64, n: i64, v: i64) -> i64 {
+    if dst == 0 || n <= 0 {
+        return 0;
+    }
+    // SAFETY: see the caller contract above.
+    let d = unsafe { core::slice::from_raw_parts_mut(dst as *mut u8, n as usize) };
+    d.fill((v & 0xff) as u8);
+    0
+}
+
 // ---- DOM family 1 host state + pluto_host_* externs (C11) ----
 
 /// Host-owned state behind the tok-js DOM family 1 prelude

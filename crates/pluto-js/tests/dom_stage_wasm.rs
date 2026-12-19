@@ -527,6 +527,236 @@ const SYNC: &[(&str, &str)] = &[
       return out.join("|");
     "##,
     ),
+    (
+        // tok-wasm: in tok-js these run as native code from
+        // the Tok translator; in QuickJS the same family
+        // interprets. Observables (incl. trap messages and
+        // a silent page console) must be identical.
+        "tok-wasm-native",
+        r##"
+      var out = [];
+      function T(label, fn) {
+        try { out.push(label + ":" + fmt(fn())); }
+        catch (e) {
+          out.push(label + ":throw:" + e.name + ":" +
+            e.message);
+        }
+      }
+      // Imports + reentrant mutation of imported memory /
+      // global; multi-arg distinct values both ways.
+      var mem = new WA.Memory({ initial: 1 });
+      var g = new WA.Global({ value: "i32", mutable: true }, 10);
+      var seen = "";
+      var bytesA = mod({
+        types: [funcType([I32, I32, I32, I32], [I32]),
+                funcType([I32], [I32]), funcType([], [I32])],
+        imports: [imp("env", "f", [0x00, 0x00]),
+                  imp("env", "mem", [0x02].concat(limits(1))),
+                  imp("env", "g", [0x03, I32, 0x01])],
+        funcs: [[0], [1], [1], [2]],
+        exports: [exp("run", 0, 2), exp("runImp", 0, 3),
+                  exp("getG", 0, 4)],
+        code: [
+          body([], [0x20, 0].concat(ic(1000000),
+            [0x6c, 0x20, 1], ic(10000),
+            [0x6c, 0x6a, 0x20, 2], ic(100),
+            [0x6c, 0x6a, 0x20, 3, 0x6a])),
+          body([], ic(10).concat(ic(20), ic(30), ic(40),
+            [0x10, 0x01])),
+          body([], ic(10).concat(ic(20), ic(30), ic(40),
+            [0x10, 0x00])),
+          body([], [0x23, 0x00])
+        ]
+      });
+      var instA = inst(bytesA, { env: {
+        f: function (a, b, c, d) {
+          seen = new Uint8Array(mem.buffer)[0] + "/" + g.value;
+          new Uint8Array(mem.buffer)[0] = 99;
+          g.value = 1000;
+          return a * 1000000 + b * 10000 + c * 100 + d;
+        },
+        mem: mem, g: g
+      } });
+      T("defined4", function () { return instA.exports.run(); });
+      T("import4", function () {
+        return instA.exports.runImp(); });
+      out.push("seen:" + seen);
+      T("getG", function () { return instA.exports.getG(); });
+      out.push("mem0:" + new Uint8Array(mem.buffer)[0]);
+      // Tables + call_indirect: own, foreign, null,
+      // mismatch, grow/fill visibility from JS.
+      var bytesC = mod({
+        types: [funcType([I32], [I32]), funcType([I64], [I64]),
+                funcType([I32, I32], [I32]),
+                funcType([], [I32]), funcType([I32], []),
+                funcType([I32], [I32])],
+        funcs: [[0], [0], [2], [3], [0], [4]],
+        tables: [[FUNCREF].concat(limits(4, 10))],
+        exports: [exp("callIt", 0, 2), exp("tsize", 0, 3),
+                  exp("tgrow", 0, 4), exp("tfillNull", 0, 5),
+                  exp("tab", 1, 0)],
+        elems: [[0x00].concat(ic(0), [0x0b], vec([[0], [1]]))],
+        code: [
+          body([], [0x20, 0].concat(ic(2), [0x6c])),
+          body([], [0x20, 0].concat(ic(1), [0x6a])),
+          body([], [0x20, 1, 0x20, 0, 0x11, 0x00, 0x00]),
+          body([], [0xfc, 0x10, 0x00]),
+          body([], [0xd0, 0x70, 0x20, 0, 0xfc, 0x0f, 0x00]),
+          body([], [0x20, 0, 0xd0, 0x70].concat(ic(1),
+            [0xfc, 0x11, 0x00]))
+        ]
+      });
+      var instC = inst(bytesC, {});
+      var tab = instC.exports.tab;
+      T("call0", function () {
+        return instC.exports.callIt(0, 21); });
+      T("callNull", function () {
+        return instC.exports.callIt(2, 21); });
+      T("callOob", function () {
+        return instC.exports.callIt(9, 21); });
+      var foreign = inst(mod({
+        types: [funcType([I32], [I32]),
+                funcType([I64], [I64])],
+        funcs: [[0], [1]],
+        exports: [exp("plus100", 0, 0), exp("id64", 0, 1)],
+        code: [body([], [0x20, 0].concat(ic(100), [0x6a])),
+               body([], [0x20, 0])]
+      }), {});
+      tab.set(2, foreign.exports.plus100);
+      T("callForeign", function () {
+        return instC.exports.callIt(2, 1); });
+      tab.set(3, foreign.exports.id64);
+      T("callMismatch", function () {
+        return instC.exports.callIt(3, 1); });
+      T("tgrow", function () { return instC.exports.tgrow(3); });
+      T("tsize", function () { return instC.exports.tsize(); });
+      out.push("tabLen:" + tab.length);
+      instC.exports.tfillNull(0);
+      T("callAfterFillNull", function () {
+        return instC.exports.callIt(0, 21); });
+      out.push("tabGet0:" + tab.get(0));
+      // Exported memory sync both ways + grow detach.
+      var bytesD = mod({
+        types: [funcType([I32], [I32]),
+                funcType([I32, I32], [])],
+        funcs: [[0], [0], [1], [0]],
+        memories: [limits(1, 4)],
+        exports: [exp("grow", 0, 0), exp("size", 0, 1),
+                  exp("store8", 0, 2), exp("load8", 0, 3),
+                  exp("mem", 2, 0)],
+        code: [
+          body([], [0x20, 0, 0x40, 0x00]),
+          body([], [0x3f, 0x00]),
+          body([], [0x20, 0, 0x20, 1, 0x3a, 0x00, 0x00]),
+          body([], [0x20, 0, 0x2c, 0x00, 0x00])
+        ]
+      });
+      var instD = inst(bytesD, {});
+      var oldBuf = instD.exports.mem.buffer;
+      T("grow", function () { return instD.exports.grow(1); });
+      out.push("oldDetached:" + oldBuf.byteLength);
+      T("growTooFar", function () {
+        return instD.exports.grow(99); });
+      new Uint8Array(instD.exports.mem.buffer)[0] = 65;
+      T("loadJsWritten", function () {
+        return instD.exports.load8(0); });
+      instD.exports.store8(1, 66);
+      out.push("jsSeesNative:" +
+        new Uint8Array(instD.exports.mem.buffer)[1]);
+      // Traps: exact messages native vs interpreter.
+      var bytesE = mod({
+        types: [funcType([I32, I32], [I32]),
+                funcType([], []),
+                funcType([F64], [I64])],
+        funcs: [[0], [1], [2]],
+        exports: [exp("div", 0, 0), exp("unreach", 0, 1),
+                  exp("truncSatU64", 0, 2)],
+        code: [
+          body([], [0x20, 0, 0x20, 1, 0x6d]),
+          body([], [0x00]),
+          body([], [0x20, 0, 0xfc, 0x07])
+        ]
+      });
+      var instE = inst(bytesE, {});
+      T("divZero", function () { return instE.exports.div(7, 0); });
+      T("divOverflow", function () {
+        return instE.exports.div(-2147483648, -1); });
+      T("unreach", function () {
+        return instE.exports.unreach(); });
+      T("truncSatU64Huge", function () {
+        return instE.exports.truncSatU64(1e30); });
+      return out.join("|");
+    "##,
+    ),
+    (
+        // memory.grow to 1/4/16 MiB: trapped the tok path
+        // at ~1 MiB before native-backed ArrayBuffers
+        // (JS byte array = one packed double per byte, dv
+        // pool ceiling). QuickJS interpreter vs tok-wasm
+        // JIT must agree, incl. JS-side grow + detach.
+        "wasm-large-memory",
+        r##"
+      var out = [];
+      function T(label, fn) {
+        try { out.push(label + ":" + fmt(fn())); }
+        catch (e) { out.push(label + ":throw:" + (e && e.name)); }
+      }
+      var bytes = mod({
+        types: [funcType([I32], [I32]), funcType([], [I32]),
+                funcType([I32, I32], [])],
+        funcs: [[0], [1], [2], [0]],
+        memories: [limits(1)],
+        exports: [exp("grow", 0, 0), exp("size", 0, 1),
+                  exp("store8", 0, 2), exp("load8", 0, 3),
+                  exp("mem", 2, 0)],
+        code: [
+          body([], [0x20, 0, 0x40, 0x00]),
+          body([], [0x3f, 0x00]),
+          body([], [0x20, 0, 0x20, 1, 0x3a, 0x00, 0x00]),
+          body([], [0x20, 0, 0x2c, 0x00, 0x00])
+        ]
+      });
+      var i = inst(bytes, {});
+      var oldBuf = i.exports.mem.buffer;
+      T("grow1MiB", function () { return i.exports.grow(15); });
+      out.push("oldDetached:" + oldBuf.byteLength);
+      i.exports.store8(1048575, 65);
+      T("load1MiB", function () {
+        return i.exports.load8(1048575); });
+      T("grow4MiB", function () { return i.exports.grow(48); });
+      i.exports.store8(4194303, 66);
+      T("load4MiB", function () {
+        return i.exports.load8(4194303); });
+      T("grow16MiB", function () {
+        return i.exports.grow(192); });
+      T("size16MiB", function () { return i.exports.size(); });
+      i.exports.store8(16777215, 67);
+      T("load16MiB", function () {
+        return i.exports.load8(16777215); });
+      out.push("jsSees16MiB:" +
+        new Uint8Array(i.exports.mem.buffer)[16777215]);
+      new Uint8Array(i.exports.mem.buffer)[16777214] = 68;
+      T("loadJsWritten", function () {
+        return i.exports.load8(16777214); });
+      T("oob16MiB", function () {
+        return i.exports.load8(16777216); });
+      T("jsGrow", function () {
+        return i.exports.mem.grow(16); });
+      i.exports.store8(272 * 65536 - 1, 69);
+      T("loadAfterJsGrow", function () {
+        return i.exports.load8(272 * 65536 - 1); });
+      var buf = new ArrayBuffer(16777216);
+      var u8 = new Uint8Array(buf);
+      u8[16777215] = 2;
+      out.push("buf16MiB:" + buf.byteLength + "/" +
+        u8[16777215]);
+      var dv = new DataView(buf);
+      dv.setUint32(16777212, 0xdeadbeef, true);
+      out.push("dv:" +
+        dv.getUint32(16777212, true).toString(16));
+      return out.join("|");
+    "##,
+    ),
 ];
 
 const ASYNC: &[(&str, &str)] = &[
