@@ -560,13 +560,10 @@ mod tests {
             backends: wgpu::Backends::all(),
             ..Default::default()
         });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: None,
-                force_fallback_adapter: true,
-            })
-            .await;
+        // Hardware-first even in tests (pluto_paint::gpu);
+        // sandbox gets SwiftShader, logged as fallback.
+        let adapter =
+            pluto_paint::gpu::request_adapter(&instance, "embed host test").await;
         let adapter = match adapter {
             Ok(adapter) => adapter,
             Err(err) => {

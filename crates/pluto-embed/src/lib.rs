@@ -47,6 +47,14 @@
 //! each tab through the same trait (its
 //! `embed_host::RendererView` adapter) and wraps
 //! `pluto-engine`'s worker in an iced subscription.
+//!
+//! GPU policy: the host owns the wgpu device it hands to
+//! [`EmbedRenderer`], so the host owns adapter choice —
+//! request a hardware adapter (`HighPerformance`,
+//! `force_fallback_adapter: false`; `pluto_paint::gpu` is the
+//! shared helper) and log what was chosen. Pluto never
+//! silently software-renders on a desktop; a CPU adapter is
+//! only the loud last resort when no GPU exists.
 
 pub mod compositor;
 pub mod scrollbar;

@@ -48,6 +48,7 @@ use std::collections::HashMap;
 
 pub mod canvas;
 pub mod glyph_key;
+pub mod gpu;
 pub mod image;
 pub mod path;
 pub mod perf;

@@ -434,12 +434,9 @@ fn gpu() -> Option<Arc<Gpu>> {
             backends: wgpu::Backends::all(),
             ..Default::default()
         });
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .ok()?;
+        // Hardware-first, logged by name/backend/device type;
+        // software only as the loud last resort (gpu.rs).
+        let adapter = block_on(crate::gpu::request_adapter(&instance, "webgl")).ok()?;
         let info = adapter.get_info();
         let limits = adapter.limits();
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {

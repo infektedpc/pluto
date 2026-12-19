@@ -6604,12 +6604,11 @@ mod tests {
             backends: wgpu::Backends::all(),
             ..Default::default()
         });
-        let adapter = match futures_executor::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: None,
-                force_fallback_adapter: true,
-            },
+        // Hardware-first even in tests (gpu.rs): a desktop run
+        // uses the real GPU; sandbox/CI get SwiftShader/lavapipe
+        // as the only adapter, logged as SOFTWARE FALLBACK.
+        let adapter = match futures_executor::block_on(crate::gpu::request_adapter(
+            &instance, label,
         )) {
             Ok(adapter) => adapter,
             Err(err) => {

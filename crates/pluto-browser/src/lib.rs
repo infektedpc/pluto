@@ -12644,6 +12644,34 @@ pub fn run() -> cosmic::iced::Result {
     // `init` shows the header bar.
     let client_decorations = true;
     eprintln!("[pluto] window decorations: client-side (libcosmic)");
+    // Hardware-first rendering (Erin 2026-12-18: no software
+    // rendering on her side). The shell's wgpu device is chosen
+    // by libcosmic/iced, which defaults to HighPerformance but
+    // disables the NVIDIA ICD on hybrid Wayland setups unless
+    // WGPU_POWER_PREF=high — set it (unless the user already
+    // chose, or PLUTO_FORCE_SOFTWARE=1 is the explicit debug
+    // override) so the discrete GPU is never quietly skipped.
+    // Pluto-owned adapter requests (WebGL, tests) go through
+    // pluto_paint::gpu and log the chosen adapter by name.
+    if pluto_paint::gpu::force_software() {
+        eprintln!(
+            "[pluto] gpu (shell): PLUTO_FORCE_SOFTWARE set — \
+             software rendering forced by env override"
+        );
+    } else {
+        if std::env::var_os("WGPU_POWER_PREF").is_none() {
+            // SAFETY: single-threaded startup, before libcosmic
+            // spawns its event loop or any renderer child.
+            unsafe {
+                std::env::set_var("WGPU_POWER_PREF", "high");
+            }
+        }
+        eprintln!(
+            "[pluto] gpu (shell): hardware-first \
+             (WGPU_POWER_PREF={})",
+            std::env::var("WGPU_POWER_PREF").unwrap_or_default()
+        );
+    }
     // Record 135: open at the saved size when there is one.
     // `Settings::size()` exists on this pin (the old comment
     // claiming otherwise was wrong — a compile probe proves
