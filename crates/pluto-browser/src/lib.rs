@@ -1583,6 +1583,12 @@ pub enum Message {
     /// message may never be processed — the debounced save from
     /// the last geometry event is the reliable one.
     WindowCloseRequested,
+    /// Pluto's own header window controls (Erin, 2026-12-18):
+    /// libcosmic's are hidden so close can be just a red ring
+    /// (an O: no X, no fill) instead of its symbolic X.
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
     /// The debounced window-geometry save is due (record 135):
     /// `generation` must match the latest schedule, or the save is
     /// stale and ignored.
@@ -5936,6 +5942,72 @@ pub const FOLDER_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" 
 /// accent on hover — see `plus_button_style`).
 pub const PLUS_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M7 2h2v5h5v2H9v5H7V9H2V7h5z" fill="currentColor"/></svg>"##;
 
+/// Window-control glyphs (Erin, 2026-12-18/19): minimize a
+/// vibrant blue line, maximize a violet square outline,
+/// close just a red ring — an O with no X and no fill.
+/// Bundled like the plus so they render without the Cosmic
+/// icon theme; colours come from
+/// `window_control_button_style`'s icon colour.
+pub const WINDOW_MINIMIZE_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M3 8h10" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"##;
+pub const WINDOW_MAXIMIZE_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" stroke="currentColor" stroke-width="1.8" fill="none"/></svg>"##;
+pub const WINDOW_CLOSE_RING_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="2" fill="none"/></svg>"##;
+
+/// Window-control colours (Erin, 2026-12-19): minimize
+/// Vibrant Blue #0339F8, maximize Violet #8F00FF,
+/// close red ring (tok-ui danger #E5484D), every state.
+/// Glyphs are outlines only, so buttons paint no fill of
+/// their own either — hover/pressed stay transparent.
+pub const WINDOW_MINIMIZE_BLUE: cosmic::iced::core::Color =
+    cosmic::iced::core::Color::from_rgb(0.012, 0.224, 0.973);
+pub const WINDOW_MAXIMIZE_VIOLET: cosmic::iced::core::Color =
+    cosmic::iced::core::Color::from_rgb(0.561, 0.0, 1.0);
+pub const WINDOW_CLOSE_RING_RED: cosmic::iced::core::Color =
+    cosmic::iced::core::Color::from_rgb(0.898, 0.282, 0.302);
+
+fn window_control_button_style(
+    color: cosmic::iced::core::Color,
+) -> cosmic::theme::Button {
+    use cosmic::widget::button::Style as ButtonStyle;
+    let ring = move |mut style: ButtonStyle| -> ButtonStyle {
+        style.background = None;
+        style.icon_color = Some(color);
+        style.text_color = Some(color);
+        style
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| {
+            ring(<cosmic::Theme as cosmic::widget::button::Catalog>::active(
+                theme,
+                focused,
+                false,
+                &cosmic::theme::Button::HeaderBar,
+            ))
+        }),
+        disabled: Box::new(move |theme| {
+            ring(<cosmic::Theme as cosmic::widget::button::Catalog>::disabled(
+                theme,
+                &cosmic::theme::Button::HeaderBar,
+            ))
+        }),
+        hovered: Box::new(move |focused, theme| {
+            ring(<cosmic::Theme as cosmic::widget::button::Catalog>::hovered(
+                theme,
+                focused,
+                false,
+                &cosmic::theme::Button::HeaderBar,
+            ))
+        }),
+        pressed: Box::new(move |focused, theme| {
+            ring(<cosmic::Theme as cosmic::widget::button::Catalog>::pressed(
+                theme,
+                focused,
+                false,
+                &cosmic::theme::Button::HeaderBar,
+            ))
+        }),
+    }
+}
+
 /// The bookmarks bar's pencil glyph (bookmarks round,
 /// 2026-11-28): a built-in 16×16 SVG, same treatment as the
 /// folder glyph — the edit-mode toggle at the bar's far right.
@@ -6837,7 +6909,7 @@ fn small_button_style(base: SmallButtonBase, selected: bool) -> cosmic::theme::B
 /// round icon button (`Button::Icon`) but paints its icon (and
 /// text) in the accent while hovered (record 72,
 /// Joel-confirmed: adhere to libcosmic colours — the accent is
-/// `ext_indigo` `#3E88FF` (Joel override, record 74 — same as the glow), read via
+/// `Vibrant Blue` `#0339F8` (Joel override, record 74 — same as the glow), read via
 /// `shell_theme::accent`). Idle is the plain
 /// Icon style, bit for bit: the icon colour stays `None`, so
 /// the icon falls back to the theme's icon colour. Pressed and
@@ -6847,7 +6919,7 @@ fn small_button_style(base: SmallButtonBase, selected: bool) -> cosmic::theme::B
 fn icon_button_style() -> cosmic::theme::Button {
     use cosmic::widget::button::Style as ButtonStyle;
     cosmic::theme::Button::Custom {
-        active: Box::new(|focused, theme| {
+        active: Box::new(move |focused, theme| {
             <cosmic::Theme as cosmic::widget::button::Catalog>::active(
                 theme,
                 focused,
@@ -6855,13 +6927,13 @@ fn icon_button_style() -> cosmic::theme::Button {
                 &cosmic::theme::Button::Icon,
             )
         }),
-        disabled: Box::new(|theme| {
+        disabled: Box::new(move |theme| {
             <cosmic::Theme as cosmic::widget::button::Catalog>::disabled(
                 theme,
                 &cosmic::theme::Button::Icon,
             )
         }),
-        hovered: Box::new(|focused, theme| {
+        hovered: Box::new(move |focused, theme| {
             let mut style: ButtonStyle =
                 <cosmic::Theme as cosmic::widget::button::Catalog>::hovered(
                     theme,
@@ -6874,7 +6946,7 @@ fn icon_button_style() -> cosmic::theme::Button {
             style.text_color = Some(accent);
             style
         }),
-        pressed: Box::new(|focused, theme| {
+        pressed: Box::new(move |focused, theme| {
             <cosmic::Theme as cosmic::widget::button::Catalog>::pressed(
                 theme,
                 focused,
@@ -6889,7 +6961,7 @@ fn icon_button_style() -> cosmic::theme::Button {
 /// for the header tab strip's "+" new-tab button
 /// (record 110; icon glyph since record 158): the plus is
 /// white idle and the accent
-/// `#3E88FF` while hovered (Joel, 2026-11-30: white plus icon,
+/// `#0339F8` while hovered (Joel, 2026-11-30: white plus icon,
 /// blue on hover), resolved through
 /// `shell_theme::plus_glyph_color` so the palette stays in one
 /// place. Pressed and disabled delegate unchanged.
@@ -7174,7 +7246,7 @@ fn small_text_input_style() -> cosmic::theme::TextInput {
 /// floating over any page (UI round, 2026-11-27).
 ///
 /// Record 134: a frozen tab's background is solid freeze blue
-/// (`address_glow::GLOW_BLUE`, Pluto's accent `#3E88FF`) — the
+/// (`address_glow::GLOW_BLUE`, Pluto's accent `#0339F8`) — the
 /// whole chip is filled, not just a glow or an accent edge, so a
 /// frozen tab is unmistakable at a glance. The white title, the
 /// favicon, and the close × sit on top of the fill. The border
@@ -7220,7 +7292,7 @@ fn tab_chip_style(
     }
 }
 
-/// The frozen tab's fill (record 110): a translucent `#3E88FF`
+/// The frozen tab's fill (record 110): a translucent `#0339F8`
 /// wash over the whole page area, no radius, no border, no
 /// shadow — the frozen page's shape stays faintly visible under
 /// it. `alpha` comes from `frozen::frozen_fill_alpha`.
@@ -7483,6 +7555,71 @@ fn console_line_rows<'a>(level: &'a str, message: &'a str) -> Vec<Element<'a, Me
 /// A menu / list panel's container style: the theme's component
 /// background, a 4.0px radius, a 1px divider border, and a drop
 /// shadow (UI round, 2026-11-27).
+/// The floating status overlay's text, or `None` when it
+/// should disappear (Erin, 2026-12-18, Firefox-style): shown
+/// while a load/download is in flight or the status is a
+/// failure/notice; hidden once the page has loaded. The
+/// persistent sandbox suffix (record 125) and non-default
+/// zoom (record 141) always show, alone if need be, so those
+/// states never go invisible.
+fn status_overlay_text(
+    progress: Option<(u64, Option<u64>)>,
+    download_summary: Option<String>,
+    status: &str,
+    sandbox_suffix: Option<String>,
+    zoom_percent: Option<String>,
+) -> Option<String> {
+    let main = match progress {
+        Some((received, Some(total))) => {
+            Some(format!("Loading… {received} / {total} bytes"))
+        }
+        Some((received, None)) => Some(format!("Loading… {received} bytes")),
+        None => match download_summary {
+            Some(summary) => Some(summary),
+            None => {
+                let transient = status.starts_with("Loading")
+                    || status.starts_with("Downloading")
+                    || status.starts_with("Download")
+                    || status.starts_with("Failed")
+                    || status.starts_with("Could not")
+                    || status.starts_with("Tab frozen")
+                    || status.starts_with("Renderer crashed");
+                transient.then(|| status.to_string())
+            }
+        },
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(main) = main {
+        parts.push(main);
+    }
+    if let Some(suffix) = sandbox_suffix {
+        parts.push(suffix);
+    }
+    if let Some(zoom) = zoom_percent {
+        parts.push(format!("Zoom {zoom}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" — "))
+}
+
+/// The status overlay panel: the theme component colour at
+/// ~70% alpha (semi-translucent, Firefox-style), hairline
+/// divider border, shell radius. Text stays opaque.
+fn status_overlay_style(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    use cosmic::iced::core::{Background, Border, Color, border::Radius};
+    let component = &theme.current_container().component;
+    let mut base = Color::from(component.base);
+    base.a = 0.70;
+    cosmic::iced::widget::container::Style {
+        background: Some(Background::Color(base)),
+        border: Border {
+            radius: Radius::from(SHELL_RADIUS),
+            width: 1.0,
+            color: Color::from(component.divider),
+        },
+        ..Default::default()
+    }
+}
+
 fn panel_container_style(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
     use cosmic::iced::core::{Background, Border, Color, Shadow, Vector, border::Radius};
     let component = &theme.current_container().component;
@@ -8515,12 +8652,61 @@ impl Application for PlutoBrowser {
         vec![self.header_tab_bar()]
     }
 
+    /// Pluto's own window controls at the header's end, in
+    /// Windows order (Erin, 2026-12-18/19): vibrant blue
+    /// minimize line, violet maximize square outline, close
+    /// as just a red ring.
+    /// libcosmic's built-in controls are hidden in `init`
+    /// (its close is a symbolic X); these ride `header_end`,
+    /// which libcosmic packs before its (now absent) controls,
+    /// so the ring stays rightmost.
+    fn header_end(&self) -> Vec<Element<'_, Message>> {
+        let control = |svg: &'static [u8],
+                       class: cosmic::theme::Button,
+                       message: Message,
+                       id: &'static str| {
+            widget::button::icon(bundled_icon(svg))
+                .class(class)
+                .id(cosmic::iced::core::widget::Id::new(id))
+                .padding(8)
+                .icon_size(16)
+                .on_press(message)
+                .into()
+        };
+        vec![
+            control(
+                WINDOW_MINIMIZE_ICON_SVG,
+                window_control_button_style(WINDOW_MINIMIZE_BLUE),
+                Message::WindowMinimize,
+                "pluto-window-minimize",
+            ),
+            control(
+                WINDOW_MAXIMIZE_ICON_SVG,
+                window_control_button_style(WINDOW_MAXIMIZE_VIOLET),
+                Message::WindowToggleMaximize,
+                "pluto-window-maximize",
+            ),
+            control(
+                WINDOW_CLOSE_RING_ICON_SVG,
+                window_control_button_style(WINDOW_CLOSE_RING_RED),
+                Message::WindowClose,
+                "pluto-window-close",
+            ),
+        ]
+    }
+
     fn init(mut core: Core, client_decorations: Self::Flags) -> (Self, Task<Self::Message>) {
         // Record 131: client-side decorations, always — the
         // header bar (with the tabs in it) IS the window frame.
         // `run()` passes `true` as the flags; the flag is kept
         // only so the value reaches `show_headerbar` here.
         core.window.show_headerbar = client_decorations;
+        // Erin's red-ring close (2026-12-18): hide libcosmic's
+        // min/max/close (symbolic X) — `header_end` supplies
+        // Pluto's own, close as a hollow red O.
+        core.window.show_minimize = false;
+        core.window.show_maximize = false;
+        core.window.show_close = false;
         core.window.header_title = "Pluto ~ The far out browser".to_string();
         // Corner fill-in (2026-11-29, reworked 2026-11-30): the
         // window's outer frame had rounded corners on-box —
@@ -11861,6 +12047,21 @@ impl Application for PlutoBrowser {
                 }
                 return self.schedule_geometry_save();
             }
+            Message::WindowMinimize => {
+                return self.core.minimize(None);
+            }
+            Message::WindowToggleMaximize => {
+                return self.core.toggle_maximize(None);
+            }
+            Message::WindowClose => {
+                // Same close libcosmic's Action::Close performs
+                // (Pluto has no on_app_exit override): close the
+                // main window; CloseRequested still fires for
+                // the best-effort geometry save.
+                if let Some(id) = self.core.main_window_id() {
+                    return cosmic::iced::window::close(id);
+                }
+            }
             Message::WindowCloseRequested => {
                 // Record 135: best-effort save on close. The
                 // window closes immediately after this event, so
@@ -12461,42 +12662,21 @@ impl Application for PlutoBrowser {
             .into()
         };
 
-        // The status line sits at the bottom of the window, below the
-        // page — like a browser status bar — not under the nav bar.
-        // While a load is in flight it shows the progress instead
-        // of the last status text (Stage 11 Rec 9). While a
-        // download streams and no page load is in flight, it shows
-        // the download's progress instead (Record 138, M10 Rec 4)
-        // — progress the user can see without opening the panel.
-        let status_text = match active.progress {
-            Some((received, Some(total))) => {
-                format!("Loading… {received} / {total} bytes")
-            }
-            Some((received, None)) => format!("Loading… {received} bytes"),
-            None => match self.downloads.active_summary() {
-                Some(summary) => summary,
-                None => active.status.clone(),
-            },
-        };
-        // Record 125 (M10 Rec 3): the sandbox state rides the
-        // status line persistently — a degraded/disabled/
-        // self-test-failed/in-process tab keeps saying so on
-        // every status, not just the one status write that
-        // announced it (the next navigation would otherwise
-        // overwrite it and the state would go invisible again).
-        let status_text = match active.sandbox_status_suffix() {
-            Some(suffix) => format!("{status_text} — {suffix}"),
-            None => status_text,
-        };
-        // Record 141 (M10 Rec 7): a non-default zoom rides the
-        // status line persistently, after the sandbox suffix —
-        // the user must always see the page is not at 100%.
-        let status_text = if active.zoom != 1.0 {
-            format!("{status_text} — Zoom {}", zoom::format_percent(active.zoom))
-        } else {
-            status_text
-        };
-        let status = widget::row([widget::text(status_text).size(12).into()]).padding(4);
+        // Firefox-style status overlay (Erin, 2026-12-18): no
+        // pinned status bar stealing page height. While a load
+        // or download is in flight (or a failure/notice needs
+        // saying) a semi-translucent panel floats bottom-left
+        // over the page, exactly as wide as its text; when the
+        // load finishes it disappears and the page keeps the
+        // room. Persistent sandbox/zoom notes still ride it
+        // (records 125/141) — alone when nothing else shows.
+        let status_overlay_text = status_overlay_text(
+            active.progress,
+            self.downloads.active_summary(),
+            &active.status,
+            active.sandbox_status_suffix(),
+            (active.zoom != 1.0).then(|| zoom::format_percent(active.zoom)),
+        );
 
         // The column (UI round, 2026-11-27): the nav bar and the
         // bookmarks bar span the full window width; the web view
@@ -12534,13 +12714,11 @@ impl Application for PlutoBrowser {
         } else {
             children.push(self.frozen_overlay(content));
         }
-        children.push(widget::divider::horizontal::default().into());
         // Address-bar glow (2026-11-30): the 3px bottom progress
         // bar (Stage 11 Rec 9) is gone — the load progress now
         // traces around the address bar's outline instead (see
-        // the glow canvas in the nav bar above). The status line
-        // below still shows the byte count while loading.
-        children.push(status.into());
+        // the glow canvas in the nav bar above), and the byte
+        // count rides the floating status overlay layer below.
         // The shell column is the base layer; the menu and the
         // bookmark dialog ride on top of it as overlay layers
         // (follow-up UI work, 2026-11-27) — opening either moves
@@ -12549,6 +12727,25 @@ impl Application for PlutoBrowser {
         // with the layers present or absent.
         let base = widget::column(children);
         let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+        // The floating status overlay: bottom-left, text-width,
+        // semi-translucent, above the page and below every
+        // dialog/menu layer. Container+text handle no events,
+        // so clicks pass through to the page beneath, like
+        // Firefox's status panel.
+        if let Some(text) = status_overlay_text {
+            let panel = widget::container(widget::text(text).size(12))
+                .padding([4, 8])
+                .style(status_overlay_style);
+            layers.push(
+                widget::container(panel)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Start)
+                    .align_y(Alignment::End)
+                    .padding(8)
+                    .into(),
+            );
+        }
         if self.menu_open {
             // Backdrop under the panel: a full-window
             // mouse_area whose press dismisses the menu
@@ -12692,6 +12889,51 @@ pub fn run() -> cosmic::iced::Result {
 mod tests {
     use super::*;
 
+    /// Firefox-style status overlay (Erin, 2026-12-18): shows
+    /// while loading/downloading or on failure, disappears
+    /// when the load finishes, and persistent sandbox/zoom
+    /// notes still show alone.
+    #[test]
+    fn status_overlay_shows_loading_and_hides_when_done() {
+        assert_eq!(
+            status_overlay_text(Some((10, Some(100))), None, "Loaded x", None, None),
+            Some("Loading… 10 / 100 bytes".to_string())
+        );
+        assert_eq!(
+            status_overlay_text(None, None, "Loading https://example.com…", None, None),
+            Some("Loading https://example.com…".to_string())
+        );
+        assert_eq!(
+            status_overlay_text(None, None, "Loaded https://example.com", None, None),
+            None
+        );
+        assert_eq!(status_overlay_text(None, None, "Settings", None, None), None);
+        assert_eq!(
+            status_overlay_text(None, None, "Failed: dns", None, None),
+            Some("Failed: dns".to_string())
+        );
+        assert_eq!(
+            status_overlay_text(
+                None,
+                Some("Downloading a.pdf…".to_string()),
+                "Loaded x",
+                None,
+                None
+            ),
+            Some("Downloading a.pdf…".to_string())
+        );
+        assert_eq!(
+            status_overlay_text(
+                None,
+                None,
+                "Loaded x",
+                Some("Sandbox degraded: chroot OFF".to_string()),
+                Some("150%".to_string())
+            ),
+            Some("Sandbox degraded: chroot OFF — Zoom 150%".to_string())
+        );
+    }
+
     /// The bundled nav icons must be present, well-formed SVG, and
     /// single-color shapes — so the symbolic tint paints them wholly
     /// in the theme's icon color. A truncated or corrupt asset would
@@ -12795,12 +13037,12 @@ mod tests {
             hex_of(white),
             hex_of(Color::from(theme.cosmic().accent_text_color())),
         );
-        // The accent is Joel's `ext_indigo` override `#3E88FF`
+        // The accent is Joel's `Vibrant Blue` override `#0339F8`
         // (not the palette's `accent_blue` `#63D0DF`); the white
         // is the palette's neutral_10. Compared as hex: the theme
         // path converts via Srgba, `from_rgb8` divides directly,
         // and the two f32 roundings differ in the last bit.
-        assert_eq!(hex_of(accent), "#3E88FF");
+        assert_eq!(hex_of(accent), "#0339F8");
         assert_eq!(hex_of(white), "#FFFFFF");
         // The shell shades, read back from the dark default:
         // base is neutral_3, hover a step lighter, divider and
@@ -12824,21 +13066,21 @@ mod tests {
         assert!(base.r < hover.r, "hover is lighter than base");
         assert!(hover.r < divider.r, "divider is lighter than hover");
         // The glow's blue IS the accent now (see the remap test
-        // below): both are `ext_indigo` `#3E88FF`.
-        assert_eq!(hex_of(address_glow::GLOW_BLUE), "#3E88FF");
+        // below): both are `Vibrant Blue` `#0339F8`.
+        assert_eq!(hex_of(address_glow::GLOW_BLUE), "#0339F8");
     }
 
     #[test]
     fn glow_and_accent_are_the_same_remapped_value() {
         // RESOLVED by Joel (2026-11-30 record 74, superseding
-        // record 73): the glow was `ext_indigo` `#3E88FF` and the
+        // record 73): the glow was `Vibrant Blue` `#0339F8` and the
         // accent `ext_blue` `#48B9C7`. He said accent and glow
-        // should be the same — so the accent is now `ext_indigo`
-        // `#3E88FF` too. This test pins both hexes and their
+        // should be the same — so the accent is now `Vibrant Blue`
+        // `#0339F8` too. This test pins both hexes and their
         // equality so neither side can drift silently.
         let theme = cosmic::Theme::dark();
-        assert_eq!(hex_of(address_glow::GLOW_BLUE), "#3E88FF");
-        assert_eq!(hex_of(crate::shell_theme::accent(&theme)), "#3E88FF");
+        assert_eq!(hex_of(address_glow::GLOW_BLUE), "#0339F8");
+        assert_eq!(hex_of(crate::shell_theme::accent(&theme)), "#0339F8");
         assert_eq!(address_glow::GLOW_BLUE, crate::shell_theme::accent(&theme));
     }
 
@@ -12846,7 +13088,7 @@ mod tests {
     fn plus_glyph_color_is_white_idle_and_accent_hovered() {
         // Record 72: the "+" glyph is the scheme white idle and
         // the accent on hover — white is `neutral_10`, the
-        // accent is Joel's `ext_indigo` override `#3E88FF`
+        // accent is Joel's `Vibrant Blue` override `#0339F8`
         // (record 74 — same as the glow), both read via `shell_theme`.
         // (Hex-compared: the theme path converts via Srgba and
         // `from_rgb8` divides directly — last-bit f32 differs.)
@@ -12857,7 +13099,7 @@ mod tests {
         );
         assert_eq!(
             hex_of(crate::shell_theme::plus_glyph_color(&theme, true)),
-            "#3E88FF"
+            "#0339F8"
         );
         // And the helper agrees with the scheme readers.
         assert_eq!(
@@ -14161,7 +14403,7 @@ mod tests {
         let theme = cosmic::theme::active();
         let component = &theme.current_container().component;
         // Active: a plain blue outline — 2px, accent colour
-        // (#3E88FF). Frozen or not, the border rule is the same.
+        // (#0339F8). Frozen or not, the border rule is the same.
         for frozen in [false, true] {
             let style = tab_chip_style(&theme, true, frozen);
             assert_eq!(
@@ -14617,6 +14859,22 @@ mod tests {
     #[test]
     fn shell_radius_is_small_and_nonzero() {
         assert_eq!(SHELL_RADIUS, 4.0);
+    }
+
+    #[test]
+    fn close_control_is_red_ring_only() {
+        // Erin, 2026-12-18: close is just a red O — no X, no
+        // fill. libcosmic's controls hidden, Pluto's own in
+        // header_end, ring SVG is a stroked unfilled circle.
+        let (app, _) = PlutoBrowser::init(Core::default(), true);
+        assert!(!app.core.window.show_close);
+        assert!(!app.core.window.show_minimize);
+        assert!(!app.core.window.show_maximize);
+        assert_eq!(app.header_end().len(), 3);
+        let svg = std::str::from_utf8(WINDOW_CLOSE_RING_ICON_SVG).unwrap();
+        assert!(svg.contains("<circle"));
+        assert!(svg.contains("fill=\"none\""));
+        assert!(!svg.contains("<path"));
     }
 
     #[test]

@@ -4,8 +4,9 @@
 //! colours).
 //!
 //! NO hardcoded hex lives here — with one deliberate exception:
-//! the accent is hardcoded to `ext_indigo` `#3E88FF` in
-//! [`accent`] (Joel's override, 2026-11-30 record 74 —
+//! the accent is hardcoded to Vibrant Blue `#0339F8` in
+//! [`accent`] (Erin Bright & Cool, 2026-12-19, superseding
+//! Joel's 2026-11-30 record 74 ext_indigo —
 //! accent and glow are the same value now; libcosmic's theme
 //! theme has no Pluto accent slot). Every other colour is read
 //! from the theme at the point of use, so a user accent override
@@ -30,7 +31,7 @@
 //!   ([`white`]). Used where the scheme specifies white: the
 //!   "+" plus glyph, the bookmarks-bar delete/edit/add
 //!   controls, the tab favicon fallback letter.
-//! * Blue accent — Pluto's accent, `ext_indigo` `#3E88FF`
+//! * Blue accent — Pluto's accent, `Vibrant Blue` `#0339F8`
 //!   ([`accent`], Joel-overridden 2026-11-30 record 74;
 //!   libcosmic's own accent stays `accent_blue` `#63D0DF`).
 //!   Used for hover: every hovered shell icon turns the
@@ -38,17 +39,17 @@
 //!   bars read the accent through [`accent`] too, so they match.
 //!
 //! RESOLVED (Joel 2026-11-30 record 74, superseding record 73):
-//! the glow traced `ext_indigo` `#3E88FF` while the accent was
+//! the glow traced `Vibrant Blue` `#0339F8` while the accent was
 //! `ext_blue` `#48B9C7` — two different blues. Joel: accent
-//! and glow should be the same. The accent is now `ext_indigo`
-//! `#3E88FF` ([`accent`]) — the same value as the glow
+//! and glow should be the same. The accent is now `Vibrant Blue`
+//! `#0339F8` ([`accent`]) — the same value as the glow
 //! (`address_glow::GLOW_BLUE`), pinned by
 //! `glow_and_accent_are_the_same_remapped_value` in `lib.rs`.
 
 use cosmic::iced::core::Color;
 
 /// Pluto's accent — the hover / accent colour for shell chrome.
-/// `ext_indigo` `#3E88FF`, hardcoded by Joel's override
+/// `Vibrant Blue` `#0339F8`, hardcoded by Joel's override
 /// (2026-11-30 record 74): libcosmic's theme accent is
 /// `accent_blue` `#63D0DF` and the theme has no Pluto accent
 /// slot, so the override lives here. Every Pluto accent read
@@ -58,7 +59,7 @@ use cosmic::iced::core::Color;
 /// directly, so any accent a libcosmic widget paints itself
 /// still shows `#63D0DF`.)
 pub fn accent(_theme: &cosmic::Theme) -> Color {
-    Color::from_rgb8(0x3e, 0x88, 0xff)
+    Color::from_rgb8(0x03, 0x39, 0xf8)
 }
 
 /// White — the palette's `neutral_10`, `#FFFFFF`. Read from
@@ -73,9 +74,5 @@ pub fn white(theme: &cosmic::Theme) -> Color {
 /// `plus_button_style` in lib.rs), so no app hover tracking
 /// is needed.
 pub fn plus_glyph_color(theme: &cosmic::Theme, hovered: bool) -> Color {
-    if hovered {
-        accent(theme)
-    } else {
-        white(theme)
-    }
+    if hovered { accent(theme) } else { white(theme) }
 }

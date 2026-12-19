@@ -8,13 +8,13 @@
 //! * The glow is a 2px ring 3px outside the address bar's outline,
 //!   starting at the top-centre and sweeping clockwise. Its filled
 //!   arc length IS the load progress (0% -> 0 deg, 100% -> 360 deg).
-//! * The trail runs indigo `#3E88FF` -> light `#A1C0EB` along the
+//! * The trail runs indigo `#0339F8` -> light `#40E0D0` along the
 //!   filled arc; the final ~20 deg ramp to a white `#FFFFFF`
-//!   comet tip. A faint `rgba(62,136,255,0.16)` full-outline
+//!   comet tip. A faint `rgba(3,57,248,0.16)` full-outline
 //!   track shows underneath while loading.
 //!   (Colour remap, Joel 2026-11-30 record 73: glow `#2f7bff` ->
-//!   `ext_indigo` `#3E88FF`, trail `#8fc6ff` -> `accent_indigo`
-//!   `#A1C0EB`, tip `#e3f1ff` -> white `#FFFFFF`.)
+//!   `Vibrant Blue` `#0339F8`, trail `#8fc6ff` -> `Turquoise`
+//!   `#40E0D0`, tip `#e3f1ff` -> white `#FFFFFF`.)
 //! * At 100% the full outline flashes brighter (x1.25) for 350 ms,
 //!   then ring and track fade out together over 0.8 s. During a
 //!   stall the arc simply freezes where progress stopped — the
@@ -85,17 +85,17 @@ pub const GLOW_TIP_DEGREES: f32 = 20.0;
 const OUTLINE_STEP: f32 = 12.0;
 
 /// The glow's colour triple (remap 2026-11-30 record 73, Joel:
-/// glow `ext_indigo` `#3E88FF`, trail `accent_indigo` `#A1C0EB`,
+/// glow `Vibrant Blue` `#0339F8`, trail `Turquoise` `#40E0D0`,
 /// tip white `#FFFFFF` — was the mockup's `#2f7bff` / `#8fc6ff` /
 /// `#e3f1ff`).
-pub const GLOW_BLUE: Color = Color::from_rgb8(0x3e, 0x88, 0xff);
-pub const GLOW_BRIGHT: Color = Color::from_rgb8(0xa1, 0xc0, 0xeb);
+pub const GLOW_BLUE: Color = Color::from_rgb8(0x03, 0x39, 0xf8);
+pub const GLOW_BRIGHT: Color = Color::from_rgb8(0x40, 0xe0, 0xd0);
 pub const GLOW_HEAD: Color = Color::from_rgb8(0xff, 0xff, 0xff);
 /// The faint full-outline track while loading
-/// (`rgba(62,136,255,0.16)` — the glow blue at 16% alpha).
-pub const GLOW_TRACK: Color = Color::from_rgba8(62, 136, 255, 0.16);
+/// (`rgba(3,57,248,0.16)` — the glow blue at 16% alpha).
+pub const GLOW_TRACK: Color = Color::from_rgba8(3, 57, 248, 0.16);
 /// The outer-glow blue (mockup's drop-shadow colour).
-const GLOW_HALO: Color = Color::from_rgb8(0x3e, 0x88, 0xff);
+const GLOW_HALO: Color = Color::from_rgb8(0x03, 0x39, 0xf8);
 
 /// Document-load progress as a 0.0..=1.0 fraction — the same
 /// mapping the old bottom bar used: a known total gives the byte
@@ -172,19 +172,19 @@ fn with_alpha(c: Color, alpha: f32) -> Color {
 /// are sampled every [`OUTLINE_STEP`] px so the trail gradient
 /// stays smooth on long edges; each corner arc gets 6 points.
 /// The last point closes the loop back at the start.
-pub fn rounded_rect_outline(
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    radius: f32,
-) -> Vec<Point> {
+pub fn rounded_rect_outline(x: f32, y: f32, width: f32, height: f32, radius: f32) -> Vec<Point> {
     let r = radius.clamp(0.0, (width.min(height)) / 2.0);
     let mut pts = vec![Point::new(x + width / 2.0, y)];
     push_line(&mut pts, Point::new(x + width - r, y));
     push_arc(&mut pts, Point::new(x + width - r, y + r), r, -90.0, 0.0);
     push_line(&mut pts, Point::new(x + width, y + height - r));
-    push_arc(&mut pts, Point::new(x + width - r, y + height - r), r, 0.0, 90.0);
+    push_arc(
+        &mut pts,
+        Point::new(x + width - r, y + height - r),
+        r,
+        0.0,
+        90.0,
+    );
     push_line(&mut pts, Point::new(x + r, y + height));
     push_arc(&mut pts, Point::new(x + r, y + height - r), r, 90.0, 180.0);
     push_line(&mut pts, Point::new(x, y + r));
@@ -602,20 +602,21 @@ mod tests {
         assert!(approx(pts[pts.len() - 1].x, 50.0) && approx(pts[pts.len() - 1].y, 0.0));
         // Clockwise: the top edge runs right (x grows, y stays 0)
         // and the right edge runs down (x stays 100, y grows).
-        let top: Vec<Point> = pts.iter().take_while(|p| approx(p.y, 0.0)).copied().collect();
-        assert!(top.len() >= 2);
-        assert!(top.windows(2).all(|w| w[1].x >= w[0].x));
-        let right: Vec<Point> = pts
+        let top: Vec<Point> = pts
             .iter()
-            .filter(|p| approx(p.x, 100.0))
+            .take_while(|p| approx(p.y, 0.0))
             .copied()
             .collect();
+        assert!(top.len() >= 2);
+        assert!(top.windows(2).all(|w| w[1].x >= w[0].x));
+        let right: Vec<Point> = pts.iter().filter(|p| approx(p.x, 100.0)).copied().collect();
         assert!(right.len() >= 2);
         assert!(right.windows(2).all(|w| w[1].y >= w[0].y));
         // All points stay inside the rect.
-        assert!(pts
-            .iter()
-            .all(|p| p.x >= -1e-4 && p.x <= 100.0 + 1e-4 && p.y >= -1e-4 && p.y <= 40.0 + 1e-4));
+        assert!(
+            pts.iter()
+                .all(|p| p.x >= -1e-4 && p.x <= 100.0 + 1e-4 && p.y >= -1e-4 && p.y <= 40.0 + 1e-4)
+        );
     }
 
     #[test]
@@ -626,7 +627,10 @@ mod tests {
         let expected = 2.0 * (w + h) - 8.0 * r + 2.0 * std::f32::consts::PI * r;
         let got = polyline_length(&pts);
         // Sampling error stays small (corners are 6-step arcs).
-        assert!((got - expected).abs() < 1.0, "got {got}, expected {expected}");
+        assert!(
+            (got - expected).abs() < 1.0,
+            "got {got}, expected {expected}"
+        );
     }
 
     #[test]
