@@ -2305,33 +2305,20 @@ pub fn run_renderer_child(
     scripting: bool,
     tok_worker_helper_fd: Option<RawFd>,
 ) -> i32 {
-    // tok-js worker realms: install the spawn seam before
-    // the sandbox. With a helper fd, worker/service-worker
-    // child processes spawn through the shell-side helper
-    // (this process cannot exec under seccomp). Without
-    // one, a tok-js tab gets the unavailable spawner so
-    // worker creation falls back logged instead of dying
-    // on execve. QuickJS tabs install nothing.
-    #[cfg(feature = "tok-js")]
-    {
-        match tok_worker_helper_fd {
-            Some(helper_fd) => {
-                if let Err(e) = pluto_js::tok_worker::install_helper_spawner(helper_fd) {
-                    eprintln!(
-                        "[pluto-renderer] tok-js worker helper install failed ({e}); workers will fall back"
-                    );
-                    pluto_js::tok_worker::install_unavailable_spawner(
-                        "tok-worker helper fd could not be installed",
-                    );
-                }
-            }
-            None => {
-                pluto_js::tok_worker::install_unavailable_spawner(
-                    "renderer has no spawn helper (sandboxed renderer cannot spawn workers/frames)",
-                );
-            }
-        }
-    }
+    // tok-js worker realms: the spawn seam is installed
+    // AFTER the sandbox hook below, never before it.
+    // `install_helper_spawner` spawns the
+    // `pluto-tok-helper-reader` thread, and the kernel
+    // refuses `unshare(CLONE_NEWUSER)` with EINVAL in a
+    // multithreaded process — installing the seam first
+    // silently cost the renderer its user namespace, and
+    // with it the mount/ipc/uts namespaces (EPERM without
+    // userns caps) and the chroot gated on mount
+    // privatisation (Joel's box, 2026-12-20: user-namespace
+    // EINVAL, mount/ipc/uts EPERM, continuing degraded).
+    // The helper socket fd survives the close-fds layer
+    // (sockets are kept), and dup/clone are in the seccomp
+    // allow-list, so the seam installs fine confined.
     #[cfg(not(feature = "tok-js"))]
     {
         if let Some(helper_fd) = tok_worker_helper_fd {
@@ -2398,6 +2385,37 @@ pub fn run_renderer_child(
         // means the browser is gone — the worker loop below will
         // exit on its own).
         let install = install_sandbox_hook(fd);
+        // tok-js worker spawn seam, now that the sandbox
+        // layers are in (see the ordering note at the top
+        // of this function: the helper reader thread must
+        // not exist before the user-namespace unshare).
+        // With a helper fd, worker/service-worker child
+        // processes spawn through the shell-side helper
+        // (this process cannot exec under seccomp).
+        // Without one, a tok-js tab gets the unavailable
+        // spawner so worker creation falls back logged
+        // instead of dying on execve. QuickJS tabs
+        // install nothing.
+        #[cfg(feature = "tok-js")]
+        {
+            match tok_worker_helper_fd {
+                Some(helper_fd) => {
+                    if let Err(e) = pluto_js::tok_worker::install_helper_spawner(helper_fd) {
+                        eprintln!(
+                            "[pluto-renderer] tok-js worker helper install failed ({e}); workers will fall back"
+                        );
+                        pluto_js::tok_worker::install_unavailable_spawner(
+                            "tok-worker helper fd could not be installed",
+                        );
+                    }
+                }
+                None => {
+                    pluto_js::tok_worker::install_unavailable_spawner(
+                        "renderer has no spawn helper (sandboxed renderer cannot spawn workers/frames)",
+                    );
+                }
+            }
+        }
         if transport
             .send_message(&pluto_ipc::RendererToBrowser::SandboxReport {
                 layers: install.layers,
@@ -2415,6 +2433,35 @@ pub fn run_renderer_child(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_spawner_installs_after_sandbox_hook() {
+        // Regression pin (Joel's box, 2026-12-20):
+        // `install_helper_spawner` spawns the helper
+        // reader thread, and `unshare(CLONE_NEWUSER)`
+        // fails EINVAL in a multithreaded process, so
+        // installing the seam before the sandbox hook
+        // degraded user/mount/ipc/uts namespaces and
+        // the chroot on every renderer. The live-child
+        // test only pins layer/probe consistency (a
+        // degraded environment passes it), so pin the
+        // call order in source here.
+        let src = include_str!("renderer_process.rs");
+        let child = src
+            .split("pub fn run_renderer_child(")
+            .nth(1)
+            .expect("run_renderer_child exists");
+        let sandbox = child
+            .find("install_sandbox_hook(fd)")
+            .expect("sandbox hook call exists");
+        let helper = child
+            .find("install_helper_spawner(helper_fd)")
+            .expect("helper spawner call exists");
+        assert!(
+            sandbox < helper,
+            "sandbox hook must install before the helper spawner thread exists"
+        );
+    }
 
     #[test]
     fn shutdown_grace_comfortably_exceeds_child_drain() {

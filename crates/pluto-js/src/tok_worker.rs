@@ -505,8 +505,13 @@ impl WorkerSpawner for HelperSpawner {
 }
 
 /// Install the helper spawner from an inherited fd
-/// (renderer child startup, before the sandbox; the
-/// socket fd survives close-fds).
+/// (renderer child startup, AFTER the sandbox hook:
+/// this spawns the reader thread, and a multithreaded
+/// process cannot `unshare(CLONE_NEWUSER)` — EINVAL —
+/// so installing before the sandbox cost the renderer
+/// its user/mount/ipc/uts namespaces and chroot. The
+/// socket fd survives close-fds; dup/clone are in the
+/// renderer's seccomp allow-list).
 pub fn install_helper_spawner(fd: std::os::unix::io::RawFd) -> Result<(), String> {
     let spawner = HelperSpawner::from_fd(fd).map_err(|e| e.to_string())?;
     set_worker_spawner(Some(spawner as Arc<dyn WorkerSpawner>));
