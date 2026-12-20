@@ -331,6 +331,42 @@ pub struct WindowOpenRequest {
     pub noreferrer: bool,
 }
 
+/// Live state of one nested browsing context, as the
+/// embedder's realm may observe it (Stage 4):
+/// `contentWindow` proxy identity/origin/location and
+/// the `contentDocument` same-origin decision. The
+/// renderer (which owns the frame child process)
+/// refreshes this on the host; the binding never
+/// invents it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameWindowInfo {
+    /// The frame document's serialized origin
+    /// (`"null"` when opaque / sandboxed).
+    pub origin: String,
+    /// The frame document's current URL.
+    pub url: String,
+    /// Whether the frame's current document finished
+    /// its load (the `load` event fired).
+    pub loaded: bool,
+    /// Whether the frame document is same-origin with
+    /// the embedder (decided renderer-side, where
+    /// opaque origins are minted — never by comparing
+    /// serialized strings in JS).
+    pub same_origin: bool,
+    /// The frame's `window.name`.
+    pub name: String,
+}
+
+/// This browsing context's place in a frame tree
+/// (Stage 4), when it is itself a frame: what
+/// `window.parent` / `window.top` proxies report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameTreeInfo {
+    pub parent_origin: String,
+    pub top_origin: String,
+    pub depth: u32,
+}
+
 /// What the JS engine needs from the host document. Implemented in wave
 /// 2 by the per-tab worker (which owns the `Dom` and talks to the
 /// layout actor). All methods are synchronous and run on the tab's
@@ -1214,6 +1250,14 @@ pub trait DomHost {
     /// records it; the shell learns the new URL from the
     /// `HistoryPush` / `HistoryReplace` message. Default: ignore.
     fn set_document_url(&mut self, _url: &str) {}
+    /// Explicit serialized document origin (Stage 4): opaque sandbox / creator-inherited srcdoc-blank / data. None = derive URL.
+    fn document_origin(&self) -> Option<String> { None }
+    fn set_document_origin(&mut self, _origin: Option<String>) {}
+    /// Resolution base distinct from document URL (srcdoc/blank embedder base).
+    fn set_resolution_base_url(&mut self, _url: Option<String>) {}
+    /// Iframe sandbox tokens for this document (empty vec + sandboxed flag distinguishes absent vs empty sandbox).
+    fn set_frame_sandbox(&mut self, _sandboxed: bool, _tokens: Vec<String>) {}
+    fn frame_sandbox_allows(&self, _token: &str) -> bool { true }
 
     /// Record a `history.pushState()` for the shell (Stage 16 Phase
     /// 3, Rec 8): the host forwards it as `HistoryPush` on the
@@ -1393,6 +1437,104 @@ pub trait DomHost {
         Vec::new()
     }
 
+    // --- Stage 4: nested browsing contexts (iframe) ---
+
+    /// Queue a `postMessage` to the frame behind iframe
+    /// element `key` (`contentWindow.postMessage`).
+    /// `data_json` is the structured-clone JSON wire
+    /// form, exactly like cross-tab messages; the frame
+    /// child enforces `target_origin`. Default: ignore
+    /// (a host with no frame processes).
+    fn request_frame_message(
+        &mut self,
+        _key: DomKey,
+        _data_json: String,
+        _target_origin: String,
+        _source_origin: String,
+    ) {
+    }
+
+    /// Drain queued frame messages:
+    /// `(iframe key, data_json, target_origin,
+    /// source_origin)`, in call order.
+    fn take_pending_frame_messages(
+        &mut self,
+    ) -> Vec<(DomKey, String, String, String)> {
+        Vec::new()
+    }
+
+    /// Queue a `postMessage` to this frame's parent
+    /// (`window.parent.postMessage`), or to the top
+    /// (`window.top.postMessage`, `to_top: true` —
+    /// relayed up the ancestor chain renderer-side).
+    /// Default: ignore (a top-level host has no parent).
+    fn request_parent_message(
+        &mut self,
+        _data_json: String,
+        _target_origin: String,
+        _source_origin: String,
+        _to_top: bool,
+    ) {
+    }
+
+    /// Drain queued parent messages:
+    /// `(data_json, target_origin, source_origin,
+    /// to_top)`, in call order.
+    fn take_pending_parent_messages(
+        &mut self,
+    ) -> Vec<(String, String, String, bool)> {
+        Vec::new()
+    }
+
+    /// Live state of the frame behind iframe `key`, or
+    /// `None` when the element has no browsing context
+    /// (not connected, depth-capped, spawn failed).
+    fn frame_window_info(&self, _key: DomKey) -> Option<FrameWindowInfo> {
+        None
+    }
+
+    /// Record live frame state (renderer-side refresh).
+    fn set_frame_window_info(
+        &mut self,
+        _key: DomKey,
+        _info: Option<FrameWindowInfo>,
+    ) {
+    }
+
+    /// Queue a navigation of the frame behind iframe
+    /// `key` (`contentWindow.location.href = ...`, a
+    /// cross-origin-allowed write). The URL is already
+    /// resolved against the embedder base.
+    fn request_frame_navigate(&mut self, _key: DomKey, _url: String) {}
+
+    /// Drain queued frame navigations, in call order.
+    fn take_pending_frame_navigations(&mut self) -> Vec<(DomKey, String)> {
+        Vec::new()
+    }
+
+    /// This context's place in a frame tree, when it is
+    /// itself a frame (`None` at top level, where
+    /// `window.parent === window.top === window`).
+    fn frame_tree_info(&self) -> Option<FrameTreeInfo> {
+        None
+    }
+
+    /// Record this context's frame-tree place
+    /// (renderer-side, from `SetFrameContext`).
+    fn set_frame_tree_info(&mut self, _info: Option<FrameTreeInfo>) {}
+
+    /// Queue a top-level navigation ask from inside a
+    /// frame (`window.top.location = ...`,
+    /// `window.open(url, "_top")`). The renderer gates
+    /// it on the sandbox flags and relays it to the
+    /// parent; a top-level context navigates itself.
+    fn request_top_navigation(&mut self, _url: String) {}
+
+    /// Drain queued top-navigation asks, in call order.
+    fn take_pending_top_navigations(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// This tab's shell-assigned id, when the host knows it
     /// (the production host does; the test host reports what
     /// the test set). Used for the `_self` / `_parent` /
@@ -1425,6 +1567,17 @@ pub trait DomHost {
     /// `notify_image_failed`, which fire `load` / `error` on the
     /// element. Default: ignore (the image never loads).
     fn request_image(&mut self, _url: &str, _base_url: &str) {}
+
+    /// Decode image bytes to RGBA8 `(width, height, rgba)`
+    /// synchronously (Stage 5b `createImageBitmap`): the
+    /// engine implements this over `pluto_paint::decode_image`
+    /// so JPEG/GIF/WebP/SVG match the `<img>` pipeline
+    /// (EXIF orientation, SVG rasterisation). Default:
+    /// `None` — the bindings fall back to the `image` crate
+    /// (no SVG) and reject honestly when that fails too.
+    fn decode_image_rgba(&mut self, _bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
 
     // --- Stage 16 (M8 Phase 2, Rec 4): media + track fetches ---
 
@@ -1660,21 +1813,25 @@ pub enum WebGlRet {
 }
 
 /// A canvas paint as plain data (Stage 15, M7 Phase 3, Rec 8):
-/// a solid colour (straight-alpha RGBA bytes) or a gradient id
-/// allocated by [`CanvasCall::CreateGradient`].
+/// a solid colour (straight-alpha RGBA bytes), a gradient id
+/// allocated by [`CanvasCall::CreateGradient`], or a pattern id
+/// allocated by [`CanvasCall::CreatePattern`] (Stage 5a2).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CanvasPaintSpec {
     Color([u8; 4]),
     Gradient(u64),
+    Pattern(u64),
 }
 
 /// A canvas gradient's geometry, as plain data: linear (two
-/// points) or radial (two circles). Stops ride the spec
-/// (added out of order, they sort at paint time).
+/// points), radial (two circles), or conic (`createConicGradient`:
+/// start angle in radians + centre, Stage 5a2). Stops ride the
+/// spec (added out of order, they sort at paint time).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CanvasGradientKindSpec {
     Linear(f64, f64, f64, f64),
     Radial(f64, f64, f64, f64, f64, f64),
+    Conic(f64, f64, f64),
 }
 
 /// One `createLinearGradient` / `createRadialGradient` value:
@@ -1745,6 +1902,50 @@ pub enum CanvasCall {
     /// `textBaseline`. → `None` / `Text`.
     SetTextBaseline(String),
     TextBaseline,
+    /// Stage 5a2 drawing state (the raster implements all of
+    /// it; these calls carry the JS state to it). Setters the
+    /// raster can reject answer `Bool` (accepted); the rest
+    /// answer `None`. Getters answer `Number` / `Text` /
+    /// `Bool` / `Numbers` as noted.
+    /// `globalAlpha` (outside 0..=1 / non-finite ignored).
+    SetGlobalAlpha(f64),
+    GlobalAlpha,
+    /// `globalCompositeOperation` (unknown values ignored).
+    /// → `Bool` / `Text`.
+    SetGlobalCompositeOperation(String),
+    GlobalCompositeOperation,
+    /// `shadowColor` as a CSS colour string (unparseable
+    /// ignored). → `Bool` / `Text` (serialised colour).
+    SetShadowColorText(String),
+    ShadowColor,
+    /// `shadowBlur` (negative / non-finite ignored).
+    SetShadowBlur(f64),
+    ShadowBlur,
+    SetShadowOffsetX(f64),
+    ShadowOffsetX,
+    SetShadowOffsetY(f64),
+    ShadowOffsetY,
+    /// `setLineDash(segments)` / `getLineDash()`. An odd-length
+    /// list is duplicated by the raster. → `Bool` / `Numbers`.
+    SetLineDash(Vec<f64>),
+    LineDash,
+    SetLineDashOffset(f64),
+    LineDashOffset,
+    /// `miterLimit` (≤ 0 / non-finite ignored).
+    SetMiterLimit(f64),
+    MiterLimit,
+    /// `filter` (invalid values, incl. `url(…)` /
+    /// `drop-shadow(…)`, ignored — previous filter stays).
+    /// → `Bool` / `Text`.
+    SetFilter(String),
+    Filter,
+    /// `imageSmoothingEnabled`. → `None` / `Bool`.
+    SetImageSmoothingEnabled(bool),
+    ImageSmoothingEnabled,
+    /// `imageSmoothingQuality` (`"low"` / `"medium"` /
+    /// `"high"`; anything else ignored). → `Bool` / `Text`.
+    SetImageSmoothingQuality(String),
+    ImageSmoothingQuality,
     FillRect(f64, f64, f64, f64),
     ClearRect(f64, f64, f64, f64),
     StrokeRect(f64, f64, f64, f64),
@@ -1779,6 +1980,20 @@ pub enum CanvasCall {
     /// parsed by the host). → `Bool` (parsed; an invalid colour
     /// throws `SyntaxError` in the binding, per spec).
     AddColorStop(u64, f32, String),
+    /// `createPattern(source, repetition)`: snapshot the source
+    /// element's pixels (a `<canvas>` bitmap or a decoded
+    /// `<img>`) into a host pattern. → `PatternId`, or
+    /// `Bool(false)` when the source has no pixels / a zero
+    /// size or the repetition is invalid (the binding then
+    /// returns `null` / throws, per spec). A non-origin-clean
+    /// source taints a canvas the pattern is set on.
+    CreatePattern {
+        src: DomKey,
+        repetition: String,
+    },
+    /// `CanvasPattern.setTransform(a, b, c, d, e, f)` on a
+    /// pattern id. → `None`.
+    SetPatternTransform(u64, [f64; 6]),
     FillText(String, f64, f64, Option<f64>),
     StrokeText(String, f64, f64, Option<f64>),
     /// The advance width of `text` at the current font.
@@ -1860,6 +2075,8 @@ pub enum CanvasOutcome {
     Text(String),
     Paint(CanvasPaintSpec),
     GradientId(u64),
+    PatternId(u64),
+    Numbers(Vec<f64>),
     ImageData(CanvasImageData),
     Bitmap(Option<(u32, u32, Vec<u8>)>),
     Transform([f64; 6]),

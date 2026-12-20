@@ -1975,7 +1975,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2224,7 +2224,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4027,7 +4027,7 @@ version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a1886916523694cd6ea3d175f03a1e5010699a2a4cc13696d83d7bea1d80638"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5323,7 +5323,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pluto-browser"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "base64 0.22.1",
  "futures-channel",
@@ -5348,7 +5348,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-cli"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "clap",
  "pluto-cli-core",
@@ -5357,7 +5357,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-cli-core"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "clap",
  "serde",
@@ -5366,7 +5366,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-css"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -5375,7 +5375,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-embed"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "pluto-css",
  "pluto-ipc",
@@ -5386,7 +5386,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-engine"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "base64 0.22.1",
  "futures-channel",
@@ -5418,7 +5418,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-ext"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -5436,11 +5436,11 @@ dependencies = [
 
 [[package]]
 name = "pluto-ext-sdk"
-version = "0.10.54"
+version = "0.10.56"
 
 [[package]]
 name = "pluto-html"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "serde_json",
  "slotmap",
@@ -5450,7 +5450,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-ipc"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "http",
  "pluto-css",
@@ -5466,7 +5466,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-js"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5478,6 +5478,7 @@ dependencies = [
  "ghash",
  "hkdf",
  "hmac",
+ "image",
  "libc",
  "p256",
  "p384",
@@ -5506,20 +5507,23 @@ dependencies = [
 
 [[package]]
 name = "pluto-layout"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "cosmic-text",
+ "flate2",
+ "fontdb",
  "pluto-css",
  "pluto-html",
  "rayon",
  "slotmap",
  "taffy",
  "thiserror 2.0.21",
+ "unicode-linebreak",
 ]
 
 [[package]]
 name = "pluto-media"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "cpal",
  "matroska-demuxer",
@@ -5532,7 +5536,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-net"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5564,7 +5568,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-paint"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -5586,7 +5590,7 @@ dependencies = [
 
 [[package]]
 name = "pluto-wpt"
-version = "0.10.54"
+version = "0.10.56"
 dependencies = [
  "clap",
  "pluto-embed",
@@ -6396,7 +6400,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7259,7 +7263,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8799,7 +8803,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

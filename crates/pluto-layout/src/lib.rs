@@ -104,14 +104,13 @@
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Weight};
 use pluto_css::{
-    mix_colors, normalize_mix_percentages, value_to_rgba, parse_backdrop_filter_list, Affine,
-    AnPlusB, Animation, AnimationDirection, AttrOp, Border, BorderRadius, BorderStyle,
-    BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, ClipPath, Combinator, CssLength,
-    Easing, FillMode, FilterFunction, Gradient, GradientStop, IterationCount, Keyframes, Origin, PlayState,
-    PseudoClass, PseudoElement, ResolvedClipShape, ResolvedCorners, Rule, Selector,
-    Mat4, ShapeRadius, SimpleSelector, Stylesheet, SupportsCondition, TransformList,
-    TransformListExt,
-    Transition, TransitionBehavior, Value, parse_value,
+    Affine, AnPlusB, Animation, AnimationDirection, AttrOp, Border, BorderRadius, BorderStyle,
+    BoxShadow, CalcCtx, CalcExpr, CalcNumber, CascadeKey, ClipPath, Combinator, CssLength, Easing,
+    FillMode, FilterFunction, Gradient, GradientStop, IterationCount, Keyframes, Mat4, Origin,
+    PlayState, PseudoClass, PseudoElement, ResolvedClipShape, ResolvedCorners, Rule, Selector,
+    ShapeRadius, SimpleSelector, Stylesheet, SupportsCondition, TransformList, TransformListExt,
+    Transition, TransitionBehavior, Value, mix_colors, normalize_mix_percentages,
+    parse_backdrop_filter_list, parse_value, value_to_rgba,
 };
 use pluto_html::{Dom, NodeId as DomId};
 use rayon::prelude::*;
@@ -122,30 +121,41 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use taffy::{
-    AlignContent, AlignItems, AvailableSpace, BoxSizing, Clear, Dimension, Display,
-    ExpandedDimension, FlexDirection, FlexWrap, Float, GridAutoFlow, GridTemplateArea, GridTemplateAreas, GridTemplateComponent,
-    GridTemplateRepetition, JustifyContent, LayoutInput, LayoutOutput, LengthPercentage,
-    LengthPercentageAuto, Line, MaxTrackSizingFunction, MinTrackSizingFunction, NodeId as TaffyId,
-    Overflow, Position, RepetitionCount, Size, Style, TaffyError, TaffyTree, TrackSizingFunction,
-};
-use taffy::prelude::{AlignContentKeyword, AlignItemsKeyword};
 use taffy::GridPlacement;
 use taffy::ResolveOrZero;
+use taffy::prelude::{AlignContentKeyword, AlignItemsKeyword};
 use taffy::prelude::{line as grid_line, span as grid_span};
+use taffy::{
+    AlignContent, AlignItems, AvailableSpace, BoxSizing, Clear, Dimension, Display,
+    ExpandedDimension, FlexDirection, FlexWrap, Float, GridAutoFlow, GridTemplateArea,
+    GridTemplateAreas, GridTemplateComponent, GridTemplateRepetition, JustifyContent, LayoutInput,
+    LayoutOutput, LengthPercentage, LengthPercentageAuto, Line, MaxTrackSizingFunction,
+    MinTrackSizingFunction, NodeId as TaffyId, Overflow, Position, RepetitionCount, Size, Style,
+    TaffyError, TaffyTree, TrackSizingFunction,
+};
 
 /// Stage 8 Recommendation 6 — dirty-subtree layout v1: damage
 /// classification, the safe-root predicate, the incremental relayout
 /// entry point, and the position-only fast path.
 mod incremental;
 
+/// Stage 3 text: font resolution (author family lists, generics,
+/// `system-ui`), real font metrics, and the shared `@font-face`
+/// registry every `FontSystem` syncs from.
+pub mod font;
+pub use font::{
+    FontDecodeError, FontFamilyChoice, FontMetricsPx, WebFontFaceInput, decode_font_bytes,
+    font_metrics, parse_family_list, register_web_font, resolve_family, sync_web_fonts,
+    web_font_generation,
+};
+
 /// M6 Rec 11 — the animation engine: CSS transitions, keyframe
 /// animations, and the `Element.animate` / `getAnimations` subset.
 pub mod animation;
 
 pub use incremental::{
-    classify_damage, classify_style_change, is_safe_layout_root, unsafe_layout_root_reason,
-    DamageKind, RelayoutKind, RelayoutOutcome,
+    DamageKind, RelayoutKind, RelayoutOutcome, classify_damage, classify_style_change,
+    is_safe_layout_root, unsafe_layout_root_reason,
 };
 
 /// Re-exported for callers that build trees: the theme a layout
@@ -168,6 +178,16 @@ pub struct TextSpan {
     pub text: String,
     pub color: [u8; 3],
     pub bold: bool,
+    /// Per-span font (Stage 3 text): the author `font-family` list
+    /// as computed (resolution to an installed/webfont face happens
+    /// in `font::resolve_family` at shaping time), style, numeric
+    /// weight, and size in px. A `<small>`/`<sup>`/serif/mono span
+    /// inside a paragraph shapes at its own size/face — the leaf's
+    /// `font_size` is only the block strut.
+    pub font_family: String,
+    pub font_style: FontStyle,
+    pub font_weight: u16,
+    pub font_size: f32,
     pub dom: Option<DomId>,
     pub text_node: Option<DomId>,
     /// The span's own `vertical-align` (Record 109 fix): copied
@@ -180,6 +200,29 @@ pub struct TextSpan {
     pub vertical_align: VerticalAlign,
 }
 
+impl TextSpan {
+    /// A span carrying `style`'s font/color/vertical-align.
+    pub fn from_style(
+        text: String,
+        style: &ComputedStyle,
+        dom: Option<DomId>,
+        text_node: Option<DomId>,
+    ) -> Self {
+        Self {
+            text,
+            color: style.color,
+            bold: style.bold,
+            font_family: style.font_family.clone(),
+            font_style: style.font_style,
+            font_weight: style.font_weight,
+            font_size: style.font_size,
+            dom,
+            text_node,
+            vertical_align: style.vertical_align,
+        }
+    }
+}
+
 /// One word's advance, from pre-shaping: the width of the word's
 /// glyphs, plus whether a space follows it (its width is
 /// `ShapedText::space_width`).
@@ -187,6 +230,11 @@ pub struct TextSpan {
 pub struct WordAdvance {
     pub advance: f32,
     pub trailing_space: bool,
+    /// Byte range in the leaf's concatenated text (Stage 3: the
+    /// line planner consumes the same UAX #14 fragments preshape
+    /// measured, so it needs to know which bytes each fragment is).
+    pub start: usize,
+    pub end: usize,
 }
 
 /// Plain `Send` data for one text run, produced by pre-shaping before
@@ -197,10 +245,25 @@ pub struct WordAdvance {
 pub struct ShapedText {
     /// Words per source line (`\n`-separated segment).
     pub segments: Vec<Vec<WordAdvance>>,
+    /// Soft-break fragments per segment (Stage 2): words split at
+    /// hyphen/slash/CJK opportunities, or per-glyph under
+    /// `word-break: break-all` / `overflow-wrap: anywhere|break-word`.
+    /// `wrap_height` packs these; `min_content` is the widest
+    /// fragment (except `overflow-wrap: break-word`, whose breaks
+    /// do not count toward min-content per spec).
+    pub fragments: Vec<Vec<WordAdvance>>,
     pub space_width: f32,
     pub min_content: f32,
     pub max_content: f32,
     pub line_height: f32,
+    /// Real metrics of the leaf's primary font (Stage 3), px:
+    /// ascent/descent for strut/baseline math, x-height for
+    /// `vertical-align: middle`, and the font's own
+    /// `line-height: normal` (ascent + descent + line gap).
+    pub ascent: f32,
+    pub descent: f32,
+    pub x_height: f32,
+    pub normal_line_height: f32,
 }
 
 /// The text of one taffy leaf: merged spans of a block's inline content.
@@ -254,6 +317,43 @@ pub struct LeafText {
     /// `word-spacing` in px at leaf-build time (record 97) —
     /// folded into the shaped `space_width`.
     pub word_spacing: f32,
+    /// `word-break` / `overflow-wrap` of the containing block at
+    /// leaf-build time (Stage 2): they decide the leaf's
+    /// min-content (soft-break opportunities) and whether an
+    /// overlong word may split when wrapping.
+    pub word_break: WordBreak,
+    pub overflow_wrap: OverflowWrap,
+    /// Inline base direction of the containing block (Stage 3):
+    /// handed to the shaper as the paragraph direction and used by
+    /// the planner for visual order / start-end alignment.
+    pub direction: Direction,
+    /// `line-height: normal` (Stage 3): `line_height` holds the
+    /// 1.2em placeholder until preshape replaces it with the
+    /// primary font's real normal line height.
+    pub line_height_normal: bool,
+}
+
+impl LeafText {
+    /// A leaf for `spans` under `style` (the block strut), with
+    /// defaults callers override (atomics, clamp, control width).
+    pub fn from_style(spans: Vec<TextSpan>, style: &ComputedStyle) -> Self {
+        Self {
+            spans,
+            font_size: style.font_size,
+            line_height: style.line_height,
+            shaped: None,
+            control_width: None,
+            atomics: Vec::new(),
+            single_line: false,
+            line_clamp: None,
+            letter_spacing: style.letter_spacing,
+            word_spacing: style.word_spacing,
+            word_break: style.word_break,
+            overflow_wrap: style.overflow_wrap,
+            direction: style.direction,
+            line_height_normal: style.line_height_normal,
+        }
+    }
 }
 
 /// One inline replaced element recorded as a token in a text
@@ -286,6 +386,7 @@ pub enum AtomicKind {
     Canvas,
     Video,
     Audio,
+    Iframe,
 }
 
 /// Taffy node context: `Some` for text leaves, `None` for elements.
@@ -423,6 +524,48 @@ pub enum OverflowWrap {
     BreakWord,
     Anywhere,
 }
+
+/// `word-break` (initial `normal`, INHERITED): soft-break
+/// opportunities inside words. `break-all` allows a break between
+/// any two characters (min-content shrinks to one glyph);
+/// `keep-all` forbids breaks inside CJK runs (and, in this
+/// engine, hyphen/slash breaks too); `break-word` is the legacy
+/// alias behaving like `overflow-wrap: anywhere` for min-content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordBreak {
+    Normal,
+    BreakAll,
+    KeepAll,
+    BreakWord,
+}
+
+/// The table-internal role from `display: table*` (Stage 2):
+/// `display` itself still maps to Block/Flex for the generic
+/// paths, but the builder needs the real role to run the table
+/// algorithm (shared column tracks via a grid pre-pass).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableRole {
+    None,
+    Table,
+    InlineTable,
+    Caption,
+    HeaderGroup,
+    RowGroup,
+    FooterGroup,
+    Row,
+    Cell,
+    Column,
+    ColumnGroup,
+}
+
+/// Slots in `ComputedStyle::calc_dims` / `fit_limits`.
+pub(crate) const DIM_WIDTH: usize = 0;
+pub(crate) const DIM_HEIGHT: usize = 1;
+pub(crate) const DIM_MIN_WIDTH: usize = 2;
+pub(crate) const DIM_MAX_WIDTH: usize = 3;
+pub(crate) const DIM_MIN_HEIGHT: usize = 4;
+pub(crate) const DIM_MAX_HEIGHT: usize = 5;
+pub(crate) const DIM_FLEX_BASIS: usize = 6;
 
 /// `visibility` (initial `visible`, INHERITED — deliberately NOT
 /// reset in `reset_non_inherited`): `hidden` paints nothing for
@@ -613,7 +756,10 @@ impl OverflowKind {
     /// `overflow` values that make the box a scroll container (and a
     /// BFC root). `clip` clips but creates neither.
     pub fn is_scroll_container(self) -> bool {
-        matches!(self, OverflowKind::Hidden | OverflowKind::Scroll | OverflowKind::Auto)
+        matches!(
+            self,
+            OverflowKind::Hidden | OverflowKind::Scroll | OverflowKind::Auto
+        )
     }
 }
 
@@ -659,8 +805,29 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
-    /// M2 renders `justify` as `left` (no justification engine yet).
+    /// `start` (the initial value): left in LTR, right in RTL.
+    Start,
+    /// `end`: right in LTR, left in RTL.
+    End,
+    /// `justify`: inter-word space expands on every line but the
+    /// paragraph's last (cosmic-text and the planner both do this).
     Justify,
+}
+
+impl TextAlign {
+    /// Resolve `start`/`end` against the inline base direction to a
+    /// physical alignment (`Left`/`Right`/`Center`/`Justify`).
+    pub fn physical(self, direction: Direction) -> TextAlign {
+        match (self, direction) {
+            (TextAlign::Start, Direction::Ltr) | (TextAlign::End, Direction::Rtl) => {
+                TextAlign::Left
+            }
+            (TextAlign::Start, Direction::Rtl) | (TextAlign::End, Direction::Ltr) => {
+                TextAlign::Right
+            }
+            (other, _) => other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,6 +1003,13 @@ pub struct ComputedStyle {
     /// `factor * font_size`, recomputed after the cascade);
     /// `None` = a length/percentage, which inherits as px.
     pub line_height_factor: Option<f32>,
+    /// `line-height: normal` (initial, inherited as the keyword):
+    /// the used value is the font's own normal line height, which
+    /// only shaping knows — `line_height` carries a 1.2em
+    /// placeholder until preshape resolves it (Stage 3).
+    pub line_height_normal: bool,
+    /// Author `font-family` list as computed (Stage 3: the whole
+    /// list, not just the first name — resolution walks it).
     pub font_family: String,
     pub font_style: FontStyle,
     pub color: [u8; 3],
@@ -870,6 +1044,9 @@ pub struct ComputedStyle {
     /// SVG `dominant-baseline` (record 182): not inherited.
     pub dominant_baseline: DominantBaseline,
     pub bold: bool,
+    /// Numeric `font-weight` (100..=900; `bold` above is the
+    /// >= 600 shorthand older consumers read).
+    pub font_weight: u16,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
     /// `direction` (initial `ltr`, INHERITED — deliberately NOT
@@ -935,6 +1112,35 @@ pub struct ComputedStyle {
     /// `overflow-wrap` (initial `normal`, not inherited): whether
     /// a single overlong word may break across lines.
     pub overflow_wrap: OverflowWrap,
+    /// `word-break` (initial `normal`, INHERITED).
+    pub word_break: WordBreak,
+    /// Table-internal role from `display: table*` (Stage 2).
+    pub table_role: TableRole,
+    /// `table-layout: fixed` (initial `auto`, not inherited).
+    pub table_layout_fixed: bool,
+    /// `border-spacing` in px, (horizontal, vertical); initial
+    /// 0, INHERITED. Only consumed in the separate-borders model.
+    pub border_spacing: (f32, f32),
+    /// `caption-side: bottom` (initial top, INHERITED).
+    pub caption_side_bottom: bool,
+    /// `cellpadding` presentational attribute on a table (px),
+    /// applied by the table builder to cells without author
+    /// padding. `None` when absent.
+    pub table_cellpadding: Option<f32>,
+    /// `flex-basis: content` (Stage 2): the basis is the item's
+    /// max-content, IGNORING `width`/`height` (unlike `auto`).
+    pub flex_basis_content: bool,
+    /// Mixed `calc()`/`clamp()`/`min()`/`max()` sizing expressions
+    /// that could not resolve at style time because they mix px
+    /// and % (Stage 2): the matching `Dim` field carries an
+    /// approximation for the first layout, and the feedback pass
+    /// (`apply_calc_and_intrinsic`) re-evaluates the expression
+    /// against the real containing block and pins px. Indexed by
+    /// the `DIM_*` constants.
+    pub calc_dims: [Option<CalcExpr>; 7],
+    /// The `<length-percentage>` argument of `fit-content(<lp>)`
+    /// per sizing slot (Stage 2); the `Dim` field is `FitContent`.
+    pub fit_limits: [Option<Dim>; 7],
     /// `column-count` (initial `auto` = `None`, not inherited):
     /// the number of columns; `None` means no count constraint.
     pub column_count: Option<u16>,
@@ -1012,7 +1218,7 @@ pub struct ComputedStyle {
     /// fill it — same axes as `background-position`, but centred
     /// by default. Record 99.
     pub object_position: (BackgroundPosition, BackgroundPosition),
-    /// `border` (per-side widths, one style, one color — see
+    /// `border` (per-side widths/styles/colors — see
     /// `pluto_css::Border`): paints the ring, and taffy counts
     /// the widths in the box (see `to_taffy_style`).
     pub border: Border,
@@ -1161,6 +1367,7 @@ impl ComputedStyle {
             font_size: 16.0,
             line_height: 16.0 * 1.2,
             line_height_factor: Some(1.2),
+            line_height_normal: true,
             font_family: "sans-serif".to_string(),
             font_style: FontStyle::Normal,
             color: [0, 0, 0],
@@ -1174,7 +1381,8 @@ impl ComputedStyle {
             clip_rule_evenodd: false,
             dominant_baseline: DominantBaseline::Auto,
             bold: false,
-            text_align: TextAlign::Left,
+            font_weight: 400,
+            text_align: TextAlign::Start,
             white_space: WhiteSpace::Normal,
             direction: Direction::Ltr,
             text_indent: None,
@@ -1190,6 +1398,15 @@ impl ComputedStyle {
             text_overflow: TextOverflow::Clip,
             vertical_align: VerticalAlign::Baseline,
             overflow_wrap: OverflowWrap::Normal,
+            word_break: WordBreak::Normal,
+            table_role: TableRole::None,
+            table_layout_fixed: false,
+            border_spacing: (0.0, 0.0),
+            caption_side_bottom: false,
+            table_cellpadding: None,
+            flex_basis_content: false,
+            calc_dims: [None, None, None, None, None, None, None],
+            fit_limits: [None; 7],
             column_count: None,
             line_clamp: None,
             column_width: None,
@@ -1339,18 +1556,30 @@ impl ComputedStyle {
         };
         add(
             "display",
-            match self.display {
-                DisplayKind::Block => "block",
-                DisplayKind::Flex => "flex",
-                DisplayKind::Grid => "grid",
-                DisplayKind::Inline => "inline",
-                DisplayKind::InlineBlock => "inline-block",
-                DisplayKind::InlineFlex => "inline-flex",
-                DisplayKind::InlineGrid => "inline-grid",
-                DisplayKind::FlowRoot => "flow-root",
-                DisplayKind::Contents => "contents",
-                DisplayKind::ListItem => "list-item",
-                DisplayKind::None => "none",
+            match self.table_role {
+                TableRole::Table => "table",
+                TableRole::InlineTable => "inline-table",
+                TableRole::Caption => "table-caption",
+                TableRole::HeaderGroup => "table-header-group",
+                TableRole::RowGroup => "table-row-group",
+                TableRole::FooterGroup => "table-footer-group",
+                TableRole::Row => "table-row",
+                TableRole::Cell => "table-cell",
+                TableRole::Column => "table-column",
+                TableRole::ColumnGroup => "table-column-group",
+                TableRole::None => match self.display {
+                    DisplayKind::Block => "block",
+                    DisplayKind::Flex => "flex",
+                    DisplayKind::Grid => "grid",
+                    DisplayKind::Inline => "inline",
+                    DisplayKind::InlineBlock => "inline-block",
+                    DisplayKind::InlineFlex => "inline-flex",
+                    DisplayKind::InlineGrid => "inline-grid",
+                    DisplayKind::FlowRoot => "flow-root",
+                    DisplayKind::Contents => "contents",
+                    DisplayKind::ListItem => "list-item",
+                    DisplayKind::None => "none",
+                },
             }
             .to_string(),
         );
@@ -1369,25 +1598,34 @@ impl ComputedStyle {
         // pushing: the `add` closure below holds `pairs`
         // mutably, so nothing else in this body may touch it
         // directly.
-        let opt_dim = |name: &str, v: Option<Dim>| {
-            v.map(|d| (name.to_string(), d.to_css()))
+        let opt_dim = |name: &str, v: Option<Dim>| v.map(|d| (name.to_string(), d.to_css()));
+        // Stage 2: calc/fit-content slots report the authored
+        // expression, not the first-layout approximation.
+        let slot_dim = |name: &str, v: Option<Dim>, slot: usize| {
+            if let Some(expr) = &self.calc_dims[slot] {
+                return Some((name.to_string(), format!("calc({expr})")));
+            }
+            if let (Some(Dim::FitContent), Some(limit)) = (v, self.fit_limits[slot]) {
+                return Some((name.to_string(), format!("fit-content({})", limit.to_css())));
+            }
+            opt_dim(name, v)
         };
-        if let Some((n, v)) = opt_dim("width", self.width) {
+        if let Some((n, v)) = slot_dim("width", self.width, DIM_WIDTH) {
             add(&n, v);
         }
-        if let Some((n, v)) = opt_dim("height", self.height) {
+        if let Some((n, v)) = slot_dim("height", self.height, DIM_HEIGHT) {
             add(&n, v);
         }
-        if let Some((n, v)) = opt_dim("min-width", self.min_width) {
+        if let Some((n, v)) = slot_dim("min-width", self.min_width, DIM_MIN_WIDTH) {
             add(&n, v);
         }
-        if let Some((n, v)) = opt_dim("max-width", self.max_width) {
+        if let Some((n, v)) = slot_dim("max-width", self.max_width, DIM_MAX_WIDTH) {
             add(&n, v);
         }
-        if let Some((n, v)) = opt_dim("min-height", self.min_height) {
+        if let Some((n, v)) = slot_dim("min-height", self.min_height, DIM_MIN_HEIGHT) {
             add(&n, v);
         }
-        if let Some((n, v)) = opt_dim("max-height", self.max_height) {
+        if let Some((n, v)) = slot_dim("max-height", self.max_height, DIM_MAX_HEIGHT) {
             add(&n, v);
         }
         let sides = |name: &str, v: [Spacing; 4]| {
@@ -1424,10 +1662,7 @@ impl ComputedStyle {
             }
             .to_string(),
         );
-        add(
-            "font-weight",
-            if self.bold { "700".to_string() } else { "400".to_string() },
-        );
+        add("font-weight", self.font_weight.to_string());
         add("color", fmt_rgb(self.color));
         if let Some(bg) = self.background {
             if self.background_alpha < 1.0 {
@@ -1451,6 +1686,8 @@ impl ComputedStyle {
                 TextAlign::Left => "left",
                 TextAlign::Center => "center",
                 TextAlign::Right => "right",
+                TextAlign::Start => "start",
+                TextAlign::End => "end",
                 TextAlign::Justify => "justify",
             }
             .to_string(),
@@ -1508,9 +1745,9 @@ impl ComputedStyle {
             .to_string(),
         );
         // Record 130: `border-collapse` in the computed-style
-        // readout, and the four border longhands. The border
-        // style is uniform across sides (record 92's `Border`
-        // design), so every side reads the shared style.
+        // readout, and the border longhands per side (style,
+        // used width — 0 when the style is none/hidden — and
+        // color, currentColor resolved to the element color).
         add(
             "border-collapse",
             match self.border_collapse {
@@ -1519,10 +1756,70 @@ impl ComputedStyle {
             }
             .to_string(),
         );
-        add("border-top-style", self.border.style.to_string());
-        add("border-right-style", self.border.style.to_string());
-        add("border-bottom-style", self.border.style.to_string());
-        add("border-left-style", self.border.style.to_string());
+        add(
+            "word-break",
+            match self.word_break {
+                WordBreak::Normal => "normal",
+                WordBreak::BreakAll => "break-all",
+                WordBreak::KeepAll => "keep-all",
+                WordBreak::BreakWord => "break-word",
+            }
+            .to_string(),
+        );
+        add(
+            "table-layout",
+            if self.table_layout_fixed {
+                "fixed"
+            } else {
+                "auto"
+            }
+            .to_string(),
+        );
+        add(
+            "border-spacing",
+            format!(
+                "{}px {}px",
+                fmt_num(self.border_spacing.0),
+                fmt_num(self.border_spacing.1)
+            ),
+        );
+        add(
+            "caption-side",
+            if self.caption_side_bottom {
+                "bottom"
+            } else {
+                "top"
+            }
+            .to_string(),
+        );
+        for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+            add(
+                &format!("border-{side}-style"),
+                self.border.styles[i].to_string(),
+            );
+            let used = if self.border.side_visible(i) {
+                match self.border.widths[i] {
+                    pluto_css::CssLength::Px(v) => v.max(0.0),
+                    // Non-px widths need font/viewport context
+                    // the readout does not carry; report the
+                    // specified length's px at 16px root.
+                    other => other
+                        .resolve_px(self.font_size, 16.0, (0.0, 0.0), 0.0)
+                        .max(0.0),
+                }
+            } else {
+                0.0
+            };
+            add(&format!("border-{side}-width"), format!("{}px", fmt_num(used)));
+            let (r, g, b) = match self.border.colors[i] {
+                Some((r, g, b, _)) => (r, g, b),
+                None => (self.color[0], self.color[1], self.color[2]),
+            };
+            add(
+                &format!("border-{side}-color"),
+                format!("rgb({r}, {g}, {b})"),
+            );
+        }
         // Record 129: both blend modes, always emitted (like
         // `isolation` above) so `"background-blend-mode" in
         // getComputedStyle(el)` holds and the initial value reads
@@ -1656,10 +1953,7 @@ impl ComputedStyle {
             "letter-spacing",
             format!("{}px", fmt_num(self.letter_spacing)),
         );
-        add(
-            "word-spacing",
-            format!("{}px", fmt_num(self.word_spacing)),
-        );
+        add("word-spacing", format!("{}px", fmt_num(self.word_spacing)));
         add(
             "text-transform",
             match self.text_transform {
@@ -1700,8 +1994,8 @@ impl ComputedStyle {
             } else {
                 parts.push(format!("{} {} {} {}", w[0], w[1], w[2], w[3]));
             }
-            parts.push(format!("{}", b.style));
-            if let Some((r, g, bl, _)) = b.color {
+            parts.push(format!("{}", b.styles[0]));
+            if let Some((r, g, bl, _)) = b.colors[0] {
                 parts.push(fmt_rgb([r, g, bl]));
             }
             add("border", parts.join(" "));
@@ -1749,7 +2043,9 @@ impl ComputedStyle {
             );
             add("flex-grow", fmt_num(self.flex_grow));
             add("flex-shrink", fmt_num(self.flex_shrink));
-            if let Some((n, v)) = opt_dim("flex-basis", self.flex_basis) {
+            if self.flex_basis_content {
+                add("flex-basis", "content".to_string());
+            } else if let Some((n, v)) = slot_dim("flex-basis", self.flex_basis, DIM_FLEX_BASIS) {
                 add(&n, v);
             }
         }
@@ -1815,10 +2111,7 @@ impl ComputedStyle {
                     .join(" ")
             };
             if !self.grid_template_columns.is_empty() {
-                add(
-                    "grid-template-columns",
-                    tracks(&self.grid_template_columns),
-                );
+                add("grid-template-columns", tracks(&self.grid_template_columns));
             }
             if !self.grid_template_rows.is_empty() {
                 add("grid-template-rows", tracks(&self.grid_template_rows));
@@ -1826,11 +2119,7 @@ impl ComputedStyle {
             if self.grid_gap != (Dim::Px(0.0), Dim::Px(0.0)) {
                 add(
                     "grid-gap",
-                    format!(
-                        "{} {}",
-                        self.grid_gap.0.to_css(),
-                        self.grid_gap.1.to_css()
-                    ),
+                    format!("{} {}", self.grid_gap.0.to_css(), self.grid_gap.1.to_css()),
                 );
             }
             let place = |p: (GridPlace, GridPlace)| {
@@ -1976,10 +2265,7 @@ impl ComputedStyle {
                     format!("{} {} {}px", comp(o.x), comp(o.y), fmt_num(z)),
                 );
             } else {
-                add(
-                    "transform-origin",
-                    format!("{} {}", comp(o.x), comp(o.y)),
-                );
+                add("transform-origin", format!("{} {}", comp(o.x), comp(o.y)));
             }
             let po = self.perspective_origin;
             add(
@@ -2172,9 +2458,7 @@ impl TransformOrigin {
 /// `filter` / `mix-blend-mode`, which are unmodelled in this
 /// phase, so they cannot create one either.
 pub fn is_stacking_context(style: &ComputedStyle, is_flex_or_grid_item: bool) -> bool {
-    if style.z_index.is_some()
-        && (style.position != PositionKind::Static || is_flex_or_grid_item)
-    {
+    if style.z_index.is_some() && (style.position != PositionKind::Static || is_flex_or_grid_item) {
         return true;
     }
     if style.opacity < 1.0 {
@@ -2186,9 +2470,7 @@ pub fn is_stacking_context(style: &ComputedStyle, is_flex_or_grid_item: bool) ->
     // Record 181: `perspective` != none and
     // `transform-style: preserve-3d` are grouping properties —
     // stacking contexts even with no transform of their own.
-    if style.perspective.is_some()
-        || style.transform_style == TransformStyle::Preserve3d
-    {
+    if style.perspective.is_some() || style.transform_style == TransformStyle::Preserve3d {
         return true;
     }
     if !style.backdrop_filter.is_empty() {
@@ -2508,6 +2790,8 @@ impl MatchedCache {
                 id.hash(&mut hasher);
             }
         }
+        state.device_pixel_ratio.to_bits().hash(&mut hasher);
+        state.scripting_enabled.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -2649,6 +2933,10 @@ pub struct ElementState {
     /// `Stylesheet::ua_with_scripting`). Defaults to `true`:
     /// every existing caller keeps today's behaviour.
     pub scripting_enabled: bool,
+    /// Device pixel ratio for this pass (page zoom x display
+    /// scale): `resolution` media queries evaluate against it.
+    /// Defaults to 1.0; the worker overlays the tab's DPR.
+    pub device_pixel_ratio: f32,
 }
 
 impl Default for ElementState {
@@ -2667,6 +2955,7 @@ impl Default for ElementState {
             checked: HashSet::new(),
             read_only: HashSet::new(),
             scripting_enabled: true,
+            device_pixel_ratio: 1.0,
         }
     }
 }
@@ -2776,6 +3065,14 @@ pub enum SvgCanvasKind {
     /// the decoded intrinsic size (300×150 default) — paint
     /// draws the current frame Blob, the poster, or black.
     Video,
+    /// `<iframe>` (HTML namespace): an atomic replaced leaf
+    /// (300x150 default, width/height attributes as
+    /// presentational hints, author CSS wins per axis, no
+    /// aspect-ratio scaling between axes). Fallback children
+    /// never lay out or paint. Paint emits a `FrameMarker`
+    /// at this box's paint-order position; the engine
+    /// splices the child frame's display list there.
+    Iframe,
 }
 
 /// One laid-out box: an element or a text leaf, in page coordinates.
@@ -2890,6 +3187,96 @@ pub struct LayoutBox {
     pub backface_hidden: bool,
 }
 
+/// One table column's specified size (Stage 2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ColSpec {
+    Auto,
+    Px(f32),
+    Pct(f32),
+}
+
+#[derive(Debug, Clone)]
+struct TableCellInfo {
+    node: TaffyId,
+    col: usize,
+    span: usize,
+}
+
+/// A row/group box synthesised in `recollect` from its cells'
+/// union rect (rows/groups are not grid items).
+#[derive(Debug, Clone)]
+struct SyntheticTableBox {
+    dom: DomId,
+    style: ComputedStyle,
+    cells: Vec<TaffyId>,
+}
+
+/// What the feedback pass and `recollect` need to know about a
+/// built table (Stage 2).
+#[derive(Debug, Clone)]
+struct TableInfo {
+    cols: Vec<ColSpec>,
+    spacing: (f32, f32),
+    fixed: bool,
+    cells: Vec<TableCellInfo>,
+    synthetic: Vec<SyntheticTableBox>,
+}
+
+/// One cell to build: a real cell element, stray content to wrap
+/// in an anonymous cell, or stray text.
+#[derive(Debug, Clone)]
+struct TableCellSource {
+    dom: Option<DomId>,
+    parent_style: ComputedStyle,
+    stray: bool,
+    text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TableRowSpec {
+    row_dom: Option<DomId>,
+    row_style: ComputedStyle,
+    group: Option<(DomId, ComputedStyle)>,
+    cells: Vec<TableCellSource>,
+}
+
+/// The column spec a `<col>`/cell width declares, if any.
+fn col_spec_of(style: &ComputedStyle) -> Option<ColSpec> {
+    match style.width {
+        Some(Dim::Px(v)) => Some(ColSpec::Px(v.max(0.0))),
+        Some(Dim::Pct(f)) => Some(ColSpec::Pct(f.max(0.0))),
+        _ => None,
+    }
+}
+
+fn spacing_px_of(sp: Spacing) -> f32 {
+    match sp {
+        Spacing::Px(v) => v,
+        _ => 0.0,
+    }
+}
+
+/// Style for an anonymous table cell: inherits font/colour from
+/// the parent, no box extras of its own.
+fn anon_cell_style(parent: &ComputedStyle) -> ComputedStyle {
+    let mut style = parent.clone();
+    style.display = DisplayKind::Block;
+    style.table_role = TableRole::Cell;
+    style.width = None;
+    style.height = None;
+    style.min_width = None;
+    style.max_width = None;
+    style.min_height = None;
+    style.max_height = None;
+    style.margin = [Spacing::Px(0.0); 4];
+    style.padding = [Spacing::Px(0.0); 4];
+    style.background = None;
+    style.border = Border::none();
+    style.calc_dims = [None, None, None, None, None, None, None];
+    style.fit_limits = [None; 7];
+    style
+}
+
 #[derive(Debug, Clone)]
 struct BoxMeta {
     dom: Option<DomId>,
@@ -2904,6 +3291,9 @@ struct BoxMeta {
     /// [`LayoutBox`] by `recollect` (Stage 26, compat round 2).
     /// `None` for every other box.
     marker: Option<String>,
+    /// Table structure for the feedback pass + synthetic
+    /// row/group boxes (Stage 2); `None` for non-tables.
+    table_info: Option<TableInfo>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2943,8 +3333,7 @@ pub fn is_bfc_root(style: &ComputedStyle, is_root: bool) -> bool {
 /// (Stage 15, M7 Phase 1, Rec 2): tag spelling alone is not enough —
 /// an unknown HTML `<svg>` (no namespace) is not an SVG element.
 pub fn is_svg_element(dom: &Dom, id: DomId) -> bool {
-    dom.tag(id) == Some("svg")
-        && dom.namespace(id).is_some_and(|ns| ns == pluto_html::NS_SVG)
+    dom.tag(id) == Some("svg") && dom.namespace(id).is_some_and(|ns| ns == pluto_html::NS_SVG)
 }
 
 /// True when `id` is a `<canvas>` element in the HTML namespace
@@ -2969,6 +3358,14 @@ pub fn is_video_element(dom: &Dom, id: DomId) -> bool {
 /// (Stage 16 Phase 2, Rec 5).
 pub fn is_audio_element(dom: &Dom, id: DomId) -> bool {
     dom.tag(id) == Some("audio")
+        && dom
+            .namespace(id)
+            .is_some_and(|ns| ns.is_empty() || ns == pluto_html::NS_HTML)
+}
+
+/// True when `id` is an `<iframe>` element in the HTML namespace.
+pub fn is_iframe_element(dom: &Dom, id: DomId) -> bool {
+    dom.tag(id) == Some("iframe")
         && dom
             .namespace(id)
             .is_some_and(|ns| ns.is_empty() || ns == pluto_html::NS_HTML)
@@ -3003,7 +3400,11 @@ fn parse_view_box(value: Option<&str>) -> Option<(f32, f32)> {
     let _min_y = nums.next()?.ok()?;
     let w = nums.next()?.ok()?;
     let h = nums.next()?.ok()?;
-    if w > 0.0 && h > 0.0 { Some((w, h)) } else { None }
+    if w > 0.0 && h > 0.0 {
+        Some((w, h))
+    } else {
+        None
+    }
 }
 
 /// Intrinsic size for an `<svg>` element (Stage 15, M7 Phase 1,
@@ -3537,11 +3938,11 @@ impl LayoutTree {
                 // Fragment without <html>: lay out the document's children
                 // directly under a synthetic block root.
                 let default_style = ComputedStyle::initial();
-                let children =
-                    builder.build_children(dom.root().unwrap(), &default_style);
-                let node = builder
-                    .taffy
-                    .new_with_children(to_taffy_style(&default_style, builder.viewport), &children)?;
+                let children = builder.build_children(dom.root().unwrap(), &default_style);
+                let node = builder.taffy.new_with_children(
+                    to_taffy_style(&default_style, builder.viewport),
+                    &children,
+                )?;
                 builder.meta.insert(
                     node,
                     BoxMeta {
@@ -3551,6 +3952,7 @@ impl LayoutTree {
                         text: None,
                         svg_canvas: None,
                         marker: None,
+                        table_info: None,
                     },
                 );
                 node
@@ -3618,6 +4020,7 @@ impl LayoutTree {
         // to column width BEFORE the line-box pass plans leaves at
         // that width; balance + pin heights after, so ancestors
         // shrink to fit; `recollect` slices the flow into columns.
+        tree.apply_calc_and_intrinsic((viewport_width, viewport_height));
         tree.apply_multicol_widths((viewport_width, viewport_height));
         // Line-box height feedback (Stage 26, compat round 2):
         // leaves whose planned height differs from their natural
@@ -3694,12 +4097,347 @@ impl LayoutTree {
             let break_words = matches!(
                 bx.style.overflow_wrap,
                 OverflowWrap::BreakWord | OverflowWrap::Anywhere
+            ) || matches!(
+                bx.style.word_break,
+                WordBreak::BreakAll | WordBreak::BreakWord
             );
             if !wraps || !break_words || shaped.max_content <= cw + 0.5 {
                 return None;
             }
         }
         plan_leaf_lines(leaf, &bx.style, cx, cy, cw, &floats, self.viewport)
+    }
+
+    /// Stage 2 feedback pass: mixed `calc()` sizing, intrinsic
+    /// min/max keywords, `fit-content(<lp>)` limits, and table
+    /// column distribution. Taffy has no calc/intrinsic-minmax/
+    /// table algorithm, so the first layout runs with
+    /// approximations and this pass pins exact px values against
+    /// the real containing blocks, re-laying out until stable
+    /// (max 3 rounds; nested calc chains converge inside that).
+    /// Call after the first compute, before multicol/line-box.
+    fn apply_calc_and_intrinsic(&mut self, viewport: (f32, f32)) {
+        let Some(root) = self.root else {
+            return;
+        };
+        // Fast path: nothing to resolve anywhere.
+        let any = self.meta.values().any(|m| {
+            m.table_info.is_some()
+                || m.style.calc_dims.iter().any(|c| c.is_some())
+                || m.style.fit_limits.iter().any(|f| f.is_some())
+                || matches!(
+                    m.style.min_width,
+                    Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent)
+                )
+                || matches!(
+                    m.style.max_width,
+                    Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent)
+                )
+                || matches!(
+                    m.style.min_height,
+                    Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent)
+                )
+                || matches!(
+                    m.style.max_height,
+                    Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent)
+                )
+        });
+        if !any {
+            return;
+        }
+        for _round in 0..3 {
+            let boxes = self.collect_all();
+            let by_taffy: HashMap<TaffyId, &LayoutBox> =
+                boxes.iter().map(|b| (b.taffy, b)).collect();
+            let mut parent_of: HashMap<TaffyId, TaffyId> = HashMap::new();
+            for (node, m) in &self.meta {
+                for child in &m.children {
+                    parent_of.insert(*child, *node);
+                }
+            }
+            let content_size = |bx: &LayoutBox| -> (f32, f32) {
+                let pad = |sp: Spacing| match sp {
+                    Spacing::Px(v) => v,
+                    Spacing::Pct(f) => f * bx.width,
+                    Spacing::Vh(v) => v / 100.0 * viewport.1,
+                    Spacing::Vw(v) => v / 100.0 * viewport.0,
+                    Spacing::Auto => 0.0,
+                };
+                let bw = |i: usize| {
+                    bx.style.border.widths[i].resolve_px(bx.style.font_size, 16.0, viewport, 0.0)
+                };
+                (
+                    (bx.width
+                        - pad(bx.style.padding[1])
+                        - pad(bx.style.padding[3])
+                        - bw(1)
+                        - bw(3))
+                    .max(0.0),
+                    (bx.height
+                        - pad(bx.style.padding[0])
+                        - pad(bx.style.padding[2])
+                        - bw(0)
+                        - bw(2))
+                    .max(0.0),
+                )
+            };
+            let mut changed = false;
+            let nodes: Vec<TaffyId> = self.meta.keys().copied().collect();
+            for node in nodes {
+                let Some(m) = self.meta.get(&node) else {
+                    continue;
+                };
+                let style = m.style.clone();
+                let table_info = m.table_info.clone();
+                let Some(bx) = by_taffy.get(&node) else {
+                    continue;
+                };
+                let parent_box = parent_of.get(&node).and_then(|p| by_taffy.get(p));
+                let (parent_w, parent_h) = match parent_box {
+                    Some(pb) => content_size(pb),
+                    None => viewport,
+                };
+                let parent_is_column_flex = parent_box.is_some_and(|pb| {
+                    pb.style.display == DisplayKind::Flex
+                        && matches!(
+                            pb.style.flex_direction,
+                            FlexDirection::Column | FlexDirection::ColumnReverse
+                        )
+                });
+                let Ok(mut ts) = self.taffy.style(node).cloned() else {
+                    continue;
+                };
+                let orig = ts.clone();
+                let is_cell = style.table_role == TableRole::Cell;
+                // --- mixed calc slots ---
+                for slot in 0..7 {
+                    let Some(expr) = &style.calc_dims[slot] else {
+                        continue;
+                    };
+                    if is_cell && matches!(slot, DIM_WIDTH | DIM_HEIGHT | DIM_FLEX_BASIS) {
+                        continue; // the track sizes the cell
+                    }
+                    let basis = match slot {
+                        DIM_HEIGHT | DIM_MIN_HEIGHT | DIM_MAX_HEIGHT => parent_h,
+                        DIM_FLEX_BASIS if parent_is_column_flex => parent_h,
+                        _ => parent_w,
+                    };
+                    let ctx = CalcCtx {
+                        font_size: style.font_size,
+                        root_font_size: self.root_font_size,
+                        viewport,
+                        pct_basis: Some(basis),
+                    };
+                    let Some(CalcNumber::Px(v)) = expr.eval(&ctx) else {
+                        continue;
+                    };
+                    let v = v.max(0.0);
+                    match slot {
+                        DIM_WIDTH => ts.size.width = Dimension::length(v),
+                        DIM_HEIGHT => ts.size.height = Dimension::length(v),
+                        DIM_MIN_WIDTH => ts.min_size.width = LengthPercentageAuto::length(v),
+                        DIM_MAX_WIDTH => ts.max_size.width = LengthPercentageAuto::length(v),
+                        DIM_MIN_HEIGHT => ts.min_size.height = LengthPercentageAuto::length(v),
+                        DIM_MAX_HEIGHT => ts.max_size.height = LengthPercentageAuto::length(v),
+                        _ => ts.flex_basis = Dimension::length(v),
+                    }
+                }
+                // --- intrinsic min/max + fit-content limits ---
+                let intr_min = intrinsic_width(&self.meta, node, false, 0);
+                let intr_max = intrinsic_width(&self.meta, node, true, 0).max(intr_min);
+                let fit_value = |limit: Dim, basis: f32| -> f32 {
+                    let l = resolve_dim(limit, basis, viewport);
+                    l.clamp(intr_min, intr_max.max(intr_min))
+                };
+                let slot_value = |dim: Option<Dim>, slot: usize, basis: f32| -> Option<f32> {
+                    match dim {
+                        Some(Dim::MinContent) => Some(intr_min),
+                        Some(Dim::MaxContent) => Some(intr_max),
+                        Some(Dim::FitContent) => style.fit_limits[slot]
+                            .map(|limit| fit_value(limit, basis))
+                            .or(Some(intr_max)),
+                        _ => None,
+                    }
+                };
+                if !is_cell {
+                    if let Some(v) = slot_value(style.min_width, DIM_MIN_WIDTH, parent_w) {
+                        ts.min_size.width = LengthPercentageAuto::length(v);
+                    }
+                    if let Some(v) = slot_value(style.max_width, DIM_MAX_WIDTH, parent_w) {
+                        ts.max_size.width = LengthPercentageAuto::length(v);
+                    }
+                    // width: fit-content(<lp>) = shrink-to-fit
+                    // with preferred width clamp(min-content,
+                    // limit, max-content). Pin the used px:
+                    // taffy's fit-content dimension alone fills
+                    // to the max-size cap for block boxes.
+                    if style.width == Some(Dim::FitContent)
+                        && let Some(limit) = style.fit_limits[DIM_WIDTH]
+                    {
+                        let preferred = fit_value(limit, parent_w);
+                        let used = preferred.min(parent_w.max(intr_min));
+                        ts.size.width = Dimension::length(used);
+                    }
+                    if style.flex_basis == Some(Dim::FitContent)
+                        && let Some(limit) = style.fit_limits[DIM_FLEX_BASIS]
+                    {
+                        let basis = if parent_is_column_flex {
+                            parent_h
+                        } else {
+                            parent_w
+                        };
+                        ts.flex_basis = Dimension::length(fit_value(limit, basis));
+                    }
+                }
+                // Height intrinsic keywords: the laid-out content
+                // height is the max-content estimate (min-content
+                // height is not separately modelled).
+                let content_h = content_size(bx).1;
+                let height_value = |dim: Option<Dim>, slot: usize| -> Option<f32> {
+                    match dim {
+                        Some(Dim::MinContent | Dim::MaxContent) => Some(content_h),
+                        Some(Dim::FitContent) => style.fit_limits[slot]
+                            .map(|limit| resolve_dim(limit, parent_h, viewport).min(content_h))
+                            .or(Some(content_h)),
+                        _ => None,
+                    }
+                };
+                if let Some(v) = height_value(style.min_height, DIM_MIN_HEIGHT) {
+                    ts.min_size.height = LengthPercentageAuto::length(v);
+                }
+                if let Some(v) = height_value(style.max_height, DIM_MAX_HEIGHT) {
+                    ts.max_size.height = LengthPercentageAuto::length(v);
+                }
+                if style.height == Some(Dim::FitContent)
+                    && let Some(limit) = style.fit_limits[DIM_HEIGHT]
+                {
+                    let used = resolve_dim(limit, parent_h, viewport).min(content_h);
+                    ts.size.height = Dimension::length(used);
+                }
+                // --- table column distribution ---
+                if let Some(info) = &table_info
+                    && !info.cols.is_empty()
+                {
+                    let (table_content_w, _) = content_size(bx);
+                    // Current track widths from cell geometry.
+                    let mut tracks = vec![0.0f32; info.cols.len()];
+                    for cell in &info.cells {
+                        if let Some(cb) = by_taffy.get(&cell.node) {
+                            let per = (cb.width
+                                + info.spacing.0 * (cell.span.saturating_sub(1)) as f32)
+                                / cell.span as f32;
+                            for c in cell.col..(cell.col + cell.span).min(tracks.len()) {
+                                tracks[c] = tracks[c].max(per);
+                            }
+                        }
+                    }
+                    let gaps = info.spacing.0 * (info.cols.len() + 1) as f32;
+                    // The spacing padding is inside content_size's
+                    // subtraction only via author padding; the
+                    // builder added spacing to taffy padding, not
+                    // the meta style, so content_w still includes
+                    // the outer spacing. Available for tracks:
+                    let available = (table_content_w - gaps).max(0.0);
+                    let sum: f32 = tracks.iter().sum();
+                    let definite = style.width.is_some()
+                        || style.min_width.is_some()
+                        || parent_box.is_some_and(|pb| {
+                            matches!(pb.style.display, DisplayKind::Flex | DisplayKind::Grid)
+                        });
+                    if definite && sum > 0.0 && (available - sum).abs() > 0.5 {
+                        let mut target = tracks.clone();
+                        // Percentage columns pin to their share.
+                        let mut fixed_sum = 0.0f32;
+                        let mut flex_cols: Vec<usize> = Vec::new();
+                        for (i, spec) in info.cols.iter().enumerate() {
+                            match spec {
+                                ColSpec::Pct(f) => {
+                                    target[i] = f * available;
+                                    fixed_sum += target[i];
+                                }
+                                ColSpec::Px(v) if info.fixed => {
+                                    target[i] = *v;
+                                    fixed_sum += *v;
+                                }
+                                _ => flex_cols.push(i),
+                            }
+                        }
+                        let remaining = available - fixed_sum;
+                        if flex_cols.is_empty() {
+                            // All specified: spread the difference
+                            // proportionally (fixed) / equally is
+                            // close enough at this fidelity.
+                            let scale = if sum > 0.0 { available / sum } else { 1.0 };
+                            for t in target.iter_mut() {
+                                *t *= scale;
+                            }
+                        } else if info.fixed {
+                            // Fixed: auto columns share equally.
+                            let each = (remaining / flex_cols.len() as f32).max(0.0);
+                            for &i in &flex_cols {
+                                target[i] = each;
+                            }
+                        } else {
+                            // Auto: extra/shortfall proportional to
+                            // current (content-driven) widths,
+                            // floored at each column's min-content.
+                            let floors: Vec<f32> = (0..info.cols.len())
+                                .map(|c| {
+                                    info.cells
+                                        .iter()
+                                        .filter(|cell| cell.span == 1 && cell.col == c)
+                                        .map(|cell| {
+                                            intrinsic_width(&self.meta, cell.node, false, 0)
+                                        })
+                                        .fold(0.0f32, f32::max)
+                                })
+                                .collect();
+                            let flex_sum: f32 = flex_cols.iter().map(|&i| tracks[i]).sum();
+                            for &i in &flex_cols {
+                                let share = if flex_sum > 0.0 {
+                                    remaining * tracks[i] / flex_sum
+                                } else {
+                                    remaining / flex_cols.len() as f32
+                                };
+                                target[i] = share.max(floors[i].min(tracks[i].max(share)));
+                                if remaining >= flex_sum {
+                                    target[i] = share.max(tracks[i].min(share));
+                                }
+                            }
+                        }
+                        ts.grid_template_columns = target
+                            .iter()
+                            .map(|w| {
+                                GridTemplateComponent::Single(TrackSizingFunction {
+                                    min: MinTrackSizingFunction::length(w.max(0.0)),
+                                    max: MaxTrackSizingFunction::length(w.max(0.0)),
+                                })
+                            })
+                            .collect();
+                    }
+                }
+                if ts != orig && self.taffy.set_style(node, ts).is_ok() {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            if self
+                .taffy
+                .compute_layout_with_measure(
+                    root,
+                    Size {
+                        width: AvailableSpace::Definite(viewport.0),
+                        height: AvailableSpace::MaxContent,
+                    },
+                    measure_node,
+                )
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 
     /// Apply line-box plans as leaf height overrides (Stage 26,
@@ -3972,8 +4710,7 @@ impl LayoutTree {
                 continue;
             };
             let (_, _, cw, _) = leaf_content_rect(bx, viewport);
-            let Some((count, col_width, gap)) =
-                Self::multicol_params(&bx.style, cw, viewport)
+            let Some((count, col_width, gap)) = Self::multicol_params(&bx.style, cw, viewport)
             else {
                 continue;
             };
@@ -4075,19 +4812,21 @@ impl LayoutTree {
             // balancing — the containing-block height is not
             // known here).
             let authored = if author_height {
-                bx.style.height.and_then(|d| match d {
-                    // `em` / `rem` are already resolved to `Px`
-                    // by `dim_value` at style time; only `%`
-                    // needs a basis (fall back to balancing).
-                    Dim::Px(v) => Some(v),
-                    Dim::Vh(v) => Some(v / 100.0 * viewport.1),
-                    Dim::Vw(v) => Some(v / 100.0 * viewport.0),
-                    Dim::Pct(_) => None,
-                    // Record 99: an intrinsic height cannot feed
-                    // the balance — fall back to balancing.
-                    Dim::MinContent | Dim::MaxContent | Dim::FitContent => None,
-                })
-                .filter(|h| *h > 0.0)
+                bx.style
+                    .height
+                    .and_then(|d| match d {
+                        // `em` / `rem` are already resolved to `Px`
+                        // by `dim_value` at style time; only `%`
+                        // needs a basis (fall back to balancing).
+                        Dim::Px(v) => Some(v),
+                        Dim::Vh(v) => Some(v / 100.0 * viewport.1),
+                        Dim::Vw(v) => Some(v / 100.0 * viewport.0),
+                        Dim::Pct(_) => None,
+                        // Record 99: an intrinsic height cannot feed
+                        // the balance — fall back to balancing.
+                        Dim::MinContent | Dim::MaxContent | Dim::FitContent => None,
+                    })
+                    .filter(|h| *h > 0.0)
             } else {
                 None
             };
@@ -4165,8 +4904,7 @@ impl LayoutTree {
         let mut lines: Vec<(f32, f32)> = Vec::new();
         let mut solid: Vec<(f32, f32)> = Vec::new();
         // Box lookup by taffy id, for head/tail zones.
-        let by_taffy: HashMap<TaffyId, &LayoutBox> =
-            boxes.iter().map(|b| (b.taffy, b)).collect();
+        let by_taffy: HashMap<TaffyId, &LayoutBox> = boxes.iter().map(|b| (b.taffy, b)).collect();
         for bx in boxes.iter() {
             if bx.taffy == container || !subtree.contains(&bx.taffy) {
                 continue;
@@ -4225,21 +4963,14 @@ impl LayoutTree {
                                 ));
                             }
                         } else {
-                            solid.push((
-                                Self::multicol_q(top),
-                                Self::multicol_q(bottom),
-                            ));
+                            solid.push((Self::multicol_q(top), Self::multicol_q(bottom)));
                         }
                     }
                 }
             } else {
-                let is_avoid =
-                    meta.map(|m| m.style.break_inside) == Some(BreakInside::Avoid);
+                let is_avoid = meta.map(|m| m.style.break_inside) == Some(BreakInside::Avoid);
                 let is_float = meta.map(|m| m.style.float) != Some(Float::None);
-                let is_replaced = meta
-                    .and_then(|m| m.svg_canvas)
-                    .is_some()
-                    || bx.image.is_some();
+                let is_replaced = meta.and_then(|m| m.svg_canvas).is_some() || bx.image.is_some();
                 let is_leaf = meta.map(|m| m.children.is_empty()).unwrap_or(true);
                 if is_avoid || is_float || is_replaced || is_leaf {
                     solid.push((Self::multicol_q(top), Self::multicol_q(bottom)));
@@ -4438,12 +5169,7 @@ impl LayoutTree {
                     // recollect after a scroll re-intersects it
                     // against its new placed band.
                     if let Some(clip) = bx.clip {
-                        let band_rect = [
-                            cx + k as f32 * dx - 1.0,
-                            ctop,
-                            spec.col_width + 2.0,
-                            h,
-                        ];
+                        let band_rect = [cx + k as f32 * dx - 1.0, ctop, spec.col_width + 2.0, h];
                         let shifted = intersect_clip(clip, band_rect);
                         if shifted[2] <= 0.0 || shifted[3] <= 0.0 {
                             if cbx.style.overflow_x.is_scroll_container() {
@@ -4475,9 +5201,10 @@ impl LayoutTree {
                             })
                             .collect();
                         if frag.glyphs.is_empty()
-                            && !bx.text.as_ref().is_some_and(|l| {
-                                l.control_width.is_some() || l.single_line
-                            })
+                            && !bx
+                                .text
+                                .as_ref()
+                                .is_some_and(|l| l.control_width.is_some() || l.single_line)
                         {
                             // No visible text in this band: the
                             // fragment carries nothing of its own
@@ -4493,11 +5220,7 @@ impl LayoutTree {
                     if let Some(fp) = &frag_plan {
                         frag.text = frag.text.as_ref().map(|leaf| {
                             let mut leaf = leaf.clone();
-                            leaf.spans = slice_spans(
-                                &leaf.spans,
-                                fp.byte_start,
-                                fp.byte_end,
-                            );
+                            leaf.spans = slice_spans(&leaf.spans, fp.byte_start, fp.byte_end);
                             leaf
                         });
                     }
@@ -4651,21 +5374,74 @@ impl LayoutTree {
 
     /// Re-collect `boxes` from the taffy tree, applying the retained
     /// scroll offsets and re-shaping glyphs at their final positions.
-    /// Called after layout and after every `set_scroll_offset`.
-    /// Sticky offsets are computed from the first pass and applied
-    /// in a second collect (M6 Phase 3, Rec 3): a sticky box lays
-    /// out in flow, then shifts by a scroll-derived offset clamped
-    /// to its containing block — never through taffy insets.
+    /// Stage 2: insert synthetic table row/group boxes (union
+    /// of their cells) right after each table box, so row
+    /// backgrounds paint under the cells.
+    fn add_synthetic_table_boxes(&self, boxes: Vec<LayoutBox>) -> Vec<LayoutBox> {
+        {
+            let by_taffy: HashMap<TaffyId, (f32, f32, f32, f32)> = boxes
+                .iter()
+                .map(|b| (b.taffy, (b.x, b.y, b.width, b.height)))
+                .collect();
+            let mut with_synthetic: Vec<LayoutBox> = Vec::with_capacity(boxes.len());
+            for bx in boxes {
+                let synthetic = self
+                    .meta
+                    .get(&bx.taffy)
+                    .and_then(|m| m.table_info.as_ref())
+                    .map(|t| t.synthetic.clone())
+                    .unwrap_or_default();
+                let table_dom = bx.dom;
+                with_synthetic.push(bx.clone());
+                for syn in synthetic {
+                    let mut rect: Option<(f32, f32, f32, f32)> = None;
+                    for cell in &syn.cells {
+                        if let Some(&(x, y, w, h)) = by_taffy.get(cell) {
+                            rect = Some(match rect {
+                                None => (x, y, x + w, y + h),
+                                Some((x0, y0, x1, y1)) => {
+                                    (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h))
+                                }
+                            });
+                        }
+                    }
+                    if let Some((x0, y0, x1, y1)) = rect {
+                        let mut row_box = bx.clone();
+                        row_box.dom = Some(syn.dom);
+                        row_box.style = syn.style;
+                        row_box.x = x0;
+                        row_box.y = y0;
+                        row_box.width = (x1 - x0).max(0.0);
+                        row_box.height = (y1 - y0).max(0.0);
+                        row_box.text = None;
+                        row_box.glyphs = Vec::new();
+                        row_box.image = None;
+                        row_box.svg_canvas = None;
+                        row_box.parent = table_dom;
+                        with_synthetic.push(row_box);
+                    }
+                }
+            }
+            with_synthetic
+        }
+    }
+
+    /// Re-collect `boxes` from the taffy tree, applying the
+    /// retained scroll offsets and re-shaping glyphs at their
+    /// final positions. Called after layout and after every
+    /// `set_scroll_offset`. Sticky offsets are computed from the
+    /// first pass and applied in a second collect.
     fn recollect(&mut self) {
         if self.root.is_none() {
             return;
         }
         self.sticky_offsets.clear();
-        let mut boxes = self.collect_all();
+        let boxes = self.collect_all();
+        let mut boxes = self.add_synthetic_table_boxes(boxes);
         let sticky = self.sticky_offsets_for(&boxes);
         if !sticky.is_empty() {
             self.sticky_offsets = sticky;
-            boxes = self.collect_all();
+            boxes = self.add_synthetic_table_boxes(self.collect_all());
         }
         // List-item markers (Stage 26, compat round 2): one
         // marker box per box whose meta carries marker text,
@@ -4678,11 +5454,7 @@ impl LayoutTree {
         // Appended before shaping so the marker text gets glyphs.
         let mut markers: Vec<LayoutBox> = Vec::new();
         for bx in boxes.iter() {
-            let Some(marker) = self
-                .meta
-                .get(&bx.taffy)
-                .and_then(|m| m.marker.clone())
-            else {
+            let Some(marker) = self.meta.get(&bx.taffy).and_then(|m| m.marker.clone()) else {
                 continue;
             };
             let width = marker.chars().count() as f32 * bx.style.font_size * 0.6;
@@ -4695,7 +5467,11 @@ impl LayoutTree {
                 spans: vec![TextSpan {
                     text: marker,
                     color: bx.style.color,
-                    bold: false,
+                    bold: bx.style.bold,
+                    font_family: bx.style.font_family.clone(),
+                    font_style: bx.style.font_style,
+                    font_weight: bx.style.font_weight,
+                    font_size: bx.style.font_size,
                     dom: bx.dom,
                     // Marker text is generated, not a DOM text node.
                     text_node: None,
@@ -4710,6 +5486,10 @@ impl LayoutTree {
                 atomics: Vec::new(),
                 letter_spacing: bx.style.letter_spacing,
                 word_spacing: bx.style.word_spacing,
+                word_break: bx.style.word_break,
+                overflow_wrap: bx.style.overflow_wrap,
+                direction: bx.style.direction,
+                line_height_normal: bx.style.line_height_normal,
             });
             marker_box.glyphs = Vec::new();
             markers.push(marker_box);
@@ -4721,8 +5501,16 @@ impl LayoutTree {
         // recomputed fresh on every `recollect` (scrolling does not
         // re-layout, but a relayout re-collects, so a stale plan
         // never survives one).
-        let plans: Vec<Option<LinePlan>> =
-            boxes.iter().map(|bx| self.plan_for_box(bx, &boxes)).collect();
+        let plans: Vec<Option<LinePlan>> = boxes
+            .iter()
+            .map(|bx| self.plan_for_box(bx, &boxes))
+            .collect();
+        // Stage 3: sync any `@font-face` faces registered since
+        // this tree's FontSystem last synced (another tree/engine
+        // may have registered them) before shaping glyphs.
+        if let Some(fs) = self.font_system.as_mut() {
+            sync_web_fonts(fs, &mut self.loaded_font_hashes);
+        }
         // `None` only transiently inside `full_rebuild` (see the
         // field docs): every other path holds a font system.
         let fs = self
@@ -4751,8 +5539,8 @@ impl LayoutTree {
         // resources ride from the same maps `collect_boxes` reads,
         // so paint draws the frame / poster / black exactly as for
         // a standalone atomic leaf.
-        let mut atomic_boxes: Vec<LayoutBox> = Vec::new();
-        for (bx, plan) in boxes.iter().zip(plans.iter()) {
+        let mut atomic_boxes: Vec<(usize, LayoutBox)> = Vec::new();
+        for (leaf_idx, (bx, plan)) in boxes.iter().zip(plans.iter()).enumerate() {
             let Some(plan) = plan else {
                 continue;
             };
@@ -4808,12 +5596,9 @@ impl LayoutTree {
                         AtomicKind::Svg => Some(SvgCanvasKind::Svg),
                         AtomicKind::Canvas => Some(SvgCanvasKind::Canvas),
                         AtomicKind::Video => Some(SvgCanvasKind::Video),
+                        AtomicKind::Iframe => Some(SvgCanvasKind::Iframe),
                     };
-                    abox.image = self
-                        .images
-                        .by_node
-                        .get(&a.dom)
-                        .map(|i| i.resource);
+                    abox.image = self.images.by_node.get(&a.dom).map(|i| i.resource);
                     // Record 99: the atomic's intrinsic size, for
                     // `object-fit` in paint — the clone above
                     // carries the parent's (None), like `image`
@@ -4823,23 +5608,40 @@ impl LayoutTree {
                         .by_node
                         .get(&a.dom)
                         .map(|i| (i.width, i.height))
-                        .or_else(|| {
-                            self.images
-                                .videos
-                                .get(&a.dom)
-                                .map(|v| (v.width, v.height))
-                        });
+                        .or_else(|| self.images.videos.get(&a.dom).map(|v| (v.width, v.height)));
                     abox.video_live = self
                         .images
                         .videos
                         .get(&a.dom)
                         .map(|v| v.has_frame)
                         .unwrap_or(false);
-                    atomic_boxes.push(abox);
+                    atomic_boxes.push((leaf_idx, abox));
                 }
             }
         }
-        boxes.extend(atomic_boxes);
+        // Interleave atomic boxes right after their text leaf
+        // instead of appending: `paint_order` reads box index
+        // as tree order, and an appended atomic (an inline
+        // iframe's frame marker, an img) would paint after
+        // following siblings that must paint over it. The
+        // leaf's own glyphs still paint as one unit before
+        // the atomic -- text after the atomic on the same
+        // line paints under it, which only matters on
+        // overlap (negative margins).
+        if !atomic_boxes.is_empty() {
+            let mut by_leaf: HashMap<usize, Vec<LayoutBox>> = HashMap::new();
+            for (leaf_idx, abox) in atomic_boxes {
+                by_leaf.entry(leaf_idx).or_default().push(abox);
+            }
+            let mut merged = Vec::with_capacity(boxes.len() + by_leaf.values().map(|v| v.len()).sum::<usize>());
+            for (i, bx) in boxes.into_iter().enumerate() {
+                merged.push(bx);
+                if let Some(atomics) = by_leaf.remove(&i) {
+                    merged.extend(atomics);
+                }
+            }
+            boxes = merged;
+        }
         self.boxes = boxes;
     }
 
@@ -4927,8 +5729,7 @@ impl LayoutTree {
                 if p.style.overflow_x.is_scroll_container()
                     || p.style.overflow_y.is_scroll_container()
                 {
-                    let (ax, ay) =
-                        self.scroll_offsets.get(&dom).copied().unwrap_or((0.0, 0.0));
+                    let (ax, ay) = self.scroll_offsets.get(&dom).copied().unwrap_or((0.0, 0.0));
                     ox += ax;
                     oy += ay;
                 }
@@ -4989,22 +5790,20 @@ impl LayoutTree {
             // Containing block: nearest ancestor box, in the same
             // scroll space (unbounded when there is none — the
             // root, whose content runs to the end of the page).
-            let (cb_left, cb_top, cb_right, cb_bottom) = match bx
-                .parent
-                .and_then(|p| by_dom.get(&p))
-            {
-                Some(&ci) => {
-                    let cb = &boxes[ci];
-                    let (cx, cy) = flow_pos(cb);
-                    (
-                        cx - origin_x,
-                        cy - origin_y,
-                        cx - origin_x + cb.width,
-                        cy - origin_y + cb.height,
-                    )
-                }
-                None => (0.0, 0.0, f32::INFINITY, f32::INFINITY),
-            };
+            let (cb_left, cb_top, cb_right, cb_bottom) =
+                match bx.parent.and_then(|p| by_dom.get(&p)) {
+                    Some(&ci) => {
+                        let cb = &boxes[ci];
+                        let (cx, cy) = flow_pos(cb);
+                        (
+                            cx - origin_x,
+                            cy - origin_y,
+                            cx - origin_x + cb.width,
+                            cy - origin_y + cb.height,
+                        )
+                    }
+                    None => (0.0, 0.0, f32::INFINITY, f32::INFINITY),
+                };
             let resolve = |d: Option<Dim>, basis: f32| {
                 d.map(|dim| match dim {
                     Dim::Px(v) => v,
@@ -5090,32 +5889,52 @@ impl LayoutTree {
         self.theme = theme;
     }
 
-    /// Load web-font bytes into the tree's font system (M6 Phase 3,
-    /// Rec 12, `@font-face`): each blob is loaded once (deduped by
-    /// a hash of its bytes — the same URL fetched twice still loads
-    /// once). Returns true when at least one new face landed, in
-    /// which case the caller must rebuild: shaping changes with the
-    /// available faces. Invalid blobs are ignored by fontdb, so a
-    /// corrupt download degrades to the fallback font, never an
-    /// error.
+    /// Load web-font bytes into the tree's font system (legacy
+    /// descriptor-less path). Stage 3: bytes go through the shared
+    /// `@font-face` registry (decoded WOFF1 included) so preshape
+    /// workers, the paint renderer, and canvas — each with their
+    /// own `FontSystem` — sync the same faces. Returns true when
+    /// at least one new face landed; the caller must rebuild.
+    /// Undecodable blobs (incl. WOFF2, no offline decoder) are
+    /// skipped: the fallback font paints, never an error here.
     pub fn load_fonts(&mut self, fonts: &[Vec<u8>]) -> bool {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let Some(fs) = self.font_system.as_mut() else {
-            return false;
-        };
-        let mut loaded = false;
-        for bytes in fonts {
-            let mut hasher = DefaultHasher::new();
-            bytes.hash(&mut hasher);
-            let hash = hasher.finish();
-            if !self.loaded_font_hashes.insert(hash) {
-                continue;
+        let inputs: Vec<WebFontFaceInput> = fonts
+            .iter()
+            .map(|bytes| WebFontFaceInput {
+                family: String::new(),
+                weight: (400, 400),
+                style: FontStyle::Normal,
+                unicode_range: Vec::new(),
+                local_name: None,
+                bytes: bytes.clone(),
+            })
+            .collect();
+        self.load_web_fonts(&inputs).0
+    }
+
+    /// Register descriptor-carrying `@font-face` faces (Stage 3):
+    /// family/weight/style/unicode-range are honored exactly via
+    /// the shared registry (see `font.rs`), then synced into this
+    /// tree's `FontSystem`. Returns `(changed, errors)`: changed
+    /// means the caller must rebuild; errors are per-input decode
+    /// failures (WOFF2 unsupported offline, malformed) so the
+    /// engine can mark `document.fonts` faces errored.
+    pub fn load_web_fonts(
+        &mut self,
+        faces: &[WebFontFaceInput],
+    ) -> (bool, Vec<(usize, FontDecodeError)>) {
+        let mut changed = false;
+        let mut errors = Vec::new();
+        for (i, face) in faces.iter().enumerate() {
+            match register_web_font(face) {
+                Ok(new) => changed |= new,
+                Err(e) => errors.push((i, e)),
             }
-            fs.db_mut().load_font_data(bytes.clone());
-            loaded = true;
         }
-        loaded
+        if let Some(fs) = self.font_system.as_mut() {
+            changed |= sync_web_fonts(fs, &mut self.loaded_font_hashes);
+        }
+        (changed, errors)
     }
 
     /// Boxes in document order.
@@ -5214,10 +6033,7 @@ impl LayoutTree {
     /// Total content width (right edge of the rightmost box), the
     /// horizontal counterpart of [`content_height`].
     pub fn content_width(&self) -> f32 {
-        self.boxes
-            .iter()
-            .map(|b| b.x + b.width)
-            .fold(0.0, f32::max)
+        self.boxes.iter().map(|b| b.x + b.width).fold(0.0, f32::max)
     }
 
     /// Maximum scroll offset of one scroll container, per axis
@@ -5337,9 +6153,8 @@ impl LayoutTree {
             });
         };
         let font_size = bx.style.font_size;
-        let border = |i: usize| {
-            bx.style.border.widths[i].resolve_px(font_size, 16.0, self.viewport, 0.0)
-        };
+        let border =
+            |i: usize| bx.style.border.widths[i].resolve_px(font_size, 16.0, self.viewport, 0.0);
         let (bl, br, bt, bb) = (border(3), border(1), border(0), border(2));
         let client_width = (bx.width - bl - br).max(0.0);
         let client_height = (bx.height - bt - bb).max(0.0);
@@ -5351,8 +6166,7 @@ impl LayoutTree {
             self.scroll_offsets.get(&id).copied().unwrap_or((0.0, 0.0))
         };
         let (content_w, content_h) = self.scroll_content_extent(bx, id, bl, bt);
-        let (offset_top, offset_left, offset_parent) =
-            self.offset_for(bx, id, dom);
+        let (offset_top, offset_left, offset_parent) = self.offset_for(bx, id, dom);
         Some(LayoutMetrics {
             x: bx.x,
             y: bx.y,
@@ -5396,11 +6210,7 @@ impl LayoutTree {
     ) -> (f32, f32) {
         let by_taffy: HashMap<TaffyId, &LayoutBox> =
             self.boxes.iter().map(|b| (b.taffy, b)).collect();
-        let (ox, oy) = self
-            .scroll_offsets
-            .get(&id)
-            .copied()
-            .unwrap_or((0.0, 0.0));
+        let (ox, oy) = self.scroll_offsets.get(&id).copied().unwrap_or((0.0, 0.0));
         // Viewport-fixed boxes are not content of any scroll
         // container — same exclusion as `scrollable_size`.
         let mut fixed: HashSet<TaffyId> = HashSet::new();
@@ -5438,8 +6248,7 @@ impl LayoutTree {
             max_bottom = max_bottom.max(b.y + b.height + oy - pad_y);
             // A nested scroll container's inner content scrolls
             // inside it — do not descend past its border box.
-            if b.style.overflow_x.is_scroll_container()
-                || b.style.overflow_y.is_scroll_container()
+            if b.style.overflow_x.is_scroll_container() || b.style.overflow_y.is_scroll_container()
             {
                 continue;
             }
@@ -5458,12 +6267,7 @@ impl LayoutTree {
     /// containers between the element and its offset parent are
     /// added back — stored box coordinates already carry them, so
     /// a raw stored difference would shrink as the parent scrolls.
-    fn offset_for(
-        &self,
-        bx: &LayoutBox,
-        id: DomId,
-        dom: &Dom,
-    ) -> (f32, f32, Option<DomId>) {
+    fn offset_for(&self, bx: &LayoutBox, id: DomId, dom: &Dom) -> (f32, f32, Option<DomId>) {
         if bx.style.position == PositionKind::Fixed {
             return (
                 bx.y - self.viewport_scroll.1,
@@ -5488,10 +6292,10 @@ impl LayoutTree {
                 && abx.style.position != PositionKind::Static
             {
                 let font_size = abx.style.font_size;
-                let abl = abx.style.border.widths[3]
-                    .resolve_px(font_size, 16.0, self.viewport, 0.0);
-                let abt = abx.style.border.widths[0]
-                    .resolve_px(font_size, 16.0, self.viewport, 0.0);
+                let abl =
+                    abx.style.border.widths[3].resolve_px(font_size, 16.0, self.viewport, 0.0);
+                let abt =
+                    abx.style.border.widths[0].resolve_px(font_size, 16.0, self.viewport, 0.0);
                 return (
                     bx.y + between.1 - (abx.y + abt),
                     bx.x + between.0 - (abx.x + abl),
@@ -5506,10 +6310,8 @@ impl LayoutTree {
             && let Some(bbx) = self.boxes_for_dom(body).first()
         {
             let font_size = bbx.style.font_size;
-            let bbl = bbx.style.border.widths[3]
-                .resolve_px(font_size, 16.0, self.viewport, 0.0);
-            let bbt = bbx.style.border.widths[0]
-                .resolve_px(font_size, 16.0, self.viewport, 0.0);
+            let bbl = bbx.style.border.widths[3].resolve_px(font_size, 16.0, self.viewport, 0.0);
+            let bbt = bbx.style.border.widths[0].resolve_px(font_size, 16.0, self.viewport, 0.0);
             return (
                 bx.y + between.1 - (bbx.y + bbt),
                 bx.x + between.0 - (bbx.x + bbl),
@@ -5664,7 +6466,11 @@ impl LayoutTree {
         let mut out = Vec::new();
         for &i in order.iter().rev() {
             let b = &self.boxes[i];
-            let (px, py) = if b.is_viewport_fixed { (vx, vy) } else { (x, y) };
+            let (px, py) = if b.is_viewport_fixed {
+                (vx, vy)
+            } else {
+                (x, y)
+            };
             let inv = match transforms[i].invert() {
                 Some(inv) => inv,
                 None => continue,
@@ -5977,9 +6783,7 @@ impl LayoutTree {
                 };
                 let closer = match best {
                     None => true,
-                    Some((_, _, bv, bh, _)) => {
-                        vertical < bv || (vertical == bv && horizontal < bh)
-                    }
+                    Some((_, _, bv, bh, _)) => vertical < bv || (vertical == bv && horizontal < bh),
                 };
                 if closer {
                     best = Some((i, start, vertical, horizontal, lx));
@@ -6018,12 +6822,7 @@ impl LayoutTree {
             let run = &glyphs[i..j];
             let first = run.first().expect("non-empty run");
             let last = run.last().expect("non-empty run");
-            out.push([
-                first.x,
-                top,
-                last.x + last.advance - first.x,
-                line_height,
-            ]);
+            out.push([first.x, top, last.x + last.advance - first.x, line_height]);
             i = j;
         }
         out
@@ -6046,7 +6845,11 @@ impl LayoutTree {
         let Some(b) = self.glyph_boundary_at(sel.focus.0, sel.focus.1) else {
             return Vec::new();
         };
-        let (start, end) = if (a.0, a.1) <= (b.0, b.1) { (a, b) } else { (b, a) };
+        let (start, end) = if (a.0, a.1) <= (b.0, b.1) {
+            (a, b)
+        } else {
+            (b, a)
+        };
         if start == end {
             return Vec::new();
         }
@@ -6908,6 +7711,79 @@ impl<'a, 't> Builder<'a, 't> {
             Some(style) => (**style).clone(),
             None => parent_style.clone(),
         };
+        // Stage 2 root %-height chain: the root element's
+        // percentage sizes resolve against the initial containing
+        // block (the viewport), NOT against an indefinite parent.
+        // The root is laid out with MaxContent available height,
+        // so a bare `height: 100%` on <html> would otherwise fall
+        // back to auto and the whole html/body/child 100% chain
+        // collapsed. Resolve html's % height/min/max (and width,
+        // same ICB rule) to px here, in the builder's style copy
+        // only — the computed style keeps the %. `height: auto`
+        // stays auto: nothing forces the root to fill.
+        if self.dom.tag(id) == Some("html")
+            && self
+                .dom
+                .get(id)
+                .and_then(|n| n.parent)
+                .is_none_or(|par| self.dom.tag(par).is_none())
+        {
+            let resolve_pct = |d: &mut Option<Dim>, basis: f32| {
+                if let Some(Dim::Pct(f)) = *d {
+                    *d = Some(Dim::Px(f * basis));
+                }
+            };
+            resolve_pct(&mut style.height, self.viewport.1);
+            resolve_pct(&mut style.min_height, self.viewport.1);
+            resolve_pct(&mut style.max_height, self.viewport.1);
+            resolve_pct(&mut style.width, self.viewport.0);
+            resolve_pct(&mut style.min_width, self.viewport.0);
+            resolve_pct(&mut style.max_width, self.viewport.0);
+            // Mixed calc on the root resolves against the ICB too.
+            for (slot, basis) in [
+                (DIM_HEIGHT, self.viewport.1),
+                (DIM_MIN_HEIGHT, self.viewport.1),
+                (DIM_MAX_HEIGHT, self.viewport.1),
+                (DIM_WIDTH, self.viewport.0),
+                (DIM_MIN_WIDTH, self.viewport.0),
+                (DIM_MAX_WIDTH, self.viewport.0),
+            ] {
+                if let Some(expr) = style.calc_dims[slot].take() {
+                    let ctx = CalcCtx {
+                        font_size: style.font_size,
+                        root_font_size: style.font_size,
+                        viewport: self.viewport,
+                        pct_basis: Some(basis),
+                    };
+                    if let Some(CalcNumber::Px(v)) = expr.eval(&ctx) {
+                        match slot {
+                            DIM_HEIGHT => style.height = Some(Dim::Px(v)),
+                            DIM_MIN_HEIGHT => style.min_height = Some(Dim::Px(v)),
+                            DIM_MAX_HEIGHT => style.max_height = Some(Dim::Px(v)),
+                            DIM_WIDTH => style.width = Some(Dim::Px(v)),
+                            DIM_MIN_WIDTH => style.min_width = Some(Dim::Px(v)),
+                            _ => style.max_width = Some(Dim::Px(v)),
+                        }
+                    }
+                }
+            }
+        }
+        // Stage 2 %-height chain below the root: taffy treats a
+        // percentage height as definite for the box itself but
+        // not as a basis for its children's percentage
+        // min/max-height (body{height:100%} > .child{min-height:
+        // 100%} collapsed to 0). When the parent's height is a
+        // definite px (author px, or the root chain resolved
+        // above), resolve the child's % heights against it in
+        // the builder copy. An auto-height parent leaves % as %
+        // (taffy then correctly treats it as auto).
+        if let Some(Dim::Px(parent_h)) = parent_style.height {
+            for d in [&mut style.height, &mut style.min_height, &mut style.max_height] {
+                if let Some(Dim::Pct(f)) = *d {
+                    *d = Some(Dim::Px(f * parent_h));
+                }
+            }
+        }
         // `grid-area` resolution (Stage 26): a named area resolves
         // against the parent's `grid-template-areas` at build time.
         // Only the axes still `auto` are filled, so an explicit
@@ -6985,11 +7861,7 @@ impl<'a, 't> Builder<'a, 't> {
         }
     }
 
-    fn build_node(
-        &mut self,
-        id: DomId,
-        parent_style: &ComputedStyle,
-    ) -> Option<TaffyId> {
+    fn build_node(&mut self, id: DomId, parent_style: &ComputedStyle) -> Option<TaffyId> {
         // Record 179: recursion guard. A composed-tree cycle
         // (slot/shadow) or a pathological deep tree must not
         // overflow the layout thread stack and abort the
@@ -7005,10 +7877,18 @@ impl<'a, 't> Builder<'a, 't> {
                 DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
             }
         }
-        let depth = DEPTH.with(|d| { let v = d.get() + 1; d.set(v); v });
+        let depth = DEPTH.with(|d| {
+            let v = d.get() + 1;
+            d.set(v);
+            v
+        });
         let _guard = DepthGuard;
         if depth > 512 {
-            eprintln!("[pluto-layout] build_node depth cap at {:?} tag={:?}", id, self.dom.tag(id));
+            eprintln!(
+                "[pluto-layout] build_node depth cap at {:?} tag={:?}",
+                id,
+                self.dom.tag(id)
+            );
             return None;
         }
         // Stage 15 (M7 Phase 1, Rec 2): an `<svg>` / `<canvas>` with
@@ -7023,6 +7903,16 @@ impl<'a, 't> Builder<'a, 't> {
             || is_audio_element(self.dom, id)
         {
             let style = self.style_for(id, parent_style);
+            return self.build_atomic(id, &style);
+        }
+        // `<iframe>` is an atomic replaced leaf whatever its
+        // display (block/float/abspos included): fallback
+        // children never build. `display: none` builds nothing.
+        if is_iframe_element(self.dom, id) {
+            let style = self.style_for(id, parent_style);
+            if style.display == DisplayKind::None {
+                return None;
+            }
             return self.build_atomic(id, &style);
         }
         // `<img>` is a replaced element too (Stage 26): through
@@ -7055,15 +7945,18 @@ impl<'a, 't> Builder<'a, 't> {
         // subtree. Returning `None` here used to discard e.g.
         // google.com's entire header (`.AorTac` is inline-block
         // around a block child), Sign in button included.
+        if matches!(style.table_role, TableRole::Table | TableRole::InlineTable)
+            && style.display != DisplayKind::None
+        {
+            return self.build_table(id, &style);
+        }
         match style.display {
             DisplayKind::None => None,
             _ => {
                 let children = self.build_children(id, &style);
                 let taffy_style = to_taffy_style(&style, self.viewport);
                 let node = if children.is_empty() {
-                    self.taffy
-                        .new_leaf_with_context(taffy_style, None)
-                        .ok()?
+                    self.taffy.new_leaf_with_context(taffy_style, None).ok()?
                 } else {
                     self.taffy.new_with_children(taffy_style, &children).ok()?
                 };
@@ -7076,6 +7969,7 @@ impl<'a, 't> Builder<'a, 't> {
                         text: None,
                         svg_canvas: None,
                         marker: self.list_marker(id, &style),
+                        table_info: None,
                     },
                 );
                 Some(node)
@@ -7125,6 +8019,7 @@ impl<'a, 't> Builder<'a, 't> {
                         || is_canvas_element(self.dom, sib)
                         || is_video_element(self.dom, sib)
                         || is_audio_element(self.dom, sib)
+                        || is_iframe_element(self.dom, sib)
                     {
                         return false;
                     }
@@ -7142,12 +8037,7 @@ impl<'a, 't> Builder<'a, 't> {
     /// element's own text) with the pseudo's color / weight; the
     /// leaf's font comes from the parent style at flush time, so a
     /// pseudo `font-size` difference is an edge case (documented).
-    fn push_pseudo_span(
-        &self,
-        spans: &mut Vec<TextSpan>,
-        id: DomId,
-        pseudo: PseudoElement,
-    ) {
+    fn push_pseudo_span(&self, spans: &mut Vec<TextSpan>, id: DomId, pseudo: PseudoElement) {
         let Some(style) = self.pseudo_styles.get(&(id, pseudo)) else {
             return;
         };
@@ -7158,6 +8048,10 @@ impl<'a, 't> Builder<'a, 't> {
             text: content.clone(),
             color: style.color,
             bold: style.bold,
+            font_family: style.font_family.clone(),
+            font_style: style.font_style,
+            font_weight: style.font_weight,
+            font_size: style.font_size,
             dom: Some(id),
             // Generated content has no DOM text node.
             text_node: None,
@@ -7273,16 +8167,19 @@ impl<'a, 't> Builder<'a, 't> {
             })
             .collect();
         children.sort_by_key(|(order, i, _)| (*order, *i));
+        // Stage 2: indices consumed by an anonymous-table run
+        // (orphan table cells/rows/groups sharing one table).
+        let mut consumed: HashSet<usize> = HashSet::new();
         for idx in 0..children.len() {
+            if consumed.contains(&idx) {
+                continue;
+            }
             let (_, _, child) = children[idx];
             if let Some(text) = self.dom.text(child) {
-                if let Some(processed) =
-                    process_text(text, style_parent.white_space)
-                {
+                if let Some(processed) = process_text(text, style_parent.white_space) {
                     // Record 97: `text-transform` maps the laid-out
                     // copy (the DOM text is untouched).
-                    let processed =
-                        apply_text_transform(processed, style_parent.text_transform);
+                    let processed = apply_text_transform(processed, style_parent.text_transform);
                     // Record 92 item 2 (Français "000+ articles"):
                     // `process_text` drops a non-empty node's
                     // trailing space, so the next inline element's
@@ -7293,13 +8190,11 @@ impl<'a, 't> Builder<'a, 't> {
                     // next sibling must not be a whitespace-only
                     // node: that node supplies the space itself
                     // (one space, not two).
-                    let next_is_ws_only = children
-                        .get(idx + 1)
-                        .is_some_and(|(_, _, next)| {
-                            self.dom
-                                .text(*next)
-                                .is_some_and(|t| !t.is_empty() && t.trim().is_empty())
-                        });
+                    let next_is_ws_only = children.get(idx + 1).is_some_and(|(_, _, next)| {
+                        self.dom
+                            .text(*next)
+                            .is_some_and(|t| !t.is_empty() && t.trim().is_empty())
+                    });
                     let keep_trailing = ends_with_collapsible_ws(text)
                         && !next_is_ws_only
                         && self.inline_run_continues(
@@ -7316,6 +8211,10 @@ impl<'a, 't> Builder<'a, 't> {
                         },
                         color: style_parent.color,
                         bold: style_parent.bold,
+                        font_family: style_parent.font_family.clone(),
+                        font_style: style_parent.font_style,
+                        font_weight: style_parent.font_weight,
+                        font_size: style_parent.font_size,
                         dom: None,
                         text_node: Some(child),
                         vertical_align: VerticalAlign::Baseline,
@@ -7350,6 +8249,10 @@ impl<'a, 't> Builder<'a, 't> {
                         text: " ".to_string(),
                         color: style_parent.color,
                         bold: style_parent.bold,
+                        font_family: style_parent.font_family.clone(),
+                        font_style: style_parent.font_style,
+                        font_weight: style_parent.font_weight,
+                        font_size: style_parent.font_size,
                         dom: None,
                         text_node: Some(child),
                         vertical_align: VerticalAlign::Baseline,
@@ -7366,6 +8269,10 @@ impl<'a, 't> Builder<'a, 't> {
                     text: "\n".to_string(),
                     color: style_parent.color,
                     bold: false,
+                    font_family: style_parent.font_family.clone(),
+                    font_style: style_parent.font_style,
+                    font_weight: style_parent.font_weight,
+                    font_size: style_parent.font_size,
                     dom: None,
                     text_node: None,
                     vertical_align: VerticalAlign::Baseline,
@@ -7373,6 +8280,93 @@ impl<'a, 't> Builder<'a, 't> {
                 continue;
             }
             let style = self.style_for(child, style_parent);
+            // Stage 2 anonymous table objects: orphan cells /
+            // rows / row groups in a block container share one
+            // anonymous table (consecutive orphans of the same
+            // kind). In a flex/grid container they blockify as
+            // items instead, and a float blockifies too.
+            if in_block
+                && style.display != DisplayKind::None
+                && style.float == Float::None
+                && matches!(
+                    style.table_role,
+                    TableRole::Cell
+                        | TableRole::Row
+                        | TableRole::HeaderGroup
+                        | TableRole::RowGroup
+                        | TableRole::FooterGroup
+                )
+            {
+                let want_cells = style.table_role == TableRole::Cell;
+                let mut orphans = vec![child];
+                let mut j = idx + 1;
+                while j < children.len() {
+                    let sib = children[j].2;
+                    if let Some(text) = self.dom.text(sib) {
+                        if text.trim().is_empty() {
+                            j += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if self.dom.tag(sib).is_none() {
+                        break;
+                    }
+                    let sib_style = self.style_for(sib, style_parent);
+                    if sib_style.display == DisplayKind::None {
+                        j += 1;
+                        continue;
+                    }
+                    let same_kind = if want_cells {
+                        sib_style.table_role == TableRole::Cell
+                    } else {
+                        matches!(
+                            sib_style.table_role,
+                            TableRole::Row
+                                | TableRole::HeaderGroup
+                                | TableRole::RowGroup
+                                | TableRole::FooterGroup
+                        )
+                    };
+                    if !same_kind || sib_style.float != Float::None {
+                        break;
+                    }
+                    orphans.push(sib);
+                    consumed.insert(j);
+                    j += 1;
+                }
+                self.flush_spans(spans, atomics, style_parent, out);
+                if let Some(node) = self.build_anonymous_table(&orphans, style_parent) {
+                    out.push(node);
+                }
+                continue;
+            }
+            // Inline-level `<iframe>`: an atomic token in the
+            // line box (like `<img>`), not a flushed inline-block
+            // -- surrounding text flows on the same line. A
+            // block-level / floated / abspos iframe takes the
+            // match below (build_node -> atomic leaf).
+            if is_iframe_element(self.dom, child)
+                && matches!(
+                    style.display,
+                    DisplayKind::Inline | DisplayKind::InlineBlock
+                )
+                && style.float == Float::None
+                && !matches!(
+                    style.position,
+                    PositionKind::Absolute | PositionKind::Fixed
+                )
+            {
+                if in_block {
+                    self.record_atomic(child, &style, spans, atomics);
+                } else {
+                    self.flush_spans(spans, atomics, style_parent, out);
+                    if let Some(node) = self.build_atomic(child, &style) {
+                        out.push(node);
+                    }
+                }
+                continue;
+            }
             match style.display {
                 DisplayKind::None => {}
                 // `display: contents`: no box of its own — the
@@ -7441,7 +8435,7 @@ impl<'a, 't> Builder<'a, 't> {
     /// sit side by side at label width. Text leaves (dom `None`)
     /// break a run; positioned elements are never wrapped.
     fn wrap_inline_runs(&mut self, out: &mut Vec<TaffyId>, parent_style: &ComputedStyle) {
-        let justify = match parent_style.text_align {
+        let justify = match parent_style.text_align.physical(parent_style.direction) {
             TextAlign::Center => JustifyContent::CENTER,
             TextAlign::Right => JustifyContent::FLEX_END,
             _ => JustifyContent::FLEX_START,
@@ -7500,6 +8494,7 @@ impl<'a, 't> Builder<'a, 't> {
                     text: None,
                     svg_canvas: None,
                     marker: None,
+                    table_info: None,
                     children: run,
                 },
             );
@@ -7531,10 +8526,7 @@ impl<'a, 't> Builder<'a, 't> {
         out: &mut Vec<TaffyId>,
         in_block: bool,
     ) {
-        if matches!(
-            style.position,
-            PositionKind::Absolute | PositionKind::Fixed
-        ) {
+        if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
             self.flush_spans(spans, atomics, parent_style, out);
             if let Some(node) = self.build_positioned_inline(id, style) {
                 out.push(node);
@@ -7546,6 +8538,7 @@ impl<'a, 't> Builder<'a, 't> {
             || is_canvas_element(self.dom, id)
             || is_video_element(self.dom, id)
             || is_audio_element(self.dom, id)
+            || is_iframe_element(self.dom, id)
         {
             // Replaced element (Stage 11 Rec 2 for `<img>`, Stage
             // 15 Rec 2 for `<svg>` / `<canvas>`, Stage 16 Rec 5
@@ -7592,10 +8585,7 @@ impl<'a, 't> Builder<'a, 't> {
                     });
                     let keep_trailing = ends_with_collapsible_ws(text)
                         && !next_is_ws_only
-                        && self.inline_run_continues(
-                            kids[idx + 1..].iter().copied(),
-                            style,
-                        );
+                        && self.inline_run_continues(kids[idx + 1..].iter().copied(), style);
                     // `id` is the inline element being appended, so
                     // its direct text belongs to it — the innermost
                     // owner (recursion passes the child's own id
@@ -7609,6 +8599,10 @@ impl<'a, 't> Builder<'a, 't> {
                         },
                         color: style.color,
                         bold: style.bold,
+                        font_family: style.font_family.clone(),
+                        font_style: style.font_style,
+                        font_weight: style.font_weight,
+                        font_size: style.font_size,
                         dom: Some(id),
                         text_node: Some(child),
                         vertical_align: style.vertical_align,
@@ -7616,10 +8610,7 @@ impl<'a, 't> Builder<'a, 't> {
                 } else if !text.is_empty()
                     && text.trim().is_empty()
                     && !spans.is_empty()
-                    && self.inline_run_continues(
-                        kids[idx + 1..].iter().copied(),
-                        style,
-                    )
+                    && self.inline_run_continues(kids[idx + 1..].iter().copied(), style)
                 {
                     // Inter-inline whitespace (video, 2026-11-30):
                     // same single-space rule as the block
@@ -7630,6 +8621,10 @@ impl<'a, 't> Builder<'a, 't> {
                         text: " ".to_string(),
                         color: style.color,
                         bold: style.bold,
+                        font_family: style.font_family.clone(),
+                        font_style: style.font_style,
+                        font_weight: style.font_weight,
+                        font_size: style.font_size,
                         dom: Some(id),
                         text_node: Some(child),
                         vertical_align: style.vertical_align,
@@ -7645,6 +8640,10 @@ impl<'a, 't> Builder<'a, 't> {
                     text: "\n".to_string(),
                     color: style.color,
                     bold: false,
+                    font_family: style.font_family.clone(),
+                    font_style: style.font_style,
+                    font_weight: style.font_weight,
+                    font_size: style.font_size,
                     dom: Some(id),
                     text_node: None,
                     vertical_align: style.vertical_align,
@@ -7659,7 +8658,13 @@ impl<'a, 't> Builder<'a, 't> {
                 // this inline run.
                 DisplayKind::Contents => {
                     self.append_inline(
-                        child, &child_style, parent_style, spans, atomics, out, in_block,
+                        child,
+                        &child_style,
+                        parent_style,
+                        spans,
+                        atomics,
+                        out,
+                        in_block,
                     );
                 }
                 DisplayKind::Inline => {
@@ -7668,6 +8673,7 @@ impl<'a, 't> Builder<'a, 't> {
                         || is_canvas_element(self.dom, child)
                         || is_video_element(self.dom, child)
                         || is_audio_element(self.dom, child)
+                        || is_iframe_element(self.dom, child)
                     {
                         // Replaced element (Stage 11 Rec 2 for
                         // `<img>`, Stage 15 Rec 2 for `<svg>` /
@@ -7691,14 +8697,24 @@ impl<'a, 't> Builder<'a, 't> {
                         }
                     } else {
                         self.append_inline(
-                            child, &child_style, parent_style, spans, atomics, out, in_block,
+                            child,
+                            &child_style,
+                            parent_style,
+                            spans,
+                            atomics,
+                            out,
+                            in_block,
                         );
                     }
                 }
                 DisplayKind::InlineBlock => {
-                    self.flush_spans(spans, atomics, parent_style, out);
-                    if let Some(node) = self.build_atomic(child, &child_style) {
-                        out.push(node);
+                    if in_block && is_iframe_element(self.dom, child) {
+                        self.record_atomic(child, &child_style, spans, atomics);
+                    } else {
+                        self.flush_spans(spans, atomics, parent_style, out);
+                        if let Some(node) = self.build_atomic(child, &child_style) {
+                            out.push(node);
+                        }
                     }
                 }
                 _ => {
@@ -7719,11 +8735,11 @@ impl<'a, 't> Builder<'a, 't> {
     /// become nodes); `to_taffy_style` already maps `display:
     /// inline` to a block display for taffy, so the node lays out
     /// as a box, not a run.
-    fn build_positioned_inline(
-        &mut self,
-        id: DomId,
-        style: &ComputedStyle,
-    ) -> Option<TaffyId> {
+    fn build_positioned_inline(&mut self, id: DomId, style: &ComputedStyle) -> Option<TaffyId> {
+        // An abspos iframe's fallback children never build.
+        if is_iframe_element(self.dom, id) {
+            return self.build_atomic(id, style);
+        }
         let children = self.build_children(id, style);
         let mut taffy_style = to_taffy_style(style, self.viewport);
         // Record 92 item 1 (Wikipedia globe): an absolutely- /
@@ -7752,6 +8768,8 @@ impl<'a, 't> Builder<'a, 't> {
                 Some(AtomicKind::Video)
             } else if is_audio_element(self.dom, id) {
                 Some(AtomicKind::Audio)
+            } else if is_iframe_element(self.dom, id) {
+                Some(AtomicKind::Iframe)
             } else {
                 None
             };
@@ -7771,9 +8789,7 @@ impl<'a, 't> Builder<'a, 't> {
             }
         }
         let node = if children.is_empty() {
-            self.taffy
-                .new_leaf_with_context(taffy_style, None)
-                .ok()?
+            self.taffy.new_leaf_with_context(taffy_style, None).ok()?
         } else {
             self.taffy.new_with_children(taffy_style, &children).ok()?
         };
@@ -7786,6 +8802,7 @@ impl<'a, 't> Builder<'a, 't> {
                 text: None,
                 svg_canvas: None,
                 marker: None,
+                table_info: None,
             },
         );
         Some(node)
@@ -7829,12 +8846,18 @@ impl<'a, 't> Builder<'a, 't> {
                     .unwrap_or((300.0, 150.0));
                 (w, h, Some(w / h))
             }
+            // `<iframe>` never routes here either (its own
+            // branch in `build_atomic`, independent axes, no
+            // ratio); exhaustiveness only.
+            SvgCanvasKind::Iframe => (300.0, 150.0, None),
         };
         let mut taffy_style = to_taffy_style(style, self.viewport);
-        if w > 0.0 && h > 0.0
-            && let Some(r) = ratio {
-                taffy_style.aspect_ratio = Some(r);
-            }
+        if w > 0.0
+            && h > 0.0
+            && let Some(r) = ratio
+        {
+            taffy_style.aspect_ratio = Some(r);
+        }
         if style.width.is_none() && style.height.is_none() {
             taffy_style.size.width = Dimension::length(w);
             taffy_style.size.height = Dimension::length(h);
@@ -7850,9 +8873,7 @@ impl<'a, 't> Builder<'a, 't> {
             Vec::new()
         };
         let node = if fo_children.is_empty() {
-            self.taffy
-                .new_leaf_with_context(taffy_style, None)
-                .ok()?
+            self.taffy.new_leaf_with_context(taffy_style, None).ok()?
         } else {
             taffy_style.position = Position::Relative;
             self.taffy
@@ -7868,6 +8889,7 @@ impl<'a, 't> Builder<'a, 't> {
                 text: None,
                 svg_canvas: Some(kind),
                 marker: None,
+                table_info: None,
             },
         );
         Some(node)
@@ -7905,10 +8927,7 @@ impl<'a, 't> Builder<'a, 't> {
                 out.push(child);
                 continue;
             }
-            if matches!(
-                self.dom.tag(child),
-                Some("g" | "svg" | "a" | "switch")
-            ) {
+            if matches!(self.dom.tag(child), Some("g" | "svg" | "a" | "switch")) {
                 self.collect_foreign_objects(child, out);
             }
         }
@@ -7955,13 +8974,9 @@ impl<'a, 't> Builder<'a, 't> {
         taffy_style.size.width = Dimension::length(w);
         taffy_style.size.height = Dimension::length(h);
         let node = if children.is_empty() {
-            self.taffy
-                .new_leaf_with_context(taffy_style, None)
-                .ok()?
+            self.taffy.new_leaf_with_context(taffy_style, None).ok()?
         } else {
-            self.taffy
-                .new_with_children(taffy_style, &children)
-                .ok()?
+            self.taffy.new_with_children(taffy_style, &children).ok()?
         };
         self.meta.insert(
             node,
@@ -7972,6 +8987,7 @@ impl<'a, 't> Builder<'a, 't> {
                 text: None,
                 svg_canvas: None,
                 marker: None,
+                table_info: None,
             },
         );
         Some(node)
@@ -8022,6 +9038,10 @@ impl<'a, 't> Builder<'a, 't> {
                 text: alt.to_string(),
                 color: style.color,
                 bold: style.bold,
+                font_family: style.font_family.clone(),
+                font_style: style.font_style,
+                font_weight: style.font_weight,
+                font_size: style.font_size,
                 dom: Some(id),
                 // Alt text is generated, not a DOM text node.
                 text_node: None,
@@ -8037,6 +9057,8 @@ impl<'a, 't> Builder<'a, 't> {
             AtomicKind::Canvas
         } else if is_video_element(self.dom, id) {
             AtomicKind::Video
+        } else if is_iframe_element(self.dom, id) {
+            AtomicKind::Iframe
         } else {
             AtomicKind::Audio
         };
@@ -8099,6 +9121,11 @@ impl<'a, 't> Builder<'a, 't> {
                 (w, h)
             }
             AtomicKind::Audio => (0.0, 0.0),
+            // The replaced-element default; width/height
+            // attributes already ride the style as
+            // presentational hints, so they are not re-applied
+            // here (and never aspect-scale the other axis).
+            AtomicKind::Iframe => (300.0, 150.0),
         }
     }
 
@@ -8135,6 +9162,9 @@ impl<'a, 't> Builder<'a, 't> {
     }
 
     fn build_atomic(&mut self, id: DomId, style: &ComputedStyle) -> Option<TaffyId> {
+        if matches!(style.table_role, TableRole::Table | TableRole::InlineTable) {
+            return self.build_table(id, style);
+        }
         let tag = self.dom.tag(id).unwrap_or("");
         // Stage 15 (M7 Phase 1, Rec 2): `<svg>` and `<canvas>` are
         // replaced elements — atomic leaves, sized by their intrinsic
@@ -8154,49 +9184,59 @@ impl<'a, 't> Builder<'a, 't> {
             // in the image's style); broken without alt is a
             // zero-size leaf, as before.
             if self.images.broken.contains(&id)
-                && let Some(alt) = self.dom.attr(id, "alt").filter(|a| !a.trim().is_empty()) {
-                    let leaf = LeafText {
-                        spans: vec![TextSpan {
-                            // Record 97: alt text is laid-out text,
-                            // so `text-transform` applies to it too.
-                            text: apply_text_transform(alt.to_string(), style.text_transform),
-                            color: style.color,
-                            bold: style.bold,
-                            // The alt text stands in for the image
-                            // itself, so it belongs to the `<img>`.
-                            dom: Some(id),
-                            // Alt text is generated, not a DOM text node.
-                            text_node: None,
-                            vertical_align: style.vertical_align,
-                        }],
+                && let Some(alt) = self.dom.attr(id, "alt").filter(|a| !a.trim().is_empty())
+            {
+                let leaf = LeafText {
+                    spans: vec![TextSpan {
+                        // Record 97: alt text is laid-out text,
+                        // so `text-transform` applies to it too.
+                        text: apply_text_transform(alt.to_string(), style.text_transform),
+                        color: style.color,
+                        bold: style.bold,
+                        font_family: style.font_family.clone(),
+                        font_style: style.font_style,
+                        font_weight: style.font_weight,
                         font_size: style.font_size,
-                        line_height: style.line_height,
-                        shaped: None,
-                        control_width: None,
-                        single_line: false,
-                        line_clamp: None,
-                        atomics: Vec::new(),
-                        letter_spacing: style.letter_spacing,
-                        word_spacing: style.word_spacing,
-                    };
-                    let node = self
-                        .taffy
-                        .new_leaf_with_context(to_taffy_style(style, self.viewport), Some(leaf.clone()))
-                        .ok()?;
-                    self.meta.insert(
-                        node,
-                        BoxMeta {
-                            dom: Some(id),
-                            style: style.clone(),
-                            children: Vec::new(),
-                            text: Some(leaf),
-                            svg_canvas: None,
-                            marker: None,
-                        },
-                    );
-                    self.leaves.push(node);
-                    return Some(node);
-                }
+                        // The alt text stands in for the image
+                        // itself, so it belongs to the `<img>`.
+                        dom: Some(id),
+                        // Alt text is generated, not a DOM text node.
+                        text_node: None,
+                        vertical_align: style.vertical_align,
+                    }],
+                    font_size: style.font_size,
+                    line_height: style.line_height,
+                    shaped: None,
+                    control_width: None,
+                    single_line: false,
+                    line_clamp: None,
+                    atomics: Vec::new(),
+                    letter_spacing: style.letter_spacing,
+                    word_spacing: style.word_spacing,
+                    word_break: style.word_break,
+                    overflow_wrap: style.overflow_wrap,
+                    direction: style.direction,
+                    line_height_normal: style.line_height_normal,
+                };
+                let node = self
+                    .taffy
+                    .new_leaf_with_context(to_taffy_style(style, self.viewport), Some(leaf.clone()))
+                    .ok()?;
+                self.meta.insert(
+                    node,
+                    BoxMeta {
+                        dom: Some(id),
+                        style: style.clone(),
+                        children: Vec::new(),
+                        text: Some(leaf),
+                        svg_canvas: None,
+                        marker: None,
+                        table_info: None,
+                    },
+                );
+                self.leaves.push(node);
+                return Some(node);
+            }
             // Intrinsic size (decoded) or the 300x150 default when
             // the image has not arrived yet; width/height
             // attributes override one axis and scale the other by
@@ -8232,10 +9272,7 @@ impl<'a, 't> Builder<'a, 't> {
                 }
             }
             let mut taffy_style = to_taffy_style(style, self.viewport);
-            if self.images.broken.contains(&id)
-                && style.width.is_none()
-                && style.height.is_none()
-            {
+            if self.images.broken.contains(&id) && style.width.is_none() && style.height.is_none() {
                 // Broken image with no alt text (the alt case
                 // returned above): a zero-size leaf. CSS width /
                 // height still win when set.
@@ -8253,10 +9290,7 @@ impl<'a, 't> Builder<'a, 't> {
                     taffy_style.size.height = Dimension::length(h);
                 }
             }
-            let node = self
-                .taffy
-                .new_leaf_with_context(taffy_style, None)
-                .ok()?;
+            let node = self.taffy.new_leaf_with_context(taffy_style, None).ok()?;
             self.meta.insert(
                 node,
                 BoxMeta {
@@ -8266,6 +9300,7 @@ impl<'a, 't> Builder<'a, 't> {
                     text: None,
                     svg_canvas: None,
                     marker: None,
+                    table_info: None,
                 },
             );
             return Some(node);
@@ -8318,10 +9353,7 @@ impl<'a, 't> Builder<'a, 't> {
                 taffy_style.size.width = Dimension::length(w);
                 taffy_style.size.height = Dimension::length(h);
             }
-            let node = self
-                .taffy
-                .new_leaf_with_context(taffy_style, None)
-                .ok()?;
+            let node = self.taffy.new_leaf_with_context(taffy_style, None).ok()?;
             self.meta.insert(
                 node,
                 BoxMeta {
@@ -8331,6 +9363,7 @@ impl<'a, 't> Builder<'a, 't> {
                     text: None,
                     svg_canvas: Some(SvgCanvasKind::Video),
                     marker: None,
+                    table_info: None,
                 },
             );
             return Some(node);
@@ -8344,10 +9377,7 @@ impl<'a, 't> Builder<'a, 't> {
             let mut taffy_style = to_taffy_style(style, self.viewport);
             taffy_style.size.width = Dimension::length(0.0);
             taffy_style.size.height = Dimension::length(0.0);
-            let node = self
-                .taffy
-                .new_leaf_with_context(taffy_style, None)
-                .ok()?;
+            let node = self.taffy.new_leaf_with_context(taffy_style, None).ok()?;
             self.meta.insert(
                 node,
                 BoxMeta {
@@ -8357,6 +9387,43 @@ impl<'a, 't> Builder<'a, 't> {
                     text: None,
                     svg_canvas: None,
                     marker: None,
+                    table_info: None,
+                },
+            );
+            return Some(node);
+        }
+        // `<iframe>`: atomic replaced leaf. Each axis is
+        // independent -- an auto axis takes the 300/150 default
+        // on that axis alone (no aspect-ratio scaling: a
+        // `width: 600px` iframe is 600x150, not 600x300).
+        // Width/height attributes arrive via the style as
+        // presentational hints; author CSS wins per axis. An
+        // author `aspect-ratio` still derives an auto axis
+        // (taffy), so the default fill skips that axis then.
+        // Fallback children never build.
+        if is_iframe_element(self.dom, id) {
+            if style.display == DisplayKind::None {
+                return None;
+            }
+            let mut taffy_style = to_taffy_style(style, self.viewport);
+            let has_aspect = style.aspect_ratio.is_some();
+            if style.width.is_none() && !(has_aspect && style.height.is_some()) {
+                taffy_style.size.width = Dimension::length(300.0);
+            }
+            if style.height.is_none() && !has_aspect {
+                taffy_style.size.height = Dimension::length(150.0);
+            }
+            let node = self.taffy.new_leaf_with_context(taffy_style, None).ok()?;
+            self.meta.insert(
+                node,
+                BoxMeta {
+                    dom: Some(id),
+                    style: style.clone(),
+                    children: Vec::new(),
+                    text: None,
+                    svg_canvas: Some(SvgCanvasKind::Iframe),
+                    marker: None,
+                    table_info: None,
                 },
             );
             return Some(node);
@@ -8405,7 +9472,11 @@ impl<'a, 't> Builder<'a, 't> {
                     return Some(self.control_text_leaf(id, style, text, None, false));
                 }
                 "password" => {
-                    let len = self.dom.form_value(id).map(|v| v.chars().count()).unwrap_or(0);
+                    let len = self
+                        .dom
+                        .form_value(id)
+                        .map(|v| v.chars().count())
+                        .unwrap_or(0);
                     let masked = "\u{2022}".repeat(len);
                     if masked.is_empty() {
                         // An empty password field shows its
@@ -8415,13 +9486,16 @@ impl<'a, 't> Builder<'a, 't> {
                         // collapses to border-only width
                         // (facebook.com's password field measured
                         // 4px wide against the email field's 186px).
-                        let placeholder = self
-                            .dom
-                            .attr(id, "placeholder")
-                            .unwrap_or("")
-                            .to_string();
+                        let placeholder =
+                            self.dom.attr(id, "placeholder").unwrap_or("").to_string();
                         let w = self.control_chars_width(id, style, "size");
-                        return Some(self.control_text_leaf(id, style, &placeholder, Some(w), true));
+                        return Some(self.control_text_leaf(
+                            id,
+                            style,
+                            &placeholder,
+                            Some(w),
+                            true,
+                        ));
                     }
                     let w = self.control_chars_width(id, style, "size");
                     return Some(self.control_text_leaf(id, style, &masked, Some(w), true));
@@ -8429,11 +9503,7 @@ impl<'a, 't> Builder<'a, 't> {
                 _ => {
                     let mut text = self.dom.form_value(id).unwrap_or_default();
                     if text.is_empty() {
-                        text = self
-                            .dom
-                            .attr(id, "placeholder")
-                            .unwrap_or("")
-                            .to_string();
+                        text = self.dom.attr(id, "placeholder").unwrap_or("").to_string();
                     }
                     let w = self.control_chars_width(id, style, "size");
                     return Some(self.control_text_leaf(id, style, &text, Some(w), true));
@@ -8467,6 +9537,7 @@ impl<'a, 't> Builder<'a, 't> {
                     text: None,
                     svg_canvas: None,
                     marker: None,
+                    table_info: None,
                 },
             );
             return Some(node);
@@ -8483,13 +9554,11 @@ impl<'a, 't> Builder<'a, 't> {
             // effect (see the `line_clamp` field docs).
             line_clamp: match style.line_clamp {
                 Some(n)
-                    if matches!(
-                        style.overflow_x,
-                        OverflowKind::Hidden | OverflowKind::Clip
-                    ) || matches!(
-                        style.overflow_y,
-                        OverflowKind::Hidden | OverflowKind::Clip
-                    ) =>
+                    if matches!(style.overflow_x, OverflowKind::Hidden | OverflowKind::Clip)
+                        || matches!(
+                            style.overflow_y,
+                            OverflowKind::Hidden | OverflowKind::Clip
+                        ) =>
                 {
                     Some(n)
                 }
@@ -8498,6 +9567,10 @@ impl<'a, 't> Builder<'a, 't> {
             atomics,
             letter_spacing: style.letter_spacing,
             word_spacing: style.word_spacing,
+            word_break: style.word_break,
+            overflow_wrap: style.overflow_wrap,
+            direction: style.direction,
+            line_height_normal: style.line_height_normal,
         };
         let node = self
             .taffy
@@ -8512,6 +9585,7 @@ impl<'a, 't> Builder<'a, 't> {
                 text: Some(leaf),
                 svg_canvas: None,
                 marker: None,
+                table_info: None,
             },
         );
         self.leaves.push(node);
@@ -8546,6 +9620,10 @@ impl<'a, 't> Builder<'a, 't> {
                         text: text.to_string(),
                         color: style.color,
                         bold: style.bold,
+                        font_family: style.font_family.clone(),
+                        font_style: style.font_style,
+                        font_weight: style.font_weight,
+                        font_size: style.font_size,
                         // The control's own live value belongs to the
                         // control (its box already carries the same id).
                         dom: Some(id),
@@ -8563,6 +9641,10 @@ impl<'a, 't> Builder<'a, 't> {
                 atomics: Vec::new(),
                 letter_spacing: style.letter_spacing,
                 word_spacing: style.word_spacing,
+                word_break: style.word_break,
+                overflow_wrap: style.overflow_wrap,
+                direction: style.direction,
+                line_height_normal: style.line_height_normal,
             })
         };
         let has_text = leaf.is_some();
@@ -8579,12 +9661,835 @@ impl<'a, 't> Builder<'a, 't> {
                 text: leaf,
                 svg_canvas: None,
                 marker: None,
+                table_info: None,
             },
         );
         if has_text {
             self.leaves.push(node);
         }
         node
+    }
+
+    /// Build a table (Stage 2): classify the DOM children into
+    /// captions / columns / row groups / rows / stray cells,
+    /// order header/body/footer, then lay the cells out as items
+    /// of one grid with SHARED column tracks — the grid-track
+    /// pre-pass. Column specs come from `<col>`s and cell widths;
+    /// the feedback pass (`apply_calc_and_intrinsic`) redistributes
+    /// extra/shortfall once the table's real width is known.
+    fn build_table(&mut self, id: DomId, style: &ComputedStyle) -> Option<TaffyId> {
+        let mut captions: Vec<(DomId, ComputedStyle)> = Vec::new();
+        let mut col_specs: Vec<Option<ColSpec>> = Vec::new();
+        let mut header_rows: Vec<TableRowSpec> = Vec::new();
+        let mut body_rows: Vec<TableRowSpec> = Vec::new();
+        let mut footer_rows: Vec<TableRowSpec> = Vec::new();
+        let mut stray_cells: Vec<TableCellSource> = Vec::new();
+        let flush_stray = |stray: &mut Vec<TableCellSource>, body: &mut Vec<TableRowSpec>| {
+            if !stray.is_empty() {
+                body.push(TableRowSpec {
+                    row_dom: None,
+                    row_style: style.clone(),
+                    group: None,
+                    cells: std::mem::take(stray),
+                });
+            }
+        };
+        for child in self.dom.composed_children(id) {
+            if let Some(text) = self.dom.text(child) {
+                let t = text.trim();
+                if !t.is_empty() {
+                    stray_cells.push(TableCellSource {
+                        dom: None,
+                        parent_style: style.clone(),
+                        stray: true,
+                        text: Some(t.to_string()),
+                    });
+                }
+                continue;
+            }
+            let Some(_tag) = self.dom.tag(child) else {
+                continue;
+            };
+            let cs = self.style_for(child, style);
+            match cs.table_role {
+                _ if cs.display == DisplayKind::None => {}
+                TableRole::Caption => {
+                    flush_stray(&mut stray_cells, &mut body_rows);
+                    captions.push((child, cs));
+                }
+                TableRole::Column => {
+                    flush_stray(&mut stray_cells, &mut body_rows);
+                    let span = self.attr_span(child, "span");
+                    for _ in 0..span {
+                        col_specs.push(col_spec_of(&cs));
+                    }
+                }
+                TableRole::ColumnGroup => {
+                    flush_stray(&mut stray_cells, &mut body_rows);
+                    let cols: Vec<DomId> = self
+                        .dom
+                        .composed_children(child)
+                        .into_iter()
+                        .filter(|&c| {
+                            self.dom.tag(c).is_some()
+                                && self.style_for(c, &cs).table_role == TableRole::Column
+                        })
+                        .collect();
+                    if cols.is_empty() {
+                        let span = self.attr_span(child, "span");
+                        for _ in 0..span {
+                            col_specs.push(col_spec_of(&cs));
+                        }
+                    } else {
+                        for c in cols {
+                            let ccs = self.style_for(c, &cs);
+                            let span = self.attr_span(c, "span");
+                            for _ in 0..span {
+                                col_specs.push(col_spec_of(&ccs).or_else(|| col_spec_of(&cs)));
+                            }
+                        }
+                    }
+                }
+                TableRole::HeaderGroup | TableRole::RowGroup | TableRole::FooterGroup => {
+                    flush_stray(&mut stray_cells, &mut body_rows);
+                    let rows = self.collect_group_rows(child, &cs);
+                    match cs.table_role {
+                        TableRole::HeaderGroup if header_rows.is_empty() => {
+                            header_rows.extend(rows)
+                        }
+                        TableRole::FooterGroup => footer_rows.extend(rows),
+                        _ => body_rows.extend(rows),
+                    }
+                }
+                TableRole::Row => {
+                    flush_stray(&mut stray_cells, &mut body_rows);
+                    body_rows.push(self.collect_row(child, &cs, None));
+                }
+                TableRole::Cell => {
+                    stray_cells.push(TableCellSource {
+                        dom: Some(child),
+                        parent_style: style.clone(),
+                        stray: false,
+                        text: None,
+                    });
+                }
+                _ => {
+                    // Stray non-table content: an anonymous cell
+                    // wrapping it (CSS anonymous table objects).
+                    stray_cells.push(TableCellSource {
+                        dom: Some(child),
+                        parent_style: style.clone(),
+                        stray: true,
+                        text: None,
+                    });
+                }
+            }
+        }
+        flush_stray(&mut stray_cells, &mut body_rows);
+        let mut rows = header_rows;
+        rows.extend(body_rows);
+        rows.extend(footer_rows);
+        self.build_table_grid(Some(id), style, captions, col_specs, rows)
+    }
+
+    /// `colspan` / `rowspan` / `span` attribute: a positive
+    /// integer, clamped like browsers (colspan ≤ 1000,
+    /// rowspan ≤ 65534; here 512 is plenty and keeps a hostile
+    /// span from exploding the track list).
+    fn attr_span(&self, id: DomId, name: &str) -> usize {
+        self.dom
+            .attr(id, name)
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1)
+            .min(512)
+    }
+
+    /// Rows of a row group (thead/tbody/tfoot), each tagged with
+    /// the group for the synthetic group box.
+    fn collect_group_rows(
+        &mut self,
+        group: DomId,
+        group_style: &ComputedStyle,
+    ) -> Vec<TableRowSpec> {
+        let mut rows = Vec::new();
+        let mut stray: Vec<TableCellSource> = Vec::new();
+        for child in self.dom.composed_children(group) {
+            if let Some(text) = self.dom.text(child) {
+                if !text.trim().is_empty() {
+                    stray.push(TableCellSource {
+                        dom: None,
+                        parent_style: group_style.clone(),
+                        stray: true,
+                        text: Some(text.trim().to_string()),
+                    });
+                }
+                continue;
+            }
+            if self.dom.tag(child).is_none() {
+                continue;
+            }
+            let cs = self.style_for(child, group_style);
+            if cs.display == DisplayKind::None {
+                continue;
+            }
+            if cs.table_role == TableRole::Row {
+                if !stray.is_empty() {
+                    rows.push(TableRowSpec {
+                        row_dom: None,
+                        row_style: group_style.clone(),
+                        group: Some((group, group_style.clone())),
+                        cells: std::mem::take(&mut stray),
+                    });
+                }
+                rows.push(self.collect_row(child, &cs, Some((group, group_style.clone()))));
+            } else {
+                stray.push(TableCellSource {
+                    dom: Some(child),
+                    parent_style: group_style.clone(),
+                    stray: cs.table_role != TableRole::Cell,
+                    text: None,
+                });
+            }
+        }
+        if !stray.is_empty() {
+            rows.push(TableRowSpec {
+                row_dom: None,
+                row_style: group_style.clone(),
+                group: Some((group, group_style.clone())),
+                cells: stray,
+            });
+        }
+        rows
+    }
+
+    /// One row's cells; stray content becomes anonymous cells.
+    fn collect_row(
+        &mut self,
+        row: DomId,
+        row_style: &ComputedStyle,
+        group: Option<(DomId, ComputedStyle)>,
+    ) -> TableRowSpec {
+        let mut cells = Vec::new();
+        for child in self.dom.composed_children(row) {
+            if let Some(text) = self.dom.text(child) {
+                if !text.trim().is_empty() {
+                    cells.push(TableCellSource {
+                        dom: None,
+                        parent_style: row_style.clone(),
+                        stray: true,
+                        text: Some(text.trim().to_string()),
+                    });
+                }
+                continue;
+            }
+            if self.dom.tag(child).is_none() {
+                continue;
+            }
+            let cs = self.style_for(child, row_style);
+            if cs.display == DisplayKind::None {
+                continue;
+            }
+            cells.push(TableCellSource {
+                dom: Some(child),
+                parent_style: row_style.clone(),
+                stray: cs.table_role != TableRole::Cell,
+                text: None,
+            });
+        }
+        TableRowSpec {
+            row_dom: Some(row),
+            row_style: row_style.clone(),
+            group,
+            cells,
+        }
+    }
+
+    /// An anonymous table around orphan cells/rows/groups (a
+    /// `table-cell` or `table-row` whose parent is not a table):
+    /// consecutive orphans share one anonymous table, per CSS
+    /// anonymous table object generation.
+    fn build_anonymous_table(
+        &mut self,
+        orphans: &[DomId],
+        parent_style: &ComputedStyle,
+    ) -> Option<TaffyId> {
+        let mut rows: Vec<TableRowSpec> = Vec::new();
+        let mut stray: Vec<TableCellSource> = Vec::new();
+        for &child in orphans {
+            let cs = self.style_for(child, parent_style);
+            match cs.table_role {
+                TableRole::Cell => stray.push(TableCellSource {
+                    dom: Some(child),
+                    parent_style: parent_style.clone(),
+                    stray: false,
+                    text: None,
+                }),
+                TableRole::Row => {
+                    if !stray.is_empty() {
+                        rows.push(TableRowSpec {
+                            row_dom: None,
+                            row_style: parent_style.clone(),
+                            group: None,
+                            cells: std::mem::take(&mut stray),
+                        });
+                    }
+                    rows.push(self.collect_row(child, &cs, None));
+                }
+                TableRole::HeaderGroup | TableRole::RowGroup | TableRole::FooterGroup => {
+                    if !stray.is_empty() {
+                        rows.push(TableRowSpec {
+                            row_dom: None,
+                            row_style: parent_style.clone(),
+                            group: None,
+                            cells: std::mem::take(&mut stray),
+                        });
+                    }
+                    rows.extend(self.collect_group_rows(child, &cs));
+                }
+                _ => {}
+            }
+        }
+        if !stray.is_empty() {
+            rows.push(TableRowSpec {
+                row_dom: None,
+                row_style: parent_style.clone(),
+                group: None,
+                cells: stray,
+            });
+        }
+        let mut style = parent_style.clone();
+        style.display = DisplayKind::Block;
+        style.table_role = TableRole::Table;
+        style.width = None;
+        style.height = None;
+        style.margin = [Spacing::Px(0.0); 4];
+        style.padding = [Spacing::Px(0.0); 4];
+        style.background = None;
+        style.border = Border::none();
+        self.build_table_grid(None, &style, Vec::new(), Vec::new(), rows)
+    }
+
+    /// The grid pre-pass shared by real and anonymous tables.
+    fn build_table_grid(
+        &mut self,
+        id: Option<DomId>,
+        style: &ComputedStyle,
+        captions: Vec<(DomId, ComputedStyle)>,
+        col_specs_in: Vec<Option<ColSpec>>,
+        rows: Vec<TableRowSpec>,
+    ) -> Option<TaffyId> {
+        let fixed = style.table_layout_fixed;
+        let collapse = style.border_collapse == BorderCollapse::Collapse;
+        let spacing = if collapse {
+            (0.0, 0.0)
+        } else {
+            style.border_spacing
+        };
+        let border_attr = id
+            .and_then(|t| self.dom.attr(t, "border"))
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| *v > 0.0);
+        // Placement: first-free-column per row, honouring
+        // colspan/rowspan occupancy.
+        struct Placed {
+            row: usize,
+            col: usize,
+            colspan: usize,
+            rowspan: usize,
+            source: TableCellSource,
+            cell_style: ComputedStyle,
+        }
+        let mut placed: Vec<Placed> = Vec::new();
+        let mut occupancy: Vec<Vec<bool>> = Vec::new();
+        let mut ncols = col_specs_in.len();
+        for (r, row) in rows.iter().enumerate() {
+            let mut col = 0usize;
+            for source in &row.cells {
+                let (colspan, rowspan, cell_style) = match source.dom {
+                    Some(dom) if !source.stray => (
+                        self.attr_span(dom, "colspan"),
+                        self.attr_span(dom, "rowspan"),
+                        self.style_for(dom, &source.parent_style),
+                    ),
+                    _ => (1, 1, anon_cell_style(&source.parent_style)),
+                };
+                while occupancy
+                    .get(r)
+                    .and_then(|occ| occ.get(col))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    col += 1;
+                }
+                for dr in 0..rowspan {
+                    let rr = r + dr;
+                    while occupancy.len() <= rr {
+                        occupancy.push(Vec::new());
+                    }
+                    if occupancy[rr].len() < col + colspan {
+                        occupancy[rr].resize(col + colspan, false);
+                    }
+                    for dc in 0..colspan {
+                        occupancy[rr][col + dc] = true;
+                    }
+                }
+                ncols = ncols.max(col + colspan);
+                placed.push(Placed {
+                    row: r,
+                    col,
+                    colspan,
+                    rowspan,
+                    source: source.clone(),
+                    cell_style,
+                });
+                col += colspan;
+            }
+        }
+        let nrows = rows.len().max(occupancy.len());
+        if ncols == 0 {
+            ncols = 1;
+        }
+        // Column specs: <col> first, then cell widths (fixed
+        // layout reads only the first row, per spec).
+        let mut col_specs: Vec<Option<ColSpec>> = col_specs_in;
+        col_specs.resize(ncols, None);
+        for cell in &placed {
+            if cell.colspan != 1 || (fixed && cell.row != 0) {
+                continue;
+            }
+            if let Some(spec) = col_spec_of(&cell.cell_style) {
+                let slot = &mut col_specs[cell.col];
+                *slot = Some(match (*slot, spec) {
+                    (None, s) => s,
+                    (Some(ColSpec::Px(a)), ColSpec::Px(b)) => ColSpec::Px(a.max(b)),
+                    (Some(ColSpec::Pct(a)), ColSpec::Pct(b)) => ColSpec::Pct(a.max(b)),
+                    (Some(existing), _) => existing,
+                });
+            }
+        }
+        // Percentages summing past 100% scale down proportionally
+        // (auto and fixed alike) so the columns fit the table.
+        let pct_sum: f32 = col_specs
+            .iter()
+            .filter_map(|s| match s {
+                Some(ColSpec::Pct(f)) => Some(*f),
+                _ => None,
+            })
+            .sum();
+        if pct_sum > 1.0 {
+            for spec in col_specs.iter_mut() {
+                if let Some(ColSpec::Pct(f)) = spec {
+                    *f /= pct_sum;
+                }
+            }
+        }
+        // Row minimum heights from cell/row height specs.
+        let mut row_min: Vec<f32> = vec![0.0; nrows];
+        for (r, row) in rows.iter().enumerate() {
+            if let Some(Dim::Px(h)) = row.row_style.height {
+                row_min[r] = row_min[r].max(h);
+            }
+        }
+        for cell in &placed {
+            if cell.rowspan == 1
+                && let Some(Dim::Px(h)) = cell.cell_style.height
+            {
+                let extra = if cell.cell_style.box_sizing == BoxSizingKind::BorderBox {
+                    0.0
+                } else {
+                    spacing_px_of(cell.cell_style.padding[0]) + spacing_px_of(cell.cell_style.padding[2])
+                };
+                row_min[cell.row] = row_min[cell.row].max(h + extra);
+            }
+        }
+        // Captions: top captions first, bottom captions last.
+        let (top_caps, bottom_caps): (Vec<_>, Vec<_>) = captions
+            .into_iter()
+            .partition(|(_, cs)| !cs.caption_side_bottom);
+        let caption_offset = top_caps.len();
+        // Build cell nodes.
+        let mut children: Vec<TaffyId> = Vec::new();
+        let mut cell_infos: Vec<TableCellInfo> = Vec::new();
+        let mut row_cells: Vec<Vec<TaffyId>> = vec![Vec::new(); nrows];
+        for cell in &placed {
+            let node = self.build_table_cell(cell.source.clone(), style, border_attr, collapse)?;
+            let mut ts = self.taffy.style(node).ok()?.clone();
+            ts.grid_column = Line {
+                start: grid_line((cell.col + 1) as i16),
+                end: grid_span(cell.colspan as u16),
+            };
+            ts.grid_row = Line {
+                start: grid_line((cell.row + caption_offset + 1) as i16),
+                end: grid_span(cell.rowspan as u16),
+            };
+            // The track sizes the cell: its own width/height
+            // became the column/row spec above.
+            ts.size.width = Dimension::auto();
+            ts.size.height = Dimension::auto();
+            ts.margin = taffy::Rect {
+                top: LengthPercentageAuto::length(0.0),
+                right: LengthPercentageAuto::length(0.0),
+                bottom: LengthPercentageAuto::length(0.0),
+                left: LengthPercentageAuto::length(0.0),
+            };
+            ts.justify_self = Some(AlignItems::STRETCH);
+            // Cell content alignment (vertical-align): middle /
+            // bottom become a flex column inside the stretched
+            // cell box, so the cell background/border still fill
+            // the row. Baseline aligns the cell box itself.
+            let va = cell.cell_style.vertical_align;
+            match va {
+                VerticalAlign::Baseline => {
+                    ts.align_self = Some(AlignItems::BASELINE);
+                }
+                VerticalAlign::Middle | VerticalAlign::Bottom | VerticalAlign::TextBottom => {
+                    ts.align_self = Some(AlignItems::STRETCH);
+                    let has_float = self.meta.get(&node).is_some_and(|m| {
+                        m.children.iter().any(|c| {
+                            self.meta
+                                .get(c)
+                                .is_some_and(|cm| cm.style.float != Float::None)
+                        })
+                    });
+                    if !has_float {
+                        ts.display = Display::Flex;
+                        ts.flex_direction = FlexDirection::Column;
+                        ts.justify_content = if va == VerticalAlign::Middle {
+                            JustifyContent::CENTER
+                        } else {
+                            JustifyContent::FLEX_END
+                        };
+                        ts.align_items = AlignItems::STRETCH;
+                    }
+                }
+                _ => {
+                    ts.align_self = Some(AlignItems::STRETCH);
+                }
+            }
+            self.taffy.set_style(node, ts).ok()?;
+            children.push(node);
+            cell_infos.push(TableCellInfo {
+                node,
+                col: cell.col,
+                span: cell.colspan,
+            });
+            if cell.row < nrows {
+                row_cells[cell.row].push(node);
+            }
+        }
+        // Caption nodes span every column.
+        let mut caption_nodes: Vec<(TaffyId, usize)> = Vec::new();
+        for (i, (cap, _)) in top_caps.iter().enumerate() {
+            let node = self.build_node(*cap, style)?;
+            caption_nodes.push((node, i));
+        }
+        for (i, (cap, _)) in bottom_caps.iter().enumerate() {
+            let node = self.build_node(*cap, style)?;
+            caption_nodes.push((node, caption_offset + nrows + i));
+        }
+        for (node, grid_row) in &caption_nodes {
+            let mut ts = self.taffy.style(*node).ok()?.clone();
+            ts.grid_column = Line {
+                start: grid_line(1),
+                end: grid_span(ncols as u16),
+            };
+            ts.grid_row = Line {
+                start: grid_line((grid_row + 1) as i16),
+                end: grid_span(1),
+            };
+            ts.size.width = Dimension::auto();
+            self.taffy.set_style(*node, ts).ok()?;
+            children.push(*node);
+        }
+        // Tracks.
+        let definite_width = style.width.is_some();
+        let tracks: Vec<GridTemplateComponent<String>> = col_specs
+            .iter()
+            .map(|spec| {
+                let (min, max) = match spec {
+                    Some(ColSpec::Px(v)) => {
+                        if fixed {
+                            (
+                                MinTrackSizingFunction::length(*v),
+                                MaxTrackSizingFunction::length(*v),
+                            )
+                        } else {
+                            // Auto layout: the spec is a floor;
+                            // longer content grows the column.
+                            (
+                                MinTrackSizingFunction::length(*v),
+                                MaxTrackSizingFunction::auto(),
+                            )
+                        }
+                    }
+                    Some(ColSpec::Pct(f)) => (
+                        MinTrackSizingFunction::percent(*f),
+                        MaxTrackSizingFunction::percent(*f),
+                    ),
+                    _ => {
+                        if fixed && definite_width {
+                            (
+                                MinTrackSizingFunction::auto(),
+                                MaxTrackSizingFunction::fr(1.0),
+                            )
+                        } else {
+                            (
+                                MinTrackSizingFunction::auto(),
+                                MaxTrackSizingFunction::auto(),
+                            )
+                        }
+                    }
+                };
+                GridTemplateComponent::Single(TrackSizingFunction { min, max })
+            })
+            .collect();
+        let mut row_tracks: Vec<GridTemplateComponent<String>> = Vec::new();
+        for _ in 0..caption_offset {
+            row_tracks.push(GridTemplateComponent::Single(TrackSizingFunction {
+                min: MinTrackSizingFunction::auto(),
+                max: MaxTrackSizingFunction::auto(),
+            }));
+        }
+        for r in 0..nrows {
+            let (min, max) = if row_min[r] > 0.0 {
+                (
+                    MinTrackSizingFunction::length(row_min[r]),
+                    MaxTrackSizingFunction::auto(),
+                )
+            } else {
+                (
+                    MinTrackSizingFunction::auto(),
+                    MaxTrackSizingFunction::auto(),
+                )
+            };
+            row_tracks.push(GridTemplateComponent::Single(TrackSizingFunction {
+                min,
+                max,
+            }));
+        }
+        for _ in 0..bottom_caps.len() {
+            row_tracks.push(GridTemplateComponent::Single(TrackSizingFunction {
+                min: MinTrackSizingFunction::auto(),
+                max: MaxTrackSizingFunction::auto(),
+            }));
+        }
+        // The table node itself: a grid. Width auto shrink-to-fits
+        // (a table does not fill its containing block like a div).
+        let mut ts = to_taffy_style(style, self.viewport);
+        ts.display = Display::Grid;
+        ts.grid_template_columns = tracks.into_iter().collect();
+        ts.grid_template_rows = row_tracks.into_iter().collect();
+        ts.gap = Size {
+            width: LengthPercentage::length(spacing.0),
+            height: LengthPercentage::length(spacing.1),
+        };
+        ts.justify_content = JustifyContent::STRETCH;
+        ts.align_content = AlignContent::STRETCH;
+        if style.width.is_none() {
+            ts.size.width = Dimension::fit_content();
+        }
+        if spacing.0 > 0.0 || spacing.1 > 0.0 {
+            // Border-spacing also applies around the outside.
+            let add = |lp: LengthPercentage, v: f32| {
+                LengthPercentage::length(lp.resolve_or_zero(None, |_, _| 0.0) + v)
+            };
+            ts.padding.left = add(ts.padding.left, spacing.0);
+            ts.padding.right = add(ts.padding.right, spacing.0);
+            ts.padding.top = add(ts.padding.top, spacing.1);
+            ts.padding.bottom = add(ts.padding.bottom, spacing.1);
+        }
+        let node = if children.is_empty() {
+            self.taffy.new_leaf_with_context(ts, None).ok()?
+        } else {
+            self.taffy.new_with_children(ts, &children).ok()?
+        };
+        // Synthetic row/group boxes (geometry = union of cells),
+        // synthesised in recollect: rows and groups are not grid
+        // items, so they have no taffy node of their own.
+        let mut synthetic: Vec<SyntheticTableBox> = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            if let Some(dom) = row.row_dom
+                && !row_cells[r].is_empty()
+            {
+                synthetic.push(SyntheticTableBox {
+                    dom,
+                    style: row.row_style.clone(),
+                    cells: row_cells[r].clone(),
+                });
+            }
+        }
+        let mut groups: Vec<(DomId, ComputedStyle, Vec<TaffyId>)> = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            if let Some((gdom, gstyle)) = &row.group {
+                if let Some(entry) = groups.iter_mut().find(|(d, _, _)| d == gdom) {
+                    entry.2.extend(row_cells[r].iter().copied());
+                } else {
+                    groups.push((*gdom, gstyle.clone(), row_cells[r].clone()));
+                }
+            }
+        }
+        for (dom, gstyle, cells) in groups {
+            if !cells.is_empty() {
+                synthetic.push(SyntheticTableBox {
+                    dom,
+                    style: gstyle,
+                    cells,
+                });
+            }
+        }
+        self.meta.insert(
+            node,
+            BoxMeta {
+                dom: id,
+                style: style.clone(),
+                children,
+                text: None,
+                svg_canvas: None,
+                marker: None,
+                table_info: Some(TableInfo {
+                    cols: col_specs
+                        .iter()
+                        .map(|s| s.unwrap_or(ColSpec::Auto))
+                        .collect(),
+                    spacing,
+                    fixed,
+                    cells: cell_infos,
+                    synthetic,
+                }),
+            },
+        );
+        Some(node)
+    }
+
+    /// Build one cell node, applying cellpadding / table border /
+    /// border-collapse adjustments to its meta + taffy style.
+    fn build_table_cell(
+        &mut self,
+        source: TableCellSource,
+        table_style: &ComputedStyle,
+        border_attr: Option<f32>,
+        collapse: bool,
+    ) -> Option<TaffyId> {
+        let node = if let Some(text) = &source.text {
+            let cell_style = anon_cell_style(&source.parent_style);
+            let leaf = LeafText {
+                spans: vec![TextSpan {
+                    text: text.clone(),
+                    color: cell_style.color,
+                    bold: cell_style.bold,
+                    font_family: cell_style.font_family.clone(),
+                    font_style: cell_style.font_style,
+                    font_weight: cell_style.font_weight,
+                    font_size: cell_style.font_size,
+                    dom: None,
+                    text_node: None,
+                    vertical_align: VerticalAlign::Baseline,
+                }],
+                font_size: cell_style.font_size,
+                line_height: cell_style.line_height,
+                shaped: None,
+                control_width: None,
+                single_line: false,
+                line_clamp: None,
+                atomics: Vec::new(),
+                letter_spacing: cell_style.letter_spacing,
+                word_spacing: cell_style.word_spacing,
+                word_break: cell_style.word_break,
+                overflow_wrap: cell_style.overflow_wrap,
+                direction: cell_style.direction,
+                line_height_normal: cell_style.line_height_normal,
+            };
+            let node = self
+                .taffy
+                .new_leaf_with_context(
+                    to_taffy_style(&cell_style, self.viewport),
+                    Some(leaf.clone()),
+                )
+                .ok()?;
+            self.meta.insert(
+                node,
+                BoxMeta {
+                    dom: None,
+                    style: cell_style,
+                    children: Vec::new(),
+                    text: Some(leaf),
+                    svg_canvas: None,
+                    marker: None,
+                    table_info: None,
+                },
+            );
+            self.leaves.push(node);
+            node
+        } else if source.stray {
+            // Anonymous cell wrapping stray content.
+            let inner = self.build_node(source.dom?, &source.parent_style)?;
+            let cell_style = anon_cell_style(&source.parent_style);
+            let node = self
+                .taffy
+                .new_with_children(to_taffy_style(&cell_style, self.viewport), &[inner])
+                .ok()?;
+            self.meta.insert(
+                node,
+                BoxMeta {
+                    dom: None,
+                    style: cell_style,
+                    children: vec![inner],
+                    text: None,
+                    svg_canvas: None,
+                    marker: None,
+                    table_info: None,
+                },
+            );
+            node
+        } else {
+            self.build_node(source.dom?, &source.parent_style)?
+        };
+        // Adjustments that need the built meta style.
+        let mut changed = false;
+        if let Some(m) = self.meta.get_mut(&node) {
+            // cellpadding replaces the UA 1px cell padding (an
+            // author padding different from the UA default wins).
+            if let Some(pad) = table_style.table_cellpadding
+                && m.style.padding == [Spacing::Px(1.0); 4]
+            {
+                m.style.padding = [Spacing::Px(pad); 4];
+                changed = true;
+            }
+            // `border` attribute: cells get a 1px inset border
+            // when they have no author border.
+            if border_attr.is_some()
+                && m.style
+                    .border
+                    .widths
+                    .iter()
+                    .all(|w| *w == CssLength::Px(0.0))
+            {
+                m.style.border.widths = [CssLength::Px(1.0); 4];
+                m.style.border.styles = [BorderStyle::Inset; 4];
+                changed = true;
+            }
+            if collapse {
+                // Collapsed borders share one grid line: halve
+                // each cell's border so neighbours sum to one.
+                for w in m.style.border.widths.iter_mut() {
+                    if let CssLength::Px(v) = w {
+                        *v /= 2.0;
+                    }
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            let style = self.meta.get(&node)?.style.clone();
+            let mut ts = to_taffy_style(&style, self.viewport);
+            // Preserve grid placement set by the caller later —
+            // this runs before placement, so a fresh style is fine.
+            ts.size.width = Dimension::auto();
+            ts.size.height = Dimension::auto();
+            self.taffy.set_style(node, ts).ok()?;
+        }
+        Some(node)
     }
 
     /// Turn accumulated inline spans into a taffy text leaf (an
@@ -8625,6 +10530,10 @@ impl<'a, 't> Builder<'a, 't> {
             atomics: std::mem::take(atomics),
             letter_spacing: parent_style.letter_spacing,
             word_spacing: parent_style.word_spacing,
+            word_break: parent_style.word_break,
+            overflow_wrap: parent_style.overflow_wrap,
+            direction: parent_style.direction,
+            line_height_normal: parent_style.line_height_normal,
         };
         let node = self
             .taffy
@@ -8639,6 +10548,7 @@ impl<'a, 't> Builder<'a, 't> {
                 text: Some(leaf),
                 svg_canvas: None,
                 marker: None,
+                table_info: None,
             },
         );
         self.leaves.push(node);
@@ -8652,9 +10562,9 @@ impl<'a, 't> Builder<'a, 't> {
 /// U+2007), which `process_text` preserves at the end of the
 /// collapsed text and already separates the runs.
 fn ends_with_collapsible_ws(text: &str) -> bool {
-    text.chars().last().is_some_and(|c| {
-        c.is_whitespace() && c != '\u{00A0}' && c != '\u{202F}' && c != '\u{2007}'
-    })
+    text.chars()
+        .last()
+        .is_some_and(|c| c.is_whitespace() && c != '\u{00A0}' && c != '\u{202F}' && c != '\u{2007}')
 }
 
 /// Apply `white-space` to one text node before shaping. `normal`
@@ -8784,18 +10694,22 @@ fn process_text(text: &str, ws: WhiteSpace) -> Option<String> {
 
 // ---- R11 pre-shaping ----
 
-// One rayon worker's `FontSystem`, created lazily per pool thread.
-// `FontSystem::new()` loads the system fonts (see the module docs);
-// every worker therefore sees the same font set as the owner thread.
-// Webfonts must be injected into every instance via
-// `FontSystem::new_with_fonts` from shared `fontdb::Source`s — no
-// webfonts are loaded anywhere yet, so plain `new()` is consistent.
+// One rayon worker's `FontSystem`, created lazily per pool thread,
+// plus the set of `@font-face` registry faces it has synced
+// (Stage 3: webfonts reach workers through the shared registry,
+// in registration order, before every shape).
 thread_local! {
-    static WORKER_FONT_SYSTEM: RefCell<FontSystem> = RefCell::new(FontSystem::new());
+    static WORKER_FONT_SYSTEM: RefCell<(FontSystem, HashSet<u64>)> =
+        RefCell::new((FontSystem::new(), HashSet::new()));
 }
 
 fn with_worker_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
-    WORKER_FONT_SYSTEM.with(|fs| f(&mut fs.borrow_mut()))
+    WORKER_FONT_SYSTEM.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let (fs, loaded) = &mut *cell;
+        font::sync_web_fonts(fs, loaded);
+        f(fs)
+    })
 }
 
 /// Serialising `FontSystem` for single-threaded / test paths ONLY.
@@ -8803,17 +10717,19 @@ fn with_worker_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
 /// across tabs for no benefit (the measure path is already serial).
 /// Kept so a debug harness can shape without a rayon pool.
 #[allow(dead_code)]
-pub struct SharedFontSystem(pub std::sync::Mutex<FontSystem>);
+pub struct SharedFontSystem(pub std::sync::Mutex<(FontSystem, HashSet<u64>)>);
 
 #[allow(dead_code)]
 impl SharedFontSystem {
     pub fn new() -> Self {
-        SharedFontSystem(std::sync::Mutex::new(FontSystem::new()))
+        SharedFontSystem(std::sync::Mutex::new((FontSystem::new(), HashSet::new())))
     }
 
     pub fn shape_text(&self, leaf: &LeafText) -> ShapedText {
-        let mut fs = self.0.lock().expect("font system lock");
-        shape_text(&mut fs, leaf)
+        let mut guard = self.0.lock().expect("font system lock");
+        let (fs, loaded) = &mut *guard;
+        font::sync_web_fonts(fs, loaded);
+        shape_text(fs, leaf)
     }
 }
 
@@ -8823,84 +10739,373 @@ impl Default for SharedFontSystem {
     }
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32,
+        0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0x20000..=0x2FA1F)
+}
+
+fn is_thai_char(c: char) -> bool {
+    matches!(c as u32, 0x0E00..=0x0E7F)
+}
+
+/// Thai break heuristic (Stage 3): UAX #14 as implemented by
+/// unicode-linebreak resolves Thai (class SA) to AL, so it offers
+/// NO breaks inside Thai text — real engines use a dictionary.
+/// This syllable-ish approximation allows a break before a Thai
+/// consonant unless the previous character is a leading vowel
+/// (เ แ โ ใ ไ, which binds to the following consonant) and never
+/// before a combining mark / following vowel. It over-breaks
+/// (a final consonant can start a fragment) but wraps and
+/// min-content stay sane instead of overflowing; a dictionary
+/// segmenter is the honest upgrade.
+fn thai_break_before(prev: char, next: char) -> bool {
+    if !is_thai_char(prev) || !is_thai_char(next) {
+        return false;
+    }
+    // Leading vowels bind forward.
+    if matches!(prev, '\u{0E40}'..='\u{0E44}') {
+        return false;
+    }
+    // Next must be a consonant (not a vowel sign / tone mark).
+    matches!(next, '\u{0E01}'..='\u{0E2E}')
+}
+
+/// UAX #14 soft-break opportunities inside one segment, as byte
+/// offsets (relative to the segment) where a line may break BEFORE
+/// the character at that offset. Tailored by `word-break`:
+/// `keep-all` drops CJK/Thai-internal breaks, `break-all` /
+/// `break-word` / `overflow-wrap: anywhere` are handled by the
+/// caller at cluster granularity (every cluster may break).
+fn break_opportunities(seg_text: &str, word_break: WordBreak) -> HashSet<usize> {
+    let mut out: HashSet<usize> = HashSet::new();
+    for (offset, kind) in unicode_linebreak::linebreaks(seg_text) {
+        if kind == unicode_linebreak::BreakOpportunity::Allowed
+            && offset > 0
+            && offset < seg_text.len()
+        {
+            out.insert(offset);
+        }
+    }
+    // Thai dictionary-less breaks (see thai_break_before).
+    let mut prev: Option<char> = None;
+    for (i, c) in seg_text.char_indices() {
+        if let Some(p) = prev
+            && thai_break_before(p, c)
+        {
+            out.insert(i);
+        }
+        prev = Some(c);
+    }
+    if word_break == WordBreak::KeepAll {
+        out.retain(|&offset| {
+            let before = seg_text[..offset].chars().last().unwrap_or('\0');
+            let after = seg_text[offset..].chars().next().unwrap_or('\0');
+            !((is_cjk_char(before) && is_cjk_char(after))
+                || (is_thai_char(before) && is_thai_char(after)))
+        });
+    }
+    out
+}
+
+/// One shaped glyph cluster in logical order.
+struct Cluster {
+    start: usize, // byte offset in the leaf's concatenated text
+    end: usize,
+    advance: f32,
+    is_space: bool,
+}
+
 /// Shape one leaf's text once, at unconstrained width, into plain
-/// `Send` data. Word advances come from the shaped glyphs' `x`/`w`
-/// (glyph clusters carry byte offsets into the run text, so word
-/// boundaries are exact); `max_content` is the widest run's `line_w`.
+/// `Send` data (Stage 3 rewrite): per-span fonts, UAX #14 break
+/// opportunities shared by measure/min-content/planner, logical
+/// cluster order (RTL glyphs arrive in visual order from cosmic —
+/// advances are summed from glyph widths, never from x deltas, so
+/// direction cannot corrupt word widths), and real font metrics.
 fn shape_text(font_system: &mut FontSystem, leaf: &LeafText) -> ShapedText {
     let full_text: String = leaf.spans.iter().map(|s| s.text.as_str()).collect();
-    let line_count = full_text.split('\n').count().max(1);
-    let mut segments: Vec<Vec<WordAdvance>> = vec![Vec::new(); line_count];
-    let mut space_width = leaf.font_size * 0.25;
+    let seg_texts: Vec<&str> = full_text.split('\n').collect();
+    let line_count = seg_texts.len().max(1);
+    let mut seg_starts: Vec<usize> = Vec::with_capacity(line_count);
+    {
+        let mut off = 0usize;
+        for seg in &seg_texts {
+            seg_starts.push(off);
+            off += seg.len() + 1;
+        }
+    }
+    let mut clusters: Vec<Vec<Cluster>> = (0..line_count).map(|_| Vec::new()).collect();
+    let mut space_width: Option<f32> = None;
     let mut max_content = 0.0f32;
     if !full_text.is_empty() {
         let mut buffer = Buffer::new(
             font_system,
-            Metrics::new(leaf.font_size, leaf.line_height),
+            Metrics::new(leaf.font_size.max(1.0), leaf.line_height.max(1.0)),
         );
-        set_buffer_text(&mut buffer, leaf);
+        let prefix = set_buffer_text(font_system, &mut buffer, leaf, None);
         buffer.set_size(None, None);
+        buffer.set_wrap(cosmic_text::Wrap::None);
         buffer.shape_until_scroll(font_system, false);
         for run in buffer.layout_runs() {
             max_content = max_content.max(run.line_w);
-            let seg = &mut segments[run.line_i.min(line_count - 1)];
-            let mut word_start_x: Option<f32> = None;
-            let mut word_end_x = 0.0f32;
-            let close_word = |seg: &mut Vec<WordAdvance>,
-                                  word_start_x: &mut Option<f32>,
-                                  word_end_x: f32,
-                                  trailing_space: bool| {
-                if let Some(sx) = word_start_x.take() {
-                    seg.push(WordAdvance {
-                        advance: (word_end_x - sx).max(0.0),
-                        trailing_space,
-                    });
-                }
-            };
+            let seg_i = run.line_i.min(line_count - 1);
+            // run.text is the source line INCLUDING the direction
+            // prefix on the first line; glyph offsets are into it.
+            let line_prefix = if seg_i == 0 { prefix } else { 0 };
             for g in run.glyphs {
-                let cluster = run.text.get(g.start..g.end).unwrap_or("");
-                if cluster.chars().all(|c| c == ' ' || c == '\t') {
-                    // A space glyph ends the current word.
-                    if g.w > 0.0 {
-                        space_width = g.w;
-                    }
-                    close_word(seg, &mut word_start_x, word_end_x, true);
-                } else {
-                    if word_start_x.is_none() {
-                        word_start_x = Some(g.x);
-                    }
-                    word_end_x = g.x + g.w;
+                if g.end <= line_prefix {
+                    continue; // the direction mark itself
                 }
+                let start = seg_starts[seg_i] + g.start.saturating_sub(line_prefix);
+                let end = seg_starts[seg_i] + g.end.saturating_sub(line_prefix);
+                let cluster = full_text.get(start..end).unwrap_or("");
+                let is_space =
+                    !cluster.is_empty() && cluster.chars().all(|c| c == ' ' || c == '\t');
+                if is_space && g.w > 0.0 {
+                    space_width = Some(g.w);
+                }
+                clusters[seg_i].push(Cluster {
+                    start,
+                    end,
+                    advance: g.w,
+                    is_space,
+                });
             }
-            close_word(seg, &mut word_start_x, word_end_x, false);
+        }
+        for seg in clusters.iter_mut() {
+            seg.sort_by_key(|c| c.start);
         }
     }
-    let min_content = segments
-        .iter()
-        .flatten()
-        .map(|w| w.advance)
-        .fold(0.0f32, f32::max);
-    // Record 97: `word-spacing` adds to every inter-word gap.
-    // The space glyph's width already carries `letter-spacing`
-    // (the shaper adds it after every glyph, spaces included),
-    // so word-spacing is the only extra term — and it can be
-    // negative (Wikipedia's `-4px`), clamped so a gap never
-    // goes below zero.
-    let space_width = (space_width + leaf.word_spacing).max(0.0);
+    // A leaf with no space still needs the real space advance for
+    // wrap arithmetic when fragments join: shape one in the
+    // primary span's font instead of guessing 0.25em.
+    let space_width = match space_width {
+        Some(w) => w,
+        None => measure_space_width(font_system, leaf),
+    };
+
+    let glyph_min = matches!(leaf.word_break, WordBreak::BreakAll | WordBreak::BreakWord)
+        || leaf.overflow_wrap == OverflowWrap::Anywhere;
+    let glyph_wrap = glyph_min || leaf.overflow_wrap == OverflowWrap::BreakWord;
+    let mut segments: Vec<Vec<WordAdvance>> = vec![Vec::new(); line_count];
+    let mut fragments: Vec<Vec<WordAdvance>> = vec![Vec::new(); line_count];
+    for (seg_i, seg_clusters) in clusters.iter().enumerate() {
+        let seg_text = seg_texts.get(seg_i).copied().unwrap_or("");
+        let breaks = break_opportunities(seg_text, leaf.word_break);
+        let seg_start = seg_starts[seg_i];
+        // Words: space-separated runs.
+        let mut word: Option<(usize, usize, f32)> = None; // start, end, advance
+        // Fragments: UAX #14 (or per-cluster) runs.
+        let mut frag: Option<(usize, usize, f32)> = None;
+        let flush_word = |word: &mut Option<(usize, usize, f32)>,
+                              trailing: bool,
+                              segments: &mut Vec<WordAdvance>| {
+            if let Some((start, end, advance)) = word.take() {
+                segments.push(WordAdvance {
+                    advance,
+                    trailing_space: trailing,
+                    start,
+                    end,
+                });
+            }
+        };
+        let flush_frag = |frag: &mut Option<(usize, usize, f32)>,
+                              trailing: bool,
+                              fragments: &mut Vec<WordAdvance>| {
+            if let Some((start, end, advance)) = frag.take() {
+                fragments.push(WordAdvance {
+                    advance,
+                    trailing_space: trailing,
+                    start,
+                    end,
+                });
+            }
+        };
+        for cluster in seg_clusters {
+            if cluster.is_space {
+                flush_word(&mut word, true, &mut segments[seg_i]);
+                flush_frag(&mut frag, true, &mut fragments[seg_i]);
+                continue;
+            }
+            match &mut word {
+                Some((_, end, advance)) => {
+                    *end = cluster.end;
+                    *advance += cluster.advance;
+                }
+                None => word = Some((cluster.start, cluster.end, cluster.advance)),
+            }
+            match &mut frag {
+                Some((_, end, advance)) => {
+                    *end = cluster.end;
+                    *advance += cluster.advance;
+                }
+                None => frag = Some((cluster.start, cluster.end, cluster.advance)),
+            }
+            // Break after this cluster? UAX #14 opportunities are
+            // byte offsets in the segment; the cluster end must
+            // land exactly on one (a ligature spanning the break
+            // point suppresses it, as in real engines).
+            let rel_end = cluster.end - seg_start;
+            if glyph_wrap || breaks.contains(&rel_end) {
+                flush_frag(&mut frag, false, &mut fragments[seg_i]);
+            }
+        }
+        flush_word(&mut word, false, &mut segments[seg_i]);
+        flush_frag(&mut frag, false, &mut fragments[seg_i]);
+    }
+    // min-content: widest fragment, except overflow-wrap:break-word
+    // whose emergency breaks do not count (widest word instead).
+    let min_content = if leaf.overflow_wrap == OverflowWrap::BreakWord && !glyph_min {
+        segments
+            .iter()
+            .flatten()
+            .map(|w| w.advance)
+            .fold(0.0f32, f32::max)
+    } else {
+        fragments
+            .iter()
+            .flatten()
+            .map(|f| f.advance)
+            .fold(0.0f32, f32::max)
+    };
+    // Real metrics: the strut (block font) and every span font;
+    // the line box must fit the tallest inline box.
+    let (ascent, descent, x_height, normal_line_height) = leaf_font_metrics(font_system, leaf);
+    let line_height = if leaf.line_height_normal {
+        normal_line_height.max(1.0)
+    } else {
+        leaf.line_height
+    };
     ShapedText {
         segments,
-        space_width,
+        fragments,
+        // Record 97: `word-spacing` adds to every inter-word gap.
+        space_width: (space_width + leaf.word_spacing).max(0.0),
         min_content,
         max_content,
-        line_height: leaf.line_height,
+        line_height,
+        ascent,
+        descent,
+        x_height,
+        normal_line_height,
     }
+}
+
+/// (ascent, descent, x-height, normal line height) in px for a
+/// leaf: max over the strut font and each span's font at its own
+/// size. Falls back to em fractions only when no face resolves at
+/// all (no fonts installed — shaping produced nothing either).
+fn leaf_font_metrics(
+    font_system: &mut FontSystem,
+    leaf: &LeafText,
+) -> (f32, f32, f32, f32) {
+    let mut ascent = 0.0f32;
+    let mut descent = 0.0f32;
+    let mut x_height = 0.0f32;
+    let mut normal = 0.0f32;
+    let mut consider = |m: font::FontMetricsPx| {
+        ascent = ascent.max(m.ascent);
+        descent = descent.max(m.descent);
+        if let Some(xh) = m.x_height {
+            x_height = x_height.max(xh);
+        }
+        normal = normal.max(m.normal_line_height);
+    };
+    // Strut: first span's family at the block size (the block's own
+    // family list rides its spans; bare text spans carry it).
+    if let Some(span) = leaf.spans.first() {
+        let choice = font::resolve_family(
+            font_system,
+            &span.font_family,
+            span.font_weight,
+            span.font_style,
+            None,
+        );
+        if let Some(m) = font::font_metrics(
+            font_system,
+            &choice,
+            span.font_weight,
+            span.font_style,
+            leaf.font_size,
+        ) {
+            consider(m);
+        }
+    }
+    for span in &leaf.spans {
+        if span.text.trim().is_empty() {
+            continue;
+        }
+        let choice = font::resolve_family(
+            font_system,
+            &span.font_family,
+            span.font_weight,
+            span.font_style,
+            span.text.chars().next(),
+        );
+        if let Some(m) = font::font_metrics(
+            font_system,
+            &choice,
+            span.font_weight,
+            span.font_style,
+            span.font_size,
+        ) {
+            consider(m);
+        }
+    }
+    if normal <= 0.0 {
+        // No resolvable face: keep the old em-fraction shape so
+        // layout still produces a line box.
+        let size = leaf.font_size.max(1.0);
+        return (size * 0.8, size * 0.2, size * 0.5, size * 1.2);
+    }
+    if x_height <= 0.0 {
+        x_height = ascent * 0.5;
+    }
+    (ascent, descent, x_height, normal)
+}
+
+/// Advance of one space in the leaf's primary font, shaped.
+fn measure_space_width(font_system: &mut FontSystem, leaf: &LeafText) -> f32 {
+    let Some(span) = leaf.spans.first() else {
+        return leaf.font_size * 0.25;
+    };
+    let choice = font::resolve_family(
+        font_system,
+        &span.font_family,
+        span.font_weight,
+        span.font_style,
+        Some(' '),
+    );
+    let mut buffer = Buffer::new(
+        font_system,
+        Metrics::new(span.font_size.max(1.0), span.font_size.max(1.0)),
+    );
+    let attrs = Attrs::new()
+        .family(choice.as_family())
+        .weight(Weight(span.font_weight))
+        .style(match span.font_style {
+            FontStyle::Normal => cosmic_text::Style::Normal,
+            FontStyle::Italic => cosmic_text::Style::Italic,
+            FontStyle::Oblique => cosmic_text::Style::Oblique,
+        });
+    buffer.set_text(" ", &attrs, Shaping::Advanced, None);
+    buffer.set_size(None, None);
+    buffer.set_wrap(cosmic_text::Wrap::None);
+    buffer.shape_until_scroll(font_system, false);
+    buffer
+        .layout_runs()
+        .next()
+        .map(|r| r.line_w)
+        .filter(|w| *w > 0.0)
+        .unwrap_or(leaf.font_size * 0.25)
 }
 
 /// Pre-shape pass (R11, option A): shape each *distinct* text run
 /// once, in parallel over rayon's pool (one `FontSystem` per worker),
-/// and store the plain `Send` result in the leaf contexts. Runs are
-/// deduplicated by (text, font size, line height, bold pattern) so
-/// repeated paragraphs shape once. Runs the cache keyed by that hash.
+/// and store the plain `Send` result in the leaf contexts. The
+/// dedup key covers everything shaping reads (Stage 3: per-span
+/// family/style/weight/size, direction, line-height mode, and the
+/// `@font-face` registry generation).
 fn preshape_leaves(
     taffy: &mut TaffyTree<NodeContext>,
     meta: &mut HashMap<TaffyId, BoxMeta>,
@@ -8916,16 +11121,30 @@ fn preshape_leaves(
         for span in &leaf.spans {
             span.text.hash(&mut hasher);
             span.bold.hash(&mut hasher);
+            span.font_family.hash(&mut hasher);
+            (span.font_style as u8).hash(&mut hasher);
+            span.font_weight.hash(&mut hasher);
+            span.font_size.to_bits().hash(&mut hasher);
         }
         leaf.font_size.to_bits().hash(&mut hasher);
         leaf.line_height.to_bits().hash(&mut hasher);
+        leaf.line_height_normal.hash(&mut hasher);
+        (leaf.direction as u8).hash(&mut hasher);
         // Record 97: spacing changes the shaped advances, so
         // leaves that differ only in spacing must not share a
         // shaped result.
         leaf.letter_spacing.to_bits().hash(&mut hasher);
         leaf.word_spacing.to_bits().hash(&mut hasher);
+        // Stage 2: break modes change min-content/fragments.
+        (leaf.word_break as u8).hash(&mut hasher);
+        (leaf.overflow_wrap as u8).hash(&mut hasher);
+        font::web_font_generation().hash(&mut hasher);
         let key = hasher.finish();
-        unique.entry(key).or_insert_with(|| (leaf, Vec::new())).1.push(id);
+        unique
+            .entry(key)
+            .or_insert_with(|| (leaf, Vec::new()))
+            .1
+            .push(id);
     }
     // Parallel shape: each worker owns its FontSystem (thread_local).
     let shaped: Vec<(Vec<TaffyId>, Arc<ShapedText>)> = unique
@@ -8939,16 +11158,22 @@ fn preshape_leaves(
         .collect();
     // Write the shaped data back into the meta map and the taffy
     // node contexts (both must agree — measure reads the context).
+    // `line-height: normal` resolves here: the leaf's placeholder
+    // becomes the font's real normal line height everywhere.
     for (ids, shaped) in shaped {
         for id in ids {
             if let Some(m) = meta.get_mut(&id)
-                && let Some(leaf) = m.text.as_mut() {
-                    leaf.shaped = Some(shaped.clone());
-                }
+                && let Some(leaf) = m.text.as_mut()
+            {
+                leaf.shaped = Some(shaped.clone());
+                leaf.line_height = shaped.line_height;
+            }
             if let Some(ctx) = taffy.get_node_context_mut(id)
-                && let Some(leaf) = ctx.as_mut() {
-                    leaf.shaped = Some(shaped.clone());
-                }
+                && let Some(leaf) = ctx.as_mut()
+            {
+                leaf.shaped = Some(shaped.clone());
+                leaf.line_height = shaped.line_height;
+            }
         }
     }
 }
@@ -8978,6 +11203,105 @@ fn preshape_leaves(
 /// path and the line-box height feedback (Stage 26, compat round
 /// 2): border-box accounting around [`measure_text`]. A plain `fn`
 /// so all call sites share one.
+/// Intrinsic (min/max-content) width estimate of a built subtree
+/// (Stage 2): text leaves answer from their shaped data; blocks
+/// take their widest child, flex rows sum theirs, tables sum
+/// their specified columns. Padding/border/margins in px count;
+/// percentages are ignored (no basis at this stage). Used for
+/// intrinsic min/max keywords, fit-content limits and table
+/// column shrink floors — an estimate, not a second layout.
+fn intrinsic_width(
+    meta: &HashMap<TaffyId, BoxMeta>,
+    node: TaffyId,
+    max_content: bool,
+    depth: usize,
+) -> f32 {
+    if depth > 64 {
+        return 0.0;
+    }
+    let Some(m) = meta.get(&node) else {
+        return 0.0;
+    };
+    let pad_x = spacing_px_of(m.style.padding[1]) + spacing_px_of(m.style.padding[3]);
+    let border_x = [1usize, 3]
+        .iter()
+        .map(|&i| match m.style.border.widths[i] {
+            CssLength::Px(v) => v,
+            _ => 0.0,
+        })
+        .sum::<f32>();
+    let extras = pad_x + border_x;
+    if let Some(leaf) = &m.text {
+        let content = match leaf.control_width {
+            Some(w) => w,
+            None => leaf
+                .shaped
+                .as_ref()
+                .map(|sh| {
+                    if max_content {
+                        sh.max_content
+                    } else {
+                        sh.min_content
+                    }
+                })
+                .unwrap_or(0.0),
+        };
+        return content + extras;
+    }
+    if let Some(Dim::Px(w)) = m.style.width {
+        return if m.style.box_sizing == BoxSizingKind::BorderBox {
+            w
+        } else {
+            w + extras
+        };
+    }
+    let child_width = |c: &TaffyId| -> f32 {
+        let margin = meta
+            .get(c)
+            .map(|cm| spacing_px_of(cm.style.margin[1]) + spacing_px_of(cm.style.margin[3]))
+            .unwrap_or(0.0);
+        intrinsic_width(meta, *c, max_content, depth + 1) + margin
+    };
+    let content = if let Some(info) = &m.table_info {
+        // Sum per-column widest cell (specified px floors it).
+        let mut cols = vec![0.0f32; info.cols.len()];
+        for (i, spec) in info.cols.iter().enumerate() {
+            if let ColSpec::Px(v) = spec {
+                cols[i] = *v;
+            }
+        }
+        for cell in &info.cells {
+            if cell.span == 1 && cell.col < cols.len() {
+                cols[cell.col] =
+                    cols[cell.col].max(intrinsic_width(meta, cell.node, max_content, depth + 1));
+            }
+        }
+        cols.iter().sum::<f32>() + info.spacing.0 * (info.cols.len() + 1) as f32
+    } else if m.style.display == DisplayKind::Flex
+        && matches!(
+            m.style.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        )
+    {
+        let gap = match m.style.grid_gap.1 {
+            Dim::Px(v) => v,
+            _ => 0.0,
+        };
+        m.children.iter().map(child_width).sum::<f32>()
+            + gap * m.children.len().saturating_sub(1) as f32
+    } else {
+        m.children.iter().map(child_width).fold(0.0f32, f32::max)
+    };
+    let mut result = content + extras;
+    if let Some(Dim::Px(min)) = m.style.min_width {
+        result = result.max(min);
+    }
+    if let Some(Dim::Px(max)) = m.style.max_width {
+        result = result.min(max);
+    }
+    result
+}
+
 fn measure_node(
     input: LayoutInput,
     _node: TaffyId,
@@ -8990,8 +11314,12 @@ fn measure_node(
     // comment. No calc values reach taffy padding/border
     // (`spacing_value` evaluates them first), so the calc resolver
     // is a constant zero.
-    let padding = style.padding.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
-    let border = style.border.resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+    let padding = style
+        .padding
+        .resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+    let border = style
+        .border
+        .resolve_or_zero(input.parent_size.width, |_, _| 0.0);
     let pad_x = padding.left + padding.right + border.left + border.right;
     let pad_y = padding.top + padding.bottom + border.top + border.bottom;
     // A floated leaf is measured by taffy with NO known dimensions:
@@ -9011,12 +11339,49 @@ fn measure_node(
                 _ => input.parent_size.width.unwrap_or(0.0),
             },
         ),
-        height: definite_dimension(
-            style.size.height,
-            input.parent_size.height.unwrap_or(0.0),
-        ),
+        height: definite_dimension(style.size.height, input.parent_size.height.unwrap_or(0.0)),
     };
-    measure_text(ctx, input, pad_x, pad_y, style_size)
+    let mut out = measure_text(ctx, input, pad_x, pad_y, style_size);
+    // Stage 2: taffy's leaf path does not clamp the measured
+    // size by min/max-size (an empty `min-height: 100%` div
+    // measured 0 tall). Clamp here, resolving percentages
+    // against the parent size taffy handed us.
+    let clamp_axis = |v: f32,
+                      min: LengthPercentageAuto,
+                      max: LengthPercentageAuto,
+                      basis: Option<f32>|
+     -> f32 {
+        let resolve = |d: LengthPercentageAuto| -> Option<f32> {
+            match d.expand() {
+                taffy::ExpandedLengthPercentageAuto::Length(x) => Some(x),
+                taffy::ExpandedLengthPercentageAuto::Percent(f) => {
+                    basis.map(|b| f * b)
+                }
+                _ => None,
+            }
+        };
+        let mut v = v;
+        if let Some(lo) = resolve(min) {
+            v = v.max(lo);
+        }
+        if let Some(hi) = resolve(max) {
+            v = v.min(hi);
+        }
+        v
+    };
+    out.size.width = clamp_axis(
+        out.size.width,
+        style.min_size.width,
+        style.max_size.width,
+        input.parent_size.width,
+    );
+    out.size.height = clamp_axis(
+        out.size.height,
+        style.min_size.height,
+        style.max_size.height,
+        input.parent_size.height,
+    );
+    out
 }
 
 /// A style size as a concrete pixel value when it is a plain length
@@ -9049,11 +11414,7 @@ fn block_container(taffy: &TaffyTree<NodeContext>, node: TaffyId) -> Option<Taff
 
 /// Whether `node` is `ancestor` or a descendant of it (taffy
 /// parent walk).
-fn is_descendant_or_self(
-    taffy: &TaffyTree<NodeContext>,
-    node: TaffyId,
-    ancestor: TaffyId,
-) -> bool {
+fn is_descendant_or_self(taffy: &TaffyTree<NodeContext>, node: TaffyId, ancestor: TaffyId) -> bool {
     let mut cur = Some(node);
     while let Some(c) = cur {
         if c == ancestor {
@@ -9168,15 +11529,12 @@ fn measure_text(
             }
             AvailableSpace::MinContent => (
                 min_content + pad_x,
-                known_h.unwrap_or_else(|| {
-                    wrap_height(shaped, min_content.max(1.0)) + pad_y
-                }),
+                known_h.unwrap_or_else(|| wrap_height(shaped, min_content.max(1.0)) + pad_y),
             ),
             AvailableSpace::MaxContent => (
                 max_content + pad_x,
-                known_h.unwrap_or_else(|| {
-                    shaped.segments.len() as f32 * shaped.line_height + pad_y
-                }),
+                known_h
+                    .unwrap_or_else(|| shaped.segments.len() as f32 * shaped.line_height + pad_y),
             ),
         },
     };
@@ -9292,6 +11650,10 @@ fn slice_spans(spans: &[TextSpan], start: usize, end: usize) -> Vec<TextSpan> {
             text: span.text[from..to].to_string(),
             color: span.color,
             bold: span.bold,
+            font_family: span.font_family.clone(),
+            font_style: span.font_style,
+            font_weight: span.font_weight,
+            font_size: span.font_size,
             dom: span.dom,
             text_node: span.text_node,
             vertical_align: span.vertical_align,
@@ -9418,6 +11780,11 @@ fn atomic_resolved_size(a: &AtomicItem, content_w: f32, viewport: (f32, f32)) ->
     let (iw, ih) = a.intrinsic;
     let w = a.width.map(|d| resolve_dim(d, content_w, viewport));
     let h = a.height.map(|d| resolve_dim(d, content_w, viewport));
+    // Iframe axes are independent: an auto axis is the 300/150
+    // default, never aspect-scaled from the set axis.
+    if a.kind == AtomicKind::Iframe {
+        return (w.unwrap_or(300.0), h.unwrap_or(150.0));
+    }
     match (w, h) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (w, if iw > 0.0 { ih * (w / iw) } else { 0.0 }),
@@ -9433,21 +11800,23 @@ fn atomic_resolved_size(a: &AtomicItem, content_w: f32, viewport: (f32, f32)) ->
 /// report (0, 0) here and the line height takes the atomic's full
 /// height (see the `top_bottom_max` in the planner). A length
 /// raises the box by that many px; a percentage raises it by that
-/// fraction of the `line_height` (Record 109).
+/// fraction of the `line_height` (Record 109). Stage 3: ascent /
+/// descent / x-height are the shaped font's real metrics when
+/// preshape ran, em fractions only as the no-font fallback.
 fn atomic_vertical_extent(
     va: VerticalAlign,
     h: f32,
     font_size: f32,
     line_height: f32,
+    shaped: Option<&ShapedText>,
 ) -> (f32, f32) {
-    let ascent = font_size * 0.8;
-    let descent = font_size * 0.2;
+    let (ascent, descent, x_height) = match shaped {
+        Some(sh) => (sh.ascent, sh.descent, sh.x_height),
+        None => (font_size * 0.8, font_size * 0.2, font_size * 0.5),
+    };
     match va {
         VerticalAlign::Baseline => (h, 0.0),
-        VerticalAlign::Middle => {
-            let xh = font_size * 0.5;
-            (h / 2.0 + xh / 2.0, h / 2.0 - xh / 2.0)
-        }
+        VerticalAlign::Middle => (h / 2.0 + x_height / 2.0, h / 2.0 - x_height / 2.0),
         VerticalAlign::TextTop => (ascent, h - ascent),
         VerticalAlign::TextBottom => (h - descent, descent),
         VerticalAlign::Sub => (h - font_size * 0.2, font_size * 0.2),
@@ -9462,25 +11831,38 @@ fn atomic_vertical_extent(
 }
 
 /// Y shift (down is positive) for a text span's `vertical-align`,
-/// in px — the text half of the Record 109 fix. `shape_leaf`
-/// shapes a whole leaf on one shared baseline, so a span's glyphs
-/// must be shifted off it by hand. The offsets match
-/// `atomic_vertical_extent` so text and atomics agree: `sub` lowers
-/// by 0.2em, `super` raises by 0.4em; a length raises by its value
-/// (positive raises, so the shift is negative); a percentage raises
-/// by that fraction of the line height. `Top` / `Bottom` /
-/// `TextTop` / `TextBottom` / `Middle` need the line's ascent and
-/// descent to place the span and are NOT shifted here — they stay on
-/// the baseline, a known gap (same as before this fix). The shift
-/// also does not grow the line box: a sub/super span can paint a
-/// little past the leaf's bottom edge, as in a real browser, where
-/// the line would grow — growing it is a later refinement.
-fn text_vertical_align_shift(va: VerticalAlign, font_size: f32, line_height: f32) -> f32 {
+/// in px. `shape_leaf` shapes a whole leaf on one shared baseline,
+/// so a span's glyphs must be shifted off it by hand. Stage 3:
+/// `sub`/`super` scale with the SPAN's size; `middle` aligns the
+/// span's x-height centre with the strut's (real x-heights);
+/// `text-top`/`text-bottom` align the span's ascent/descent with
+/// the strut's. `top`/`bottom` align to the line box, which the
+/// planner owns — in the no-plan path they stay on the baseline
+/// (documented gap). The shift does not grow the line box.
+fn text_vertical_align_shift(
+    va: VerticalAlign,
+    span_size: f32,
+    line_height: f32,
+    shaped: Option<&ShapedText>,
+    leaf_size: f32,
+) -> f32 {
+    let ratio = if leaf_size > 0.0 {
+        span_size / leaf_size
+    } else {
+        1.0
+    };
+    let (ascent, descent, x_height) = match shaped {
+        Some(sh) => (sh.ascent, sh.descent, sh.x_height),
+        None => (leaf_size * 0.8, leaf_size * 0.2, leaf_size * 0.5),
+    };
     match va {
-        VerticalAlign::Sub => font_size * 0.2,
-        VerticalAlign::Super => -font_size * 0.4,
+        VerticalAlign::Sub => span_size * 0.2,
+        VerticalAlign::Super => -span_size * 0.4,
         VerticalAlign::Length(l) => -l,
         VerticalAlign::Percentage(f) => -f * line_height,
+        VerticalAlign::Middle => (x_height * ratio - x_height) / 2.0,
+        VerticalAlign::TextTop => ascent - ascent * ratio,
+        VerticalAlign::TextBottom => -(descent - descent * ratio),
         _ => 0.0,
     }
 }
@@ -9545,59 +11927,51 @@ fn plan_leaf_lines(
 ) -> Option<LinePlan> {
     let shaped = leaf.shaped.as_ref()?;
     let full_text: String = leaf.spans.iter().map(|s| s.text.as_str()).collect();
-    // Words with byte ranges, per `\n` segment, verified against
-    // the pre-shaped word counts (see `shape_text`: words split on
-    // space / tab glyphs; the scan below mirrors that on chars).
-    let mut seg_words: Vec<Vec<(usize, usize, f32)>> = Vec::new();
+    // Stage 3: the planner consumes the SAME UAX #14 fragments
+    // preshape measured (byte ranges + advances), so measure,
+    // min-content, and planned lines break at identical points —
+    // CJK, Thai, hyphens, and URLs included. No word
+    // reconstruction scan to disagree with shaping.
+    let seg_fragments: Vec<Vec<WordAdvance>> = if shaped.fragments.iter().all(|f| f.is_empty())
+        && !shaped.segments.iter().all(|f| f.is_empty())
+    {
+        shaped.segments.clone()
+    } else {
+        shaped.fragments.clone()
+    };
     let mut seg_starts: Vec<usize> = Vec::new();
     let mut seg_start = 0usize;
-    for (seg_i, seg_text) in full_text.split('\n').enumerate() {
+    for seg_text in full_text.split('\n') {
         seg_starts.push(seg_start);
-        let mut words: Vec<(usize, usize, f32)> = Vec::new();
-        let mut word_start: Option<usize> = None;
-        for (rel, c) in seg_text.char_indices() {
-            if c == ' ' || c == '\t' {
-                if let Some(ws) = word_start.take() {
-                    words.push((seg_start + ws, seg_start + rel, 0.0));
-                }
-            } else if word_start.is_none() {
-                word_start = Some(rel);
-            }
-        }
-        if let Some(ws) = word_start.take() {
-            words.push((seg_start + ws, seg_start + seg_text.len(), 0.0));
-        }
-        let shaped_seg = shaped.segments.get(seg_i)?;
-        if words.len() != shaped_seg.len() {
-            return None;
-        }
-        for (w, wa) in words.iter_mut().zip(shaped_seg.iter()) {
-            w.2 = wa.advance;
-        }
-        seg_words.push(words);
         seg_start += seg_text.len() + 1;
+    }
+    if seg_fragments.len() != seg_starts.len() {
+        return None;
     }
     let wraps = !matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre);
     let break_words = matches!(
         style.overflow_wrap,
         OverflowWrap::BreakWord | OverflowWrap::Anywhere
-    );
+    ) || matches!(style.word_break, WordBreak::BreakAll | WordBreak::BreakWord);
     let has_overlong = break_words
         && wraps
-        && seg_words
+        && seg_fragments
             .iter()
             .flatten()
-            .any(|w| w.2 > content_w + 0.5);
+            .any(|w| w.advance > content_w + 0.5);
     if floats.is_empty() && leaf.atomics.is_empty() && !has_overlong {
         return None;
     }
     let font_size = leaf.font_size;
     let strut_h = leaf.line_height;
-    let ascent_text = font_size * 0.8;
-    let descent_text = font_size * 0.2;
-    let strut_ascent = ascent_text + (strut_h - font_size) / 2.0;
+    // Real strut metrics (Stage 3): half-leading splits around the
+    // font's ascent/descent, not 0.8/0.2em fractions.
+    let ascent_text = shaped.ascent;
+    let descent_text = shaped.descent;
+    let strut_ascent = ascent_text + (strut_h - (ascent_text + descent_text)) / 2.0;
     let strut_descent = strut_h - strut_ascent;
     let space_w = shaped.space_width;
+    let rtl = leaf.direction == Direction::Rtl;
     // Atomic sizes, resolved once (they do not vary per line).
     let atomic_sizes: Vec<(f32, f32)> = leaf
         .atomics
@@ -9605,8 +11979,8 @@ fn plan_leaf_lines(
         .map(|a| atomic_resolved_size(a, content_w, viewport))
         .collect();
 
-    // One breakable item: a word (possibly split at atomic
-    // offsets), or an atomic token.
+    // One breakable item: a UAX #14 fragment (possibly split at
+    // atomic offsets), or an atomic token.
     #[derive(Debug, Clone)]
     enum BreakItem {
         Word {
@@ -9618,13 +11992,34 @@ fn plan_leaf_lines(
             idx: usize,
         },
     }
-    // Build the item stream per segment: words split at atomic
-    // offsets inside them (an atomic breaks a word: "ab<img>cd"
-    // is two words around the token, with proportional advances),
-    // then merged with the atomics by byte position.
+    impl BreakItem {
+        fn width(&self, atomic_sizes: &[(f32, f32)]) -> f32 {
+            match self {
+                BreakItem::Word { advance, .. } => *advance,
+                BreakItem::Atomic { idx } => atomic_sizes[*idx].0,
+            }
+        }
+        fn byte_start(&self, leaf: &LeafText) -> usize {
+            match self {
+                BreakItem::Word { start, .. } => *start,
+                BreakItem::Atomic { idx } => leaf.atomics[*idx].offset,
+            }
+        }
+        fn byte_end(&self, leaf: &LeafText) -> usize {
+            match self {
+                BreakItem::Word { end, .. } => *end,
+                BreakItem::Atomic { idx } => leaf.atomics[*idx].offset,
+            }
+        }
+    }
+    // Build the item stream per segment: fragments split at atomic
+    // offsets inside them (an atomic breaks a fragment:
+    // "ab<img>cd" is two fragments around the token, with
+    // proportional advances), then merged with the atomics by
+    // byte position.
     let mut lines: Vec<PlannedLine> = Vec::new();
     let mut y = content_y;
-    for (seg_i, words) in seg_words.iter().enumerate() {
+    for (seg_i, fragments) in seg_fragments.iter().enumerate() {
         let seg_start = seg_starts[seg_i];
         let seg_text_len = full_text.split('\n').nth(seg_i).unwrap_or("").len();
         let seg_atomics: Vec<usize> = leaf
@@ -9636,8 +12031,8 @@ fn plan_leaf_lines(
             .collect();
         let mut items: Vec<BreakItem> = Vec::new();
         let mut atomic_i = 0usize;
-        for &(ws, we, advance) in words {
-            // Atomics strictly inside this word split it.
+        for frag in fragments {
+            let (ws, we, advance) = (frag.start, frag.end, frag.advance);
             let inside: Vec<usize> = seg_atomics
                 .iter()
                 .copied()
@@ -9647,7 +12042,6 @@ fn plan_leaf_lines(
                 })
                 .collect();
             if inside.is_empty() {
-                // Atomics at or before this word's start go first.
                 while atomic_i < seg_atomics.len()
                     && leaf.atomics[seg_atomics[atomic_i]].offset <= ws
                 {
@@ -9666,13 +12060,11 @@ fn plan_leaf_lines(
                 let mut cur_start = ws;
                 for &ai in &inside {
                     let off = leaf.atomics[ai].offset;
-                    let frag_chars =
-                        full_text[cur_start..off].chars().count() as f32;
-                    let frag_advance = advance * (frag_chars / total_chars);
+                    let frag_chars = full_text[cur_start..off].chars().count() as f32;
                     items.push(BreakItem::Word {
                         start: cur_start,
                         end: off,
-                        advance: frag_advance,
+                        advance: advance * (frag_chars / total_chars),
                     });
                     items.push(BreakItem::Atomic { idx: ai });
                     cur_start = off;
@@ -9683,18 +12075,11 @@ fn plan_leaf_lines(
                     end: we,
                     advance: advance * (frag_chars / total_chars),
                 });
-                // Atomics inside the word were consumed above; the
-                // `atomic_i` cursor skips them so they are not
-                // emitted twice.
-                while atomic_i < seg_atomics.len()
-                    && inside.contains(&seg_atomics[atomic_i])
-                {
+                while atomic_i < seg_atomics.len() && inside.contains(&seg_atomics[atomic_i]) {
                     atomic_i += 1;
                 }
             }
         }
-        // Trailing atomics (after the last word, or a segment with
-        // no words at all).
         while atomic_i < seg_atomics.len() {
             items.push(BreakItem::Atomic {
                 idx: seg_atomics[atomic_i],
@@ -9702,20 +12087,13 @@ fn plan_leaf_lines(
             atomic_i += 1;
         }
         // Gap between two consecutive items: one space width when
-        // the text between them holds a space / tab, else none
-        // (consecutive spaces collapse to one, as in CSS).
+        // the text between them holds a space / tab, else none.
         let gap_before = |items: &[BreakItem], i: usize| -> f32 {
             if i == 0 {
                 return 0.0;
             }
-            let prev_end = match &items[i - 1] {
-                BreakItem::Word { end, .. } => *end,
-                BreakItem::Atomic { idx } => leaf.atomics[*idx].offset,
-            };
-            let next_start = match &items[i] {
-                BreakItem::Word { start, .. } => *start,
-                BreakItem::Atomic { idx } => leaf.atomics[*idx].offset,
-            };
+            let prev_end = items[i - 1].byte_end(leaf);
+            let next_start = items[i].byte_start(leaf);
             if prev_end <= next_start
                 && full_text[prev_end..next_start]
                     .chars()
@@ -9726,27 +12104,19 @@ fn plan_leaf_lines(
                 0.0
             }
         };
-        // Greedy line breaking for this segment. Each segment is
-        // at least one line (an empty segment is a strut line).
+        // Greedy line breaking for this segment, in LOGICAL order;
+        // x assignment below walks visual order (Stage 3 bidi:
+        // RTL lines place the first logical item at the right).
         let mut idx = 0usize;
         loop {
-            // Float edges for this line, using the strut height
-            // for the overlap test (a line that grows past the
-            // strut into a float is a documented limitation —
-            // see the round-2 report).
             let (mut left, mut right) =
                 float_edges(floats, y, y + strut_h, content_x, content_x + content_w);
             let mut avail = (right - left).max(0.0);
-            // Slide down: when the first item cannot fit in the
-            // narrowed width, drop below the covering floats
-            // instead of overflowing under them.
             if wraps {
                 for _ in 0..4 {
-                    let first_w = items.get(idx).map(|it| match it {
-                        BreakItem::Word { advance, .. } => *advance,
-                        BreakItem::Atomic { idx } => atomic_sizes[*idx].0,
-                    });
-                    let Some(fw) = first_w else { break };
+                    let Some(fw) = items.get(idx).map(|it| it.width(&atomic_sizes)) else {
+                        break;
+                    };
                     if fw <= avail + 0.5 {
                         break;
                     }
@@ -9762,43 +12132,43 @@ fn plan_leaf_lines(
                         break;
                     }
                     y = bottom;
-                    (left, right) = float_edges(floats, y, y + strut_h, content_x, content_x + content_w);
+                    (left, right) =
+                        float_edges(floats, y, y + strut_h, content_x, content_x + content_w);
                     avail = (right - left).max(0.0);
                 }
             }
-            // Record 92 item 3: `text-indent` shifts the FIRST
-            // line's start (and narrows its available width);
-            // later lines start at the float edge unchanged.
-            // `lines` is empty only for the first line of the
-            // first segment.
+            // `text-indent` shifts the FIRST line's start edge
+            // (left in LTR, right in RTL) and narrows it.
             if lines.is_empty() {
                 let indent = resolve_text_indent(style, content_w, viewport);
                 if indent != 0.0 {
-                    left += indent;
+                    if rtl {
+                        right -= indent;
+                    } else {
+                        left += indent;
+                    }
                     avail = (right - left).max(0.0);
                 }
             }
-            let mut line_items: Vec<LineItem> = Vec::new();
-            let mut cursor = left;
-            let mut first_on_line = true;
+            // Collect this line's entries in logical order:
+            // (item, gap before it, width).
+            let mut entries: Vec<(BreakItem, f32, f32)> = Vec::new();
+            let mut line_w = 0.0f32;
             while idx < items.len() {
-                let item_w = match &items[idx] {
-                    BreakItem::Word { advance, .. } => *advance,
-                    BreakItem::Atomic { idx } => atomic_sizes[*idx].0,
-                };
-                let gap = if first_on_line {
+                let item_w = items[idx].width(&atomic_sizes);
+                let gap = if entries.is_empty() {
                     0.0
                 } else {
                     gap_before(&items, idx)
                 };
-                if wraps && !first_on_line && cursor + gap + item_w > right + 0.5 {
+                if wraps && !entries.is_empty() && line_w + gap + item_w > avail + 0.5 {
                     break;
                 }
-                // Overflow-wrap: a word wider than a fresh line
-                // splits — place the fitting fragment here, keep
-                // the remainder as the pending item.
+                // Overflow-wrap: a fragment wider than a fresh line
+                // splits — place the fitting part here, keep the
+                // remainder as the pending item.
                 if wraps
-                    && first_on_line
+                    && entries.is_empty()
                     && break_words
                     && matches!(items[idx], BreakItem::Word { .. })
                     && item_w > avail + 0.5
@@ -9813,27 +12183,29 @@ fn plan_leaf_lines(
                     };
                     let total_chars = full_text[ws..we].chars().count().max(1);
                     let per_char = advance / total_chars as f32;
-                    let fit_chars = ((avail / per_char).floor() as usize).max(1).min(total_chars);
+                    let fit_chars = ((avail / per_char).floor() as usize)
+                        .max(1)
+                        .min(total_chars);
                     let mut frag_end = ws;
-                    // Byte offset after `fit_chars` chars.
                     for (count, (rel, _)) in full_text[ws..we].char_indices().enumerate() {
                         if count >= fit_chars {
                             break;
                         }
-                        frag_end = ws + rel + full_text[ws + rel..].chars().next().unwrap().len_utf8();
+                        frag_end =
+                            ws + rel + full_text[ws + rel..].chars().next().unwrap().len_utf8();
                     }
                     let frag_w = per_char * fit_chars as f32;
-                    line_items.push(LineItem::Text {
-                        start: ws,
-                        end: frag_end,
-                        x: cursor,
-                        width: frag_w,
-                    });
-                    cursor += frag_w;
-                    first_on_line = false;
+                    entries.push((
+                        BreakItem::Word {
+                            start: ws,
+                            end: frag_end,
+                            advance: frag_w,
+                        },
+                        0.0,
+                        frag_w,
+                    ));
+                    line_w += frag_w;
                     if fit_chars < total_chars {
-                        // Remainder stays pending with a
-                        // proportional advance.
                         let rem_chars = total_chars - fit_chars;
                         items[idx] = BreakItem::Word {
                             start: frag_end,
@@ -9843,40 +12215,82 @@ fn plan_leaf_lines(
                     } else {
                         idx += 1;
                     }
-                    continue;
+                    break;
                 }
-                match &items[idx] {
-                    BreakItem::Word {
-                        start,
-                        end,
-                        advance,
-                    } => {
-                        line_items.push(LineItem::Text {
+                entries.push((items[idx].clone(), gap, item_w));
+                line_w += gap + item_w;
+                idx += 1;
+                // `nowrap`/`pre`: no fit check above, so the whole
+                // segment collects onto this one line.
+            }
+            let is_last_line = idx >= items.len();
+            // Alignment + justification (Stage 3): start/end resolve
+            // against direction; justify expands space gaps on
+            // every line but the segment's last.
+            let physical_align = style.text_align.physical(leaf.direction);
+            let extra = (avail - line_w).max(0.0);
+            let space_gaps = entries.iter().filter(|(_, gap, _)| *gap > 0.0).count();
+            let justify_extra = if physical_align == TextAlign::Justify
+                && !is_last_line
+                && space_gaps > 0
+                && wraps
+            {
+                extra / space_gaps as f32
+            } else {
+                0.0
+            };
+            let shift = match physical_align {
+                TextAlign::Center => extra / 2.0,
+                TextAlign::Right => extra,
+                _ => 0.0,
+            };
+            // Assign x in visual order.
+            let mut line_items: Vec<LineItem> = Vec::with_capacity(entries.len());
+            if rtl {
+                let mut cursor = right - shift;
+                for (item, gap, width) in &entries {
+                    let gap = if *gap > 0.0 { gap + justify_extra } else { *gap };
+                    // The first logical item has no gap; later gaps
+                    // sit between it and the previous (rightward)
+                    // item, so they are consumed before placing.
+                    cursor -= gap + width;
+                    line_items.push(match item {
+                        BreakItem::Word { start, end, .. } => LineItem::Text {
                             start: *start,
                             end: *end,
-                            x: cursor + gap,
-                            width: *advance,
-                        });
-                        cursor += gap + advance;
-                    }
-                    BreakItem::Atomic { idx: ai } => {
-                        // The atomic's y is set after the line
-                        // height / baseline are known (below).
-                        line_items.push(LineItem::Atomic {
+                            x: cursor,
+                            width: *width,
+                        },
+                        BreakItem::Atomic { idx: ai } => LineItem::Atomic {
                             atomic: *ai,
-                            x: cursor + gap,
+                            x: cursor,
                             y: 0.0,
-                            width: atomic_sizes[*ai].0,
+                            width: *width,
                             height: atomic_sizes[*ai].1,
-                        });
-                        cursor += gap + atomic_sizes[*ai].0;
-                    }
+                        },
+                    });
                 }
-                first_on_line = false;
-                idx += 1;
-                if !wraps {
-                    // `nowrap` / `pre`: the whole segment is one line.
-                    break;
+            } else {
+                let mut cursor = left + shift;
+                for (item, gap, width) in &entries {
+                    let gap = if *gap > 0.0 { gap + justify_extra } else { *gap };
+                    cursor += gap;
+                    line_items.push(match item {
+                        BreakItem::Word { start, end, .. } => LineItem::Text {
+                            start: *start,
+                            end: *end,
+                            x: cursor,
+                            width: *width,
+                        },
+                        BreakItem::Atomic { idx: ai } => LineItem::Atomic {
+                            atomic: *ai,
+                            x: cursor,
+                            y: 0.0,
+                            width: *width,
+                            height: atomic_sizes[*ai].1,
+                        },
+                    });
+                    cursor += width;
                 }
             }
             // Line height / baseline from the strut + items.
@@ -9896,8 +12310,13 @@ fn plan_leaf_lines(
                                 top_bottom_max = top_bottom_max.max(*height);
                             }
                             va => {
-                                let (t, b) =
-                                    atomic_vertical_extent(va, *height, font_size, leaf.line_height);
+                                let (t, b) = atomic_vertical_extent(
+                                    va,
+                                    *height,
+                                    font_size,
+                                    leaf.line_height,
+                                    Some(shaped),
+                                );
                                 top = top.max(t);
                                 bottom = bottom.max(b);
                             }
@@ -9907,8 +12326,6 @@ fn plan_leaf_lines(
             }
             let height = (top + bottom).max(strut_h).max(top_bottom_max);
             let baseline = y + top;
-            // Place atomics vertically now that the baseline and
-            // height are known.
             for it in line_items.iter_mut() {
                 if let LineItem::Atomic {
                     atomic,
@@ -9921,42 +12338,17 @@ fn plan_leaf_lines(
                     *ay = match a.vertical_align {
                         VerticalAlign::Top => y,
                         VerticalAlign::Bottom => y + height - *atomic_h,
-                        VerticalAlign::Baseline
-                        | VerticalAlign::Middle
-                        | VerticalAlign::TextTop
-                        | VerticalAlign::TextBottom
-                        | VerticalAlign::Sub
-                        | VerticalAlign::Super
-                        | VerticalAlign::Length(_)
-                        | VerticalAlign::Percentage(_) => {
-                            let (t, _) =
-                                atomic_vertical_extent(a.vertical_align, *atomic_h, font_size, leaf.line_height);
+                        va => {
+                            let (t, _) = atomic_vertical_extent(
+                                va,
+                                *atomic_h,
+                                font_size,
+                                leaf.line_height,
+                                Some(shaped),
+                            );
                             baseline - t
                         }
                     };
-                }
-            }
-            // `text-align` shifts the whole line within its
-            // available width (the narrowed width when floats
-            // intrude).
-            if !line_items.is_empty() {
-                let line_w = line_items
-                    .last()
-                    .map(|it| it.end_x())
-                    .unwrap_or(left)
-                    - line_items[0].x();
-                let shift = match style.text_align {
-                    TextAlign::Center => (avail - line_w) / 2.0,
-                    TextAlign::Right => avail - line_w,
-                    _ => 0.0,
-                };
-                if shift != 0.0 {
-                    for it in line_items.iter_mut() {
-                        match it {
-                            LineItem::Text { x, .. } => *x += shift,
-                            LineItem::Atomic { x, .. } => *x += shift,
-                        }
-                    }
                 }
             }
             lines.push(PlannedLine {
@@ -9982,84 +12374,208 @@ fn plan_leaf_lines(
 /// segment wraps independently, and every segment is at least one
 /// line tall (a line box with no text still has the strut height).
 fn wrap_height(shaped: &ShapedText, width: f32) -> f32 {
+    // Pack soft-break fragments (Stage 2): a hyphenated/CJK/
+    // break-all word wraps inside itself, so height follows the
+    // fragments, not whole words. A space is charged only after
+    // a fragment that ends a word.
+    let source = if shaped.fragments.is_empty() {
+        &shaped.segments
+    } else {
+        &shaped.fragments
+    };
     let mut lines = 0usize;
-    for segment in &shaped.segments {
+    for segment in source {
         if segment.is_empty() {
             lines += 1;
             continue;
         }
         let mut line_count = 1usize;
         let mut line_w = 0.0f32;
-        for (i, word) in segment.iter().enumerate() {
-            let add = if i == 0 {
-                word.advance
+        let mut prev_trailing_space = false;
+        for (i, frag) in segment.iter().enumerate() {
+            let add = if i == 0 || !prev_trailing_space {
+                frag.advance
             } else {
-                shaped.space_width + word.advance
+                shaped.space_width + frag.advance
             };
-            // A line that exactly fills the width fits: the word
-            // advances are summed here in a different order than
-            // the shaper summed them, so an exact fit can read a
-            // hair over the width in float arithmetic and wrap a
-            // one-line label ("Google Search") onto two lines. A
-            // half-pixel tolerance absorbs that error; a genuine
-            // wrap overflows by far more than half a pixel.
             if i > 0 && line_w + add > width + 0.5 && line_w > 0.0 {
                 line_count += 1;
-                line_w = word.advance;
+                line_w = frag.advance;
             } else {
                 line_w += add;
             }
+            prev_trailing_space = frag.trailing_space;
         }
         lines += line_count;
     }
     lines as f32 * shaped.line_height
 }
 
-/// Fill a `Buffer` with a leaf's spans (single span: `set_text`,
-/// several: `set_rich_text` so wrapping sees the whole paragraph).
-/// Fill a cosmic-text buffer from a leaf. Record 97: the leaf's
-/// `letter_spacing` rides on the `Attrs` (cosmic-text
-/// `letter_spacing_opt` / `letter_spacing(f32)`) so the shaper
-/// inserts the extra advance after every glyph — the same
-/// buffer is used for measure and paint, so both agree. The
-/// multi-span path passes the same `Attrs` as the rich-text
-/// default: `letter-spacing` is a per-leaf (per-element)
-/// property, not a per-span one.
+/// Fill a cosmic-text buffer from a leaf (Stage 3 rewrite).
 ///
-/// Units trap (proven by probe, not assumed): cosmic-text
-/// 0.19's `LetterSpacing` is in EM units — `shape.rs` adds
-/// `spacing.0` raw to an advance already divided by
-/// `units_per_em`, so `letter_spacing(4.0)` means 4em (64px at
-/// 16px), not 4px. The leaf stores px, so divide by the font
-/// size here.
-fn set_buffer_text(buffer: &mut Buffer, leaf: &LeafText) {
-    let attrs_for = |bold: bool| {
-        let attrs = Attrs::new().weight(if bold { Weight::BOLD } else { Weight::NORMAL });
-        if leaf.letter_spacing != 0.0 && leaf.font_size > 0.0 {
-            attrs.letter_spacing(leaf.letter_spacing / leaf.font_size)
-        } else {
-            attrs
-        }
-    };
-    if leaf.spans.len() == 1 {
-        let span = &leaf.spans[0];
-        buffer.set_text(&span.text, &attrs_for(span.bold), Shaping::Advanced, None);
-    } else {
-        let spans: Vec<(&str, Attrs)> = leaf
-            .spans
-            .iter()
-            .map(|span| (span.text.as_str(), attrs_for(span.bold)))
-            .collect();
-        buffer.set_rich_text(spans, &attrs_for(false), Shaping::Advanced, None);
+/// Per-span `Attrs`: family resolved through the author's list
+/// (`font::resolve_family` — generics, `system-ui`, first-available
+/// named family, `@font-face` faces by descriptor), style, numeric
+/// weight, and size via `Attrs::metrics` (a `<small>`/`<sup>` span
+/// shapes smaller than the block strut). When a span's family list
+/// names a registered webfont, the span is split into runs by
+/// which face covers each character (`unicode-range` subsets).
+///
+/// Base direction: cosmic-text 0.19 has no paragraph-direction
+/// input — it auto-detects from the first strong character. A
+/// leading LRM/RLM mark is the standard way to feed it the CSS
+/// `direction`: the mark is zero-width, sets the bidi paragraph
+/// level, and every glyph byte offset shifts by its length, which
+/// the returned prefix length lets callers undo.
+///
+/// `letter-spacing` rides on the `Attrs` in EM units (cosmic-text
+/// adds it raw to an em-normalised advance), so px divides by the
+/// span's font size. Returns the direction-mark prefix length.
+fn set_buffer_text(
+    font_system: &FontSystem,
+    buffer: &mut Buffer,
+    leaf: &LeafText,
+    align: Option<cosmic_text::Align>,
+) -> usize {
+    // Owned runs first: Attrs borrows the resolved family name.
+    struct Run {
+        text: String,
+        choice: font::FontFamilyChoice,
+        weight: u16,
+        style: FontStyle,
+        size: f32,
     }
+    let mut runs: Vec<Run> = Vec::new();
+    for span in &leaf.spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        if font::family_list_has_webfont(&span.font_family) {
+            // Split by covering face so unicode-range subsets and
+            // fallthrough families route per character.
+            let mut cur_text = String::new();
+            let mut cur_choice: Option<font::FontFamilyChoice> = None;
+            for c in span.text.chars() {
+                let choice = font::resolve_family(
+                    font_system,
+                    &span.font_family,
+                    span.font_weight,
+                    span.font_style,
+                    Some(c),
+                );
+                if cur_choice.as_ref() == Some(&choice) {
+                    cur_text.push(c);
+                } else {
+                    if let Some(prev) = cur_choice.take() {
+                        runs.push(Run {
+                            text: std::mem::take(&mut cur_text),
+                            choice: prev,
+                            weight: span.font_weight,
+                            style: span.font_style,
+                            size: span.font_size,
+                        });
+                    }
+                    cur_choice = Some(choice);
+                    cur_text.push(c);
+                }
+            }
+            if let Some(choice) = cur_choice {
+                runs.push(Run {
+                    text: cur_text,
+                    choice,
+                    weight: span.font_weight,
+                    style: span.font_style,
+                    size: span.font_size,
+                });
+            }
+        } else {
+            runs.push(Run {
+                text: span.text.clone(),
+                choice: font::resolve_family(
+                    font_system,
+                    &span.font_family,
+                    span.font_weight,
+                    span.font_style,
+                    span.text.chars().next(),
+                ),
+                weight: span.font_weight,
+                style: span.font_style,
+                size: span.font_size,
+            });
+        }
+    }
+    if runs.is_empty() {
+        buffer.set_text("", &Attrs::new(), Shaping::Advanced, align);
+        return 0;
+    }
+    let mark = match leaf.direction {
+        Direction::Ltr => '\u{200E}',
+        Direction::Rtl => '\u{200F}',
+    };
+    runs[0].text.insert(0, mark);
+    let prefix = mark.len_utf8();
+    fn attrs_for<'a>(run: &'a Run, leaf: &LeafText) -> Attrs<'a> {
+        let size = run.size.max(1.0);
+        // Span line height scales with the span (the leaf's is the
+        // strut's); cosmic takes the max for the line box.
+        let line_height = if leaf.font_size > 0.0 {
+            (leaf.line_height * size / leaf.font_size).max(1.0)
+        } else {
+            leaf.line_height.max(1.0)
+        };
+        let mut attrs = Attrs::new()
+            .family(run.choice.as_family())
+            .weight(Weight(run.weight))
+            .style(match run.style {
+                FontStyle::Normal => cosmic_text::Style::Normal,
+                FontStyle::Italic => cosmic_text::Style::Italic,
+                FontStyle::Oblique => cosmic_text::Style::Oblique,
+            })
+            .metrics(Metrics::new(size, line_height));
+        if leaf.letter_spacing != 0.0 {
+            attrs = attrs.letter_spacing(leaf.letter_spacing / size);
+        }
+        attrs
+    }
+    let default_attrs = attrs_for(&runs[0], leaf);
+    let spans: Vec<(&str, Attrs)> = runs
+        .iter()
+        .map(|run| (run.text.as_str(), attrs_for(run, leaf)))
+        .collect();
+    buffer.set_rich_text(spans, &default_attrs, Shaping::Advanced, align);
+    prefix
 }
 
-/// Width of a lone `…` in the leaf's font (record 99): a plain
-/// scratch buffer — the leaf's spans carry the weight, and `…`
-/// has no bold variant in practice.
-fn ellipsis_width(font_system: &mut FontSystem, font_size: f32, line_height: f32) -> f32 {
-    let mut ellipsis = Buffer::new(font_system, Metrics::new(font_size, line_height));
-    ellipsis.set_text("\u{2026}", &Attrs::new(), Shaping::Advanced, None);
+/// Width of a lone `…` in the leaf's primary font (record 99,
+/// Stage 3: resolved family/weight/style/size, not the default
+/// sans).
+fn ellipsis_width(font_system: &mut FontSystem, leaf: &LeafText) -> f32 {
+    let span = leaf.spans.first();
+    let choice = span.map(|span| {
+        font::resolve_family(
+            font_system,
+            &span.font_family,
+            span.font_weight,
+            span.font_style,
+            Some('\u{2026}'),
+        )
+    });
+    let (size, attrs) = match (span, &choice) {
+        (Some(span), Some(choice)) => (
+            span.font_size,
+            Attrs::new()
+                .family(choice.as_family())
+                .weight(Weight(span.font_weight))
+                .style(match span.font_style {
+                    FontStyle::Normal => cosmic_text::Style::Normal,
+                    FontStyle::Italic => cosmic_text::Style::Italic,
+                    FontStyle::Oblique => cosmic_text::Style::Oblique,
+                }),
+        ),
+        _ => (leaf.font_size, Attrs::new()),
+    };
+    let mut ellipsis = Buffer::new(font_system, Metrics::new(size.max(1.0), size.max(1.0)));
+    ellipsis.set_text("\u{2026}", &attrs, Shaping::Advanced, None);
     ellipsis.set_size(None, None);
     ellipsis.set_wrap(cosmic_text::Wrap::None);
     ellipsis.shape_until_scroll(font_system, false);
@@ -10097,6 +12613,10 @@ fn truncate_leaf_text(leaf: &mut LeafText, cut: usize) {
             text: String::new(),
             color: first.color,
             bold: first.bold,
+            font_family: first.font_family.clone(),
+            font_style: first.font_style,
+            font_weight: first.font_weight,
+            font_size: first.font_size,
             dom: first.dom,
             text_node: first.text_node,
             vertical_align: first.vertical_align,
@@ -10114,17 +12634,13 @@ fn truncate_leaf_text(leaf: &mut LeafText, cut: usize) {
 /// glyphs; the ellipsis width is measured in the same font.
 /// `None` also when the leaf has more than one `\n` segment —
 /// per-line ellipsis is not modelled yet.
-fn ellipsis_cut(
-    font_system: &mut FontSystem,
-    leaf: &LeafText,
-    content_w: f32,
-) -> Option<usize> {
+fn ellipsis_cut(font_system: &mut FontSystem, leaf: &LeafText, content_w: f32) -> Option<usize> {
     let full: String = leaf.spans.iter().map(|s| s.text.as_str()).collect();
     if full.contains('\n') {
         return None;
     }
     let mut buffer = Buffer::new(font_system, Metrics::new(leaf.font_size, leaf.line_height));
-    set_buffer_text(&mut buffer, leaf);
+    let prefix = set_buffer_text(font_system, &mut buffer, leaf, None);
     buffer.set_size(Some(content_w + 0.5), None);
     buffer.set_wrap(cosmic_text::Wrap::None);
     buffer.shape_until_scroll(font_system, false);
@@ -10132,18 +12648,23 @@ fn ellipsis_cut(
     if run.line_w <= content_w {
         return None;
     }
-    let ellipsis_w = ellipsis_width(font_system, leaf.font_size, leaf.line_height);
+    let ellipsis_w = ellipsis_width(font_system, leaf);
     let available = (content_w - ellipsis_w).max(0.0);
     let mut cut = 0usize;
     for g in run.glyphs {
         if g.x + g.w <= available + 0.5 {
-            cut = cut.max(g.end);
+            cut = cut.max(g.end.saturating_sub(prefix));
         } else {
             break;
         }
     }
     // Trim trailing spaces before the ellipsis, like Chrome.
-    while cut > 0 && full.as_bytes().get(cut - 1).is_some_and(|b| *b == b' ' || *b == b'\t') {
+    while cut > 0
+        && full
+            .as_bytes()
+            .get(cut - 1)
+            .is_some_and(|b| *b == b' ' || *b == b'\t')
+    {
         cut -= 1;
     }
     Some(cut)
@@ -10168,12 +12689,13 @@ fn line_clamp_cut(
         return None;
     }
     let mut buffer = Buffer::new(font_system, Metrics::new(leaf.font_size, leaf.line_height));
-    set_buffer_text(&mut buffer, leaf);
+    let prefix = set_buffer_text(font_system, &mut buffer, leaf, None);
     buffer.set_size(Some(content_w + 0.5), None);
     buffer.set_wrap(match style.white_space {
         WhiteSpace::Nowrap | WhiteSpace::Pre => cosmic_text::Wrap::None,
         _ => match style.overflow_wrap {
-            OverflowWrap::BreakWord | OverflowWrap::Anywhere => {
+            OverflowWrap::BreakWord | OverflowWrap::Anywhere => cosmic_text::Wrap::WordOrGlyph,
+            _ if matches!(style.word_break, WordBreak::BreakAll | WordBreak::BreakWord) => {
                 cosmic_text::Wrap::WordOrGlyph
             }
             _ => cosmic_text::Wrap::Word,
@@ -10184,7 +12706,7 @@ fn line_clamp_cut(
     if runs.len() <= lines as usize {
         return None;
     }
-    let ellipsis_w = ellipsis_width(font_system, leaf.font_size, leaf.line_height);
+    let ellipsis_w = ellipsis_width(font_system, leaf);
     // The last kept line — walk back past any empty run (a
     // trailing blank line has no glyphs to cut at).
     let mut target = (lines as usize).saturating_sub(1);
@@ -10195,7 +12717,7 @@ fn line_clamp_cut(
     let mut cut = 0usize;
     for g in run.glyphs {
         if g.x + g.w + ellipsis_w <= content_w + 0.5 {
-            cut = cut.max(g.end);
+            cut = cut.max(g.end.saturating_sub(prefix));
         } else {
             break;
         }
@@ -10207,11 +12729,16 @@ fn line_clamp_cut(
         cut = runs[..target]
             .iter()
             .rev()
-            .find_map(|r| r.glyphs.last().map(|g| g.end))
+            .find_map(|r| r.glyphs.last().map(|g| g.end.saturating_sub(prefix)))
             .unwrap_or(0);
     }
     // Trim trailing spaces before the ellipsis, like Chrome.
-    while cut > 0 && full.as_bytes().get(cut - 1).is_some_and(|b| *b == b' ' || *b == b'\t') {
+    while cut > 0
+        && full
+            .as_bytes()
+            .get(cut - 1)
+            .is_some_and(|b| *b == b' ' || *b == b'\t')
+    {
         cut -= 1;
     }
     Some(cut)
@@ -10233,6 +12760,7 @@ struct SpanRange {
     color: [u8; 3],
     dom: Option<DomId>,
     vertical_align: VerticalAlign,
+    font_size: f32,
 }
 
 fn shape_leaf(
@@ -10280,10 +12808,23 @@ fn shape_leaf(
         && let Some(lines) = bx.text.as_ref().and_then(|l| l.line_clamp)
     {
         let leaf_ref = bx.text.as_ref().expect("leaf exists");
-        if let Some(cut) =
-            line_clamp_cut(font_system, leaf_ref, &bx.style, lines, content_w)
-        {
+        if let Some(cut) = line_clamp_cut(font_system, leaf_ref, &bx.style, lines, content_w) {
             truncate_leaf_text(bx.text.as_mut().expect("leaf exists"), cut);
+        }
+    }
+    // `line-height: normal` on a leaf preshape never saw (markers):
+    // resolve from the real font now.
+    if bx
+        .text
+        .as_ref()
+        .is_some_and(|l| l.line_height_normal && l.shaped.is_none())
+    {
+        let normal = {
+            let leaf_ref = bx.text.as_ref().expect("leaf exists");
+            leaf_font_metrics(font_system, leaf_ref).3
+        };
+        if let Some(leaf_mut) = bx.text.as_mut() {
+            leaf_mut.line_height = normal.max(1.0);
         }
     }
     let Some(leaf) = bx.text.as_ref() else {
@@ -10291,9 +12832,20 @@ fn shape_leaf(
     };
     let mut buffer = Buffer::new(
         font_system,
-        Metrics::new(leaf.font_size, leaf.line_height),
+        Metrics::new(leaf.font_size.max(1.0), leaf.line_height.max(1.0)),
     );
-    set_buffer_text(&mut buffer, leaf);
+    // Stage 3: alignment (incl. justify and start/end resolved
+    // against direction) is cosmic's job now — it expands
+    // inter-word space on all but the last line for justify and
+    // places RTL runs correctly. Manual align_dx only carries
+    // text-indent below.
+    let cosmic_align = match bx.style.text_align.physical(leaf.direction) {
+        TextAlign::Left | TextAlign::Start => cosmic_text::Align::Left,
+        TextAlign::Right | TextAlign::End => cosmic_text::Align::Right,
+        TextAlign::Center => cosmic_text::Align::Center,
+        TextAlign::Justify => cosmic_text::Align::Justified,
+    };
+    let prefix = set_buffer_text(font_system, &mut buffer, leaf, Some(cosmic_align));
     // Mirror the measure path's 0.5px tolerance (see
     // `wrap_height`): cosmic-text splits the final glyph of a line
     // that measures exactly to the box width, so give the paint
@@ -10310,6 +12862,13 @@ fn shape_leaf(
         WhiteSpace::Nowrap | WhiteSpace::Pre => cosmic_text::Wrap::None,
         _ => match bx.style.overflow_wrap {
             OverflowWrap::BreakWord | OverflowWrap::Anywhere => cosmic_text::Wrap::WordOrGlyph,
+            _ if matches!(
+                bx.style.word_break,
+                WordBreak::BreakAll | WordBreak::BreakWord
+            ) =>
+            {
+                cosmic_text::Wrap::WordOrGlyph
+            }
             _ => cosmic_text::Wrap::Word,
         },
     });
@@ -10327,6 +12886,7 @@ fn shape_leaf(
             color: span.color,
             dom: span.dom,
             vertical_align: span.vertical_align,
+            font_size: span.font_size,
         });
         off += span.text.len();
     }
@@ -10351,10 +12911,13 @@ fn shape_leaf(
                 .iter()
                 .enumerate()
                 .flat_map(|(li, line)| {
-                    line.items.iter().enumerate().filter_map(move |(ii, it)| match it {
-                        LineItem::Text { start, end, .. } => Some((*start, *end, li, ii)),
-                        LineItem::Atomic { .. } => None,
-                    })
+                    line.items
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(ii, it)| match it {
+                            LineItem::Text { start, end, .. } => Some((*start, *end, li, ii)),
+                            LineItem::Atomic { .. } => None,
+                        })
                 })
                 .collect()
         })
@@ -10415,43 +12978,43 @@ fn shape_leaf(
         // it. Each glyph carries its own byte offset within the
         // source line (`LayoutGlyph.start`), which is what locates
         // the glyph for its span color.
-        let align_dx = match bx.style.text_align {
-            TextAlign::Left | TextAlign::Justify => 0.0,
-            TextAlign::Center => (content_w - run.line_w) / 2.0,
-            TextAlign::Right => content_w - run.line_w,
-        };
         // Record 92 item 3: `text-indent` shifts the first line's
-        // start. (The line was broken at the full content width,
-        // so a positive indent can push the first line's tail past
-        // the right edge by up to the indent; a negative indent
-        // moves the line off-box — the hiding case. With a plan,
-        // `align_dx` cancels out and the plan's own first-line
-        // shift applies instead; see `plan_leaf_lines`.)
+        // start (in RTL the start is the right edge, so the shift
+        // is leftward). With a plan, the indent cancels out and
+        // the plan's own first-line shift applies instead.
         let align_dx = if first_run {
             first_run = false;
-            align_dx + resolve_text_indent(&bx.style, content_w, viewport)
+            let indent = resolve_text_indent(&bx.style, content_w, viewport);
+            match leaf.direction {
+                Direction::Ltr => indent,
+                Direction::Rtl => -indent,
+            }
         } else {
-            align_dx
+            0.0
         };
         let line_start = line_starts.get(run.line_i).copied().unwrap_or(0);
         let run_start = glyphs.len();
+        let mut line_end_x = content_x + align_dx;
         for g in run.glyphs {
-            let abs = line_start + g.start;
-            let (color, dom, va) = ranges
+            // Undo the direction-mark prefix on the first line.
+            let line_prefix = if run.line_i == 0 { prefix } else { 0 };
+            if g.end <= line_prefix {
+                continue;
+            }
+            let abs = line_start + g.start.saturating_sub(line_prefix);
+            let (color, dom, va, span_size) = ranges
                 .iter()
                 .find(|r| r.range.contains(&abs))
-                .map(|r| (r.color, r.dom, r.vertical_align))
-                .unwrap_or(([0, 0, 0], None, VerticalAlign::Baseline));
-            let physical = g.physical(
-                (
-                    content_x + align_dx,
-                    content_y + run.line_y,
-                ),
-                1.0,
-            );
+                .map(|r| (r.color, r.dom, r.vertical_align, r.font_size))
+                .unwrap_or(([0, 0, 0], None, VerticalAlign::Baseline, leaf.font_size));
+            let physical = g.physical((content_x + align_dx, content_y + run.line_y), 1.0);
+            line_end_x = line_end_x.max(physical.x as f32 + g.w);
             let item = lookup_item(abs);
             if let Some(key) = item {
-                first_x.entry(key).or_insert(physical.x as f32);
+                // Leftmost glyph of the item (visual order in RTL
+                // starts from the right).
+                let entry = first_x.entry(key).or_insert(physical.x as f32);
+                *entry = entry.min(physical.x as f32);
             }
             glyph_item.push(item);
             glyphs.push(ShapedGlyph {
@@ -10463,7 +13026,13 @@ fn shape_leaf(
                 // below only adds a per-line delta, so the shift
                 // survives repositioning.
                 y: physical.y as f32
-                    + text_vertical_align_shift(va, leaf.font_size, leaf.line_height),
+                    + text_vertical_align_shift(
+                        va,
+                        span_size,
+                        leaf.line_height,
+                        leaf.shaped.as_deref(),
+                        leaf.font_size,
+                    ),
                 color,
                 dom,
                 // cosmic-text's `run.line_y` is the BASELINE
@@ -10472,16 +13041,14 @@ fn shape_leaf(
                 // line ~one ascent too low, so hit-testing
                 // missed the line entirely).
                 line_top: content_y + run.line_top,
-                // Filled in by the advance pass below (it needs
-                // the next glyph's x, and the line's end for the
-                // last glyph).
-                advance: 0.0,
+                // The shaped advance; the pass below widens it
+                // to the next glyph where that is exact (LTR).
+                advance: g.w,
                 // Record 109 resume: `abs` is the glyph's byte
                 // offset in the leaf's concatenated span text.
                 byte_offset: abs,
             });
         }
-        let line_end_x = content_x + align_dx + run.line_w;
         runs.push((run_start, glyphs.len(), line_end_x));
     }
     // Reposition glyphs per the plan (Stage 26, compat round 2):
@@ -10536,22 +13103,25 @@ fn shape_leaf(
                 .map(|it| it.end_x())
                 .unwrap_or(content_x + content_w);
             for k in i..j {
-                glyphs[k].advance = if k + 1 < j {
-                    glyphs[k + 1].x - glyphs[k].x
-                } else {
-                    line_end - glyphs[k].x
-                };
+                // Positive widths only: in RTL visual order the
+                // next glyph is to the LEFT, and the shaped
+                // advance already in the field is the truth.
+                if k + 1 < j && glyphs[k + 1].x > glyphs[k].x {
+                    glyphs[k].advance = glyphs[k + 1].x - glyphs[k].x;
+                } else if k + 1 == j && line_end > glyphs[k].x {
+                    glyphs[k].advance = glyphs[k].advance.max(line_end - glyphs[k].x);
+                }
             }
             i = j;
         }
     } else {
         for (run_start, run_end, line_end_x) in runs {
             for i in run_start..run_end {
-                glyphs[i].advance = if i + 1 < run_end {
-                    glyphs[i + 1].x - glyphs[i].x
-                } else {
-                    line_end_x - glyphs[i].x
-                };
+                if i + 1 < run_end && glyphs[i + 1].x > glyphs[i].x {
+                    glyphs[i].advance = glyphs[i + 1].x - glyphs[i].x;
+                } else if i + 1 == run_end && line_end_x > glyphs[i].x {
+                    glyphs[i].advance = glyphs[i].advance.max(line_end_x - glyphs[i].x);
+                }
             }
         }
     }
@@ -10626,9 +13196,8 @@ fn resolve_clip_path(
                 (width - l - r).max(0.0),
                 (height - t - b).max(0.0),
             ];
-            let radii = round.map(|round| {
-                round.resolve(width, height, font_size, root_font_size, viewport)
-            });
+            let radii = round
+                .map(|round| round.resolve(width, height, font_size, root_font_size, viewport));
             (Some(rect), radii, None)
         }
         ClipPath::Polygon { points, even_odd } => {
@@ -10649,18 +13218,19 @@ fn resolve_clip_path(
             (rect, None, Some(shape))
         }
         ClipPath::Circle { radius, position } => {
-            let cx = x
-                + position
-                    .0
-                    .resolve_px(font_size, root_font_size, viewport, width);
-            let cy = y
-                + position
-                    .1
-                    .resolve_px(font_size, root_font_size, viewport, height);
+            let cx = x + position
+                .0
+                .resolve_px(font_size, root_font_size, viewport, width);
+            let cy = y + position
+                .1
+                .resolve_px(font_size, root_font_size, viewport, height);
             // css-shapes: a circle radius percentage resolves
             // against `sqrt(w² + h²) / sqrt(2)`.
             let diag = (width * width + height * height).sqrt() / std::f32::consts::SQRT_2;
-            let near = (cx - x).min((x + width) - cx).min(cy - y).min((y + height) - cy);
+            let near = (cx - x)
+                .min((x + width) - cx)
+                .min(cy - y)
+                .min((y + height) - cy);
             let far = (cx - x)
                 .max((x + width) - cx)
                 .max(cy - y)
@@ -10683,14 +13253,12 @@ fn resolve_clip_path(
             (shape.bounds(), None, Some(shape))
         }
         ClipPath::Ellipse { rx, ry, position } => {
-            let cx = x
-                + position
-                    .0
-                    .resolve_px(font_size, root_font_size, viewport, width);
-            let cy = y
-                + position
-                    .1
-                    .resolve_px(font_size, root_font_size, viewport, height);
+            let cx = x + position
+                .0
+                .resolve_px(font_size, root_font_size, viewport, width);
+            let cy = y + position
+                .1
+                .resolve_px(font_size, root_font_size, viewport, height);
             let rx = resolve_shape_radius(
                 *rx,
                 width,
@@ -10846,9 +13414,8 @@ fn collect_boxes(
     // (unscrolled) is the fallback — the static position is not
     // modelled, and this preserves the pre-M6 unscrolled
     // behaviour for that case.
-    let is_viewport_fixed = m.dom.is_some()
-        && m.style.position == PositionKind::Fixed
-        && !ancestor_transformed;
+    let is_viewport_fixed =
+        m.dom.is_some() && m.style.position == PositionKind::Fixed && !ancestor_transformed;
     if is_viewport_fixed {
         let resolve = |d: Option<Dim>, basis: f32| {
             d.map(|dim| match dim {
@@ -10884,23 +13451,15 @@ fn collect_boxes(
     let radii = m
         .style
         .border_radius
-        .map(|br| {
-            br.resolve(
-                width,
-                height,
-                m.style.font_size,
-                root_font_size,
-                viewport,
-            )
-        })
+        .map(|br| br.resolve(width, height, m.style.font_size, root_font_size, viewport))
         .unwrap_or(ResolvedCorners::ZERO);
-    let is_scroll_container = m.style.overflow_x.is_scroll_container()
-        || m.style.overflow_y.is_scroll_container();
+    let is_scroll_container =
+        m.style.overflow_x.is_scroll_container() || m.style.overflow_y.is_scroll_container();
     // Any non-visible overflow clips (including `clip`, which is
     // not a scroll container); the clip rect is the box's own
     // padding box — with no borders modelled, the border box.
-    let clips_content = m.style.overflow_x != OverflowKind::Visible
-        || m.style.overflow_y != OverflowKind::Visible;
+    let clips_content =
+        m.style.overflow_x != OverflowKind::Visible || m.style.overflow_y != OverflowKind::Visible;
     let mut clip = parent_clip;
     let mut clip_radii = parent_clip_radii;
     let mut clip_source = parent_clip_source;
@@ -10971,7 +13530,10 @@ fn collect_boxes(
     // A background image is keyed by the raw CSS url in the
     // computed style; paint needs its intrinsic size for
     // cover/contain placement, so both ride the box.
-    let image = m.dom.and_then(|d| images.by_node.get(&d)).map(|i| i.resource);
+    let image = m
+        .dom
+        .and_then(|d| images.by_node.get(&d))
+        .map(|i| i.resource);
     // Record 99: the `<img>` / `<video>` intrinsic size, for
     // `object-fit` in paint (like `background_image_size` above:
     // paint cannot look it up, so it rides the box).
@@ -11065,8 +13627,7 @@ fn collect_boxes(
     // This element's `perspective` applies to its children.
     let child_perspective = if m.dom.is_some() {
         m.style.perspective.and_then(|d| {
-            let px =
-                d.resolve_px(m.style.font_size, root_font_size, viewport, 0.0);
+            let px = d.resolve_px(m.style.font_size, root_font_size, viewport, 0.0);
             (px > 0.0).then_some(px)
         })
     } else {
@@ -11103,9 +13664,7 @@ fn collect_boxes(
     });
     // Descendants of a scroll container move with its offset.
     let (sx, sy) = match m.dom {
-        Some(dom) if is_scroll_container => {
-            scroll_offsets.get(&dom).copied().unwrap_or((0.0, 0.0))
-        }
+        Some(dom) if is_scroll_container => scroll_offsets.get(&dom).copied().unwrap_or((0.0, 0.0)),
         _ => (0.0, 0.0),
     };
     for &child in &m.children {
@@ -11121,7 +13680,11 @@ fn collect_boxes(
             // applies through `offset` above. A viewport-fixed
             // node's unscrolled position IS its resolved viewport
             // position — its descendants accumulate from there.
-            if is_viewport_fixed { (x, y) } else { (x_ns, y_ns) },
+            if is_viewport_fixed {
+                (x, y)
+            } else {
+                (x_ns, y_ns)
+            },
             scroll_offsets,
             clip,
             clip_radii,
@@ -11142,8 +13705,7 @@ fn collect_boxes(
             // leaves excluded — their style is their parent's
             // clone) is the containing block for `fixed`
             // descendants below it.
-            ancestor_transformed
-                || (m.dom.is_some() && m.style.is_transform_containing_block()),
+            ancestor_transformed || (m.dom.is_some() && m.style.is_transform_containing_block()),
             child_perspective,
             accumulated_linear,
             backface_hidden,
@@ -11227,6 +13789,7 @@ impl<'a> RuleIndex<'a> {
         author: &'a Stylesheet,
         viewport: (f32, f32),
         theme: Theme,
+        dpr: f32,
     ) -> Self {
         let mut index = RuleIndex {
             by_id: HashMap::new(),
@@ -11237,7 +13800,7 @@ impl<'a> RuleIndex<'a> {
         let mut offset = 0u32;
         for sheet in [ua, author] {
             for rule in &sheet.rules {
-                if !rule_applies(rule, viewport, theme) {
+                if !rule_applies(rule, viewport, theme, dpr) {
                     continue;
                 }
                 let layer_order = sheet.layer_order(&rule.layer);
@@ -11249,21 +13812,15 @@ impl<'a> RuleIndex<'a> {
                         source_order: offset + rule.source_order,
                     };
                     match sel.key_selector() {
-                        Some(SimpleSelector::Id(id)) => index
-                            .by_id
-                            .entry(id.clone())
-                            .or_default()
-                            .push(entry),
-                        Some(SimpleSelector::Class(class)) => index
-                            .by_class
-                            .entry(class.clone())
-                            .or_default()
-                            .push(entry),
-                        Some(SimpleSelector::Type(tag)) => index
-                            .by_tag
-                            .entry(tag.clone())
-                            .or_default()
-                            .push(entry),
+                        Some(SimpleSelector::Id(id)) => {
+                            index.by_id.entry(id.clone()).or_default().push(entry)
+                        }
+                        Some(SimpleSelector::Class(class)) => {
+                            index.by_class.entry(class.clone()).or_default().push(entry)
+                        }
+                        Some(SimpleSelector::Type(tag)) => {
+                            index.by_tag.entry(tag.clone()).or_default().push(entry)
+                        }
                         _ => index.other.push(entry),
                     }
                 }
@@ -11280,9 +13837,10 @@ impl<'a> RuleIndex<'a> {
     fn candidates(&self, dom: &Dom, id: DomId) -> Vec<&IndexedRule<'a>> {
         let mut out: Vec<&IndexedRule<'a>> = Vec::new();
         if let Some(want) = dom.attr(id, "id")
-            && let Some(bucket) = self.by_id.get(want) {
-                out.extend(bucket.iter());
-            }
+            && let Some(bucket) = self.by_id.get(want)
+        {
+            out.extend(bucket.iter());
+        }
         if let Some(classes) = dom.attr(id, "class") {
             for class in classes.split_whitespace() {
                 if let Some(bucket) = self.by_class.get(class) {
@@ -11291,9 +13849,10 @@ impl<'a> RuleIndex<'a> {
             }
         }
         if let Some(tag) = dom.tag(id)
-            && let Some(bucket) = self.by_tag.get(tag) {
-                out.extend(bucket.iter());
-            }
+            && let Some(bucket) = self.by_tag.get(tag)
+        {
+            out.extend(bucket.iter());
+        }
         out.extend(self.other.iter());
         out
     }
@@ -11303,15 +13862,17 @@ impl<'a> RuleIndex<'a> {
 /// Unknown media features evaluate to `None` and the rule is skipped
 /// (a query that cannot be judged does not apply) — documented M2
 /// choice; `@supports` unknown values likewise skip the rule.
-fn rule_applies(rule: &Rule, viewport: (f32, f32), theme: Theme) -> bool {
+fn rule_applies(rule: &Rule, viewport: (f32, f32), theme: Theme, dpr: f32) -> bool {
     if let Some(media) = &rule.media
-        && media.eval(viewport.0, viewport.1, theme) != Some(true) {
-            return false;
-        }
+        && media.eval_with_dpr(viewport.0, viewport.1, theme, dpr) != Some(true)
+    {
+        return false;
+    }
     if let Some(supports) = &rule.supports
-        && SupportsCondition::parse(supports).eval() != Some(true) {
-            return false;
-        }
+        && SupportsCondition::parse(supports).eval() != Some(true)
+    {
+        return false;
+    }
     true
 }
 
@@ -11445,11 +14006,10 @@ fn resolve_styles(
             },
             scope_root,
         };
-        let resolve_one =
-            |&(id, ref parent): &(DomId, Arc<ComputedStyle>)| {
-                let (style, flags, matched, store) = resolve_style(dom, id, &ctx, parent);
-                (id, Arc::new(style), flags, matched, store)
-            };
+        let resolve_one = |&(id, ref parent): &(DomId, Arc<ComputedStyle>)| {
+            let (style, flags, matched, store) = resolve_style(dom, id, &ctx, parent);
+            (id, Arc::new(style), flags, matched, store)
+        };
         let resolved_level: Vec<ResolvedLevelEntry> = if parallel {
             inputs.par_iter().map(resolve_one).collect()
         } else {
@@ -11732,8 +14292,7 @@ fn apply_cross_boundary_decls(
         style.stroke = Paint::Color(style.color);
     }
     resolve_currentcolor_deferred(&mut style);
-    let applied_props: HashSet<&str> =
-        applied.iter().map(|d| d.property.as_str()).collect();
+    let applied_props: HashSet<&str> = applied.iter().map(|d| d.property.as_str()).collect();
     for entry in &mut entries {
         for decl in &mut entry.declarations {
             if applied_props.contains(decl.property.as_str()) {
@@ -11770,7 +14329,7 @@ fn apply_host_rules(
     let mut entries: Vec<MatchedRule> = Vec::new();
     let mut seq = 0usize;
     for rule in &sheet.rules {
-        if !rule_applies(rule, viewport, theme) {
+        if !rule_applies(rule, viewport, theme, state.device_pixel_ratio) {
             continue;
         }
         for sel in &rule.selectors {
@@ -11780,9 +14339,7 @@ fn apply_host_rules(
             if !sel.compounds[0].parts.iter().any(|part| {
                 matches!(
                     part,
-                    SimpleSelector::PseudoClass(
-                        PseudoClass::Host(_) | PseudoClass::HostContext(_)
-                    )
+                    SimpleSelector::PseudoClass(PseudoClass::Host(_) | PseudoClass::HostContext(_))
                 )
             }) {
                 continue;
@@ -11851,7 +14408,7 @@ fn apply_slotted_rules(
     // ::slotted selectors in the sheet, once.
     let mut slotted_selectors: Vec<(&Rule, &Selector)> = Vec::new();
     for rule in &sheet.rules {
-        if !rule_applies(rule, viewport, theme) {
+        if !rule_applies(rule, viewport, theme, state.device_pixel_ratio) {
             continue;
         }
         for sel in &rule.selectors {
@@ -11861,12 +14418,11 @@ fn apply_slotted_rules(
             let Some(last) = sel.compounds.last() else {
                 continue;
             };
-            if last.parts.iter().any(|part| {
-                matches!(
-                    part,
-                    SimpleSelector::PseudoClass(PseudoClass::Slotted(_))
-                )
-            }) {
+            if last
+                .parts
+                .iter()
+                .any(|part| matches!(part, SimpleSelector::PseudoClass(PseudoClass::Slotted(_))))
+            {
                 slotted_selectors.push((rule, sel));
             }
         }
@@ -11889,9 +14445,7 @@ fn apply_slotted_rules(
                 matches!(
                     outer.get(prop),
                     Some((
-                        MatchedOrigin::Author
-                            | MatchedOrigin::Inline
-                            | MatchedOrigin::Ua,
+                        MatchedOrigin::Author | MatchedOrigin::Inline | MatchedOrigin::Ua,
                         _
                     ))
                 )
@@ -11908,9 +14462,11 @@ fn apply_slotted_rules(
             inherit!("font-size", font_size);
             inherit!("line-height", line_height);
             inherit!("line-height", line_height_factor);
+            inherit!("line-height", line_height_normal);
             inherit!("font-family", font_family);
             inherit!("font-style", font_style);
             inherit!("font-weight", bold);
+            inherit!("font-weight", font_weight);
             inherit!("text-align", text_align);
             inherit!("white-space", white_space);
             inherit!("direction", direction);
@@ -11931,8 +14487,7 @@ fn apply_slotted_rules(
             // the outer tree declared them on the element.
             for (name, value) in &slot_style.custom_properties {
                 if !declared(name) {
-                    base.custom_properties
-                        .insert(name.clone(), value.clone());
+                    base.custom_properties.insert(name.clone(), value.clone());
                 }
             }
             let base_changed = base != *current;
@@ -11948,13 +14503,7 @@ fn apply_slotted_rules(
                     SimpleSelector::PseudoClass(PseudoClass::Slotted(args)) => {
                         args.iter().any(|arg| {
                             arg.compounds.len() == 1
-                                && match_compound(
-                                    dom,
-                                    assigned,
-                                    &arg.compounds[0],
-                                    state,
-                                    None,
-                                )
+                                && match_compound(dom, assigned, &arg.compounds[0], state, None)
                         })
                     }
                     _ => match_simple(dom, assigned, part, state, None),
@@ -11967,8 +14516,7 @@ fn apply_slotted_rules(
                 if sel.compounds.len() > 1 {
                     let prefix = Selector {
                         compounds: sel.compounds[..sel.compounds.len() - 1].to_vec(),
-                        combinators: sel.combinators[..sel.combinators.len() - 1]
-                            .to_vec(),
+                        combinators: sel.combinators[..sel.combinators.len() - 1].to_vec(),
                         pseudo_element: None,
                         has_unimplemented: sel.has_unimplemented,
                     };
@@ -12004,21 +14552,13 @@ fn apply_slotted_rules(
                             }
                             ok
                         }
-                        Combinator::NextSibling | Combinator::SubsequentSibling => {
-                            false
-                        }
+                        Combinator::NextSibling | Combinator::SubsequentSibling => false,
                     };
                     if !prefix_ok {
                         continue;
                     }
                 }
-                collect_cross_boundary_decls(
-                    rule,
-                    sel,
-                    &mut decls,
-                    &mut entries,
-                    &mut seq,
-                );
+                collect_cross_boundary_decls(rule, sel, &mut decls, &mut entries, &mut seq);
             }
             if decls.is_empty() && !base_changed {
                 continue;
@@ -12068,7 +14608,7 @@ fn resolve_document_styles(
             .collect(),
     };
     let levels = collect_style_levels(dom, &roots);
-    let index = RuleIndex::build(ua, sheet, viewport, theme);
+    let index = RuleIndex::build(ua, sheet, viewport, theme, state.device_pixel_ratio);
     let (mut styles, mut node_styles) = resolve_styles(
         dom, &index, &levels, parallel, viewport, state, None, 16.0, theme, cache, None,
     );
@@ -12141,7 +14681,7 @@ fn resolve_document_styles(
                     parent_of.insert(id, parent);
                 }
             }
-            let shadow_index = RuleIndex::build(ua, &shadow_sheet, viewport, theme);
+            let shadow_index = RuleIndex::build(ua, &shadow_sheet, viewport, theme, state.device_pixel_ratio);
             let (sub_styles, sub_node_styles) = resolve_styles(
                 dom,
                 &shadow_index,
@@ -12214,9 +14754,7 @@ fn resolve_document_styles(
         cache: None,
         scope_root: None,
     };
-    for (key, style) in
-        resolve_pseudo_styles(dom, &ctx, &styles, document_ids.into_iter())
-    {
+    for (key, style) in resolve_pseudo_styles(dom, &ctx, &styles, document_ids.into_iter()) {
         pseudos.insert(key, style);
     }
     (styles, node_styles, pseudos)
@@ -12322,7 +14860,7 @@ pub(crate) fn resolve_subtree_styles_only(
             .unwrap_or(16.0)
     };
     let levels = collect_style_levels(dom, &[(root, parent_element(dom, root))]);
-    let index = RuleIndex::build(ua, sheet, viewport, theme);
+    let index = RuleIndex::build(ua, sheet, viewport, theme, state.device_pixel_ratio);
     // Round 1 (record 86): the subtree resolve consults the
     // matched-rule cache (the caller invalidated it first) and
     // stores fresh matches — unchanged elements in the subtree
@@ -12461,12 +14999,7 @@ fn is_link_anchor(dom: &Dom, id: DomId) -> bool {
 /// A selector with a pseudo-element never matches a real element
 /// (generated boxes are parked until Stage 8). `:has()` matches
 /// via `match_pseudo_class` (record 104).
-pub fn selector_matches(
-    dom: &Dom,
-    id: DomId,
-    sel: &Selector,
-    state: &ElementState,
-) -> bool {
+pub fn selector_matches(dom: &Dom, id: DomId, sel: &Selector, state: &ElementState) -> bool {
     selector_matches_scoped(dom, id, sel, state, None)
 }
 
@@ -12492,12 +15025,7 @@ fn selector_matches_scoped(
 /// matches the `.q` element. Used only by the pseudo-style pass
 /// (`resolve_pseudo_style`); real elements never match a
 /// pseudo-element selector (see `selector_matches`).
-pub fn selector_matches_pseudo(
-    dom: &Dom,
-    id: DomId,
-    sel: &Selector,
-    state: &ElementState,
-) -> bool {
+pub fn selector_matches_pseudo(dom: &Dom, id: DomId, sel: &Selector, state: &ElementState) -> bool {
     selector_matches_pseudo_scoped(dom, id, sel, state, None)
 }
 
@@ -12529,7 +15057,13 @@ fn selector_matches_pseudo_scoped(
 /// selector with an implied DESCENDANT combinator before it, so
 /// the subject is prepended here and the anchored matcher stays
 /// uniform (the subject must be the anchor).
-fn match_has_arg(dom: &Dom, anchor: DomId, arg: &Selector, state: &ElementState, scope_root: Option<DomId>) -> bool {
+fn match_has_arg(
+    dom: &Dom,
+    anchor: DomId,
+    arg: &Selector,
+    state: &ElementState,
+    scope_root: Option<DomId>,
+) -> bool {
     if arg.compounds.is_empty() {
         return false;
     }
@@ -12561,7 +15095,15 @@ fn match_has_arg(dom: &Dom, anchor: DomId, arg: &Selector, state: &ElementState,
     if sibling_arg {
         let mut cur = next_element_sibling(dom, anchor);
         while let Some(s) = cur {
-            if match_compound_from_anchored(dom, s, arg, arg.compounds.len() - 1, state, anchor, scope_root) {
+            if match_compound_from_anchored(
+                dom,
+                s,
+                arg,
+                arg.compounds.len() - 1,
+                state,
+                anchor,
+                scope_root,
+            ) {
                 return true;
             }
             // A sibling's descendants are candidates too (the
@@ -12595,10 +15137,23 @@ fn has_descendant_matching(
         .filter(|&c| dom.tag(c).is_some())
         .collect();
     while let Some(id) = stack.pop() {
-        if match_compound_from_anchored(dom, id, sel, sel.compounds.len() - 1, state, anchor, scope_root) {
+        if match_compound_from_anchored(
+            dom,
+            id,
+            sel,
+            sel.compounds.len() - 1,
+            state,
+            anchor,
+            scope_root,
+        ) {
             return true;
         }
-        for c in dom.children(id).iter().copied().filter(|&c| dom.tag(c).is_some()) {
+        for c in dom
+            .children(id)
+            .iter()
+            .copied()
+            .filter(|&c| dom.tag(c).is_some())
+        {
             stack.push(c);
         }
     }
@@ -12630,7 +15185,9 @@ fn match_compound_from_anchored(
     }
     match sel.combinators[idx - 1] {
         Combinator::Child => match parent_element_scoped(dom, id, scope_root) {
-            Some(p) => match_compound_from_anchored(dom, p, sel, idx - 1, state, anchor, scope_root),
+            Some(p) => {
+                match_compound_from_anchored(dom, p, sel, idx - 1, state, anchor, scope_root)
+            }
             None => false,
         },
         Combinator::Descendant => {
@@ -12650,7 +15207,9 @@ fn match_compound_from_anchored(
             false
         }
         Combinator::NextSibling => match prev_element_sibling(dom, id) {
-            Some(s) => match_compound_from_anchored(dom, s, sel, idx - 1, state, anchor, scope_root),
+            Some(s) => {
+                match_compound_from_anchored(dom, s, sel, idx - 1, state, anchor, scope_root)
+            }
             None => false,
         },
         Combinator::SubsequentSibling => {
@@ -12777,9 +15336,7 @@ fn match_compound(
         && !compound.parts.iter().any(|part| {
             matches!(
                 part,
-                SimpleSelector::PseudoClass(
-                    PseudoClass::Host(_) | PseudoClass::HostContext(_)
-                )
+                SimpleSelector::PseudoClass(PseudoClass::Host(_) | PseudoClass::HostContext(_))
             )
         })
     {
@@ -12801,9 +15358,7 @@ fn match_simple(
     match part {
         SimpleSelector::Universal => true,
         // Type selectors are ASCII case-insensitive in HTML.
-        SimpleSelector::Type(t) => dom
-            .tag(id)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case(t)),
+        SimpleSelector::Type(t) => dom.tag(id).is_some_and(|tag| tag.eq_ignore_ascii_case(t)),
         // No-quirks assumption (see module docs): exact match.
         SimpleSelector::Class(c) => dom
             .attr(id, "class")
@@ -12829,9 +15384,9 @@ fn match_simple(
             match op {
                 AttrOp::Exists => true,
                 AttrOp::Equals => value.as_ref().is_some_and(|v| eq(actual, v)),
-                AttrOp::Includes => value.as_ref().is_some_and(|v| {
-                    actual.split_whitespace().any(|tok| eq(tok, v))
-                }),
+                AttrOp::Includes => value
+                    .as_ref()
+                    .is_some_and(|v| actual.split_whitespace().any(|tok| eq(tok, v))),
                 AttrOp::Dash => value.as_ref().is_some_and(|v| {
                     eq(actual, v)
                         || (!sensitive
@@ -12847,8 +15402,7 @@ fn match_simple(
                     if sensitive {
                         actual.starts_with(v.as_str())
                     } else {
-                        actual.len() >= v.len()
-                            && actual[..v.len()].eq_ignore_ascii_case(v)
+                        actual.len() >= v.len() && actual[..v.len()].eq_ignore_ascii_case(v)
                     }
                 }),
                 AttrOp::Suffix => value.as_ref().is_some_and(|v| {
@@ -12863,7 +15417,9 @@ fn match_simple(
                     if sensitive {
                         actual.contains(v.as_str())
                     } else {
-                        actual.to_ascii_lowercase().contains(&v.to_ascii_lowercase())
+                        actual
+                            .to_ascii_lowercase()
+                            .contains(&v.to_ascii_lowercase())
                     }
                 }),
             }
@@ -12877,7 +15433,10 @@ fn match_simple(
 /// Whether `id` is a control `:valid` / `:optional` can apply
 /// to (Stage 13 Rec 8): inputs, textareas, selects, and buttons.
 fn is_form_control(dom: &Dom, id: DomId) -> bool {
-    matches!(dom.tag(id), Some("input" | "textarea" | "select" | "button"))
+    matches!(
+        dom.tag(id),
+        Some("input" | "textarea" | "select" | "button")
+    )
 }
 
 fn match_pseudo_class(
@@ -12890,9 +15449,7 @@ fn match_pseudo_class(
     match pc {
         // `:root` is the document element (`<html>`).
         PseudoClass::Root => {
-            scope_root.is_none()
-                && dom.tag(id) == Some("html")
-                && parent_element(dom, id).is_none()
+            scope_root.is_none() && dom.tag(id) == Some("html") && parent_element(dom, id).is_none()
         }
         // Record 160: `:host` matches only the host of the shadow
         // tree whose sheet is being applied; in a document sheet
@@ -12944,12 +15501,8 @@ fn match_pseudo_class(
         // shadow scope resolves. A document sheet mentioning it
         // matches nothing, as in browsers.
         PseudoClass::Slotted(_) => false,
-        PseudoClass::FirstChild => {
-            element_siblings(dom, id).first().copied() == Some(id)
-        }
-        PseudoClass::LastChild => {
-            element_siblings(dom, id).last().copied() == Some(id)
-        }
+        PseudoClass::FirstChild => element_siblings(dom, id).first().copied() == Some(id),
+        PseudoClass::LastChild => element_siblings(dom, id).last().copied() == Some(id),
         PseudoClass::NthChild(ab) => {
             let siblings = element_siblings(dom, id);
             siblings
@@ -12970,14 +15523,16 @@ fn match_pseudo_class(
         PseudoClass::FirstOfType => {
             let tag = dom.tag(id);
             element_siblings(dom, id)
-                .iter().find(|&&s| dom.tag(s) == tag)
+                .iter()
+                .find(|&&s| dom.tag(s) == tag)
                 .copied()
                 == Some(id)
         }
         PseudoClass::LastOfType => {
             let tag = dom.tag(id);
             element_siblings(dom, id)
-                .iter().rfind(|&&s| dom.tag(s) == tag)
+                .iter()
+                .rfind(|&&s| dom.tag(s) == tag)
                 .copied()
                 == Some(id)
         }
@@ -13015,9 +15570,7 @@ fn match_pseudo_class(
         // visited or not. Namespace-aware (Stage 15, M7 Phase 1,
         // Rec 1): an SVG `<a>` also links through the legacy
         // `xlink:href`.
-        PseudoClass::Link => {
-            is_link_anchor(dom, id) && !state.visited.contains(&id)
-        }
+        PseudoClass::Link => is_link_anchor(dom, id) && !state.visited.contains(&id),
         PseudoClass::AnyLink => is_link_anchor(dom, id),
         // `:visited` = an anchor the worker's visited projection
         // flagged (see `ElementState::visited`): the link's
@@ -13038,14 +15591,10 @@ fn match_pseudo_class(
         // projection only flags genuinely read-only controls, so
         // the matcher treats "not in the set" as read-only only
         // for controls (see `is_form_control` below).
-        PseudoClass::Valid => {
-            is_form_control(dom, id) && !state.invalid.contains(&id)
-        }
+        PseudoClass::Valid => is_form_control(dom, id) && !state.invalid.contains(&id),
         PseudoClass::Invalid => state.invalid.contains(&id),
         PseudoClass::Required => state.required.contains(&id),
-        PseudoClass::Optional => {
-            is_form_control(dom, id) && !state.required.contains(&id)
-        }
+        PseudoClass::Optional => is_form_control(dom, id) && !state.required.contains(&id),
         PseudoClass::Disabled => state.disabled.contains(&id),
         PseudoClass::Checked => state.checked.contains(&id),
         PseudoClass::ReadOnly => state.read_only.contains(&id),
@@ -13098,9 +15647,7 @@ fn flags_for_selector(sel: &Selector) -> SelectorFlags {
             Combinator::NextSibling | Combinator::SubsequentSibling => {
                 flags.has_sibling_combinator = true
             }
-            Combinator::Descendant | Combinator::Child => {
-                flags.has_descendant_combinator = true
-            }
+            Combinator::Descendant | Combinator::Child => flags.has_descendant_combinator = true,
         }
     }
     flags
@@ -13277,6 +15824,15 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     style.clear = Clear::None;
     style.vertical_align = VerticalAlign::Baseline;
     style.overflow_wrap = OverflowWrap::Normal;
+    // Stage 2: table role/layout + calc/fit slots are
+    // non-inherited; word-break, border-spacing and caption-side
+    // ARE inherited and deliberately absent here.
+    style.table_role = TableRole::None;
+    style.table_layout_fixed = false;
+    style.table_cellpadding = None;
+    style.flex_basis_content = false;
+    style.calc_dims = [None, None, None, None, None, None, None];
+    style.fit_limits = [None; 7];
     // Multi-column (multicol round): `column-count` /
     // `column-width` / `column-gap` / `break-inside` are all
     // non-inherited per CSS.
@@ -13328,11 +15884,7 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
 /// except the DevTools overrides, which are applied fresh per pass.
 /// The returned bundle is what the matched-rule cache stores, so a
 /// restyle can reuse it without re-running the matcher.
-fn match_rules_bundle(
-    dom: &Dom,
-    id: DomId,
-    ctx: &StyleCtx,
-) -> MatchedBundle {
+fn match_rules_bundle(dom: &Dom, id: DomId, ctx: &StyleCtx) -> MatchedBundle {
     // Collect matching declarations with their cascade keys.
     // (Owned property/value: the inline-style sheet below is a
     // temporary, so borrowed values would not live long enough.)
@@ -13405,41 +15957,42 @@ fn match_rules_bundle(
     // Inline beats all rule-based declarations of the same
     // origin/importance (the `inline` flag in the sort key).
     if let Some(attr) = dom.attr(id, "style")
-        && !attr.trim().is_empty() {
-            let inline_sheet = Stylesheet::parse(&format!("* {{ {attr} }}"));
-            let entry_idx = matched.len();
-            let mut entry_decls: Vec<MatchedDecl> = Vec::new();
-            for rule in &inline_sheet.rules {
-                for decl in &rule.declarations {
-                    let key = CascadeKey {
-                        origin_rank: Origin::Author.rank(decl.important),
-                        important: decl.important,
-                        layer_order: if decl.important {
-                            i32::MAX.wrapping_neg()
-                        } else {
-                            i32::MAX
-                        },
-                        inline: true,
-                        specificity: (0, 0, 0),
-                        source_order: u32::MAX,
-                    };
-                    decls.push((key, decl.property.clone(), decl.value.clone()));
-                    matched_keys.push((key, entry_idx, entry_decls.len()));
-                    entry_decls.push(MatchedDecl {
-                        property: decl.property.clone(),
-                        value: decl.value.to_string(),
-                        important: decl.important,
-                        winning: false,
-                    });
-                }
+        && !attr.trim().is_empty()
+    {
+        let inline_sheet = Stylesheet::parse(&format!("* {{ {attr} }}"));
+        let entry_idx = matched.len();
+        let mut entry_decls: Vec<MatchedDecl> = Vec::new();
+        for rule in &inline_sheet.rules {
+            for decl in &rule.declarations {
+                let key = CascadeKey {
+                    origin_rank: Origin::Author.rank(decl.important),
+                    important: decl.important,
+                    layer_order: if decl.important {
+                        i32::MAX.wrapping_neg()
+                    } else {
+                        i32::MAX
+                    },
+                    inline: true,
+                    specificity: (0, 0, 0),
+                    source_order: u32::MAX,
+                };
+                decls.push((key, decl.property.clone(), decl.value.clone()));
+                matched_keys.push((key, entry_idx, entry_decls.len()));
+                entry_decls.push(MatchedDecl {
+                    property: decl.property.clone(),
+                    value: decl.value.to_string(),
+                    important: decl.important,
+                    winning: false,
+                });
             }
-            matched.push(MatchedRule {
-                selector: "element.style".to_string(),
-                origin: MatchedOrigin::Inline,
-                source_order: u32::MAX,
-                declarations: entry_decls,
-            });
         }
+        matched.push(MatchedRule {
+            selector: "element.style".to_string(),
+            origin: MatchedOrigin::Inline,
+            source_order: u32::MAX,
+            declarations: entry_decls,
+        });
+    }
     // Presentation attributes (Stage 15, M7 Phase 1, Rec 6): an
     // SVG element's `fill` / `stroke` / `stroke-width` /
     // `stop-color` attributes are author-level declarations with
@@ -13454,10 +16007,7 @@ fn match_rules_bundle(
     // (`parse_value`), never embedded in a stylesheet string, so a
     // hostile `fill="red; background: blue"` cannot inject a
     // second declaration.
-    if dom
-        .namespace(id)
-        .is_some_and(|ns| ns == pluto_html::NS_SVG)
-    {
+    if dom.namespace(id).is_some_and(|ns| ns == pluto_html::NS_SVG) {
         for property in [
             "fill",
             "stroke",
@@ -13494,15 +16044,170 @@ fn match_rules_bundle(
                     match property {
                         "clip-path" => pluto_css::parse_clip_path_value(attr)
                             .unwrap_or_else(|| parse_value(attr)),
-                        "font-size" | "letter-spacing"
-                            if attr.trim().parse::<f32>().is_ok() =>
-                        {
+                        "font-size" | "letter-spacing" if attr.trim().parse::<f32>().is_ok() => {
                             parse_value(&format!("{}px", attr.trim()))
                         }
                         _ => parse_value(attr),
                     },
                 ));
             }
+        }
+    }
+    // Stage 2: HTML table presentational attributes, mapped to
+    // author-level specificity-0 declarations (same cascade slot
+    // as SVG presentation attributes above): width/height/align/
+    // valign/bgcolor/nowrap on cells/rows/columns, and
+    // border/cellspacing/cellpadding/align on the table itself.
+    // Values are validated before formatting into a CSS value, so
+    // a hostile attribute cannot inject a second declaration.
+    if let Some(tag) = dom.tag(id) {
+        let is_table_part = matches!(
+            tag,
+            "table"
+                | "thead"
+                | "tbody"
+                | "tfoot"
+                | "tr"
+                | "td"
+                | "th"
+                | "col"
+                | "colgroup"
+                | "caption"
+        );
+        if is_table_part {
+            let push =
+                |decls: &mut Vec<(CascadeKey, String, Value)>, property: &str, value: &str| {
+                    decls.push((
+                        CascadeKey {
+                            origin_rank: Origin::Author.rank(false),
+                            important: false,
+                            layer_order: i32::MIN,
+                            inline: false,
+                            specificity: (0, 0, 0),
+                            source_order: 0,
+                        },
+                        property.to_string(),
+                        parse_value(value),
+                    ));
+                };
+            // A dimension attribute: `100`, `100px` or `50%`.
+            let dimension = |attr: &str| -> Option<String> {
+                let v = dom.attr(id, attr)?.trim().to_ascii_lowercase();
+                let (num, unit) = if let Some(n) = v.strip_suffix('%') {
+                    (n, "%")
+                } else if let Some(n) = v.strip_suffix("px") {
+                    (n, "px")
+                } else {
+                    (v.as_str(), "px")
+                };
+                let n: f32 = num.trim().parse().ok()?;
+                if n < 0.0 {
+                    return None;
+                }
+                Some(format!("{n}{unit}"))
+            };
+            let pixels = |attr: &str| -> Option<f32> {
+                dom.attr(id, attr)?
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| *v >= 0.0)
+            };
+            if matches!(tag, "table" | "td" | "th" | "col" | "colgroup") {
+                if let Some(w) = dimension("width") {
+                    push(&mut decls, "width", &w);
+                }
+            }
+            if matches!(tag, "table" | "td" | "th" | "tr") {
+                if let Some(h) = dimension("height") {
+                    push(&mut decls, "height", &h);
+                }
+            }
+            if let Some(align) = dom.attr(id, "align") {
+                let align = align.trim().to_ascii_lowercase();
+                match (tag, align.as_str()) {
+                    ("table", "center") => {
+                        push(&mut decls, "margin-left", "auto");
+                        push(&mut decls, "margin-right", "auto");
+                    }
+                    ("table", "left") => push(&mut decls, "float", "left"),
+                    ("table", "right") => push(&mut decls, "float", "right"),
+                    ("caption", "top") => push(&mut decls, "caption-side", "top"),
+                    ("caption", "bottom") => push(&mut decls, "caption-side", "bottom"),
+                    (_, "left" | "right" | "center" | "justify") => {
+                        push(&mut decls, "text-align", &align)
+                    }
+                    (_, "char") => push(&mut decls, "text-align", "left"),
+                    _ => {}
+                }
+            }
+            if let Some(valign) = dom.attr(id, "valign") {
+                let valign = valign.trim().to_ascii_lowercase();
+                if matches!(valign.as_str(), "top" | "middle" | "bottom" | "baseline") {
+                    push(&mut decls, "vertical-align", &valign);
+                }
+            }
+            if let Some(bg) = dom.attr(id, "bgcolor") {
+                let bg = bg.trim();
+                // Colour values only: #hex or a bare keyword.
+                if bg.chars().all(|c| c.is_ascii_alphanumeric() || c == '#') && !bg.is_empty() {
+                    push(&mut decls, "background-color", bg);
+                }
+            }
+            if matches!(tag, "td" | "th") && dom.attr(id, "nowrap").is_some() {
+                push(&mut decls, "white-space", "nowrap");
+            }
+            if tag == "table" {
+                if let Some(spacing) = pixels("cellspacing") {
+                    push(&mut decls, "border-spacing", &format!("{spacing}px"));
+                }
+                if let Some(padding) = pixels("cellpadding") {
+                    push(&mut decls, "cellpadding", &format!("{padding}px"));
+                }
+                if let Some(border) = pixels("border") {
+                    if border > 0.0 {
+                        push(&mut decls, "border-width", &format!("{border}px"));
+                        push(&mut decls, "border-style", "outset");
+                    } else {
+                        push(&mut decls, "border-style", "none");
+                    }
+                }
+            }
+        }
+    }
+    // Iframe width/height attributes: presentational hints at
+    // author level, specificity 0 (same cascade slot as the
+    // table/SVG hints above) -- they beat the UA 300x150 per
+    // axis, author CSS beats them, and each axis is
+    // independent (no aspect scaling). HTML dimension values:
+    // `400`, `400px`, `50%`; negative/non-numeric ignored.
+    if dom.tag(id) == Some("iframe") {
+        for attr in ["width", "height"] {
+            let Some(raw) = dom.attr(id, attr) else { continue };
+            let v = raw.trim().to_ascii_lowercase();
+            let (num, unit) = if let Some(n) = v.strip_suffix('%') {
+                (n, "%")
+            } else if let Some(n) = v.strip_suffix("px") {
+                (n, "px")
+            } else {
+                (v.as_str(), "px")
+            };
+            let Ok(n) = num.trim().parse::<f32>() else { continue };
+            if n < 0.0 || !n.is_finite() {
+                continue;
+            }
+            decls.push((
+                CascadeKey {
+                    origin_rank: Origin::Author.rank(false),
+                    important: false,
+                    layer_order: i32::MIN,
+                    inline: false,
+                    specificity: (0, 0, 0),
+                    source_order: 0,
+                },
+                attr.to_string(),
+                parse_value(&format!("{n}{unit}")),
+            ));
         }
     }
     (decls, flags, matched, matched_keys)
@@ -13655,10 +16360,7 @@ fn resolve_style(
     // the matched-rule cache, like the hide — a node leaving
     // the map un-styles on the next pass without any cache
     // invalidation.
-    if let Some(node_decls) = ctx
-        .cosmetic_styles
-        .and_then(|styles| styles.get(&id))
-    {
+    if let Some(node_decls) = ctx.cosmetic_styles.and_then(|styles| styles.get(&id)) {
         let entry_idx = matched.len();
         let mut entry_decls: Vec<MatchedDecl> = Vec::new();
         for (property, raw) in node_decls {
@@ -13703,9 +16405,7 @@ fn resolve_style(
         // cannot be mutably marked winning.
         let mut seen: HashSet<String> = HashSet::new();
         for &(_, entry_idx, decl_idx) in matched_keys.iter().rev() {
-            let property = matched[entry_idx].declarations[decl_idx]
-                .property
-                .clone();
+            let property = matched[entry_idx].declarations[decl_idx].property.clone();
             if seen.insert(property) {
                 matched[entry_idx].declarations[decl_idx].winning = true;
             }
@@ -13735,8 +16435,7 @@ fn resolve_style(
             *m = *key;
         }
     }
-    let mut paired: Vec<(CascadeKey, MatchedRule)> =
-        entry_max.into_iter().zip(matched).collect();
+    let mut paired: Vec<(CascadeKey, MatchedRule)> = entry_max.into_iter().zip(matched).collect();
     paired.retain(|(_, rule)| !rule.declarations.is_empty());
     paired.sort_by_key(|(key, _)| *key);
     matched = paired.into_iter().map(|(_, rule)| rule).collect();
@@ -13820,7 +16519,12 @@ fn resolve_style(
     for (_, property, value) in decls.iter().filter(|(_, p, _)| {
         matches!(
             p.as_str(),
-            "font-size" | "font-family" | "font-weight" | "font-style" | "font-variant" | "line-height"
+            "font-size"
+                | "font-family"
+                | "font-weight"
+                | "font-style"
+                | "font-variant"
+                | "line-height"
         )
     }) {
         // Custom properties are already stored above; they are
@@ -13849,7 +16553,12 @@ fn resolve_style(
     for (_, property, value) in decls.iter().filter(|(_, p, _)| {
         !matches!(
             p.as_str(),
-            "font-size" | "font-family" | "font-weight" | "font-style" | "font-variant" | "line-height"
+            "font-size"
+                | "font-family"
+                | "font-weight"
+                | "font-style"
+                | "font-variant"
+                | "line-height"
         )
     }) {
         if property.starts_with("--") {
@@ -13900,10 +16609,8 @@ fn resolve_style(
     // reported `left` for a boxless/abspos element and the
     // builder's float arm could claim an abspos inline before
     // the positioned-inline path saw it.
-    if matches!(
-        style.position,
-        PositionKind::Absolute | PositionKind::Fixed
-    ) || matches!(style.display, DisplayKind::None | DisplayKind::Contents)
+    if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+        || matches!(style.display, DisplayKind::None | DisplayKind::Contents)
     {
         style.float = Float::None;
     }
@@ -13984,7 +16691,11 @@ fn resolve_pseudo_style(
         for (_, property, value) in decls.iter() {
             let is_font = matches!(
                 property.as_str(),
-                "font-size" | "font-family" | "font-weight" | "font-style" | "font-variant"
+                "font-size"
+                    | "font-family"
+                    | "font-weight"
+                    | "font-style"
+                    | "font-variant"
                     | "line-height"
             );
             if is_font != pass_font || property.starts_with("--") {
@@ -14090,9 +16801,7 @@ fn resolve_composite_color(
             }
         }
         None => match resolved {
-            Some(v) if pluto_css::mentions_currentcolor(&v) => {
-                CompositeColor::Deferred(v)
-            }
+            Some(v) if pluto_css::mentions_currentcolor(&v) => CompositeColor::Deferred(v),
             None if pluto_css::mentions_currentcolor(value) => {
                 CompositeColor::Deferred(value.clone())
             }
@@ -14113,10 +16822,7 @@ fn resolve_composite_color(
 fn resolve_currentcolor_deferred(style: &mut ComputedStyle) {
     let current = style.color;
     let finish = |v: &Value| -> Value {
-        match pluto_css::resolve_color_with_current(
-            v,
-            (current[0], current[1], current[2]),
-        ) {
+        match pluto_css::resolve_color_with_current(v, (current[0], current[1], current[2])) {
             Some((r, g, b, a)) => {
                 if a >= 1.0 {
                     Value::Color(r, g, b)
@@ -14159,11 +16865,7 @@ fn resolve_currentcolor_deferred(style: &mut ComputedStyle) {
 /// (documented limitation): the raw text is not re-parsed here,
 /// so e.g. `background: var(--x)` keeps its text and the
 /// property arm finds no colour / URL in it.
-fn resolve_vars(
-    value: &Value,
-    custom: &HashMap<String, Value>,
-    theme: Theme,
-) -> Option<Value> {
+fn resolve_vars(value: &Value, custom: &HashMap<String, Value>, theme: Theme) -> Option<Value> {
     resolve_vars_depth(value, custom, 0, theme)
 }
 
@@ -14258,11 +16960,7 @@ fn resolve_vars_depth(
                         .any(pluto_css::mentions_currentcolor)
                         || pluto_css::mentions_currentcolor(c1)
                         || pluto_css::mentions_currentcolor(c2);
-                    if deferred {
-                        Some(value.clone())
-                    } else {
-                        None
-                    }
+                    if deferred { Some(value.clone()) } else { None }
                 }
             }
         }
@@ -14475,14 +17173,16 @@ fn parse_background_shorthand_rest(
                 // (`center / cover no-repeat`) — it is still a
                 // repeat token, not a second size dimension.
                 match *piece {
-                    "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space"
-                    | "round" => repeat_tokens.push(piece),
+                    "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round" => {
+                        repeat_tokens.push(piece)
+                    }
                     _ => size_tokens.push(piece),
                 }
             } else {
                 match *piece {
-                    "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space"
-                    | "round" => repeat_tokens.push(piece),
+                    "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round" => {
+                        repeat_tokens.push(piece)
+                    }
                     _ => pos_tokens.push(piece),
                 }
             }
@@ -14579,15 +17279,23 @@ fn inline_end_idx(direction: Direction) -> usize {
 /// `direction`, like `inline_start_idx`/`inline_end_idx`.
 fn border_side_idx(property: &str, direction: Direction) -> usize {
     match property {
-        "border-top-width" | "border-top-style" | "border-top-color" => 0,
-        "border-right-width" | "border-right-style" | "border-right-color" => 1,
-        "border-bottom-width" | "border-bottom-style" | "border-bottom-color" => 2,
-        "border-left-width" | "border-left-style" | "border-left-color" => 3,
-        "border-inline-start-width" | "border-inline-start-style"
+        "border-top" | "border-top-width" | "border-top-style" | "border-top-color" => 0,
+        "border-right" | "border-right-width" | "border-right-style" | "border-right-color" => 1,
+        "border-bottom" | "border-bottom-width" | "border-bottom-style" | "border-bottom-color" => {
+            2
+        }
+        "border-left" | "border-left-width" | "border-left-style" | "border-left-color" => 3,
+        "border-inline-start"
+        | "border-inline-start-width"
+        | "border-inline-start-style"
         | "border-inline-start-color" => inline_start_idx(direction),
-        "border-inline-end-width" | "border-inline-end-style"
+        "border-inline-end"
+        | "border-inline-end-width"
+        | "border-inline-end-style"
         | "border-inline-end-color" => inline_end_idx(direction),
-        "border-block-start-width" | "border-block-start-style"
+        "border-block-start"
+        | "border-block-start-width"
+        | "border-block-start-style"
         | "border-block-start-color" => 0,
         _ => 2, // `border-block-end-*`
     }
@@ -14692,6 +17400,7 @@ fn is_inherited_property(property: &str) -> bool {
             | "text-align" | "white-space" | "direction" | "text-indent" | "letter-spacing"
             | "word-spacing" | "text-transform" | "visibility" | "list-style-type"
             | "pointer-events" | "overflow-wrap" | "word-wrap" | "border-collapse" | "cursor"
+            | "word-break" | "border-spacing" | "caption-side"
             // Record 129: `empty-cells` is inherited per CSS.
             | "empty-cells"
     )
@@ -14709,13 +17418,16 @@ fn is_inherited_property(property: &str) -> bool {
 #[allow(clippy::too_many_lines)]
 fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property: &str) {
     match property {
-        "display" => style.display = source.display,
-        "width" => style.width = source.width,
-        "height" => style.height = source.height,
-        "min-width" => style.min_width = source.min_width,
-        "max-width" => style.max_width = source.max_width,
-        "min-height" => style.min_height = source.min_height,
-        "max-height" => style.max_height = source.max_height,
+        "display" => {
+            style.display = source.display;
+            style.table_role = source.table_role;
+        }
+        "width" => copy_dim_slot(style, source, DIM_WIDTH),
+        "height" => copy_dim_slot(style, source, DIM_HEIGHT),
+        "min-width" => copy_dim_slot(style, source, DIM_MIN_WIDTH),
+        "max-width" => copy_dim_slot(style, source, DIM_MAX_WIDTH),
+        "min-height" => copy_dim_slot(style, source, DIM_MIN_HEIGHT),
+        "max-height" => copy_dim_slot(style, source, DIM_MAX_HEIGHT),
         "top" => style.inset[0] = source.inset[0],
         "right" => style.inset[1] = source.inset[1],
         "bottom" => style.inset[2] = source.inset[2],
@@ -14795,19 +17507,25 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "padding" => style.padding = source.padding,
         "font-size" => style.font_size = source.font_size,
         "font-family" => style.font_family = source.font_family.clone(),
-        "font-weight" => style.bold = source.bold,
+        "font-weight" => {
+            style.bold = source.bold;
+            style.font_weight = source.font_weight;
+        }
         "font-style" => style.font_style = source.font_style,
         "line-height" => {
             style.line_height = source.line_height;
             style.line_height_factor = source.line_height_factor;
+            style.line_height_normal = source.line_height_normal;
         }
         "font" => {
             style.font_size = source.font_size;
             style.font_family = source.font_family.clone();
             style.bold = source.bold;
+            style.font_weight = source.font_weight;
             style.font_style = source.font_style;
             style.line_height = source.line_height;
             style.line_height_factor = source.line_height_factor;
+            style.line_height_normal = source.line_height_normal;
         }
         "color" => style.color = source.color,
         "fill" => style.fill = source.fill.clone(),
@@ -14848,6 +17566,10 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "mix-blend-mode" => style.mix_blend_mode = source.mix_blend_mode,
         "text-overflow" => style.text_overflow = source.text_overflow,
         "overflow-wrap" | "word-wrap" => style.overflow_wrap = source.overflow_wrap,
+        "word-break" => style.word_break = source.word_break,
+        "border-spacing" => style.border_spacing = source.border_spacing,
+        "caption-side" => style.caption_side_bottom = source.caption_side_bottom,
+        "table-layout" => style.table_layout_fixed = source.table_layout_fixed,
         "list-style-type" => style.list_style_type = source.list_style_type,
         "content" => style.content = source.content.clone(),
         "contain" => style.contain_layout = source.contain_layout,
@@ -14872,35 +17594,62 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "box-shadow" => style.box_shadow = source.box_shadow.clone(),
         "border" => style.border = source.border,
         "border-width" => style.border.widths = source.border.widths,
-        "border-style" => style.border.style = source.border.style,
-        "border-color" => style.border.color = source.border.color,
-        "border-top" | "border-right" | "border-bottom" | "border-left"
-        | "border-inline-start" | "border-inline-end" | "border-block-start"
+        "border-style" => style.border.styles = source.border.styles,
+        "border-color" => style.border.colors = source.border.colors,
+        "border-top"
+        | "border-right"
+        | "border-bottom"
+        | "border-left"
+        | "border-inline-start"
+        | "border-inline-end"
+        | "border-block-start"
         | "border-block-end" => {
             let side = border_side_idx(property, style.direction);
             style.border.widths[side] = source.border.widths[side];
-            style.border.style = source.border.style;
-            style.border.color = source.border.color;
+            style.border.styles[side] = source.border.styles[side];
+            style.border.colors[side] = source.border.colors[side];
         }
-        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
-        | "border-inline-start-width" | "border-inline-end-width" | "border-block-start-width"
+        "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "border-inline-start-width"
+        | "border-inline-end-width"
+        | "border-block-start-width"
         | "border-block-end-width" => {
             let side = border_side_idx(property, style.direction);
             style.border.widths[side] = source.border.widths[side];
         }
-        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style"
-        | "border-inline-start-style" | "border-inline-end-style" | "border-block-start-style"
+        "border-top-style"
+        | "border-right-style"
+        | "border-bottom-style"
+        | "border-left-style"
+        | "border-inline-start-style"
+        | "border-inline-end-style"
+        | "border-block-start-style"
         | "border-block-end-style" => {
-            style.border.style = source.border.style;
+            let side = border_side_idx(property, style.direction);
+            style.border.styles[side] = source.border.styles[side];
         }
-        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color"
-        | "border-inline-start-color" | "border-inline-end-color" | "border-block-start-color"
+        "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "border-inline-start-color"
+        | "border-inline-end-color"
+        | "border-block-start-color"
         | "border-block-end-color" => {
-            style.border.color = source.border.color;
+            let side = border_side_idx(property, style.direction);
+            style.border.colors[side] = source.border.colors[side];
         }
-        "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius"
-        | "border-bottom-left-radius" | "border-start-start-radius" | "border-start-end-radius"
-        | "border-end-start-radius" | "border-end-end-radius" => {
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius"
+        | "border-start-start-radius"
+        | "border-start-end-radius"
+        | "border-end-start-radius"
+        | "border-end-end-radius" => {
             // Same corner mapping as the radius arm in
             // `apply_decl` (logical corners by direction).
             let ltr = style.direction == Direction::Ltr;
@@ -14967,11 +17716,19 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "flex-wrap" => style.flex_wrap = source.flex_wrap,
         "flex-grow" => style.flex_grow = source.flex_grow,
         "flex-shrink" => style.flex_shrink = source.flex_shrink,
-        "flex-basis" => style.flex_basis = source.flex_basis,
+        "flex-basis" => {
+            style.flex_basis = source.flex_basis;
+            style.flex_basis_content = source.flex_basis_content;
+            style.calc_dims[DIM_FLEX_BASIS] = source.calc_dims[DIM_FLEX_BASIS].clone();
+            style.fit_limits[DIM_FLEX_BASIS] = source.fit_limits[DIM_FLEX_BASIS];
+        }
         "flex" => {
             style.flex_grow = source.flex_grow;
             style.flex_shrink = source.flex_shrink;
             style.flex_basis = source.flex_basis;
+            style.flex_basis_content = source.flex_basis_content;
+            style.calc_dims[DIM_FLEX_BASIS] = source.calc_dims[DIM_FLEX_BASIS].clone();
+            style.fit_limits[DIM_FLEX_BASIS] = source.fit_limits[DIM_FLEX_BASIS];
         }
         "align-content" => style.align_content = source.align_content,
         "align-items" => style.align_items = source.align_items,
@@ -14994,7 +17751,9 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "order" => style.order = source.order,
         "float" => style.float = source.float,
         "clear" => style.clear = source.clear,
-        "grid-template-columns" => style.grid_template_columns = source.grid_template_columns.clone(),
+        "grid-template-columns" => {
+            style.grid_template_columns = source.grid_template_columns.clone()
+        }
         "grid-template-rows" => style.grid_template_rows = source.grid_template_rows.clone(),
         "grid-auto-rows" => style.grid_auto_rows = source.grid_auto_rows.clone(),
         "grid-auto-columns" => style.grid_auto_columns = source.grid_auto_columns.clone(),
@@ -15042,20 +17801,27 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "transform-style" => style.transform_style = source.transform_style,
         "perspective" => style.perspective = source.perspective,
         "perspective-origin" => style.perspective_origin = source.perspective_origin,
-        "backface-visibility" => {
-            style.backface_visibility = source.backface_visibility
-        }
+        "backface-visibility" => style.backface_visibility = source.backface_visibility,
         "will-change" => style.will_change_transform = source.will_change_transform,
         // Transitions / animations are stored as whole lists:
         // a css-wide keyword on one longhand copies the list.
-        "transition" | "transition-property" | "transition-duration"
-        | "transition-timing-function" | "transition-delay"
+        "transition"
+        | "transition-property"
+        | "transition-duration"
+        | "transition-timing-function"
+        | "transition-delay"
         | "transition-behavior" => {
             style.transitions = source.transitions.clone();
         }
-        "animation" | "animation-name" | "animation-duration" | "animation-timing-function"
-        | "animation-delay" | "animation-iteration-count" | "animation-direction"
-        | "animation-fill-mode" | "animation-play-state" => {
+        "animation"
+        | "animation-name"
+        | "animation-duration"
+        | "animation-timing-function"
+        | "animation-delay"
+        | "animation-iteration-count"
+        | "animation-direction"
+        | "animation-fill-mode"
+        | "animation-play-state" => {
             style.animations = source.animations.clone();
         }
         // Unmodelled (`font-variant`, `border-collapse`,
@@ -15168,35 +17934,37 @@ fn apply_decl(
     match property {
         "display" => {
             if let Value::Keyword(k) = value {
-                style.display = match k.as_str() {
-                    "block" => DisplayKind::Block,
-                    "flex" => DisplayKind::Flex,
-                    "grid" => DisplayKind::Grid,
-                    "inline" => DisplayKind::Inline,
-                    "inline-block" => DisplayKind::InlineBlock,
-                    "inline-flex" => DisplayKind::InlineFlex,
-                    "inline-grid" => DisplayKind::InlineGrid,
-                    "flow-root" => DisplayKind::FlowRoot,
-                    "contents" => DisplayKind::Contents,
-                    "list-item" => DisplayKind::ListItem,
-                    "none" => DisplayKind::None,
-                    // Taffy has no table layout: a table lays out
-                    // as a block, and its rows as flex rows with
-                    // the cells as flex items (Record 99) — the
-                    // common geometry (cells side by side in a
-                    // row, rows stacked) without a table algorithm.
-                    // `colspan` / `rowspan` / `border-collapse`
-                    // are not modelled; a cell that is a direct
-                    // child of the table (no row — browsers insert
-                    // an anonymous row) lays out as a block child.
-                    "table" | "table-caption" | "table-header-group" | "table-row-group"
-                    | "table-footer-group" | "table-column" | "table-column-group" => {
-                        DisplayKind::Block
-                    }
-                    "table-row" => DisplayKind::Flex,
-                    "table-cell" => DisplayKind::Block,
+                // Stage 2: the table-internal role rides beside
+                // `display` (which keeps its generic Block/Flex
+                // mapping for non-table paths); the builder runs
+                // the real table algorithm off the role. Any
+                // non-table display clears the role.
+                let (display, role) = match k.as_str() {
+                    "block" => (DisplayKind::Block, TableRole::None),
+                    "flex" => (DisplayKind::Flex, TableRole::None),
+                    "grid" => (DisplayKind::Grid, TableRole::None),
+                    "inline" => (DisplayKind::Inline, TableRole::None),
+                    "inline-block" => (DisplayKind::InlineBlock, TableRole::None),
+                    "inline-flex" => (DisplayKind::InlineFlex, TableRole::None),
+                    "inline-grid" => (DisplayKind::InlineGrid, TableRole::None),
+                    "flow-root" => (DisplayKind::FlowRoot, TableRole::None),
+                    "contents" => (DisplayKind::Contents, TableRole::None),
+                    "list-item" => (DisplayKind::ListItem, TableRole::None),
+                    "none" => (DisplayKind::None, TableRole::None),
+                    "table" => (DisplayKind::Block, TableRole::Table),
+                    "inline-table" => (DisplayKind::InlineBlock, TableRole::InlineTable),
+                    "table-caption" => (DisplayKind::Block, TableRole::Caption),
+                    "table-header-group" => (DisplayKind::Block, TableRole::HeaderGroup),
+                    "table-row-group" => (DisplayKind::Block, TableRole::RowGroup),
+                    "table-footer-group" => (DisplayKind::Block, TableRole::FooterGroup),
+                    "table-row" => (DisplayKind::Flex, TableRole::Row),
+                    "table-cell" => (DisplayKind::Block, TableRole::Cell),
+                    "table-column" => (DisplayKind::Block, TableRole::Column),
+                    "table-column-group" => (DisplayKind::Block, TableRole::ColumnGroup),
                     _ => return,
                 };
+                style.display = display;
+                style.table_role = role;
             }
         }
         "position" => {
@@ -15211,32 +17979,61 @@ fn apply_decl(
                 };
             }
         }
-        "width" => style.width = dim_value(value, style.font_size, root_font_size, viewport),
-        "height" => style.height = dim_value(value, style.font_size, root_font_size, viewport),
-        "min-width" => {
-            style.min_width = dim_value(value, style.font_size, root_font_size, viewport)
+        "width" => set_dim_slot(style, DIM_WIDTH, value, root_font_size, viewport),
+        "height" => set_dim_slot(style, DIM_HEIGHT, value, root_font_size, viewport),
+        "min-width" => set_dim_slot(style, DIM_MIN_WIDTH, value, root_font_size, viewport),
+        "max-width" => set_dim_slot(style, DIM_MAX_WIDTH, value, root_font_size, viewport),
+        "min-height" => set_dim_slot(style, DIM_MIN_HEIGHT, value, root_font_size, viewport),
+        "max-height" => set_dim_slot(style, DIM_MAX_HEIGHT, value, root_font_size, viewport),
+        // Stage 2 table properties.
+        "table-layout" => {
+            if let Value::Keyword(k) = value {
+                style.table_layout_fixed = k == "fixed";
+            }
         }
-        "max-width" => {
-            style.max_width = dim_value(value, style.font_size, root_font_size, viewport)
+        "border-spacing" => {
+            // One or two lengths (h [v]); percentages are invalid.
+            let toks: Vec<Value> = match value {
+                Value::Raw(raw) => raw.split_whitespace().map(parse_value).collect(),
+                v => vec![v.clone()],
+            };
+            let px = |v: &Value| match dim_value(v, style.font_size, root_font_size, viewport) {
+                Some(Dim::Px(x)) => Some(x.max(0.0)),
+                Some(Dim::Vh(x)) => Some((x / 100.0 * viewport.1).max(0.0)),
+                Some(Dim::Vw(x)) => Some((x / 100.0 * viewport.0).max(0.0)),
+                _ => None,
+            };
+            if let Some(h) = toks.first().and_then(px) {
+                let v = toks.get(1).and_then(px).unwrap_or(h);
+                style.border_spacing = (h, v);
+            }
         }
-        "min-height" => {
-            style.min_height = dim_value(value, style.font_size, root_font_size, viewport)
+        "caption-side" => {
+            if let Value::Keyword(k) = value {
+                style.caption_side_bottom = k == "bottom";
+            }
         }
-        "max-height" => {
-            style.max_height = dim_value(value, style.font_size, root_font_size, viewport)
+        // Presentational `cellpadding` (internal property fed by
+        // the attribute mapping in `match_rules_bundle`).
+        "cellpadding" => {
+            if let Some(Dim::Px(v)) = dim_value(value, style.font_size, root_font_size, viewport) {
+                style.table_cellpadding = Some(v.max(0.0));
+            }
         }
-        "top" => {
-            style.inset[0] = dim_value(value, style.font_size, root_font_size, viewport)
+        "word-break" => {
+            if let Value::Keyword(k) = value {
+                style.word_break = match k.as_str() {
+                    "break-all" => WordBreak::BreakAll,
+                    "keep-all" => WordBreak::KeepAll,
+                    "break-word" => WordBreak::BreakWord,
+                    _ => WordBreak::Normal,
+                };
+            }
         }
-        "right" => {
-            style.inset[1] = dim_value(value, style.font_size, root_font_size, viewport)
-        }
-        "bottom" => {
-            style.inset[2] = dim_value(value, style.font_size, root_font_size, viewport)
-        }
-        "left" => {
-            style.inset[3] = dim_value(value, style.font_size, root_font_size, viewport)
-        }
+        "top" => style.inset[0] = dim_value(value, style.font_size, root_font_size, viewport),
+        "right" => style.inset[1] = dim_value(value, style.font_size, root_font_size, viewport),
+        "bottom" => style.inset[2] = dim_value(value, style.font_size, root_font_size, viewport),
+        "left" => style.inset[3] = dim_value(value, style.font_size, root_font_size, viewport),
         // Record 92 items 4 + 6: `direction` (inherited, initial
         // `ltr`) — the inline base direction logical properties
         // resolve against. Set by the `dir` attribute in
@@ -15355,16 +18152,14 @@ fn apply_decl(
             style.inset[2] = dim_value(value, style.font_size, root_font_size, viewport);
         }
         "inset-inline" => {
-            if let Some((a, b)) =
-                logical_dim_pair(value, style.font_size, root_font_size, viewport)
+            if let Some((a, b)) = logical_dim_pair(value, style.font_size, root_font_size, viewport)
             {
                 style.inset[inline_start_idx(style.direction)] = a;
                 style.inset[inline_end_idx(style.direction)] = b;
             }
         }
         "inset-block" => {
-            if let Some((a, b)) =
-                logical_dim_pair(value, style.font_size, root_font_size, viewport)
+            if let Some((a, b)) = logical_dim_pair(value, style.font_size, root_font_size, viewport)
             {
                 style.inset[0] = a;
                 style.inset[2] = b;
@@ -15392,11 +18187,10 @@ fn apply_decl(
         }
         "margin" => {
             if let Value::Raw(raw) = value
-                && let Some(sides) =
-                    parse_shorthand(raw, style.font_size, root_font_size, viewport)
-                {
-                    style.margin = sides;
-                }
+                && let Some(sides) = parse_shorthand(raw, style.font_size, root_font_size, viewport)
+            {
+                style.margin = sides;
+            }
         }
         "padding-top" => {
             if let Some(s) = spacing_value(value, style.font_size, root_font_size, viewport) {
@@ -15420,11 +18214,10 @@ fn apply_decl(
         }
         "padding" => {
             if let Value::Raw(raw) = value
-                && let Some(sides) =
-                    parse_shorthand(raw, style.font_size, root_font_size, viewport)
-                {
-                    style.padding = sides;
-                }
+                && let Some(sides) = parse_shorthand(raw, style.font_size, root_font_size, viewport)
+            {
+                style.padding = sides;
+            }
         }
         "font-size" => match value {
             Value::Length(v) => style.font_size = *v,
@@ -15458,32 +18251,58 @@ fn apply_decl(
         },
         "font-family" => match value {
             Value::Raw(raw) | Value::Keyword(raw) => {
-                let first = raw.split(',').next().unwrap_or("").trim();
-                let first = first.trim_matches(|c| c == '"' || c == '\'');
-                if !first.is_empty() {
-                    style.font_family = first.to_string();
+                // Stage 3: keep the WHOLE author list. Resolution
+                // (font::resolve_family) walks it in order and
+                // falls through unavailable names; truncating to
+                // the first name here made every fallback dead.
+                if !raw.trim().is_empty() {
+                    style.font_family = raw.trim().to_string();
                 }
             }
             _ => {}
         },
-        "font-weight" => match value {
-            Value::Keyword(k) => {
-                style.bold = matches!(k.as_str(), "bold" | "bolder")
-                    || k.parse::<f32>().map(|n| n >= 600.0).unwrap_or(false);
-                if k == "normal" || k == "lighter" {
-                    style.bold = false;
-                }
+        "font-weight" => {
+            // Stage 3: numeric weight, with bolder/lighter relative
+            // to the inherited weight (CSS Fonts 4 table).
+            let weight = match value {
+                Value::Keyword(k) => match k.as_str() {
+                    "normal" => Some(400),
+                    "bold" => Some(700),
+                    "bolder" => Some(match parent.font_weight {
+                        0..=349 => 400,
+                        350..=549 => 700,
+                        _ => 900,
+                    }),
+                    "lighter" => Some(match parent.font_weight {
+                        0..=549 => 100,
+                        550..=749 => 400,
+                        _ => 700,
+                    }),
+                    _ => k.parse::<f32>().ok().map(|n| n.clamp(1.0, 1000.0) as u16),
+                },
+                Value::Raw(raw) => raw
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .map(|n| n.clamp(1.0, 1000.0) as u16),
+                _ => None,
+            };
+            if let Some(w) = weight {
+                style.font_weight = w;
+                style.bold = w >= 600;
             }
-            Value::Raw(raw) => {
-                if let Ok(n) = raw.trim().parse::<f32>() {
-                    style.bold = n >= 600.0;
-                }
-            }
-            _ => {}
-        },
+        }
         "font-style" => {
-            if let Value::Keyword(k) = value {
-                style.font_style = match k.as_str() {
+            // `oblique <angle>` arrives as Raw; the angle is not
+            // modelled (fontdb has no slant axis input here), the
+            // oblique face selection is.
+            let keyword = match value {
+                Value::Keyword(k) => Some(k.as_str()),
+                Value::Raw(raw) => raw.split_whitespace().next(),
+                _ => None,
+            };
+            if let Some(k) = keyword {
+                style.font_style = match k {
                     "italic" => FontStyle::Italic,
                     "oblique" => FontStyle::Oblique,
                     _ => FontStyle::Normal,
@@ -15499,35 +18318,45 @@ fn apply_decl(
             Value::Length(v) => {
                 style.line_height = *v;
                 style.line_height_factor = None;
+                style.line_height_normal = false;
             }
             Value::Percentage(p) => {
                 style.line_height = style.font_size * p / 100.0;
                 style.line_height_factor = None;
+                style.line_height_normal = false;
             }
             Value::Em(v) => {
                 style.line_height = style.font_size * v;
                 style.line_height_factor = None;
+                style.line_height_normal = false;
             }
             Value::Rem(v) => {
                 style.line_height = root_font_size * v;
                 style.line_height_factor = None;
+                style.line_height_normal = false;
             }
             Value::Vh(v) => {
                 style.line_height = viewport.1 * v / 100.0;
                 style.line_height_factor = None;
+                style.line_height_normal = false;
             }
             Value::Vw(v) => {
                 style.line_height = viewport.0 * v / 100.0;
                 style.line_height_factor = None;
+                style.line_height_normal = false;
             }
             Value::Keyword(k) if k == "normal" => {
+                // Placeholder only: preshape replaces it with the
+                // font's real normal line height (Stage 3).
                 style.line_height = style.font_size * 1.2;
                 style.line_height_factor = Some(1.2);
+                style.line_height_normal = true;
             }
             Value::Raw(raw) => {
                 if let Ok(n) = raw.trim().parse::<f32>() {
                     style.line_height = n * style.font_size;
                     style.line_height_factor = Some(n);
+                    style.line_height_normal = false;
                 }
             }
             _ => {}
@@ -15649,12 +18478,12 @@ fn apply_decl(
                 Value::Keyword(k) if k == "auto" => BackgroundSize::Auto,
                 Value::Raw(raw) => {
                     let mut parts = raw.split_whitespace();
-                    let first = parts
-                        .next()
-                        .and_then(|t| dim_value(&parse_value(t), style.font_size, root_font_size, viewport));
-                    let second = parts
-                        .next()
-                        .and_then(|t| dim_value(&parse_value(t), style.font_size, root_font_size, viewport));
+                    let first = parts.next().and_then(|t| {
+                        dim_value(&parse_value(t), style.font_size, root_font_size, viewport)
+                    });
+                    let second = parts.next().and_then(|t| {
+                        dim_value(&parse_value(t), style.font_size, root_font_size, viewport)
+                    });
                     match (first, second) {
                         (Some(w), Some(h)) => BackgroundSize::Lengths(Some(w), Some(h)),
                         (Some(w), None) => BackgroundSize::Lengths(Some(w), None),
@@ -15757,7 +18586,9 @@ fn apply_decl(
             if let Value::Keyword(k) = value {
                 style.text_align = match k.as_str() {
                     "center" => TextAlign::Center,
-                    "right" | "end" => TextAlign::Right,
+                    "right" => TextAlign::Right,
+                    "start" => TextAlign::Start,
+                    "end" => TextAlign::End,
                     "justify" => TextAlign::Justify,
                     _ => TextAlign::Left,
                 };
@@ -15793,15 +18624,9 @@ fn apply_decl(
                 style.vertical_align = match dim {
                     Dim::Px(v) => VerticalAlign::Length(v),
                     Dim::Pct(f) => VerticalAlign::Percentage(f),
-                    Dim::Vh(v) => {
-                        VerticalAlign::Length(v / 100.0 * viewport.1)
-                    }
-                    Dim::Vw(v) => {
-                        VerticalAlign::Length(v / 100.0 * viewport.0)
-                    }
-                    Dim::MinContent | Dim::MaxContent | Dim::FitContent => {
-                        VerticalAlign::Baseline
-                    }
+                    Dim::Vh(v) => VerticalAlign::Length(v / 100.0 * viewport.1),
+                    Dim::Vw(v) => VerticalAlign::Length(v / 100.0 * viewport.0),
+                    Dim::MinContent | Dim::MaxContent | Dim::FitContent => VerticalAlign::Baseline,
                 };
             }
         }
@@ -15969,11 +18794,11 @@ fn apply_decl(
         }
         "overflow" => {
             if let Value::Keyword(k) = value
-                && let Some(o) = overflow_kind(k) {
-                    style.overflow_x = o;
-                    style.overflow_y = o;
-                }
-            else if let Value::Raw(raw) = value {
+                && let Some(o) = overflow_kind(k)
+            {
+                style.overflow_x = o;
+                style.overflow_y = o;
+            } else if let Value::Raw(raw) = value {
                 // Two-value shorthand (`overflow: hidden auto`):
                 // first is x, second (if present) is y.
                 let mut parts = raw.split_whitespace().filter_map(overflow_kind);
@@ -15986,36 +18811,41 @@ fn apply_decl(
         }
         "overflow-x" => {
             if let Value::Keyword(k) = value
-                && let Some(o) = overflow_kind(k) {
-                    style.overflow_x = o;
-                }
+                && let Some(o) = overflow_kind(k)
+            {
+                style.overflow_x = o;
+            }
             fix_overflow_computed(style);
         }
         "overflow-y" => {
             if let Value::Keyword(k) = value
-                && let Some(o) = overflow_kind(k) {
-                    style.overflow_y = o;
-                }
+                && let Some(o) = overflow_kind(k)
+            {
+                style.overflow_y = o;
+            }
             fix_overflow_computed(style);
         }
         "overscroll-behavior" => {
             if let Value::Keyword(k) = value
-                && let Some(o) = overscroll_behavior(k) {
-                    style.overscroll_behavior_x = o;
-                    style.overscroll_behavior_y = o;
-                }
+                && let Some(o) = overscroll_behavior(k)
+            {
+                style.overscroll_behavior_x = o;
+                style.overscroll_behavior_y = o;
+            }
         }
         "overscroll-behavior-x" => {
             if let Value::Keyword(k) = value
-                && let Some(o) = overscroll_behavior(k) {
-                    style.overscroll_behavior_x = o;
-                }
+                && let Some(o) = overscroll_behavior(k)
+            {
+                style.overscroll_behavior_x = o;
+            }
         }
         "overscroll-behavior-y" => {
             if let Value::Keyword(k) = value
-                && let Some(o) = overscroll_behavior(k) {
-                    style.overscroll_behavior_y = o;
-                }
+                && let Some(o) = overscroll_behavior(k)
+            {
+                style.overscroll_behavior_y = o;
+            }
         }
         "pointer-events" => {
             if let Value::Keyword(k) = value {
@@ -16141,13 +18971,13 @@ fn apply_decl(
             }
         }
         "border-style" => {
-            if let Value::BorderStyle(s) = value {
-                style.border.style = *s;
+            if let Value::BorderStyle(styles) = value {
+                style.border.styles = *styles;
             }
         }
         "border-color" => {
-            if let Value::BorderColor(c) = value {
-                style.border.color = *c;
+            if let Value::BorderColor(colors) = value {
+                style.border.colors = *colors;
             }
         }
         "border-top" | "border-right" | "border-bottom" | "border-left" => {
@@ -16162,10 +18992,10 @@ fn apply_decl(
                     style.border.widths[*side] = *w;
                 }
                 if let Some(s) = s {
-                    style.border.style = *s;
+                    style.border.styles[*side] = *s;
                 }
                 if let Some(c) = color {
-                    style.border.color = *c;
+                    style.border.colors[*side] = *c;
                 }
             }
         }
@@ -16176,9 +19006,13 @@ fn apply_decl(
         // `resolve_vars` before this runs — Facebook's
         // `border-top-color: var(--primary-text)` arrives as a
         // plain color). The side comes from the property name.
-        "border-top-width" | "border-right-width" | "border-bottom-width"
-        | "border-left-width" | "border-inline-start-width"
-        | "border-inline-end-width" | "border-block-start-width"
+        "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "border-inline-start-width"
+        | "border-inline-end-width"
+        | "border-block-start-width"
         | "border-block-end-width" => {
             let side = border_side_idx(property, style.direction);
             match value {
@@ -16197,50 +19031,57 @@ fn apply_decl(
                 }
             }
         }
-        "border-top-style" | "border-right-style" | "border-bottom-style"
-        | "border-left-style" | "border-inline-start-style"
-        | "border-inline-end-style" | "border-block-start-style"
+        "border-top-style"
+        | "border-right-style"
+        | "border-bottom-style"
+        | "border-left-style"
+        | "border-inline-start-style"
+        | "border-inline-end-style"
+        | "border-block-start-style"
         | "border-block-end-style" => {
-            // The style is uniform across sides (record 92's
-            // `Border` design), so the side itself is unused
-            // here — only which part the value carries matters.
+            let side = border_side_idx(property, style.direction);
             match value {
                 Value::BorderSide { style: Some(s), .. } => {
-                    style.border.style = *s;
+                    style.border.styles[side] = *s;
                 }
                 Value::BorderLogicalSide { style: Some(s), .. } => {
-                    style.border.style = *s;
+                    style.border.styles[side] = *s;
                 }
                 Value::Keyword(k) => {
                     if let Some(s) = border_style_keyword(k) {
-                        style.border.style = s;
+                        style.border.styles[side] = s;
                     }
                 }
                 _ => {}
             }
         }
-        "border-top-color" | "border-right-color" | "border-bottom-color"
-        | "border-left-color" | "border-inline-start-color"
-        | "border-inline-end-color" | "border-block-start-color"
+        "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "border-inline-start-color"
+        | "border-inline-end-color"
+        | "border-block-start-color"
         | "border-block-end-color" => {
+            let side = border_side_idx(property, style.direction);
             match value {
                 Value::BorderSide { color: Some(c), .. } => {
-                    style.border.color = *c;
+                    style.border.colors[side] = *c;
                 }
                 Value::BorderLogicalSide { color: Some(c), .. } => {
-                    style.border.color = *c;
+                    style.border.colors[side] = *c;
                 }
                 Value::Color(r, g, b) => {
-                    style.border.color = Some((*r, *g, *b, 1.0));
+                    style.border.colors[side] = Some((*r, *g, *b, 1.0));
                 }
                 Value::ColorA(r, g, b, a) => {
-                    style.border.color = Some((*r, *g, *b, *a));
+                    style.border.colors[side] = Some((*r, *g, *b, *a));
                 }
                 Value::Keyword(k) if k == "currentcolor" => {
-                    style.border.color = None;
+                    style.border.colors[side] = None;
                 }
                 Value::Keyword(k) if k == "transparent" => {
-                    style.border.color = Some((0, 0, 0, 0.0));
+                    style.border.colors[side] = Some((0, 0, 0, 0.0));
                 }
                 _ => {}
             }
@@ -16250,8 +19091,7 @@ fn apply_decl(
         // physical slot resolves against `direction` at apply
         // time, exactly like the record-92 margin/padding
         // logicals.
-        "border-inline-start" | "border-inline-end" | "border-block-start"
-        | "border-block-end" => {
+        "border-inline-start" | "border-inline-end" | "border-block-start" | "border-block-end" => {
             let side = match property {
                 "border-inline-start" => inline_start_idx(style.direction),
                 "border-inline-end" => inline_end_idx(style.direction),
@@ -16269,10 +19109,10 @@ fn apply_decl(
                     style.border.widths[side] = *w;
                 }
                 if let Some(s) = s {
-                    style.border.style = *s;
+                    style.border.styles[side] = *s;
                 }
                 if let Some(c) = color {
-                    style.border.color = *c;
+                    style.border.colors[side] = *c;
                 }
             }
         }
@@ -16280,10 +19120,14 @@ fn apply_decl(
         // physical (`border-top-left-radius`) and logical
         // (`border-start-start-radius`). Logical corners resolve
         // against `direction` (horizontal writing mode only).
-        "border-top-left-radius" | "border-top-right-radius"
-        | "border-bottom-right-radius" | "border-bottom-left-radius"
-        | "border-start-start-radius" | "border-start-end-radius"
-        | "border-end-start-radius" | "border-end-end-radius" => {
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius"
+        | "border-start-start-radius"
+        | "border-start-end-radius"
+        | "border-end-start-radius"
+        | "border-end-end-radius" => {
             let ltr = style.direction == Direction::Ltr;
             let corner = match property {
                 "border-top-left-radius" => 0,
@@ -16326,14 +19170,11 @@ fn apply_decl(
                 // `calc()` radius (`calc(var(--size-small) / 2)`,
                 // Facebook) evaluates through `dim_value`.
                 Value::BorderCorner(l) => Some(*l),
-                _ => CssLength::from_value(value).or_else(|| match dim_value(
-                    value,
-                    style.font_size,
-                    root_font_size,
-                    viewport,
-                ) {
-                    Some(Dim::Px(v)) => Some(CssLength::Px(v)),
-                    _ => None,
+                _ => CssLength::from_value(value).or_else(|| {
+                    match dim_value(value, style.font_size, root_font_size, viewport) {
+                        Some(Dim::Px(v)) => Some(CssLength::Px(v)),
+                        _ => None,
+                    }
                 }),
             } {
                 let mut radii = style.border_radius.unwrap_or(BorderRadius {
@@ -16355,12 +19196,10 @@ fn apply_decl(
         // (`normal` = 0; percentages are invalid for these
         // properties and read as 0).
         "letter-spacing" => {
-            style.letter_spacing =
-                spacing_px(value, style.font_size, root_font_size, viewport);
+            style.letter_spacing = spacing_px(value, style.font_size, root_font_size, viewport);
         }
         "word-spacing" => {
-            style.word_spacing =
-                spacing_px(value, style.font_size, root_font_size, viewport);
+            style.word_spacing = spacing_px(value, style.font_size, root_font_size, viewport);
         }
         // Record 97: `text-transform` — case-mapping applied to
         // the text as laid out (the DOM text is untouched; see
@@ -16405,9 +19244,16 @@ fn apply_decl(
             }
         }
         "flex-basis" => {
-            style.flex_basis = match value {
-                Value::Keyword(k) if k == "auto" => None,
-                _ => dim_value(value, style.font_size, root_font_size, viewport),
+            // `content` (Stage 2): basis = max-content, ignoring
+            // width/height — NOT `auto`.
+            if matches!(value, Value::Keyword(k) if k == "content") {
+                style.flex_basis = None;
+                style.flex_basis_content = true;
+                style.calc_dims[DIM_FLEX_BASIS] = None;
+                style.fit_limits[DIM_FLEX_BASIS] = None;
+            } else {
+                style.flex_basis_content = false;
+                set_dim_slot(style, DIM_FLEX_BASIS, value, root_font_size, viewport);
             }
         }
         "flex" => {
@@ -16420,7 +19266,12 @@ fn apply_decl(
             // width without it (its `.a4bIc` is `flex: 1` and the
             // textarea is `flex: 100%`).
             let tokens: Vec<Value> = match value {
-                Value::Raw(raw) => raw.split_whitespace().map(parse_value).collect(),
+                // Paren-aware split so `flex: 1 1 calc(100% - 20px)`
+                // keeps the calc() as one token (Stage 2).
+                Value::Raw(raw) => split_top_level_ws(raw)
+                    .iter()
+                    .map(|t| parse_value(t))
+                    .collect(),
                 v => vec![v.clone()],
             };
             let mut done = false;
@@ -16432,18 +19283,27 @@ fn apply_decl(
                         style.flex_grow = 0.0;
                         style.flex_shrink = 0.0;
                         style.flex_basis = None;
+                        style.flex_basis_content = false;
+                        style.calc_dims[DIM_FLEX_BASIS] = None;
+                        style.fit_limits[DIM_FLEX_BASIS] = None;
                         done = true;
                     }
                     "auto" => {
                         style.flex_grow = 1.0;
                         style.flex_shrink = 1.0;
                         style.flex_basis = None;
+                        style.flex_basis_content = false;
+                        style.calc_dims[DIM_FLEX_BASIS] = None;
+                        style.fit_limits[DIM_FLEX_BASIS] = None;
                         done = true;
                     }
                     "initial" => {
                         style.flex_grow = 0.0;
                         style.flex_shrink = 1.0;
                         style.flex_basis = None;
+                        style.flex_basis_content = false;
+                        style.calc_dims[DIM_FLEX_BASIS] = None;
+                        style.fit_limits[DIM_FLEX_BASIS] = None;
                         done = true;
                     }
                     _ => {}
@@ -16457,23 +19317,31 @@ fn apply_decl(
                 // length is a width (`flex: 200px` means basis).
                 enum FlexToken {
                     Number(f32),
-                    Basis(Option<Dim>),
+                    Basis(Option<Dim>, Option<CalcExpr>, Option<Dim>, bool),
                 }
                 let classify = |t: &Value| -> Option<FlexToken> {
                     match t {
                         Value::Length(v) if *v == 0.0 => Some(FlexToken::Number(0.0)),
-                        Value::Length(v) => Some(FlexToken::Basis(Some(Dim::Px(*v)))),
-                        Value::Raw(raw) => {
-                            raw.trim().parse::<f32>().ok().map(FlexToken::Number)
+                        Value::Length(v) => {
+                            Some(FlexToken::Basis(Some(Dim::Px(*v)), None, None, false))
                         }
-                        Value::Keyword(k) if k == "auto" => Some(FlexToken::Basis(None)),
-                        _ => dim_value(t, style.font_size, root_font_size, viewport)
-                            .map(|d| FlexToken::Basis(Some(d))),
+                        Value::Raw(raw) => raw.trim().parse::<f32>().ok().map(FlexToken::Number),
+                        Value::Keyword(k) if k == "auto" => {
+                            Some(FlexToken::Basis(None, None, None, false))
+                        }
+                        Value::Keyword(k) if k == "content" => {
+                            Some(FlexToken::Basis(None, None, None, true))
+                        }
+                        _ => {
+                            let (d, calc, fit) =
+                                dim_value_full(t, style.font_size, root_font_size, viewport);
+                            d.map(|d| FlexToken::Basis(Some(d), calc, fit, false))
+                        }
                     }
                 };
                 let mut grow: Option<f32> = None;
                 let mut shrink: Option<f32> = None;
-                let mut basis: Option<Option<Dim>> = None;
+                let mut basis: Option<(Option<Dim>, Option<CalcExpr>, Option<Dim>, bool)> = None;
                 let mut valid = !tokens.is_empty() && tokens.len() <= 3;
                 for t in &tokens {
                     match classify(t) {
@@ -16486,9 +19354,9 @@ fn apply_decl(
                                 valid = false;
                             }
                         }
-                        Some(FlexToken::Basis(b)) => {
+                        Some(FlexToken::Basis(d, calc, fit, content)) => {
                             if basis.is_none() {
-                                basis = Some(b);
+                                basis = Some((d, calc, fit, content));
                             } else {
                                 valid = false;
                             }
@@ -16497,24 +19365,30 @@ fn apply_decl(
                     }
                 }
                 if valid {
-                    let single_number =
-                        tokens.len() == 1 && grow.is_some() && basis.is_none();
-                    let single_width =
-                        tokens.len() == 1 && basis.is_some() && grow.is_none();
+                    let single_number = tokens.len() == 1 && grow.is_some() && basis.is_none();
+                    let single_width = tokens.len() == 1 && basis.is_some() && grow.is_none();
                     style.flex_grow = grow.unwrap_or(if single_width { 1.0 } else { 0.0 });
                     style.flex_shrink = shrink.unwrap_or(1.0);
-                    style.flex_basis = match basis {
-                        Some(b) => b,
+                    match basis {
+                        Some((d, calc, fit, content)) => {
+                            style.flex_basis = d;
+                            style.calc_dims[DIM_FLEX_BASIS] = calc;
+                            style.fit_limits[DIM_FLEX_BASIS] = fit;
+                            style.flex_basis_content = content;
+                        }
                         // A number alone, or grow+shrink, means basis
                         // 0%; a lone width already set `basis`.
                         None => {
-                            if single_number || tokens.len() > 1 {
+                            style.flex_basis = if single_number || tokens.len() > 1 {
                                 Some(Dim::Px(0.0))
                             } else {
                                 None
-                            }
+                            };
+                            style.calc_dims[DIM_FLEX_BASIS] = None;
+                            style.fit_limits[DIM_FLEX_BASIS] = None;
+                            style.flex_basis_content = false;
                         }
-                    };
+                    }
                 }
             }
         }
@@ -16617,8 +19491,8 @@ fn apply_decl(
         "column-rule" => {
             if let Value::Border(b) = value {
                 style.column_rule_width = b.widths[0];
-                style.column_rule_style = b.style;
-                style.column_rule_color = b.color;
+                style.column_rule_style = b.styles[0];
+                style.column_rule_color = b.colors[0];
             }
         }
         "column-rule-width" => {
@@ -16627,13 +19501,13 @@ fn apply_decl(
             }
         }
         "column-rule-style" => {
-            if let Value::BorderStyle(s) = value {
-                style.column_rule_style = *s;
+            if let Value::BorderStyle(styles) = value {
+                style.column_rule_style = styles[0];
             }
         }
         "column-rule-color" => {
-            if let Value::BorderColor(c) = value {
-                style.column_rule_color = *c;
+            if let Value::BorderColor(colors) = value {
+                style.column_rule_color = colors[0];
             }
         }
         // Record 112: `backdrop-filter` — parsed + stored; a
@@ -16689,9 +19563,7 @@ fn apply_decl(
                 if k == "auto" {
                     style.column_width = None;
                 }
-            } else if let Some(d) =
-                dim_value(value, style.font_size, root_font_size, viewport)
-            {
+            } else if let Some(d) = dim_value(value, style.font_size, root_font_size, viewport) {
                 // A non-positive width is not a valid column width.
                 let px = resolve_dim(d, f32::INFINITY, viewport);
                 if px > 0.0 {
@@ -16731,8 +19603,7 @@ fn apply_decl(
                     {
                         style.column_count = Some(n as u16);
                         set_count = true;
-                    } else if let Some(d) =
-                        dim_value(&v, style.font_size, root_font_size, viewport)
+                    } else if let Some(d) = dim_value(&v, style.font_size, root_font_size, viewport)
                         && resolve_dim(d, f32::INFINITY, viewport) > 0.0
                     {
                         style.column_width = Some(d);
@@ -16755,8 +19626,7 @@ fn apply_decl(
                 && (1.0..=1000.0).contains(&n)
             {
                 style.column_count = Some(n as u16);
-            } else if let Some(d) =
-                dim_value(value, style.font_size, root_font_size, viewport)
+            } else if let Some(d) = dim_value(value, style.font_size, root_font_size, viewport)
                 && resolve_dim(d, f32::INFINITY, viewport) > 0.0
             {
                 style.column_width = Some(d);
@@ -16811,7 +19681,9 @@ fn apply_decl(
                 Value::Raw(raw) => raw.as_str(),
                 _ => return,
             };
-            if let Some(flow) = parse_grid_auto_flow(raw) { style.grid_auto_flow = flow }
+            if let Some(flow) = parse_grid_auto_flow(raw) {
+                style.grid_auto_flow = flow
+            }
         }
         "grid-auto-rows" => {
             style.grid_auto_rows =
@@ -17029,9 +19901,7 @@ fn apply_decl(
             };
             match kw {
                 Some("flat") => style.transform_style = TransformStyle::Flat,
-                Some("preserve-3d") => {
-                    style.transform_style = TransformStyle::Preserve3d
-                }
+                Some("preserve-3d") => style.transform_style = TransformStyle::Preserve3d,
                 _ => {}
             }
         }
@@ -17043,12 +19913,7 @@ fn apply_decl(
                 {
                     // Positive lengths only; `0`/negative is
                     // invalid and the declaration is dropped.
-                    let px = d.resolve_px(
-                        style.font_size,
-                        root_font_size,
-                        viewport,
-                        0.0,
-                    );
+                    let px = d.resolve_px(style.font_size, root_font_size, viewport, 0.0);
                     if px >= 0.0 {
                         style.perspective = Some(d);
                     }
@@ -17069,12 +19934,8 @@ fn apply_decl(
                 _ => None,
             };
             match kw {
-                Some("visible") => {
-                    style.backface_visibility = BackfaceVisibility::Visible
-                }
-                Some("hidden") => {
-                    style.backface_visibility = BackfaceVisibility::Hidden
-                }
+                Some("visible") => style.backface_visibility = BackfaceVisibility::Visible,
+                Some("hidden") => style.backface_visibility = BackfaceVisibility::Hidden,
                 _ => {}
             }
         }
@@ -17113,9 +19974,7 @@ fn apply_decl(
         "transition-duration" => {
             let times = longhand_times(value);
             if let Some(times) = times {
-                apply_transition_longhand(&mut style.transitions, &times, |t, d| {
-                    t.duration = *d
-                });
+                apply_transition_longhand(&mut style.transitions, &times, |t, d| t.duration = *d);
             }
         }
         "transition-timing-function" => {
@@ -17137,9 +19996,7 @@ fn apply_decl(
         "transition-delay" => {
             let times = longhand_times(value);
             if let Some(times) = times {
-                apply_transition_longhand(&mut style.transitions, &times, |t, d| {
-                    t.delay = *d
-                });
+                apply_transition_longhand(&mut style.transitions, &times, |t, d| t.delay = *d);
             }
         }
         // Record 130: `transition-behavior` (CSS Transitions 2):
@@ -17192,9 +20049,7 @@ fn apply_decl(
         "animation-duration" => {
             let times = longhand_times(value);
             if let Some(times) = times {
-                apply_animation_longhand(&mut style.animations, &times, |a, d| {
-                    a.duration = *d
-                });
+                apply_animation_longhand(&mut style.animations, &times, |a, d| a.duration = *d);
             }
         }
         "animation-timing-function" => {
@@ -17216,9 +20071,7 @@ fn apply_decl(
         "animation-delay" => {
             let times = longhand_times(value);
             if let Some(times) = times {
-                apply_animation_longhand(&mut style.animations, &times, |a, d| {
-                    a.delay = *d
-                });
+                apply_animation_longhand(&mut style.animations, &times, |a, d| a.delay = *d);
             }
         }
         "animation-iteration-count" => {
@@ -17226,15 +20079,9 @@ fn apply_decl(
             let counts: Option<Vec<IterationCount>> = items
                 .iter()
                 .map(|v| match v {
-                    Value::Keyword(k) if k == "infinite" => {
-                        Some(IterationCount::Infinite)
-                    }
+                    Value::Keyword(k) if k == "infinite" => Some(IterationCount::Infinite),
                     Value::Length(n) => Some(IterationCount::Finite(*n)),
-                    Value::Raw(r) => r
-                        .trim()
-                        .parse::<f32>()
-                        .ok()
-                        .map(IterationCount::Finite),
+                    Value::Raw(r) => r.trim().parse::<f32>().ok().map(IterationCount::Finite),
                     _ => None,
                 })
                 .collect();
@@ -17260,9 +20107,7 @@ fn apply_decl(
                 })
                 .collect();
             if let Some(dirs) = dirs {
-                apply_animation_longhand(&mut style.animations, &dirs, |a, d| {
-                    a.direction = *d
-                });
+                apply_animation_longhand(&mut style.animations, &dirs, |a, d| a.direction = *d);
             }
         }
         "animation-fill-mode" => {
@@ -17281,9 +20126,7 @@ fn apply_decl(
                 })
                 .collect();
             if let Some(fills) = fills {
-                apply_animation_longhand(&mut style.animations, &fills, |a, f| {
-                    a.fill_mode = *f
-                });
+                apply_animation_longhand(&mut style.animations, &fills, |a, f| a.fill_mode = *f);
             }
         }
         "animation-play-state" => {
@@ -17300,9 +20143,7 @@ fn apply_decl(
                 })
                 .collect();
             if let Some(states) = states {
-                apply_animation_longhand(&mut style.animations, &states, |a, s| {
-                    a.play_state = *s
-                });
+                apply_animation_longhand(&mut style.animations, &states, |a, s| a.play_state = *s);
             }
         }
         "inset" => {
@@ -17382,8 +20223,7 @@ fn parse_transform_origin(
                 _ => None,
             },
             Value::Percentage(p) => Some(OriginComponent::Percentage(*p)),
-            _ => dim_value(v, font_size, root_font_size, viewport)
-                .map(OriginComponent::Length),
+            _ => dim_value(v, font_size, root_font_size, viewport).map(OriginComponent::Length),
         }
     };
     let first = component(&tokens[0])?;
@@ -17572,9 +20412,7 @@ fn paint_value(value: &Value) -> Option<Paint> {
         // Alpha is dropped: paint has no alpha channel yet.
         Value::ColorA(r, g, b, _) => Some(Paint::Color([*r, *g, *b])),
         Value::Keyword(k) if k == "none" => Some(Paint::None),
-        Value::Keyword(k) if k.eq_ignore_ascii_case("currentcolor") => {
-            Some(Paint::CurrentColor)
-        }
+        Value::Keyword(k) if k.eq_ignore_ascii_case("currentcolor") => Some(Paint::CurrentColor),
         Value::Url(url) => Some(Paint::Url(url.clone())),
         _ => None,
     }
@@ -17586,7 +20424,217 @@ fn dim_value(
     root_font_size: f32,
     viewport: (f32, f32),
 ) -> Option<Dim> {
-    dim_value_with_basis(value, font_size, root_font_size, viewport, None)
+    // Stage 2: mixed calc yields its approximation here; sizing
+    // slots use `dim_value_full` to keep the exact expression.
+    dim_value_full(value, font_size, root_font_size, viewport).0
+}
+
+/// Split on top-level whitespace (paren depth 0), so function
+/// values like `calc(100% - 20px)` stay one token.
+fn split_top_level_ws(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start: Option<usize> = None;
+    for (i, c) in raw.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(st) = start.take() {
+                    out.push(&raw[st..i]);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if start.is_none() && !c.is_whitespace() {
+            start = Some(i);
+        }
+    }
+    if let Some(st) = start {
+        out.push(&raw[st..]);
+    }
+    out
+}
+
+/// Affine form of a calc expression: `(px, pct)` where the used
+/// value is `px + pct% of basis`. `None` for min/max/var shapes
+/// that are not affine.
+fn calc_affine(
+    expr: &CalcExpr,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> Option<(f32, f32)> {
+    match expr {
+        CalcExpr::Len(CssLength::Percentage(p)) => Some((0.0, *p)),
+        CalcExpr::Len(l) => Some((l.resolve_px(font_size, root_font_size, viewport, 0.0), 0.0)),
+        CalcExpr::Pct(p) => Some((0.0, *p)),
+        CalcExpr::Num(_) | CalcExpr::Var(..) => None,
+        CalcExpr::Add(a, b) => {
+            let (x, y) = (
+                calc_affine(a, font_size, root_font_size, viewport)?,
+                calc_affine(b, font_size, root_font_size, viewport)?,
+            );
+            Some((x.0 + y.0, x.1 + y.1))
+        }
+        CalcExpr::Sub(a, b) => {
+            let (x, y) = (
+                calc_affine(a, font_size, root_font_size, viewport)?,
+                calc_affine(b, font_size, root_font_size, viewport)?,
+            );
+            Some((x.0 - y.0, x.1 - y.1))
+        }
+        CalcExpr::Mul(e, n) => {
+            let (px, pct) = calc_affine(e, font_size, root_font_size, viewport)?;
+            Some((px * n, pct * n))
+        }
+        CalcExpr::Div(e, n) => {
+            if *n == 0.0 {
+                return None;
+            }
+            let (px, pct) = calc_affine(e, font_size, root_font_size, viewport)?;
+            Some((px / n, pct / n))
+        }
+        CalcExpr::Min(_) | CalcExpr::Max(_) => None,
+    }
+}
+
+/// Full sizing-value parse (Stage 2): the `Dim`, plus the
+/// unresolved mixed calc expression and/or the `fit-content(<lp>)`
+/// limit when present. A mixed calc's `Dim` is only an
+/// approximation for the first layout (its % part, or its px
+/// part at a zero basis for min/max/clamp shapes); the feedback
+/// pass pins the exact px once the containing block is known.
+fn dim_value_full(
+    value: &Value,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> (Option<Dim>, Option<CalcExpr>, Option<Dim>) {
+    match value {
+        Value::Calc(expr) => {
+            let ctx = CalcCtx {
+                font_size,
+                root_font_size,
+                viewport,
+                pct_basis: None,
+            };
+            match expr.eval(&ctx) {
+                Some(CalcNumber::Px(v)) => (Some(Dim::Px(v)), None, None),
+                Some(CalcNumber::Pct(p)) => (Some(Dim::Pct(p / 100.0)), None, None),
+                None => {
+                    // Mixed px/% (or min/max of mixed): keep the
+                    // expression for the feedback pass.
+                    let approx = match calc_affine(expr, font_size, root_font_size, viewport) {
+                        Some((px, pct)) if pct != 0.0 => {
+                            let _ = px;
+                            Dim::Pct(pct / 100.0)
+                        }
+                        Some((px, _)) => Dim::Px(px),
+                        None => {
+                            let zero = CalcCtx {
+                                pct_basis: Some(0.0),
+                                ..ctx
+                            };
+                            match expr.eval(&zero) {
+                                Some(CalcNumber::Px(v)) => Dim::Px(v),
+                                _ => return (None, None, None),
+                            }
+                        }
+                    };
+                    (Some(approx), Some(expr.clone()), None)
+                }
+            }
+        }
+        Value::Clamp { min, val, max } => {
+            // clamp(a,b,c) == max(a, min(b,c)); keep as one
+            // expression so mixed forms resolve in feedback.
+            let expr = CalcExpr::Max(vec![
+                (**min).clone(),
+                CalcExpr::Min(vec![(**val).clone(), (**max).clone()]),
+            ]);
+            dim_value_full(&Value::Calc(expr), font_size, root_font_size, viewport)
+        }
+        Value::Raw(raw) => {
+            let t = raw.trim();
+            let lower = t.to_ascii_lowercase();
+            if lower.starts_with("fit-content(") && lower.ends_with(')') {
+                let inner = &t["fit-content(".len()..t.len() - 1];
+                let (limit, _calc, _) = dim_value_full(
+                    &parse_value(inner.trim()),
+                    font_size,
+                    root_font_size,
+                    viewport,
+                );
+                return (Some(Dim::FitContent), None, limit);
+            }
+            // `min(...)` / `max(...)` / `calc(...)` that arrived
+            // Raw (e.g. through var substitution): re-parse.
+            let reparsed = parse_value(t);
+            if matches!(reparsed, Value::Calc(_) | Value::Clamp { .. }) {
+                return dim_value_full(&reparsed, font_size, root_font_size, viewport);
+            }
+            (
+                parse_spacing_single(t, font_size, root_font_size, viewport)
+                    .and_then(spacing_to_dim),
+                None,
+                None,
+            )
+        }
+        _ => (
+            dim_value_with_basis(value, font_size, root_font_size, viewport, None),
+            None,
+            None,
+        ),
+    }
+}
+
+/// Assign one sizing slot from a declaration value, carrying the
+/// calc/fit side-channels with it (Stage 2).
+fn set_dim_slot(
+    style: &mut ComputedStyle,
+    slot: usize,
+    value: &Value,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) {
+    let (dim, calc, fit) = dim_value_full(value, style.font_size, root_font_size, viewport);
+    match slot {
+        DIM_WIDTH => style.width = dim,
+        DIM_HEIGHT => style.height = dim,
+        DIM_MIN_WIDTH => style.min_width = dim,
+        DIM_MAX_WIDTH => style.max_width = dim,
+        DIM_MIN_HEIGHT => style.min_height = dim,
+        DIM_MAX_HEIGHT => style.max_height = dim,
+        _ => style.flex_basis = dim,
+    }
+    style.calc_dims[slot] = calc;
+    style.fit_limits[slot] = fit;
+}
+
+/// Copy one sizing slot (CSS-wide keywords).
+fn copy_dim_slot(style: &mut ComputedStyle, source: &ComputedStyle, slot: usize) {
+    let dim = match slot {
+        DIM_WIDTH => source.width,
+        DIM_HEIGHT => source.height,
+        DIM_MIN_WIDTH => source.min_width,
+        DIM_MAX_WIDTH => source.max_width,
+        DIM_MIN_HEIGHT => source.min_height,
+        DIM_MAX_HEIGHT => source.max_height,
+        _ => source.flex_basis,
+    };
+    match slot {
+        DIM_WIDTH => style.width = dim,
+        DIM_HEIGHT => style.height = dim,
+        DIM_MIN_WIDTH => style.min_width = dim,
+        DIM_MAX_WIDTH => style.max_width = dim,
+        DIM_MIN_HEIGHT => style.min_height = dim,
+        DIM_MAX_HEIGHT => style.max_height = dim,
+        _ => style.flex_basis = dim,
+    }
+    style.calc_dims[slot] = source.calc_dims[slot].clone();
+    style.fit_limits[slot] = source.fit_limits[slot];
 }
 
 /// [`dim_value`] with a percentage basis, for call sites that
@@ -17642,8 +20690,7 @@ fn dim_value_with_basis(
             }
         }
         Value::Raw(raw) => {
-            parse_spacing_single(raw, font_size, root_font_size, viewport)
-                .and_then(spacing_to_dim)
+            parse_spacing_single(raw, font_size, root_font_size, viewport).and_then(spacing_to_dim)
         }
         _ => None,
     }
@@ -17707,10 +20754,18 @@ fn parse_spacing_single(
     }
     // NOTE: `rem` must be checked before `em` ("2rem" ends in "em").
     if let Some(n) = s.strip_suffix("rem") {
-        return n.trim().parse().ok().map(|v: f32| Spacing::Px(v * root_font_size));
+        return n
+            .trim()
+            .parse()
+            .ok()
+            .map(|v: f32| Spacing::Px(v * root_font_size));
     }
     if let Some(n) = s.strip_suffix("em") {
-        return n.trim().parse().ok().map(|v: f32| Spacing::Px(v * font_size));
+        return n
+            .trim()
+            .parse()
+            .ok()
+            .map(|v: f32| Spacing::Px(v * font_size));
     }
     if let Some(n) = s.strip_suffix("vh") {
         return n.trim().parse().ok().map(Spacing::Vh);
@@ -17742,7 +20797,12 @@ fn parse_shorthand(
     }
     let mut vals = Vec::with_capacity(tokens.len());
     for t in &tokens {
-        vals.push(parse_spacing_single(t, font_size, root_font_size, viewport)?);
+        vals.push(parse_spacing_single(
+            t,
+            font_size,
+            root_font_size,
+            viewport,
+        )?);
     }
     let (top, right, bottom, left) = match vals.len() {
         1 => (vals[0], vals[0], vals[0], vals[0]),
@@ -17842,8 +20902,7 @@ fn parse_track_size(
     {
         return TrackSize::Fraction(f);
     }
-    match parse_spacing_single(tok, font_size, root_font_size, viewport).and_then(spacing_to_dim)
-    {
+    match parse_spacing_single(tok, font_size, root_font_size, viewport).and_then(spacing_to_dim) {
         Some(d) => TrackSize::Fixed(d),
         None => TrackSize::Auto,
     }
@@ -17942,12 +21001,7 @@ fn parse_track_list(
                             .map(RepeatCount::Count),
                     };
                     if let Some(count) = count {
-                        let tracks = parse_track_list(
-                            tracks,
-                            font_size,
-                            root_font_size,
-                            viewport,
-                        );
+                        let tracks = parse_track_list(tracks, font_size, root_font_size, viewport);
                         if !tracks.is_empty() {
                             return GridTrack::Repeat { count, tracks };
                         }
@@ -17982,7 +21036,13 @@ fn parse_grid_areas(raw: &str) -> Option<Vec<Vec<String>>> {
         let end = after_quote.find(quote)?;
         let row: Vec<String> = after_quote[..end]
             .split_whitespace()
-            .map(|n| if n == "." { String::new() } else { n.to_string() })
+            .map(|n| {
+                if n == "." {
+                    String::new()
+                } else {
+                    n.to_string()
+                }
+            })
             .collect();
         if row.is_empty() {
             return None;
@@ -18184,10 +21244,7 @@ fn parse_grid_placement(raw: &str) -> (GridPlace, GridPlace) {
     let parts: Vec<&str> = raw.split('/').collect();
     match parts.len() {
         1 => (parse_grid_place(parts[0]), GridPlace::Auto),
-        _ => (
-            parse_grid_place(parts[0]),
-            parse_grid_place(parts[1]),
-        ),
+        _ => (parse_grid_place(parts[0]), parse_grid_place(parts[1])),
     }
 }
 
@@ -18320,10 +21377,7 @@ fn grid_track_to_taffy(t: &GridTrack, viewport: (f32, f32)) -> GridTemplateCompo
 /// (Areas are validated rectangular at parse time, but the bounds
 /// are computed from the actual cells, so a non-rectangular grid
 /// still resolves to its bounding box.)
-fn grid_area_bounds(
-    areas: &[Vec<String>],
-    name: &str,
-) -> Option<((i16, i16), (i16, i16))> {
+fn grid_area_bounds(areas: &[Vec<String>], name: &str) -> Option<((i16, i16), (i16, i16))> {
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
     let mut found = false;
     for (y, row) in areas.iter().enumerate() {
@@ -18398,9 +21452,7 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
         Some(Dim::Pct(f)) => LengthPercentageAuto::percent(f),
         Some(Dim::Vh(v)) => LengthPercentageAuto::length(v / 100.0 * viewport.1),
         Some(Dim::Vw(v)) => LengthPercentageAuto::length(v / 100.0 * viewport.0),
-        Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent) => {
-            LengthPercentageAuto::auto()
-        }
+        Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent) => LengthPercentageAuto::auto(),
         None => LengthPercentageAuto::auto(),
     };
     s.min_size.width = lpa(style.min_width);
@@ -18436,24 +21488,30 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
     // initial root size — `to_taffy_style` has no root font size
     // in scope, and a non-default root size with a `rem` border
     // is vanishingly rare.
-    let border_w = |w: pluto_css::CssLength| {
-        LengthPercentage::length(
-            w.resolve_px(style.font_size, 16.0, viewport, 0.0).max(0.0),
-        )
+    // Used width is 0 on a none/hidden side (CSS Backgrounds:
+    // the computed width stays, the used width collapses).
+    let border_w = |i: usize| {
+        if style.border.side_visible(i) {
+            LengthPercentage::length(
+                style.border.widths[i]
+                    .resolve_px(style.font_size, 16.0, viewport, 0.0)
+                    .max(0.0),
+            )
+        } else {
+            LengthPercentage::length(0.0)
+        }
     };
-    s.border.top = border_w(style.border.widths[0]);
-    s.border.right = border_w(style.border.widths[1]);
-    s.border.bottom = border_w(style.border.widths[2]);
-    s.border.left = border_w(style.border.widths[3]);
+    s.border.top = border_w(0);
+    s.border.right = border_w(1);
+    s.border.bottom = border_w(2);
+    s.border.left = border_w(3);
     let inset = |d: Option<Dim>| match d {
         Some(Dim::Px(v)) => LengthPercentageAuto::length(v),
         Some(Dim::Pct(f)) => LengthPercentageAuto::percent(f),
         Some(Dim::Vh(v)) => LengthPercentageAuto::length(v / 100.0 * viewport.1),
         Some(Dim::Vw(v)) => LengthPercentageAuto::length(v / 100.0 * viewport.0),
         // Record 99: an intrinsic inset is invalid CSS — auto.
-        Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent) => {
-            LengthPercentageAuto::auto()
-        }
+        Some(Dim::MinContent | Dim::MaxContent | Dim::FitContent) => LengthPercentageAuto::auto(),
         None => LengthPercentageAuto::auto(),
     };
     // Record 109: a sticky box's insets do NOT shift its flow
@@ -18464,10 +21522,26 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
     // which put a `top: 10px` sticky header 10px down in flow.
     // Zero the taffy insets for sticky boxes.
     let sticky = style.position == PositionKind::Sticky;
-    s.inset.top = if sticky { LengthPercentageAuto::auto() } else { inset(style.inset[0]) };
-    s.inset.right = if sticky { LengthPercentageAuto::auto() } else { inset(style.inset[1]) };
-    s.inset.bottom = if sticky { LengthPercentageAuto::auto() } else { inset(style.inset[2]) };
-    s.inset.left = if sticky { LengthPercentageAuto::auto() } else { inset(style.inset[3]) };
+    s.inset.top = if sticky {
+        LengthPercentageAuto::auto()
+    } else {
+        inset(style.inset[0])
+    };
+    s.inset.right = if sticky {
+        LengthPercentageAuto::auto()
+    } else {
+        inset(style.inset[1])
+    };
+    s.inset.bottom = if sticky {
+        LengthPercentageAuto::auto()
+    } else {
+        inset(style.inset[2])
+    };
+    s.inset.left = if sticky {
+        LengthPercentageAuto::auto()
+    } else {
+        inset(style.inset[3])
+    };
     // M6 Phase 1 (report §4 sharpest trap): taffy 0.15 cannot
     // override `is_containing_block`, so a transformed element
     // does NOT become a containing block for absolutely-positioned
@@ -18501,7 +21575,10 @@ fn to_taffy_style(style: &ComputedStyle, viewport: (f32, f32)) -> Style {
     s.flex_wrap = style.flex_wrap;
     s.flex_grow = style.flex_grow;
     s.flex_shrink = style.flex_shrink;
-    if let Some(basis) = style.flex_basis {
+    if style.flex_basis_content {
+        // `flex-basis: content`: max-content, ignoring width.
+        s.flex_basis = Dimension::max_content();
+    } else if let Some(basis) = style.flex_basis {
         s.flex_basis = dim(basis);
     }
     // Flex/grid alignment: taffy implements these natively — Pluto
@@ -18691,7 +21768,17 @@ mod tests {
         let dom = parse_html(html);
         let sheet = Stylesheet::parse(css);
         let ua = Stylesheet::ua();
-        resolve_document_styles(&dom, &ua, &sheet, false, viewport, &ElementState::default(), Theme::Light, &mut MatchedCache::default()).0
+        resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            viewport,
+            &ElementState::default(),
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0
     }
 
     /// Like [`styles_for`], but with an explicit theme
@@ -18705,7 +21792,17 @@ mod tests {
         let dom = parse_html(html);
         let sheet = Stylesheet::parse(css);
         let ua = Stylesheet::ua();
-        resolve_document_styles(&dom, &ua, &sheet, false, viewport, &ElementState::default(), theme, &mut MatchedCache::default()).0
+        resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            viewport,
+            &ElementState::default(),
+            theme,
+            &mut MatchedCache::default(),
+        )
+        .0
     }
 
     #[test]
@@ -18727,7 +21824,8 @@ mod tests {
             (1024.0, 768.0),
             &ElementState::default(),
             Theme::Light,
-        &mut MatchedCache::default())
+            &mut MatchedCache::default(),
+        )
         .0;
         let div = dom
             .all_node_ids()
@@ -18747,10 +21845,7 @@ mod tests {
             Some("32px 32px 32px 32px")
         );
         assert_eq!(pairs.get("color").map(String::as_str), Some("#38488f"));
-        assert_eq!(
-            pairs.get("font-weight").map(String::as_str),
-            Some("700")
-        );
+        assert_eq!(pairs.get("font-weight").map(String::as_str), Some("700"));
         // Record 130: the border style longhands and
         // `border-collapse` ARE in the read-out now — they are
         // real cascade values (initial `none` / `separate`),
@@ -18982,9 +22077,9 @@ mod tests {
             .boxes
             .iter()
             .find(|b| {
-                b.text.as_ref().is_some_and(|t| {
-                    t.spans.iter().any(|s| s.text.contains("articles"))
-                })
+                b.text
+                    .as_ref()
+                    .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("articles")))
             })
             .expect("leaf with articles");
         let first_top = count_leaf
@@ -19094,12 +22189,7 @@ mod tests {
         );
         assert_eq!(
             style_of("b").inset,
-            [
-                Some(Dim::Px(4.0)),
-                None,
-                None,
-                Some(Dim::Px(0.0))
-            ],
+            [Some(Dim::Px(4.0)), None, None, Some(Dim::Px(0.0))],
             "inset-inline-start=left (LTR), inset-block-start=top"
         );
     }
@@ -19161,9 +22251,9 @@ mod tests {
             .boxes
             .iter()
             .find(|b| {
-                b.text.as_ref().is_some_and(|t| {
-                    t.spans.iter().any(|s| s.text.contains("Search"))
-                })
+                b.text
+                    .as_ref()
+                    .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("Search")))
             })
             .expect("leaf with Search");
         assert!(
@@ -19253,14 +22343,15 @@ mod tests {
             ],
             "top 2px, bottom 3px, others 0"
         );
-        assert_eq!(a.border.color, Some((255, 0, 0, 1.0)), "top color red");
+        assert_eq!(a.border.colors[0], Some((255, 0, 0, 1.0)), "top color red");
         assert_eq!(
-            a.border.style,
+            a.border.styles[3],
             BorderStyle::Dashed,
-            "left style dashed (uniform slot)"
+            "left style dashed (per-side slot)"
         );
+        assert_eq!(a.border.styles[0], BorderStyle::None, "top style untouched");
         assert_eq!(
-            style_of("b").border.color,
+            style_of("b").border.colors[0],
             Some((5, 5, 5, 1.0)),
             "var(--primary-text) resolves to #050505"
         );
@@ -19305,13 +22396,17 @@ mod tests {
             "LTR: block-start=top 1px, inline-start=left 6px"
         );
         assert_eq!(
-            a.border.color,
+            a.border.colors[1],
             Some((0, 255, 0, 1.0)),
-            "inline-end color green"
+            "inline-end (LTR right) color green"
         );
         let radii = a.border_radius.expect("radius set");
         assert_eq!(radii.top_left, CssLength::Px(8.0), "start-start = top-left");
-        assert_eq!(radii.bottom_right, CssLength::Px(4.0), "end-end = bottom-right");
+        assert_eq!(
+            radii.bottom_right,
+            CssLength::Px(4.0),
+            "end-end = bottom-right"
+        );
         assert_eq!(radii.top_right, CssLength::Px(0.0), "other corners 0");
         let b = style_of("b");
         assert_eq!(
@@ -19364,14 +22459,24 @@ mod tests {
             "inline 2px (left/right), block 1px (top/bottom)"
         );
         assert_eq!(
-            style.border.style,
-            BorderStyle::Dashed,
-            "block (later) style wins the uniform slot"
+            style.border.styles,
+            [
+                BorderStyle::Dashed,
+                BorderStyle::Solid,
+                BorderStyle::Dashed,
+                BorderStyle::Solid
+            ],
+            "block dashed top/bottom, inline solid left/right"
         );
         assert_eq!(
-            style.border.color,
-            Some((0, 0, 255, 1.0)),
-            "block (later) color wins the uniform slot"
+            style.border.colors,
+            [
+                Some((0, 0, 255, 1.0)),
+                Some((255, 0, 0, 1.0)),
+                Some((0, 0, 255, 1.0)),
+                Some((255, 0, 0, 1.0))
+            ],
+            "block blue top/bottom, inline red left/right"
         );
     }
 
@@ -19383,21 +22488,16 @@ mod tests {
         // measure and paint agree because both read the same
         // buffer.
         let width_of = |ls: &str| {
-            let dom = parse_html(&format!(
-                r#"<div style="letter-spacing:{ls}">ab</div>"#
-            ));
+            let dom = parse_html(&format!(r#"<div style="letter-spacing:{ls}">ab</div>"#));
             let sheet = Stylesheet::parse("");
-            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-                .expect("layout builds");
+            let tree =
+                LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
             let leaf = tree
                 .boxes
                 .iter()
                 .find_map(|b| b.text.as_ref())
                 .expect("text leaf");
-            leaf.shaped
-                .as_ref()
-                .expect("preshaped")
-                .max_content
+            leaf.shaped.as_ref().expect("preshaped").max_content
         };
         let w0 = width_of("0px");
         let w4 = width_of("4px");
@@ -19415,12 +22515,10 @@ mod tests {
         // The shaped `space_width` is the natural space width
         // plus the spacing (clamped at zero).
         let space_of = |ws: &str| {
-            let dom = parse_html(&format!(
-                r#"<div style="word-spacing:{ws}">a b c</div>"#
-            ));
+            let dom = parse_html(&format!(r#"<div style="word-spacing:{ws}">a b c</div>"#));
             let sheet = Stylesheet::parse("");
-            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-                .expect("layout builds");
+            let tree =
+                LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
             let leaf = tree
                 .boxes
                 .iter()
@@ -19454,8 +22552,8 @@ mod tests {
                 r#"<div style="text-transform:{transform}">{text}</div>"#
             ));
             let sheet = Stylesheet::parse("");
-            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-                .expect("layout builds");
+            let tree =
+                LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
             tree.boxes
                 .iter()
                 .filter_map(|b| b.text.as_ref())
@@ -19463,19 +22561,27 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(
-            texts_of("lowercase", "HELLO WORLD").iter().any(|t| t == "hello world"),
+            texts_of("lowercase", "HELLO WORLD")
+                .iter()
+                .any(|t| t == "hello world"),
             "lowercase maps the leaf text"
         );
         assert!(
-            texts_of("uppercase", "hello world").iter().any(|t| t == "HELLO WORLD"),
+            texts_of("uppercase", "hello world")
+                .iter()
+                .any(|t| t == "HELLO WORLD"),
             "uppercase maps the leaf text"
         );
         assert!(
-            texts_of("capitalize", "hello world").iter().any(|t| t == "Hello World"),
+            texts_of("capitalize", "hello world")
+                .iter()
+                .any(|t| t == "Hello World"),
             "capitalize maps the leaf text"
         );
         assert!(
-            texts_of("capitalize", "don't stop").iter().any(|t| t == "Don't Stop"),
+            texts_of("capitalize", "don't stop")
+                .iter()
+                .any(|t| t == "Don't Stop"),
             "capitalize keeps an apostrophe mid-word"
         );
     }
@@ -19508,7 +22614,7 @@ mod tests {
                 .clone()
         };
         assert_eq!(
-            style_of("a").border.color,
+            style_of("a").border.colors[0],
             Some((255, 255, 255, 1.0)),
             "rgb(var(--web-always-white)) resolves to white"
         );
@@ -19518,17 +22624,18 @@ mod tests {
             "color: rgb(var(--ink)) resolves too"
         );
         assert_eq!(
-            style_of("b").border.color,
+            style_of("b").border.colors[0],
             Some((255, 255, 255, 0.5)),
             "rgba(var(), 0.5) keeps its alpha"
         );
         assert_eq!(
-            style_of("c").border.color,
+            style_of("c").border.colors[0],
             Some((1, 2, 3, 1.0)),
             "fallback triplet is used when the var is missing"
         );
         assert_eq!(
-            style_of("d").border.color, None,
+            style_of("d").border.colors[0],
+            None,
             "undefined var with no fallback drops the declaration (current color)"
         );
     }
@@ -19604,15 +22711,13 @@ mod tests {
             Some("auto"),
             "isolation initial is auto"
         );
-        let td_pairs: HashMap<String, String> =
-            style_of("td").to_pairs().into_iter().collect();
+        let td_pairs: HashMap<String, String> = style_of("td").to_pairs().into_iter().collect();
         assert_eq!(
             td_pairs.get("empty-cells").map(String::as_str),
             Some("show"),
             "empty-cells: initial resets to show"
         );
-        let outer_pairs: HashMap<String, String> =
-            style_of("div").to_pairs().into_iter().collect();
+        let outer_pairs: HashMap<String, String> = style_of("div").to_pairs().into_iter().collect();
         assert_eq!(
             outer_pairs.get("isolation").map(String::as_str),
             Some("isolate"),
@@ -19623,8 +22728,7 @@ mod tests {
             Some("hide"),
             "empty-cells: hide applies"
         );
-        let span_pairs: HashMap<String, String> =
-            style_of("span").to_pairs().into_iter().collect();
+        let span_pairs: HashMap<String, String> = style_of("span").to_pairs().into_iter().collect();
         assert_eq!(
             span_pairs.get("empty-cells").map(String::as_str),
             Some("hide"),
@@ -19663,7 +22767,10 @@ mod tests {
                         .is_some_and(|v| v == id)
                 })
                 .unwrap_or_else(|| panic!("{id} exists"));
-            styles.get(&node).expect("style exists").to_pairs()
+            styles
+                .get(&node)
+                .expect("style exists")
+                .to_pairs()
                 .into_iter()
                 .collect::<HashMap<String, String>>()
         };
@@ -19696,7 +22803,10 @@ mod tests {
                 .into_iter()
                 .find(|&n| dom.tag(n) == Some("span"))
                 .expect("span exists");
-            styles.get(&node).expect("style exists").to_pairs()
+            styles
+                .get(&node)
+                .expect("style exists")
+                .to_pairs()
                 .into_iter()
                 .collect::<HashMap<String, String>>()
         };
@@ -19803,11 +22913,12 @@ mod tests {
                         "unset" | "initial" | "inherit" | "revert" => raw_css_wide += 1,
                         "none" => raw_none += 1,
                         // CSS system colors (theme-dependent).
-                        "Canvas" | "CanvasText" | "LinkText" | "VisitedText"
-                        | "ActiveText" | "ButtonFace" | "ButtonText" | "ButtonBorder"
-                        | "Field" | "FieldText" | "Highlight" | "HighlightText"
-                        | "SelectedItem" | "SelectedItemText" | "Mark" | "MarkText"
-                        | "GrayText" | "AccentColor" | "AccentColorText" => raw_system += 1,
+                        "Canvas" | "CanvasText" | "LinkText" | "VisitedText" | "ActiveText"
+                        | "ButtonFace" | "ButtonText" | "ButtonBorder" | "Field" | "FieldText"
+                        | "Highlight" | "HighlightText" | "SelectedItem" | "SelectedItemText"
+                        | "Mark" | "MarkText" | "GrayText" | "AccentColor" | "AccentColorText" => {
+                            raw_system += 1
+                        }
                         _ if r.starts_with("color-mix(") => raw_color_mix += 1,
                         _ if r.contains(' ') => raw_invalid_multi += 1,
                         _ => {
@@ -19820,9 +22931,7 @@ mod tests {
                     }
                 }
                 match (&d.property[..], &d.value) {
-                    ("border-top-color", Value::Var { name, .. })
-                        if name == "--primary-text" =>
-                    {
+                    ("border-top-color", Value::Var { name, .. }) if name == "--primary-text" => {
                         found_top_color_var = true
                     }
                     (
@@ -19832,14 +22941,10 @@ mod tests {
                             ..
                         },
                     ) => found_inline_start_width_zero = true,
-                    ("border-end-end-radius", Value::Var { name, .. })
-                        if name == "--x18vtcxu" =>
-                    {
+                    ("border-end-end-radius", Value::Var { name, .. }) if name == "--x18vtcxu" => {
                         found_end_end_radius_var = true
                     }
-                    ("letter-spacing", Value::Length(0.0)) => {
-                        found_letter_spacing_zero = true
-                    }
+                    ("letter-spacing", Value::Length(0.0)) => found_letter_spacing_zero = true,
                     ("text-transform", Value::Keyword(k)) if k == "lowercase" => {
                         found_text_transform_lowercase = true
                     }
@@ -19850,9 +22955,7 @@ mod tests {
                     ("border-inline-start-color", Value::ColorMix { .. }) => {
                         found_color_mix_border = true
                     }
-                    ("border-inline-start-color", Value::Keyword(k))
-                        if k == "unset" =>
-                    {
+                    ("border-inline-start-color", Value::Keyword(k)) if k == "unset" => {
                         found_unset_border = true
                     }
                     _ => {}
@@ -19862,9 +22965,18 @@ mod tests {
         eprintln!(
             "[probe] fb border longhands: color={color_longhands} width={width_longhands} radius={radius_corners} raw={raw_longhands} (css-wide={raw_css_wide} none={raw_none} color-mix={raw_color_mix} system={raw_system} invalid-multi={raw_invalid_multi} other={raw_other})"
         );
-        assert!(color_longhands > 2000, "fb color longhands, got {color_longhands}");
-        assert!(width_longhands > 500, "fb width longhands, got {width_longhands}");
-        assert!(radius_corners > 1500, "fb radius corners, got {radius_corners}");
+        assert!(
+            color_longhands > 2000,
+            "fb color longhands, got {color_longhands}"
+        );
+        assert!(
+            width_longhands > 500,
+            "fb width longhands, got {width_longhands}"
+        );
+        assert!(
+            radius_corners > 1500,
+            "fb radius corners, got {radius_corners}"
+        );
         assert_eq!(
             raw_other, 0,
             "every Raw longhand is a known shape (css-wide / none / color-mix / system / invalid multi-part)"
@@ -19885,7 +22997,10 @@ mod tests {
             found_unset_border,
             ".x12ws5rt border-inline-start-color:unset"
         );
-        assert!(found_top_color_var, ".x10t1j1p border-top-color:var(--primary-text)");
+        assert!(
+            found_top_color_var,
+            ".x10t1j1p border-top-color:var(--primary-text)"
+        );
         assert!(
             found_inline_start_width_zero,
             ".x14e42zd border-inline-start-width:0"
@@ -19947,9 +23062,9 @@ mod tests {
         assert!(
             styles
                 .values()
-                .any(|s| s.border.color == Some((0, 100, 209, 0.3))),
+                .any(|s| s.border.colors.contains(&Some((0, 100, 209, 0.3)))),
             "fb border tint resolves to 30% base-blue, got {:?}",
-            styles.values().map(|s| s.border.color).collect::<Vec<_>>()
+            styles.values().map(|s| s.border.colors).collect::<Vec<_>>()
         );
         // Opaque 50/50 red+blue is purple.
         assert!(
@@ -19993,7 +23108,11 @@ mod tests {
         assert_eq!(a.stops[0].color, Value::Color(128, 0, 128));
         let b = gradients
             .iter()
-            .find(|g| g.stops.iter().any(|s| s.color == Value::Color(255, 255, 255)))
+            .find(|g| {
+                g.stops
+                    .iter()
+                    .any(|s| s.color == Value::Color(255, 255, 255))
+            })
             .expect("gradient .b");
         assert_eq!(b.stops[0].color, Value::Color(128, 0, 128));
     }
@@ -20085,15 +23204,16 @@ mod tests {
         // Dark: white text on Pluto's #2E2E2E shell base.
         let dark = styles_for_theme(html, css, (1024.0, 768.0), Theme::Dark);
         assert!(
-            dark.values().any(|s| s.color == [0xFF, 0xFF, 0xFF]
-                && s.background == Some([0x2E, 0x2E, 0x2E])),
+            dark.values()
+                .any(|s| s.color == [0xFF, 0xFF, 0xFF] && s.background == Some([0x2E, 0x2E, 0x2E])),
             "dark theme: white on #2E2E2E"
         );
         // Light: black text on white.
         let light = styles_for_theme(html, css, (1024.0, 768.0), Theme::Light);
         assert!(
-            light.values().any(|s| s.color == [0x00, 0x00, 0x00]
-                && s.background == Some([0xFF, 0xFF, 0xFF])),
+            light
+                .values()
+                .any(|s| s.color == [0x00, 0x00, 0x00] && s.background == Some([0xFF, 0xFF, 0xFF])),
             "light theme: black on white"
         );
     }
@@ -20137,7 +23257,7 @@ mod tests {
             "margin-bottom: unset (non-inherited) resets"
         );
         assert_eq!(
-            child.border.color, init.border.color,
+            child.border.colors[0], init.border.colors[0],
             "border-top-color: unset (non-inherited) resets"
         );
         let reset = &styles[&find_by_class_from_root(&dom, "reset")];
@@ -20276,11 +23396,7 @@ mod tests {
         );
         let li = find_by_class_from_root(&dom, "active");
         let li_parent = dom.get(li).and_then(|n| n.parent).unwrap();
-        assert_eq!(
-            styles[&li_parent].color,
-            [0, 0, 255],
-            "li:has(.active)"
-        );
+        assert_eq!(styles[&li_parent].color, [0, 0, 255], "li:has(.active)");
         assert_eq!(color_of("c"), [255, 0, 255], ".c:has(+ p)");
         assert_eq!(color_of("g"), [255, 128, 0], ".g:has(~ p)");
         assert!(
@@ -20288,7 +23404,11 @@ mod tests {
             ".g:has(+ p) must not match across the span"
         );
         assert_eq!(color_of("d"), [0, 255, 255], ".d:has(:nth-child(2))");
-        assert_eq!(color_of("e"), [255, 255, 0], ".e:has(> span:only-child:empty)");
+        assert_eq!(
+            color_of("e"),
+            [255, 255, 0],
+            ".e:has(> span:only-child:empty)"
+        );
         assert!(
             styles.values().all(|s| s.color != [0, 128, 0]),
             ".f:has(> span:only-child:empty) must not match two spans"
@@ -20443,11 +23563,10 @@ mod tests {
 
     #[test]
     fn display_none_skips_subtree() {
-        let dom = parse_html(
-            r#"<div class="hide"><p>one</p></div><div><p>two</p></div>"#,
-        );
+        let dom = parse_html(r#"<div class="hide"><p>one</p></div><div><p>two</p></div>"#);
         let sheet = Stylesheet::parse(".hide { display: none; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let texts: Vec<String> = tree
             .boxes
             .iter()
@@ -20495,7 +23614,10 @@ mod tests {
             !all.contains("<style>"),
             "noscript markup painted as text: {all:?}"
         );
-        assert!(all.contains("real results"), "real content missing: {all:?}");
+        assert!(
+            all.contains("real results"),
+            "real content missing: {all:?}"
+        );
     }
 
     #[test]
@@ -20514,15 +23636,8 @@ mod tests {
             scripting_enabled: false,
             ..ElementState::default()
         };
-        let tree = LayoutTree::build_with_state(
-            &dom,
-            &sheet,
-            800.0,
-            600.0,
-            &state,
-            Theme::Light,
-        )
-        .expect("layout builds");
+        let tree = LayoutTree::build_with_state(&dom, &sheet, 800.0, 600.0, &state, Theme::Light)
+            .expect("layout builds");
         let texts: Vec<String> = tree
             .boxes
             .iter()
@@ -20534,7 +23649,10 @@ mod tests {
             all.contains("enable-js fallback"),
             "noscript content must paint with scripting off: {all:?}"
         );
-        assert!(all.contains("real content"), "real content missing: {all:?}");
+        assert!(
+            all.contains("real content"),
+            "real content missing: {all:?}"
+        );
     }
 
     fn id_of_class(tree: &LayoutTree, dom: &Dom, class: &str) -> DomId {
@@ -20558,7 +23676,8 @@ mod tests {
             ".outer { height: 100px; overflow: auto; } \
              .tall { height: 250px; } .wide { width: 900px; height: 10px; }",
         );
-        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let outer = id_of_class(&tree, &dom, "outer");
         // Tall child bottoms at 250, wide child at 260 x 900, in a
         // 100px box (body margins cancel in the relative math; the
@@ -20585,7 +23704,8 @@ mod tests {
              .nested { height: 60px; overflow: auto; } .deep { height: 300px; } \
              .sib { height: 50px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let outer = id_of_class(&tree, &dom, "outer");
         let nested = id_of_class(&tree, &dom, "nested");
         // The nested container's 300px of inner content scrolls
@@ -20608,7 +23728,8 @@ mod tests {
             ".outer { height: 100px; overflow: auto; } \
              .tall { height: 250px; } .wide { width: 900px; height: 10px; }",
         );
-        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let outer = id_of_class(&tree, &dom, "outer");
         assert_eq!(tree.scrollable_size(outer), Some((116.0, 160.0)));
         tree.set_scroll_offset(outer, 500.0, 9999.0);
@@ -20646,7 +23767,9 @@ mod tests {
         // the container scrolls.
         assert_eq!(tree.visible_rect(target, &dom), None);
         // No scrollable ancestor: the full box survives.
-        let plain_rect = tree.visible_rect(plain, &dom).expect("plain target visible");
+        let plain_rect = tree
+            .visible_rect(plain, &dom)
+            .expect("plain target visible");
         assert_eq!(plain_rect[2], 784.0);
         assert_eq!(plain_rect[3], 10.0);
         // Scroll 30 (the maximum): the target's top edge lands
@@ -20684,7 +23807,9 @@ mod tests {
         // Scroll the inner container to the target: visible now
         // (the outer is tall enough to show the whole inner box).
         tree.set_scroll_offset(inner, 0.0, 200.0);
-        let shown = tree.visible_rect(target, &dom).expect("inner scrolled into view");
+        let shown = tree
+            .visible_rect(target, &dom)
+            .expect("inner scrolled into view");
         assert_eq!(shown[3], 10.0);
     }
 
@@ -20699,7 +23824,8 @@ mod tests {
             ".hide { display: none; } \
              .outer { height: 100px; overflow: auto; } .small { height: 50px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let outer = id_of_class(&tree, &dom, "outer");
         assert_eq!(tree.scrollable_size(outer), Some((0.0, 0.0)));
         let hidden = find_element(&dom, dom.root().unwrap(), "div").unwrap();
@@ -20720,7 +23846,8 @@ mod tests {
              .outer { box-sizing: border-box; height: 100px; width: 200px; overflow: auto; border: 4px solid black; } \
              .tall { height: 250px; } .wide { width: 900px; height: 10px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let outer = id_of_class(&tree, &dom, "outer");
         let wrap = id_of_class(&tree, &dom, "wrap");
         let m = tree.box_metrics(outer, &dom).expect("outer has metrics");
@@ -20752,13 +23879,11 @@ mod tests {
     /// child grew by 8px on each axis.
     #[test]
     fn record102_border_does_not_inherit_to_children() {
-        let dom = parse_html(
-            r#"<div class="outer"><div class="child"></div></div>"#,
-        );
-        let sheet = Stylesheet::parse(
-            ".outer { border: 4px solid black; } .child { height: 50px; }",
-        );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let dom = parse_html(r#"<div class="outer"><div class="child"></div></div>"#);
+        let sheet =
+            Stylesheet::parse(".outer { border: 4px solid black; } .child { height: 50px; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let child = id_of_class(&tree, &dom, "child");
         let child_boxes = tree.boxes_for_dom(child);
         let widths = child_boxes.first().unwrap().style.border.widths;
@@ -20782,7 +23907,8 @@ mod tests {
             ".hide { display: none; } \
              .plain { height: 100px; } .wide { width: 900px; height: 10px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let plain = id_of_class(&tree, &dom, "plain");
         let m = tree.box_metrics(plain, &dom).expect("plain has metrics");
         assert_eq!(m.scroll_width, 900.0);
@@ -20805,7 +23931,8 @@ mod tests {
             ".outer { height: 100px; overflow: auto; } .tall { height: 250px; } \
              .fixed { position: fixed; top: 30px; left: 40px; width: 50px; height: 20px; }",
         );
-        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let outer = id_of_class(&tree, &dom, "outer");
         tree.set_scroll_offset(outer, 0.0, 60.0);
         let m = tree.box_metrics(outer, &dom).expect("outer has metrics");
@@ -20828,7 +23955,8 @@ mod tests {
     fn record102_box_metrics_body_and_document_element() {
         let dom = parse_html(r#"<div class="box"></div>"#);
         let sheet = Stylesheet::parse(".box { height: 50px; }");
-        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         tree.set_viewport_scroll(0.0, 120.0);
         let html = tree.html_id(&dom).expect("html");
         let hm = tree.box_metrics(html, &dom).expect("html has metrics");
@@ -20857,11 +23985,15 @@ mod tests {
              .fixed { position: fixed; top: 10px; left: 20px; width: 100px; height: 50px; } \
              .fixed2 { position: fixed; right: 30px; bottom: 40px; width: 100px; height: 50px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let fixed = tree
             .boxes
             .iter()
-            .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("fixed")))
+            .find(|b| {
+                b.dom
+                    .is_some_and(|id| dom.attr(id, "class") == Some("fixed"))
+            })
             .unwrap();
         assert_eq!((fixed.x, fixed.y), (20.0, 10.0));
         assert_eq!((fixed.width, fixed.height), (100.0, 50.0));
@@ -20869,9 +24001,15 @@ mod tests {
         let fixed2 = tree
             .boxes
             .iter()
-            .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("fixed2")))
+            .find(|b| {
+                b.dom
+                    .is_some_and(|id| dom.attr(id, "class") == Some("fixed2"))
+            })
             .unwrap();
-        assert_eq!((fixed2.x, fixed2.y), (800.0 - 30.0 - 100.0, 600.0 - 40.0 - 50.0));
+        assert_eq!(
+            (fixed2.x, fixed2.y),
+            (800.0 - 30.0 - 100.0, 600.0 - 40.0 - 50.0)
+        );
         assert!(fixed2.is_viewport_fixed);
     }
 
@@ -20889,7 +24027,8 @@ mod tests {
              .tall { height: 250px; } \
              .fixed { position: fixed; top: 0px; left: 0px; width: 50px; height: 500px; }",
         );
-        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let outer = id_of_class(&tree, &dom, "outer");
         // Only the 250px tall child counts: 250 - 100 = 150. The
         // 500px fixed box must not add a single px.
@@ -20898,7 +24037,10 @@ mod tests {
         let fixed = tree
             .boxes
             .iter()
-            .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("fixed")))
+            .find(|b| {
+                b.dom
+                    .is_some_and(|id| dom.attr(id, "class") == Some("fixed"))
+            })
             .unwrap();
         assert_eq!((fixed.x, fixed.y), (0.0, 0.0));
         assert_eq!(tree.scrollable_size(outer), Some((0.0, 150.0)));
@@ -20914,13 +24056,20 @@ mod tests {
             ".outer { transform: translateX(10px); } \
              .fixed { position: fixed; top: 10px; left: 20px; width: 100px; height: 50px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let fixed = tree
             .boxes
             .iter()
-            .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("fixed")))
+            .find(|b| {
+                b.dom
+                    .is_some_and(|id| dom.attr(id, "class") == Some("fixed"))
+            })
             .unwrap();
-        assert!(!fixed.is_viewport_fixed, "transformed ancestor re-parents fixed");
+        assert!(
+            !fixed.is_viewport_fixed,
+            "transformed ancestor re-parents fixed"
+        );
         // Absolute path: the outer box sits at the body margin
         // (8, 8); the fixed child resolves against its padding
         // box, so (8 + 20, 8 + 10). The 10px transform rides on
@@ -20933,14 +24082,13 @@ mod tests {
     /// viewport scroll is removed for fixed boxes only.
     #[test]
     fn fixed_box_hit_tests_in_viewport_coordinates() {
-        let dom = parse_html(
-            r#"<div class="fixed">F</div><div class="content"></div>"#,
-        );
+        let dom = parse_html(r#"<div class="fixed">F</div><div class="content"></div>"#);
         let sheet = Stylesheet::parse(
             ".fixed { position: fixed; top: 10px; left: 20px; width: 100px; height: 50px; } \
              .content { height: 2000px; }",
         );
-        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let fixed = id_of_class(&tree, &dom, "fixed");
         let content = id_of_class(&tree, &dom, "content");
         // Page point (25, 115) is inside the content div in page
@@ -20963,7 +24111,8 @@ mod tests {
             ".wrap { position: relative; } \
              .abs { position: absolute; left: 30px; top: 40px; width: 50px; height: 20px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let abs = tree
             .boxes
             .iter()
@@ -20972,7 +24121,10 @@ mod tests {
         let wrap = tree
             .boxes
             .iter()
-            .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("wrap")))
+            .find(|b| {
+                b.dom
+                    .is_some_and(|id| dom.attr(id, "class") == Some("wrap"))
+            })
             .unwrap();
         assert_eq!((abs.x, abs.y), (wrap.x + 30.0, wrap.y + 40.0));
         assert_eq!((abs.width, abs.height), (50.0, 20.0));
@@ -20992,15 +24144,14 @@ mod tests {
     /// over-constrained insets resolve with `left` winning.
     #[test]
     fn absolute_geometry_against_containing_block() {
-        let dom = parse_html(
-            r#"<div class="cb"><div class="a"></div><div class="b"></div></div>"#,
-        );
+        let dom = parse_html(r#"<div class="cb"><div class="a"></div><div class="b"></div></div>"#);
         let sheet = Stylesheet::parse(
             ".cb { position: relative; width: 300px; height: 200px; } \
              .a { position: absolute; left: 10%; top: 20px; width: 50%; height: 30px; } \
              .b { position: absolute; left: 10px; right: 20px; top: 0px; width: 100px; height: 10px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let cb = tree
             .boxes
             .iter()
@@ -21031,7 +24182,8 @@ mod tests {
             ".cb { position: relative; width: 300px; height: 200px; } \
              .abs { position: absolute; inset: 10px 20px 30px 40px; width: 50px; height: 60px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let cb = tree
             .boxes
             .iter()
@@ -21058,7 +24210,8 @@ mod tests {
             ".page { height: 2000px; } .nav { position: sticky; top: 0px; height: 50px; } \
              .filler { height: 1900px; }",
         );
-        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let nav = |tree: &LayoutTree| {
             tree.boxes
                 .iter()
@@ -21093,11 +24246,10 @@ mod tests {
     /// worker tests' event order).
     #[test]
     fn viewport_scroll_without_sticky_reports_no_movement() {
-        let dom = parse_html(
-            r#"<div class="page"><div class="filler"></div></div>"#,
-        );
+        let dom = parse_html(r#"<div class="page"><div class="filler"></div></div>"#);
         let sheet = Stylesheet::parse(".page { height: 2000px; } .filler { height: 1900px; }");
-        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         assert!(!tree.set_viewport_scroll(0.0, 100.0));
         assert!(!tree.set_viewport_scroll(0.0, 200.0));
         assert!(!tree.set_viewport_scroll(0.0, 0.0));
@@ -21115,12 +24267,16 @@ mod tests {
             ".outer { height: 100px; overflow: auto; } \
              .head { position: sticky; top: 0px; height: 20px; } .tall { height: 300px; }",
         );
-        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let outer = id_of_class(&tree, &dom, "outer");
         let head = |tree: &LayoutTree| {
             tree.boxes
                 .iter()
-                .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("head")))
+                .find(|b| {
+                    b.dom
+                        .is_some_and(|id| dom.attr(id, "class") == Some("head"))
+                })
                 .unwrap()
                 .clone()
         };
@@ -21146,13 +24302,12 @@ mod tests {
 
     #[test]
     fn flex_row_lays_children_side_by_side() {
-        let dom = parse_html(
-            r#"<div class="row"><div class="a">A</div><div class="b">B</div></div>"#,
-        );
-        let sheet = Stylesheet::parse(
-            ".row { display: flex; } .a { width: 100px; } .b { width: 100px; }",
-        );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let dom =
+            parse_html(r#"<div class="row"><div class="a">A</div><div class="b">B</div></div>"#);
+        let sheet =
+            Stylesheet::parse(".row { display: flex; } .a { width: 100px; } .b { width: 100px; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let a = tree
             .boxes
             .iter()
@@ -21251,10 +24406,28 @@ mod tests {
     ) {
         let ua = Stylesheet::ua();
         let state = ElementState::default();
-        let parallel =
-            resolve_document_styles(dom, &ua, sheet, true, (1024.0, 768.0), &state, Theme::Light, &mut MatchedCache::default()).0;
-        let serial =
-            resolve_document_styles(dom, &ua, sheet, false, (1024.0, 768.0), &state, Theme::Light, &mut MatchedCache::default()).0;
+        let parallel = resolve_document_styles(
+            dom,
+            &ua,
+            sheet,
+            true,
+            (1024.0, 768.0),
+            &state,
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0;
+        let serial = resolve_document_styles(
+            dom,
+            &ua,
+            sheet,
+            false,
+            (1024.0, 768.0),
+            &state,
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0;
         (parallel, serial)
     }
 
@@ -21271,7 +24444,10 @@ mod tests {
         for level in &levels {
             for &(id, parent) in level {
                 if let Some(p) = parent {
-                    assert!(seen.contains(&p), "parent of {id:?} not in an earlier level");
+                    assert!(
+                        seen.contains(&p),
+                        "parent of {id:?} not in an earlier level"
+                    );
                 }
             }
             seen.extend(level.iter().map(|&(id, _)| id));
@@ -21334,9 +24510,7 @@ mod tests {
         // No <html> in the input: Pluto's parse_document
         // synthesises html/head/body around the fragment, and the
         // style pass collects those too.
-        let dom = parse_html(
-            r#"<div class="hide"><p>one</p></div><div><p>two</p></div>"#,
-        );
+        let dom = parse_html(r#"<div class="hide"><p>one</p></div><div><p>two</p></div>"#);
         let sheet = Stylesheet::parse(".hide { display: none; }");
         let (parallel, serial) = resolve_both(&dom, &sheet);
         assert_same_styles(&parallel, &serial);
@@ -21372,8 +24546,16 @@ mod tests {
         let ua = Stylesheet::ua();
         let state = ElementState::default();
         let viewport = (800.0, 600.0);
-        let (full_styles, _, _) =
-            resolve_document_styles(&dom, &ua, &sheet, false, viewport, &state, Theme::Light, &mut MatchedCache::default());
+        let (full_styles, _, _) = resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            viewport,
+            &state,
+            Theme::Light,
+            &mut MatchedCache::default(),
+        );
         let tree = LayoutTree::build(&dom, &sheet, viewport.0, viewport.1, Theme::Light)
             .expect("layout builds");
         let root = dom.root().unwrap();
@@ -21391,7 +24573,8 @@ mod tests {
                 sub_root,
                 &tree.node_styles,
                 Theme::Light,
-            &mut MatchedCache::default());
+                &mut MatchedCache::default(),
+            );
             assert_eq!(
                 sub_styles.len(),
                 full_styles.len(),
@@ -21401,7 +24584,11 @@ mod tests {
                 let got = sub_styles
                     .get(id)
                     .unwrap_or_else(|| panic!("{name}: no style for {id:?}"));
-                assert_eq!(got.as_ref(), style.as_ref(), "{name}: style differs for {id:?}");
+                assert_eq!(
+                    got.as_ref(),
+                    style.as_ref(),
+                    "{name}: style differs for {id:?}"
+                );
             }
         }
         // Spot-check the values the seeding must get right: the
@@ -21528,9 +24715,8 @@ mod tests {
     fn not_selector_and_visited_matches_visited_only() {
         let html = r#"<p class="a">A</p><p class="b">B</p><a href="https://example.com">L</a><a href="https://example.org">M</a>"#;
         let dom = parse_html(html);
-        let sheet = Stylesheet::parse(
-            "p:not(.b) { color: #ff0000; } a:visited { color: #00ff00; }",
-        );
+        let sheet =
+            Stylesheet::parse("p:not(.b) { color: #ff0000; } a:visited { color: #00ff00; }");
         let ua = Stylesheet::ua();
         let root = dom.root().unwrap();
         let a = find_by_class(&dom, root, "a").unwrap();
@@ -21540,15 +24726,33 @@ mod tests {
         let (visited_link, unvisited_link) = (links[0], links[1]);
         // No visited state: `:visited` matches nothing — both links
         // keep the UA default blue, not the green rule.
-        let plain =
-            resolve_document_styles(&dom, &ua, &sheet, false, (800.0, 600.0), &ElementState::default(), Theme::Light, &mut MatchedCache::default()).0;
+        let plain = resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (800.0, 600.0),
+            &ElementState::default(),
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0;
         assert_eq!(plain[&a].color, [255, 0, 0]);
         assert_eq!(plain[&b].color, [0, 0, 0]);
         assert_eq!(plain[&visited_link].color, [0, 0, 238]);
         assert_eq!(plain[&unvisited_link].color, [0, 0, 238]);
         // One link visited: the `a:visited` rule applies to it only.
-        let visited =
-            resolve_document_styles(&dom, &ua, &sheet, false, (800.0, 600.0), &ElementState::default().with_visited(visited_link), Theme::Light, &mut MatchedCache::default()).0;
+        let visited = resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (800.0, 600.0),
+            &ElementState::default().with_visited(visited_link),
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0;
         assert_eq!(visited[&visited_link].color, [0, 255, 0]);
         assert_eq!(visited[&unvisited_link].color, [0, 0, 238]);
     }
@@ -21563,8 +24767,17 @@ mod tests {
         let links: Vec<DomId> = find_all_by_tag(&dom, root, "a");
         assert_eq!(links.len(), 2);
         let (visited_link, unvisited_link) = (links[0], links[1]);
-        let styles =
-            resolve_document_styles(&dom, &ua, &sheet, false, (800.0, 600.0), &ElementState::default().with_visited(visited_link), Theme::Light, &mut MatchedCache::default()).0;
+        let styles = resolve_document_styles(
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (800.0, 600.0),
+            &ElementState::default().with_visited(visited_link),
+            Theme::Light,
+            &mut MatchedCache::default(),
+        )
+        .0;
         // UA sheet: `a { color: #0000EE; } a:visited { color: #551A8B; }`.
         assert_eq!(styles[&visited_link].color, [0x55, 0x1a, 0x8b]);
         assert_eq!(styles[&unvisited_link].color, [0, 0, 238]);
@@ -21582,9 +24795,7 @@ mod tests {
         // `:link` red vs `:visited` green, same specificity: a
         // visited link matches only `:visited`, an unvisited link
         // only `:link` — the two are exclusive per spec.
-        let sheet = Stylesheet::parse(
-            "a:link { color: #ff0000; } a:visited { color: #00ff00; }",
-        );
+        let sheet = Stylesheet::parse("a:link { color: #ff0000; } a:visited { color: #00ff00; }");
         let styles = resolve_document_styles(
             &dom,
             &ua,
@@ -21593,7 +24804,8 @@ mod tests {
             (800.0, 600.0),
             &ElementState::default().with_visited(visited_link),
             Theme::Light,
-        &mut MatchedCache::default())
+            &mut MatchedCache::default(),
+        )
         .0;
         assert_eq!(styles[&visited_link].color, [0, 255, 0]);
         assert_eq!(styles[&unvisited_link].color, [255, 0, 0]);
@@ -21608,7 +24820,8 @@ mod tests {
             (800.0, 600.0),
             &ElementState::default().with_visited(visited_link),
             Theme::Light,
-        &mut MatchedCache::default())
+            &mut MatchedCache::default(),
+        )
         .0;
         assert_eq!(styles[&visited_link].color, [0, 0, 255]);
         assert_eq!(styles[&unvisited_link].color, [0, 0, 255]);
@@ -21629,7 +24842,8 @@ mod tests {
             (800.0, 600.0),
             &ElementState::default(),
             Theme::Light,
-        &mut MatchedCache::default())
+            &mut MatchedCache::default(),
+        )
         .0;
         assert_eq!(plain[&link].color, [0, 0, 238]);
         let hovered = resolve_document_styles(
@@ -21640,7 +24854,8 @@ mod tests {
             (800.0, 600.0),
             &ElementState::default().with_hover(link),
             Theme::Light,
-        &mut MatchedCache::default())
+            &mut MatchedCache::default(),
+        )
         .0;
         assert_eq!(hovered[&link].color, [255, 0, 0]);
     }
@@ -21655,6 +24870,167 @@ mod tests {
         let p = find_element(&dom, dom.root().unwrap(), "p").unwrap();
         assert_eq!(narrow[&p].color, [255, 0, 0]);
         assert_eq!(wide[&p].color, [0, 0, 0]);
+    }
+
+    #[test]
+    fn iframe_atomic_leaf_sizing_and_fallback() {
+        let size_of = |html: &str, css: &str| {
+            let dom = parse_html(html);
+            let sheet = Stylesheet::parse(css);
+            let tree = LayoutTree::build(&dom, &sheet, 1000.0, 800.0, Theme::Light)
+                .expect("layout builds");
+            let bx = box_for(&tree, &dom, "iframe");
+            assert_eq!(bx.svg_canvas, Some(SvgCanvasKind::Iframe));
+            // Fallback children never lay out: no text leaf
+            // carries the fallback text.
+            assert!(
+                tree.boxes.iter().all(|b| b
+                    .text
+                    .as_ref()
+                    .is_none_or(|t| t.spans.iter().all(|sp| !sp.text.contains("FALLBACK")))),
+                "fallback text leaked into layout"
+            );
+            (bx.width, bx.height)
+        };
+        // Default replaced size.
+        assert_eq!(size_of("<body><iframe>FALLBACK</iframe></body>", ""), (300.0, 150.0));
+        // Attributes are presentational hints, per axis, no
+        // aspect scaling of the other axis.
+        assert_eq!(
+            size_of("<body><iframe width='400'>FALLBACK</iframe></body>", ""),
+            (400.0, 150.0)
+        );
+        assert_eq!(
+            size_of("<body><iframe height='90'>FALLBACK</iframe></body>", ""),
+            (300.0, 90.0)
+        );
+        assert_eq!(
+            size_of("<body><iframe width='50%' height='200'>FALLBACK</iframe></body>", ""),
+            (492.0, 200.0),
+            "50% of the 984px body content width"
+        );
+        // Author CSS wins over the attribute, per axis.
+        assert_eq!(
+            size_of(
+                "<body><iframe width='400' height='90'>FALLBACK</iframe></body>",
+                "iframe { width: 120px; }"
+            ),
+            (120.0, 90.0)
+        );
+        // Author width with height:auto: default height, not
+        // aspect-scaled (600 wide is not 300 tall).
+        assert_eq!(
+            size_of(
+                "<body><iframe>FALLBACK</iframe></body>",
+                "iframe { width: 600px; height: auto; }"
+            ),
+            (600.0, 150.0)
+        );
+        // Block-level iframe is still an atomic leaf.
+        assert_eq!(
+            size_of(
+                "<body><iframe>FALLBACK</iframe></body>",
+                "iframe { display: block; width: 200px; }"
+            ),
+            (200.0, 150.0)
+        );
+        // display:none builds no box.
+        let dom = parse_html("<body><iframe>FALLBACK</iframe></body>");
+        let sheet = Stylesheet::parse("iframe { display: none; }");
+        let tree = LayoutTree::build(&dom, &sheet, 1000.0, 800.0, Theme::Light).unwrap();
+        assert!(
+            tree.boxes
+                .iter()
+                .all(|b| b.dom.is_none_or(|id| dom.tag(id) != Some("iframe"))),
+            "display:none iframe has no box"
+        );
+    }
+
+    #[test]
+    fn iframe_inline_atomic_line_box() {
+        // Text flows on the same line as the iframe (atomic
+        // token), and the line box grows to the iframe height.
+        let dom = parse_html("<body><p>before <iframe width='100' height='50'></iframe> after</p></body>");
+        let sheet = Stylesheet::parse("body { margin: 0; } p { margin: 0; }");
+        let tree = LayoutTree::build(&dom, &sheet, 1000.0, 800.0, Theme::Light).unwrap();
+        let bx = box_for(&tree, &dom, "iframe");
+        assert_eq!((bx.width, bx.height), (100.0, 50.0));
+        assert!(bx.x > 30.0, "iframe sits after 'before ', x={}", bx.x);
+        let p = box_for(&tree, &dom, "p");
+        assert!(p.height >= 50.0, "line box holds the iframe, p h={}", p.height);
+    }
+
+    #[test]
+    fn border_per_side_styles_colors_and_used_width() {
+        let dom = parse_html(
+            "<body><div class='a'></div><div class='b'></div></body>",
+        );
+        let sheet = Stylesheet::parse(
+            ".a { width: 100px; height: 50px; border-style: solid dashed dotted double;                   border-color: red green blue currentcolor; border-width: 1px 2px 3px 4px; color: #010203; }              .b { width: 100px; height: 50px; border: 10px solid red; border-top-style: none; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 1000.0, 800.0, Theme::Light).unwrap();
+        let by_class = |class: &str| {
+            tree.boxes
+                .iter()
+                .find(|b| {
+                    b.dom.is_some_and(|id| dom.attr(id, "class") == Some(class))
+                })
+                .expect("box")
+        };
+        let a = by_class("a");
+        assert_eq!(
+            a.style.border.styles,
+            [
+                BorderStyle::Solid,
+                BorderStyle::Dashed,
+                BorderStyle::Dotted,
+                BorderStyle::Double
+            ]
+        );
+        assert_eq!(a.style.border.colors[0], Some((255, 0, 0, 1.0)));
+        assert_eq!(a.style.border.colors[3], None, "currentcolor stays unresolved");
+        // Content-box: 100 + left 4 + right 2 wide.
+        assert_eq!(a.width, 106.0);
+        assert_eq!(a.height, 54.0);
+        // border-top-style:none collapses the used top width:
+        // height = 50 + bottom 10 only.
+        let b = by_class("b");
+        assert_eq!(b.height, 60.0);
+        assert_eq!(b.width, 120.0);
+        // Computed readout is per side.
+        let pairs = a.style.to_pairs();
+        let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("border-right-style"), Some("dashed"));
+        assert_eq!(get("border-bottom-width"), Some("3px"));
+        assert_eq!(get("border-left-color"), Some("rgb(1, 2, 3)"));
+    }
+
+    #[test]
+    fn resolution_media_query_uses_element_state_dpr() {
+        let html = "<p>hi</p>";
+        let css = "@media (min-resolution: 2dppx) { p { color: #ff0000; } }";
+        let dom = parse_html(html);
+        let sheet = Stylesheet::parse(css);
+        let ua = Stylesheet::ua();
+        let p = find_element(&dom, dom.root().unwrap(), "p").unwrap();
+        for (dpr, want) in [(1.0, [0, 0, 0]), (2.0, [255, 0, 0]), (3.0, [255, 0, 0])] {
+            let state = ElementState {
+                device_pixel_ratio: dpr,
+                ..ElementState::default()
+            };
+            let styles = resolve_document_styles(
+                &dom,
+                &ua,
+                &sheet,
+                false,
+                (800.0, 600.0),
+                &state,
+                Theme::Light,
+                &mut MatchedCache::default(),
+            )
+            .0;
+            assert_eq!(styles[&p].color, want, "dpr {dpr}");
+        }
     }
 
     #[test]
@@ -21688,39 +25064,56 @@ mod tests {
     fn br_is_a_forced_break_not_a_leaf() {
         let dom = parse_html("<p>one<br>two</p>");
         let sheet = Stylesheet::parse("");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         // No box exists for <br> itself.
-        assert!(!tree.boxes.iter().any(|b| {
-            b.dom.is_some_and(|id| dom.tag(id) == Some("br"))
-        }));
+        assert!(
+            !tree
+                .boxes
+                .iter()
+                .any(|b| { b.dom.is_some_and(|id| dom.tag(id) == Some("br")) })
+        );
         let leaf = tree
             .boxes
             .iter()
             .find(|b| {
-                b.text.as_ref().is_some_and(|t| {
-                    t.spans.iter().any(|s| s.text.contains("one"))
-                })
+                b.text
+                    .as_ref()
+                    .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("one")))
             })
             .expect("paragraph text leaf");
-        assert!(leaf
+        assert!(
+            leaf.text
+                .as_ref()
+                .unwrap()
+                .spans
+                .iter()
+                .any(|s| s.text.contains("two"))
+        );
+        // Two lines at the font's real `line-height: normal`
+        // (Stage 3 — no longer the fabricated 1.2em).
+        let normal = leaf
             .text
             .as_ref()
             .unwrap()
-            .spans
-            .iter()
-            .any(|s| s.text.contains("two")));
-        // Two lines at the computed line-height (16 * 1.2).
-        assert!((leaf.height - 2.0 * 16.0 * 1.2).abs() < 0.5, "leaf height {}", leaf.height);
+            .shaped
+            .as_ref()
+            .unwrap()
+            .normal_line_height;
+        assert!(
+            (leaf.height - 2.0 * normal).abs() < 0.5,
+            "leaf height {} vs 2 * normal {normal}",
+            leaf.height
+        );
         assert!(!leaf.glyphs.is_empty());
     }
 
     #[test]
     fn text_align_center_places_glyphs_centered() {
-        let dom = parse_html(
-            r#"<div style="text-align: center; width: 400px;">hi</div>"#,
-        );
+        let dom = parse_html(r#"<div style="text-align: center; width: 400px;">hi</div>"#);
         let sheet = Stylesheet::parse("");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let div = box_for(&tree, &dom, "div");
         assert_eq!(div.width, 400.0);
         let leaf = tree
@@ -21729,8 +25122,16 @@ mod tests {
             .find(|b| b.text.is_some())
             .expect("text leaf");
         assert!(!leaf.glyphs.is_empty());
-        let min_x = leaf.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
-        let max_x = leaf.glyphs.iter().map(|g| g.x).fold(f32::NEG_INFINITY, f32::max);
+        let min_x = leaf
+            .glyphs
+            .iter()
+            .map(|g| g.x)
+            .fold(f32::INFINITY, f32::min);
+        let max_x = leaf
+            .glyphs
+            .iter()
+            .map(|g| g.x)
+            .fold(f32::NEG_INFINITY, f32::max);
         // Glyph run centred on the div's centre (div x=8 + 200).
         let centre = (min_x + max_x) / 2.0;
         assert!((centre - 208.0).abs() < 15.0, "glyph centre {centre}");
@@ -21740,7 +25141,8 @@ mod tests {
     fn pre_preserves_whitespace() {
         let dom = parse_html("<pre>  a   b  </pre>");
         let sheet = Stylesheet::parse("");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let leaf = tree
             .boxes
             .iter()
@@ -21757,10 +25159,10 @@ mod tests {
     #[test]
     fn max_width_clamps_and_vh_resolves() {
         let dom = parse_html(r#"<div class="w">x</div><div class="pad">y</div>"#);
-        let sheet = Stylesheet::parse(
-            ".w { width: 800px; max-width: 400px; } .pad { padding-top: 25vh; }",
-        );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let sheet =
+            Stylesheet::parse(".w { width: 800px; max-width: 400px; } .pad { padding-top: 25vh; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let w = find_by_class(&dom, root, "w").unwrap();
         let wbox = tree.boxes.iter().find(|b| b.dom == Some(w)).unwrap();
@@ -21769,7 +25171,11 @@ mod tests {
         let padbox = tree.boxes.iter().find(|b| b.dom == Some(pad)).unwrap();
         assert_eq!(padbox.style.padding[0], Spacing::Vh(25.0));
         // 25vh of a 600px viewport = 150px of top padding.
-        assert!((padbox.height - 150.0 - 16.0 * 1.2).abs() < 1.0, "pad height {}", padbox.height);
+        assert!(
+            (padbox.height - 150.0 - 16.0 * 1.2).abs() < 1.0,
+            "pad height {}",
+            padbox.height
+        );
     }
 
     /// Regression test (Google hunt 2026-11-28): google.com's
@@ -21783,13 +25189,12 @@ mod tests {
     /// must sit inside the content box.
     #[test]
     fn sign_in_text_leaf_sits_in_content_box() {
-        let dom = parse_html(
-            r##"<a class="btn" href="#">Sign in</a>"##,
-        );
+        let dom = parse_html(r##"<a class="btn" href="#">Sign in</a>"##);
         let sheet = Stylesheet::parse(
             ".btn { display: inline-block; padding: 10px 23px; background: #0b57d0; color: #fff; border-radius: 20px; font-size: 14px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 1000.0, 800.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1000.0, 800.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let btn = find_by_class(&dom, root, "btn").unwrap();
         let btnbox = tree.boxes.iter().find(|b| b.dom == Some(btn)).unwrap();
@@ -21843,9 +25248,7 @@ mod tests {
     #[test]
     fn border_counts_in_the_box_and_ua_input_has_one_px() {
         let dom = parse_html(r#"<div class="b"></div><input class="i" type="text">"#);
-        let sheet = Stylesheet::parse(
-            ".b { width: 100px; height: 50px; border: 2px solid #000; }",
-        );
+        let sheet = Stylesheet::parse(".b { width: 100px; height: 50px; border: 2px solid #000; }");
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
@@ -21860,7 +25263,7 @@ mod tests {
             [pluto_css::CssLength::Px(1.0); 4],
             "UA input border"
         );
-        assert_eq!(ibox.style.border.style, pluto_css::BorderStyle::Solid);
+        assert_eq!(ibox.style.border.styles, [pluto_css::BorderStyle::Solid; 4]);
     }
 
     /// The live example.com page as served 2026-11-23 (577 bytes):
@@ -21878,7 +25281,8 @@ mod tests {
             .filter_map(|&c| dom.text(c))
             .collect();
         let sheet = Stylesheet::parse(&css);
-        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
         let body = box_for(&tree, &dom, "body");
         // 26em at 16px = 416px content width; with `content-box`
         // the 2em side padding adds 64px, so the border box is 480
@@ -21901,8 +25305,16 @@ mod tests {
             .find(|b| b.text.is_some())
             .expect("paragraph text leaf");
         assert!(!leaf.glyphs.is_empty());
-        let min_x = leaf.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
-        let max_x = leaf.glyphs.iter().map(|g| g.x).fold(f32::NEG_INFINITY, f32::max);
+        let min_x = leaf
+            .glyphs
+            .iter()
+            .map(|g| g.x)
+            .fold(f32::INFINITY, f32::min);
+        let max_x = leaf
+            .glyphs
+            .iter()
+            .map(|g| g.x)
+            .fold(f32::NEG_INFINITY, f32::max);
         let centre = (min_x + max_x) / 2.0;
         assert!((centre - 512.0).abs() < 30.0, "glyph centre {centre}");
     }
@@ -21917,11 +25329,16 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".grid { display: grid; grid-template-columns: 100px 100px; width: 200px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let a = at("a");
         let b = at("b");
@@ -21938,13 +25355,13 @@ mod tests {
 
     #[test]
     fn grid_fraction_tracks_share_space() {
-        let dom = parse_html(
-            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#);
         let sheet = Stylesheet::parse(
             ".grid { display: grid; grid-template-columns: 1fr 1fr; width: 300px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let a = find_by_class(&dom, root, "a").unwrap();
         let bid = find_by_class(&dom, root, "b").unwrap();
@@ -21959,10 +25376,7 @@ mod tests {
     #[test]
     fn grid_auto_flow_parses_all_forms() {
         assert_eq!(parse_grid_auto_flow("row"), Some(GridAutoFlow::Row));
-        assert_eq!(
-            parse_grid_auto_flow("column"),
-            Some(GridAutoFlow::Column)
-        );
+        assert_eq!(parse_grid_auto_flow("column"), Some(GridAutoFlow::Column));
         assert_eq!(
             parse_grid_auto_flow("row dense"),
             Some(GridAutoFlow::RowDense)
@@ -21974,10 +25388,7 @@ mod tests {
         // The `dense`-only form means `row dense` (grammar:
         // `[ row | column ] || dense`); order does not matter and
         // keywords are case-insensitive.
-        assert_eq!(
-            parse_grid_auto_flow("dense"),
-            Some(GridAutoFlow::RowDense)
-        );
+        assert_eq!(parse_grid_auto_flow("dense"), Some(GridAutoFlow::RowDense));
         assert_eq!(
             parse_grid_auto_flow("dense row"),
             Some(GridAutoFlow::RowDense)
@@ -22020,11 +25431,16 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".grid { display: grid; grid-template-columns: 100px 100px; grid-template-rows: 20px 20px; grid-auto-flow: column; width: 200px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (a, b, c, d) = (at("a"), at("b"), at("c"), at("d"));
         // Column flow fills column 1 first (a, b stacked), then
@@ -22046,11 +25462,16 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".grid { display: grid; grid-template-columns: 100px 100px; grid-auto-flow: sideways; width: 200px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (a, b, c) = (at("a"), at("b"), at("c"));
         // Invalid value dropped: default row flow — b sits beside
@@ -22065,18 +25486,22 @@ mod tests {
 
     #[test]
     fn scroll_container_clips_and_offsets() {
-        let dom = parse_html(
-            r#"<div class="scroll"><div class="tall">hello</div></div>"#,
-        );
+        let dom = parse_html(r#"<div class="scroll"><div class="tall">hello</div></div>"#);
         let sheet = Stylesheet::parse(
             ".scroll { overflow: hidden; height: 50px; width: 200px; } .tall { height: 200px; }",
         );
-        let mut tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let mut tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let scroll = find_by_class(&dom, root, "scroll").unwrap();
         let tall = find_by_class(&dom, root, "tall").unwrap();
         assert!(is_bfc_root(
-            &tree.boxes.iter().find(|b| b.dom == Some(scroll)).unwrap().style,
+            &tree
+                .boxes
+                .iter()
+                .find(|b| b.dom == Some(scroll))
+                .unwrap()
+                .style,
             false
         ));
         let tall_before = tree
@@ -22143,7 +25568,8 @@ mod tests {
             "<html><head></head><body><div class=\"a\">A</div><div class=\"b\">B</div></body></html>",
         );
         let sheet = Stylesheet::parse("");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let mut order = tree.paint_order();
         order.sort_unstable();
         let expected: Vec<usize> = (0..tree.boxes.len()).collect();
@@ -22164,7 +25590,8 @@ mod tests {
              .b { position: absolute; left: 0; top: 0; width: 100px; height: 100px; z-index: 1; background-color: #00ff00; } \
              .c { position: absolute; left: 0; top: 0; width: 100px; height: 100px; z-index: 2; background-color: #0000ff; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let (a, _b, _c) = (
             find_by_class(&dom, root, "a").unwrap(),
@@ -22185,15 +25612,15 @@ mod tests {
         // `z-index` is ignored on a static box: a static sibling
         // with z-index 99 still paints in-flow, below a
         // positioned z-index: 1 sibling.
-        let dom = parse_html(
-            r#"<div class="wrap"><div class="s">S</div><div class="p">P</div></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="wrap"><div class="s">S</div><div class="p">P</div></div>"#);
         let sheet = Stylesheet::parse(
             ".wrap { position: relative; width: 200px; height: 200px; } \
              .s { width: 100px; height: 100px; z-index: 99; background-color: #ff0000; } \
              .p { position: absolute; left: 0; top: 0; width: 100px; height: 100px; z-index: 1; background-color: #00ff00; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         assert!(
             paint_pos(&tree, &dom, "s") < paint_pos(&tree, &dom, "p"),
             "static z-index: 99 paints below positioned z-index: 1"
@@ -22217,7 +25644,8 @@ mod tests {
              .neg { position: absolute; left: 0; top: 0; width: 100px; height: 100px; z-index: -1; background-color: #ff0000; } \
              .flow { width: 50px; height: 50px; background-color: #00ff00; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         assert!(
             paint_pos(&tree, &dom, "parent") < paint_pos(&tree, &dom, "neg")
                 && paint_pos(&tree, &dom, "neg") < paint_pos(&tree, &dom, "flow"),
@@ -22246,20 +25674,25 @@ mod tests {
              .kid { width: 50px; height: 50px; background-color: #00ff00; } \
              .sib { position: absolute; left: 0; top: 0; width: 100px; height: 100px; z-index: 1; background-color: #0000ff; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let ghost = tree
             .boxes
             .iter()
             .find(|b| {
                 b.dom.is_some_and(|id| {
                     dom.tag(id) == Some("div")
-                        && dom.get(id)
+                        && dom
+                            .get(id)
                             .and_then(|n| n.attr("class"))
                             .is_some_and(|c| c == "ghost")
                 })
             })
             .expect("ghost box");
-        assert!(ghost.is_stacking_context, "opacity < 1 is a stacking context");
+        assert!(
+            ghost.is_stacking_context,
+            "opacity < 1 is a stacking context"
+        );
         assert!(
             paint_pos(&tree, &dom, "ghost") < paint_pos(&tree, &dom, "kid")
                 && paint_pos(&tree, &dom, "kid") < paint_pos(&tree, &dom, "sib"),
@@ -22275,14 +25708,13 @@ mod tests {
         // top-left must be the parent's top-left plus the rotated
         // offset. Parent 100x100 at (8, 8) (body margin), child
         // 10x10 at layout offset (80, 0) inside the parent.
-        let dom = parse_html(
-            r#"<div class="parent"><div class="child">C</div></div>"#,
-        );
+        let dom = parse_html(r#"<div class="parent"><div class="child">C</div></div>"#);
         let sheet = Stylesheet::parse(
             ".parent { width: 100px; height: 100px; transform: rotate(90deg); transform-origin: 50% 50%; } \
              .child { width: 10px; height: 10px; margin-left: 80px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let parent_id = find_by_class(&dom, root, "parent").unwrap();
         let child_id = find_by_class(&dom, root, "child").unwrap();
@@ -22304,14 +25736,23 @@ mod tests {
         // its centre (origin 50,50): local (0,0) maps to (100,0)
         // in parent-local space.
         let (px, py) = parent_box.matrix.apply(0.0, 0.0);
-        assert!((px - 100.0).abs() < 0.01 && (py - 0.0).abs() < 0.01, "parent matrix {px} {py}");
+        assert!(
+            (px - 100.0).abs() < 0.01 && (py - 0.0).abs() < 0.01,
+            "parent matrix {px} {py}"
+        );
         // The child's page transform carries the rotation: its
         // local +x maps to page +y.
         let child_t = transforms[child_idx];
         let (cx, cy) = child_t.apply(child_box.x, child_box.y);
         let (cx1, cy1) = child_t.apply(child_box.x + 10.0, child_box.y);
-        assert!((cx1 - cx).abs() < 0.01, "child local +x is page +y, got {cx},{cy} -> {cx1},{cy1}");
-        assert!((cy1 - cy - 10.0).abs() < 0.01, "child local +x is page +y, got {cx},{cy} -> {cx1},{cy1}");
+        assert!(
+            (cx1 - cx).abs() < 0.01,
+            "child local +x is page +y, got {cx},{cy} -> {cx1},{cy1}"
+        );
+        assert!(
+            (cy1 - cy - 10.0).abs() < 0.01,
+            "child local +x is page +y, got {cx},{cy} -> {cx1},{cy1}"
+        );
         // The child's transformed top-left: parent top-left plus
         // the parent matrix applied to the (80, 0) offset — the
         // rotation turns (80, 0) into (100, 80) in parent-local
@@ -22320,7 +25761,10 @@ mod tests {
         // is the image of its layout top-left under its own page
         // transform.
         let (tx, ty) = child_t.apply(child_box.x, child_box.y);
-        assert!((tx - 108.0).abs() < 0.01 && (ty - 88.0).abs() < 0.01, "child top-left {tx} {ty}");
+        assert!(
+            (tx - 108.0).abs() < 0.01 && (ty - 88.0).abs() < 0.01,
+            "child top-left {tx} {ty}"
+        );
         // Two levels: a grandchild inside the child composes
         // through the same rotation — its offset (5, 0) inside
         // the child maps to page (0, +5).
@@ -22332,7 +25776,8 @@ mod tests {
              .child { width: 10px; height: 10px; margin-left: 80px; } \
              .grand { width: 5px; height: 5px; margin-left: 5px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let grand_id = find_by_class(&dom, dom.root().unwrap(), "grand").unwrap();
         let grand_idx = tree
             .boxes
@@ -22342,7 +25787,10 @@ mod tests {
         let grand_box = &tree.boxes[grand_idx];
         let grand_t = tree.page_transforms()[grand_idx];
         let (gx, gy) = grand_t.apply(grand_box.x, grand_box.y);
-        assert!((gx - 108.0).abs() < 0.01 && (gy - 93.0).abs() < 0.01, "grandchild top-left {gx} {gy}");
+        assert!(
+            (gx - 108.0).abs() < 0.01 && (gy - 93.0).abs() < 0.01,
+            "grandchild top-left {gx} {gy}"
+        );
     }
 
     #[test]
@@ -22355,7 +25803,8 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".spin { position: absolute; left: 100px; top: 100px; width: 100px; height: 100px; transform: rotate(45deg); }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let spin = find_by_class(&dom, root, "spin").unwrap();
         let spin_box = tree
@@ -22379,11 +25828,7 @@ mod tests {
         // transform, and 12px below it (toward the centre) is
         // inside.
         let transforms = tree.page_transforms();
-        let spin_idx = tree
-            .boxes
-            .iter()
-            .position(|b| b.dom == Some(spin))
-            .unwrap();
+        let spin_idx = tree.boxes.iter().position(|b| b.dom == Some(spin)).unwrap();
         let (vx, vy) = transforms[spin_idx].apply(spin_box.x, spin_box.y);
         assert_eq!(tree.hit_test(vx, vy + 12.0), Some(spin));
         // And a point just outside the top vertex misses.
@@ -22393,7 +25838,8 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".flat { position: absolute; left: 100px; top: 100px; width: 100px; height: 100px; transform: scale(0); }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let flat = find_by_class(&dom, dom.root().unwrap(), "flat").unwrap();
         assert_eq!(tree.hit_test(150.0, 150.0), None);
         let _ = flat;
@@ -22413,7 +25859,8 @@ mod tests {
              .btn { position: absolute; left: 50px; top: 30px; width: 100px; height: 40px; } \
              .veil { position: absolute; inset: 0; pointer-events: none; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let btn = find_by_class(&dom, root, "btn").unwrap();
         let veil = find_by_class(&dom, root, "veil").unwrap();
@@ -22427,7 +25874,8 @@ mod tests {
              .btn { position: absolute; left: 50px; top: 30px; width: 100px; height: 40px; } \
              .veil { position: absolute; inset: 0; }",
         );
-        let tree2 = LayoutTree::build(&dom, &sheet2, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree2 =
+            LayoutTree::build(&dom, &sheet2, 800.0, 600.0, Theme::Light).expect("layout builds");
         assert_eq!(tree2.hit_test(100.0, 50.0), Some(veil));
     }
 
@@ -22445,7 +25893,8 @@ mod tests {
              .btn { position: absolute; left: 50px; top: 30px; width: 100px; height: 40px; } \
              .veil { position: absolute; inset: 0; pointer-events: none; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let btn = find_by_class(&dom, root, "btn").unwrap();
         let wrap = find_by_class(&dom, root, "wrap").unwrap();
@@ -22552,7 +26001,17 @@ mod tests {
             tree.hit_candidates(x + 1.0, y + 1.0),
             tree.boxes
                 .iter()
-                .map(|b| (b.dom, b.x, b.y, b.width, b.height, b.glyphs.iter().map(|g| (g.x, g.y, g.line_top)).collect::<Vec<_>>()))
+                .map(|b| (
+                    b.dom,
+                    b.x,
+                    b.y,
+                    b.width,
+                    b.height,
+                    b.glyphs
+                        .iter()
+                        .map(|g| (g.x, g.y, g.line_top))
+                        .collect::<Vec<_>>()
+                ))
                 .collect::<Vec<_>>()
         );
     }
@@ -22618,9 +26077,7 @@ mod tests {
             .boxes
             .iter()
             .find(|b| {
-                b.dom.is_none()
-                    && b.glyphs.iter().any(|g| g.dom.is_none())
-                    && b.parent == Some(h1)
+                b.dom.is_none() && b.glyphs.iter().any(|g| g.dom.is_none()) && b.parent == Some(h1)
             })
             .expect("h1 text leaf exists");
         let glyph = leaf.glyphs.iter().find(|g| g.dom.is_none()).unwrap();
@@ -22663,7 +26120,8 @@ mod tests {
              .live { position: absolute; left: 70px; top: 10px; width: 50px; height: 50px; pointer-events: auto; } \
              .btn { position: absolute; left: 50px; top: 60px; width: 100px; height: 30px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let wrap = find_by_class(&dom, root, "wrap").unwrap();
         let live = find_by_class(&dom, root, "live").unwrap();
@@ -22690,7 +26148,8 @@ mod tests {
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .row { display: flex; width: 400px; height: 60px; } .q { flex: 1; height: 50px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let file_input = find_by_class(&dom, root, "f").unwrap();
         assert!(
@@ -22723,7 +26182,8 @@ mod tests {
         let sheet = Stylesheet::parse(
             "body { margin: 0; } form { display: flex; } .icon { width: 48px; height: 48px; } textarea { flex: 1; height: 48px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let mut stack = vec![root];
         let mut hidden = None;
@@ -22748,16 +26208,16 @@ mod tests {
         // must still paint its live value. Before the fix it took
         // the generic build path and built a plain empty leaf, so
         // typed text never appeared even though the value updated.
-        let mut dom = parse_html(
-            r#"<div class="row"><textarea class="q" name="q"></textarea></div>"#,
-        );
+        let mut dom =
+            parse_html(r#"<div class="row"><textarea class="q" name="q"></textarea></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .row { display: flex; width: 400px; height: 60px; } .q { display: flex; flex: 1; height: 50px; }",
         );
         let root = dom.root().unwrap();
         let ta = find_by_class(&dom, root, "q").unwrap();
         assert!(dom.set_form_value(ta, "hi"));
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let ta_box = tree
             .boxes
             .iter()
@@ -22788,8 +26248,8 @@ mod tests {
         let root = dom.root().unwrap();
         let input = find_by_class(&dom, root, "q").unwrap();
         assert!(dom.set_form_value(input, "gdf"));
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let input_box = tree
             .boxes
             .iter()
@@ -22824,8 +26284,8 @@ mod tests {
         let root = dom.root().unwrap();
         let input = find_by_class(&dom, root, "q").unwrap();
         assert!(dom.set_form_value(input, "gdfgdggdgg"));
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let input_box = tree
             .boxes
             .iter()
@@ -22867,14 +26327,10 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".spin { position: absolute; left: 100px; top: 100px; width: 100px; height: 100px; transform: rotate(45deg); }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let spin = find_by_class(&dom, dom.root().unwrap(), "spin").unwrap();
-        let spin_idx = tree
-            .boxes
-            .iter()
-            .position(|b| b.dom == Some(spin))
-            .unwrap();
+        let spin_idx = tree.boxes.iter().position(|b| b.dom == Some(spin)).unwrap();
         let leaf_idx = tree
             .boxes
             .iter()
@@ -22887,8 +26343,10 @@ mod tests {
         let transforms = tree.page_transforms();
         let (lx, ly) = transforms[leaf_idx].apply(leaf_box.x, leaf_box.y);
         let (sx, sy) = transforms[spin_idx].apply(leaf_box.x, leaf_box.y);
-        assert!((lx - sx).abs() < 0.01 && (ly - sy).abs() < 0.01,
-            "leaf page transform ({lx}, {ly}) != parent ({sx}, {sy})");
+        assert!(
+            (lx - sx).abs() < 0.01 && (ly - sy).abs() < 0.01,
+            "leaf page transform ({lx}, {ly}) != parent ({sx}, {sy})"
+        );
     }
 
     #[test]
@@ -22897,7 +26355,8 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".ghost { width: 100px; height: 100px; opacity: 0.5; transform: translate(10px, 20px); }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let ghost = find_by_class(&dom, dom.root().unwrap(), "ghost").unwrap();
         let state = tree.composited_state(&[ghost]);
         assert_eq!(state.len(), 1);
@@ -22908,14 +26367,15 @@ mod tests {
         // top-left (8, 8) maps to (18, 28).
         let ghost_box = tree.boxes.iter().find(|b| b.dom == Some(ghost)).unwrap();
         let (tx, ty) = matrix.apply(ghost_box.x, ghost_box.y);
-        assert!((tx - 18.0).abs() < 0.01 && (ty - 28.0).abs() < 0.01, "translated {tx} {ty}");
+        assert!(
+            (tx - 18.0).abs() < 0.01 && (ty - 28.0).abs() < 0.01,
+            "translated {tx} {ty}"
+        );
         // Ids with no box are skipped, not errors: `<head>` is
         // unrendered, and the document root itself has no box.
         let head = find_element(&dom, dom.root().unwrap(), "head").unwrap();
         assert!(tree.composited_state(&[head]).is_empty());
-        assert!(tree
-            .composited_state(&[dom.root().unwrap()])
-            .is_empty());
+        assert!(tree.composited_state(&[dom.root().unwrap()]).is_empty());
     }
 
     #[test]
@@ -22925,15 +26385,13 @@ mod tests {
         // with the child's own new page transform — not just the
         // container's. The text leaf needs no entry of its own
         // (it shares its parent element's page transform).
-        let dom = parse_html(
-            r#"<div class="wrap"><div class="inner">I</div></div>"#,
-        );
+        let dom = parse_html(r#"<div class="wrap"><div class="inner">I</div></div>"#);
         let sheet = Stylesheet::parse(
             ".wrap { width: 200px; height: 200px; transform: translate(10px, 0px); } \
              .inner { width: 50px; height: 50px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let wrap = find_by_class(&dom, root, "wrap").unwrap();
         let inner = find_by_class(&dom, root, "inner").unwrap();
@@ -22943,11 +26401,7 @@ mod tests {
         assert!(keys.contains(&LayoutTree::dom_key(inner)));
         assert_eq!(state.len(), 2, "only the wrap and its child");
         // The inner's matrix carries the wrap's translate.
-        let inner_box = tree
-            .boxes
-            .iter()
-            .find(|b| b.dom == Some(inner))
-            .unwrap();
+        let inner_box = tree.boxes.iter().find(|b| b.dom == Some(inner)).unwrap();
         let (_, im, _) = state
             .iter()
             .find(|s| s.0 == LayoutTree::dom_key(inner))
@@ -22971,7 +26425,8 @@ mod tests {
              .c { overflow: auto; } \
              .d { overflow: auto; overscroll-behavior: bogus; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let style_of = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
@@ -23030,10 +26485,10 @@ mod tests {
         assert!(!styles[&r].box_shadow[0].inset);
         // And the layout box carries them through to the display list
         // boundary (paint consumes them in Stage 8).
-        let sheet = Stylesheet::parse(
-            ".r { border-radius: 8px; box-shadow: 2px 2px 4px #000000; }",
-        );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let sheet =
+            Stylesheet::parse(".r { border-radius: 8px; box-shadow: 2px 2px 4px #000000; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let rbox = tree.boxes.iter().find(|b| b.dom == Some(r)).unwrap();
         assert!(rbox.style.border_radius.is_some());
         assert_eq!(rbox.style.box_shadow.len(), 1);
@@ -23046,13 +26501,12 @@ mod tests {
         // Stage 8 Rec 3: `overflow: clip` clips to the padding box
         // and forbids scrolling — the child is clipped, but the box
         // is not a scroll ancestor and not a scroll container.
-        let dom = parse_html(
-            r#"<div class="clip"><div class="tall">hello</div></div>"#,
-        );
+        let dom = parse_html(r#"<div class="clip"><div class="tall">hello</div></div>"#);
         let sheet = Stylesheet::parse(
             ".clip { overflow: clip; height: 50px; width: 200px; } .tall { height: 200px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let clip = find_by_class(&dom, root, "clip").unwrap();
         let tall = find_by_class(&dom, root, "tall").unwrap();
@@ -23061,7 +26515,12 @@ mod tests {
         assert_eq!(tall_box.scroll_ancestor, None);
         assert!(tree.scroll_containers().is_empty());
         assert!(!is_bfc_root(
-            &tree.boxes.iter().find(|b| b.dom == Some(clip)).unwrap().style,
+            &tree
+                .boxes
+                .iter()
+                .find(|b| b.dom == Some(clip))
+                .unwrap()
+                .style,
             false
         ));
     }
@@ -23072,14 +26531,13 @@ mod tests {
         // its box (here 200x50 with 50% → rx 100, ry 25, no
         // scale-down: top 200/200 = 1, left 50/50 = 1), and a child
         // of a rounded scroll container inherits the clip radii.
-        let dom = parse_html(
-            r#"<div class="scroll"><div class="tall">hello</div></div>"#,
-        );
+        let dom = parse_html(r#"<div class="scroll"><div class="tall">hello</div></div>"#);
         let sheet = Stylesheet::parse(
             ".scroll { overflow: hidden; height: 50px; width: 200px; border-radius: 50%; } \
              .tall { height: 200px; border-radius: 4px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let scroll = find_by_class(&dom, root, "scroll").unwrap();
         let tall = find_by_class(&dom, root, "tall").unwrap();
@@ -23093,7 +26551,8 @@ mod tests {
         // A square box carries zero radii and no clip radii.
         let dom = parse_html(r#"<div class="plain">x</div>"#);
         let sheet = Stylesheet::parse(".plain { width: 100px; height: 100px; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let plain = find_by_class(&dom, dom.root().unwrap(), "plain").unwrap();
         let plain_box = tree.boxes.iter().find(|b| b.dom == Some(plain)).unwrap();
         assert!(plain_box.radii.is_zero());
@@ -23106,7 +26565,8 @@ mod tests {
     fn node_styles_populated_with_full_hints() {
         let dom = parse_html("<html><body><p>hi</p></body></html>");
         let sheet = Stylesheet::parse("");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let p = find_element(&dom, dom.root().unwrap(), "p").unwrap();
         let ns = tree.node_styles.get(p).expect("node style for <p>");
         assert_eq!(ns.computed.font_size, 16.0);
@@ -23150,18 +26610,15 @@ mod tests {
             (800.0, 600.0),
             &ElementState::default(),
             Theme::Light,
-        &mut MatchedCache::default());
+            &mut MatchedCache::default(),
+        );
         let p = find_element(&dom, dom.root().unwrap(), "p").unwrap();
         let ns = node_styles.get(p).expect("node style for <p>");
         // Cascade order: the UA `p` rule, then author `p`, `.hot`,
         // `#x` (specificity, then source order). The shorthand
         // `margin` is expanded to longhands at parse time, so the
         // margin checks below read `margin-top`.
-        let selectors: Vec<&str> = ns
-            .matched
-            .iter()
-            .map(|r| r.selector.as_str())
-            .collect();
+        let selectors: Vec<&str> = ns.matched.iter().map(|r| r.selector.as_str()).collect();
         assert_eq!(selectors, vec!["p", "p", ".hot", "#x"]);
         assert_eq!(ns.matched[0].origin, MatchedOrigin::Ua);
         assert_eq!(ns.matched[1].origin, MatchedOrigin::Author);
@@ -23187,12 +26644,12 @@ mod tests {
         assert!(winning(ua_p, "display").winning);
         // The computed style agrees with the winners.
         let computed = ns.computed.to_pairs();
-        assert!(computed
-            .iter()
-            .any(|(n, v)| n == "color" && v == "#0000ff"));
-        assert!(computed
-            .iter()
-            .any(|(n, v)| n == "margin" && v == "4px 4px 4px 4px"));
+        assert!(computed.iter().any(|(n, v)| n == "color" && v == "#0000ff"));
+        assert!(
+            computed
+                .iter()
+                .any(|(n, v)| n == "margin" && v == "4px 4px 4px 4px")
+        );
     }
 
     #[test]
@@ -23210,12 +26667,17 @@ mod tests {
             ..Default::default()
         };
         let (styles, node_styles, _) = resolve_document_styles(
-            &dom, &ua, &sheet, false, (800.0, 600.0), &state, Theme::Light,
-        &mut MatchedCache::default());
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (800.0, 600.0),
+            &state,
+            Theme::Light,
+            &mut MatchedCache::default(),
+        );
         let pairs = styles.get(&p).unwrap().to_pairs();
-        assert!(pairs
-            .iter()
-            .any(|(n, v)| n == "color" && v == "#00ff00"));
+        assert!(pairs.iter().any(|(n, v)| n == "color" && v == "#00ff00"));
         let ns = node_styles.get(p).expect("node style for <p>");
         let last = ns.matched.last().expect("override entry last");
         assert_eq!(last.origin, MatchedOrigin::DevTools);
@@ -23233,8 +26695,7 @@ mod tests {
         // hide set resolves with `display: none`, recorded as a
         // `User`-origin "Cosmetic filter" entry — and the
         // unhidden sibling is untouched.
-        let dom =
-            parse_html("<html><body><div class=\"ad\">ad</div><p>hi</p></body></html>");
+        let dom = parse_html("<html><body><div class=\"ad\">ad</div><p>hi</p></body></html>");
         let sheet = Stylesheet::parse("div { display: block; }");
         let ua = Stylesheet::ua();
         let ad = find_element(&dom, dom.root().unwrap(), "div").unwrap();
@@ -23246,7 +26707,13 @@ mod tests {
             ..Default::default()
         };
         let (styles, node_styles, _) = resolve_document_styles(
-            &dom, &ua, &sheet, false, (800.0, 600.0), &state, Theme::Light,
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (800.0, 600.0),
+            &state,
+            Theme::Light,
             &mut MatchedCache::default(),
         );
         let pairs = styles.get(&ad).unwrap().to_pairs();
@@ -23278,22 +26745,24 @@ mod tests {
         let dom = parse_html(
             "<html><body><div id=\"parent\"><span id=\"child\">hi</span></div></body></html>",
         );
-        let sheet = Stylesheet::parse(
-            "html { --brand: #ff0000; } #child { color: var(--brand); }",
-        );
+        let sheet = Stylesheet::parse("html { --brand: #ff0000; } #child { color: var(--brand); }");
         let ua = Stylesheet::ua();
         let html = find_element(&dom, dom.root().unwrap(), "html").unwrap();
         let child = find_element(&dom, dom.root().unwrap(), "span").unwrap();
         let state = ElementState {
-            devtools_overrides: vec![(
-                html,
-                vec![("--brand".to_string(), "#0000ff".to_string())],
-            )],
+            devtools_overrides: vec![(html, vec![("--brand".to_string(), "#0000ff".to_string())])],
             ..Default::default()
         };
         let (styles, node_styles, _) = resolve_document_styles(
-            &dom, &ua, &sheet, false, (800.0, 600.0), &state, Theme::Light,
-        &mut MatchedCache::default());
+            &dom,
+            &ua,
+            &sheet,
+            false,
+            (800.0, 600.0),
+            &state,
+            Theme::Light,
+            &mut MatchedCache::default(),
+        );
         let pairs = styles.get(&child).unwrap().to_pairs();
         assert!(
             pairs.iter().any(|(n, v)| n == "color" && v == "#0000ff"),
@@ -23301,10 +26770,11 @@ mod tests {
         );
         // And the override is retained on the ancestor it was set on.
         let ns = node_styles.get(html).expect("node style for <html>");
-        assert!(ns
-            .matched
-            .iter()
-            .any(|r| r.origin == MatchedOrigin::DevTools));
+        assert!(
+            ns.matched
+                .iter()
+                .any(|r| r.origin == MatchedOrigin::DevTools)
+        );
     }
 
     // ---- R11 pre-shape: serial fallback path only (test) ----
@@ -23319,6 +26789,10 @@ mod tests {
                 text: "hello world".to_string(),
                 color: [0, 0, 0],
                 bold: false,
+                font_family: "sans-serif".to_string(),
+                font_style: FontStyle::Normal,
+                font_weight: 400,
+                font_size: 16.0,
                 dom: None,
                 text_node: None,
                 vertical_align: VerticalAlign::Baseline,
@@ -23332,6 +26806,10 @@ mod tests {
             atomics: Vec::new(),
             letter_spacing: 0.0,
             word_spacing: 0.0,
+            word_break: WordBreak::Normal,
+            overflow_wrap: OverflowWrap::Normal,
+            direction: Direction::Ltr,
+            line_height_normal: false,
         };
         let shaped = fs.shape_text(&leaf);
         assert_eq!(shaped.segments.len(), 1);
@@ -23353,8 +26831,8 @@ mod tests {
             &ElementState::default(),
             images,
             Theme::Light,
-        
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         (dom, tree)
     }
@@ -23445,7 +26923,8 @@ mod tests {
 
     #[test]
     fn broken_img_renders_alt_text() {
-        let dom = parse_html("<html><body><img src=\"x.png\" alt=\"photo of a cat\"></body></html>");
+        let dom =
+            parse_html("<html><body><img src=\"x.png\" alt=\"photo of a cat\"></body></html>");
         let img_id = find_element(&dom, dom.root().unwrap(), "img").expect("img in dom");
         let mut images = ImageMap::default();
         images.broken.insert(img_id);
@@ -23541,8 +27020,8 @@ mod tests {
             &ElementState::default(),
             &ImageMap::default(),
             Theme::Light,
-        
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let div = box_for(&tree, &dom, "div");
         assert_eq!(div.background_image, None);
@@ -23566,8 +27045,8 @@ mod tests {
             &ElementState::default(),
             &ImageMap::default(),
             Theme::Light,
-        
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let div = box_for(&tree, &dom, "div");
         let gradient = div
@@ -23591,8 +27070,8 @@ mod tests {
             &ElementState::default(),
             &ImageMap::default(),
             Theme::Light,
-        
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let div = box_for(&tree, &dom, "div");
         assert_eq!(div.style.background_gradient, None);
@@ -23610,8 +27089,8 @@ mod tests {
             &ElementState::default(),
             &ImageMap::default(),
             Theme::Light,
-        
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let div = box_for(&tree, &dom, "div");
         assert!(div.style.background_gradient.is_some());
@@ -23687,10 +27166,7 @@ mod tests {
         let dom = parse_html("<html><body><div></div></body></html>");
         let div_id = find_element(&dom, dom.root().unwrap(), "div").expect("div in dom");
         let div = styles.get(&div_id).expect("div style");
-        assert_eq!(
-            div.transform,
-            vec![TransformFunction::Rotate(45.0)]
-        );
+        assert_eq!(div.transform, vec![TransformFunction::Rotate(45.0)]);
         assert_eq!(
             div.transform_origin,
             TransformOrigin {
@@ -23719,7 +27195,11 @@ mod tests {
         );
         assert!(!div.will_change_transform);
         // Defaults: empty transform, 50% 50% origin, view-box.
-        let styles = styles_for("<html><body><div></div></body></html>", "div {}", (800.0, 600.0));
+        let styles = styles_for(
+            "<html><body><div></div></body></html>",
+            "div {}",
+            (800.0, 600.0),
+        );
         let div = styles.get(&div_id).expect("div style");
         assert!(div.transform.is_empty());
         assert_eq!(
@@ -23741,8 +27221,8 @@ mod tests {
         let build = |html: &str, css: &str| {
             let dom = parse_html(html);
             let sheet = Stylesheet::parse(css);
-            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-                .expect("layout builds");
+            let tree =
+                LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
             (dom, tree)
         };
         let box_of = |tree: &LayoutTree, dom: &Dom, class: &str| {
@@ -23792,7 +27272,10 @@ mod tests {
         // Bounding rect grows to 125x125 centred on the box.
         let pid = pbox.dom.unwrap();
         let (gx, gy, gw, gh) = tree.geometry_for_dom(pid).expect("geometry");
-        assert!((gw - 125.0).abs() < 0.01 && (gh - 125.0).abs() < 0.01, "{gx} {gy} {gw} {gh}");
+        assert!(
+            (gw - 125.0).abs() < 0.01 && (gh - 125.0).abs() < 0.01,
+            "{gx} {gy} {gw} {gh}"
+        );
         assert!((gx - (pbox.x - 12.5)).abs() < 0.01, "gx={gx} x={}", pbox.x);
 
         // `perspective` PROPERTY on the parent divides the
@@ -23805,7 +27288,10 @@ mod tests {
         let kid = box_of(&tree, &dom, "kid");
         assert!((kid.matrix.a - 1.25).abs() < 1e-6, "{:?}", kid.matrix);
         let wrap = box_of(&tree, &dom, "wrap");
-        assert!(wrap.is_stacking_context, "perspective is a stacking context");
+        assert!(
+            wrap.is_stacking_context,
+            "perspective is a stacking context"
+        );
         assert!(wrap.style.is_transform_containing_block());
 
         // Containing block: a fixed descendant of a
@@ -23887,8 +27373,7 @@ mod tests {
 
         // Computed readout: matrix3d for 3D, matrix for 2D,
         // none initially; new properties always present.
-        let pairs: std::collections::HashMap<String, String> =
-            div.to_pairs().into_iter().collect();
+        let pairs: std::collections::HashMap<String, String> = div.to_pairs().into_iter().collect();
         assert_eq!(pairs.get("transform").map(String::as_str), Some("none"));
         assert_eq!(
             pairs.get("transform-style").map(String::as_str),
@@ -23943,10 +27428,7 @@ mod tests {
         assert_eq!(div.animations[0].name, "spin");
         assert_eq!(div.animations[0].duration, 2.0);
         assert_eq!(div.animations[0].timing, Easing::Linear);
-        assert_eq!(
-            div.animations[0].iteration_count,
-            IterationCount::Infinite
-        );
+        assert_eq!(div.animations[0].iteration_count, IterationCount::Infinite);
         // Longhands zip onto the shorthand entry; a longhand
         // alone creates a default entry.
         let styles = styles_for(
@@ -24003,15 +27485,18 @@ mod tests {
         let div = styles.get(&div_id).expect("div style");
         assert_eq!(div.width, Some(Dim::Px(120.0)));
         assert_eq!(div.height, Some(Dim::Px(20.0)));
-        // `calc(100% - 20px)` has no containing-block basis at
-        // style time: unresolvable → falls back to `auto`.
+        // Stage 2: `calc(100% - 20px)` has no containing-block
+        // basis at style time, so the expression is kept for the
+        // layout feedback pass; the Dim carries the % part as the
+        // first-layout approximation.
         let styles = styles_for(
             "<html><body><div></div></body></html>",
             "div { width: calc(100% - 20px); }",
             (800.0, 600.0),
         );
         let div = styles.get(&div_id).expect("div style");
-        assert_eq!(div.width, None);
+        assert_eq!(div.width, Some(Dim::Pct(1.0)));
+        assert!(div.calc_dims[DIM_WIDTH].is_some());
     }
 
     #[test]
@@ -24022,8 +27507,7 @@ mod tests {
         let sheet = Stylesheet::parse(css);
         for (theme, want) in [(Theme::Dark, Some([0, 0, 0])), (Theme::Light, None)] {
             let dom = parse_html(html);
-            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, theme)
-                .expect("layout builds");
+            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, theme).expect("layout builds");
             let div = box_for(&tree, &dom, "div");
             assert_eq!(div.style.background, want, "theme {theme:?}");
         }
@@ -24035,8 +27519,8 @@ mod tests {
         let sheet = Stylesheet::parse(
             "div { width: 200px; height: 100px; transform: rotate(90deg); transform-origin: 50% 50%; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let div = box_for(&tree, &dom, "div");
         assert_eq!((div.width, div.height), (200.0, 100.0));
         // The transform makes the box a stacking context.
@@ -24065,8 +27549,8 @@ mod tests {
                    .abs { position: absolute; left: 10px; top: 20px; width: 50px; height: 50px; }";
         let dom = parse_html(html);
         let sheet = Stylesheet::parse(css);
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let t = find_by_class(&dom, root, "t").expect("t");
         let abs = find_by_class(&dom, root, "abs").expect("abs");
@@ -24155,8 +27639,8 @@ mod tests {
     fn svg_tree(html: &str, css: &str) -> (Dom, LayoutTree) {
         let dom = parse_html(html);
         let sheet = Stylesheet::parse(css);
-        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
         (dom, tree)
     }
 
@@ -24232,12 +27716,30 @@ mod tests {
     #[test]
     fn svg_view_box_ratio_derives_the_missing_axis() {
         let (dom, tree) = svg_tree(r#"<svg width="200" viewBox="0 0 100 50"></svg>"#, "");
-        assert_eq!((box_for(&tree, &dom, "svg").width, box_for(&tree, &dom, "svg").height), (200.0, 100.0));
+        assert_eq!(
+            (
+                box_for(&tree, &dom, "svg").width,
+                box_for(&tree, &dom, "svg").height
+            ),
+            (200.0, 100.0)
+        );
         let (dom, tree) = svg_tree(r#"<svg height="100" viewBox="0 0 100 50"></svg>"#, "");
-        assert_eq!((box_for(&tree, &dom, "svg").width, box_for(&tree, &dom, "svg").height), (200.0, 100.0));
+        assert_eq!(
+            (
+                box_for(&tree, &dom, "svg").width,
+                box_for(&tree, &dom, "svg").height
+            ),
+            (200.0, 100.0)
+        );
         // One attribute, no viewBox: the other axis is the default.
         let (dom, tree) = svg_tree(r#"<svg width="200"></svg>"#, "");
-        assert_eq!((box_for(&tree, &dom, "svg").width, box_for(&tree, &dom, "svg").height), (200.0, 150.0));
+        assert_eq!(
+            (
+                box_for(&tree, &dom, "svg").width,
+                box_for(&tree, &dom, "svg").height
+            ),
+            (200.0, 150.0)
+        );
     }
 
     #[test]
@@ -24254,9 +27756,16 @@ mod tests {
         assert_eq!((fo.x, fo.y, fo.width, fo.height), (18.0, 28.0, 100.0, 50.0));
         assert!(fo.clip.is_some(), "foreignObject clips its content");
         let clip = fo.clip.unwrap();
-        assert_eq!((clip[0], clip[1], clip[2], clip[3]), (18.0, 28.0, 100.0, 50.0));
+        assert_eq!(
+            (clip[0], clip[1], clip[2], clip[3]),
+            (18.0, 28.0, 100.0, 50.0)
+        );
         let div = box_for(&tree, &dom, "div");
-        assert_eq!((div.x, div.y), (18.0, 28.0), "div lays out at the foreignObject origin");
+        assert_eq!(
+            (div.x, div.y),
+            (18.0, 28.0),
+            "div lays out at the foreignObject origin"
+        );
         assert!(
             tree.boxes
                 .iter()
@@ -24272,13 +27781,16 @@ mod tests {
             "",
         );
         assert!(
-            tree.boxes.iter().any(|b| b.text.as_ref().is_some_and(|t| t
-                .spans
-                .iter()
-                .any(|s| s.text.contains("hello")))),
+            tree.boxes.iter().any(|b| b
+                .text
+                .as_ref()
+                .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("hello")))),
             "foreignObject text lays out as HTML"
         );
-        assert_eq!(box_for(&tree, &dom, "svg").svg_canvas, Some(SvgCanvasKind::Svg));
+        assert_eq!(
+            box_for(&tree, &dom, "svg").svg_canvas,
+            Some(SvgCanvasKind::Svg)
+        );
     }
 
     #[test]
@@ -24298,20 +27810,23 @@ mod tests {
             "",
         );
         assert!(
-            tree.boxes.iter().all(|b| !b.text.as_ref().is_some_and(|t| t
-                .spans
-                .iter()
-                .any(|s| s.text.contains("hello")))),
+            tree.boxes.iter().all(|b| !b
+                .text
+                .as_ref()
+                .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("hello")))),
             "SVG <text> must not leak as HTML text"
         );
         assert!(
-            tree.boxes.iter().any(|b| b.text.as_ref().is_some_and(|t| t
-                .spans
-                .iter()
-                .any(|s| s.text.contains("before")))),
+            tree.boxes.iter().any(|b| b
+                .text
+                .as_ref()
+                .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("before")))),
             "surrounding text still lays out"
         );
-        assert_eq!(box_for(&tree, &dom, "svg").svg_canvas, Some(SvgCanvasKind::Svg));
+        assert_eq!(
+            box_for(&tree, &dom, "svg").svg_canvas,
+            Some(SvgCanvasKind::Svg)
+        );
     }
 
     #[test]
@@ -24323,19 +27838,31 @@ mod tests {
             r#"<svg style="display: inline" width="50" height="40"><text>leak</text></svg>"#,
             "",
         );
-        assert_eq!((box_for(&tree, &dom, "svg").width, box_for(&tree, &dom, "svg").height), (50.0, 40.0));
+        assert_eq!(
+            (
+                box_for(&tree, &dom, "svg").width,
+                box_for(&tree, &dom, "svg").height
+            ),
+            (50.0, 40.0)
+        );
         assert!(
-            tree.boxes.iter().all(|b| !b.text.as_ref().is_some_and(|t| t
-                .spans
-                .iter()
-                .any(|s| s.text.contains("leak")))),
+            tree.boxes.iter().all(|b| !b
+                .text
+                .as_ref()
+                .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("leak")))),
             "inline SVG <text> must not leak"
         );
         let (dom, tree) = svg_tree(
             r#"<svg style="display: block" width="50" height="40"><circle r="5"/></svg>"#,
             "",
         );
-        assert_eq!((box_for(&tree, &dom, "svg").width, box_for(&tree, &dom, "svg").height), (50.0, 40.0));
+        assert_eq!(
+            (
+                box_for(&tree, &dom, "svg").width,
+                box_for(&tree, &dom, "svg").height
+            ),
+            (50.0, 40.0)
+        );
         assert!(
             tree.boxes
                 .iter()
@@ -24352,7 +27879,10 @@ mod tests {
         assert_eq!(canvas.svg_canvas, Some(SvgCanvasKind::Canvas));
         let (dom, tree) = svg_tree(r#"<canvas width="640" height="480"></canvas>"#, "");
         assert_eq!(
-            (box_for(&tree, &dom, "canvas").width, box_for(&tree, &dom, "canvas").height),
+            (
+                box_for(&tree, &dom, "canvas").width,
+                box_for(&tree, &dom, "canvas").height
+            ),
             (640.0, 480.0)
         );
         let (dom, tree) = svg_tree(
@@ -24447,7 +27977,8 @@ mod tests {
             (1024.0, 768.0),
             &ElementState::default(),
             Theme::Light,
-        &mut MatchedCache::default());
+            &mut MatchedCache::default(),
+        );
         let path = find_element(&dom, dom.root().unwrap(), "path").unwrap();
         assert_eq!(styles[&path].fill, Paint::Color([255, 0, 0]));
     }
@@ -24456,9 +27987,8 @@ mod tests {
     fn svg_anchor_with_xlink_href_matches_any_link() {
         // Stage 15 (M7 Phase 1, Rec 1): an SVG <a> links through
         // the legacy xlink:href too, so :any-link matches it.
-        let dom = parse_html(
-            r#"<svg><a xlink:href="https://example.com"><text>t</text></a></svg>"#,
-        );
+        let dom =
+            parse_html(r#"<svg><a xlink:href="https://example.com"><text>t</text></a></svg>"#);
         let sheet = Stylesheet::parse("a:any-link { color: #123456; }");
         let ua = Stylesheet::ua();
         let (styles, _, _) = resolve_document_styles(
@@ -24469,7 +27999,8 @@ mod tests {
             (1024.0, 768.0),
             &ElementState::default(),
             Theme::Light,
-        &mut MatchedCache::default());
+            &mut MatchedCache::default(),
+        );
         let a = find_element(&dom, dom.root().unwrap(), "a").unwrap();
         assert_eq!(styles[&a].color, [0x12, 0x34, 0x56]);
     }
@@ -24488,8 +28019,8 @@ mod tests {
             &ElementState::default(),
             &videos,
             Theme::Light,
-        
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         (dom, tree)
     }
@@ -24507,10 +28038,10 @@ mod tests {
         // Fallback children never build: the fallback text has
         // no box anywhere in the tree.
         assert!(
-            !tree.boxes().iter().any(|b| b.text.as_ref().is_some_and(|t| t
-                .spans
-                .iter()
-                .any(|s| s.text.contains("fallback")))),
+            !tree.boxes().iter().any(|b| b
+                .text
+                .as_ref()
+                .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("fallback")))),
             "no fallback text under the video leaf"
         );
     }
@@ -24537,8 +28068,8 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let video = box_for(&tree, &dom, "video");
         assert_eq!((video.width, video.height), (640.0, 360.0));
@@ -24547,9 +28078,8 @@ mod tests {
 
     #[test]
     fn video_width_attribute_scales_by_intrinsic_ratio() {
-        let dom = parse_html(
-            "<html><body><video src=\"v.mp4\" width=\"320\"></video></body></html>",
-        );
+        let dom =
+            parse_html("<html><body><video src=\"v.mp4\" width=\"320\"></video></body></html>");
         let video_id = find_element(&dom, dom.root().unwrap(), "video").expect("video");
         let mut images = ImageMap::new();
         images.videos.insert(
@@ -24569,8 +28099,8 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-        
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let video = box_for(&tree, &dom, "video");
         assert_eq!((video.width, video.height), (320.0, 180.0));
@@ -24595,8 +28125,8 @@ mod tests {
     fn google_tree(html: &str, css: &str) -> (Dom, LayoutTree) {
         let dom = parse_html(html);
         let sheet = Stylesheet::parse(css);
-        let tree = LayoutTree::build(&dom, &sheet, 1920.0, 1080.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1920.0, 1080.0, Theme::Light).expect("layout builds");
         (dom, tree)
     }
 
@@ -24633,7 +28163,8 @@ mod tests {
             (1920.0, 1080.0),
             &ElementState::default(),
             Theme::Light,
-        &mut MatchedCache::default())
+            &mut MatchedCache::default(),
+        )
         .0;
         // The style map is keyed by DomId, so find the ids by
         // class in the same document.
@@ -24650,9 +28181,15 @@ mod tests {
             panic!("no .{class} in DOM")
         };
         let a = by_class("a");
-        assert_eq!((a.flex_grow, a.flex_shrink, a.flex_basis), (1.0, 1.0, Some(Dim::Px(0.0))));
+        assert_eq!(
+            (a.flex_grow, a.flex_shrink, a.flex_basis),
+            (1.0, 1.0, Some(Dim::Px(0.0)))
+        );
         let b = by_class("b");
-        assert_eq!((b.flex_grow, b.flex_shrink, b.flex_basis), (1.0, 1.0, Some(Dim::Pct(1.0))));
+        assert_eq!(
+            (b.flex_grow, b.flex_shrink, b.flex_basis),
+            (1.0, 1.0, Some(Dim::Pct(1.0)))
+        );
         let c = by_class("c");
         assert_eq!((c.flex_grow, c.flex_shrink, c.flex_basis), (1.0, 0.0, None));
         let d = by_class("d");
@@ -24660,11 +28197,20 @@ mod tests {
         let e = by_class("e");
         assert_eq!((e.flex_grow, e.flex_shrink, e.flex_basis), (0.0, 0.0, None));
         let f = by_class("f");
-        assert_eq!((f.flex_grow, f.flex_shrink, f.flex_basis), (0.0, 0.0, Some(Dim::Px(200.0))));
+        assert_eq!(
+            (f.flex_grow, f.flex_shrink, f.flex_basis),
+            (0.0, 0.0, Some(Dim::Px(200.0)))
+        );
         let g = by_class("g");
-        assert_eq!((g.flex_grow, g.flex_shrink, g.flex_basis), (2.0, 1.0, Some(Dim::Px(0.0))));
+        assert_eq!(
+            (g.flex_grow, g.flex_shrink, g.flex_basis),
+            (2.0, 1.0, Some(Dim::Px(0.0)))
+        );
         let h = by_class("h");
-        assert_eq!((h.flex_grow, h.flex_shrink, h.flex_basis), (1.0, 1.0, Some(Dim::Px(200.0))));
+        assert_eq!(
+            (h.flex_grow, h.flex_shrink, h.flex_basis),
+            (1.0, 1.0, Some(Dim::Px(200.0)))
+        );
     }
 
     /// google.com: the search box's flex chain (`.RNNXgb` >
@@ -24734,19 +28280,32 @@ mod tests {
         let (first, second) = (boxes[0], boxes[1]);
         assert_eq!(first.y, second.y, "buttons on the same line");
         assert!(first.x < second.x, "search left of lucky");
-        assert!(first.width > 50.0 && first.width < 200.0, "search w {}", first.width);
-        assert!(second.width > 50.0 && second.width < 200.0, "lucky w {}", second.width);
+        assert!(
+            first.width > 50.0 && first.width < 200.0,
+            "search w {}",
+            first.width
+        );
+        assert!(
+            second.width > 50.0 && second.width < 200.0,
+            "lucky w {}",
+            second.width
+        );
         // `height: 36px` is the content height (content-box
         // sizing); the UA `input { border: 1px solid }` adds 2px
         // to the border-box height (Stage 23, Google fix round).
         assert_eq!(first.height, 38.0, "search h {}", first.height);
         assert_eq!(second.height, 38.0, "lucky h {}", second.height);
         for b in boxes {
-            let text = b.text.as_ref().map(|t| t.spans.iter().map(|s| s.text.clone()).collect::<String>());
-            assert!(text.as_deref().is_some_and(|t| !t.is_empty()), "button has a label");
+            let text = b
+                .text
+                .as_ref()
+                .map(|t| t.spans.iter().map(|s| s.text.clone()).collect::<String>());
+            assert!(
+                text.as_deref().is_some_and(|t| !t.is_empty()),
+                "button has a label"
+            );
         }
     }
-
 
     /// The `wrap_height` float-boundary case: a two-word label
     /// whose text exactly fills its max-content width must stay
@@ -24783,7 +28342,8 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".wrap { width: 400px; } .pic { float: left; width: 100px; height: 100px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let wrap = find_by_class(&dom, root, "wrap").unwrap();
         let pic = find_by_class(&dom, root, "pic").unwrap();
@@ -24810,7 +28370,8 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".wrap { width: 400px; } .pic { float: left; width: 100px; height: 100px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let pic = find_by_class(&dom, root, "pic").unwrap();
         let pic_box = tree.boxes.iter().find(|b| b.dom == Some(pic)).unwrap();
@@ -24839,7 +28400,8 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".wrap { width: 400px; } .pic { float: left; width: 100px; height: 100px; } .side { height: 20px; } .after { clear: both; height: 20px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let wrap = find_by_class(&dom, root, "wrap").unwrap();
         let pic = find_by_class(&dom, root, "pic").unwrap();
@@ -24875,11 +28437,16 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".grid { display: grid; grid-template-columns: repeat(3, 1fr); width: 300px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (a, b, c) = (at("a"), at("b"), at("c"));
         assert!((a.width - 100.0).abs() < 0.5, "a width {}", a.width);
@@ -24891,17 +28458,21 @@ mod tests {
 
     #[test]
     fn grid_minmax_sizes_tracks() {
-        let dom = parse_html(
-            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#);
         let sheet = Stylesheet::parse(
             ".grid { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(100px, 1fr); width: 300px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (a, b) = (at("a"), at("b"));
         assert!((a.width - 150.0).abs() < 0.5, "a width {}", a.width);
@@ -24916,17 +28487,26 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".row { display: flex; height: 100px; } .a, .b, .c { width: 50px; height: 20px; } .b { align-self: center; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let row = find_by_class(&dom, root, "row").unwrap();
         let row_box = tree.boxes.iter().find(|b| b.dom == Some(row)).unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (a, b, c) = (at("a"), at("b"), at("c"));
         assert_eq!(a.y, row_box.y, "a y {}", a.y);
-        assert!((b.y - (row_box.y + 40.0)).abs() < 0.5, "b y {} (centered in 100px row)", b.y);
+        assert!(
+            (b.y - (row_box.y + 40.0)).abs() < 0.5,
+            "b y {} (centered in 100px row)",
+            b.y
+        );
         assert_eq!(c.y, row_box.y, "c y {}", c.y);
     }
 
@@ -24940,11 +28520,16 @@ mod tests {
             r#"<div class="wrap"><input class="a" placeholder="Email or mobile number"><input class="b" placeholder="Password"><input class="c" size="30" placeholder="Password"></div>"#,
         );
         let sheet = Stylesheet::parse("");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (a, b, c) = (at("a"), at("b"), at("c"));
         assert!(
@@ -24986,11 +28571,16 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".outer { display: flex; flex-direction: column; align-items: center; width: 400px; } .mid { display: flex; flex-direction: column; width: 300px; } .inner { height: 20px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (outer, mid, inner) = (at("outer"), at("mid"), at("inner"));
         assert!((mid.width - 300.0).abs() < 0.5, "mid width {}", mid.width);
@@ -25010,14 +28600,25 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".row { display: flex; } .a, .b, .c { width: 100px; height: 20px; } .a { order: 3; } .b { order: 1; } .c { order: 2; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (a, b, c) = (at("a"), at("b"), at("c"));
-        assert!(b.x < c.x && c.x < a.x, "visual order b({}) c({}) a({})", b.x, c.x, a.x);
+        assert!(
+            b.x < c.x && c.x < a.x,
+            "visual order b({}) c({}) a({})",
+            b.x,
+            c.x,
+            a.x
+        );
     }
 
     #[test]
@@ -25028,11 +28629,16 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".grid { display: grid; grid-template-columns: 100px; grid-auto-rows: 50px; width: 100px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (a, b, c) = (at("a"), at("b"), at("c"));
         assert!((a.height - 50.0).abs() < 0.5, "a height {}", a.height);
@@ -25048,14 +28654,23 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".grid { display: grid; grid-template-columns: 100px 100px; grid-template-rows: 30px 30px; grid-template-areas: \"head head\" \"main side\"; width: 200px; } .head { grid-area: head; } .main { grid-area: main; } .side { grid-area: side; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (head, main, side) = (at("head"), at("main"), at("side"));
-        assert!((head.width - 200.0).abs() < 0.5, "head spans both columns: w {}", head.width);
+        assert!(
+            (head.width - 200.0).abs() < 0.5,
+            "head spans both columns: w {}",
+            head.width
+        );
         assert_eq!(main.x, head.x, "main x {}", main.x);
         assert!((main.y - (head.y + 30.0)).abs() < 0.5, "main y {}", main.y);
         assert!((side.x - (head.x + 100.0)).abs() < 0.5, "side x {}", side.x);
@@ -25066,7 +28681,8 @@ mod tests {
     fn aspect_ratio_property_sizes_height_from_width() {
         let dom = parse_html(r#"<div class="box"></div>"#);
         let sheet = Stylesheet::parse(".box { width: 200px; aspect-ratio: 2 / 1; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let id = find_by_class(&dom, root, "box").unwrap();
         let b = tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap();
@@ -25075,13 +28691,10 @@ mod tests {
 
     #[test]
     fn inline_flex_shrinks_to_content() {
-        let dom = parse_html(
-            r#"<div class="wrap"><span class="pill">hi</span></div>"#,
-        );
-        let sheet = Stylesheet::parse(
-            ".wrap { width: 400px; } .pill { display: inline-flex; }",
-        );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let dom = parse_html(r#"<div class="wrap"><span class="pill">hi</span></div>"#);
+        let sheet = Stylesheet::parse(".wrap { width: 400px; } .pill { display: inline-flex; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let id = find_by_class(&dom, root, "pill").unwrap();
         let b = tree
@@ -25097,7 +28710,8 @@ mod tests {
     fn pre_wrap_preserves_spaces() {
         let dom = parse_html(r#"<p class="t">a  b</p>"#);
         let sheet = Stylesheet::parse(".t { white-space: pre-wrap; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let leaf = tree
             .boxes
             .iter()
@@ -25116,19 +28730,22 @@ mod tests {
 
     #[test]
     fn grid_item_justify_self_overrides() {
-        let dom = parse_html(
-            r#"<div class="grid"><div class="a">A</div></div>"#,
-        );
+        let dom = parse_html(r#"<div class="grid"><div class="a">A</div></div>"#);
         let sheet = Stylesheet::parse(
             ".grid { display: grid; grid-template-columns: 200px; width: 200px; } .a { width: 100px; justify-self: end; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let id = find_by_class(&dom, root, "a").unwrap();
         let grid = find_by_class(&dom, root, "grid").unwrap();
         let g = tree.boxes.iter().find(|b| b.dom == Some(grid)).unwrap();
         let b = tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap();
-        assert!((b.x - (g.x + 100.0)).abs() < 0.5, "a x {} (right edge of 200px track)", b.x);
+        assert!(
+            (b.x - (g.x + 100.0)).abs() < 0.5,
+            "a x {} (right edge of 200px track)",
+            b.x
+        );
     }
 
     // Documented remainders — the gap is real and proven by the
@@ -25137,13 +28754,10 @@ mod tests {
 
     #[test]
     fn vertical_align_middle_on_inline_image() {
-        let dom = parse_html(
-            r#"<p class="t">text <img class="ic"> more</p>"#,
-        );
-        let sheet = Stylesheet::parse(
-            ".ic { width: 40px; height: 40px; vertical-align: middle; }",
-        );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let dom = parse_html(r#"<p class="t">text <img class="ic"> more</p>"#);
+        let sheet = Stylesheet::parse(".ic { width: 40px; height: 40px; vertical-align: middle; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let ic = find_by_class(&dom, root, "ic").unwrap();
         let img = tree.boxes.iter().find(|b| b.dom == Some(ic)).unwrap();
@@ -25162,11 +28776,10 @@ mod tests {
 
     #[test]
     fn inline_image_stays_on_text_line() {
-        let dom = parse_html(
-            r#"<p class="t">before <img class="ic"> after</p>"#,
-        );
+        let dom = parse_html(r#"<p class="t">before <img class="ic"> after</p>"#);
         let sheet = Stylesheet::parse(".ic { width: 20px; height: 20px; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let ic = find_by_class(&dom, root, "ic").unwrap();
         let img = tree.boxes.iter().find(|b| b.dom == Some(ic)).unwrap();
@@ -25180,18 +28793,23 @@ mod tests {
     }
 
     #[test]
-        fn display_contents_promotes_children() {
+    fn display_contents_promotes_children() {
         let dom = parse_html(
             r#"<div class="row"><div class="ghost"><div class="a">A</div><div class="b">B</div></div></div>"#,
         );
         let sheet = Stylesheet::parse(
             ".row { display: flex; } .ghost { display: contents; } .a, .b { width: 100px; height: 20px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let at = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap().clone()
+            tree.boxes
+                .iter()
+                .find(|b| b.dom == Some(id))
+                .unwrap()
+                .clone()
         };
         let (a, b) = (at("a"), at("b"));
         assert_eq!(a.y, b.y, "a and b are flex items side by side");
@@ -25202,7 +28820,8 @@ mod tests {
     fn list_item_has_marker() {
         let dom = parse_html(r#"<ul><li class="i">item</li></ul>"#);
         let sheet = Stylesheet::parse("");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let id = find_by_class(&dom, root, "i").unwrap();
         let item = tree.boxes.iter().find(|b| b.dom == Some(id)).unwrap();
@@ -25222,7 +28841,8 @@ mod tests {
     fn before_pseudo_element_renders() {
         let dom = parse_html(r#"<div class="q">quote</div>"#);
         let sheet = Stylesheet::parse(".q::before { content: \"» \"; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let has_generated = tree.boxes.iter().any(|b| {
             b.text.is_some()
                 && b.text
@@ -25234,11 +28854,11 @@ mod tests {
 
     #[test]
     fn multicol_splits_content() {
-        let dom = parse_html(
-            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#);
         let sheet = Stylesheet::parse(".cols { column-count: 2; width: 400px; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let cols = find_by_class(&dom, root, "cols").unwrap();
         let cols_box = tree
@@ -25252,8 +28872,7 @@ mod tests {
         let mut col1 = 0;
         let mut col2 = 0;
         for p in &ps {
-            let found: Vec<&LayoutBox> =
-                tree.boxes.iter().filter(|b| b.dom == Some(*p)).collect();
+            let found: Vec<&LayoutBox> = tree.boxes.iter().filter(|b| b.dom == Some(*p)).collect();
             assert_eq!(found.len(), 1, "p appears once, got {}", found.len());
             if found[0].x < cols_box.x + 100.0 {
                 col1 += 1;
@@ -25263,9 +28882,8 @@ mod tests {
         }
         assert_eq!((col1, col2), (2, 2), "two paragraphs per column");
         // Balanced: the container is ~half the uncolumned height.
-        let plain =
-            LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
-                .expect("layout builds");
+        let plain = LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
+            .expect("layout builds");
         let plain_box = plain
             .boxes
             .iter()
@@ -25298,7 +28916,8 @@ mod tests {
             r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p><p>five</p><p>six</p></div>"#,
         );
         let sheet = Stylesheet::parse(".cols { column-width: 120px; width: 400px; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let cols = find_by_class(&dom, root, "cols").unwrap();
         let cols_box = tree
@@ -25312,8 +28931,7 @@ mod tests {
         let ps = find_all_by_tag(&dom, cols, "p");
         let mut per_col = [0; 3];
         for p in &ps {
-            let found: Vec<&LayoutBox> =
-                tree.boxes.iter().filter(|b| b.dom == Some(*p)).collect();
+            let found: Vec<&LayoutBox> = tree.boxes.iter().filter(|b| b.dom == Some(*p)).collect();
             assert_eq!(found.len(), 1, "p appears once");
             let col = ((found[0].x - cols_box.x) / dx).round() as usize;
             assert!(col < 3, "p in column {col}");
@@ -25324,12 +28942,11 @@ mod tests {
 
     #[test]
     fn multicol_column_gap_spaces_columns() {
-        let dom = parse_html(
-            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
-        );
-        let sheet =
-            Stylesheet::parse(".cols { column-count: 2; column-gap: 20px; width: 400px; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let dom =
+            parse_html(r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#);
+        let sheet = Stylesheet::parse(".cols { column-count: 2; column-gap: 20px; width: 400px; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let cols = find_by_class(&dom, root, "cols").unwrap();
         let cols_box = tree
@@ -25362,11 +28979,11 @@ mod tests {
 
     #[test]
     fn multicol_columns_shorthand() {
-        let dom = parse_html(
-            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#);
         let sheet = Stylesheet::parse(".cols { columns: 2 190px; width: 400px; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let cols = find_by_class(&dom, root, "cols").unwrap();
         let cols_box = tree
@@ -25396,7 +29013,8 @@ mod tests {
         let html = format!(r#"<div class="cols"><p>{text}</p></div>"#);
         let dom = parse_html(&html);
         let sheet = Stylesheet::parse(".cols { column-count: 2; width: 400px; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let cols = find_by_class(&dom, root, "cols").unwrap();
         let cols_box = tree
@@ -25404,9 +29022,8 @@ mod tests {
             .iter()
             .find(|b| b.dom == Some(cols))
             .expect("cols box");
-        let plain =
-            LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
-                .expect("layout builds");
+        let plain = LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
+            .expect("layout builds");
         // No text duplicated or dropped: the concatenated span
         // text is identical to the uncolumned build. (Glyph
         // counts legitimately differ: a space at a wrap point
@@ -25428,8 +29045,7 @@ mod tests {
         // one fragment per column. (A text node's spans carry
         // `dom: None`; the leaf is identified by its parent.)
         let p = find_all_by_tag(&dom, cols, "p")[0];
-        let p_boxes: Vec<&LayoutBox> =
-            tree.boxes.iter().filter(|b| b.dom == Some(p)).collect();
+        let p_boxes: Vec<&LayoutBox> = tree.boxes.iter().filter(|b| b.dom == Some(p)).collect();
         assert_eq!(p_boxes.len(), 2, "p box fragments: {}", p_boxes.len());
         let leaves: Vec<&LayoutBox> = tree
             .boxes
@@ -25450,11 +29066,7 @@ mod tests {
         let h = cols_box.height;
         let flow_tops = |b: &LayoutBox| {
             let col = ((b.x - cols_box.x) / dx).round().max(0.0);
-            let mut tops: Vec<f32> = b
-                .glyphs
-                .iter()
-                .map(|g| g.line_top + col * h)
-                .collect();
+            let mut tops: Vec<f32> = b.glyphs.iter().map(|g| g.line_top + col * h).collect();
             tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
             tops.dedup_by(|a, b| (*a - *b).abs() < 0.01);
             tops
@@ -25462,7 +29074,9 @@ mod tests {
         let tops0 = flow_tops(leaves[0]);
         let tops1 = flow_tops(leaves[1]);
         assert!(
-            tops0.iter().all(|t| tops1.iter().all(|u| (t - u).abs() >= 0.01)),
+            tops0
+                .iter()
+                .all(|t| tops1.iter().all(|u| (t - u).abs() >= 0.01)),
             "flow line tops overlap across fragments: {tops0:?} vs {tops1:?}"
         );
         let expected_lines = ((leaves[0].height + leaves[1].height)
@@ -25480,8 +29094,7 @@ mod tests {
         let flow_h: f32 = p_boxes.iter().map(|b| b.height).sum();
         let lh = leaves[0].text.as_ref().unwrap().line_height;
         assert!(
-            cols_box.height >= flow_h / 2.0 - 1.0
-                && cols_box.height <= flow_h / 2.0 + lh + 1.0,
+            cols_box.height >= flow_h / 2.0 - 1.0 && cols_box.height <= flow_h / 2.0 + lh + 1.0,
             "balanced height {} vs columned flow {}",
             cols_box.height,
             flow_h
@@ -25510,15 +29123,12 @@ mod tests {
         let sheet = Stylesheet::parse(
             ".cols { column-count: 2; width: 400px; } .keep { break-inside: avoid; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let keep_boxes: Vec<&LayoutBox> =
             tree.boxes.iter().filter(|b| b.dom == Some(keep)).collect();
         assert_eq!(keep_boxes.len(), 1, "keep div appears once");
-        assert_eq!(
-            leaf_fragments(&tree),
-            1,
-            "keep text stays in one fragment"
-        );
+        assert_eq!(leaf_fragments(&tree), 1, "keep text stays in one fragment");
         // Without it, the same text splits across columns.
         let sheet2 = Stylesheet::parse(".cols { column-count: 2; width: 400px; }");
         let tree2 =
@@ -25532,11 +29142,11 @@ mod tests {
 
     #[test]
     fn multicol_column_count_one_is_single_column() {
-        let dom = parse_html(
-            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#);
         let sheet = Stylesheet::parse(".cols { column-count: 1; width: 400px; }");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let cols = find_by_class(&dom, root, "cols").unwrap();
         let cols_box = tree
@@ -25544,9 +29154,8 @@ mod tests {
             .iter()
             .find(|b| b.dom == Some(cols))
             .expect("cols box");
-        let plain =
-            LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
-                .expect("layout builds");
+        let plain = LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
+            .expect("layout builds");
         let plain_box = plain
             .boxes
             .iter()
@@ -25579,10 +29188,10 @@ mod tests {
         let dom = parse_html(
             r#"<div class="narrow"><p class="t">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</p></div>"#,
         );
-        let sheet = Stylesheet::parse(
-            ".narrow { width: 100px; } .t { overflow-wrap: break-word; }",
-        );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let sheet =
+            Stylesheet::parse(".narrow { width: 100px; } .t { overflow-wrap: break-word; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let leaf = tree
             .boxes
             .iter()
@@ -25651,21 +29260,25 @@ mod tests {
         let (glyphs, line_height) = first_leaf_glyphs(&tree);
         assert!(glyphs.len() >= 6, "enough glyphs to select across");
         let anchor = (glyphs[1].x, glyphs[1].line_top + 1.0);
-        let focus = (
-            glyphs[5].x + glyphs[5].advance,
-            glyphs[5].line_top + 1.0,
-        );
+        let focus = (glyphs[5].x + glyphs[5].advance, glyphs[5].line_top + 1.0);
         tree.text_selection = Some(TextSelection { anchor, focus });
         let rects = tree.selection_highlight_rects();
         assert_eq!(rects.len(), 1, "one line run, got {rects:?}");
         let (_, r) = rects[0];
-        assert!((r[0] - glyphs[1].x).abs() < 0.5, "rect starts at glyph 1, got {}", r[0]);
+        assert!(
+            (r[0] - glyphs[1].x).abs() < 0.5,
+            "rect starts at glyph 1, got {}",
+            r[0]
+        );
         assert!(
             (r[0] + r[2] - (glyphs[5].x + glyphs[5].advance)).abs() < 0.5,
             "rect ends at glyph 5's right edge, got {}",
             r[0] + r[2]
         );
-        assert!((r[1] - glyphs[1].line_top).abs() < 0.5, "rect sits on the line");
+        assert!(
+            (r[1] - glyphs[1].line_top).abs() < 0.5,
+            "rect sits on the line"
+        );
         assert!((r[3] - line_height).abs() < 0.5, "rect is one line high");
     }
 
@@ -25676,13 +29289,16 @@ mod tests {
         let mut tree = selection_tree();
         let (glyphs, _) = first_leaf_glyphs(&tree);
         let a = (glyphs[1].x, glyphs[1].line_top + 1.0);
-        let b = (
-            glyphs[5].x + glyphs[5].advance,
-            glyphs[5].line_top + 1.0,
-        );
-        tree.text_selection = Some(TextSelection { anchor: a, focus: b });
+        let b = (glyphs[5].x + glyphs[5].advance, glyphs[5].line_top + 1.0);
+        tree.text_selection = Some(TextSelection {
+            anchor: a,
+            focus: b,
+        });
         let forward = tree.selection_highlight_rects();
-        tree.text_selection = Some(TextSelection { anchor: b, focus: a });
+        tree.text_selection = Some(TextSelection {
+            anchor: b,
+            focus: a,
+        });
         let backward = tree.selection_highlight_rects();
         assert_eq!(forward, backward, "direction must not matter");
     }
@@ -25695,7 +29311,10 @@ mod tests {
         let mut tree = selection_tree();
         let (glyphs, _) = first_leaf_glyphs(&tree);
         let on_text = (glyphs[2].x, glyphs[2].line_top + 1.0);
-        tree.text_selection = Some(TextSelection { anchor: on_text, focus: on_text });
+        tree.text_selection = Some(TextSelection {
+            anchor: on_text,
+            focus: on_text,
+        });
         assert!(
             tree.selection_highlight_rects().is_empty(),
             "collapsed selection paints nothing"
@@ -25726,11 +29345,7 @@ mod tests {
         let sheet = Stylesheet::parse("body { margin: 0; } p { width: 120px; }");
         let mut tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
-        let leaves: Vec<&LayoutBox> = tree
-            .boxes
-            .iter()
-            .filter(|b| !b.glyphs.is_empty())
-            .collect();
+        let leaves: Vec<&LayoutBox> = tree.boxes.iter().filter(|b| !b.glyphs.is_empty()).collect();
         assert!(leaves.len() >= 2, "two text leaves, got {}", leaves.len());
         let mut first: Vec<ShapedGlyph> = leaves[0].glyphs.clone();
         first.sort_by(|a, b| {
@@ -25770,9 +29385,19 @@ mod tests {
         );
         let leaf_ids: Vec<usize> = rects.iter().map(|(i, _)| *i).collect();
         assert!(
-            leaf_ids.contains(&tree.boxes.iter().position(|b| std::ptr::eq(b, leaves[0])).unwrap())
-                && leaf_ids
-                    .contains(&tree.boxes.iter().position(|b| std::ptr::eq(b, leaves[1])).unwrap()),
+            leaf_ids.contains(
+                &tree
+                    .boxes
+                    .iter()
+                    .position(|b| std::ptr::eq(b, leaves[0]))
+                    .unwrap()
+            ) && leaf_ids.contains(
+                &tree
+                    .boxes
+                    .iter()
+                    .position(|b| std::ptr::eq(b, leaves[1]))
+                    .unwrap()
+            ),
             "rects in both leaves, got {leaf_ids:?}"
         );
     }
@@ -25808,8 +29433,14 @@ mod tests {
         let mut tree = selection_tree();
         let (glyphs, line_height) = first_leaf_glyphs(&tree);
         // "Hello world, ..." — the 'w' of "world" is byte 6.
-        let w = glyphs.iter().find(|g| g.byte_offset == 6).expect("'w' glyph");
-        let d = glyphs.iter().find(|g| g.byte_offset == 10).expect("'d' glyph");
+        let w = glyphs
+            .iter()
+            .find(|g| g.byte_offset == 6)
+            .expect("'w' glyph");
+        let d = glyphs
+            .iter()
+            .find(|g| g.byte_offset == 10)
+            .expect("'d' glyph");
         assert_eq!(tree.find_text("world", false, false), 1);
         let rects = tree.current_find_rects();
         assert_eq!(rects.len(), 1, "one line run, got {rects:?}");
@@ -25837,8 +29468,16 @@ mod tests {
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         assert_eq!(tree.find_text("test", true, false), 3, "skips capital Test");
         assert_eq!(tree.find_text("test", false, true), 3, "skips Testing");
-        assert_eq!(tree.find_text("Test", true, false), 1, "only Testing's Test");
-        assert_eq!(tree.find_text("test", true, true), 3, "both narrowings agree here");
+        assert_eq!(
+            tree.find_text("Test", true, false),
+            1,
+            "only Testing's Test"
+        );
+        assert_eq!(
+            tree.find_text("test", true, true),
+            3,
+            "both narrowings agree here"
+        );
     }
 
     #[test]
@@ -25848,14 +29487,21 @@ mod tests {
         // stored query.
         let mut tree = selection_tree();
         assert_eq!(tree.find_text("test", false, false), 1);
-        assert_eq!(tree.find_navigate(true), Some(0), "one match wraps to itself");
+        assert_eq!(
+            tree.find_navigate(true),
+            Some(0),
+            "one match wraps to itself"
+        );
         assert_eq!(tree.find_navigate(false), Some(0), "backwards too");
         tree.clear_find();
         assert!(tree.find_matches.is_empty(), "matches cleared");
         assert_eq!(tree.find_current, None, "current cleared");
         assert_eq!(tree.find_query, None, "query cleared");
         assert!(tree.find_match_rects().is_empty(), "no rects after clear");
-        assert!(tree.current_find_rects().is_empty(), "no current rects after clear");
+        assert!(
+            tree.current_find_rects().is_empty(),
+            "no current rects after clear"
+        );
         assert_eq!(tree.find_navigate(true), None, "navigate with no matches");
     }
 
@@ -25870,7 +29516,10 @@ mod tests {
         assert!(tree.find_match_rects().is_empty(), "no rects");
         assert_eq!(tree.find_text("test", false, false), 1);
         assert_eq!(tree.find_text("", false, false), 0, "empty query clears");
-        assert!(tree.find_matches.is_empty(), "matches cleared by empty query");
+        assert!(
+            tree.find_matches.is_empty(),
+            "matches cleared by empty query"
+        );
         assert_eq!(tree.find_query, None, "query cleared by empty query");
     }
 
@@ -25894,8 +29543,8 @@ mod tests {
             .filter_map(|&c| dom.text(c))
             .collect();
         let sheet = Stylesheet::parse(&css);
-        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
         let logo = tree.boxes.iter().find(|b| {
             b.dom.is_some_and(|id| {
                 dom.attr(id, "class")
@@ -25930,8 +29579,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("record92 probe needs {dir}/fb-main.css: {e}"));
         let dom = parse_html(&html);
         let sheet = Stylesheet::parse(&css);
-        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
         let has = |b: &LayoutBox, class: &str| {
             b.dom.is_some_and(|id| {
                 dom.attr(id, "class")
@@ -26009,13 +29658,10 @@ mod tests {
             .filter_map(|&c| dom.text(c))
             .collect();
         let sheet = Stylesheet::parse(&css);
-        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
         for b in &tree.boxes {
-            let cls = b
-                .dom
-                .and_then(|id| dom.attr(id, "class"))
-                .unwrap_or("");
+            let cls = b.dom.and_then(|id| dom.attr(id, "class")).unwrap_or("");
             if cls == "box" || cls == "logo" {
                 eprintln!(
                     "[probe] minimal {cls} x={:.1} y={:.1} w={:.1} h={:.1} pos={:?} inset={:?}",
@@ -26051,8 +29697,8 @@ mod tests {
             }
         }
         let sheet = Stylesheet::parse(&css);
-        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
         let by_class = |class: &str| {
             tree.boxes.iter().find(|b| {
                 b.dom.is_some_and(|id| {
@@ -26166,9 +29812,9 @@ mod tests {
         // behind text-indent:-9999px — its glyphs must sit
         // off-box to the left, not inside the button.
         for l in tree.boxes.iter().filter(|b| {
-            b.text.as_ref().is_some_and(|t| {
-                t.spans.iter().any(|s| s.text.contains("Search"))
-            })
+            b.text
+                .as_ref()
+                .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("Search")))
         }) {
             let text: String = l
                 .text
@@ -26217,7 +29863,11 @@ mod tests {
             record98_at(&tree, &dom, root, "b"),
             record98_at(&tree, &dom, root, "c"),
         );
-        assert!((b.x - (a.x + 60.0)).abs() < 0.5, "b x {} (gap 10 after 50px a)", b.x);
+        assert!(
+            (b.x - (a.x + 60.0)).abs() < 0.5,
+            "b x {} (gap 10 after 50px a)",
+            b.x
+        );
         assert!((c.x - (a.x + 120.0)).abs() < 0.5, "c x {}", c.x);
     }
 
@@ -26240,7 +29890,11 @@ mod tests {
         );
         // Two per line: a b / c d. Column gap 10, row gap 20.
         assert!((b.x - (a.x + 60.0)).abs() < 0.5, "b x {}", b.x);
-        assert!((c.y - (a.y + 40.0)).abs() < 0.5, "c y {} (20px row gap)", c.y);
+        assert!(
+            (c.y - (a.y + 40.0)).abs() < 0.5,
+            "c y {} (20px row gap)",
+            c.y
+        );
         assert!((d.x - (c.x + 60.0)).abs() < 0.5, "d x {}", d.x);
         assert!((d.y - (c.y)).abs() < 0.5, "d y {}", d.y);
     }
@@ -26273,9 +29927,8 @@ mod tests {
 
     #[test]
     fn record98_grid_auto_fit_explicit() {
-        let dom = parse_html(
-            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); width: 1000px; } .a, .b { height: 20px; }",
         );
@@ -26307,9 +29960,8 @@ mod tests {
 
     #[test]
     fn record98_place_content_center() {
-        let dom = parse_html(
-            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .grid { display: grid; grid-template-columns: 50px 50px; place-content: center; width: 200px; height: 200px; } .a, .b { height: 20px; }",
         );
@@ -26329,9 +29981,8 @@ mod tests {
 
     #[test]
     fn record98_place_self_center() {
-        let dom = parse_html(
-            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .grid { display: grid; grid-template-columns: 100px 100px; width: 200px; height: 200px; } .a { width: 50px; height: 50px; place-self: center; } .b { width: 50px; height: 50px; }",
         );
@@ -26367,9 +30018,8 @@ mod tests {
 
     #[test]
     fn record98_place_content_two_values() {
-        let dom = parse_html(
-            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .grid { display: grid; grid-template-columns: 50px 50px; place-content: end space-between; width: 200px; height: 200px; } .a, .b { height: 20px; }",
         );
@@ -26391,12 +30041,18 @@ mod tests {
     #[test]
     fn record98_aspect_ratio_auto_with_ratio() {
         let dom = parse_html(r#"<div class="box"></div>"#);
-        let sheet = Stylesheet::parse("body { margin: 0; } .box { width: 160px; aspect-ratio: auto 16 / 9; }");
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .box { width: 160px; aspect-ratio: auto 16 / 9; }",
+        );
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let b = record98_at(&tree, &dom, root, "box");
-        assert!((b.height - 90.0).abs() < 0.5, "height {} (160 at 16/9)", b.height);
+        assert!(
+            (b.height - 90.0).abs() < 0.5,
+            "height {} (160 at 16/9)",
+            b.height
+        );
     }
 
     #[test]
@@ -26442,9 +30098,8 @@ mod tests {
 
     #[test]
     fn record98_grid_negative_line_span() {
-        let dom = parse_html(
-            r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="grid"><div class="a">A</div><div class="b">B</div></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .grid { display: grid; grid-template-columns: 100px 100px 100px; width: 300px; } .a { grid-column: 1 / -1; height: 20px; } .b { height: 20px; }",
         );
@@ -26452,7 +30107,11 @@ mod tests {
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let a = record98_at(&tree, &dom, root, "a");
-        assert!((a.width - 300.0).abs() < 0.5, "a width {} (spans all 3 tracks)", a.width);
+        assert!(
+            (a.width - 300.0).abs() < 0.5,
+            "a width {} (spans all 3 tracks)",
+            a.width
+        );
         assert!((a.x - 0.0).abs() < 0.5, "a x {}", a.x);
     }
 
@@ -26482,7 +30141,9 @@ mod tests {
 
     #[test]
     fn record98_flex_basis_content() {
-        let dom = parse_html(r#"<div class="row"><div class="a">Hello world, this is long</div><div class="b">B</div></div>"#);
+        let dom = parse_html(
+            r#"<div class="row"><div class="a">Hello world, this is long</div><div class="b">B</div></div>"#,
+        );
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .row { display: flex; width: 300px; } .a { flex-basis: content; height: 20px; } .b { width: 50px; height: 20px; }",
         );
@@ -26492,14 +30153,17 @@ mod tests {
         let a = record98_at(&tree, &dom, root, "a");
         // `content` sizes to the text, not to zero: the box must be
         // wider than a bare flex-basis fallback would give it.
-        assert!(a.width > 50.0, "a width {} (content-sized, not collapsed)", a.width);
+        assert!(
+            a.width > 50.0,
+            "a width {} (content-sized, not collapsed)",
+            a.width
+        );
     }
 
     #[test]
     fn record98_flex_basis_grow_interplay() {
-        let dom = parse_html(
-            r#"<div class="row"><div class="a">A</div><div class="b">B</div></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="row"><div class="a">A</div><div class="b">B</div></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .row { display: flex; width: 300px; } .a, .b { flex-basis: 100px; flex-grow: 1; height: 20px; }",
         );
@@ -26584,7 +30248,9 @@ mod tests {
         let dom = parse_html(
             r#"<table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>"#,
         );
-        let sheet = Stylesheet::parse("body { margin: 0; } table { width: 200px; } td { width: 100px; height: 20px; }");
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } table { width: 200px; } td { width: 100px; height: 20px; }",
+        );
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         // Cells hold text leaves; the cell boxes are their parents.
@@ -26593,9 +30259,9 @@ mod tests {
                 .boxes
                 .iter()
                 .find(|b| {
-                    b.text.as_ref().is_some_and(|t| {
-                        t.spans.iter().any(|s| s.text.trim() == text)
-                    })
+                    b.text
+                        .as_ref()
+                        .is_some_and(|t| t.spans.iter().any(|s| s.text.trim() == text))
                 })
                 .unwrap();
             let parent = leaf.parent.unwrap();
@@ -26605,18 +30271,393 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        let (a, b, c, d) = (
-            cell_of("A"),
-            cell_of("B"),
-            cell_of("C"),
-            cell_of("D"),
-        );
+        let (a, b, c, d) = (cell_of("A"), cell_of("B"), cell_of("C"), cell_of("D"));
         assert!((b.x - 100.0).abs() < 0.5, "B right of A: B x {}", b.x);
         assert!((b.y - a.y).abs() < 0.5, "B same row as A: B y {}", b.y);
         // Row height 22: 20px content + the UA sheet's 1px td
         // padding top and bottom.
         assert!((c.y - 22.0).abs() < 0.5, "C second row: C y {}", c.y);
         assert!((d.x - 100.0).abs() < 0.5, "D right of C: D x {}", d.x);
+    }
+
+    // ---- Stage 2: root % chain, tables, calc, intrinsic, breaks ----
+
+    fn stage2_tree(html: &str, css: &str) -> (Dom, LayoutTree) {
+        let dom = parse_html(html);
+        let sheet = Stylesheet::parse(css);
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        (dom, tree)
+    }
+
+    fn stage2_at(tree: &LayoutTree, dom: &Dom, class: &str) -> LayoutBox {
+        record98_at(tree, dom, dom.root().unwrap(), class)
+    }
+
+    #[test]
+    fn stage2_root_percent_height_chain() {
+        let (dom, tree) = stage2_tree(
+            r#"<div class="child"></div>"#,
+            "html, body { height: 100%; margin: 0; } .child { height: 100%; }",
+        );
+        let child = stage2_at(&tree, &dom, "child");
+        assert!(
+            (child.height - 600.0).abs() < 0.5,
+            "child height {}",
+            child.height
+        );
+        // min-height: 100% resolves through the same chain.
+        let (dom, tree) = stage2_tree(
+            r#"<div class="child"></div>"#,
+            "html, body { height: 100%; margin: 0; } .child { min-height: 100%; }",
+        );
+        let child = stage2_at(&tree, &dom, "child");
+        assert!(
+            (child.height - 600.0).abs() < 0.5,
+            "min-height child {}",
+            child.height
+        );
+        // html height:auto must NOT force-fill the viewport.
+        let (dom, tree) = stage2_tree(
+            r#"<div class="child">hi</div>"#,
+            "body { margin: 0; } .child { height: 40px; }",
+        );
+        let html = box_for(&tree, &dom, "html");
+        assert!(html.height < 100.0, "auto html height {}", html.height);
+    }
+
+    #[test]
+    fn stage2_table_auto_distribution_shared_columns() {
+        let (dom, tree) = stage2_tree(
+            r#"<table><tr><td class="a">aaaaaaaaaaaaaaaaaaaa</td><td class="b">bb</td></tr><tr><td class="c">cc</td><td class="d">dd</td></tr></table>"#,
+            "body { margin: 0; } table { width: 400px; } td { padding: 0; }",
+        );
+        let (a, b, c, d) = (
+            stage2_at(&tree, &dom, "a"),
+            stage2_at(&tree, &dom, "b"),
+            stage2_at(&tree, &dom, "c"),
+            stage2_at(&tree, &dom, "d"),
+        );
+        assert!(
+            (a.width - c.width).abs() < 0.5,
+            "shared col1 {} vs {}",
+            a.width,
+            c.width
+        );
+        assert!((b.x - d.x).abs() < 0.5, "shared col2 x {} vs {}", b.x, d.x);
+        assert!(
+            (a.width + b.width - 400.0).abs() < 1.0,
+            "fills table {}+{}",
+            a.width,
+            b.width
+        );
+        assert!(
+            a.width > b.width,
+            "wider content gets more: {} vs {}",
+            a.width,
+            b.width
+        );
+    }
+
+    #[test]
+    fn stage2_table_colspan_rowspan() {
+        let (dom, tree) = stage2_tree(
+            r#"<table><tr><td class="wide" colspan="2">wide</td><td class="tall" rowspan="2">tall</td></tr><tr><td class="a">a</td><td class="b">b</td></tr></table>"#,
+            "body { margin: 0; } table { width: 300px; } td { padding: 0; height: 20px; }",
+        );
+        let (wide, tall, a, b) = (
+            stage2_at(&tree, &dom, "wide"),
+            stage2_at(&tree, &dom, "tall"),
+            stage2_at(&tree, &dom, "a"),
+            stage2_at(&tree, &dom, "b"),
+        );
+        assert!(
+            (wide.width - (a.width + b.width)).abs() < 1.0,
+            "colspan width {} vs {}+{}",
+            wide.width,
+            a.width,
+            b.width
+        );
+        assert!(
+            (tall.x - (a.x + a.width + b.width)).abs() < 1.0,
+            "tall x {}",
+            tall.x
+        );
+        assert!(
+            (tall.height - 40.0).abs() < 1.0,
+            "rowspan height {}",
+            tall.height
+        );
+        assert!((a.y - 20.0).abs() < 0.5, "second row y {}", a.y);
+    }
+
+    #[test]
+    fn stage2_table_fixed_layout() {
+        let (dom, tree) = stage2_tree(
+            r#"<table><tr><td class="a">a</td><td class="b">b</td><td class="c">c</td></tr><tr><td class="d">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</td><td class="e">e</td><td class="f">f</td></tr></table>"#,
+            "body { margin: 0; } table { width: 300px; table-layout: fixed; } td { padding: 0; } .a { width: 50px; }",
+        );
+        let (a, b, c, d) = (
+            stage2_at(&tree, &dom, "a"),
+            stage2_at(&tree, &dom, "b"),
+            stage2_at(&tree, &dom, "c"),
+            stage2_at(&tree, &dom, "d"),
+        );
+        assert!((a.width - 50.0).abs() < 0.5, "fixed col1 {}", a.width);
+        assert!((b.width - 125.0).abs() < 0.5, "fixed col2 {}", b.width);
+        assert!((c.width - 125.0).abs() < 0.5, "fixed col3 {}", c.width);
+        assert!(
+            (d.width - 50.0).abs() < 0.5,
+            "long content must not widen: {}",
+            d.width
+        );
+    }
+
+    #[test]
+    fn stage2_table_percent_over_100_scales() {
+        let (dom, tree) = stage2_tree(
+            r#"<table><tr><td class="a">a</td><td class="b">b</td></tr></table>"#,
+            "body { margin: 0; } table { width: 200px; } td { padding: 0; width: 80%; }",
+        );
+        let (a, b) = (stage2_at(&tree, &dom, "a"), stage2_at(&tree, &dom, "b"));
+        assert!(
+            (a.width - 100.0).abs() < 1.0,
+            "80%+80% scales: a {}",
+            a.width
+        );
+        assert!((b.width - 100.0).abs() < 1.0, "b {}", b.width);
+        assert!((b.x - 100.0).abs() < 1.0, "b x {}", b.x);
+    }
+
+    #[test]
+    fn stage2_table_caption_tfoot_order_and_spacing() {
+        let (dom, tree) = stage2_tree(
+            r#"<table><caption class="cap">cap</caption><tfoot><tr><td class="foot">f</td></tr></tfoot><tbody><tr><td class="body">b</td></tr></tbody><thead><tr><td class="head">h</td></tr></thead></table>"#,
+            "body { margin: 0; } td { padding: 0; height: 20px; } caption { caption-side: bottom; }",
+        );
+        let (head, body, foot, cap) = (
+            stage2_at(&tree, &dom, "head"),
+            stage2_at(&tree, &dom, "body"),
+            stage2_at(&tree, &dom, "foot"),
+            stage2_at(&tree, &dom, "cap"),
+        );
+        assert!(
+            head.y < body.y && body.y < foot.y && foot.y < cap.y,
+            "order head {} body {} foot {} cap {}",
+            head.y,
+            body.y,
+            foot.y,
+            cap.y
+        );
+        // border-spacing consumed (separate model), ignored when collapsed.
+        let (dom, tree) = stage2_tree(
+            r#"<table><tr><td class="a">a</td><td class="b">b</td></tr><tr><td class="c">c</td><td class="d">d</td></tr></table>"#,
+            "body { margin: 0; } table { border-spacing: 10px; } td { padding: 0; width: 50px; height: 20px; }",
+        );
+        let (a, b, c) = (
+            stage2_at(&tree, &dom, "a"),
+            stage2_at(&tree, &dom, "b"),
+            stage2_at(&tree, &dom, "c"),
+        );
+        assert!(
+            (a.x - 10.0).abs() < 0.5 && (b.x - 70.0).abs() < 0.5,
+            "spacing x {} {}",
+            a.x,
+            b.x
+        );
+        assert!((c.y - 40.0).abs() < 0.5, "spacing y {}", c.y);
+        let (dom, tree) = stage2_tree(
+            r#"<table><tr><td class="a">a</td><td class="b">b</td></tr></table>"#,
+            "body { margin: 0; } table { border-spacing: 10px; border-collapse: collapse; } td { padding: 0; width: 50px; height: 20px; }",
+        );
+        let b = stage2_at(&tree, &dom, "b");
+        assert!(
+            (b.x - 50.0).abs() < 0.5,
+            "collapsed spacing ignored: b x {}",
+            b.x
+        );
+    }
+
+    #[test]
+    fn stage2_table_presentational_attrs_and_anonymous() {
+        let (dom, tree) = stage2_tree(
+            r#"<table width="200" cellspacing="0" cellpadding="5" border="1"><tr><td class="a" width="50%" align="right" valign="top">a</td><td class="b">b</td></tr></table>"#,
+            "body { margin: 0; }",
+        );
+        let a = stage2_at(&tree, &dom, "a");
+        assert!(
+            (a.width - 100.0).abs() < 1.0,
+            "attr width 50% of 200: {}",
+            a.width
+        );
+        assert_eq!(a.style.padding, [Spacing::Px(5.0); 4], "cellpadding");
+        assert_eq!(
+            a.style.border.widths,
+            [CssLength::Px(1.0); 4],
+            "border attr cell border"
+        );
+        assert_eq!(a.style.text_align, TextAlign::Right, "align attr");
+        assert_eq!(a.style.vertical_align, VerticalAlign::Top, "valign attr");
+        // Anonymous boxes: stray cells share a row; orphan cells
+        // in a div share an anonymous table.
+        let (dom, tree) = stage2_tree(
+            r#"<table><td class="a">a</td><td class="b">b</td></table><div><span class="c" style="display: table-cell">c</span><span class="d" style="display: table-cell">d</span></div>"#,
+            "body { margin: 0; } td { padding: 0; width: 60px; }",
+        );
+        let (a, b, c, d) = (
+            stage2_at(&tree, &dom, "a"),
+            stage2_at(&tree, &dom, "b"),
+            stage2_at(&tree, &dom, "c"),
+            stage2_at(&tree, &dom, "d"),
+        );
+        assert!(
+            (b.x - 60.0).abs() < 0.5 && (b.y - a.y).abs() < 0.5,
+            "stray cells row {} {}",
+            b.x,
+            b.y
+        );
+        assert!(
+            d.x > c.x && (d.y - c.y).abs() < 0.5,
+            "orphan cells row {} {}",
+            d.x,
+            d.y
+        );
+    }
+
+    #[test]
+    fn stage2_table_cell_vertical_align() {
+        let (dom, tree) = stage2_tree(
+            r#"<table><tr><td class="tall">x</td><td class="bot">y</td><td class="top">z</td></tr></table>"#,
+            "body { margin: 0; } td { padding: 0; width: 50px; } .tall { height: 60px; vertical-align: top; } .bot { vertical-align: bottom; } .top { vertical-align: top; }",
+        );
+        let leaf_y = |class: &str| {
+            let cell = stage2_at(&tree, &dom, class);
+            tree.boxes
+                .iter()
+                .find(|b| b.text.is_some() && b.parent == cell.dom)
+                .map(|b| b.y)
+                .unwrap_or(cell.y)
+        };
+        assert!(leaf_y("bot") > 30.0, "bottom content y {}", leaf_y("bot"));
+        assert!(leaf_y("top") < 5.0, "top content y {}", leaf_y("top"));
+        let bot = stage2_at(&tree, &dom, "bot");
+        assert!(
+            (bot.height - 60.0).abs() < 0.5,
+            "cell fills row {}",
+            bot.height
+        );
+    }
+
+    #[test]
+    fn stage2_mixed_calc_sizing() {
+        let (dom, tree) = stage2_tree(
+            r#"<div class="p"><div class="a"></div><div class="b"></div><div class="c"></div></div><div class="row"><div class="d"></div><div class="e"></div></div>"#,
+            "body { margin: 0; } .p { width: 400px; height: 200px; } \
+             .a { width: calc(100% - 20px); height: calc(50% + 10px); } \
+             .b { width: 100px; min-width: calc(50% + 300px); height: 10px; } \
+             .c { width: 1000px; max-width: calc(100% - 100px); height: 10px; } \
+             .row { display: flex; width: 400px; } \
+             .d { flex-basis: calc(50% - 10px); height: 10px; } .e { width: 50px; height: 10px; }",
+        );
+        let (a, b, c, d) = (
+            stage2_at(&tree, &dom, "a"),
+            stage2_at(&tree, &dom, "b"),
+            stage2_at(&tree, &dom, "c"),
+            stage2_at(&tree, &dom, "d"),
+        );
+        assert!((a.width - 380.0).abs() < 0.5, "calc width {}", a.width);
+        assert!((a.height - 110.0).abs() < 0.5, "calc height {}", a.height);
+        assert!((b.width - 500.0).abs() < 0.5, "calc min-width {}", b.width);
+        assert!((c.width - 300.0).abs() < 0.5, "calc max-width {}", c.width);
+        assert!((d.width - 190.0).abs() < 0.5, "calc flex-basis {}", d.width);
+    }
+
+    #[test]
+    fn stage2_intrinsic_keywords_and_fit_content() {
+        // min-width: min-content forces overflow of a narrow parent.
+        let (dom, tree) = stage2_tree(
+            r#"<div class="p"><div class="a">aaaaaaaaaaaaaaaaaaaa</div></div>"#,
+            "body { margin: 0; } .p { width: 50px; } .a { min-width: min-content; }",
+        );
+        let a = stage2_at(&tree, &dom, "a");
+        assert!(a.width > 100.0, "min-width min-content {}", a.width);
+        // max-width: min-content caps at the longest word.
+        let (dom, tree) = stage2_tree(
+            r#"<div class="a">hello wonderfulworld</div><div class="b">hello wonderfulworld</div>"#,
+            "body { margin: 0; } .a { max-width: min-content; } .b { width: max-content; }",
+        );
+        let (a, b) = (stage2_at(&tree, &dom, "a"), stage2_at(&tree, &dom, "b"));
+        assert!(
+            a.width < b.width - 20.0,
+            "max-width min-content {} vs max {}",
+            a.width,
+            b.width
+        );
+        // fit-content(<lp>) caps shrink-to-fit at the limit.
+        let (dom, tree) = stage2_tree(
+            r#"<div class="a">hello wonderfulworld</div><div class="b">hi</div>"#,
+            "body { margin: 0; } .a { width: fit-content(150px); } .b { width: fit-content(500px); }",
+        );
+        let (a, b) = (stage2_at(&tree, &dom, "a"), stage2_at(&tree, &dom, "b"));
+        assert!(
+            a.width <= 150.5 && a.width > 100.0,
+            "fit-content(150px) {}",
+            a.width
+        );
+        assert!(b.width < 60.0, "fit-content(500px) short text {}", b.width);
+        // flex-basis: content ignores width.
+        let (dom, tree) = stage2_tree(
+            r#"<div class="row"><div class="a">hi</div><div class="b">there</div></div>"#,
+            "body { margin: 0; } .row { display: flex; width: 400px; } .a { width: 200px; flex-basis: content; }",
+        );
+        let (a, b) = (stage2_at(&tree, &dom, "a"), stage2_at(&tree, &dom, "b"));
+        assert!(
+            a.width < 60.0,
+            "flex-basis content ignores width: {}",
+            a.width
+        );
+        assert!(b.x < 60.0, "next item after content basis: {}", b.x);
+    }
+
+    #[test]
+    fn stage2_word_break_min_content() {
+        let width_of = |css: &str, text: &str| -> f32 {
+            let (dom, tree) = stage2_tree(
+                &format!(r#"<div class="a">{text}</div>"#),
+                &format!("body {{ margin: 0; }} .a {{ width: min-content; {css} }}"),
+            );
+            stage2_at(&tree, &dom, "a").width
+        };
+        let normal = width_of("", "aaaaaaaaaaaaaaaaaaaa");
+        let break_all = width_of("word-break: break-all;", "aaaaaaaaaaaaaaaaaaaa");
+        let anywhere = width_of("overflow-wrap: anywhere;", "aaaaaaaaaaaaaaaaaaaa");
+        let break_word = width_of("overflow-wrap: break-word;", "aaaaaaaaaaaaaaaaaaaa");
+        assert!(
+            break_all < normal / 4.0,
+            "break-all {break_all} vs normal {normal}"
+        );
+        assert!(
+            anywhere < normal / 4.0,
+            "anywhere {anywhere} vs normal {normal}"
+        );
+        // break-word does NOT shrink min-content (spec).
+        assert!(
+            (break_word - normal).abs() < 1.0,
+            "break-word {break_word} vs normal {normal}"
+        );
+        // Hyphen and slash are soft breaks in min-content.
+        let hyphen = width_of("", "hello-wonderfulworld");
+        let joined = width_of("", "hellowonderfulworld");
+        assert!(hyphen < joined - 10.0, "hyphen {hyphen} vs joined {joined}");
+        let slash = width_of("", "hello/wonderfulworld");
+        assert!(slash < joined - 10.0, "slash {slash} vs joined {joined}");
+        // CJK breaks between characters; keep-all forbids it.
+        let cjk = width_of("", "\u{4e2d}\u{6587}\u{4e2d}\u{6587}\u{4e2d}\u{6587}");
+        let keep_all = width_of(
+            "word-break: keep-all;",
+            "\u{4e2d}\u{6587}\u{4e2d}\u{6587}\u{4e2d}\u{6587}",
+        );
+        assert!(cjk < keep_all / 2.0, "cjk {cjk} vs keep-all {keep_all}");
     }
 
     #[test]
@@ -26653,10 +30694,7 @@ mod tests {
         let tall = find_by_class(&dom, root, "tall").unwrap();
         let tall_box = tree.boxes.iter().find(|b| b.dom == Some(tall)).unwrap();
         assert_eq!(tall_box.clip, Some([8.0, 8.0, 200.0, 100.0]));
-        assert_eq!(
-            tall_box.clip_radii.map(|r| r.top_left),
-            Some((19.0, 19.0))
-        );
+        assert_eq!(tall_box.clip_radii.map(|r| r.top_left), Some((19.0, 19.0)));
     }
 
     #[test]
@@ -26664,9 +30702,8 @@ mod tests {
         // `inset(50%)` — the visually-hidden idiom — clips to an
         // empty rect.
         let dom = parse_html(r#"<div class="clip">hello</div>"#);
-        let sheet = Stylesheet::parse(
-            ".clip { width: 200px; height: 100px; clip-path: inset(50%); }",
-        );
+        let sheet =
+            Stylesheet::parse(".clip { width: 200px; height: 100px; clip-path: inset(50%); }");
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
@@ -26880,9 +30917,9 @@ mod tests {
             .boxes
             .iter()
             .find(|b| {
-                b.text.as_ref().is_some_and(|t| {
-                    t.spans.iter().any(|s| s.text.contains("Hello"))
-                })
+                b.text
+                    .as_ref()
+                    .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("Hello")))
             })
             .expect("text leaf exists");
         let text: String = leaf
@@ -26890,7 +30927,10 @@ mod tests {
             .as_ref()
             .map(|t| t.spans.iter().map(|s| s.text.as_str()).collect())
             .unwrap_or_default();
-        assert!(text.ends_with('\u{2026}'), "leaf text ends with ellipsis: {text:?}");
+        assert!(
+            text.ends_with('\u{2026}'),
+            "leaf text ends with ellipsis: {text:?}"
+        );
         let max_x = leaf
             .glyphs
             .iter()
@@ -26906,9 +30946,9 @@ mod tests {
             .boxes
             .iter()
             .find(|b| {
-                b.text.as_ref().is_some_and(|t| {
-                    t.spans.iter().any(|s| s.text.contains(needle))
-                })
+                b.text
+                    .as_ref()
+                    .is_some_and(|t| t.spans.iter().any(|s| s.text.contains(needle)))
             })
             .expect("text leaf exists");
         let text: String = leaf
@@ -26931,7 +30971,10 @@ mod tests {
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let (text, glyphs) = leaf_text_of(&tree, "Hello");
-        assert_eq!(text, "Hello world this is a long line", "clip keeps full text");
+        assert_eq!(
+            text, "Hello world this is a long line",
+            "clip keeps full text"
+        );
         let max_x = glyphs.iter().map(|g| g.x).fold(f32::NEG_INFINITY, f32::max);
         assert!(max_x > 100.0, "clip glyphs overflow: max_x {max_x}");
     }
@@ -26949,7 +30992,10 @@ mod tests {
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let (text, _) = leaf_text_of(&tree, "Hello");
-        assert_eq!(text, "Hello world this is a long line", "visible keeps full text");
+        assert_eq!(
+            text, "Hello world this is a long line",
+            "visible keeps full text"
+        );
     }
 
     #[test]
@@ -27010,10 +31056,17 @@ mod tests {
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let (text, _) = leaf_text_of(&tree, "one");
-        assert!(text.ends_with('\u{2026}'), "clamped text ends with ellipsis: {text:?}");
+        assert!(
+            text.ends_with('\u{2026}'),
+            "clamped text ends with ellipsis: {text:?}"
+        );
         let root = dom.root().unwrap();
         let t = record98_at(&tree, &dom, root, "t");
-        assert!((t.height - 60.0).abs() < 0.5, "box is three lines tall: {}", t.height);
+        assert!(
+            (t.height - 60.0).abs() < 0.5,
+            "box is three lines tall: {}",
+            t.height
+        );
     }
 
     #[test]
@@ -27043,7 +31096,10 @@ mod tests {
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let (text, glyphs) = leaf_text_of(&tree, "one");
-        assert!(!text.ends_with('\u{2026}'), "visible overflow not clamped: {text:?}");
+        assert!(
+            !text.ends_with('\u{2026}'),
+            "visible overflow not clamped: {text:?}"
+        );
         let max_y = glyphs.iter().map(|g| g.y).fold(f32::NEG_INFINITY, f32::max);
         assert!(max_y > 68.0, "all six lines present: max_y {max_y}");
     }
@@ -27106,10 +31162,32 @@ mod tests {
             record98_at(&tree, &dom, root, "b"),
             record98_at(&tree, &dom, root, "c"),
         );
-        assert!((b.y - a.y).abs() < 0.5, "b same row: a y {} b y {}", a.y, b.y);
-        assert!((c.y - a.y).abs() < 0.5, "c same row: a y {} c y {}", a.y, c.y);
-        assert!(b.x >= a.x + a.width - 0.5, "b right of a: a {}+{} b {}", a.x, a.width, b.x);
-        assert!(c.x >= b.x + b.width - 0.5, "c right of b: b {}+{} c {}", b.x, b.width, c.x);
+        assert!(
+            (b.y - a.y).abs() < 0.5,
+            "b same row: a y {} b y {}",
+            a.y,
+            b.y
+        );
+        assert!(
+            (c.y - a.y).abs() < 0.5,
+            "c same row: a y {} c y {}",
+            a.y,
+            c.y
+        );
+        assert!(
+            b.x >= a.x + a.width - 0.5,
+            "b right of a: a {}+{} b {}",
+            a.x,
+            a.width,
+            b.x
+        );
+        assert!(
+            c.x >= b.x + b.width - 0.5,
+            "c right of b: b {}+{} c {}",
+            b.x,
+            b.width,
+            c.x
+        );
         let ul = record98_at(&tree, &dom, root, "scopes");
         assert!(
             ul.width >= c.x + c.width - ul.x - 0.5,
@@ -27145,14 +31223,17 @@ mod tests {
         // `width: min-content` on "hello world" is the longest
         // word ("hello", ~40px at 16px), not the whole phrase.
         let dom = parse_html(r#"<div class="t">hello world</div>"#);
-        let sheet = Stylesheet::parse(
-            "body { margin: 0; } .t { width: min-content; font-size: 16px; }",
-        );
+        let sheet =
+            Stylesheet::parse("body { margin: 0; } .t { width: min-content; font-size: 16px; }");
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let t = record98_at(&tree, &dom, root, "t");
-        assert!(t.width > 20.0 && t.width < 60.0, "min-content width {}", t.width);
+        assert!(
+            t.width > 20.0 && t.width < 60.0,
+            "min-content width {}",
+            t.width
+        );
     }
 
     #[test]
@@ -27161,14 +31242,17 @@ mod tests {
         // phrase on one line (~85px at 16px), not the wrapped
         // width.
         let dom = parse_html(r#"<div class="t">hello world</div>"#);
-        let sheet = Stylesheet::parse(
-            "body { margin: 0; } .t { width: max-content; font-size: 16px; }",
-        );
+        let sheet =
+            Stylesheet::parse("body { margin: 0; } .t { width: max-content; font-size: 16px; }");
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let t = record98_at(&tree, &dom, root, "t");
-        assert!(t.width > 70.0 && t.width < 120.0, "max-content width {}", t.width);
+        assert!(
+            t.width > 70.0 && t.width < 120.0,
+            "max-content width {}",
+            t.width
+        );
     }
 
     #[test]
@@ -27184,7 +31268,11 @@ mod tests {
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let t = record98_at(&tree, &dom, root, "t");
-        assert!(t.width > 40.0 && t.width <= 60.5, "fit-content width {}", t.width);
+        assert!(
+            t.width > 40.0 && t.width <= 60.5,
+            "fit-content width {}",
+            t.width
+        );
     }
 
     #[test]
@@ -27223,9 +31311,21 @@ mod tests {
             record98_at(&tree, &dom, root, "hid"),
             record98_at(&tree, &dom, root, "vis"),
         );
-        assert!((hid.width - 100.0).abs() < 0.5, "hidden keeps width {}", hid.width);
-        assert!((hid.height - 50.0).abs() < 0.5, "hidden keeps height {}", hid.height);
-        assert!((vis.y - 50.0).abs() < 0.5, "visible sibling sits below: y {}", vis.y);
+        assert!(
+            (hid.width - 100.0).abs() < 0.5,
+            "hidden keeps width {}",
+            hid.width
+        );
+        assert!(
+            (hid.height - 50.0).abs() < 0.5,
+            "hidden keeps height {}",
+            hid.height
+        );
+        assert!(
+            (vis.y - 50.0).abs() < 0.5,
+            "visible sibling sits below: y {}",
+            vis.y
+        );
     }
 
     #[test]
@@ -27325,12 +31425,21 @@ mod tests {
         let ic = find_by_class(&dom, root, "ic").unwrap();
         for (i, b) in tree.boxes.iter().enumerate() {
             if b.dom == Some(ic) {
-                eprintln!("box {i}: y={} h={} va={:?}", b.y, b.height, b.style.vertical_align);
+                eprintln!(
+                    "box {i}: y={} h={} va={:?}",
+                    b.y, b.height, b.style.vertical_align
+                );
             }
         }
         for (i, b) in tree.boxes.iter().enumerate() {
             if let Some(text) = &b.text {
-                eprintln!("leaf {i}: atomics={:?}", text.atomics.iter().map(|a| (a.dom, a.vertical_align)).collect::<Vec<_>>());
+                eprintln!(
+                    "leaf {i}: atomics={:?}",
+                    text.atomics
+                        .iter()
+                        .map(|a| (a.dom, a.vertical_align))
+                        .collect::<Vec<_>>()
+                );
             }
         }
     }
@@ -27371,11 +31480,7 @@ mod tests {
         let img_y = |tree: &LayoutTree, dom: &Dom| {
             let root = dom.root().unwrap();
             let ic = find_by_class(dom, root, "ic").unwrap();
-            tree.boxes
-                .iter()
-                .find(|b| b.dom == Some(ic))
-                .unwrap()
-                .y
+            tree.boxes.iter().find(|b| b.dom == Some(ic)).unwrap().y
         };
         let dom_base = parse_html(html);
         let dom_len = parse_html(html);
@@ -27499,7 +31604,10 @@ mod tests {
         let fixed = |tree: &LayoutTree| {
             tree.boxes
                 .iter()
-                .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("fixed")))
+                .find(|b| {
+                    b.dom
+                        .is_some_and(|id| dom.attr(id, "class") == Some("fixed"))
+                })
                 .unwrap()
                 .clone()
         };
@@ -27536,10 +31644,7 @@ mod tests {
         let root = dom.root().unwrap();
         let idx = |class: &str| {
             let id = find_by_class(&dom, root, class).unwrap();
-            tree.boxes
-                .iter()
-                .position(|b| b.dom == Some(id))
-                .unwrap()
+            tree.boxes.iter().position(|b| b.dom == Some(id)).unwrap()
         };
         let order = tree.paint_order();
         let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
@@ -27579,7 +31684,11 @@ mod tests {
                 .map(|b| b.y)
                 .unwrap()
         };
-        assert_eq!(stick_y(&tree), 550.0, "stuck 10px above viewport bottom at rest");
+        assert_eq!(
+            stick_y(&tree),
+            550.0,
+            "stuck 10px above viewport bottom at rest"
+        );
         tree.set_viewport_scroll(0.0, 1500.0);
         assert_eq!(stick_y(&tree), 1860.0, "in flow once scrolled into view");
     }
@@ -27604,7 +31713,11 @@ mod tests {
                 .map(|b| b.x)
                 .unwrap()
         };
-        assert_eq!(stick_x(&tree), 750.0, "stuck 10px left of viewport right edge at rest");
+        assert_eq!(
+            stick_x(&tree),
+            750.0,
+            "stuck 10px left of viewport right edge at rest"
+        );
         tree.set_viewport_scroll(1500.0, 0.0);
         assert_eq!(stick_x(&tree), 1860.0, "in flow once scrolled into view");
     }
@@ -27630,7 +31743,10 @@ mod tests {
             .find(|b| b.dom == Some(stick_id))
             .map(|b| b.y)
             .unwrap();
-        assert_eq!(stick_y, 170.0, "stuck at container bottom minus height, got {stick_y}");
+        assert_eq!(
+            stick_y, 170.0,
+            "stuck at container bottom minus height, got {stick_y}"
+        );
     }
 
     #[test]
@@ -27691,7 +31807,10 @@ mod tests {
         };
         let order = tree.paint_order();
         let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
-        assert!(pos("two") < pos("one"), "z-index 1 paints before z-index 2: {order:?}");
+        assert!(
+            pos("two") < pos("one"),
+            "z-index 1 paints before z-index 2: {order:?}"
+        );
     }
 
     #[test]
@@ -27699,9 +31818,8 @@ mod tests {
         // `z-index: auto` and `z-index: 0` positioned siblings
         // paint in the same Appendix E step, so document order
         // decides — `auto` first here because it comes first.
-        let dom = parse_html(
-            r#"<div class="root"><div class="a">A</div><div class="b">B</div></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="root"><div class="a">A</div><div class="b">B</div></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .root { position: relative; width: 200px; height: 200px; } \
              .a { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: auto; } \
@@ -27716,7 +31834,10 @@ mod tests {
         };
         let order = tree.paint_order();
         let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
-        assert!(pos("a") < pos("b"), "auto before 0 in document order: {order:?}");
+        assert!(
+            pos("a") < pos("b"),
+            "auto before 0 in document order: {order:?}"
+        );
     }
 
     #[test]
@@ -27783,9 +31904,7 @@ mod tests {
         // negative child paints after it (step 2) — the reverse
         // of the `z-index: auto` parent in the audit test, where
         // the parent's box paints in step 8.
-        let dom = parse_html(
-            r#"<div class="root"><div class="neg">N</div></div>"#,
-        );
+        let dom = parse_html(r#"<div class="root"><div class="neg">N</div></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .root { position: relative; width: 200px; height: 200px; z-index: 0; } \
              .neg { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: -1; }",
@@ -27799,7 +31918,10 @@ mod tests {
         };
         let order = tree.paint_order();
         let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
-        assert!(pos("root") < pos("neg"), "context root paints before its negative child: {order:?}");
+        assert!(
+            pos("root") < pos("neg"),
+            "context root paints before its negative child: {order:?}"
+        );
     }
 
     #[test]
@@ -27816,13 +31938,21 @@ mod tests {
         let outer = find_by_class(&dom, root, "outer").unwrap();
         tree.set_scroll_offset(outer, 0.0, 60.0);
         let tall = record98_at(&tree, &dom, root, "tall");
-        assert_eq!(tall.y, -60.0, "tall child shifted up by the scroll offset, got {}", tall.y);
+        assert_eq!(
+            tall.y, -60.0,
+            "tall child shifted up by the scroll offset, got {}",
+            tall.y
+        );
         let leaf = tree
             .boxes
             .iter()
             .find(|b| !b.glyphs.is_empty())
             .expect("text leaf");
-        let g0 = leaf.glyphs.iter().map(|g| g.y).fold(f32::INFINITY, f32::min);
+        let g0 = leaf
+            .glyphs
+            .iter()
+            .map(|g| g.y)
+            .fold(f32::INFINITY, f32::min);
         assert!(g0 < 0.0, "glyphs move with the content: top glyph y {g0}");
     }
 
@@ -27866,7 +31996,11 @@ mod tests {
         tree.set_scroll_offset(outer, 0.0, 10.0);
         tree.set_scroll_offset(inner, 0.0, 20.0);
         let tall = record98_at(&tree, &dom, root, "tall");
-        assert_eq!(tall.y, -30.0, "grandchild shifted by 10 + 20, got {}", tall.y);
+        assert_eq!(
+            tall.y, -30.0,
+            "grandchild shifted by 10 + 20, got {}",
+            tall.y
+        );
     }
 
     #[test]
@@ -27874,9 +32008,8 @@ mod tests {
         // A multicol container with `overflow: hidden` clips its
         // fragmented columns to its own box: a second-column
         // paragraph carries the container's clip.
-        let dom = parse_html(
-            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .cols { column-count: 2; width: 400px; overflow: hidden; }",
         );
@@ -27982,7 +32115,9 @@ mod tests {
         assert_eq!(cols.style.column_rule_color, Some((255, 0, 0, 1.0)));
         let pairs = cols.style.to_pairs();
         assert!(
-            pairs.iter().any(|(k, v)| k == "column-rule" && v == "2px solid #ff0000"),
+            pairs
+                .iter()
+                .any(|(k, v)| k == "column-rule" && v == "2px solid #ff0000"),
             "column-rule serializes: {pairs:?}"
         );
     }
@@ -28003,14 +32138,17 @@ mod tests {
         assert_eq!(cols.style.column_rule_width, CssLength::Px(5.0));
         assert_eq!(cols.style.column_rule_style, BorderStyle::Dashed);
         assert_eq!(cols.style.column_rule_color, None);
-        let plain =
-            LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
-                .expect("layout builds");
+        let plain = LayoutTree::build(&dom, &Stylesheet::parse(""), 800.0, 600.0, Theme::Light)
+            .expect("layout builds");
         let plain_cols = record98_at(&plain, &dom, root, "cols");
         assert_eq!(plain_cols.style.column_rule_style, BorderStyle::None);
         assert_eq!(plain_cols.style.column_rule_width, CssLength::Px(3.0));
         assert!(
-            !plain_cols.style.to_pairs().iter().any(|(k, _)| k == "column-rule"),
+            !plain_cols
+                .style
+                .to_pairs()
+                .iter()
+                .any(|(k, _)| k == "column-rule"),
             "no rule serializes at the initial"
         );
     }
@@ -28039,9 +32177,14 @@ mod tests {
         assert_eq!(geom.column_height, 200.0);
         // No rule geometry for a non-multicol element, or one
         // whose columns have no height.
-        let plain =
-            LayoutTree::build(&dom, &Stylesheet::parse("body { margin: 0; }"), 800.0, 600.0, Theme::Light)
-                .expect("layout builds");
+        let plain = LayoutTree::build(
+            &dom,
+            &Stylesheet::parse("body { margin: 0; }"),
+            800.0,
+            600.0,
+            Theme::Light,
+        )
+        .expect("layout builds");
         let plain_cols = record98_at(&plain, &dom, root, "cols");
         assert_eq!(plain.column_rule_geometry(plain_cols.taffy), None);
     }
@@ -28073,9 +32216,14 @@ mod tests {
                 .any(|(k, v)| k == "backdrop-filter" && v == "blur(5px) brightness(1.2)"),
             "backdrop-filter serializes: {pairs:?}"
         );
-        let plain =
-            LayoutTree::build(&dom, &Stylesheet::parse("body { margin: 0; }"), 800.0, 600.0, Theme::Light)
-                .expect("layout builds");
+        let plain = LayoutTree::build(
+            &dom,
+            &Stylesheet::parse("body { margin: 0; }"),
+            800.0,
+            600.0,
+            Theme::Light,
+        )
+        .expect("layout builds");
         let plain_card = record98_at(&plain, &dom, root, "card");
         assert!(plain_card.style.backdrop_filter.is_empty());
         assert!(
@@ -28118,9 +32266,7 @@ mod tests {
         // BEFORE the parent — behind the parent's backdrop
         // capture, where it would be blurred into the backdrop
         // instead of painting crisply on top of it.
-        let dom = parse_html(
-            r#"<div class="card"><div class="neg">N</div>hello</div>"#,
-        );
+        let dom = parse_html(r#"<div class="card"><div class="neg">N</div>hello</div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .card { backdrop-filter: blur(5px); width: 200px; height: 200px; background-color: #ffffff; } \
              .neg { position: absolute; left: 0; top: 0; width: 50px; height: 50px; z-index: -1; background-color: #ff0000; }",
@@ -28128,7 +32274,10 @@ mod tests {
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let card = record98_at(&tree, &dom, dom.root().unwrap(), "card");
-        assert!(card.is_stacking_context, "backdrop-filter is a stacking context");
+        assert!(
+            card.is_stacking_context,
+            "backdrop-filter is a stacking context"
+        );
         assert!(
             paint_pos(&tree, &dom, "neg") > paint_pos(&tree, &dom, "card"),
             "negative child contained inside the backdrop-filter context"
@@ -28161,9 +32310,8 @@ mod tests {
         // never below the column height), so this pins the
         // horizontal axis: four paragraphs overflow into a third
         // column, and a 208px scroll moves the origin to -208.
-        let dom = parse_html(
-            r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#,
-        );
+        let dom =
+            parse_html(r#"<div class="cols"><p>one</p><p>two</p><p>three</p><p>four</p></div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .cols { column-count: 2; column-rule: 2px solid red; height: 60px; overflow: auto; width: 400px; }",
         );
@@ -28293,10 +32441,7 @@ mod tests {
         );
         let last = glyphs.last().unwrap();
         assert_eq!(
-            tree.point_to_boundary(
-                last.x + last.advance + 5.0,
-                last.line_top + 1.0
-            ),
+            tree.point_to_boundary(last.x + last.advance + 5.0, last.line_top + 1.0),
             Some((node, 11)),
             "past the last glyph is the end of the text"
         );
@@ -28459,7 +32604,8 @@ mod tests {
             .boxes
             .iter()
             .filter(|b| {
-                b.dom.is_some_and(|id| dom.attr(id, "class") == Some("secret"))
+                b.dom
+                    .is_some_and(|id| dom.attr(id, "class") == Some("secret"))
             })
             .collect();
         assert_eq!(secret_boxes.len(), 3, "two shadow + one page secret");
@@ -28473,7 +32619,6 @@ mod tests {
             .count();
         assert_eq!((reds, blues), (2, 1), "encapsulation both ways");
     }
-
 
     /// Shadow DOM completion: `::slotted()` styles assigned
     /// light children (outer author declarations still win),
@@ -28551,7 +32696,10 @@ mod tests {
         let inners: Vec<&LayoutBox> = tree
             .boxes
             .iter()
-            .filter(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("inner")))
+            .filter(|b| {
+                b.dom
+                    .is_some_and(|id| dom.attr(id, "class") == Some("inner"))
+            })
             .collect();
         assert_eq!(inners.len(), 2);
         for inner in inners {
@@ -28576,14 +32724,14 @@ mod tests {
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let root = dom.root().unwrap();
         let cols = find_by_class(&dom, root, "cols").unwrap();
-        let size = tree.scrollable_size(cols).expect("cols is a scroll container");
+        let size = tree
+            .scrollable_size(cols)
+            .expect("cols is a scroll container");
         assert!(
             size.0 > 0.0,
             "extra columns overflow horizontally: scrollable size {size:?}"
         );
     }
-
-
 
     #[test]
     fn record179_line_height_factor_inherits_as_factor() {
@@ -28613,6 +32761,280 @@ mod tests {
         assert_eq!(styles.get(&ps[1]).unwrap().line_height, 20.0);
     }
 
+    // ---- Stage 3 text -------------------------------------------------
+
+    fn stage3_tree(html: &str) -> LayoutTree {
+        let dom = parse_html(html);
+        let sheet = Stylesheet::parse("");
+        LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds")
+    }
+
+    fn stage3_leaf(tree: &LayoutTree) -> &LayoutBox {
+        tree.boxes
+            .iter()
+            .filter(|b| b.text.as_ref().is_some_and(|t| t.shaped.is_some()))
+            .max_by_key(|b| {
+                b.text
+                    .as_ref()
+                    .map(|t| t.spans.iter().map(|s| s.text.len()).sum::<usize>())
+                    .unwrap_or(0)
+            })
+            .expect("shaped text leaf")
+    }
+
+    fn stage3_width(html: &str) -> f32 {
+        let tree = stage3_tree(html);
+        stage3_leaf(&tree)
+            .text
+            .as_ref()
+            .unwrap()
+            .shaped
+            .as_ref()
+            .unwrap()
+            .max_content
+    }
+
+    #[test]
+    fn stage3_per_span_font_attrs_change_width() {
+        let text = "WiiilllmmmWW";
+        let sans = stage3_width(&format!(
+            r#"<div style="font-family: sans-serif; font-size: 32px;">{text}</div>"#
+        ));
+        let serif = stage3_width(&format!(
+            r#"<div style="font-family: serif; font-size: 32px;">{text}</div>"#
+        ));
+        let mono = stage3_width(&format!(
+            r#"<div style="font-family: monospace; font-size: 32px;">{text}</div>"#
+        ));
+        // Italic vs normal in a family that ships an italic face
+        // in the sandbox (generic sans resolves to DejaVu Sans,
+        // which has no oblique here and correctly reuses upright).
+        let liberation = stage3_width(&format!(
+            r#"<div style="font-family: 'Liberation Sans'; font-size: 32px;">{text}</div>"#
+        ));
+        let italic = stage3_width(&format!(
+            r#"<div style="font-family: 'Liberation Sans'; font-style: italic; font-size: 32px;">{text}</div>"#
+        ));
+        let bold = stage3_width(&format!(
+            r#"<div style="font-family: sans-serif; font-weight: 700; font-size: 32px;">{text}</div>"#
+        ));
+        assert!((serif - sans).abs() > 1.0, "serif {serif} vs sans {sans}");
+        assert!((mono - sans).abs() > 1.0, "mono {mono} vs sans {sans}");
+        assert!((italic - liberation).abs() > 0.1, "italic {italic} vs liberation {liberation}");
+        assert!(bold > sans + 0.5, "bold {bold} vs sans {sans}");
+        // Per-span size: <small>/<sup> spans shape smaller inside
+        // one leaf, and sup is raised.
+        let plain = stage3_width(r#"<div style="font-size: 32px;">MMMMMMMM</div>"#);
+        let small = stage3_width(r#"<div style="font-size: 32px;">MMMM<small>MMMM</small></div>"#);
+        assert!(small < plain - 2.0, "small {small} vs plain {plain}");
+        let tree = stage3_tree(r#"<div style="font-size: 32px;">MMMM<sup>MMMM</sup></div>"#);
+        let leaf = stage3_leaf(&tree);
+        let sup_width = leaf.text.as_ref().unwrap().shaped.as_ref().unwrap().max_content;
+        assert!(sup_width < plain - 2.0, "sup {sup_width} vs plain {plain}");
+        let base_y = leaf.glyphs.first().expect("glyphs").y;
+        let sup_y = leaf
+            .glyphs
+            .iter()
+            .filter(|g| g.byte_offset >= 4)
+            .map(|g| g.y)
+            .fold(f32::INFINITY, f32::min);
+        assert!(sup_y < base_y - 2.0, "sup baseline {sup_y} vs base {base_y}");
+    }
+
+    #[test]
+    fn stage3_family_list_fallthrough_and_system_ui() {
+        let text = "WiiilllmmmWW";
+        let mono = stage3_width(&format!(
+            r#"<div style="font-family: monospace; font-size: 32px;">{text}</div>"#
+        ));
+        let fallthrough = stage3_width(&format!(
+            r#"<div style="font-family: 'No Such Family Stage3', monospace; font-size: 32px;">{text}</div>"#
+        ));
+        assert!(
+            (fallthrough - mono).abs() < 1.0,
+            "unavailable first family falls through: {fallthrough} vs mono {mono}"
+        );
+        let sans = stage3_width(&format!(
+            r#"<div style="font-family: sans-serif; font-size: 32px;">{text}</div>"#
+        ));
+        let system_ui = stage3_width(&format!(
+            r#"<div style="font-family: system-ui; font-size: 32px;">{text}</div>"#
+        ));
+        assert!(
+            (system_ui - sans).abs() < 1.0,
+            "system-ui maps to platform sans: {system_ui} vs {sans}"
+        );
+    }
+
+    #[test]
+    fn stage3_uax14_breaks_cjk_thai_hyphen_url() {
+        for (label, text) in [
+            ("cjk", "中文中文中文中文中文中文中文中文"),
+            ("thai", "ภาษาไทยภาษาไทยภาษาไทยภาษาไทย"),
+            ("hyphen", "aaaa-bbbb-cccc-dddd-eeee"),
+            ("url", "https://example.com/some/long/path/here"),
+        ] {
+            let tree = stage3_tree(&format!(
+                r#"<div style="width: 70px; font-size: 20px;">{text}</div>"#
+            ));
+            let leaf = stage3_leaf(&tree);
+            let shaped = leaf.text.as_ref().unwrap().shaped.as_ref().unwrap();
+            assert!(
+                shaped.fragments.iter().map(|f| f.len()).sum::<usize>() > 1,
+                "{label}: UAX #14 fragments {:?}",
+                shaped.fragments
+            );
+            assert!(
+                shaped.min_content < shaped.max_content * 0.75,
+                "{label}: min {} max {}",
+                shaped.min_content,
+                shaped.max_content
+            );
+            assert!(
+                leaf.height > shaped.line_height * 1.5,
+                "{label}: wraps to multiple lines, height {} line {}",
+                leaf.height,
+                shaped.line_height
+            );
+        }
+    }
+
+    #[test]
+    fn stage3_bidi_start_end_and_justify() {
+        let glyph_span = |html: &str| {
+            let tree = stage3_tree(html);
+            let leaf = stage3_leaf(&tree);
+            let min_x = leaf.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
+            let max_x = leaf
+                .glyphs
+                .iter()
+                .map(|g| g.x + g.advance)
+                .fold(f32::NEG_INFINITY, f32::max);
+            (min_x, max_x)
+        };
+        // RTL: start is the right edge, end the left.
+        let (rtl_start_min, _) = glyph_span(
+            r#"<div dir="rtl" style="width: 400px; text-align: start;">שלום עולם</div>"#,
+        );
+        let (rtl_end_min, _) = glyph_span(
+            r#"<div dir="rtl" style="width: 400px; text-align: end;">שלום עולם</div>"#,
+        );
+        assert!(rtl_start_min > 200.0, "rtl start min_x {rtl_start_min}");
+        assert!(rtl_end_min < 100.0, "rtl end min_x {rtl_end_min}");
+        let (ltr_start_min, _) =
+            glyph_span(r#"<div style="width: 400px; text-align: start;">hello world</div>"#);
+        let (ltr_end_min, _) =
+            glyph_span(r#"<div style="width: 400px; text-align: end;">hello world</div>"#);
+        assert!(ltr_start_min < 100.0, "ltr start min_x {ltr_start_min}");
+        assert!(ltr_end_min > 200.0, "ltr end min_x {ltr_end_min}");
+        // Justify: first line stretches to the right edge.
+        let tree = stage3_tree(
+            r#"<div style="width: 300px; text-align: justify; font-size: 20px;">one two three four five six seven eight nine ten eleven twelve</div>"#,
+        );
+        let leaf = stage3_leaf(&tree);
+        let first_top = leaf
+            .glyphs
+            .iter()
+            .map(|g| g.line_top)
+            .fold(f32::INFINITY, f32::min);
+        let first_line_end = leaf
+            .glyphs
+            .iter()
+            .filter(|g| (g.line_top - first_top).abs() < 1.0)
+            .map(|g| g.x + g.advance)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            first_line_end > 295.0,
+            "justified first line ends at {first_line_end} (box right ~308)"
+        );
+    }
+
+    #[test]
+    fn stage3_real_metrics_and_normal_line_height() {
+        let tree = stage3_tree(r#"<div style="font-size: 32px;">Hello</div>"#);
+        let shaped = stage3_leaf(&tree)
+            .text
+            .as_ref()
+            .unwrap()
+            .shaped
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert!(shaped.ascent > 10.0, "real ascent {}", shaped.ascent);
+        assert!(shaped.descent > 2.0, "real descent {}", shaped.descent);
+        assert!(shaped.x_height > 5.0, "real x-height {}", shaped.x_height);
+        assert!(
+            (shaped.line_height - shaped.normal_line_height).abs() < 0.5,
+            "line-height normal {} == font normal {}",
+            shaped.line_height,
+            shaped.normal_line_height
+        );
+        assert!(
+            shaped.normal_line_height >= shaped.ascent + shaped.descent - 0.5,
+            "normal {} covers ascent+descent {}",
+            shaped.normal_line_height,
+            shaped.ascent + shaped.descent
+        );
+    }
+
+    #[test]
+    fn stage3_webfont_descriptors_and_unicode_range() {
+        // Register a real system face under a descriptor family.
+        let fs = FontSystem::new();
+        let face = fs
+            .db()
+            .faces()
+            .find(|f| !f.families.is_empty())
+            .expect("system faces");
+        let bytes = fs
+            .db()
+            .with_face_data(face.id, |data, _| data.to_vec())
+            .expect("face data");
+        let family = "Stage3DescriptorFace";
+        for (weight, style) in [(400, FontStyle::Normal), (700, FontStyle::Italic)] {
+            register_web_font(&WebFontFaceInput {
+                family: family.to_string(),
+                weight: (weight, weight),
+                style,
+                unicode_range: vec![('A' as u32, 'Z' as u32)],
+                local_name: None,
+                bytes: bytes.clone(),
+            })
+            .expect("register webfont");
+        }
+        let mut fs = FontSystem::new();
+        let mut loaded = HashSet::new();
+        assert!(sync_web_fonts(&mut fs, &mut loaded), "faces sync in");
+        let covered = resolve_family(
+            &fs,
+            &format!("{family}, monospace"),
+            700,
+            FontStyle::Italic,
+            Some('A'),
+        );
+        match &covered {
+            FontFamilyChoice::Name(name) => {
+                assert!(name.contains("pluto-webfont"), "alias chosen: {name}")
+            }
+            other => panic!("covered char resolves to webfont alias, got {other:?}"),
+        }
+        // Outside unicode-range: falls through to monospace.
+        let uncovered = resolve_family(
+            &fs,
+            &format!("{family}, monospace"),
+            400,
+            FontStyle::Normal,
+            Some('a'),
+        );
+        match &uncovered {
+            FontFamilyChoice::Name(name) => {
+                assert!(!name.contains("pluto-webfont"), "fallthrough: {name}")
+            }
+            FontFamilyChoice::Monospace => {}
+            other => panic!("uncovered char falls through, got {other:?}"),
+        }
+    }
+
     #[test]
     fn record179_deep_tree_builds_without_overflow() {
         // 600-deep nesting: past the 512 build cap, layout must
@@ -28634,9 +33056,8 @@ mod tests {
             .spawn(move || {
                 let dom = parse_html(&html);
                 let sheet = Stylesheet::parse("");
-                let tree =
-                    LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-                        .expect("layout builds");
+                let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+                    .expect("layout builds");
                 tree.boxes.len()
             })
             .unwrap()

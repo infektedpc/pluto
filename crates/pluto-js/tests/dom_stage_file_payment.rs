@@ -215,11 +215,16 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
   out.push(names[i]+":"+typeof c+"/"+(c&&c.name)+"/"+(c&&c.length));}
  out.push("absent:"+typeof FileSystemSyncAccessHandle+"/"+typeof EncodedVideoChunk); // R19: chunk present now
  out.push("speechSynthesis:"+typeof speechSynthesis+"/"+Object.prototype.toString.call(speechSynthesis)+"/"+(speechSynthesis instanceof SpeechSynthesis));
- out.push("webkitSame:"+(webkitSpeechRecognition===SpeechRecognition));
+ // Stage 1C: pickers + webkit alias hidden (names
+ // list above pins them undefined); unprefixed
+ // SpeechRecognition stays.
+ out.push("webkitHidden:"+typeof webkitSpeechRecognition+"/"+typeof SpeechRecognition);
  var gd=Object.getOwnPropertyDescriptor(globalThis,"OffscreenCanvas");
  out.push("globalDesc:"+gd.enumerable+"/"+gd.writable+"/"+gd.configurable);
  out.push("getDirectory:"+typeof navigator.storage.getDirectory+"/"+navigator.storage.getDirectory.length);
  out.push("transfer:"+typeof HTMLCanvasElement.prototype.transferControlToOffscreen);
+ var ocx=new OffscreenCanvas(2,2).getContext("2d");
+ out.push("offscreenHidden:"+("filter" in ocx)+"/"+typeof ocx.createConicGradient+"/"+typeof ocx.createLinearGradient+"/"+ocx.globalAlpha);
  return out.join(";");
 "##,
     ),
@@ -541,7 +546,7 @@ const DIFF_ASYNC_SCRIPTS: &[(&str, &str)] = &[
 "##,
     ),
     (
-        "pickers-payment",
+        "pickers-hidden-payment",
         r##"
  function attempt(label,promise){
    return promise.then(function(v){
@@ -550,11 +555,11 @@ const DIFF_ASYNC_SCRIPTS: &[(&str, &str)] = &[
      out.push(label+":"+e.name+":"+e.message);
    });
  }
- attempt("openPicker",showOpenFilePicker())
- .then(function(){return attempt("savePicker",showSaveFilePicker({suggestedName:"x.txt"}));})
- .then(function(){return attempt("dirPicker",showDirectoryPicker());})
- .then(function(){return attempt("pickerValidate",showOpenFilePicker({startIn:"moon"}));})
- .then(function(){
+ // Stage 1C: no picker host, so the picker globals
+ // are absent (sites fall back to <input type=file>);
+ // PaymentRequest honest-null behaviour is untouched.
+ out.push("pickers:"+typeof showOpenFilePicker+"/"+typeof showSaveFilePicker+"/"+typeof showDirectoryPicker);
+ Promise.resolve().then(function(){
    var pr=new PaymentRequest([{supportedMethods:"basic-card"}],{total:{label:"T",amount:{currency:"USD",value:"1"}}});
    return pr.canMakePayment().then(function(v){
      out.push("canMakePayment:"+v);

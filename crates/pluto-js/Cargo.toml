@@ -55,6 +55,9 @@ url.workspace = true
 encoding_rs = "0.8"
 regex = "1"
 base64 = "0.22"
+# Stage 5b createImageBitmap host decode (JPEG/GIF/WebP);
+# already in the lock via pluto-paint/pluto-engine.
+image.workspace = true
 # Worker child processes: SCM_RIGHTS helper fd passing
 # (tok_worker.rs); already in the lockfile via pluto-engine.
 libc.workspace = true
@@ -129,4 +132,8 @@ required-features = ["tok-js"]
 
 [[test]]
 name = "dom_stage_wasm"
+required-features = ["tok-js"]
+
+[[test]]
+name = "dom_stage_host_completion"
 required-features = ["tok-js"]

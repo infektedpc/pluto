@@ -142,6 +142,9 @@ impl FrameWriter {
 /// tokens, loader knobs -- is scrubbed at spawn.
 const WORKER_ENV_WHITELIST: &[&str] = &[
     "PLUTO_TOK_SNAPSHOT_FILE",
+    "PLUTO_JS_ENGINE",
+    "PLUTO_RENDERER_EXE",
+    "HOME",
     "TZ",
     "LANG",
     "LC_ALL",
@@ -278,7 +281,7 @@ pub fn harden_helper_command(command: &mut std::process::Command, envs: &[(&str,
     command.env_clear();
     for key in WORKER_ENV_WHITELIST
         .iter()
-        .chain(["PLUTO_TOK_WORKER_EXE"].iter())
+        .chain(["PLUTO_TOK_WORKER_EXE", "PLUTO_RENDERER_EXE"].iter())
     {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
@@ -321,10 +324,29 @@ pub struct WorkerTransport {
 }
 
 /// How worker children are spawned in this process.
+pub struct RendererTransport { pub stream: std::os::unix::net::UnixStream, pub terminate: Arc<dyn Fn() + Send + Sync> }
 pub trait WorkerSpawner: Send + Sync {
     fn spawn_transport(&self) -> Result<WorkerTransport, String>;
+    fn spawn_renderer_transport(&self, _tab_id: u64, _scripting: bool) -> Result<RendererTransport, String> {
+        Err("renderer spawn unavailable through this spawner".to_string())
+    }
+    fn renderer_spawn_mode(&self) -> RendererSpawnMode { RendererSpawnMode::Unavailable }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererSpawnMode { Direct, Helper, Unavailable }
+
+pub fn renderer_spawn_mode() -> RendererSpawnMode {
+    let installed = SPAWNER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match installed { Some(spawner) => spawner.renderer_spawn_mode(), None => RendererSpawnMode::Direct }
+}
+
+/// Spawn a frame renderer through installed helper. Direct mode is handled by engine.
+pub fn spawn_renderer_transport(tab_id: u64, scripting: bool) -> Result<RendererTransport, String> {
+    let installed = SPAWNER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(spawner) = installed else { return Err("direct renderer spawn handled by engine".to_string()) };
+    spawner.spawn_renderer_transport(tab_id, scripting)
+}
 static SPAWNER: Mutex<Option<Arc<dyn WorkerSpawner>>> = Mutex::new(None);
 
 /// Install the process spawner (renderer: helper or
@@ -358,6 +380,7 @@ fn worker_exe() -> std::path::PathBuf {
 pub struct DirectSpawner;
 
 impl WorkerSpawner for DirectSpawner {
+    fn renderer_spawn_mode(&self) -> RendererSpawnMode { RendererSpawnMode::Direct }
     fn spawn_transport(&self) -> Result<WorkerTransport, String> {
         let exe = worker_exe();
         let mut command = std::process::Command::new(&exe);
@@ -398,9 +421,8 @@ pub struct UnavailableSpawner {
 }
 
 impl WorkerSpawner for UnavailableSpawner {
-    fn spawn_transport(&self) -> Result<WorkerTransport, String> {
-        Err(self.reason.clone())
-    }
+    fn spawn_transport(&self) -> Result<WorkerTransport, String> { Err(self.reason.clone()) }
+    fn spawn_renderer_transport(&self, _tab_id: u64, _scripting: bool) -> Result<RendererTransport, String> { Err(self.reason.clone()) }
 }
 
 /// Install the unavailable spawner (renderer child with
@@ -451,53 +473,34 @@ impl HelperSpawner {
     }
 }
 
-impl WorkerSpawner for HelperSpawner {
-    fn spawn_transport(&self) -> Result<WorkerTransport, String> {
+impl HelperSpawner {
+    fn spawn_kind(&self, frame: Value) -> Result<(u64, std::os::unix::net::UnixStream), String> {
         let client = &self.client;
-        if !client.alive.load(Ordering::SeqCst) {
-            return Err("tok worker helper is gone".to_string());
-        }
+        if !client.alive.load(Ordering::SeqCst) { return Err("tok worker helper is gone".to_string()); }
         let req = client.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        client
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(req, tx);
-        let sent = {
-            let mut writer = client.writer.lock().unwrap_or_else(|e| e.into_inner());
-            write_frame(&mut *writer, &json!({ "t": "spawn", "req": req })).is_ok()
-        };
-        if !sent {
-            client
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&req);
-            return Err("tok worker helper write failed".to_string());
-        }
-        let (child_id, stream) = rx
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "tok worker helper spawn timed out".to_string())??;
-        let reader = stream
-            .try_clone()
-            .map_err(|e| format!("clone worker socket: {e}"))?;
-        let terminate = {
-            let client = Arc::clone(client);
-            Arc::new(move || {
-                if let Ok(mut writer) = client.writer.lock() {
-                    let _ = write_frame(
-                        &mut *writer,
-                        &json!({ "t": "terminate", "child": child_id }),
-                    );
-                }
-            }) as Arc<dyn Fn() + Send + Sync>
-        };
-        Ok(WorkerTransport {
-            reader: Box::new(reader),
-            writer: Box::new(stream),
-            terminate,
-        })
+        client.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(req, tx);
+        let mut frame = frame;
+        frame["req"] = json!(req);
+        let sent = { let mut writer = client.writer.lock().unwrap_or_else(|e| e.into_inner()); write_frame(&mut *writer, &frame).is_ok() };
+        if !sent { client.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&req); return Err("tok worker helper write failed".to_string()); }
+        rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "tok worker helper spawn timed out".to_string())?
+    }
+    fn terminate_fn(&self, child_id: u64) -> Arc<dyn Fn() + Send + Sync> {
+        let client = Arc::clone(&self.client);
+        Arc::new(move || { if let Ok(mut writer) = client.writer.lock() { let _ = write_frame(&mut *writer, &json!({ "t": "terminate", "child": child_id })); } }) as Arc<dyn Fn() + Send + Sync>
+    }
+}
+impl WorkerSpawner for HelperSpawner {
+    fn renderer_spawn_mode(&self) -> RendererSpawnMode { RendererSpawnMode::Helper }
+    fn spawn_transport(&self) -> Result<WorkerTransport, String> {
+        let (child_id, stream) = self.spawn_kind(json!({ "t": "spawn" }))?;
+        let reader = stream.try_clone().map_err(|e| format!("clone worker socket: {e}"))?;
+        Ok(WorkerTransport { reader: Box::new(reader), writer: Box::new(stream), terminate: self.terminate_fn(child_id) })
+    }
+    fn spawn_renderer_transport(&self, tab_id: u64, scripting: bool) -> Result<RendererTransport, String> {
+        let (child_id, stream) = self.spawn_kind(json!({ "t": "spawnRenderer", "tabId": tab_id, "scripting": scripting }))?;
+        Ok(RendererTransport { stream, terminate: self.terminate_fn(child_id) })
     }
 }
 
@@ -693,139 +696,97 @@ fn clear_cloexec(fd: std::os::unix::io::RawFd) {
 /// Renderer EOF kills every child and exits.
 fn run_helper(fd: std::os::unix::io::RawFd) -> i32 {
     use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
-    // SAFETY: fd is the socketpair end the shell created
-    // for this helper.
     let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-    let mut reader = match stream.try_clone() {
-        Ok(reader) => reader,
-        Err(_) => return 1,
-    };
-    let children: Arc<Mutex<HashMap<u64, Arc<Mutex<Option<std::process::Child>>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let mut reader = match stream.try_clone() { Ok(r) => r, Err(_) => return 1 };
+    type Kids = Arc<Mutex<HashMap<u64, Arc<Mutex<Vec<std::process::Child>>>>>>;
+    let children: Kids = Arc::new(Mutex::new(HashMap::new()));
     let mut next_child: u64 = 1;
     while let Some(frame) = read_frame(&mut reader) {
         match frame.get("t").and_then(|v| v.as_str()) {
-            Some("spawn") => {
+            Some(kind @ ("spawn" | "spawnRenderer")) => {
                 let req = frame.get("req").and_then(|v| v.as_u64()).unwrap_or(0);
-                let child_id = next_child;
-                next_child += 1;
+                let child_id = next_child; next_child += 1;
+                let tab_id = frame.get("tabId").and_then(|v| v.as_u64()).unwrap_or(0);
+                let scripting = frame.get("scripting").and_then(|v| v.as_bool()).unwrap_or(true);
                 let spawned = (|| -> Result<std::os::unix::net::UnixStream, String> {
-                    let (renderer_end, child_end) =
-                        std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
-                    let child_fd = child_end.as_raw_fd();
-                    clear_cloexec(child_fd);
-                    let exe = worker_exe();
-                    let mut command = std::process::Command::new(&exe);
-                    command
-                        .arg("--tok-worker")
-                        .arg(child_fd.to_string())
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::inherit());
-                    harden_worker_command(&mut command, true);
-                    let child = command
-                        .spawn()
-                        .map_err(|e| format!("spawn {} --tok-worker: {e}", exe.display()))?;
-                    // The child owns its dup now; close ours
-                    // so EOF propagates when it exits.
+                    let (renderer_end, child_end) = std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+                    let child_fd = child_end.as_raw_fd(); clear_cloexec(child_fd);
+                    let exe = std::env::var_os("PLUTO_RENDERER_EXE").map(std::path::PathBuf::from).unwrap_or_else(worker_exe);
+                    let mut kids: Vec<std::process::Child> = Vec::new();
+                    if kind == "spawn" {
+                        let mut command = std::process::Command::new(&exe);
+                        command.arg("--tok-worker").arg(child_fd.to_string()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
+                        harden_worker_command(&mut command, true);
+                        kids.push(command.spawn().map_err(|e| format!("spawn {} --tok-worker: {e}", exe.display()))?);
+                    } else {
+                        // Nested helper for frame's workers/frames.
+                        let (frame_helper_end, nested_helper_end) = std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+                        clear_cloexec(frame_helper_end.as_raw_fd()); clear_cloexec(nested_helper_end.as_raw_fd());
+                        let mut helper_cmd = std::process::Command::new(&exe);
+                        helper_cmd.arg("--tok-worker-helper").arg(nested_helper_end.as_raw_fd().to_string()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
+                        harden_helper_command(&mut helper_cmd, &[]);
+                        let helper_child = helper_cmd.spawn().map_err(|e| format!("spawn nested helper: {e}"))?;
+                        drop(nested_helper_end);
+                        kids.push(helper_child);
+                        let mut command = std::process::Command::new(&exe);
+                        command.arg("--renderer").arg(child_fd.to_string()).arg("--tab-id").arg(tab_id.to_string());
+                        if !scripting { command.arg("--no-js"); }
+                        command.arg("--tok-worker-helper-fd").arg(frame_helper_end.as_raw_fd().to_string());
+                        command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
+                        // Renderer hardening: env whitelist via worker harden, but no worker rlimits? reuse; renderer sandbox installs own.
+                        harden_worker_command(&mut command, true);
+                        match command.spawn() {
+                            Ok(child) => kids.push(child),
+                            Err(e) => { for mut k in kids { let _=k.kill(); let _=k.wait(); } return Err(format!("spawn {} --renderer: {e}", exe.display())); }
+                        }
+                        drop(frame_helper_end);
+                    }
                     drop(child_end);
-                    let child = Arc::new(Mutex::new(Some(child)));
-                    children
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(child_id, Arc::clone(&child));
-                    // Waiter: reap on natural exit.
-                    let children = Arc::clone(&children);
-                    std::thread::Builder::new()
-                        .name("pluto-tok-helper-waiter".to_string())
-                        .spawn(move || {
-                            loop {
-                                let exited = {
-                                    let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
-                                    match guard.as_mut() {
-                                        Some(process) => match process.try_wait() {
-                                            Ok(Some(_)) => {
-                                                *guard = None;
-                                                true
-                                            }
-                                            Ok(None) => false,
-                                            Err(_) => {
-                                                *guard = None;
-                                                true
-                                            }
-                                        },
-                                        None => true,
-                                    }
-                                };
-                                if exited {
-                                    children
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&child_id);
-                                    break;
+                    let kids = Arc::new(Mutex::new(kids));
+                    children.lock().unwrap_or_else(|e| e.into_inner()).insert(child_id, Arc::clone(&kids));
+                    let children2 = Arc::clone(&children);
+                    std::thread::Builder::new().name("pluto-tok-helper-waiter".to_string()).spawn(move || {
+                        loop {
+                            let exited = {
+                                let mut guard = kids.lock().unwrap_or_else(|e| e.into_inner());
+                                // Reap any exited; done when all gone. For renderer+helper, renderer is last.
+                                let mut all_gone = true;
+                                for process in guard.iter_mut() {
+                                    match process.try_wait() { Ok(Some(_)) | Err(_) => {}, Ok(None) => all_gone = false }
                                 }
-                                std::thread::sleep(Duration::from_millis(50));
-                            }
-                        })
-                        .ok();
+                                all_gone
+                            };
+                            if exited { children2.lock().unwrap_or_else(|e| e.into_inner()).remove(&child_id); break; }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }).ok();
                     Ok(renderer_end)
                 })();
                 match spawned {
                     Ok(renderer_end) => {
                         let raw = renderer_end.into_raw_fd();
-                        let sent = send_with_fd(
-                            &stream,
-                            &json!({ "t": "spawned", "req": req, "child": child_id }),
-                            raw,
-                        );
-                        // SAFETY: our dup closes either way;
-                        // the renderer owns the passed copy.
+                        let sent = send_with_fd(&stream, &json!({ "t": "spawned", "req": req, "child": child_id }), raw);
                         unsafe { libc::close(raw) };
-                        if !sent {
-                            break;
-                        }
+                        if !sent { break; }
                     }
                     Err(message) => {
                         let mut writer = &stream;
-                        if write_frame(
-                            &mut writer,
-                            &json!({ "t": "spawnError", "req": req, "message": message }),
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
+                        if write_frame(&mut writer, &json!({ "t": "spawnError", "req": req, "message": message })).is_err() { break; }
                     }
                 }
             }
             Some("terminate") => {
                 let child_id = frame.get("child").and_then(|v| v.as_u64()).unwrap_or(0);
-                let child = children
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&child_id);
-                if let Some(child) = child
-                    && let Some(mut process) =
-                        child.lock().unwrap_or_else(|e| e.into_inner()).take()
-                {
-                    let _ = process.kill();
-                    let _ = process.wait();
+                if let Some(kids) = children.lock().unwrap_or_else(|e| e.into_inner()).remove(&child_id) {
+                    for mut process in kids.lock().unwrap_or_else(|e| e.into_inner()).drain(..) { let _ = process.kill(); let _ = process.wait(); }
                 }
             }
             _ => {}
         }
     }
-    // Renderer gone: kill every child, then exit.
-    let remaining: Vec<_> = children
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .drain()
-        .collect();
-    for (_, child) in remaining {
-        if let Some(mut process) = child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = process.kill();
-            let _ = process.wait();
-        }
+    let remaining: Vec<_> = children.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+    for (_, kids) in remaining {
+        for mut process in kids.lock().unwrap_or_else(|e| e.into_inner()).drain(..) { let _ = process.kill(); let _ = process.wait(); }
     }
     0
 }

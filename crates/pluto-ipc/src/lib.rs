@@ -168,8 +168,16 @@ pub mod transport;
 /// under `'strict-dynamic'` and trust propagates to dynamically
 /// inserted scripts). 31 -> 32 (Record 182: BroadcastChannel
 /// cross-tab fan-out — `BroadcastMessage` both directions,
+/// appended last so existing discriminants never move). 32 -> 33
+/// (Stage 4 nested browsing contexts: `SetFrameContext` /
+/// `CommitSrcdoc` / `FramePostMessage` both directions /
+/// `FrameLoaded`, `FrameContext` + `Destination::Iframe`,
 /// appended last so existing discriminants never move).
-pub const PROTOCOL_VERSION: u32 = 32;
+/// 33 -> 34 (layout/paint integration: `DisplayItem` gains
+/// `FrameMarker`, the iframe paint-order splice point, and
+/// `BrowserToRenderer` gains `SetDisplayScale`, both
+/// appended last so existing discriminants never move).
+pub const PROTOCOL_VERSION: u32 = 34;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -231,6 +239,60 @@ pub struct CspViolationReport {
     pub source_file: Option<String>,
     /// Source line of an inline violation, when known.
     pub line_number: Option<u32>,
+}
+
+/// Nested browsing context identity + policy (Stage 4):
+/// sent to a frame's renderer child as
+/// [`BrowserToRenderer::SetFrameContext`] before its first
+/// navigation, and re-sent when the embedder mutates
+/// `sandbox` / `allow` (the new flags apply to the NEXT
+/// navigation, per spec — a live document keeps the flags
+/// it loaded with; the child records both). The parent
+/// renderer is the child's "browser": it spawns the child
+/// process, serves its `RequestResource` asks through its
+/// own fetch source (so the shell broker, cookies and the
+/// blocker still see every byte), composites its display
+/// list into the iframe box, and routes `postMessage`
+/// between the two realms. Origins ride as serialized
+/// strings (`"null"` = opaque, e.g. a sandboxed frame
+/// without `allow-same-origin`); equality of opaque
+/// origins is never decided from the string — the parent
+/// renderer, which minted the context, is the authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameContext {
+    /// Parent-renderer-local frame id (stable for the
+    /// element's lifetime in the parent document).
+    pub frame_id: u64,
+    /// Nesting depth: 1 for a frame in a top-level page.
+    /// The parent refuses to spawn past the depth cap
+    /// (see `pluto_engine::frames::MAX_FRAME_DEPTH`).
+    pub depth: u32,
+    /// The embedder document's serialized origin.
+    pub parent_origin: String,
+    /// The top-level document's serialized origin.
+    pub top_origin: String,
+    /// Ancestor serialized origins, innermost parent
+    /// first — the `frame-ancestors` / `X-Frame-Options`
+    /// check input for this frame's document response.
+    pub ancestor_origins: Vec<String>,
+    /// `sandbox` attribute tokens verbatim (empty vec =
+    /// no sandbox attribute at all; `Some(vec![])` in
+    /// `sandbox_tokens` terms is spelled by
+    /// `sandboxed: true` with no tokens — every
+    /// restriction on). See `sandboxed`.
+    pub sandbox_tokens: Vec<String>,
+    /// True when the `sandbox` attribute is present at
+    /// all (even empty): restrictions apply unless the
+    /// matching `allow-*` token is in `sandbox_tokens`.
+    pub sandboxed: bool,
+    /// `allow` attribute verbatim (Permissions-Policy
+    /// delegation list), `""` when absent.
+    pub allow: String,
+    /// The frame's `name` attribute (`window.name`).
+    pub name: String,
+    /// Embedder effective base URL: resolution base for
+    /// `about:blank` / `about:srcdoc` documents.
+    pub parent_base_url: String,
 }
 
 /// Messages from the browser (shell) to the renderer worker.
@@ -540,6 +602,52 @@ pub enum BrowserToRenderer {
         source_origin: String,
         source_tab_id: u64,
     },
+    /// This renderer is a nested browsing context (Stage
+    /// 4): the parent renderer sends the frame identity +
+    /// sandbox/allow policy before the first navigation
+    /// (and again when the embedder mutates the
+    /// attributes; the child applies new flags from the
+    /// next navigation). A top-level tab never receives
+    /// this. Appended at the end so existing variants
+    /// keep their postcard discriminants.
+    SetFrameContext { context: FrameContext },
+    /// Load a `srcdoc` document (Stage 4): the HTML is
+    /// the attribute value, the document URL is
+    /// `about:srcdoc`, and its origin is the creator's
+    /// (or opaque when sandboxed without
+    /// `allow-same-origin` — the child decides from its
+    /// [`FrameContext`]). No fetch happens. Appended at
+    /// the end so existing variants keep their postcard
+    /// discriminants.
+    CommitSrcdoc { html: String, base_url: String },
+    /// A `postMessage` into this frame (Stage 4): from
+    /// the parent window (`source_is_parent: true`) or
+    /// relayed from another frame. The child enforces
+    /// `target_origin` against its own document origin
+    /// and dispatches `message` with `source` a proxy
+    /// for the sender (`window.parent` when
+    /// `source_is_parent`). Appended at the end so
+    /// existing variants keep their postcard
+    /// discriminants.
+    FramePostMessage {
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+        source_is_parent: bool,
+    },
+    /// The display scale factor (device px per logical px)
+    /// of the window showing this tab changed, or a sync to
+    /// a (re)started worker: `window.devicePixelRatio` is
+    /// page zoom x this scale, and resolution media queries
+    /// evaluate against that product. The CSS viewport does
+    /// NOT change (logical px are scale-independent); the
+    /// worker updates JS + style state and re-lays out so
+    /// resolution queries re-evaluate. No epoch: scale is a
+    /// property of the window, not of a document, and must
+    /// survive navigations. Clamped worker-side. Appended
+    /// at the end so existing variants keep their postcard
+    /// discriminants.
+    SetDisplayScale { scale: f32 },
 }
 
 /// One subresource asset captured with a page (Record 172):
@@ -1056,6 +1164,25 @@ pub enum RendererToBrowser {
         data_json: String,
         source_origin: String,
     },
+    /// A `postMessage` from this frame to its parent
+    /// (Stage 4; `to_top: true` for `window.top`, which
+    /// each ancestor renderer relays upward until the
+    /// top-level document, whose renderer dispatches it
+    /// with `source` the topmost iframe's
+    /// `contentWindow` proxy — a documented
+    /// approximation of the true source identity at
+    /// depth > 1). The receiving renderer enforces
+    /// `target_origin`. Appended at the end so existing
+    /// variants keep their postcard discriminants.
+    FramePostMessage {
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+        to_top: bool,
+    },
+    /// This frame document finished loading (Stage 4):
+    /// parent fires iframe `load`. Shell ignores it.
+    FrameLoaded { url: String, epoch: u64 },
 }
 
 /// The largest body chunk a download streams per IPC message
@@ -1516,6 +1643,14 @@ pub enum Destination {
     /// Anything else (e.g. a future destination the parser does
     /// not know yet). Gets the most conservative caps.
     Other,
+    /// A nested browsing context navigation (Stage 4):
+    /// an `<iframe src>` document load. Maps to CSP
+    /// `frame-src` in the embedder and the blocker's
+    /// subdocument type; `frame-ancestors` /
+    /// `X-Frame-Options` are checked on the response by
+    /// the frame's own renderer. Appended last so
+    /// existing postcard discriminants never move.
+    Iframe,
 }
 
 /// One decoded video frame, YUV420 planar (Stage 16 Phase 1,
@@ -1982,7 +2117,7 @@ mod tests {
         // move), and 28 -> 29 (Record 161: `BrowserToRenderer`
         // gains `SetViewportScroll`, appended last so existing
         // postcard discriminants never move).
-        assert_eq!(PROTOCOL_VERSION, 32);
+        assert_eq!(PROTOCOL_VERSION, 34);
     }
 
     #[test]
@@ -2944,5 +3079,40 @@ mod tests {
             let back: Origin = postcard::from_bytes(&bytes).unwrap();
             assert_eq!(back, origin);
         }
+    }
+
+    #[test]
+    fn frame_messages_round_trip() {
+        let context = FrameContext {
+            frame_id: 7,
+            depth: 2,
+            parent_origin: "https://parent.example".into(),
+            top_origin: "https://top.example".into(),
+            ancestor_origins: vec!["https://parent.example".into(), "https://top.example".into()],
+            sandbox_tokens: vec!["allow-scripts".into()],
+            sandboxed: true,
+            allow: "camera 'none'".into(),
+            name: "child".into(),
+            parent_base_url: "https://parent.example/app/".into(),
+        };
+        for message in [
+            BrowserToRenderer::SetFrameContext { context },
+            BrowserToRenderer::CommitSrcdoc { html: "<p>hi</p>".into(), base_url: "https://parent.example/".into() },
+            BrowserToRenderer::FramePostMessage { data_json: "[1]".into(), target_origin: "*".into(), source_origin: "https://parent.example".into(), source_is_parent: true },
+        ] {
+            let bytes = encode_message(&message);
+            let back: BrowserToRenderer = decode_message(&bytes).unwrap();
+            assert_eq!(postcard::to_allocvec(&back).unwrap(), postcard::to_allocvec(&message).unwrap());
+        }
+        for message in [
+            RendererToBrowser::FramePostMessage { data_json: "{}".into(), target_origin: "https://parent.example".into(), source_origin: "null".into(), to_top: false },
+            RendererToBrowser::FrameLoaded { url: "about:srcdoc".into(), epoch: 3 },
+        ] {
+            let bytes = encode_message(&message);
+            let back: RendererToBrowser = decode_message(&bytes).unwrap();
+            assert_eq!(postcard::to_allocvec(&back).unwrap(), postcard::to_allocvec(&message).unwrap());
+        }
+        let bytes = postcard::to_allocvec(&Destination::Iframe).unwrap();
+        assert_eq!(postcard::from_bytes::<Destination>(&bytes).unwrap(), Destination::Iframe);
     }
 }

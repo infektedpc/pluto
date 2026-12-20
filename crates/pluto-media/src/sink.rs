@@ -442,6 +442,11 @@ pub struct MediaClock {
     /// True while paused: `now()` is exactly the anchor, and
     /// wall time does not advance it.
     paused: bool,
+    /// Playback rate (Stage 5b): media seconds per wall/device
+    /// second. 1.0 normally; `HTMLMediaElement.playbackRate`
+    /// scales the clock by this (the session resamples pushed
+    /// PCM by 1/rate so the device queue stays in step).
+    rate: f64,
     /// Test-only manual time source (`None` in production,
     /// where the field does not exist): when set, `now()`
     /// returns this value and ignores both the wall clock and
@@ -466,6 +471,7 @@ impl Default for MediaClock {
             // `pause_at` freezes it. The session manages this
             // around play/pause/seek.
             paused: false,
+            rate: 1.0,
             #[cfg(test)]
             manual_now: None,
         }
@@ -495,9 +501,12 @@ impl MediaClock {
         if self.audio_master
             && let Some(sink) = audio
         {
-            return self.anchor_media + sink.position_secs();
+            // Device seconds * rate = media seconds (pushed
+            // PCM was resampled by 1/rate, so one device
+            // second carries `rate` media seconds).
+            return self.anchor_media + sink.position_secs() * self.rate;
         }
-        self.anchor_media + self.anchor_wall.elapsed().as_secs_f64()
+        self.anchor_media + self.anchor_wall.elapsed().as_secs_f64() * self.rate
     }
 
     /// (Re)start the clock at media time `t` (play / seek):
@@ -521,13 +530,27 @@ impl MediaClock {
     /// time (the wall-clock `now()` at that moment).
     #[cfg(test)]
     pub fn advance_manual(&mut self, dt: f64) {
+        // `dt` is wall seconds; media time moves dt * rate,
+        // exactly like the wall/device clocks above.
         match self.manual_now {
-            Some(manual) => self.manual_now = Some(manual + dt),
+            Some(manual) => self.manual_now = Some(manual + dt * self.rate),
             None => {
-                let now = self.anchor_media + self.anchor_wall.elapsed().as_secs_f64();
-                self.manual_now = Some(now + dt);
+                let now = self.anchor_media
+                    + self.anchor_wall.elapsed().as_secs_f64() * self.rate;
+                self.manual_now = Some(now + dt * self.rate);
             }
         }
+    }
+
+    /// Set the playback rate. The caller re-anchors first
+    /// (`restart_at`/`pause_at` at the current media time) so
+    /// the rate change does not jump the playhead.
+    pub fn set_rate(&mut self, rate: f64) {
+        self.rate = rate;
+    }
+
+    pub fn rate(&self) -> f64 {
+        self.rate
     }
 
     pub fn restart_at(&mut self, t: f64, audio: Option<&mut dyn AudioSink>) {
@@ -666,6 +689,25 @@ mod tests {
             "paused clock does not advance: {p0} -> {p1}"
         );
         assert!((p0 - 5.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn clock_rate_scales_wall_and_manual_time() {
+        let mut clock = MediaClock::new();
+        clock.set_rate(2.0);
+        clock.restart_at(10.0, None);
+        std::thread::sleep(Duration::from_millis(30));
+        let advanced = clock.now(None) - 10.0;
+        assert!(
+            (0.04..0.12).contains(&advanced),
+            "2x rate: ~60ms media in 30ms wall, got {advanced}"
+        );
+        clock.set_manual_now(10.0);
+        clock.advance_manual(0.5);
+        assert_eq!(clock.now(None), 11.0, "manual dt is wall seconds");
+        clock.set_rate(0.0);
+        clock.advance_manual(1.0);
+        assert_eq!(clock.now(None), 11.0, "rate 0 freezes media time");
     }
 
     #[test]

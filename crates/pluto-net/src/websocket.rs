@@ -164,6 +164,21 @@ impl ResourceLoader {
             current.clone(),
         )
         .with_header("Origin", origin_value);
+        // Stage 1D: the handshake carries the same
+        // browser-identity set as every other request
+        // (`User-Agent` — previously absent here —
+        // `Accept-Language`, `Sec-Fetch-Dest: empty` /
+        // `-Mode: websocket` / `-Site: …`, Chrome-mode
+        // `Sec-CH-UA*`), derived from the document origin
+        // and the (post-upgrade) handshake URL.
+        for (name, value) in crate::service::identity_headers(
+            &current.to_string(),
+            Some(&request.origin),
+            Destination::WebSocket,
+            request.mode,
+        ) {
+            builder = builder.with_header(name, value);
+        }
         for protocol in &protocols {
             builder = builder.with_sub_protocol(protocol.clone());
         }
@@ -327,6 +342,71 @@ mod tests {
         assert_eq!(echo, Message::Binary(vec![1, 2, 3].into()));
         ws.close(None).await.expect("close succeeds");
         server.abort();
+    }
+
+    /// Stage 1D: the handshake carries the browser identity
+    /// set — it used to go out with no `User-Agent` at all.
+    /// Captured server-side from the real handshake request.
+    #[tokio::test]
+    async fn websocket_handshake_carries_identity_headers() {
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        let seen: StdArc<StdMutex<Vec<(String, String)>>> =
+            StdArc::new(StdMutex::new(Vec::new()));
+        let seen2 = StdArc::clone(&seen);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let callback = move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                                 response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                let mut captured = seen2.lock().unwrap();
+                for (name, value) in request.headers() {
+                    captured.push((
+                        name.as_str().to_ascii_lowercase(),
+                        value.to_str().unwrap_or("").to_string(),
+                    ));
+                }
+                Ok(response)
+            };
+            let _ = tokio_tungstenite::accept_hdr_async(stream, callback).await;
+        });
+        let loader = ResourceLoader::new();
+        let url = format!("ws://127.0.0.1:{}/echo", addr.port());
+        let request = ws_request(&url, "http://127.0.0.1");
+        let (mut ws, _) = loader
+            .connect_websocket(request, Vec::new(), CancellationToken::new())
+            .await
+            .expect("handshake succeeds");
+        let _ = ws.close(None).await;
+        server.abort();
+        let captured = seen.lock().unwrap();
+        let get = |name: &str| {
+            captured
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(
+            get("user-agent"),
+            Some(crate::user_agent_for_url(&url)),
+            "handshake UA matches the wire decision: {captured:?}"
+        );
+        assert_eq!(get("accept-language"), Some(crate::ACCEPT_LANGUAGE));
+        assert_eq!(get("sec-fetch-dest"), Some("empty"));
+        assert_eq!(get("sec-fetch-mode"), Some("websocket"));
+        // Origin http://127.0.0.1 (port 80) vs ws target on a
+        // random port: same host, different port — same-site
+        // (registrable domain is the bare IP), not same-origin.
+        assert_eq!(get("sec-fetch-site"), Some("same-site"));
+        assert_eq!(
+            get("sec-ch-ua").is_some(),
+            get("user-agent").is_some_and(|ua| ua.contains("Chrome/")),
+            "client hints iff Chromium claim: {captured:?}"
+        );
     }
 
     #[tokio::test]

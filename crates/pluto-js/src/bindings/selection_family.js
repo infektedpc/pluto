@@ -58,12 +58,12 @@
 // feature is deferred, query() reports "denied" for (R12; was "prompt")
 // clipboard-read/write and no prompt UI exists), so every
 // operation rejects NotAllowedError with that reason —
-// never a fake grant, never a silent success. For the
-// same reason document.execCommand("copy"/"cut"/"paste")
-// now returns false in both engines (it returned true
-// while the writeText it fired was rejecting);
-// queryCommandEnabled agrees, queryCommandSupported
-// still reports the commands as known. ClipboardItem
+// never a fake grant, never a silent success. (Stage 5b
+// supersedes this: registry.hostCompletion is a real
+// clipboard backend — platform command or logged memory
+// fallback — so read/write and execCommand copy/cut/
+// paste work, and queryCommandSupported/Enabled report
+// the truth.) ClipboardItem
 // itself is real: types/getType/presentationStyle/
 // supports, Blob/string/Promise data.
 //
@@ -1483,13 +1483,40 @@
   }
 
   // ---------- Clipboard / ClipboardItem ----------
-  // No clipboard backend exists in Pluto (permissions.rs
-  // deferred set; query() reports "denied" since R12, no prompt UI):
-  // every operation rejects NotAllowedError saying so.
+  // Stage 5b: a real host backend exists
+  // (registry.hostCompletion, bindings/host_completion.rs:
+  // wl-copy/xclip/xsel/pbcopy command, in-process memory
+  // fallback honestly logged host-side when no command
+  // answers). read/write/readText/writeText and
+  // execCommand copy/cut/paste go through it; only a
+  // realm with no host object at all rejects.
   var CLIPBOARD_READ_MSG = "clipboard read is not " +
-    "available in this build (no clipboard backend)";
+    "available in this realm (no clipboard host)";
   var CLIPBOARD_WRITE_MSG = "clipboard write is not " +
-    "available in this build (no clipboard backend)";
+    "available in this realm (no clipboard host)";
+  function clipboardHostCall(kind, request) {
+    var reg = G[Symbol.for("pluto.registry")];
+    if (!reg || !reg.hostCompletion ||
+        typeof reg.hostCompletion.call !== "function") {
+      return null;
+    }
+    try {
+      return JSON.parse(reg.hostCompletion.call(kind,
+        JSON.stringify(request || {})));
+    } catch (e) {
+      return null;
+    }
+  }
+  function clipboardHostWrite(text) {
+    var answer = clipboardHostCall("clipboardWrite",
+      { text: text });
+    return !!(answer && answer.ok);
+  }
+  function clipboardHostRead() {
+    var answer = clipboardHostCall("clipboardRead", {});
+    return answer && answer.ok &&
+      typeof answer.text === "string" ? answer.text : null;
+  }
   var clipboardItemSlots = new WeakMap();
   var ClipboardItemProto = Object.create(Object.prototype);
   var SUPPORTED_CLIPBOARD_TYPES = ["text/plain",
@@ -1610,22 +1637,37 @@
   defMethod(ClipboardProto, "readText", function () {
     try { clipboardBrand(this, "readText"); }
     catch (e) { return Promise.reject(e); }
-    return Promise.reject(domError("NotAllowedError",
-      CLIPBOARD_READ_MSG));
+    var text = clipboardHostRead();
+    if (text === null) {
+      return Promise.reject(domError("NotAllowedError",
+        CLIPBOARD_READ_MSG));
+    }
+    return Promise.resolve(text);
   }, 0);
   defMethod(ClipboardProto, "read", function () {
     try { clipboardBrand(this, "read"); }
     catch (e) { return Promise.reject(e); }
-    return Promise.reject(domError("NotAllowedError",
-      CLIPBOARD_READ_MSG));
+    var text = clipboardHostRead();
+    if (text === null) {
+      return Promise.reject(domError("NotAllowedError",
+        CLIPBOARD_READ_MSG));
+    }
+    if (text === "") return Promise.resolve([]);
+    return Promise.resolve([new ClipboardItemCtor({
+      "text/plain": text
+    })]);
   }, 0);
   defMethod(ClipboardProto, "writeText", function (data) {
+    var text;
     try {
       clipboardBrand(this, "writeText");
-      domString(data);
+      text = domString(data);
     } catch (e) { return Promise.reject(e); }
-    return Promise.reject(domError("NotAllowedError",
-      CLIPBOARD_WRITE_MSG));
+    if (!clipboardHostWrite(text)) {
+      return Promise.reject(domError("NotAllowedError",
+        CLIPBOARD_WRITE_MSG));
+    }
+    return Promise.resolve(undefined);
   }, 1);
   defMethod(ClipboardProto, "write", function (data) {
     try {
@@ -1642,8 +1684,36 @@
         }
       }
     } catch (e) { return Promise.reject(e); }
-    return Promise.reject(domError("NotAllowedError",
-      CLIPBOARD_WRITE_MSG));
+    // Text items write through the host; a write with no
+    // text/plain item (image-only) has no host route yet
+    // and rejects honestly instead of faking success.
+    var textPromise = null;
+    for (var j = 0; j < data.length; j++) {
+      var slot = clipboardItemSlots.get(data[j]);
+      if (slot && Object.prototype.hasOwnProperty.call(
+            slot.data, "text/plain")) {
+        textPromise = Promise.resolve(
+          slot.data["text/plain"]).then(function (value) {
+          if (value && typeof value.text === "function") {
+            return value.text();
+          }
+          return domString(value);
+        });
+        break;
+      }
+    }
+    if (!textPromise) {
+      return Promise.reject(domError("NotSupportedError",
+        "Clipboard.write: only text/plain items can be " +
+        "written by this host"));
+    }
+    return textPromise.then(function (text) {
+      if (!clipboardHostWrite(text)) {
+        throw domError("NotAllowedError",
+          CLIPBOARD_WRITE_MSG);
+      }
+      return undefined;
+    });
   }, 1);
   // navigator.clipboard: getter on Navigator.prototype
   // returning the singleton (was an own plain object).
@@ -1707,6 +1777,106 @@
                     shadowed by identical behaviour */ }
     var KNOWN_COMMANDS = ["selectall", "copy", "cut",
                           "paste"];
+    // Stage 5b: copy/cut/paste run against the host
+    // clipboard (above) and the live selection / focused
+    // editable, firing the cancelable clipboard event so
+    // page handlers can override the data.
+    function activeEditable(doc) {
+      var el = doc.activeElement;
+      if (!el) return null;
+      var tag = el.tagName;
+      if (tag === "TEXTAREA" ||
+          (tag === "INPUT" &&
+           typeof el.selectionStart === "number")) {
+        return el;
+      }
+      if (el.isContentEditable) return el;
+      return null;
+    }
+    function selectionText(doc) {
+      var el = activeEditable(doc);
+      if (el && typeof el.selectionStart === "number" &&
+          typeof el.value === "string") {
+        return el.value.substring(el.selectionStart,
+          el.selectionEnd);
+      }
+      var sel = typeof G.getSelection === "function"
+        ? G.getSelection() : null;
+      return sel ? sel.toString() : "";
+    }
+    function fireClipboardEvent(doc, type, text) {
+      var dt = null;
+      try {
+        dt = new DataTransferCtor();
+        if (text) dt.setData("text/plain", text);
+      } catch (e) { dt = null; }
+      var ev = null;
+      try {
+        ev = new G.ClipboardEvent(type, {
+          bubbles: true, cancelable: true,
+          clipboardData: dt
+        });
+      } catch (e) {
+        ev = new G.Event(type, { bubbles: true,
+          cancelable: true });
+        try { ev.clipboardData = dt; } catch (e2) {}
+      }
+      var target = doc.activeElement || doc.body || doc;
+      try { target.dispatchEvent(ev); } catch (e) {}
+      return { event: ev, data: dt };
+    }
+    function deleteSelection(doc) {
+      var el = activeEditable(doc);
+      if (el && typeof el.selectionStart === "number" &&
+          typeof el.value === "string") {
+        var start = el.selectionStart;
+        el.value = el.value.substring(0, start) +
+          el.value.substring(el.selectionEnd);
+        try {
+          el.selectionStart = el.selectionEnd = start;
+        } catch (e) {}
+        return true;
+      }
+      var sel = typeof G.getSelection === "function"
+        ? G.getSelection() : null;
+      if (sel && sel.rangeCount && !sel.isCollapsed) {
+        sel.getRangeAt(0).deleteContents();
+        return true;
+      }
+      return false;
+    }
+    function insertText(doc, text) {
+      var el = activeEditable(doc);
+      if (el && typeof el.selectionStart === "number" &&
+          typeof el.value === "string") {
+        var start = el.selectionStart;
+        el.value = el.value.substring(0, start) + text +
+          el.value.substring(el.selectionEnd);
+        try {
+          el.selectionStart = el.selectionEnd =
+            start + text.length;
+        } catch (e) {}
+        try {
+          el.dispatchEvent(new G.Event("input",
+            { bubbles: true }));
+        } catch (e) {}
+        return true;
+      }
+      var sel = typeof G.getSelection === "function"
+        ? G.getSelection() : null;
+      if (sel && sel.rangeCount) {
+        var range = sel.getRangeAt(0);
+        range.deleteContents();
+        var node = doc.createTextNode(text);
+        range.insertNode(node);
+        range.setStartAfter(node);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return true;
+      }
+      return false;
+    }
     defMethod(docProto2, "execCommand", function (command) {
       var cmd = domString(command).toLowerCase();
       if (cmd === "selectall") {
@@ -1721,8 +1891,37 @@
         }
         return false;
       }
-      // copy/cut/paste: no clipboard backend — false,
-      // never a fake success (see header).
+      if (cmd === "copy" || cmd === "cut") {
+        var text = selectionText(this);
+        var fired = fireClipboardEvent(this, cmd, text);
+        if (fired.data) {
+          var overridden = fired.data.getData("text/plain");
+          if (overridden) text = overridden;
+        }
+        if (!text && !fired.event.defaultPrevented) {
+          return false;
+        }
+        if (text && !clipboardHostWrite(text)) {
+          return false;
+        }
+        if (cmd === "cut") deleteSelection(this);
+        return true;
+      }
+      if (cmd === "paste") {
+        var pasted = clipboardHostRead();
+        if (pasted === null) return false;
+        var pasteFired = fireClipboardEvent(this, "paste",
+          pasted);
+        if (pasteFired.event.defaultPrevented) {
+          return true;
+        }
+        if (pasteFired.data) {
+          var dataText =
+            pasteFired.data.getData("text/plain");
+          if (dataText) pasted = dataText;
+        }
+        return insertText(this, pasted);
+      }
       return false;
     }, 1);
     defMethod(docProto2, "queryCommandSupported",
@@ -1732,8 +1931,15 @@
       }, 1);
     defMethod(docProto2, "queryCommandEnabled",
       function (command) {
-        return domString(command).toLowerCase() ===
-          "selectall";
+        var cmd = domString(command).toLowerCase();
+        if (cmd === "selectall") return true;
+        if (cmd === "copy" || cmd === "cut") {
+          return selectionText(this).length > 0;
+        }
+        if (cmd === "paste") {
+          return !!activeEditable(this);
+        }
+        return false;
       }, 1);
     defMethod(docProto2, "queryCommandState", function () {
       return false;

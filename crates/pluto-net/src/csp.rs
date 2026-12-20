@@ -553,6 +553,10 @@ pub fn directive_for_destination(destination: Destination) -> Option<&'static st
         // fetch — `connect-src`, like `Fetch`.
         Destination::WebSocket => Some("connect-src"),
         Destination::Other => Some("default-src"),
+        // Stage 4: frame navigations consult `frame-src`
+        // (fallback chain frame-src -> child-src ->
+        // default-src lives in the directive table).
+        Destination::Iframe => Some("frame-src"),
     }
 }
 

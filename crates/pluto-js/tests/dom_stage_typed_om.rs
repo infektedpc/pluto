@@ -5,7 +5,8 @@
 //! (src/bindings/typed_om_family.js, QuickJS via
 //! api178.rs, tok-js prelude parts 32/33/34 split for
 //! bytecode budget). No paint/layout/animation worklet
-//! host exists, so addModule asserts honest rejection;
+//! host exists, so Stage 1C hides CSS.*Worklet entirely
+//! (presence was a dead-end trap);
 //! numeric algebra, style maps, registerProperty,
 //! CSS.supports/escape and the rule tail assert real
 //! behaviour identical in both engines.
@@ -212,7 +213,9 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
  var out=[];
  for(var i=0;i<names.length;i++){var c=globalThis[names[i]];out.push(names[i]+":"+typeof c+"/"+(c&&c.name)+"/"+(c&&c.length));}
  out.push("absent:"+typeof PaintWorkletGlobalScope+"/"+typeof LayoutWorkletGlobalScope);
- out.push("css:"+typeof CSS+"/"+Object.prototype.toString.call(CSS)+"/"+typeof CSS.supports+"/"+CSS.supports.length+"/"+typeof CSS.escape+"/"+typeof CSS.registerProperty+"/"+Object.prototype.toString.call(CSS.paintWorklet)+"/"+(CSS.paintWorklet instanceof Worklet)+"/"+typeof CSS.paintWorklet.addModule);
+ out.push("css:"+typeof CSS+"/"+Object.prototype.toString.call(CSS)+"/"+typeof CSS.supports+"/"+CSS.supports.length+"/"+typeof CSS.escape+"/"+typeof CSS.registerProperty);
+ // Stage 1C: worklet namespaces hidden.
+ out.push("workletsHidden:"+typeof CSS.paintWorklet+"/"+typeof CSS.layoutWorklet+"/"+typeof CSS.animationWorklet+"/"+("paintWorklet" in CSS));
  out.push("factories:"+CSS.px(1)+"/"+CSS.percent(50)+"/"+CSS.number(2)+"/"+CSS.deg(90)+"/"+CSS.s(1)+"/"+CSS.ms(5)+"/"+CSS.hz(2)+"/"+CSS.fr(1)+"/"+CSS.in(1)+"/"+CSS.em(1));
  out.push("chains:"+(CSS.px(1) instanceof CSSUnitValue)+"/"+(CSS.px(1) instanceof CSSNumericValue)+"/"+(CSS.px(1) instanceof CSSStyleValue)+"/"+(new CSSKeywordValue("auto") instanceof CSSStyleValue)+"/"+(new CSSMathSum(CSS.px(1)) instanceof CSSMathValue)+"/"+(new CSSTranslate(CSS.px(1),CSS.px(2)) instanceof CSSTransformComponent));
  out.push("tags:"+Object.prototype.toString.call(CSS.px(1))+"/"+Object.prototype.toString.call(new CSSKeywordValue("auto"))+"/"+Object.prototype.toString.call(new CSSMathMin(CSS.px(1)))+"/"+Object.prototype.toString.call(CSSStyleValue.parse("background-image","url(x.png)")));
@@ -359,7 +362,7 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
  out.push("supportsSelector:"+CSS.supports("selector(a)")+","+CSS.supports("selector(a b)")+","+CSS.supports("selector(a>b)")+","+CSS.supports("selector(a > b)")+","+CSS.supports("selector(>>>)"));
  out.push("supportsWide:"+CSS.supports("border-left-style","initial")+","+CSS.supports("color","revert-rule")+","+CSS.supports("display","flex !important"));
  out.push("escape:"+CSS.escape("hello")+"|"+CSS.escape("1abc")+"|"+CSS.escape("-1")+"|"+CSS.escape("-")+"|"+CSS.escape("foo bar")+"|"+CSS.escape("a.b")+"|"+CSS.escape("")+"|"+CSS.escape("--x"));
- out.push("worklets:"+Object.prototype.toString.call(CSS.paintWorklet)+"/"+Object.prototype.toString.call(CSS.layoutWorklet)+"/"+Object.prototype.toString.call(CSS.animationWorklet)+"/"+(CSS.layoutWorklet instanceof Worklet));
+ out.push("worklets:"+typeof CSS.paintWorklet+"/"+typeof CSS.layoutWorklet+"/"+typeof CSS.animationWorklet+"/"+("layoutWorklet" in CSS)+"/"+("animationWorklet" in CSS));
  out.push("illegalWorklet:"+t(function(){return new Worklet();}));
  return out.join(";");
 "##,
@@ -520,12 +523,11 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
 ];
 
 const DIFF_ASYNC_SCRIPTS: &[(&str, &str)] = &[(
-    "worklet-honest",
+    "worklet-hidden",
     r##"
- CSS.paintWorklet.addModule("paint.js").then(function(){out.push("paint:resolved");},function(e){out.push("paint:"+e.name+":"+e.message);});
- CSS.layoutWorklet.addModule("layout.js").then(function(){out.push("layout:resolved");},function(e){out.push("layout:"+e.name);});
- CSS.animationWorklet.addModule("anim.js").then(function(){out.push("animation:resolved");},function(e){out.push("animation:"+e.name);});
- out.push("sync:"+typeof CSS.paintWorklet.addModule);
+ // Stage 1C: absent, not present-but-rejecting.
+ out.push("worklets:"+typeof CSS.paintWorklet+"/"+typeof CSS.layoutWorklet+"/"+typeof CSS.animationWorklet);
+ Promise.resolve().then(function(){out.push("async:ok");});
 "##,
 )];
 
@@ -656,7 +658,7 @@ fn typed_om_reset_restores_shape() {
  CSS.registerProperty({name:"--resettable",syntax:"<length>",inherits:false,initialValue:"0px"});
  var el=document.getElementById("a");
  out.push(String(el.computedStyleMap().get("--resettable")));
- out.push(typeof CSSUnitValue+"/"+typeof StylePropertyMap+"/"+typeof CSS.paintWorklet.addModule);
+ out.push(typeof CSSUnitValue+"/"+typeof StylePropertyMap+"/"+typeof CSS.paintWorklet);
  return out.join(";");
 "##;
     let quick = diff_quick(script);

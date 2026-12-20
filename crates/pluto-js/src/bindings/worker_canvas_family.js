@@ -27,11 +27,17 @@
 // full method set, MessagePort/BroadcastChannel delivery,
 // canvas state surface the host has no call for).
 //
-// Known partials: globalAlpha / globalCompositeOperation
-// / shadows / setLineDash / filter / imageSmoothing /
-// CanvasPattern and conic-gradient paints are state-only
-// (the host raster has no call carrying them, so they do
-// not change pixels); TextMetrics fields beyond width are
+// Stage 5a2: globalAlpha / globalCompositeOperation /
+// shadows / setLineDash / filter / imageSmoothing /
+// createConicGradient / CanvasPattern paints forward to
+// the native context (the host raster implements them),
+// so they change pixels; the family state below mirrors
+// the validated values for readback/save/restore (e.g.
+// shadowColor keeps the assigned spelling). filter
+// values the raster rejects (url(…) / drop-shadow(…) /
+// unknown functions) are ignored here too, so the getter
+// never claims a filter the raster is not applying.
+// Known partials: TextMetrics fields beyond width are
 // font-size-derived approximations; isPointInStroke is a
 // segment-distance approximation; console.trace carries
 // no stack (stacks differ per engine); BroadcastChannel
@@ -1481,10 +1487,39 @@
   var PatternProto = Object.create(Object.prototype);
   var PatternCtor = illegalCtor("CanvasPattern",
     PatternProto);
+  // Adopt a native pattern object (Stage 5a2): capture its
+  // own setTransform (the host raster call), then finish
+  // the interface shape like adoptGradient.
+  function adoptPattern(obj, info) {
+    if (!obj || typeof obj !== "object") return obj;
+    var existing = patternSlots.get(obj);
+    if (existing) {
+      if (info) {
+        existing.image = info.image;
+        existing.repetition = info.repetition;
+      }
+      return obj;
+    }
+    var nativeSet = typeof obj.setTransform === "function"
+      ? obj.setTransform : null;
+    patternSlots.set(obj, {
+      image: info ? info.image : null,
+      repetition: info ? info.repetition : "repeat",
+      transform: null, nativeSetTransform: nativeSet
+    });
+    try { delete obj.setTransform; } catch (e) { /* keep */ }
+    try {
+      Object.setPrototypeOf(obj, PatternProto);
+    } catch (e) { /* ignore */ }
+    return obj;
+  }
   defMethod(PatternProto, "setTransform", function (matrix) {
     var slot = patternSlots.get(this);
     if (!slot) throw brandError("CanvasPattern", "setTransform");
     slot.transform = matrix || null;
+    if (slot.nativeSetTransform) {
+      slot.nativeSetTransform.call(this, matrix || undefined);
+    }
   }, 0);
   defGlobal("CanvasPattern", PatternCtor);
 
@@ -2264,23 +2299,21 @@
         return adoptGradient(grad);
       }, 6);
     defMethod(CtxProto, "createConicGradient",
-      function (startAngle, x, y) {
-        ctxSlot(this, "createConicGradient");
+      function () {
+        var slot = ctxSlot(this, "createConicGradient");
         var args = numericArgs("createConicGradient",
           arguments, 3);
         if (!args) {
           throw new TypeError(
             "createConicGradient: arguments must be finite");
         }
-        var grad = Object.create(GradientProto);
-        gradientSlots.set(grad, {
-          nativeAdd: null, stops: [], conic: args
-        });
-        return grad;
-      }, 2);
+        var grad = slot.native.createConicGradient
+          .apply(this, args);
+        return adoptGradient(grad);
+      }, 3);
     defMethod(CtxProto, "createPattern",
       function (image, repetition) {
-        ctxSlot(this, "createPattern");
+        var slot = ctxSlot(this, "createPattern");
         if (!image || typeof image !== "object" ||
             !(image instanceof G.HTMLCanvasElement) &&
             !(typeof G.HTMLImageElement === "function" &&
@@ -2297,9 +2330,17 @@
             "createPattern: repetition '" + rep +
             "' is not valid");
         }
+        if (slot.native.createPattern) {
+          var native = slot.native.createPattern
+            .call(this, image, rep);
+          if (!native) return null;
+          return adoptPattern(native,
+            { image: image, repetition: rep });
+        }
         var pattern = Object.create(PatternProto);
         patternSlots.set(pattern, {
-          image: image, repetition: rep, transform: null
+          image: image, repetition: rep, transform: null,
+          nativeSetTransform: null
         });
         return pattern;
       }, 2);
@@ -2469,6 +2510,9 @@
     }, 2);
     defMethod(CtxProto, "getLineDash", function () {
       var slot = ctxSlot(this, "getLineDash");
+      if (slot.native.getLineDash) {
+        return slot.native.getLineDash.call(this);
+      }
       return slot.state.lineDash.slice();
     }, 0);
     defMethod(CtxProto, "setLineDash", function (segments) {
@@ -2489,6 +2533,9 @@
       }
       if (out.length % 2 === 1) out = out.concat(out);
       slot.state.lineDash = out;
+      if (slot.native.setLineDash) {
+        slot.native.setLineDash.call(this, out.slice());
+      }
     }, 1);
     defMethod(CtxProto, "getContextAttributes", function () {
       var slot = ctxSlot(this, "getContextAttributes");
@@ -2528,7 +2575,12 @@
         }
         var value = slot.accessors[name].get.call(this);
         if (value && typeof value === "object") {
-          return adoptGradient(value);
+          if (patternSlots.get(value)) return value;
+          if (gradientSlots.get(value)) return value;
+          if (typeof value.addColorStop === "function") {
+            return adoptGradient(value);
+          }
+          return adoptPattern(value);
         }
         return value;
       }, function (value) {
@@ -2537,11 +2589,14 @@
           if (gradientSlots.get(value) ||
               patternSlots.get(value)) {
             var gradSlot = gradientSlots.get(value);
-            if (gradSlot && gradSlot.nativeAdd) {
+            var patSlot = patternSlots.get(value);
+            if ((gradSlot && gradSlot.nativeAdd) ||
+                (patSlot && patSlot.nativeSetTransform)) {
               slot.state[overrideKey] = null;
               slot.accessors[name].set.call(this, value);
             } else {
-              // Pattern / conic: state-only paint.
+              // No native paint behind it (fallback realm):
+              // state-only override.
               slot.state[overrideKey] = value;
             }
             return;
@@ -2599,7 +2654,15 @@
       }, function (value) {
         var slot = ctxSlot(this, name);
         var checked = validate(value, slot);
-        if (checked !== undefined) slot.state[name] = checked;
+        if (checked === undefined) return;
+        slot.state[name] = checked;
+        // Stage 5a2: forward the validated value to the
+        // native context so the raster applies it (the
+        // family state above stays the readback mirror).
+        var native = slot.accessors[name];
+        if (native && native.set) {
+          native.set.call(this, checked);
+        }
       });
     }
     stateAccessor("globalAlpha", function (value) {
@@ -2645,8 +2708,50 @@
       return ["low", "medium", "high"].indexOf(text) >= 0
         ? text : undefined;
     });
+    // filter (Stage 5a2): only values the raster parser
+    // accepts are stored/forwarded; url(…) /
+    // drop-shadow(…) / unknown functions are ignored and
+    // the previous filter stays, per spec invalid-value
+    // behaviour.
+    function isValidFilter(text) {
+      var trimmed = text.trim();
+      if (trimmed === "none") return true;
+      if (!trimmed) return false;
+      var rest = trimmed;
+      var fns = ["blur", "brightness", "contrast",
+        "grayscale", "sepia", "invert", "opacity",
+        "saturate", "hue-rotate"];
+      while (rest) {
+        var open = rest.indexOf("(");
+        if (open < 0) return false;
+        var name = rest.slice(0, open).trim();
+        if (fns.indexOf(name) < 0) return false;
+        var close = rest.indexOf(")", open);
+        if (close < 0) return false;
+        var arg = rest.slice(open + 1, close).trim();
+        if (name === "blur") {
+          var len = arg.replace(/px$/, "").trim();
+          if (len !== "" &&
+              (!isFinite(Number(len)) || Number(len) < 0)) {
+            return false;
+          }
+        } else if (name === "hue-rotate") {
+          var deg = arg.replace(/(deg|rad|turn)$/, "")
+            .trim();
+          if (deg !== "" && !isFinite(Number(deg))) {
+            return false;
+          }
+        } else if (arg !== "") {
+          var amount = arg.replace(/%$/, "").trim();
+          if (!isFinite(Number(amount))) return false;
+        }
+        rest = rest.slice(close + 1).trim();
+      }
+      return true;
+    }
     stateAccessor("filter", function (value) {
-      return String(value);
+      var text = String(value);
+      return isValidFilter(text) ? text.trim() : undefined;
     });
     stateAccessor("direction", function (value) {
       var text = String(value);

@@ -22,16 +22,15 @@
 //! capture needs the M10 capture-tab wiring, so it is omitted
 //! entirely rather than shipped as a dead stub.
 
-use crate::{Message, PlutoBrowser, ThemePref, page};
 use crate::bookmarks::save_bookmarks;
 use crate::history::load_history;
-use pluto_cli_core::{
-    BlockerAction, BookmarkAction, CanvasAction, CliCommand, CliRequest, CliResponse,
-    ConsoleAction, DevToolsAction, ExtAction, NetworkAction, TabAction, ThemeMode,
-    cli_socket_path,
-};
+use crate::{Message, PlutoBrowser, ThemePref, page};
 use cosmic::Application as _;
 use cosmic::app::Task;
+use pluto_cli_core::{
+    BlockerAction, BookmarkAction, CanvasAction, CliCommand, CliRequest, CliResponse,
+    ConsoleAction, DevToolsAction, ExtAction, NetworkAction, TabAction, ThemeMode, cli_socket_path,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
@@ -67,8 +66,7 @@ pub fn start_cli_listener() {
 
 /// The subscription stream for socket commands: each envelope
 /// becomes one `Message::CliRequest` for the shell to execute.
-pub fn cli_request_stream(
-) -> impl cosmic::iced::futures::stream::Stream<Item = Message> {
+pub fn cli_request_stream() -> impl cosmic::iced::futures::stream::Stream<Item = Message> {
     use cosmic::iced::futures::SinkExt as _;
     cosmic::iced::stream::channel(100, async move |mut output| {
         let Some(rx) = CLI_RX.get() else {
@@ -147,10 +145,7 @@ fn cli_listener_loop(tx: tokio::sync::mpsc::Sender<CliEnvelope>) {
 /// to the shell, write the answer back. A request the shell does
 /// not answer in 10 s gets an error instead of hanging the
 /// external binary forever.
-fn cli_connection_loop(
-    stream: UnixStream,
-    tx: tokio::sync::mpsc::Sender<CliEnvelope>,
-) {
+fn cli_connection_loop(stream: UnixStream, tx: tokio::sync::mpsc::Sender<CliEnvelope>) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(stream) => stream,
         Err(e) => {
@@ -289,11 +284,7 @@ impl PlutoBrowser {
                             ))
                         } else {
                             self.activate_tab(index);
-                            CliOutcome::ok(format!(
-                                "tab {}: {}",
-                                index + 1,
-                                self.tabs[index].title
-                            ))
+                            CliOutcome::ok(format!("tab {}: {}", index + 1, self.tabs[index].title))
                         }
                     }
                     None => CliOutcome::err(format!("no tab '{target}'")),
@@ -470,9 +461,7 @@ impl PlutoBrowser {
                 let loader = Arc::clone(self.broker.loader());
                 let task = Task::perform(
                     async move {
-                        Message::BlockerRefreshDone(
-                            crate::broker::refresh_blocker(&loader).await,
-                        )
+                        Message::BlockerRefreshDone(crate::broker::refresh_blocker(&loader).await)
                     },
                     cosmic::Action::App,
                 );
@@ -590,14 +579,11 @@ impl PlutoBrowser {
                     // answer lands as `DevToolsEvalResult` in the
                     // Console tab, and the worker answers "no page
                     // loaded" for a dead tab, as for the REPL.
-                    self.active_mut().push_console_lines(vec![(
-                        String::new(),
-                        format!("> {source}"),
-                    )]);
+                    self.active_mut()
+                        .push_console_lines(vec![(String::new(), format!("> {source}"))]);
                     self.send_command(pluto_ipc::BrowserToRenderer::DevToolsEval { source });
                     CliOutcome::ok(
-                        "sent to the page — the result appears in the Console tab"
-                            .to_string(),
+                        "sent to the page — the result appears in the Console tab".to_string(),
                     )
                 }
             }
@@ -616,14 +602,16 @@ impl PlutoBrowser {
                     // borrows `self` mutably, and the load needs
                     // the provider at the same time.
                     let tabs = self.ext_tabs.clone();
+                    let identity = self.ext_identity.clone();
                     let host = match self.ext_host_or_create() {
                         Ok(host) => host,
                         Err(e) => return CliOutcome::err(e),
                     };
-                    match host.load_with_archive(
+                    match host.load_full(
                         std::path::Path::new(&path),
                         tabs.clone(),
                         tabs,
+                        identity,
                     ) {
                         Ok(id) => {
                             self.drain_ext_creates();
@@ -676,9 +664,7 @@ impl PlutoBrowser {
                             self.request_ext_capture();
                             CliOutcome::ok(format!("popup: {summary}"))
                         }
-                        Some(Err(e)) => {
-                            CliOutcome::err(format!("popup malformed: {e}"))
-                        }
+                        Some(Err(e)) => CliOutcome::err(format!("popup malformed: {e}")),
                         None => CliOutcome::err(format!(
                             "no extension loaded with id {id:?} (or it never rendered a popup)"
                         )),
