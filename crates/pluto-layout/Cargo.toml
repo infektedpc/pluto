@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 taffy.workspace = true
 cosmic-text.workspace = true
+fontdb.workspace = true
+flate2.workspace = true
+unicode-linebreak.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
 slotmap.workspace = true

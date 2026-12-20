@@ -1221,20 +1221,35 @@ pub extern "C" fn pluto_host_ready_state(buf: *mut u8, cap: i64) -> i64 {
     unsafe { copy_out(&state.ready_state, buf, cap) }
 }
 
-/// `window.name` getter.
+/// `window.name` getter. Stage 1A: an installed `DomHost`
+/// is the source of truth (the QuickJS binding reads it
+/// live), so a name the shell recorded for named-target
+/// reuse reads back; the family-1 state is the no-host /
+/// deopt-carry fallback (a carried name with an empty host
+/// name still reads, until a set syncs both).
 #[unsafe(no_mangle)]
 pub extern "C" fn pluto_host_window_name(buf: *mut u8, cap: i64) -> i64 {
-    let name = dom_lock().window_name.clone();
+    let host_name = with_dom_host(|host| host.window_name());
+    let name = match host_name {
+        Some(name) if !name.is_empty() => name,
+        _ => dom_lock().window_name.clone(),
+    };
     // SAFETY: caller contract of copy_out.
     unsafe { copy_out(&name, buf, cap) }
 }
 
-/// `window.name` setter: always accepted (1).
+/// `window.name` setter: always accepted (1). Stage 1A:
+/// writes both the family-1 state (deopt carry) and the
+/// installed `DomHost`, so the renderer's
+/// `take_pending_window_name` drain forwards it to the
+/// shell exactly like the QuickJS binding — before this a
+/// tok-js name set never reached the shell.
 #[unsafe(no_mangle)]
 pub extern "C" fn pluto_host_set_window_name(ptr: *const u8, len: i64) -> i64 {
     // SAFETY: caller contract of read_str.
     let value = unsafe { read_str(ptr, len) }.to_string();
-    dom_lock().window_name = value;
+    dom_lock().window_name = value.clone();
+    with_dom_host(|host| host.set_window_name(&value));
     1
 }
 
@@ -2684,12 +2699,16 @@ fn misc_op(kind: &str) -> String {
             .map(|n| n.get())
             .unwrap_or(4)
             .to_string(),
+        // No DomHost (or no URL from it): the family-1
+        // TokDomState answers, like pluto_host_url.
         "documentUrl" => with_dom_host(|host| host.document_url())
             .flatten()
-            .unwrap_or_default(),
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| dom_url(&dom_lock()).to_string()),
         "effectiveBaseUrl" => with_dom_host(|host| host.effective_base_url())
             .flatten()
-            .unwrap_or_default(),
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| dom_url(&dom_lock()).to_string()),
         _ => String::new(),
     }
 }
@@ -2980,6 +2999,50 @@ fn webcodecs_op(kind: &str, request_json: &str) -> String {
     answer
 }
 
+// --- host completion (op 1111, Stage 5b) ---
+
+thread_local! {
+    static HOST_COMPLETION_STATE: std::cell::RefCell<
+        crate::bindings::host_completion::HostCompletionState,
+    > = std::cell::RefCell::new(
+        crate::bindings::host_completion::HostCompletionState::default(),
+    );
+}
+
+/// Op 1111: clipboard / realtime-audio sink / image decode
+/// (`registry.hostCompletion`, bindings/host_completion.rs).
+/// Same answer-cache discipline as op 1105: a copy-out
+/// buffer retry re-invokes with the identical (kind,
+/// request) including the prelude's `_seq` nonce, and an
+/// audioWrite must not double-count.
+fn host_completion_op(kind: &str, request_json: &str) -> String {
+    thread_local! {
+        static LAST: std::cell::RefCell<
+            Option<(String, String, String)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(answer) = LAST.with(|last| {
+        last.borrow()
+            .as_ref()
+            .and_then(|(k, r, a)| (k == kind && r == request_json).then(|| a.clone()))
+    }) {
+        return answer;
+    }
+    let answer = HOST_COMPLETION_STATE.with(|state| {
+        crate::bindings::host_completion::dispatch(
+            &mut state.borrow_mut(),
+            kind,
+            request_json,
+            &|bytes| with_dom_host(|host| host.decode_image_rgba(bytes)).flatten(),
+        )
+    });
+    LAST.with(|last| {
+        *last.borrow_mut() =
+            Some((kind.to_string(), request_json.to_string(), answer.clone()));
+    });
+    answer
+}
+
 // --- crypto.subtle (op 1085) ---
 
 thread_local! {
@@ -3159,6 +3222,7 @@ fn media_snapshot(state: &crate::bindings::media::MediaState) -> serde_json::Val
         "ended": session.ended(),
         "seeking": session.seeking(),
         "volume": session.volume(),
+        "playbackRate": session.playback_rate(),
         "muted": session.muted(),
         "loop": session.loop_(),
         "autoplay": state.autoplay,
@@ -3229,6 +3293,85 @@ fn media_event_names(state: &mut crate::bindings::media::MediaState) -> Vec<Stri
 /// `bindings/media.rs` collect_candidates/start_media_load/
 /// try_next_candidate shape over the installed DomHost.
 /// Returns event names drained after selection.
+/// Discover `<track>` children (the bindings/media.rs
+/// registration twin — tok had none, so deliver_track had
+/// no metadata to deliver into): record them once, fetch
+/// via the host, parse `data:` tracks inline.
+fn discover_tracks(handle: i64, key: crate::host::DomKey) {
+    let already = with_media_states(|states| {
+        states
+            .get(&handle)
+            .map(|s| !s.track_elements.is_empty())
+            .unwrap_or(false)
+    });
+    if already {
+        return;
+    }
+    let tracks = with_dom_host(|host| {
+        let mut out = Vec::new();
+        for child in host.children(key) {
+            if host.tag_name(child).as_deref() != Some("track") {
+                continue;
+            }
+            out.push((
+                child,
+                host.get_attribute(child, "kind")
+                    .unwrap_or_else(|| "subtitles".to_string()),
+                host.get_attribute(child, "label").unwrap_or_default(),
+                host.get_attribute(child, "srclang").unwrap_or_default(),
+                host.get_attribute(child, "src").unwrap_or_default(),
+                host.get_attribute(child, "default").is_some(),
+            ));
+        }
+        out
+    })
+    .unwrap_or_default();
+    for (track_key, kind, label, language, src, is_default) in tracks {
+        let idx = with_media_states(|states| {
+            let state = states.entry(handle).or_default();
+            state
+                .track_elements
+                .push((track_key, kind, label, language, is_default));
+            state.track_elements.len() - 1
+        });
+        if let Some(rest) = src.strip_prefix("data:") {
+            if let Some((meta, data)) = rest.split_once(',') {
+                let bytes = if meta.contains(";base64") {
+                    b64_decode(data)
+                } else {
+                    // Percent-decoded UTF-8 (the common
+                    // data:text/vtt,... form).
+                    let raw = data.as_bytes();
+                    let mut out = Vec::with_capacity(raw.len());
+                    let mut i = 0;
+                    while i < raw.len() {
+                        if raw[i] == b'%'
+                            && i + 2 < raw.len()
+                            && let Ok(hex) =
+                                std::str::from_utf8(&raw[i + 1..i + 3])
+                            && let Ok(byte) = u8::from_str_radix(hex, 16)
+                        {
+                            out.push(byte);
+                            i += 3;
+                        } else {
+                            out.push(raw[i]);
+                            i += 1;
+                        }
+                    }
+                    out
+                };
+                deliver_track(key, idx, bytes);
+            }
+        } else if !src.is_empty() {
+            let resolved = resolve_url(&src);
+            with_dom_host(|host| {
+                let base = host.document_url().unwrap_or_default();
+                host.request_track(key, idx, &resolved, &base);
+            });
+        }
+    }
+}
+
 fn media_start_load(
     handle: i64,
     key: crate::host::DomKey,
@@ -3359,6 +3502,7 @@ fn media_start_load(
             host.request_media(key, &candidate.url, &base, &candidate.mime);
         });
     }
+    discover_tracks(handle, key);
     let events = with_media_states(|states| {
         states
             .get_mut(&handle)
@@ -3515,6 +3659,25 @@ fn media_op(handle: i64, kind: &str, request_json: &str) -> String {
                             state.session.set_muted(true);
                         }
                     }
+                }
+            });
+        }
+        "playbackRate" => {
+            let rate = value.get("value").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            with_media_states(|states| {
+                states
+                    .entry(handle)
+                    .or_default()
+                    .session
+                    .set_playback_rate(rate);
+            });
+        }
+        "trackMode" => {
+            let index = value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let mode = json_text(&value, "mode");
+            with_media_states(|states| {
+                if let Some(state) = states.get_mut(&handle) {
+                    state.session.set_track_mode(index, &mode);
                 }
             });
         }
@@ -5783,6 +5946,9 @@ fn canvas_op(host: &mut (dyn DomHost + Send), key: DomKey, request_json: &str) -
         if let Some(id) = req.get("gradient").and_then(|v| v.as_u64()) {
             return Some(CanvasPaintSpec::Gradient(id));
         }
+        if let Some(id) = req.get("pattern").and_then(|v| v.as_u64()) {
+            return Some(CanvasPaintSpec::Pattern(id));
+        }
         let color = req.get("color")?.as_array()?;
         let byte = |i: usize| color.get(i).and_then(|v| v.as_u64()).unwrap_or(0) as u8;
         Some(CanvasPaintSpec::Color([byte(0), byte(1), byte(2), byte(3)]))
@@ -5815,6 +5981,31 @@ fn canvas_op(host: &mut (dyn DomHost + Send), key: DomKey, request_json: &str) -
         "textAlign" => CanvasCall::TextAlign,
         "setTextBaseline" => CanvasCall::SetTextBaseline(text),
         "textBaseline" => CanvasCall::TextBaseline,
+        // Stage 5a2 drawing state.
+        "setGlobalAlpha" => CanvasCall::SetGlobalAlpha(n(0)),
+        "globalAlpha" => CanvasCall::GlobalAlpha,
+        "setGlobalCompositeOperation" => CanvasCall::SetGlobalCompositeOperation(text),
+        "globalCompositeOperation" => CanvasCall::GlobalCompositeOperation,
+        "setShadowColor" => CanvasCall::SetShadowColorText(text),
+        "shadowColor" => CanvasCall::ShadowColor,
+        "setShadowBlur" => CanvasCall::SetShadowBlur(n(0)),
+        "shadowBlur" => CanvasCall::ShadowBlur,
+        "setShadowOffsetX" => CanvasCall::SetShadowOffsetX(n(0)),
+        "shadowOffsetX" => CanvasCall::ShadowOffsetX,
+        "setShadowOffsetY" => CanvasCall::SetShadowOffsetY(n(0)),
+        "shadowOffsetY" => CanvasCall::ShadowOffsetY,
+        "setLineDash" => CanvasCall::SetLineDash(nums.clone()),
+        "lineDash" => CanvasCall::LineDash,
+        "setLineDashOffset" => CanvasCall::SetLineDashOffset(n(0)),
+        "lineDashOffset" => CanvasCall::LineDashOffset,
+        "setMiterLimit" => CanvasCall::SetMiterLimit(n(0)),
+        "miterLimit" => CanvasCall::MiterLimit,
+        "setFilter" => CanvasCall::SetFilter(text),
+        "filter" => CanvasCall::Filter,
+        "setImageSmoothingEnabled" => CanvasCall::SetImageSmoothingEnabled(flag),
+        "imageSmoothingEnabled" => CanvasCall::ImageSmoothingEnabled,
+        "setImageSmoothingQuality" => CanvasCall::SetImageSmoothingQuality(text),
+        "imageSmoothingQuality" => CanvasCall::ImageSmoothingQuality,
         "fillRect" => CanvasCall::FillRect(n(0), n(1), n(2), n(3)),
         "clearRect" => CanvasCall::ClearRect(n(0), n(1), n(2), n(3)),
         "strokeRect" => CanvasCall::StrokeRect(n(0), n(1), n(2), n(3)),
@@ -5849,6 +6040,23 @@ fn canvas_op(host: &mut (dyn DomHost + Send), key: DomKey, request_json: &str) -
             req.get("gradient").and_then(|v| v.as_u64()).unwrap_or(0),
             n(0) as f32,
             text,
+        ),
+        "createConicGradient" => CanvasCall::CreateGradient(CanvasGradientSpec {
+            kind: CanvasGradientKindSpec::Conic(n(0), n(1), n(2)),
+            stops: Vec::new(),
+        }),
+        "createPattern" => {
+            let Some(src) = src else {
+                return json!({ "kind": "bool", "value": false }).to_string();
+            };
+            CanvasCall::CreatePattern {
+                src,
+                repetition: text,
+            }
+        }
+        "setPatternTransform" => CanvasCall::SetPatternTransform(
+            req.get("pattern").and_then(|v| v.as_u64()).unwrap_or(0),
+            [n(0), n(1), n(2), n(3), n(4), n(5)],
         ),
         "fillText" => CanvasCall::FillText(text, n(0), n(1), if flag { Some(n(2)) } else { None }),
         "strokeText" => {
@@ -5934,7 +6142,14 @@ fn canvas_op(host: &mut (dyn DomHost + Send), key: DomKey, request_json: &str) -
         CanvasOutcome::Paint(CanvasPaintSpec::Gradient(id)) => {
             json!({ "kind": "paint", "value": { "gradient": id } })
         }
+        CanvasOutcome::Paint(CanvasPaintSpec::Pattern(id)) => {
+            json!({ "kind": "paint", "value": { "pattern": id } })
+        }
         CanvasOutcome::GradientId(id) => json!({ "kind": "gradient", "value": id }),
+        CanvasOutcome::PatternId(id) => json!({ "kind": "pattern", "value": id }),
+        CanvasOutcome::Numbers(values) => {
+            json!({ "kind": "numbers", "value": values })
+        }
         CanvasOutcome::ImageData(img) => json!({
             "kind": "image",
             "value": {
@@ -6127,6 +6342,154 @@ fn shadow_op(host: &mut (dyn DomHost + Send), key: DomKey, kind: &str, arg: &str
             let keys = host.assigned_nodes(key, arg == "1");
             let list: Vec<i64> = keys.iter().map(|k| encode_key(Some(*k))).collect();
             json!(list)
+        }
+        _ => json!(null),
+    };
+    answer.to_string()
+}
+
+/// Op 1110 (Stage 1A): `window.open` / `close` / `name` /
+/// `opener` / `closed` / cross-tab `postMessage` — the tok-js
+/// parity path for the QuickJS record-107 bindings
+/// (`bindings/dom.rs` install_window + make_window_proxy).
+/// Every kind forwards to the same `DomHost` record-107
+/// methods QuickJS drives, so the renderer's existing drains
+/// (`take_pending_window_opens` and friends) and shell
+/// plumbing serve both engines unchanged. `b` = kind,
+/// `c` = JSON request; the answer is JSON. No host installed
+/// answers -1 at the ABI, and the prelude degrades to a
+/// detached proxy / local name rather than throwing.
+fn window_op(host: &mut (dyn DomHost + Send), kind: &str, arg_json: &str) -> String {
+    use serde_json::json;
+    let arg: serde_json::Value = serde_json::from_str(arg_json).unwrap_or(serde_json::Value::Null);
+    let text = |name: &str| {
+        arg.get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let id = |name: &str| arg.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
+    let flag = |name: &str| arg.get(name).and_then(|v| v.as_bool()).unwrap_or(false);
+    let answer = match kind {
+        "open" => json!({ "openId": host.request_window_open(
+            &text("url"),
+            &text("target"),
+            flag("noopener"),
+            flag("noreferrer"),
+        ) }),
+        // `_self` / `_parent` / `_top` open: navigate this tab
+        // (the QuickJS binding's request_navigation path).
+        "navigate" => {
+            host.request_navigation(&text("url"), false);
+            json!({ "ok": true })
+        }
+        "closeSelf" => {
+            host.request_window_close(None);
+            json!({ "ok": true })
+        }
+        "closeTab" => {
+            host.request_window_close(Some(id("tabId")));
+            json!({ "ok": true })
+        }
+        "closeOpen" => {
+            host.request_open_close(id("openId"));
+            json!({ "ok": true })
+        }
+        "isTabClosed" => json!({ "closed": host.is_tab_closed(id("tabId")) }),
+        "isOpenClosed" => json!({ "closed": host.is_open_closed(id("openId")) }),
+        "isWindowClosed" => json!({ "closed": host.is_window_closed() }),
+        "opener" => json!({ "tabId": host.opener_tab_id() }),
+        "ownTabId" => json!({ "tabId": host.own_tab_id() }),
+        "name" => json!({ "name": host.window_name() }),
+        "setName" => {
+            // Keep the family-1 state in sync (deopt carry),
+            // like pluto_host_set_window_name.
+            let name = text("name");
+            dom_lock().window_name = name.clone();
+            host.set_window_name(&name);
+            json!({ "ok": true })
+        }
+        "crossTab" => {
+            host.request_cross_tab_message(
+                id("tabId"),
+                text("dataJson"),
+                text("targetOrigin"),
+                text("sourceOrigin"),
+            );
+            json!({ "ok": true })
+        }
+        "openMessage" => {
+            host.request_open_message(
+                id("openId"),
+                text("dataJson"),
+                text("targetOrigin"),
+                text("sourceOrigin"),
+            );
+            json!({ "ok": true })
+        }
+        // Stage 4 nested browsing contexts. The iframe
+        // handle crosses as a decimal string (exact for
+        // every slotmap generation).
+        // None = derive from the document URL (host.rs
+        // contract), mirroring bindings::dom location.origin;
+        // only an explicit opaque override serializes "null".
+        "documentOrigin" => json!({ "origin": host.document_origin().unwrap_or_else(|| {
+            let doc_url = host
+                .document_url()
+                .filter(|url| !url.is_empty())
+                .unwrap_or_else(|| dom_url(&dom_lock()).to_string());
+            crate::bindings::blob::origin_of(&doc_url)
+                .unwrap_or_else(|| "null".to_string())
+        }) }),
+        "frameInfo" => match decode_key_str(&text("handle"))
+            .and_then(|key| host.frame_window_info(key))
+        {
+            Some(info) => json!({
+                "origin": info.origin,
+                "url": info.url,
+                "loaded": info.loaded,
+                "sameOrigin": info.same_origin,
+                "name": info.name,
+            }),
+            None => json!(null),
+        },
+        "frameMessage" => {
+            if let Some(key) = decode_key_str(&text("handle")) {
+                host.request_frame_message(
+                    key,
+                    text("dataJson"),
+                    text("targetOrigin"),
+                    text("sourceOrigin"),
+                );
+            }
+            json!({ "ok": true })
+        }
+        "parentMessage" => {
+            host.request_parent_message(
+                text("dataJson"),
+                text("targetOrigin"),
+                text("sourceOrigin"),
+                flag("toTop"),
+            );
+            json!({ "ok": true })
+        }
+        "frameNavigate" => {
+            if let Some(key) = decode_key_str(&text("handle")) {
+                host.request_frame_navigate(key, text("url"));
+            }
+            json!({ "ok": true })
+        }
+        "frameTree" => match host.frame_tree_info() {
+            Some(info) => json!({
+                "parentOrigin": info.parent_origin,
+                "topOrigin": info.top_origin,
+                "depth": info.depth,
+            }),
+            None => json!(null),
+        },
+        "navigateTop" => {
+            host.request_top_navigation(text("url"));
+            json!({ "ok": true })
         }
         _ => json!(null),
     };
@@ -6334,6 +6697,11 @@ fn dispatch(host: &mut (dyn DomHost + Send), op: i64, a: i64, b: &str, c: &str) 
         1107 => HostOut::Num(i64::from(host.document_write(b))),
         1108 => HostOut::Num(i64::from(host.document_open())),
         1109 => HostOut::Num(i64::from(host.document_close())),
+        // Stage 1A: window.open/close/name/opener/closed +
+        // cross-tab postMessage (b = kind, c = JSON; see
+        // window_op). Record-107 DomHost methods, shared with
+        // the QuickJS bindings.
+        1110 => HostOut::Str(Some(window_op(host, b, c))),
         // 1096 insert_adjacent_html(a,b=position,c=html) 1/0
         // (real-site corpus: example.com s.js; QuickJS parity).
         1096 => HostOut::Num(i64::from(host.insert_adjacent_html(need_key!(), b, c))),
@@ -6619,10 +6987,14 @@ pub extern "C" fn pluto_host_call(
                 .to_string(),
             )))
         }
-        1056 => Some(HostOut::Num(i64::from(pluto_html::media_matches(
-            &b,
-            dom_lock().viewport_width as f32,
-        )))),
+        1056 => Some(HostOut::Num(i64::from({
+            let state = dom_lock();
+            pluto_html::media_matches_with_dpr(
+                &b,
+                state.viewport_width as f32,
+                state.device_pixel_ratio as f32,
+            )
+        }))),
         1057 => Some(HostOut::Str(Some(
             with_loop_state(|state| state.now_ms()).to_string(),
         ))),
@@ -6693,6 +7065,8 @@ pub extern "C" fn pluto_host_call(
         1104 => Some(HostOut::Str(Some(opfs_op(&b, &c)))),
         // Round R19: WebCodecs host (registry.webCodecsHost).
         1105 => Some(HostOut::Str(Some(webcodecs_op(&b, &c)))),
+        // Stage 5b: host completion (registry.hostCompletion).
+        1111 => Some(HostOut::Str(Some(host_completion_op(&b, &c)))),
         _ => None,
     };
     if let Some(out_value) = realm_out {
@@ -6931,7 +7305,7 @@ pub fn deliver_track(target: DomKey, track_idx: usize, bytes: Vec<u8>) {
             .get(&handle)
             .and_then(|state| state.track_elements.get(track_idx).cloned())
     });
-    let Some((_, kind, label, language)) = meta else {
+    let Some((_, kind, label, language, is_default)) = meta else {
         return;
     };
     let kind = match kind.as_str() {
@@ -6944,7 +7318,13 @@ pub fn deliver_track(target: DomKey, track_idx: usize, bytes: Vec<u8>) {
     let vtt = String::from_utf8_lossy(&bytes);
     with_media_states(|states| {
         if let Some(state) = states.get_mut(&handle) {
-            let _ = state.session.add_track_vtt(kind, label, language, &vtt);
+            let _ = state.session.add_track_vtt_with_mode(
+                kind,
+                label,
+                language,
+                &vtt,
+                if is_default { "showing" } else { "disabled" },
+            );
         }
     });
 }

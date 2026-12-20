@@ -92,7 +92,7 @@ pub struct MediaState {
     /// (track element key, kind, label, language). The file
     /// bytes land in the session's `TextTrack`s via
     /// [`deliver_track_bytes`].
-    pub track_elements: Vec<(DomKey, String, String, String)>,
+    pub track_elements: Vec<(DomKey, String, String, String, bool)>,
     /// Attached `MediaSource` id (MSE record), when the
     /// element's source is a MediaSource (blob URL or
     /// `srcObject`).
@@ -535,6 +535,62 @@ pub fn install_media_methods<'js>(
         Ok(())
     };
     def_accessor(ctx, media, "muted", get_muted, set_muted)?;
+
+    // playbackRate (Stage 5b): native descriptor the media
+    // family captures and re-installs validated; the setter
+    // scales the session clock (it was JS-stored only).
+    let b = Rc::clone(bindings);
+    let get_rate = move |ctx: Ctx<'js>, This(this): This<Object<'js>>| -> rquickjs::Result<f64> {
+        let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+            return Ok(1.0);
+        };
+        Ok(b.borrow()
+            .media_states
+            .get(&key)
+            .map(|ms| ms.session.playback_rate())
+            .unwrap_or(1.0))
+    };
+    let b = Rc::clone(bindings);
+    let set_rate = move |ctx: Ctx<'js>,
+                         This(this): This<Object<'js>>,
+                         value: Value<'js>|
+          -> rquickjs::Result<()> {
+        let key = dom_key_of_this(&ctx, &b, &this)?;
+        let rate = value.as_number().unwrap_or(1.0);
+        b.borrow_mut()
+            .media_states
+            .entry(key)
+            .or_default()
+            .session
+            .set_playback_rate(rate);
+        Ok(())
+    };
+    def_accessor(ctx, media, "playbackRate", get_rate, set_rate)?;
+
+    // __plutoTrackMode(index, mode): internal seam the media
+    // family captures (then clearProto removes it from the
+    // page-visible prototype) so TextTrack.mode reaches the
+    // session and showing captions paint.
+    let b = Rc::clone(bindings);
+    let track_mode = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>,
+              This(this): This<Object<'js>>,
+              index: f64,
+              mode: String|
+              -> rquickjs::Result<bool> {
+            let Some(key) = dom_key_of_this_opt(&ctx, &b, &this)? else {
+                return Ok(false);
+            };
+            Ok(b.borrow_mut()
+                .media_states
+                .get_mut(&key)
+                .map(|ms| ms.session.set_track_mode(index as usize, &mode))
+                .unwrap_or(false))
+        },
+    )
+    .map_err(|e| format!("__plutoTrackMode: {e}"))?;
+    crate::bindings::dom::def_method(ctx, media, "__plutoTrackMode", track_mode)?;
 
     // loop / autoplay / controls / defaultMuted / preload:
     // content attributes, mirrored in the state so `load()` and
@@ -1310,13 +1366,15 @@ pub fn deliver_track_bytes(
     track_idx: usize,
     bytes: Vec<u8>,
 ) -> rquickjs::Result<()> {
-    let (kind, label, language) = {
+    let (kind, label, language, is_default) = {
         let s = state.borrow();
         let Some(ms) = s.media_states.get(&key) else {
             return Ok(());
         };
         match ms.track_elements.get(track_idx) {
-            Some((_, k, l, lang)) => (track_kind_from_str(k), l.clone(), lang.clone()),
+            Some((_, k, l, lang, d)) => {
+                (track_kind_from_str(k), l.clone(), lang.clone(), *d)
+            }
             None => return Ok(()),
         }
     };
@@ -1325,7 +1383,13 @@ pub fn deliver_track_bytes(
     if let Some(ms) = s.media_states.get_mut(&key) {
         // A parse failure leaves the track absent (its cues
         // stay empty) — the media itself is unaffected.
-        let _ = ms.session.add_track_vtt(kind, label, language, &vtt);
+        let _ = ms.session.add_track_vtt_with_mode(
+            kind,
+            label,
+            language,
+            &vtt,
+            if is_default { "showing" } else { "disabled" },
+        );
     }
     drop(s);
     let _ = ctx;
@@ -1462,16 +1526,22 @@ pub fn register_media_elements(
                 let label = host.get_attribute(child, "label").unwrap_or_default();
                 let language = host.get_attribute(child, "srclang").unwrap_or_default();
                 let src = host.get_attribute(child, "src").unwrap_or_default();
-                out.push((child, kind, label, language, src));
+                let is_default = host.get_attribute(child, "default").is_some();
+                out.push((child, kind, label, language, src, is_default));
             }
             out
         };
-        for (track_key, kind, label, language, src) in tracks {
+        for (track_key, kind, label, language, src, is_default) in tracks {
             let idx = {
                 let mut s = state.borrow_mut();
                 let ms = s.media_states.entry(key).or_default();
-                ms.track_elements
-                    .push((track_key, kind.clone(), label.clone(), language.clone()));
+                ms.track_elements.push((
+                    track_key,
+                    kind.clone(),
+                    label.clone(),
+                    language.clone(),
+                    is_default,
+                ));
                 ms.track_elements.len() - 1
             };
             if src.starts_with("data:") {

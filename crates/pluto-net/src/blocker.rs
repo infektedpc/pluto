@@ -161,6 +161,8 @@ fn destination_bit(destination: Destination) -> u32 {
         Destination::Audio | Destination::Video => T_MEDIA,
         Destination::WebSocket => T_WEBSOCKET,
         Destination::Other => T_OTHER,
+        // Stage 4: a frame navigation is a subdocument.
+        Destination::Iframe => T_SUBDOCUMENT,
     }
 }
 

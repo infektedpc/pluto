@@ -482,8 +482,7 @@ pub fn unsafe_layout_root_reason(
     // `incremental == cold` assertion is the tripwire if this
     // ever diverges.
     let definite_width = matches!(style.width, Some(Dim::Px(_)));
-    let definite_size =
-        definite_width && matches!(style.height, Some(Dim::Px(_)));
+    let definite_size = definite_width && matches!(style.height, Some(Dim::Px(_)));
     // Stage 15 (M7 Phase 1, Rec 2): `<svg>` / `<canvas>` are
     // replaced-element leaves like `<img>` — their size does not
     // come from their subtree (which builds no boxes at all), so a
@@ -501,16 +500,17 @@ pub fn unsafe_layout_root_reason(
     let fixed_size_leaf = definite_size && dom.children(root).iter().all(|&c| dom.tag(c).is_none());
     // Round 1 (record 86): in-flow block-level box with
     // ancestor-determined width (see above).
-    let ancestor_determined_width = matches!(
-        style.display,
-        DisplayKind::Block
-            | DisplayKind::Flex
-            | DisplayKind::Grid
-            | DisplayKind::FlowRoot
-            | DisplayKind::ListItem
-    ) && !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
-        && style.float == Float::None
-        && !is_flex_or_grid_item(dom, styles, root);
+    let ancestor_determined_width =
+        matches!(
+            style.display,
+            DisplayKind::Block
+                | DisplayKind::Flex
+                | DisplayKind::Grid
+                | DisplayKind::FlowRoot
+                | DisplayKind::ListItem
+        ) && !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+            && style.float == Float::None
+            && !is_flex_or_grid_item(dom, styles, root);
     if !definite_width
         && !style.contain_layout
         && !replaced
@@ -685,11 +685,7 @@ impl RelayoutOutcome {
         }
     }
 
-    fn with_composited(
-        kind: RelayoutKind,
-        reason: &'static str,
-        composited: Vec<DomId>,
-    ) -> Self {
+    fn with_composited(kind: RelayoutKind, reason: &'static str, composited: Vec<DomId>) -> Self {
         RelayoutOutcome {
             kind,
             reason,
@@ -1014,9 +1010,11 @@ fn augment_dirty_set_for_has(
             if dom.tag(anc).is_some() && seen.insert(anc) {
                 for &rule_idx in &candidates {
                     let rule = &sheet.rules[rule_idx];
-                    if rule.selectors.iter().any(|sel| {
-                        super::selector_static_anchor_matches(dom, anc, sel, state)
-                    }) {
+                    if rule
+                        .selectors
+                        .iter()
+                        .any(|sel| super::selector_static_anchor_matches(dom, anc, sel, state))
+                    {
                         augmented.style.insert(anc);
                         break;
                     }
@@ -1202,9 +1200,7 @@ impl LayoutTree {
             // (head/script/title) — nothing to lay out, not a
             // full rebuild.
             let els = dirty_elements(dom, dirty, &image_changed);
-            if !els.is_empty()
-                && els.iter().all(|&el| is_non_rendered_dirty(dom, el))
-            {
+            if !els.is_empty() && els.iter().all(|&el| is_non_rendered_dirty(dom, el)) {
                 return Ok(RelayoutOutcome::of(
                     RelayoutKind::NothingToDo,
                     "dirty subtree has no boxes (display:none / head)",
@@ -1348,14 +1344,11 @@ impl LayoutTree {
                     if spec.name == "none" {
                         continue;
                     }
-                    if let Some(kf) =
-                        sheet.keyframes.iter().find(|k| k.name == spec.name)
-                    {
+                    if let Some(kf) = sheet.keyframes.iter().find(|k| k.name == spec.name) {
                         let base = ANIMATABLE_PROPERTIES
                             .iter()
                             .filter_map(|p| {
-                                animated_value_of_style(new, p, &ctx)
-                                    .map(|v| (p.to_string(), v))
+                                animated_value_of_style(new, p, &ctx).map(|v| (p.to_string(), v))
                             })
                             .collect();
                         pending_animations.push(PendingAnimation {
@@ -1437,8 +1430,7 @@ impl LayoutTree {
                     let base = ANIMATABLE_PROPERTIES
                         .iter()
                         .filter_map(|p| {
-                            animated_value_of_style(new, p, &ctx)
-                                .map(|v| (p.to_string(), v))
+                            animated_value_of_style(new, p, &ctx).map(|v| (p.to_string(), v))
                         })
                         .collect();
                     pending_animations.push(PendingAnimation {
@@ -1721,8 +1713,7 @@ impl LayoutTree {
                         RelayoutKind::PaintOnly,
                         "style flush target readout (record 176)",
                     );
-                    outcome.changed_styles =
-                        vec![(target, ns.computed.to_pairs())];
+                    outcome.changed_styles = vec![(target, ns.computed.to_pairs())];
                     return Some(outcome);
                 }
             } else {
@@ -1804,19 +1795,18 @@ impl LayoutTree {
         let ua = Stylesheet::ua_with_scripting(state.scripting_enabled);
         let mut styles: HashMap<DomId, Arc<ComputedStyle>> = HashMap::new();
         for root in roots {
-            let (sub_styles, sub_node_styles, pseudos) =
-                resolve_subtree_styles_only(
-                    dom,
-                    &ua,
-                    sheet,
-                    false,
-                    (viewport_width, viewport_height),
-                    state,
-                    root,
-                    &self.node_styles,
-                    self.theme,
-                    &mut self.matched_cache,
-                );
+            let (sub_styles, sub_node_styles, pseudos) = resolve_subtree_styles_only(
+                dom,
+                &ua,
+                sheet,
+                false,
+                (viewport_width, viewport_height),
+                state,
+                root,
+                &self.node_styles,
+                self.theme,
+                &mut self.matched_cache,
+            );
             styles.extend(sub_styles);
             for (id, ns) in sub_node_styles.iter() {
                 self.node_styles.insert(id, ns.clone());
@@ -1865,14 +1855,11 @@ impl LayoutTree {
                     if spec.name == "none" {
                         continue;
                     }
-                    if let Some(kf) =
-                        sheet.keyframes.iter().find(|k| k.name == spec.name)
-                    {
+                    if let Some(kf) = sheet.keyframes.iter().find(|k| k.name == spec.name) {
                         let base = ANIMATABLE_PROPERTIES
                             .iter()
                             .filter_map(|p| {
-                                animated_value_of_style(new, p, &ctx)
-                                    .map(|v| (p.to_string(), v))
+                                animated_value_of_style(new, p, &ctx).map(|v| (p.to_string(), v))
                             })
                             .collect();
                         pending_animations.push(PendingAnimation {
@@ -1932,8 +1919,7 @@ impl LayoutTree {
                     let base = ANIMATABLE_PROPERTIES
                         .iter()
                         .filter_map(|p| {
-                            animated_value_of_style(new, p, &ctx)
-                                .map(|v| (p.to_string(), v))
+                            animated_value_of_style(new, p, &ctx).map(|v| (p.to_string(), v))
                         })
                         .collect();
                     pending_animations.push(PendingAnimation {
@@ -1945,10 +1931,7 @@ impl LayoutTree {
                 }
             }
         }
-        let mut outcome = RelayoutOutcome::of(
-            RelayoutKind::PaintOnly,
-            "style flush (record 175)",
-        );
+        let mut outcome = RelayoutOutcome::of(RelayoutKind::PaintOnly, "style flush (record 175)");
         outcome.pending_transitions = pending_transitions;
         outcome.pending_animations = pending_animations;
         outcome.changed_styles = resolved_ids
@@ -1968,9 +1951,7 @@ impl LayoutTree {
             && !outcome.changed_styles.iter().any(|(id, _)| *id == target)
         {
             if let Some(style) = styles.get(&target) {
-                outcome
-                    .changed_styles
-                    .push((target, style.to_pairs()));
+                outcome.changed_styles.push((target, style.to_pairs()));
             } else if let Some(ns) = self.node_styles.get(target) {
                 outcome
                     .changed_styles
@@ -1979,7 +1960,6 @@ impl LayoutTree {
         }
         Some(outcome)
     }
-
 
     /// The position-only fast path (Stage 8 Rec 6 §d.3): translate
     /// the subtree rooted at `id` by `(dx, dy)` without running
@@ -2341,11 +2321,7 @@ impl LayoutTree {
                 Some(old) => *old.computed != **new,
                 None => true,
             };
-            if changed
-                && !roots
-                    .iter()
-                    .any(|&r| is_descendant_or_self(dom, id, r))
-            {
+            if changed && !roots.iter().any(|&r| is_descendant_or_self(dom, id, r)) {
                 return None;
             }
         }
@@ -2441,9 +2417,9 @@ impl LayoutTree {
             };
             match new_style.display {
                 DisplayKind::None | DisplayKind::Inline => None,
-                DisplayKind::InlineBlock
-                | DisplayKind::InlineFlex
-                | DisplayKind::InlineGrid => builder.build_atomic(eff, &new_style),
+                DisplayKind::InlineBlock | DisplayKind::InlineFlex | DisplayKind::InlineGrid => {
+                    builder.build_atomic(eff, &new_style)
+                }
                 _ => builder.build_node(eff, &parent_style),
             }
         };
@@ -2490,6 +2466,7 @@ impl LayoutTree {
         // Multi-column (multicol round): same phase order as the
         // cold build — widths before the line-box pass, heights
         // after, fragmentation inside `recollect`.
+        self.apply_calc_and_intrinsic(viewport);
         self.apply_multicol_widths(viewport);
         self.apply_line_box_heights(viewport);
         self.apply_multicol_heights(viewport);
@@ -3004,9 +2981,8 @@ mod tests {
     fn build(html: &str, css: &str) -> (Dom, Stylesheet, LayoutTree) {
         let dom = parse_html(html);
         let sheet = Stylesheet::parse(css);
-        let tree =
-            LayoutTree::build(&dom, &sheet, VIEWPORT.0, VIEWPORT.1, Theme::Light)
-                .expect("layout builds");
+        let tree = LayoutTree::build(&dom, &sheet, VIEWPORT.0, VIEWPORT.1, Theme::Light)
+            .expect("layout builds");
         (dom, sheet, tree)
     }
 
@@ -3070,7 +3046,8 @@ mod tests {
             VIEWPORT,
             &ElementState::default(),
             Theme::Light,
-        &mut MatchedCache::default())
+            &mut MatchedCache::default(),
+        )
         .0
     }
 
@@ -3176,9 +3153,7 @@ mod tests {
             if dom.attr(node, "id") == Some(id) {
                 return Some(node);
             }
-            dom.children(node)
-                .iter()
-                .find_map(|&c| walk(dom, c, id))
+            dom.children(node).iter().find_map(|&c| walk(dom, c, id))
         }
         walk(dom, dom.root().unwrap(), id).unwrap()
     }
@@ -3246,8 +3221,7 @@ mod tests {
             .copied()
             .find(|&c| dom.tag(c) == Some("div"))
             .unwrap();
-        let reason =
-            unsafe_layout_root_reason(&dom, &styles, item).expect("unsafe");
+        let reason = unsafe_layout_root_reason(&dom, &styles, item).expect("unsafe");
         assert!(reason.contains("definite width"), "reason: {reason}");
     }
 
@@ -3314,8 +3288,7 @@ mod tests {
             ".outer { transform: translateX(10px); } .box { width: 300px; height: 200px; overflow: hidden; } .abs { position: absolute; left: 10px; top: 10px; }",
         );
         let styles = styles_of(&dom, &sheet);
-        let reason =
-            unsafe_layout_root_reason(&dom, &styles, el(&dom, "section")).expect("unsafe");
+        let reason = unsafe_layout_root_reason(&dom, &styles, el(&dom, "section")).expect("unsafe");
         assert!(reason.contains("containing block"), "reason: {reason}");
     }
 
@@ -3458,11 +3431,15 @@ mod tests {
         // A transform value change on an already-transformed box
         // (still a stacking context either way) is the cheap path.
         let mut transformed = base.clone();
-        transformed.transform =
-            vec![TransformFunction::Translate(CssLength::Px(0.0), CssLength::Px(0.0))];
+        transformed.transform = vec![TransformFunction::Translate(
+            CssLength::Px(0.0),
+            CssLength::Px(0.0),
+        )];
         let mut moved_transform = transformed.clone();
-        moved_transform.transform =
-            vec![TransformFunction::Translate(CssLength::Px(10.0), CssLength::Px(0.0))];
+        moved_transform.transform = vec![TransformFunction::Translate(
+            CssLength::Px(10.0),
+            CssLength::Px(0.0),
+        )];
         assert_eq!(
             classify_style_change(&transformed, &moved_transform),
             DamageKind::CompositingOnly
@@ -3513,10 +3490,7 @@ mod tests {
         zed.z_index = Some(1);
         let mut zed2 = zed.clone();
         zed2.z_index = Some(2);
-        assert_eq!(
-            classify_style_change(&zed, &zed2),
-            DamageKind::PaintOnly
-        );
+        assert_eq!(classify_style_change(&zed, &zed2), DamageKind::PaintOnly);
         // `will-change` is a hint: no visual change, no damage.
         let mut hinted = base.clone();
         hinted.will_change_transform = true;
@@ -3564,11 +3538,7 @@ mod tests {
             .find(|b| b.dom == Some(spin))
             .expect("spin box");
         let transforms = tree.page_transforms();
-        let idx = tree
-            .boxes
-            .iter()
-            .position(|b| b.dom == Some(spin))
-            .unwrap();
+        let idx = tree.boxes.iter().position(|b| b.dom == Some(spin)).unwrap();
         let (tx, ty) = transforms[idx].apply(bx.x, bx.y);
         assert!((tx - (bx.x + 30.0)).abs() < 0.01, "translated x {tx}");
         assert!((ty - bx.y).abs() < 0.01, "translated y {ty}");
@@ -3588,11 +3558,7 @@ mod tests {
             .copied()
             .find(|&c| dom.tag(c) == Some("div"))
             .unwrap();
-        dom.set_attribute(
-            ghost,
-            "style",
-            "width: 100px; height: 100px; opacity: 0.8;",
-        );
+        dom.set_attribute(ghost, "style", "width: 100px; height: 100px; opacity: 0.8;");
         dom.mark_dirty(ghost);
         let out = relayout(&mut tree, &mut dom, &sheet);
         assert_eq!(
@@ -3630,11 +3596,7 @@ mod tests {
             .copied()
             .find(|&c| dom.tag(c) == Some("div"))
             .unwrap();
-        dom.set_attribute(
-            ghost,
-            "style",
-            "width: 100px; height: 100px; opacity: 0.8;",
-        );
+        dom.set_attribute(ghost, "style", "width: 100px; height: 100px; opacity: 0.8;");
         dom.mark_dirty(ghost);
         let out = relayout(&mut tree, &mut dom, &sheet);
         assert_eq!(
@@ -3822,7 +3784,8 @@ mod tests {
         let b = dom
             .children(el(&dom, "div"))
             .iter()
-            .copied().find(|&c| dom.tag(c) == Some("div") && c != a)
+            .copied()
+            .find(|&c| dom.tag(c) == Some("div") && c != a)
             .unwrap();
         assert!(pos(b) < pos(a), "b now paints before a");
     }
@@ -4017,7 +3980,11 @@ mod tests {
         assert_same_geometry(&tree, &cold_tree);
         assert_eq!(tree.boxes.len(), cold_tree.boxes.len());
         for (i, (a, b)) in tree.boxes.iter().zip(cold_tree.boxes.iter()).enumerate() {
-            assert_eq!(a.clip, b.clip, "box {i} clip differs: {:?} vs {:?}", a.clip, b.clip);
+            assert_eq!(
+                a.clip, b.clip,
+                "box {i} clip differs: {:?} vs {:?}",
+                a.clip, b.clip
+            );
             assert_eq!(
                 a.clip_shape, b.clip_shape,
                 "box {i} clip_shape differs: {:?} vs {:?}",
@@ -4357,12 +4324,7 @@ mod tests {
             },
         );
         let out = relayout_with_images(&mut tree, &mut dom, &sheet, Some(&map));
-        assert_eq!(
-            out.kind,
-            RelayoutKind::FullLayout,
-            "reason: {}",
-            out.reason
-        );
+        assert_eq!(out.kind, RelayoutKind::FullLayout, "reason: {}", out.reason);
         let div = box_for(&tree, &dom, "div");
         assert_eq!(div.background_image, Some(9));
         assert_eq!(div.background_image_size, Some((800, 600)));
@@ -4711,7 +4673,12 @@ mod tests {
         dom.set_text(text, "hello world, a much longer line of text that wraps");
         dom.mark_dirty(text);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
 
@@ -4730,7 +4697,12 @@ mod tests {
         dom.set_attribute(div, "class", "box hide");
         dom.mark_dirty(div);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert!(tree.boxes.iter().all(|b| b.dom != Some(div)));
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
@@ -4847,7 +4819,10 @@ mod tests {
         dom.mark_dirty(el);
         let out = relayout(&mut tree, &mut dom, &sheet);
         assert!(
-            matches!(out.kind, RelayoutKind::SubtreeLayout | RelayoutKind::FullLayout),
+            matches!(
+                out.kind,
+                RelayoutKind::SubtreeLayout | RelayoutKind::FullLayout
+            ),
             "border change lays out, got {:?}: {}",
             out.kind,
             out.reason
@@ -4875,7 +4850,10 @@ mod tests {
         dom.mark_dirty(row);
         let out = relayout(&mut tree, &mut dom, &sheet);
         assert!(
-            matches!(out.kind, RelayoutKind::SubtreeLayout | RelayoutKind::FullLayout),
+            matches!(
+                out.kind,
+                RelayoutKind::SubtreeLayout | RelayoutKind::FullLayout
+            ),
             "justify-content change lays out, got {:?}: {}",
             out.kind,
             out.reason
@@ -4935,7 +4913,9 @@ mod tests {
                  <div class=\"meta\"><span class=\"author\">{author}</span><span class=\"time\">{time}</span></div></article>"
             ));
         }
-        html.push_str("</main><footer class=\"foot\"><p>Footer text</p></footer></div></body></html>");
+        html.push_str(
+            "</main><footer class=\"foot\"><p>Footer text</p></footer></div></body></html>",
+        );
         let css = r#"
             body { margin: 0; font-family: sans-serif; font-size: 16px; color: #222; }
             .wrap { margin: 0 auto; }
@@ -5062,7 +5042,8 @@ mod tests {
                 VIEWPORT,
                 &ElementState::default(),
                 Theme::Light,
-            &mut MatchedCache::default());
+                &mut MatchedCache::default(),
+            );
             style_parallel_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         }
 
@@ -5085,7 +5066,10 @@ mod tests {
             let card = round86_nth_card(&dom, 50 + rep);
             let p = round86_child_with_class(&dom, card, "p", "body");
             let text = first_text(&dom, p);
-            dom.set_text(text, "Replacement body copy, longer than the original, so the card grows a line.");
+            dom.set_text(
+                text,
+                "Replacement body copy, longer than the original, so the card grows a line.",
+            );
             dom.mark_dirty(text);
             let t = std::time::Instant::now();
             let out = relayout(&mut tree, &mut dom, &sheet);
@@ -5148,7 +5132,10 @@ mod tests {
                 let card = round86_nth_card(&dom, n);
                 let p = round86_child_with_class(&dom, card, "p", "body");
                 let text = first_text(&dom, p);
-                dom.set_text(text, "Replacement body copy, longer than the original, so the card grows a line.");
+                dom.set_text(
+                    text,
+                    "Replacement body copy, longer than the original, so the card grows a line.",
+                );
                 dom.mark_dirty(text);
             }
             let t = std::time::Instant::now();
@@ -5222,8 +5209,7 @@ mod tests {
     // geometry against a cold twin (the debug tripwire does this
     // too, but the explicit check holds in release as well).
 
-    const ROUND86_PLAIN_CSS: &str =
-        ".wrap { padding: 8px; } .feed { padding: 8px; } .card { padding: 8px; margin-bottom: 8px; }";
+    const ROUND86_PLAIN_CSS: &str = ".wrap { padding: 8px; } .feed { padding: 8px; } .card { padding: 8px; margin-bottom: 8px; }";
 
     #[test]
     fn auto_width_div_text_change_is_subtree_layout() {
@@ -5239,10 +5225,18 @@ mod tests {
             .find(|&c| dom.tag(c) == Some("p"))
             .unwrap();
         let text = first_text(&dom, p);
-        dom.set_text(text, "Replacement body copy, much longer than the original, so the card grows.");
+        dom.set_text(
+            text,
+            "Replacement body copy, much longer than the original, so the card grows.",
+        );
         dom.mark_dirty(text);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
 
@@ -5256,7 +5250,12 @@ mod tests {
         dom.set_attribute(card, "class", "card featured");
         dom.mark_dirty(card);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
 
@@ -5274,7 +5273,12 @@ mod tests {
         dom.append_child(card, p);
         dom.mark_dirty(card);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
 
@@ -5289,14 +5293,15 @@ mod tests {
             ".wrap { padding: 8px; } .card { padding: 8px; margin-bottom: 8px; }",
         );
         let first_card = round86_by_class(&dom, "card");
-        dom.set_attribute(
-            first_card,
-            "style",
-            "padding: 40px; margin-bottom: 8px;",
-        );
+        dom.set_attribute(first_card, "style", "padding: 40px; margin-bottom: 8px;");
         dom.mark_dirty(first_card);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
 
@@ -5379,7 +5384,12 @@ mod tests {
         dom.set_text(text, "Replacement item text, longer than before.");
         dom.mark_dirty(text);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert_same_geometry(&tree, &cold(&dom, &sheet));
     }
 
@@ -5419,10 +5429,18 @@ mod tests {
         let entries_before = tree.matched_cache.entries.len();
         // Change text in the FIRST card only.
         let text = first_text(&dom, ps[0]);
-        dom.set_text(text, "Replacement body copy, much longer than the original.");
+        dom.set_text(
+            text,
+            "Replacement body copy, much longer than the original.",
+        );
         dom.mark_dirty(text);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         // The untouched card's cached match survived the pass, and
         // no entry was churned for untouched elements.
         assert!(
@@ -5480,7 +5498,12 @@ mod tests {
         dom.insert_before(list, ps[0], new_p);
         dom.mark_dirty(list);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert_eq!(
             tree.node_styles.get(ps[0]).unwrap().computed.padding[0],
             Spacing::Px(20.0),
@@ -5522,7 +5545,12 @@ mod tests {
         dom.mark_dirty(link);
         let state = ElementState::default().with_hover(link);
         let out = relayout_state(&mut tree, &mut dom, &sheet, &state);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert_eq!(
             tree.node_styles.get(link).unwrap().computed.color,
             [255, 0, 0]
@@ -5530,7 +5558,12 @@ mod tests {
         // Un-hover: the color comes back.
         dom.mark_dirty(link);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert_eq!(
             tree.node_styles.get(link).unwrap().computed.color,
             [0, 0, 238]
@@ -5573,7 +5606,12 @@ mod tests {
         dom.append_child(ps[0], t);
         dom.mark_dirty(ps[0]);
         let out = relayout(&mut tree, &mut dom, &sheet);
-        assert_eq!(out.kind, RelayoutKind::SubtreeLayout, "reason: {}", out.reason);
+        assert_eq!(
+            out.kind,
+            RelayoutKind::SubtreeLayout,
+            "reason: {}",
+            out.reason
+        );
         assert_eq!(
             tree.node_styles.get(ps[0]).unwrap().computed.padding[0],
             Spacing::Px(0.0)

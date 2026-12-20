@@ -1,0 +1,19 @@
+[package]
+name = "pluto-ext-ua-switcher"
+version = "0.1.0"
+edition = "2021"
+description = "User Agent Switcher — first-party Pluto extension guest (identity permission)"
+
+# Standalone crate: lives inside the pluto folder but is NOT part of the
+# main pluto workspace build (same shape as pluto-ext-sample). It is
+# built for wasm32-wasip2 by scripts/build-ua-switcher-ext.sh; the
+# resulting component is the signed fixture the host's tests load and
+# the bundled copy under extensions/ua-switcher/.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pluto-ext-sdk = { path = "../pluto-ext-sdk" }
+wit-bindgen = "0.36"

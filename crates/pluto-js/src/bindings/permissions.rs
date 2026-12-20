@@ -438,18 +438,21 @@ pub fn install_permissions<'js>(
     // `navigator.language` / `navigator.languages` (site-compat
     // round, example.com's s.js reorders by preferred language):
     // Pluto has no locale plumbing yet, so the default locale is
-    // en-US. `languages` is a plain (not frozen) array for now —
-    // a page could mutate it; the values are the default only.
+    // en-US. Stage 1D: the values come from pluto-net's single
+    // language source (`LANGUAGE` / `LANGUAGES`), the same
+    // constants the wire's `Accept-Language: en-US,en;q=0.9`
+    // derives from — script and wire cannot disagree.
+    // `languages` is a plain (not frozen) array for now — a page
+    // could mutate it; the values are the default only.
     navigator
-        .set("language", "en-US")
+        .set("language", pluto_net::LANGUAGE)
         .map_err(|e| format!("navigator.language: {e}"))?;
     let languages = Array::new(ctx.clone()).map_err(|e| format!("navigator.languages: {e}"))?;
-    languages
-        .set(0, "en-US")
-        .map_err(|e| format!("navigator.languages: {e}"))?;
-    languages
-        .set(1, "en")
-        .map_err(|e| format!("navigator.languages: {e}"))?;
+    for (index, language) in pluto_net::LANGUAGES.iter().enumerate() {
+        languages
+            .set(index, *language)
+            .map_err(|e| format!("navigator.languages: {e}"))?;
+    }
     navigator
         .set("languages", languages)
         .map_err(|e| format!("navigator.languages: {e}"))?;
@@ -465,9 +468,14 @@ pub fn install_permissions<'js>(
     // (`pluto_net::user_agent_for_url` on the host's current
     // document URL), so wire and script agree on google.com
     // (Chrome UA) and everywhere else (`Pluto/0.10.46`). A realm
-    // with no document URL reads `Pluto/0.10.46`. `vendor` is
-    // empty (Pluto has no vendor string); `platform` is the
-    // build platform.
+    // with no document URL reads `Pluto/0.10.46`. Stage 1D:
+    // `vendor` follows the same effective-mode decision —
+    // `Google Inc.` exactly when the claimed UA is Chrome
+    // (Chrome mode, a Chrome per-host override, or the
+    // google.com exception), empty for Pluto and Firefox
+    // claims (Firefox reports `""`). It is a live getter for
+    // the same reason `userAgent` is. `platform` is the build
+    // platform.
     let b = Rc::clone(bindings);
     navigator
         .prop(
@@ -483,11 +491,42 @@ pub fn install_permissions<'js>(
             .configurable(),
         )
         .map_err(|e| format!("navigator.userAgent: {e}"))?;
+    let b = Rc::clone(bindings);
     navigator
-        .set("vendor", "")
+        .prop(
+            "vendor",
+            Accessor::from(move |_ctx: Ctx<'js>| -> rquickjs::Result<String> {
+                let url = host_of(&b)
+                    .ok()
+                    .and_then(|h| h.borrow().document_url())
+                    .unwrap_or_default();
+                // The effective profile's own vendor string
+                // (Chrome/Edge: "Google Inc.", Safari/WebKit:
+                // "Apple Computer, Inc.", Firefox/Pluto: "").
+                Ok(pluto_net::user_agent_profile_for_url(&url)
+                    .vendor()
+                    .to_string())
+            })
+            .enumerable()
+            .configurable(),
+        )
         .map_err(|e| format!("navigator.vendor: {e}"))?;
+    let b = Rc::clone(bindings);
     navigator
-        .set("platform", "Linux x86_64")
+        .prop(
+            "platform",
+            Accessor::from(move |_ctx: Ctx<'js>| -> rquickjs::Result<String> {
+                let url = host_of(&b)
+                    .ok()
+                    .and_then(|h| h.borrow().document_url())
+                    .unwrap_or_default();
+                Ok(pluto_net::user_agent_profile_for_url(&url)
+                    .navigator_platform()
+                    .to_string())
+            })
+            .enumerable()
+            .configurable(),
+        )
         .map_err(|e| format!("navigator.platform: {e}"))?;
 
     // `navigator.onLine` (record 102, 7 uses): Pluto has no
@@ -1170,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_get_user_media_and_clipboard_reject_not_allowed() {
+    fn deferred_get_user_media_rejects_clipboard_round_trips() {
         let mut tab = tab_with_origin(Some(example_origin()));
         run(
             &mut tab,
@@ -1179,19 +1218,17 @@ mod tests {
                .catch(e => { globalThis.__r = e.name; });",
         );
         assert_eq!(read_str(&mut tab, "__r"), "NotAllowedError");
+        // Stage 5b: clipboard has a real host backend
+        // (host_completion; in-process memory fallback when
+        // no system clipboard command answers), so write +
+        // read round-trip instead of rejecting.
         run(
             &mut tab,
-            "navigator.clipboard.readText() \
-               .then(() => { globalThis.__r = 'success'; }) \
+            "navigator.clipboard.writeText('clip-x') \
+               .then(() => navigator.clipboard.readText()) \
+               .then(v => { globalThis.__r = v; }) \
                .catch(e => { globalThis.__r = e.name; });",
         );
-        assert_eq!(read_str(&mut tab, "__r"), "NotAllowedError");
-        run(
-            &mut tab,
-            "navigator.clipboard.writeText('x') \
-               .then(() => { globalThis.__r = 'success'; }) \
-               .catch(e => { globalThis.__r = e.name; });",
-        );
-        assert_eq!(read_str(&mut tab, "__r"), "NotAllowedError");
+        assert_eq!(read_str(&mut tab, "__r"), "clip-x");
     }
 }

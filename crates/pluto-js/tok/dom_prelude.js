@@ -200,6 +200,52 @@
   location.toString = function () { return host(OP_URL); };
 
   // --- navigator ---
+  // UA Switcher: platform/vendor/userAgentData derive from the
+  // active UA string so script identity always agrees with the
+  // wire header (one decision in pluto-net, read via OP_USER_AGENT).
+  function uaIdentity(ua) {
+    ua = String(ua || "");
+    var chrome = /Chrome\/(\d+)/.exec(ua) || /CriOS\/(\d+)/.exec(ua);
+    var edge = /Edg\/(\d+)/.exec(ua);
+    var platform = "Linux x86_64", uadPlatform = "Linux", vendor = "";
+    if (/Windows NT/.test(ua)) { platform = "Win32"; uadPlatform = "Windows"; }
+    else if (/iPhone/.test(ua)) { platform = "iPhone"; uadPlatform = "iOS"; }
+    else if (/iPad/.test(ua)) { platform = "iPad"; uadPlatform = "iOS"; }
+    else if (/Android/.test(ua)) { platform = "Linux armv8l"; uadPlatform = "Android"; }
+    else if (/Macintosh|Mac OS X/.test(ua)) { platform = "MacIntel"; uadPlatform = "macOS"; }
+    else if (/FreeBSD/.test(ua)) { platform = "FreeBSD amd64"; uadPlatform = "FreeBSD"; }
+    if (chrome || edge) vendor = "Google Inc.";
+    else if (/Safari\//.test(ua) && !/Chrome|CriOS|FxiOS/.test(ua)) vendor = "Apple Computer, Inc.";
+    // Stage 1D mirror (api178.js + family part 24): UA-CH
+    // exists exactly for Chromium (desktop/Android Chrome,
+    // Edge) and Pluto claims. Firefox, Safari/WebKit, CriOS
+    // and FxiOS (WebKit underneath on iOS) implement no
+    // userAgentData — matching the wire, where those
+    // profiles send no Sec-CH-UA*. Full versions are the
+    // real ones parsed from the claimed UA itself, never
+    // fabricated "0.0.0.0" / brand "0". ([0-9.] not [\d.]:
+    // the tok-js regex engine stops at the dot inside a
+    // \d class — differential-proven in family part 24.)
+    var pluto = /Pluto\/([0-9.]+)/.exec(ua);
+    var full = /Edg\/([0-9.]+)/.exec(ua) ||
+      /Chrome\/([0-9.]+)/.exec(ua) || pluto;
+    var brands = edge
+      ? [{ brand: "Chromium", version: edge[1] },
+         { brand: "Microsoft Edge", version: edge[1] },
+         { brand: "Not-A.Brand", version: "99" }]
+      : chrome
+      ? [{ brand: "Chromium", version: chrome[1] },
+         { brand: "Google Chrome", version: chrome[1] },
+         { brand: "Not-A.Brand", version: "99" }]
+      : [{ brand: "Pluto",
+           version: pluto ? pluto[1].split(".")[0] : "0" },
+         { brand: "Not-A.Brand", version: "99" }];
+    return { platform: platform, uadPlatform: uadPlatform, vendor: vendor,
+      mobile: /Mobile|iPhone|Android.*Mobile/.test(ua), brands: brands,
+      hasUad: /Chrome\/\d|Edg\/\d|Pluto\//.test(ua),
+      fullVersion: full ? full[1] : "0",
+      chromeVersion: chrome ? chrome[1] : (edge ? edge[1] : null) };
+  }
   var navigator = {};
   Object.defineProperty(navigator, Symbol.toStringTag,
     { value: "Navigator", configurable: true });
@@ -216,9 +262,10 @@
       } },
     onLine: { enumerable: true, configurable: true,
       get: function () { return host(OP_ONLINE); } },
-    vendor: { enumerable: true, configurable: true, value: "" },
+    vendor: { enumerable: true, configurable: true,
+      get: function () { return uaIdentity(host(OP_USER_AGENT)).vendor; } },
     platform: { enumerable: true, configurable: true,
-      value: "Linux x86_64" }
+      get: function () { return uaIdentity(host(OP_USER_AGENT)).platform; } }
   });
 
   // --- DOM stage A: generic host ABI + Node/Element core ---
@@ -480,7 +527,11 @@
         capture: !!readOption(options, "capture"),
         once: !!readOption(options, "once"),
         passive: (passive === undefined || passive === null)
-          ? null : !!passive
+          ? null : !!passive,
+        // Pluto-internal page listeners (popover light
+        // dismiss, summary/details toggle) run but do not
+        // count as page listeners in host-event counts.
+        internal: !!readOption(options, "__pluto_internal")
       };
     }
     return { capture: false, once: false, passive: null };
@@ -537,7 +588,7 @@
         if (l[i].fn === cb && l[i].capture === opts.capture) return;
       }
       l.push({ fn: cb, capture: opts.capture, once: opts.once,
-               passive: passive });
+               passive: passive, internal: !!opts.internal });
     });
   defMethod(EventTargetProto, "removeEventListener",
     function (type, cb, options) {
@@ -1482,9 +1533,10 @@
       // script may register window listeners before anything
       // calls refreshGeneration, and clearing here would drop
       // the current document's own listeners (record126 load).
-      if (cacheGeneration !== -1) {
-        clearSingletonListeners();
-      }
+      // Do not clear window/document listeners here: production
+      // host generation can bump after parse-time scripts register
+      // message/load listeners for the same document; realm reset
+      // already drops the listener store for a new document.
       cacheGeneration = gen;
       identityCache.clear();
       cachedDocHandle = gen === 0 ? 0 : hNum(OP_DOCUMENT_NODE, 0);
@@ -7752,15 +7804,17 @@ S.b64Decode = b64Decode;
   // DomHost::canvas_call); every method forwards one op-1072
   // JSON call. Departures mirrored: getTransform plain
   // object, measureText {width} only, drawImage returns a
-  // bool, putImageData ignores dirty rect, no
-  // globalCompositeOperation/shadows/setLineDash/arcTo/
-  // ellipse. tok-js has no TypedArrays yet, so
+  // bool, putImageData ignores dirty rect, no arcTo/
+  // ellipse natively (family JS adds them). Stage 5a2:
+  // globalAlpha/globalCompositeOperation/shadows/
+  // setLineDash/filter/image smoothing/createConicGradient/
+  // createPattern forward through op 1072 like QuickJS.
+  // tok-js has no TypedArrays yet, so
   // ImageData.data is a plain Array of clamped byte values
   // (QuickJS: real Uint8ClampedArray) — reads/writes/index/
   // length work, instanceof/buffer do not; createImageData,
   // ImageData, CanvasRenderingContext2D/CanvasGradient
-  // constructors, ctx.canvas and globalAlpha (stored, NOT
-  // applied host-side — no CanvasCall carries it) are
+  // constructors and ctx.canvas are
   // tok-only spec surface. getContext('webgl') returns null
   // here (stage M), toBlob needs Blob (stage L).
   function canvasOp(h, request) {
@@ -7826,6 +7880,8 @@ S.b64Decode = b64Decode;
   var contextCache = new Map();
   var gradientCache = new Map();
   var gradientIds = new WeakMap();
+  var patternCache = new Map();
+  var patternIds = new WeakMap();
   var cacheGeneration = -1;
   function refreshCanvasCaches() {
     var gen = hNum(1001, 0);
@@ -7833,6 +7889,7 @@ S.b64Decode = b64Decode;
       cacheGeneration = gen;
       contextCache.clear();
       gradientCache.clear();
+      patternCache.clear();
     }
   }
   function makeGradient(h, id) {
@@ -7855,17 +7912,42 @@ S.b64Decode = b64Decode;
     gradientCache.set(id, obj);
     return obj;
   }
+  function makePattern(h, id) {
+    refreshCanvasCaches();
+    var existing = patternCache.get(id);
+    if (existing) return existing;
+    var obj = {};
+    patternIds.set(obj, id);
+    obj.setTransform = function (matrix) {
+      var m = [1, 0, 0, 1, 0, 0];
+      if (matrix && typeof matrix === "object") {
+        var keys = ["a", "b", "c", "d", "e", "f"];
+        for (var i = 0; i < 6; i++) {
+          var v = Number(matrix[keys[i]]);
+          if (isFinite(v)) m[i] = v;
+        }
+      }
+      canvasOp(h, {
+        call: "setPatternTransform", pattern: id, n: m
+      });
+    };
+    patternCache.set(id, obj);
+    return obj;
+  }
   function paintValue(h, answer) {
     if (answer.kind !== "paint") return "#000000";
     if (answer.value.gradient !== undefined) {
       refreshCanvasCaches();
       return gradientCache.get(answer.value.gradient) || null;
     }
+    if (answer.value.pattern !== undefined) {
+      refreshCanvasCaches();
+      return patternCache.get(answer.value.pattern) || null;
+    }
     return answer.value.text;
   }
   function makeContext(h, canvasObj) {
     var ctx = Object.create(ContextProto);
-    var globalAlpha = 1;
     function call(request) { return canvasOp(h, request); }
     function simple(name, callName) {
       ctx[name] = function () { call({ call: callName }); };
@@ -7977,6 +8059,59 @@ S.b64Decode = b64Decode;
         throw new TypeError("the canvas has no gradient support");
       }
       return makeGradient(h, answer.value);
+    };
+    ctx.createConicGradient = function () {
+      var answer = call({ call: "createConicGradient",
+        n: [carg(arguments, 0), carg(arguments, 1),
+            carg(arguments, 2)] });
+      if (answer.kind !== "gradient") {
+        throw new TypeError("the canvas has no gradient support");
+      }
+      return makeGradient(h, answer.value);
+    };
+    ctx.createPattern = function (source, repetition) {
+      var srcHandle = (source && typeof source === "object")
+        ? softHandle(source) : 0;
+      var tag = srcHandle ? tagOf(srcHandle) : "";
+      if (tag !== "canvas" && tag !== "img") {
+        throw new TypeError(
+          "createPattern: the source is not an image or canvas");
+      }
+      var rep = repetition === null ||
+        repetition === undefined
+        ? "repeat" : domString(repetition);
+      if (["repeat", "repeat-x", "repeat-y", "no-repeat"]
+          .indexOf(rep) < 0) {
+        throw domError("SyntaxError",
+          "createPattern: repetition '" + rep +
+          "' is not valid");
+      }
+      var answer = call({ call: "createPattern",
+        src: srcHandle, s: rep });
+      if (answer.kind !== "pattern") return null;
+      return makePattern(h, answer.value);
+    };
+    ctx.setLineDash = function (segments) {
+      if (!segments ||
+          typeof segments.length !== "number") {
+        throw new TypeError(
+          "setLineDash: argument is not a sequence");
+      }
+      var out = [];
+      for (var i = 0; i < segments.length; i++) {
+        var n = Number(segments[i]);
+        if (!isFinite(n) || n < 0) {
+          throw new TypeError(
+            "setLineDash: segment lengths must be " +
+            "non-negative and finite");
+        }
+        out.push(n);
+      }
+      call({ call: "setLineDash", n: out });
+    };
+    ctx.getLineDash = function () {
+      var answer = call({ call: "lineDash" });
+      return answer.kind === "numbers" ? answer.value : [];
     };
     ctx.drawImage = function (source) {
       var srcHandle = (source && typeof source === "object")
@@ -8091,6 +8226,12 @@ S.b64Decode = b64Decode;
             call({ call: spec[3], gradient: gid });
             return;
           }
+          var pid = (value && typeof value === "object")
+            ? patternIds.get(value) : undefined;
+          if (pid !== undefined) {
+            call({ call: spec[3], pattern: pid });
+            return;
+          }
           call({ call: spec[2], s: domString(value) });
         }
       });
@@ -8123,15 +8264,64 @@ S.b64Decode = b64Decode;
         }
       });
     });
-    // globalAlpha: tok-only, stored but not applied (above).
-    Object.defineProperty(ctx, "globalAlpha", {
-      enumerable: true, configurable: true,
-      get: function () { return globalAlpha; },
-      set: function (value) {
-        if (typeof value === "number" && isFinite(value) &&
-            value >= 0 && value <= 1) {
-          globalAlpha = value;
+    // Stage 5a2 drawing state: host-backed accessors
+    // (mirrors bindings/dom.rs; invalid values are ignored
+    // by the raster, per spec).
+    [["globalAlpha", "globalAlpha", "setGlobalAlpha", 1],
+     ["shadowBlur", "shadowBlur", "setShadowBlur", 0],
+     ["shadowOffsetX", "shadowOffsetX",
+      "setShadowOffsetX", 0],
+     ["shadowOffsetY", "shadowOffsetY",
+      "setShadowOffsetY", 0],
+     ["lineDashOffset", "lineDashOffset",
+      "setLineDashOffset", 0],
+     ["miterLimit", "miterLimit", "setMiterLimit", 10]
+    ].forEach(function (spec) {
+      Object.defineProperty(ctx, spec[0], {
+        enumerable: true, configurable: true,
+        get: function () {
+          var answer = call({ call: spec[1] });
+          return answer.kind === "number"
+            ? answer.value : spec[3];
+        },
+        set: function (value) {
+          // Non-number ignored (NaN would serialise as
+          // JSON null and read back as 0 host-side).
+          if (typeof value === "number") {
+            call({ call: spec[2], n: [value] });
+          }
         }
+      });
+    });
+    [["globalCompositeOperation",
+      "globalCompositeOperation",
+      "setGlobalCompositeOperation"],
+     ["shadowColor", "shadowColor", "setShadowColor"],
+     ["filter", "filter", "setFilter"],
+     ["imageSmoothingQuality", "imageSmoothingQuality",
+      "setImageSmoothingQuality"]
+    ].forEach(function (spec) {
+      Object.defineProperty(ctx, spec[0], {
+        enumerable: true, configurable: true,
+        get: function () {
+          var answer = call({ call: spec[1] });
+          return answer.kind === "text" ? answer.value : "";
+        },
+        set: function (value) {
+          call({ call: spec[2], s: domString(value) });
+        }
+      });
+    });
+    Object.defineProperty(ctx, "imageSmoothingEnabled", {
+      enumerable: true, configurable: true,
+      get: function () {
+        var answer = call(
+          { call: "imageSmoothingEnabled" });
+        return answer.kind === "bool" ? answer.value : true;
+      },
+      set: function (value) {
+        call({ call: "setImageSmoothingEnabled",
+               flag: !!value });
       }
     });
     // canvas: tok-only spec surface (QuickJS ctx has none).
@@ -14429,11 +14619,15 @@ S.b64Decode = b64Decode;
       "prompt";
   }
   function documentOriginText() {
+    var hostOrigin = windowHost("documentOrigin", {});
+    if (hostOrigin && hostOrigin.origin) return hostOrigin.origin;
     var docUrl = hStr(OP_MISC, 0, "documentUrl") || "";
     if (!docUrl) return "null";
     var parts = urlParse(docUrl);
     return parts && parts.ok ? parts.origin : "null";
   }
+  // Stage 4: location.origin is document origin (srcdoc/blank inherit creator; sandbox/data opaque), not URL-derived.
+  try { Object.defineProperty(globalThis.location, "origin", { enumerable: true, configurable: true, get: function () { return documentOriginText(); } }); } catch (e) {}
   var PERMISSION_NAMES = ["geolocation", "notifications",
     "camera", "microphone", "persistent-storage",
     "clipboard-read", "clipboard-write", "midi"];
@@ -14584,21 +14778,345 @@ S.b64Decode = b64Decode;
     function () { return Promise.resolve(); });
 
   // --- window extras (dom.rs install_window + api178.js) ---
-  // closed/opener are the no-opener defaults (live host
-  // reads in QuickJS; the tab wiring that would set them
-  // is production work). alert/confirm/prompt do not exist
-  // in QuickJS at all; the stubs here are spec surface
-  // pinned tok-only.
+  // alert/confirm/prompt do not exist in QuickJS at all;
+  // the stubs here are spec surface pinned tok-only.
+  //
+  // Stage 1A: window.open/close/name/opener/closed and
+  // cross-tab postMessage at QuickJS record-107 parity,
+  // over host op 1110 (tok_host.rs window_op -> the same
+  // DomHost methods + renderer drains QuickJS uses).
+  // Before this, open returned null, opener/closed were
+  // constants, close was a noop and
+  // __pluto_dispatch_cross_tab did not exist in tok-js, so
+  // the default engine silently dropped cross-tab
+  // messages the shell forwarded.
+  var OP_WINDOW = 1110;
+  function windowHost(kind, request) {
+    return hostJson(OP_WINDOW, kind, request || {});
+  }
+  // postMessage target argument: string, options object
+  // {targetOrigin, transfer}, or omitted ("/" = sender
+  // origin). Mirrors dom.rs parse_post_message_args.
+  function parsePostMessageArgs(arg, transfer) {
+    if (arg === undefined) {
+      return { target: "/", transfer: transfer };
+    }
+    if (arg !== null && typeof arg === "object") {
+      return {
+        target: arg.targetOrigin === undefined ? "/"
+          : domString(arg.targetOrigin),
+        transfer: transfer === undefined ? arg.transfer
+          : transfer
+      };
+    }
+    return { target: domString(arg), transfer: transfer };
+  }
+  function checkTransfer(transfer) {
+    if (transfer && transfer.length) {
+      throw dataCloneError("Transfer is not supported");
+    }
+  }
+  // Self-addressed postMessage (record 102): transfer
+  // check first, origin mismatch drops silently, async
+  // dispatch of a real MessageEvent with ports: [].
+  function postMessageToSelf(data, target, transfer) {
+    checkTransfer(transfer);
+    var docOrigin = documentOriginText();
+    if (target !== "*" && target !== "/" &&
+        target !== docOrigin) return;
+    var cloned = structuredCloneFn(data);
+    setTimeoutFn(function () {
+      var event = new globalThis.MessageEvent("message", {
+        data: cloned, origin: docOrigin,
+        source: globalThis, ports: []
+      });
+      dispatchCore(globalThis, event, "message", null);
+    }, 0);
+  }
+  // WindowProxy (record 107 shape): closed/close/
+  // postMessage only — an opener handle, not a live
+  // window; anything else read off it is undefined.
+  // target: {kind: "tab"|"open"|"own", id: number}.
+  // Stage 4 adds {kind: "frame", handle: string} (an
+  // iframe's contentWindow — a child-process browsing
+  // context: postMessage + location writes cross, sync
+  // document access does not) and {kind: "parent"|"top"}
+  // inside a frame. Cross-realm identity is the proxy
+  // object itself, cached per element/handle below;
+  // there is no live foreign object graph, so
+  // instanceof against frame constructors cannot work
+  // (documented Stage 4 gap).
+  var frameProxiesByHandle = {}; var parentProxyCache = null; var topProxyCache = null; function parentProxy() { if (!parentProxyCache) parentProxyCache = makeWindowProxy({kind:"parent"}); return parentProxyCache; } function topProxy() { if (!topProxyCache) topProxyCache = makeWindowProxy({kind:"top"}); return topProxyCache; }
+  function frameInfoOf(handle) {
+    return windowHost("frameInfo", { handle: String(handle) });
+  }
+  function makeWindowProxy(target) {
+    var proxy = {};
+    if (target.kind === "frame" ||
+        target.kind === "parent" || target.kind === "top") {
+      Object.defineProperties(proxy, {
+        closed: { enumerable: true, configurable: true,
+          get: function () { return false; } },
+        length: { enumerable: true, configurable: true,
+          get: function () { return 0; } },
+        name: { enumerable: true, configurable: true,
+          get: function () {
+            if (target.kind !== "frame") return "";
+            var info = frameInfoOf(target.handle);
+            return info ? info.name || "" : "";
+          } },
+        parent: { enumerable: true, configurable: true,
+          get: function () {
+            return target.kind === "frame" ? globalThis
+              : parentProxy();
+          } },
+        top: { enumerable: true, configurable: true,
+          get: function () {
+            if (target.kind === "frame") {
+              return windowHost("frameTree", {})
+                ? topProxy()
+                : globalThis;
+            }
+            return topProxy();
+          } },
+        frames: { enumerable: true, configurable: true,
+          get: function () { return proxy; } },
+        window: { enumerable: true, configurable: true,
+          get: function () { return proxy; } },
+        self: { enumerable: true, configurable: true,
+          get: function () { return proxy; } },
+        location: { enumerable: true, configurable: true,
+          get: function () {
+            var loc = {};
+            Object.defineProperties(loc, {
+              href: { enumerable: true, configurable: true,
+                get: function () {
+                  if (target.kind !== "frame") {
+                    throw domError("SecurityError",
+                      "Blocked a frame from accessing a cross-origin frame.");
+                  }
+                  var info = frameInfoOf(target.handle);
+                  if (!info || !info.sameOrigin) {
+                    throw domError("SecurityError",
+                      "Blocked a frame with origin \"" +
+                      documentOriginText() +
+                      "\" from accessing a cross-origin frame.");
+                  }
+                  return info.url;
+                },
+                set: function (value) {
+                  var resolved =
+                    hStr(OP_RESOLVE_URL, 0, domString(value)) ||
+                    domString(value);
+                  if (target.kind === "frame") {
+                    windowHost("frameNavigate", {
+                      handle: String(target.handle),
+                      url: resolved
+                    });
+                  } else {
+                    windowHost("navigateTop", { url: resolved });
+                  }
+                } }
+            });
+            loc.assign = function (value) { loc.href = value; };
+            loc.replace = function (value) { loc.href = value; };
+            return loc;
+          },
+          set: function (value) {
+            var resolved =
+              hStr(OP_RESOLVE_URL, 0, domString(value)) ||
+              domString(value);
+            if (target.kind === "frame") {
+              windowHost("frameNavigate", {
+                handle: String(target.handle), url: resolved
+              });
+            } else {
+              windowHost("navigateTop", { url: resolved });
+            }
+          } }
+      });
+      proxy.close = function () {};
+      proxy.focus = function () {};
+      proxy.blur = function () {};
+      proxy.postMessage = function (data, arg, transfer) {
+        var parsed = parsePostMessageArgs(arg, transfer);
+        checkTransfer(parsed.transfer);
+        var cloned = structuredCloneFn(data);
+        var dataJson;
+        try {
+          dataJson = JSON.stringify(cloned);
+        } catch (e) {
+          throw dataCloneError(
+            "postMessage payload is not JSON-serialisable");
+        }
+        if (dataJson === undefined) dataJson = "null";
+        var sourceOrigin = documentOriginText();
+        var targetOrigin = parsed.target === "/"
+          ? sourceOrigin : parsed.target;
+        if (target.kind === "frame") {
+          windowHost("frameMessage", {
+            handle: String(target.handle),
+            dataJson: dataJson,
+            targetOrigin: targetOrigin,
+            sourceOrigin: sourceOrigin
+          });
+        } else {
+          windowHost("parentMessage", {
+            dataJson: dataJson,
+            targetOrigin: targetOrigin,
+            sourceOrigin: sourceOrigin,
+            toTop: target.kind === "top"
+          });
+        }
+      };
+      return proxy;
+    }
+    Object.defineProperty(proxy, "closed", {
+      enumerable: true, configurable: true,
+      get: function () {
+        if (target.kind === "own") return false;
+        var answer = windowHost(
+          target.kind === "tab" ? "isTabClosed"
+            : "isOpenClosed",
+          target.kind === "tab" ? { tabId: target.id }
+            : { openId: target.id });
+        return !!(answer && answer.closed);
+      }
+    });
+    proxy.close = function () {
+      if (target.kind === "tab") {
+        windowHost("closeTab", { tabId: target.id });
+      } else if (target.kind === "open") {
+        windowHost("closeOpen", { openId: target.id });
+      } else {
+        windowHost("closeSelf", {});
+      }
+    };
+    proxy.postMessage = function (data, arg, transfer) {
+      var parsed = parsePostMessageArgs(arg, transfer);
+      checkTransfer(parsed.transfer);
+      if (target.kind === "own") {
+        postMessageToSelf(data, parsed.target, null);
+        return;
+      }
+      // Cross-tab wire form is JSON of the structured
+      // clone (record 107); undefined serialises as null.
+      var cloned = structuredCloneFn(data);
+      var dataJson;
+      try {
+        dataJson = JSON.stringify(cloned);
+      } catch (e) {
+        throw dataCloneError(
+          "postMessage payload is not JSON-serialisable");
+      }
+      if (dataJson === undefined) dataJson = "null";
+      var sourceOrigin = documentOriginText();
+      // "/" resolves to the sender origin here; the
+      // receiving worker checks against its own origin.
+      var targetOrigin = parsed.target === "/"
+        ? sourceOrigin : parsed.target;
+      if (target.kind === "tab") {
+        windowHost("crossTab", {
+          tabId: target.id, dataJson: dataJson,
+          targetOrigin: targetOrigin,
+          sourceOrigin: sourceOrigin
+        });
+      } else {
+        windowHost("openMessage", {
+          openId: target.id, dataJson: dataJson,
+          targetOrigin: targetOrigin,
+          sourceOrigin: sourceOrigin
+        });
+      }
+    };
+    return proxy;
+  }
   var statusText = "";
   Object.defineProperties(globalThis, {
     closed: { enumerable: true, configurable: true,
-      get: function () { return false; } },
+      get: function () {
+        var answer = windowHost("isWindowClosed", {});
+        return !!(answer && answer.closed);
+      } },
     opener: { enumerable: true, configurable: true,
-      get: function () { return null; } },
+      get: function () {
+        var answer = windowHost("opener", {});
+        if (!answer || answer.tabId === null ||
+            answer.tabId === undefined) return null;
+        return makeWindowProxy(
+          { kind: "tab", id: answer.tabId });
+      } },
+    // window.name itself is part 1's family-1 accessor;
+    // its host externs sync the DomHost (Stage 1A,
+    // tok_host.rs pluto_host_window_name) so a set reaches
+    // the shell drain like QuickJS.
+    open: { writable: true, configurable: true,
+      value: function (url, target, features) {
+        var resolved = url === undefined ? "about:blank"
+          : (hStr(OP_RESOLVE_URL, 0, domString(url)) ||
+             domString(url));
+        var targetText = target === undefined ? ""
+          : domString(target);
+        var lower = targetText.toLowerCase();
+        if (lower === "_self" || lower === "_parent" ||
+            lower === "_top") {
+          if (lower !== "_self" &&
+              windowHost("frameTree", {})) {
+            // Stage 4: a frame asking for _parent/_top
+            // is a top-navigation ask — the renderer
+            // gates it on the sandbox flags and relays
+            // it up; it never navigates the frame itself.
+            windowHost("navigateTop", { url: resolved });
+            return topProxy();
+          }
+          windowHost("navigate", { url: resolved });
+          var own = windowHost("ownTabId", {});
+          if (own && own.tabId !== null &&
+              own.tabId !== undefined) {
+            return makeWindowProxy(
+              { kind: "tab", id: own.tabId });
+          }
+          return makeWindowProxy({ kind: "own", id: 0 });
+        }
+        var noopener = false, noreferrer = false;
+        if (features !== undefined) {
+          domString(features).split(",")
+            .forEach(function (part) {
+              var feature = part.split("=")[0]
+                .replace(/^\s+|\s+$/g, "").toLowerCase();
+              if (feature === "noopener") noopener = true;
+              if (feature === "noreferrer") {
+                noreferrer = true;
+              }
+            });
+        }
+        var answer = windowHost("open", {
+          url: resolved, target: targetText,
+          noopener: noopener, noreferrer: noreferrer
+        });
+        return makeWindowProxy({
+          kind: "open",
+          id: answer && answer.openId ? answer.openId : 0
+        });
+      } },
+    close: { writable: true, configurable: true,
+      value: function () {
+        windowHost("closeSelf", {});
+      } },
     parent: { enumerable: true, configurable: true,
-      value: globalThis },
+      get: function () {
+        // Stage 4: inside a frame, parent is the
+        // embedder's proxy; at top level, self.
+        return windowHost("frameTree", {})
+          ? parentProxy()
+          : globalThis;
+      } },
     top: { enumerable: true, configurable: true,
-      value: globalThis },
+      get: function () {
+        return windowHost("frameTree", {})
+          ? topProxy()
+          : globalThis;
+      } },
     frames: { enumerable: true, configurable: true,
       get: function () { return globalThis; } },
     length: { enumerable: true, configurable: true,
@@ -14656,27 +15174,100 @@ S.b64Decode = b64Decode;
     crossOriginIsolated: { writable: true,
       configurable: true, value: false },
     origin: { enumerable: true, configurable: true,
-      get: function () { return location.origin; } },
+      get: function () { return documentOriginText(); } },
     postMessage: { writable: true, configurable: true,
-      value: function (data, targetOrigin, transfer) {
-        // QuickJS parity (post_message_to_self): a
-        // non-empty transfer list throws before the
-        // target-origin check.
-        if (transfer && transfer.length) {
-          throw dataCloneError("Transfer is not supported");
-        }
-        var docOrigin = documentOriginText();
-        var target = domString(targetOrigin);
-        if (target !== "*" && target !== docOrigin) return;
-        var cloned = structuredCloneFn(data);
-        setTimeoutFn(function () {
-          var event = new EventCtor("message");
-          event.data = cloned;
-          event.origin = docOrigin;
-          event.source = globalThis;
-          dispatchCore(globalThis, event, "message", null);
-        }, 0);
+      value: function (data, arg, transfer) {
+        var parsed = parsePostMessageArgs(arg, transfer);
+        postMessageToSelf(data, parsed.target,
+          parsed.transfer);
       } }
+  });
+  // Cross-tab delivery (record 107): the renderer evals
+  // this with the sender's JSON payload + origin + tab id
+  // after its targetOrigin check. Source is a WindowProxy
+  // for the sender tab, so e.source.postMessage replies
+  // route back through op 1110. Defined in both engines
+  // now (Stage 1A; QuickJS: dom.rs install_clone_helpers).
+  Object.defineProperty(globalThis,
+    "__pluto_dispatch_cross_tab", {
+      writable: true, configurable: true,
+      value: function (dataJson, origin, sourceTabId) {
+        var event = new globalThis.MessageEvent(
+          "message", {
+            data: JSON.parse(dataJson),
+            origin: domString(origin),
+            source: makeWindowProxy(
+              { kind: "tab", id: Number(sourceTabId) }),
+            ports: []
+          });
+        dispatchCore(globalThis, event, "message", null);
+      }
+    });
+  // Stage 4 frame delivery: a message from a child
+  // frame (source = that iframe's contentWindow proxy,
+  // identity-stable with el.contentWindow) or from the
+  // parent (source = window.parent proxy). The
+  // renderer already enforced targetOrigin.
+  Object.defineProperty(globalThis,
+    "__pluto_dispatch_frame_message", {
+      writable: true, configurable: true,
+      value: function (dataJson, origin, handle) {
+        var key = String(handle);
+        var source = frameProxiesByHandle[key];
+        if (!source) {
+          source = makeWindowProxy(
+            { kind: "frame", handle: key });
+          frameProxiesByHandle[key] = source;
+        }
+        var event = new globalThis.MessageEvent(
+          "message", {
+            data: JSON.parse(dataJson),
+            origin: domString(origin),
+            source: source,
+            ports: []
+          });
+        dispatchCore(globalThis, event, "message", null);
+      }
+    });
+  Object.defineProperty(globalThis,
+    "__pluto_dispatch_parent_message", {
+      writable: true, configurable: true,
+      value: function (dataJson, origin) {
+        var event = new globalThis.MessageEvent(
+          "message", {
+            data: JSON.parse(dataJson),
+            origin: domString(origin),
+            source: parentProxy(),
+            ports: []
+          });
+        dispatchCore(globalThis, event, "message", null);
+      }
+    });
+  // Stage 4: the embedder-side contentWindow factory
+  // (the iframe accessor below lives in a later
+  // section; this bridges the proxy cache so identity
+  // matches message-event sources).
+  Object.defineProperty(globalThis,
+    "__pluto_frame_window", {
+      writable: true, configurable: true,
+      value: function (handle) {
+        var key = String(handle);
+        if (!frameInfoOf(key)) return null;
+        var proxy = frameProxiesByHandle[key];
+        if (!proxy) {
+          proxy = makeWindowProxy(
+            { kind: "frame", handle: key });
+          frameProxiesByHandle[key] = proxy;
+        }
+        return proxy;
+      }
+    });
+  Object.defineProperty(globalThis, "__pluto_window_proxy", {
+    writable: true, configurable: true,
+    value: function (tabId) {
+      return makeWindowProxy(
+        { kind: "tab", id: Number(tabId) });
+    }
   });
   ["screenX", "screenY", "screenLeft", "screenTop"]
     .forEach(function (name) {
@@ -14912,6 +15503,21 @@ S.b64Decode = b64Decode;
         { ok: false, error: "webcodecs host absent" });
     }
   };
+  // Stage 5b: host completion over op 1111 (the QuickJS
+  // registry.hostCompletion shape; bindings/
+  // host_completion.rs). _seq makes each logical call
+  // unique so the host answer cache can tell a buffer
+  // retry from a new audioWrite.
+  var hostCompletionSeq = 0;
+  registry.hostCompletion = {
+    call: function (kind, requestJson) {
+      var request = JSON.parse(requestJson || "{}");
+      request._seq = ++hostCompletionSeq;
+      var answer = hostJson(1111, 0, kind, request);
+      return JSON.stringify(answer ||
+        { ok: false, error: "host completion absent" });
+    }
+  };
   Object.defineProperty(globalThis,
     Symbol.for("pluto.registry"),
     { value: registry, configurable: true });
@@ -14996,6 +15602,136 @@ S.b64Decode = b64Decode;
           domString(value));
       });
   });
+
+  // --- iframe surface reflection (Stage 1A; api178.js
+  // mirrors this in QuickJS) ---
+  // sandbox/srcdoc/allow/referrerPolicy reflect the
+  // content attributes and never throw on read/write.
+  // Stage 4: contentWindow is the child-process
+  // browsing context's proxy (postMessage + location
+  // writes; null when the element has no live frame —
+  // disconnected, depth-capped, or spawn failed).
+  // contentDocument stays null even same-origin:
+  // synchronous document access across processes is
+  // deferred by decision (see frames.rs module docs),
+  // and a fake Document would be worse than null.
+  var iframeProto = tagProtos.HTMLIFrameElement;
+  if (iframeProto) {
+    [["srcdoc", "srcdoc"], ["allow", "allow"]]
+      .forEach(function (pair) {
+        defAccessor(iframeProto, pair[0],
+          function () {
+            var h = softHandle(this);
+            return h ? attrOf(h, pair[1]) || "" : "";
+          },
+          function (value) {
+            setAttr(handleOf(this), pair[1],
+              domString(value));
+          });
+      });
+    var REFERRER_POLICIES = ["", "no-referrer",
+      "no-referrer-when-downgrade", "same-origin", "origin",
+      "strict-origin", "origin-when-cross-origin",
+      "strict-origin-when-cross-origin", "unsafe-url"];
+    defAccessor(iframeProto, "referrerPolicy",
+      function () {
+        var h = softHandle(this);
+        var raw = h ? attrOf(h, "referrerpolicy") || ""
+          : "";
+        var lower = raw.toLowerCase();
+        return REFERRER_POLICIES.indexOf(lower) >= 0
+          ? lower : "";
+      },
+      function (value) {
+        setAttr(handleOf(this), "referrerpolicy",
+          domString(value));
+      });
+    // sandbox is a DOMTokenList over the attribute:
+    // identity-stable per element, live both ways.
+    var sandboxLists = new WeakMap();
+    defGetter(iframeProto, "sandbox", function () {
+      var el = this;
+      var list = sandboxLists.get(el);
+      if (list) return list;
+      function tokens() {
+        var h = softHandle(el);
+        var raw = h ? attrOf(h, "sandbox") : null;
+        return raw ? raw.split(/\s+/)
+          .filter(function (t) { return t !== ""; }) : [];
+      }
+      function write(next) {
+        setAttr(handleOf(el), "sandbox", next.join(" "));
+      }
+      function check(token) {
+        token = domString(token);
+        if (token === "" || /\s/.test(token)) {
+          throw domError("SyntaxError",
+            "The token provided must not be empty or " +
+            "contain whitespace");
+        }
+        return token;
+      }
+      list = {
+        contains: function (token) {
+          return tokens().indexOf(domString(token)) >= 0;
+        },
+        add: function () {
+          var next = tokens();
+          for (var i = 0; i < arguments.length; i++) {
+            var token = check(arguments[i]);
+            if (next.indexOf(token) < 0) next.push(token);
+          }
+          write(next);
+        },
+        remove: function () {
+          var drop = [];
+          for (var i = 0; i < arguments.length; i++) {
+            drop.push(check(arguments[i]));
+          }
+          write(tokens().filter(function (t) {
+            return drop.indexOf(t) < 0;
+          }));
+        },
+        toggle: function (token, force) {
+          token = check(token);
+          var has = tokens().indexOf(token) >= 0;
+          var want = force === undefined ? !has : !!force;
+          if (want && !has) list.add(token);
+          if (!want && has) list.remove(token);
+          return want;
+        },
+        item: function (index) {
+          var all = tokens();
+          return index >= 0 && index < all.length
+            ? all[index] : null;
+        },
+        toString: function () {
+          return tokens().join(" ");
+        }
+      };
+      Object.defineProperties(list, {
+        length: { enumerable: true, configurable: true,
+          get: function () { return tokens().length; } },
+        value: { enumerable: true, configurable: true,
+          get: function () { return tokens().join(" "); },
+          set: function (v) {
+            setAttr(handleOf(el), "sandbox",
+              domString(v));
+          } }
+      });
+      sandboxLists.set(el, list);
+      return list;
+    });
+    defGetter(iframeProto, "contentWindow",
+      function () {
+        var h = softHandle(this);
+        if (!h) return null;
+        return globalThis.__pluto_frame_window
+          ? globalThis.__pluto_frame_window(h) : null;
+      });
+    defGetter(iframeProto, "contentDocument",
+      function () { return null; });
+  }
 
   // --- document collections (dom.rs images + api178.js
   // collection(): snapshot Arrays with item/namedItem and
@@ -18327,8 +19063,8 @@ S.b64Decode = b64Decode;
   defineGlobal("caches", new CacheStorageCtor());
 
   // --- navigator remainder (api178.js): sendBeacon,
-  // userAgentData, locks. getBattery does not exist in
-  // QuickJS; mirrored absent. ---
+  // userAgentData, plugins/mimeTypes, locks. getBattery
+  // does not exist in QuickJS; mirrored absent. ---
   if (!("sendBeacon" in M.nav)) {
     Object.defineProperty(M.nav, "sendBeacon", {
       writable: true, configurable: true, enumerable: true,
@@ -18369,23 +19105,31 @@ S.b64Decode = b64Decode;
     // Getter, not a frozen value: the startup snapshot
     // restores prelude state across navigations/processes,
     // and per-site UA overrides must re-derive brands.
+    // Stage 1D mirror: Firefox/Safari/CriOS/FxiOS claims
+    // read `undefined` (no UA-CH there), never a
+    // Pluto-branded object under a foreign UA. Family
+    // part 24 (permissions_devices_family.js) re-derives
+    // this live on Navigator.prototype and deletes this
+    // own-property shadow; this is the pre-family shape,
+    // kept coherent so the window before part 24 (and a
+    // snapshot restore) never disagrees with it.
     var uadCacheUa = null;
     var uadCache = null;
     var buildUad = function () {
     var ua = String(M.nav.userAgent || "");
-    if (ua === uadCacheUa && uadCache) return uadCache;
-    var chrome = /Chrome\/(\d+)/.exec(ua);
-    var brands = chrome
-      ? [{ brand: "Chromium", version: chrome[1] },
-         { brand: "Google Chrome", version: chrome[1] },
-         { brand: "Not-A.Brand", version: "99" }]
-      : [{ brand: "Pluto", version: "0" },
-         { brand: "Not-A.Brand", version: "99" }];
+    if (ua === uadCacheUa) return uadCache;
+    var ident = uaIdentity(ua);
+    if (!ident.hasUad) {
+      uadCacheUa = ua;
+      uadCache = undefined;
+      return undefined;
+    }
+    var brands = ident.brands;
     var uad = {
-      brands: brands, mobile: false, platform: "Linux",
+      brands: brands, mobile: ident.mobile, platform: ident.uadPlatform,
       getHighEntropyValues: function (hints) {
-        var out = { brands: brands, mobile: false,
-          platform: "Linux" };
+        var out = { brands: brands, mobile: ident.mobile,
+          platform: ident.uadPlatform };
         (hints || []).forEach(function (hint) {
           if (hint === "architecture") out.architecture = "x86";
           else if (hint === "bitness") out.bitness = "64";
@@ -18393,23 +19137,25 @@ S.b64Decode = b64Decode;
           else if (hint === "platformVersion") {
             out.platformVersion = "";
           } else if (hint === "uaFullVersion") {
-            out.uaFullVersion = chrome
-              ? chrome[1] + ".0.0.0" : "0.0.0.0";
+            // Real claimed version (Stage 1D), e.g.
+            // "158.0.0.0" / Pluto's own — never "0.0.0.0".
+            out.uaFullVersion = ident.fullVersion;
           } else if (hint === "fullVersionList") {
             out.fullVersionList = brands.map(function (b) {
               return { brand: b.brand,
-                version: b.version + ".0.0.0" };
+                version: b.brand === "Not-A.Brand"
+                  ? "99.0.0.0" : ident.fullVersion };
             });
           } else if (hint === "wow64") out.wow64 = false;
           else if (hint === "formFactors") {
-            out.formFactors = ["Desktop"];
+            out.formFactors = [ident.mobile ? "Mobile" : "Desktop"];
           }
         });
         return Promise.resolve(out);
       },
       toJSON: function () {
-        return { brands: brands, mobile: false,
-          platform: "Linux" };
+        return { brands: brands, mobile: ident.mobile,
+          platform: ident.uadPlatform };
       }
     };
     uadCacheUa = ua;
@@ -18419,6 +19165,69 @@ S.b64Decode = b64Decode;
     Object.defineProperty(M.nav, "userAgentData", {
       get: buildUad, configurable: true, enumerable: true
     });
+  }
+  // Stage 1D mirror: `plugins` / `mimeTypes` are
+  // Window-Navigator surface. Pluto has no plugins and
+  // no PDF viewer, so the honest shape is EMPTY
+  // PluginArray/MimeTypeArray (length 0, item/namedItem
+  // -> null, refresh() on PluginArray, iterable) with
+  // pdfViewerEnabled false — present so
+  // `navigator.plugins.length` feature-detection does
+  // not throw, never populated with fake PDF plugins.
+  // Only installed when absent: family part 24
+  // re-homes these on Navigator.prototype (deleting
+  // this own-property shadow), so this is strictly the
+  // pre-family shape and cannot conflict with it.
+  var emptyPluginLike = function (tag, withRefresh) {
+    var proto = { length: 0,
+      item: function () { return null; },
+      namedItem: function () { return null; } };
+    if (withRefresh) {
+      proto.refresh = function () { return undefined; };
+    }
+    Object.defineProperty(proto, Symbol.toStringTag,
+      { value: tag, configurable: true });
+    try {
+      Object.defineProperty(proto, Symbol.iterator, {
+        value: function () {
+          return { next: function () {
+            return { value: undefined, done: true };
+          } };
+        },
+        writable: true, configurable: true
+      });
+    } catch (e) { /* no Symbol.iterator host */ }
+    var ctor = function () {
+      throw new TypeError("Illegal constructor");
+    };
+    Object.defineProperty(ctor, "name", { value: tag });
+    ctor.prototype = proto;
+    Object.defineProperty(proto, "constructor",
+      { value: ctor, writable: true, configurable: true });
+    if (typeof globalThis[tag] !== "function") {
+      try {
+        Object.defineProperty(globalThis, tag, {
+          value: ctor, writable: true, configurable: true
+        });
+      } catch (e) {}
+    }
+    return Object.create(proto);
+  };
+  if (!("plugins" in M.nav)) {
+    try {
+      Object.defineProperty(M.nav, "plugins", {
+        value: emptyPluginLike("PluginArray", true),
+        configurable: true, enumerable: true
+      });
+    } catch (e) {}
+  }
+  if (!("mimeTypes" in M.nav)) {
+    try {
+      Object.defineProperty(M.nav, "mimeTypes", {
+        value: emptyPluginLike("MimeTypeArray", false),
+        configurable: true, enumerable: true
+      });
+    } catch (e) {}
   }
   if (!("locks" in M.nav)) {
     var lockHeld = new Map();
@@ -18675,6 +19484,26 @@ S.b64Decode = b64Decode;
     function (value) {
       handleOf(this);
       mediaCall(this, "muted", { value: value === true });
+    });
+  // Stage 5b: playbackRate scales the host clock
+  // (media.rs native descriptor twin).
+  defAccessor(MediaProto, "playbackRate",
+    function () {
+      var rate = mediaState(this).playbackRate;
+      return typeof rate === "number" ? rate : 1;
+    },
+    function (value) {
+      handleOf(this);
+      mediaCall(this, "playbackRate", {
+        value: typeof value === "number" ? value : 1
+      });
+    });
+  defMethod(MediaProto, "__plutoTrackMode",
+    function (index, mode) {
+      mediaCall(this, "trackMode", {
+        index: index, mode: String(mode)
+      });
+      return true;
     });
   ["loop", "autoplay", "controls", "defaultMuted"]
     .forEach(function (prop) {

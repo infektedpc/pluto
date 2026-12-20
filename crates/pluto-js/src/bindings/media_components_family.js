@@ -75,9 +75,11 @@
 // spec.
 //
 // Honest partials: no media-keys/OS integration
-// behind MediaSession (metadata/playbackState/
-// action handlers/position state are stored and
-// validated, handlers are never invoked by a host);
+// behind MediaSession yet (Stage 5b: handlers are
+// invoked through the __plutoMediaSessionDispatch seam
+// with spec default actions on the last media element;
+// the shell has no media-key source to call it from, so
+// OS keys remain unwired — stated, not faked);
 // MediaStream is a real track container but no
 // capture source exists yet (getUserMedia is R12,
 // WebRTC R13), so MediaStreamTrack instances are
@@ -1192,8 +1194,8 @@
           "MediaSession.setActionHandler: handler " +
           "is not a function");
       }
-      // Stored and validated; Pluto has no media-keys
-      // host, so handlers are never invoked (partial).
+      // Stored and validated; invoked via
+      // __plutoMediaSessionDispatch (Stage 5b seam).
       slot.actions[a] =
         typeof handler === "function" ? handler : null;
       return undefined;
@@ -1251,6 +1253,69 @@
       enumerable: true
     });
   }
+
+  // Stage 5b dispatch seam: the shell (or a test) calls
+  // __plutoMediaSessionDispatch(action, details) for a
+  // media-key press. The page handler runs when set;
+  // otherwise the spec default action applies to the
+  // most recent media element. Returns true when handled.
+  var mediaElementsSeen = [];
+  function mediaSessionDispatch(action, details) {
+    var a = domString(action);
+    if (SESSION_ACTIONS.indexOf(a) < 0) return false;
+    var slot = sessionSlots.get(mediaSessionInstance);
+    var handler = slot && slot.actions[a];
+    var detail = { action: a };
+    if (details && typeof details === "object") {
+      ["seekOffset", "seekTime", "fastSeek"].forEach(
+        function (key) {
+          if (details[key] !== undefined) {
+            detail[key] = details[key];
+          }
+        });
+    }
+    if (typeof handler === "function") {
+      handler(detail);
+      return true;
+    }
+    var el = null;
+    for (var i = mediaElementsSeen.length - 1; i >= 0; i--) {
+      if (mediaElementsSeen[i]) {
+        el = mediaElementsSeen[i];
+        break;
+      }
+    }
+    if (!el) return false;
+    try {
+      if (a === "play") {
+        var played = el.play();
+        if (played && played.catch) played.catch(function () {});
+        slot.playbackState = "playing";
+      } else if (a === "pause" || a === "stop") {
+        el.pause();
+        if (a === "stop") el.currentTime = 0;
+        slot.playbackState = "paused";
+      } else if (a === "seekbackward") {
+        el.currentTime = Math.max(0,
+          el.currentTime - (detail.seekOffset || 10));
+      } else if (a === "seekforward") {
+        el.currentTime = el.currentTime +
+          (detail.seekOffset || 10);
+      } else if (a === "seekto" &&
+                 typeof detail.seekTime === "number") {
+        el.currentTime = detail.seekTime;
+      } else {
+        return false;
+      }
+    } catch (e) {
+      return false;
+    }
+    return true;
+  }
+  Object.defineProperty(G, "__plutoMediaSessionDispatch", {
+    value: mediaSessionDispatch, writable: true,
+    configurable: true
+  });
 
   // ---------- MediaStreamTrack / MediaStream ----------
   var streamTrackSlots = new WeakMap();
@@ -1836,6 +1901,12 @@
       avCache: {}, remote: null, srcObjectStream: null
     };
     mediaSlots.set(el, slot);
+    if (mediaElementsSeen.indexOf(el) < 0) {
+      mediaElementsSeen.push(el);
+      if (mediaElementsSeen.length > 32) {
+        mediaElementsSeen.shift();
+      }
+    }
     el.addEventListener("play", function () {
       if (slot.playStart === null) {
         slot.playStart = mediaCurrentTime(el);
@@ -1941,7 +2012,7 @@
         trackEl.getAttribute("label") || "",
         trackEl.getAttribute("srclang") || "",
         trackEl.hasAttribute("default")
-          ? "hidden" : "disabled");
+          ? "showing" : "disabled");
     } else {
       var ts = trackSlots.get(entry.track);
       ts.kind = kind;
@@ -1969,6 +2040,20 @@
       }
       var ts = trackSlots.get(track);
       ts.element = el;
+      ts.hostIndex = index;
+      // Stage 5b: TextTrack.mode reaches the host session
+      // so showing captions paint into presented frames.
+      ts.onModeChange = function (trackObj) {
+        var tslot = trackSlots.get(trackObj);
+        if (nativeMedia.__plutoTrackMode &&
+            typeof nativeMedia.__plutoTrackMode.value ===
+              "function") {
+          try {
+            nativeMedia.__plutoTrackMode.value.call(el,
+              tslot.hostIndex, tslot.mode);
+          } catch (e) { /* host gone */ }
+        }
+      };
       var cues = (p.cues || []).map(function (c, ci) {
         var cueKey = key + "|" + ci + "|" + c.startTime +
           "|" + c.endTime + "|" + c.text + "|" +
@@ -2209,6 +2294,14 @@
     defAccessor(MediaProto, name,
       function () {
         mediaBrand(this, name);
+        // Stage 5b: playbackRate reads the host session
+        // (effective, clamped rate), not a JS shadow.
+        if (name === "playbackRate" &&
+            nativeMedia.playbackRate) {
+          var native = nativeGet(
+            nativeMedia.playbackRate, this);
+          if (typeof native === "number") return native;
+        }
         return ensureMediaSlot(this)[name];
       },
       function (value) {
@@ -2221,11 +2314,24 @@
         }
         var old = slot[name];
         slot[name] = rate;
-        if (name === "playbackRate" && old !== rate) {
-          var el = this;
-          queueMicrotask(function () {
-            el.dispatchEvent(new G.Event("ratechange"));
-          });
+        if (name === "playbackRate") {
+          // Scale the host clock (both engines expose the
+          // native descriptor; see media.rs / dom_prelude).
+          if (nativeMedia.playbackRate) {
+            nativeSet(nativeMedia.playbackRate, this, rate);
+            var effective = nativeGet(
+              nativeMedia.playbackRate, this);
+            if (typeof effective === "number") {
+              slot[name] = effective;
+              rate = effective;
+            }
+          }
+          if (old !== rate) {
+            var el = this;
+            queueMicrotask(function () {
+              el.dispatchEvent(new G.Event("ratechange"));
+            });
+          }
         }
       });
   }

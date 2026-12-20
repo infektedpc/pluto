@@ -48,10 +48,12 @@
 //!   early in the document delays everything after it.
 //! * Client-rendered SPA shells — near-empty document; the scanner
 //!   finds the bundle and then runs out of document.
-//! * `<iframe src>` — deliberately NOT discovered (Stage 9 Rec 7,
-//!   T12): iframes parse as raw text today, so the fetch would be a
-//!   wasted request and a minor information leak. Re-add when
-//!   iframes render.
+//! * `<iframe src>` — discovered as `Destination::Iframe`
+//!   (Stage 4 nested browsing contexts; before that, Stage 9
+//!   Rec 7 T12 deliberately skipped it). The preload
+//!   pipeline must not warm-fetch it: the frame renderer
+//!   owns the load under sandbox/allow policy, and a
+//!   discarded preload fetch would leak + double-load.
 //! * `<noscript>` contents are scanned as tags: the raw tokenizer has
 //!   no scripting flag, so with scripting enabled the real parser
 //!   treats noscript content as raw text while the scanner may
@@ -88,6 +90,13 @@ pub enum Destination {
     Video,
     WebSocket,
     Other,
+    /// Stage 4: mirrors `pluto_ipc::Destination::Iframe`
+    /// — an `<iframe src>` nested browsing context
+    /// navigation. Discovered so the destination is
+    /// named end-to-end; the preload pipeline does NOT
+    /// warm-fetch it (the frame's own renderer process
+    /// owns the load, under sandbox/allow policy).
+    Iframe,
 }
 
 /// Fetch priority, mirroring `pluto_ipc::Priority` (Chromium's five
@@ -369,6 +378,18 @@ pub fn parse_srcset(srcset: &str) -> Vec<SrcsetCandidate> {
 /// type (`only screen and …`, Apple's breakpoint queries), not
 /// the feature.
 pub fn media_matches(condition: &str, viewport_width: f32) -> bool {
+    media_matches_with_dpr(condition, viewport_width, 1.0)
+}
+
+/// [`media_matches`] with a device pixel ratio (zoom x
+/// display scale): resolution features evaluate against it
+/// -- `resolution` / `min-` / `max-resolution` in dppx, x,
+/// dpi or dpcm (1dppx = 96dpi), and `device-pixel-ratio`
+/// (plus `-webkit-` spellings) as a bare number. The
+/// preload-scanner callers keep DPR 1 (no scale reaches the
+/// scanner); `matchMedia` passes the live ratio.
+pub fn media_matches_with_dpr(condition: &str, viewport_width: f32, dpr: f32) -> bool {
+    let dpr = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
     let condition = condition.trim();
     if condition.is_empty() {
         return true;
@@ -396,12 +417,40 @@ pub fn media_matches(condition: &str, viewport_width: f32) -> bool {
             return false;
         };
         let value = value.trim();
-        let Ok(px) = media_length_px(value) else {
-            return false;
-        };
-        match feature.trim().to_ascii_lowercase().as_str() {
-            "max-width" => viewport_width <= px,
-            "min-width" => viewport_width >= px,
+        let feature = feature.trim().to_ascii_lowercase();
+        let feature = feature.strip_prefix("-webkit-").unwrap_or(&feature);
+        match feature {
+            "max-width" | "min-width" => {
+                let Ok(px) = media_length_px(value) else {
+                    return false;
+                };
+                if feature == "max-width" {
+                    viewport_width <= px
+                } else {
+                    viewport_width >= px
+                }
+            }
+            "resolution" | "min-resolution" | "max-resolution" => {
+                let Some(want) = media_resolution_dppx(value) else {
+                    return false;
+                };
+                match feature {
+                    "resolution" => (dpr - want).abs() < 0.001,
+                    "min-resolution" => dpr >= want,
+                    _ => dpr <= want,
+                }
+            }
+            "device-pixel-ratio" | "min-device-pixel-ratio"
+            | "max-device-pixel-ratio" => {
+                let Ok(want) = value.parse::<f32>() else {
+                    return false;
+                };
+                match feature {
+                    "device-pixel-ratio" => (dpr - want).abs() < 0.001,
+                    "min-device-pixel-ratio" => dpr >= want,
+                    _ => dpr <= want,
+                }
+            }
             _ => false,
         }
     })
@@ -432,6 +481,24 @@ fn media_length_px(value: &str) -> Result<f32, ()> {
     } else {
         Err(())
     }
+}
+
+/// A media-query resolution in dppx: `Ndppx`, `Nx`, `Ndpi`
+/// (96dpi = 1dppx), `Ndpcm`, or a bare number.
+fn media_resolution_dppx(value: &str) -> Option<f32> {
+    let value = value.trim().to_ascii_lowercase();
+    let (num, factor) = if let Some(n) = value.strip_suffix("dppx") {
+        (n, 1.0)
+    } else if let Some(n) = value.strip_suffix("dpcm") {
+        (n, 2.54 / 96.0)
+    } else if let Some(n) = value.strip_suffix("dpi") {
+        (n, 1.0 / 96.0)
+    } else if let Some(n) = value.strip_suffix('x') {
+        (n, 1.0)
+    } else {
+        (value.as_str(), 1.0)
+    };
+    num.trim().parse::<f32>().ok().map(|v| v * factor)
 }
 
 /// A `sizes` length in px: `Npx`, `Nvw` (percent of the viewport
@@ -1112,12 +1179,28 @@ pub fn classify_element(
                 });
             }
         }
-        // No `iframe[src]` discovery (Stage 9 Rec 7, T12): iframes
-        // parse as raw text today — there is no nested browsing
-        // context — so fetching the `src` is a wasted request and a
-        // minor information leak (a page could make the browser fetch
-        // arbitrary URLs whose bytes are never rendered). Re-add an
-        // `iframe` arm here when iframes render, and only then.
+        // Stage 4: `iframe[src]` is a nested browsing
+        // context navigation. Discovered (destination
+        // named end-to-end for CSP frame-src / blocker
+        // subdocument), but the preload pipeline skips
+        // fetching it — the frame's renderer process owns
+        // the load under sandbox/allow policy.
+        "iframe" => {
+            if let Some(src) = attr(attrs, "src")
+                && !src.trim().is_empty()
+                && attr(attrs, "srcdoc").is_none()
+            {
+                out.push(RawDiscovery {
+                    url: src.to_string(),
+                    destination: Destination::Iframe,
+                    priority: Priority::High,
+                    from: "iframe[src]",
+                    integrity: None,
+                    nonce: None,
+                    is_module: false,
+                });
+            }
+        }
         "embed" => {
             if let Some(src) = attr(attrs, "src")
                 && !src.trim().is_empty() {
@@ -1548,27 +1631,23 @@ mod tests {
     }
 
     #[test]
-    fn iframe_src_is_not_discovered() {
-        // Stage 9 Rec 7 (T12): an <iframe src> must never become a
-        // fetch — iframes parse as raw text today, so the bytes
-        // would be fetched and discarded. Other subresources in the
-        // same document still are.
+    fn iframe_src_is_discovered_as_iframe_destination() {
+        // Stage 4: an <iframe src> is a nested browsing
+        // context navigation — discovered with the Iframe
+        // destination (the preload pipeline skips fetching
+        // it; the frame renderer owns the load). A srcdoc
+        // iframe discovers nothing (no fetch at all).
         let found = scan(
-            br#"<img src="i.png"><iframe src="https://evil.example.com/x"></iframe><script src="s.js"></script><link rel=stylesheet href="a.css">"#,
+            br#"<img src="i.png"><iframe src="https://frames.example.com/x"></iframe><iframe srcdoc="<p>hi</p>" src="https://frames.example.com/y"></iframe><script src="s.js"></script>"#,
             DOC,
         );
-        assert_eq!(
-            urls(&found),
-            vec![
-                "https://example.com/dir/i.png",
-                "https://example.com/dir/s.js",
-                "https://example.com/dir/a.css",
-            ]
-        );
-        assert!(
-            found.iter().all(|d| d.from != "iframe[src]"),
-            "no iframe[src] discovery: {found:?}"
-        );
+        let frames: Vec<_> = found
+            .iter()
+            .filter(|d| d.destination == Destination::Iframe)
+            .collect();
+        assert_eq!(frames.len(), 1, "one iframe discovery: {found:?}");
+        assert_eq!(frames[0].url, "https://frames.example.com/x");
+        assert_eq!(frames[0].from, "iframe[src]");
     }
 
     #[test]
@@ -1931,6 +2010,25 @@ mod tests {
             urls(&scan_with_viewport(html, DOC, 1024.0, 4.0)),
             vec!["https://example.com/dir/c.png"]
         );
+    }
+
+    #[test]
+    fn media_matches_resolution_uses_dpr() {
+        assert!(media_matches_with_dpr("(min-resolution: 2dppx)", 1024.0, 2.0));
+        assert!(!media_matches_with_dpr("(min-resolution: 2dppx)", 1024.0, 1.0));
+        assert!(media_matches_with_dpr("(max-resolution: 192dpi)", 1024.0, 1.5));
+        assert!(media_matches_with_dpr(
+            "(-webkit-min-device-pixel-ratio: 2)",
+            1024.0,
+            2.0
+        ));
+        assert!(media_matches_with_dpr(
+            "screen and (min-width: 700px) and (min-resolution: 1.5x)",
+            1024.0,
+            2.0
+        ));
+        // Plain media_matches stays DPR 1.
+        assert!(!media_matches("(min-resolution: 2dppx)", 1024.0));
     }
 
     #[test]

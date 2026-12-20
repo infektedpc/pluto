@@ -1722,6 +1722,8 @@ fn install_worker_globals_in<'js>(ctx: Ctx<'js>, params: WorkerGlobals) -> Resul
     .map_err(|e| format!("install OPFS host: {e}"))?;
     crate::bindings::webcodecs::install_webcodecs_host(&ctx)
         .map_err(|e| format!("install WebCodecs host: {e}"))?;
+    crate::bindings::host_completion::install_host_completion(&ctx, &bindings)
+        .map_err(|e| format!("install host completion: {e}"))?;
 
     // --- JS shim: scope shape, listeners, console, atob/btoa ---
     let parsed = url::Url::parse(&script_url).ok();

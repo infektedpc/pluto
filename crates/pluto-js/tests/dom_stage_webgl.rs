@@ -13,9 +13,12 @@
 //! the real pipeline (shader compile/link, buffers,
 //! textures, framebuffers, uniforms, draw, readPixels).
 //! Scripts branch on null and report structural facts, so
-//! the two engines must agree on either host. WebGL2 is
-//! shape only (no WebGL2 host): creation always fails
-//! honestly, never fake pixels.
+//! the two engines must agree on either host. Stage 1C:
+//! WebGL2 names are hidden (no WebGL2 host; presence
+//! trapped sites out of their WebGL1 fallback), while
+//! getContext('webgl2') still fails creation honestly
+//! (null + error event, canvas not owned, WebGL1
+//! fallback works), never fake pixels.
 
 use std::sync::Mutex;
 
@@ -231,28 +234,30 @@ const SYNC: &[(&str, &str)] = &[
           "WebGLFramebuffer", "WebGLRenderbuffer",
           "WebGLUniformLocation", "WebGLActiveInfo",
           "WebGLShaderPrecisionFormat",
-          "WebGLRenderingContext", "WebGL2RenderingContext",
-          "WebGLVertexArrayObject", "WebGLQuery",
-          "WebGLSampler", "WebGLSync",
-          "WebGLTransformFeedback", "WebGLContextEvent",
+          "WebGLRenderingContext", "WebGLContextEvent",
           "OES_standard_derivatives",
           "OES_element_index_uint", "WEBGL_lose_context",
           "WEBGL_debug_renderer_info"];
+        var hidden = ["WebGL2RenderingContext",
+          "WebGLVertexArrayObject", "WebGLQuery",
+          "WebGLSampler", "WebGLSync",
+          "WebGLTransformFeedback"].map(function (n) {
+            return n + "=" + typeof globalThis[n];
+          }).join(",");
         return names.map(function (n) {
           var ctor = globalThis[n];
           return n + "=" + typeof ctor + "/" + ctor.name +
             "/" + ctor.length + "/" +
             Object.prototype.toString.call(
               Object.create(ctor.prototype));
-        }).join(",");
+        }).join(",") + ";hidden:" + hidden;
         "##,
     ),
     (
         "illegal-ctors",
         r##"
         var names = ["WebGLObject", "WebGLBuffer",
-          "WebGLRenderingContext", "WebGL2RenderingContext",
-          "WebGLVertexArrayObject", "WEBGL_lose_context"];
+          "WebGLRenderingContext", "WEBGL_lose_context"];
         return names.map(function (n) {
           return n + "=" + att(function () {
             return new globalThis[n]();
@@ -273,14 +278,15 @@ const SYNC: &[(&str, &str)] = &[
           Object.getPrototypeOf(WebGLBuffer.prototype) ===
             WebGLObject.prototype,
           Object.getPrototypeOf(
-            WebGLVertexArrayObject.prototype) ===
-            WebGLObject.prototype,
-          Object.getPrototypeOf(
             WebGLRenderingContext.prototype) ===
             Object.prototype,
-          Object.getPrototypeOf(
-            WebGL2RenderingContext.prototype) ===
-            Object.prototype,
+          // Stage 1C: WebGL2 names hidden.
+          typeof WebGL2RenderingContext,
+          typeof WebGLVertexArrayObject,
+          typeof WebGLQuery,
+          typeof WebGLSampler,
+          typeof WebGLSync,
+          typeof WebGLTransformFeedback,
           WebGLRenderingContext.prototype.constructor ===
             WebGLRenderingContext,
           desc(WebGLRenderingContext, "TRIANGLES"),
@@ -289,20 +295,11 @@ const SYNC: &[(&str, &str)] = &[
           desc(WebGLRenderingContext.prototype, "canvas"),
           desc(WebGLRenderingContext.prototype,
             "drawingBufferWidth"),
-          desc(WebGL2RenderingContext.prototype,
-            "createVertexArray"),
           WebGLRenderingContext.TRIANGLES,
           WebGLRenderingContext.prototype.COLOR_BUFFER_BIT,
-          WebGL2RenderingContext.RGBA8,
-          WebGL2RenderingContext.prototype.DRAW_BUFFER3,
-          WebGL2RenderingContext.COLOR_ATTACHMENT15,
-          WebGL2RenderingContext.INVALID_INDEX,
-          WebGL2RenderingContext.TIMEOUT_IGNORED,
           typeof WebGLRenderingContext.RGBA8,
           Object.getOwnPropertyNames(
             WebGLRenderingContext.prototype).length,
-          Object.getOwnPropertyNames(
-            WebGL2RenderingContext.prototype).length,
           Object.getOwnPropertyNames(
             WebGLRenderingContext).length
         ].join(",");
@@ -312,7 +309,6 @@ const SYNC: &[(&str, &str)] = &[
         "brand-illegal",
         r##"
         var p1 = WebGLRenderingContext.prototype;
-        var p2 = WebGL2RenderingContext.prototype;
         return [
           att(function () { return p1.getError.call({}); }),
           att(function () { return p1.createBuffer.call(null); }),
@@ -320,8 +316,6 @@ const SYNC: &[(&str, &str)] = &[
             return Object.getOwnPropertyDescriptor(p1, "canvas")
               .get.call({});
           }),
-          att(function () { return p2.createVertexArray.call({}); }),
-          att(function () { return p2.getError.call({}); }),
           att(function () {
             return Object.getOwnPropertyDescriptor(
               WebGLActiveInfo.prototype, "name").get.call({});
@@ -368,7 +362,13 @@ const SYNC: &[(&str, &str)] = &[
         var events = creationEvents(c);
         var gl2 = c.getContext("webgl2");
         var again = c.getContext("webgl2");
+        // Stage 1C: failed webgl2 does not own the
+        // canvas; WebGL1 fallback still attempts (real
+        // context with an adapter, null + error without).
+        var gl = c.getContext("webgl");
         return [String(gl2), String(again),
+          typeof WebGL2RenderingContext,
+          "fallback:" + (gl === null ? "null" : "ctx"),
           events.join("+")].join(",");
         "##,
     ),
@@ -881,10 +881,10 @@ fn webgl_worker_differential() {
 fn webgl_reset_restores_shape() {
     let (mut _guard, mut realm) = realm();
     tok_setup(&mut realm);
+    // Stage 1C: WebGL2RenderingContext hidden.
     let script = "typeof WebGLRenderingContext + '/' + \
         typeof WebGL2RenderingContext + '/' + \
         WebGLRenderingContext.TRIANGLES + '/' + \
-        WebGL2RenderingContext.RGBA8 + '/' + \
         Object.getOwnPropertyNames(\
             WebGLRenderingContext.prototype).length";
     let before = realm
@@ -897,5 +897,5 @@ fn webgl_reset_restores_shape() {
         .unwrap_or_else(|e| JsValue::String(format!("{e}")));
     tok_teardown(&mut realm);
     assert_eq!(format!("{before:?}"), format!("{after:?}"));
-    assert!(format!("{after:?}").contains("function/function/4/"));
+    assert!(format!("{after:?}").contains("function/undefined/4/"));
 }

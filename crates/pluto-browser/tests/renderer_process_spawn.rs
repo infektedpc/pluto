@@ -6,7 +6,7 @@
 //! could never find the child binary under a plain `cargo test`.
 
 use pluto_browser::renderer_process::{
-    Closed, RendererProcess, NO_SANDBOX_ENV, SANDBOX_LOG_ENV, SANDBOX_TRAP_ENV, TEST_GARBAGE_ENV,
+    Closed, NO_SANDBOX_ENV, RendererProcess, SANDBOX_LOG_ENV, SANDBOX_TRAP_ENV, TEST_GARBAGE_ENV,
     TEST_HANG_ENV,
 };
 use pluto_ipc::{BrowserToRenderer, RendererToBrowser};
@@ -107,10 +107,8 @@ async fn spawned_renderer_child_exchanges_messages_headless() {
                         "self-test names {probe}: {self_test:?}"
                     );
                 }
-                let layer_ok =
-                    |name: &str| layers.iter().any(|(n, ok)| n == name && *ok);
-                let probe_ok =
-                    |name: &str| self_test.iter().any(|(n, ok)| n == name && *ok);
+                let layer_ok = |name: &str| layers.iter().any(|(n, ok)| n == name && *ok);
+                let probe_ok = |name: &str| self_test.iter().any(|(n, ok)| n == name && *ok);
                 for probe in ["fs-etc-passwd", "fs-proc-hidden"] {
                     assert_eq!(
                         probe_ok(probe),
@@ -292,9 +290,7 @@ async fn sandboxed_renderer_exchange_under_trap_diagnostics() {
                 // triggers the SIGSYS handler (exit 127), which
                 // the parent reads as a pass for the probe.
                 assert!(
-                    self_test
-                        .iter()
-                        .any(|(n, ok)| n == "seccomp-ptrace" && *ok),
+                    self_test.iter().any(|(n, ok)| n == "seccomp-ptrace" && *ok),
                     "seccomp-ptrace passes under the trap filter: {self_test:?}"
                 );
                 // Record 137: the install probe is named too — the
@@ -537,10 +533,9 @@ async fn no_socket_renderer_loads_real_page_via_broker() {
     });
 
     let exe = renderer_exe_for_test();
-    let mut renderer =
-        RendererProcess::spawn_with_env(&exe, &[(TEST_NO_SOCKET_ENV, "1")], 7)
-            .await
-            .expect("no-socket renderer child spawns and handshakes");
+    let mut renderer = RendererProcess::spawn_with_env(&exe, &[(TEST_NO_SOCKET_ENV, "1")], 7)
+        .await
+        .expect("no-socket renderer child spawns and handshakes");
     assert!(renderer.is_alive(), "child is alive after handshake");
 
     renderer
@@ -557,12 +552,12 @@ async fn no_socket_renderer_loads_real_page_via_broker() {
     let url = format!("http://127.0.0.1:{port}/");
     renderer
         .send(&BrowserToRenderer::CommitNavigation {
-                url: url.clone(),
-                state_json: None,
-                traversal: false,
-                scroll: (0.0, 0.0),
-                no_referrer: false,
-            })
+            url: url.clone(),
+            state_json: None,
+            traversal: false,
+            scroll: (0.0, 0.0),
+            no_referrer: false,
+        })
         .await
         .expect("navigation sends");
 

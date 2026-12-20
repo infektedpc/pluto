@@ -6036,8 +6036,10 @@ fn record101_create_comment_and_attribute_names() {
 }
 
 /// Record 101: `navigator.userAgent` is a live getter that follows
-/// the document URL — Chrome 131 on google.com (the record-95
-/// wire-UA scope), `Pluto/<version>` everywhere else. Before the fix
+/// the document URL — the catalog Chrome claim on google.com (the
+/// record-95 wire-UA scope; derived from `pluto_net` below, not a
+/// hardcoded version, so a catalog bump cannot stale this test),
+/// `Pluto/<version>` everywhere else. Before the fix
 /// it was a frozen constant, so Google's JS saw the Pluto string
 /// even while the wire carried Chrome's.
 #[test]
@@ -6052,13 +6054,140 @@ fn record101_navigator_user_agent_per_origin() {
         .set_document_url("https://www.google.com/search?q=rust");
     assert_eq!(
         read_str(&mut tab, "navigator.userAgent"),
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        pluto_net::user_agent_for_url(
+            "https://www.google.com/search?q=rust"
+        )
     );
     host.borrow_mut().set_document_url("https://example.com/");
     assert_eq!(
         read_str(&mut tab, "navigator.userAgent"),
         format!("Pluto/{}", env!("CARGO_PKG_VERSION"))
     );
+}
+
+/// Stage 1D: JS identity coherence, derived from the
+/// claimed UA string itself so it holds under EVERY UA
+/// profile/mode (run it with `PLUTO_UA_PROFILE=linux-firefox`
+/// or `PLUTO_UA_MODE=firefox` to pin the Firefox shape):
+/// `userAgentData` exists exactly for Chrome/Edge/Pluto
+/// claims and reads `undefined` for Firefox/Safari/CriOS/
+/// FxiOS; brands + `uaFullVersion`/`fullVersionList` carry
+/// the real version from the UA (never `0.0.0.0`); `vendor`
+/// matches the claim; language matches the wire
+/// `Accept-Language` source; `plugins`/`mimeTypes` are
+/// empty PluginArray/MimeTypeArray shapes (no throw, no
+/// fake PDF plugins) with `pdfViewerEnabled === false`.
+/// Re-checked after a per-origin flip to google.com, where
+/// the Pluto profile claims Chrome.
+#[test]
+fn stage1d_navigator_identity_coherence() {
+    let mut tab = test_tab();
+    run(
+        &mut tab,
+        r#"
+        window.__coherence = function () {
+          var ua = navigator.userAgent, fails = [];
+          function check(cond, label) {
+            if (!cond) fails.push(label);
+          }
+          var chrome = /Chrome\/([\d.]+)/.exec(ua);
+          var edge = /Edg\/([\d.]+)/.exec(ua);
+          var pluto = /Pluto\/([\d.]+)/.exec(ua);
+          var hasUad = !!(chrome || edge || pluto);
+          check('userAgentData' in navigator, 'uad-in');
+          check(hasUad ? !!navigator.userAgentData
+            : navigator.userAgentData === undefined,
+            'uad-presence:' + ua);
+          var vendor = (chrome || edge || /CriOS\//.test(ua))
+            ? 'Google Inc.'
+            : (/Firefox\/|FxiOS\/|Pluto\//.test(ua)
+              ? '' : 'Apple Computer, Inc.');
+          check(navigator.vendor === vendor,
+            'vendor:' + navigator.vendor + ' ua:' + ua);
+          check(navigator.language === 'en-US' &&
+            navigator.languages.join(',') === 'en-US,en',
+            'language');
+          check(navigator.pdfViewerEnabled === false, 'pdf');
+          check(!!navigator.plugins &&
+            navigator.plugins.length === 0 &&
+            navigator.plugins.item(0) === null &&
+            navigator.plugins.namedItem('x') === null &&
+            typeof navigator.plugins.refresh === 'function',
+            'plugins');
+          check(Object.prototype.toString.call(
+              navigator.plugins) === '[object PluginArray]',
+            'plugins-tag');
+          check(navigator.plugins instanceof PluginArray,
+            'plugins-instanceof');
+          check(!!navigator.mimeTypes &&
+            navigator.mimeTypes.length === 0 &&
+            navigator.mimeTypes.item(0) === null &&
+            navigator.mimeTypes.namedItem('text/html') === null,
+            'mimeTypes');
+          check(Object.prototype.toString.call(
+              navigator.mimeTypes) === '[object MimeTypeArray]',
+            'mime-tag');
+          check(navigator.mimeTypes instanceof MimeTypeArray,
+            'mime-instanceof');
+          check([...navigator.plugins].length === 0 &&
+            [...navigator.mimeTypes].length === 0, 'iterable');
+          if (hasUad) {
+            var full = (edge || chrome || pluto)[1];
+            var brands = navigator.userAgentData.brands;
+            check(brands.some(function (b) {
+              return b.version === full.split('.')[0];
+            }), 'brand-major:' + JSON.stringify(brands));
+            check(!brands.some(function (b) {
+              return /Firefox|Safari/.test(b.brand);
+            }), 'brand-family');
+            window.__full = 'pending';
+            window.__expectedFull = full;
+            navigator.userAgentData.getHighEntropyValues(
+              ['uaFullVersion', 'fullVersionList']
+            ).then(function (v) {
+              window.__full = v.uaFullVersion + '|' +
+                v.fullVersionList.map(function (b) {
+                  return b.brand + '=' + b.version;
+                }).join(',');
+            });
+          } else {
+            window.__full = 'none';
+            window.__expectedFull = '';
+          }
+          return fails.length ? fails.join(';') : 'ok';
+        };
+        "#,
+    );
+    for url in [
+        None,
+        Some("https://www.google.com/search?q=rust"),
+        Some("https://example.com/"),
+    ] {
+        if let Some(url) = url {
+            let host = tab.dom_host().expect("test tab has a host");
+            host.borrow_mut().set_document_url(url);
+        }
+        assert_eq!(
+            read_str(&mut tab, "window.__coherence()"),
+            "ok",
+            "identity coherence at {url:?}"
+        );
+        run(&mut tab, "");
+        let full = read_str(&mut tab, "window.__full");
+        let expected = read_str(&mut tab, "window.__expectedFull");
+        if expected.is_empty() {
+            assert_eq!(full, "none", "no UA-CH at {url:?}");
+        } else {
+            assert!(
+                full.starts_with(&format!("{expected}|")),
+                "uaFullVersion is the real claimed version at {url:?}: {full}"
+            );
+            assert!(
+                !full.contains("=0.0.0.0"),
+                "fullVersionList never fabricates 0.0.0.0 at {url:?}: {full}"
+            );
+        }
+    }
 }
 
 /// Record 101: XHR GET round trip — readyState sequence 1,2,3,4,

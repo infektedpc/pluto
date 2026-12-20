@@ -19,7 +19,8 @@ use crate::Message;
 use cosmic::iced::Length;
 use cosmic::{Element, widget};
 use pluto_ext::{
-    ArchiveProvider, CapturedAsset, NativeWidget, PageSnapshot, TabInfo, TabProvider,
+    ArchiveProvider, CapturedAsset, IdentityProvider, IdentityState, NativeWidget, PageSnapshot,
+    TabInfo, TabProvider, UaProfileInfo,
 };
 use std::sync::Mutex;
 
@@ -81,12 +82,7 @@ impl BrowserTabProvider {
 
 impl TabProvider for BrowserTabProvider {
     fn active_tab(&self) -> Option<TabInfo> {
-        self.tabs
-            .lock()
-            .ok()?
-            .iter()
-            .find(|t| t.active)
-            .cloned()
+        self.tabs.lock().ok()?.iter().find(|t| t.active).cloned()
     }
 
     fn list_tabs(&self) -> Vec<TabInfo> {
@@ -158,13 +154,138 @@ impl ArchiveProvider for BrowserTabProvider {
         })
     }
 
-    fn post_json(
-        &self,
-        url: &str,
-        bearer_token: &str,
-        json_body: &str,
-    ) -> Result<String, String> {
+    fn post_json(&self, url: &str, bearer_token: &str, json_body: &str) -> Result<String, String> {
         pluto_ext::post_json_loopback(url, bearer_token, json_body)
+    }
+}
+
+/// What the UA Switcher guest asked the shell to do, drained
+/// after every popup event (same pending pattern as tab
+/// creates: the guest call is synchronous on the shell thread,
+/// so persistence/settings work happens in the shell after).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityAction {
+    SetActive(String),
+    SetOverrideForDomain(bool),
+    SetRandomMode(bool),
+    OpenPreferences,
+}
+
+/// The shell's identity provider for the UA Switcher extension:
+/// a snapshot of the current UA selection (refreshed by the
+/// shell before host calls) plus a pending-action queue. The
+/// guest reads profiles/state and records intent; the shell
+/// applies + persists. Selection updates the snapshot
+/// immediately so the guest's re-render shows the new radio.
+pub struct BrowserIdentityProvider {
+    state: Mutex<IdentityState>,
+    pending: Mutex<Vec<IdentityAction>>,
+}
+
+impl BrowserIdentityProvider {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(IdentityState {
+                active_key: "pluto".to_string(),
+                override_for_domain: false,
+                random_mode: false,
+                current_domain: String::new(),
+                current_ua: String::new(),
+            }),
+            pending: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn refresh(&self, state: IdentityState) {
+        if let Ok(mut slot) = self.state.lock() {
+            *slot = state;
+        }
+    }
+
+    pub fn take_pending(&self) -> Vec<IdentityAction> {
+        self.pending
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default()
+    }
+
+    fn record(&self, action: IdentityAction) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push(action);
+        }
+    }
+}
+
+impl IdentityProvider for BrowserIdentityProvider {
+    fn profiles(&self) -> Vec<UaProfileInfo> {
+        let active = self
+            .state
+            .lock()
+            .map(|s| s.active_key.clone())
+            .unwrap_or_default();
+        pluto_net::UaProfile::ALL
+            .iter()
+            .map(|profile| UaProfileInfo {
+                key: profile.key().to_string(),
+                label: profile.label().to_string(),
+                section: profile.section().to_string(),
+                active: profile.key() == active,
+            })
+            .collect()
+    }
+
+    fn state(&self) -> IdentityState {
+        self.state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| IdentityState {
+                active_key: "pluto".to_string(),
+                override_for_domain: false,
+                random_mode: false,
+                current_domain: String::new(),
+                current_ua: String::new(),
+            })
+    }
+
+    fn set_active(&self, key: &str) -> Result<String, String> {
+        let profile = pluto_net::UaProfile::from_key(key)
+            .ok_or_else(|| format!("unknown user-agent profile {key:?}"))?;
+        if let Ok(mut state) = self.state.lock() {
+            state.active_key = profile.key().to_string();
+            state.current_ua = profile.ua_string().to_string();
+            state.random_mode = false;
+        }
+        self.record(IdentityAction::SetActive(profile.key().to_string()));
+        Ok(profile.label().to_string())
+    }
+
+    fn set_override_for_domain(&self, enabled: bool) -> Result<String, String> {
+        if let Ok(mut state) = self.state.lock() {
+            state.override_for_domain = enabled;
+        }
+        self.record(IdentityAction::SetOverrideForDomain(enabled));
+        Ok(if enabled {
+            "override for domain on".to_string()
+        } else {
+            "override for domain off".to_string()
+        })
+    }
+
+    fn set_random_mode(&self, enabled: bool) -> Result<String, String> {
+        if let Ok(mut state) = self.state.lock() {
+            state.random_mode = enabled;
+        }
+        self.record(IdentityAction::SetRandomMode(enabled));
+        Ok(if enabled {
+            "random mode on".to_string()
+        } else {
+            "random mode off".to_string()
+        })
+    }
+
+    fn open_preferences(&self) -> Result<String, String> {
+        self.record(IdentityAction::OpenPreferences);
+        Ok("preferences".to_string())
     }
 }
 
@@ -238,11 +359,7 @@ pub fn native_widget_element<'a>(
             .spacing(2)
             .into()
         }
-        NativeWidget::Toggle {
-            id,
-            label,
-            checked,
-        } => {
+        NativeWidget::Toggle { id, label, checked } => {
             let ext_id = ext_id.to_string();
             let widget_id = id.clone();
             widget::toggler(*checked)
