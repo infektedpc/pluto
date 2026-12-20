@@ -3683,6 +3683,40 @@
           function (v) { this.setAttribute('fetchpriority', String(v)); });
       }
     }
+    // Script/link type reflection: `s.type = 'module'`
+    // must reach the attribute dynamic-script preparation
+    // reads, or module scripts run classic and die on
+    // import.meta (X, painting-pages corpus 2026-12-19).
+    for (const ctorName of ['HTMLScriptElement', 'HTMLLinkElement']) {
+      const C = G[ctorName];
+      if (C && C.prototype) {
+        // Direct define: defGet's `name in obj` guard sees
+        // the inherited Element.prototype.type accessor
+        // (input/button-shaped, null for script) and skips.
+        try {
+          Object.defineProperty(C.prototype, 'type', {
+            get: function () { return this.getAttribute('type') || ''; },
+            set: function (v) { this.setAttribute('type', String(v)); },
+            configurable: true, enumerable: true,
+          });
+        } catch (e) { /* leave inherited */ }
+      }
+    }
+    const Script = G.HTMLScriptElement;
+    if (Script && Script.prototype) {
+      for (const prop of ['async', 'defer', 'noModule']) {
+        if (!(prop in Script.prototype)) {
+          const attr = prop.toLowerCase();
+          defGet(Script.prototype, prop,
+            function () { return this.hasAttribute(attr); },
+            function (v) {
+              if (v) this.setAttribute(attr, '');
+              else this.removeAttribute(attr);
+            });
+        }
+      }
+    }
+
     // Iframe surface reflection (Stage 1A; the tok-js
     // prelude mirrors this): sandbox/srcdoc/allow/
     // referrerPolicy reflect the content attributes and
@@ -3871,11 +3905,30 @@
       const Wrapped = function (callback, options) {
         const self = new OrigIO(callback, options);
         const o = options || {};
-        self.root = o.root || null;
-        self.rootMargin = o.rootMargin || '0px 0px 0px 0px';
-        self.scrollMargin = o.scrollMargin || '0px 0px 0px 0px';
-        self.thresholds = o.threshold === undefined ? [0]
-          : Array.isArray(o.threshold) ? o.threshold : [o.threshold];
+        // Define own properties, never assign: css_obs_family
+        // installs getter-only root/rootMargin/thresholds
+        // accessors on the prototype, so `self.root = ...`
+        // throws "no setter for property" in strict mode and
+        // killed DuckDuckGo's Next.js app (painting-pages
+        // corpus, 2026-12-19). Own data properties shadow the
+        // accessors with the constructor's actual options.
+        const thresholds = o.threshold === undefined ? [0]
+          : Array.isArray(o.threshold) ? o.threshold.slice()
+          : [o.threshold];
+        thresholds.sort(function (a, b) { return a - b; });
+        const own = {
+          root: o.root || null,
+          rootMargin: o.rootMargin || '0px 0px 0px 0px',
+          scrollMargin: o.scrollMargin || '0px 0px 0px 0px',
+          thresholds: Object.freeze(thresholds.filter(
+            function (t, i) { return i === 0 || t !== thresholds[i - 1]; })),
+        };
+        for (const name of Object.keys(own)) {
+          try {
+            Object.defineProperty(self, name,
+              { value: own[name], enumerable: true, configurable: true });
+          } catch (e) { /* accessor already answers correctly */ }
+        }
         return self;
       };
       Wrapped.prototype = OrigIO.prototype;

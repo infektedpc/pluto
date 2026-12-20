@@ -7,11 +7,21 @@
 //! title, DOM node count, body text length, last
 //! display-list byte size, console line/error counts.
 use pluto_engine::headless::HeadlessTab;
+use pluto_paint::{DisplayItem, DisplayList};
 use pluto_ipc::RendererToBrowser;
 use std::time::{Duration, Instant};
 
 #[tokio::main]
 async fn main() {
+    // Worker/renderer children re-execute this binary; without
+    // dispatch they ran the corpus on their fd argument and
+    // printed a bogus CORPUS line for url "16" (2026-12-19).
+    if let Some(code) = pluto_engine::run_tok_worker_child_if_requested() {
+        std::process::exit(code);
+    }
+    if let Some(code) = pluto_engine::run_renderer_child_if_requested() {
+        std::process::exit(code);
+    }
     let urls: Vec<String> = std::env::args().skip(1).collect();
     let urls = if urls.is_empty() {
         vec![
@@ -34,6 +44,7 @@ async fn main() {
         let mut failed = String::new();
         let mut title_event = String::new();
         let mut display_bytes = 0usize;
+        let mut paint = serde_json::json!({});
         let mut frames = 0usize;
         let mut console_lines = 0usize;
         let mut console_errors: Vec<String> = Vec::new();
@@ -70,6 +81,9 @@ async fn main() {
                 Ok(Some(RendererToBrowser::SubmitDisplayList { bytes, .. })) => {
                     display_bytes = bytes.len();
                     frames += 1;
+                    if let Ok(list) = DisplayList::from_bytes(&bytes) {
+                        paint = paint_stats(&list);
+                    }
                 }
                 Ok(Some(RendererToBrowser::ConsoleLines { lines })) => {
                     for (level, text) in lines {
@@ -104,6 +118,7 @@ async fn main() {
             "failed": failed,
             "title_event": title_event,
             "display_bytes": display_bytes,
+            "paint": paint,
             "frames": frames,
             "console_lines": console_lines,
             "console_errors": console_errors,
@@ -113,4 +128,85 @@ async fn main() {
         println!("CORPUS {out}");
     }
     tab.shutdown().await;
+}
+
+/// Painting scoreboard stats for one display list (Phase A):
+/// what actually reaches the screen, not just DOM size.
+/// Viewport is the headless default 1024x768; rect areas are
+/// clipped to it so off-screen page height cannot inflate
+/// coverage. Black/white area fractions catch the historic
+/// black-region and blank-white failure families.
+fn paint_stats(list: &DisplayList) -> serde_json::Value {
+    let (vw, vh) = (1024.0f32, 768.0f32);
+    let viewport = (vw * vh) as f64;
+    let clip_area = |x: f32, y: f32, w: f32, h: f32| -> f64 {
+        let x0 = x.max(0.0);
+        let y0 = y.max(0.0);
+        let x1 = (x + w).min(vw);
+        let y1 = (y + h).min(vh);
+        if x1 > x0 && y1 > y0 {
+            ((x1 - x0) * (y1 - y0)) as f64
+        } else {
+            0.0
+        }
+    };
+    let (mut glyphs, mut images, mut blobs, mut rects, mut paths) = (0usize, 0, 0, 0, 0);
+    let (mut black, mut white, mut coloured) = (0f64, 0f64, 0f64);
+    let mut glyph_min_y = f32::MAX;
+    let mut glyph_max_y = f32::MIN;
+    for item in &list.0 {
+        match item {
+            DisplayItem::Glyphs { glyphs: gs, .. } => {
+                glyphs += gs.len();
+                for g in gs {
+                    glyph_min_y = glyph_min_y.min(g.y);
+                    glyph_max_y = glyph_max_y.max(g.y);
+                }
+            }
+            DisplayItem::Image { .. } => images += 1,
+            DisplayItem::Blob { .. } => blobs += 1,
+            DisplayItem::VectorPath { .. } => paths += 1,
+            DisplayItem::FillRect { x, y, width, height, color }
+            | DisplayItem::RoundedRect { x, y, width, height, color, .. } => {
+                rects += 1;
+                if color[3] < 0.05 {
+                    continue;
+                }
+                let area = clip_area(*x, *y, *width, *height);
+                let lum = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+                if lum < 0.04 {
+                    black += area;
+                } else if lum > 0.96 {
+                    white += area;
+                } else {
+                    coloured += area;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Verdict: a page "paints" when real text (or text+media)
+    // reaches the display list. Thresholds are deliberately
+    // low — this separates blank/black/crashed from recognisable,
+    // it does not grade layout quality.
+    let verdict = if glyphs >= 50 || (glyphs >= 10 && images + blobs >= 1) {
+        "painting"
+    } else if glyphs > 0 || images + blobs > 0 {
+        "partial"
+    } else {
+        "blank"
+    };
+    serde_json::json!({
+        "items": list.0.len(),
+        "glyphs": glyphs,
+        "images": images,
+        "blobs": blobs,
+        "rects": rects,
+        "paths": paths,
+        "black_frac": (black / viewport * 1000.0).round() / 1000.0,
+        "white_frac": (white / viewport * 1000.0).round() / 1000.0,
+        "coloured_frac": (coloured / viewport * 1000.0).round() / 1000.0,
+        "glyph_y_span": if glyphs > 0 { (glyph_max_y - glyph_min_y).round() } else { 0.0 },
+        "verdict": verdict,
+    })
 }

@@ -6971,12 +6971,20 @@ S.b64Decode = b64Decode;
       }
       if (tag === "select") return "select-one";
       if (tag === "textarea") return "textarea";
+      // script/link/style type reflects the content
+      // attribute. Without this, `s.type = "module"` was a
+      // no-op, dynamic module scripts prepared as classic,
+      // and X died on `import.meta` (painting-pages corpus,
+      // 2026-12-19).
+      if (tag === "script" || tag === "link" || tag === "style")
+        return attrOf(h, "type") || "";
       return null;
     },
     function (v) {
       var h = handleOf(this);
       var tag = tagOf(h);
-      if (tag === "input" || tag === "button") {
+      if (tag === "input" || tag === "button" ||
+          tag === "script" || tag === "link" || tag === "style") {
         hNum(OP_SET_ATTRIBUTE, h, "type", domString(v));
       }
     });
@@ -15581,6 +15589,23 @@ S.b64Decode = b64Decode;
   urlReflect(tagProtos.HTMLAreaElement, "href", "href");
   urlReflect(tagProtos.HTMLLinkElement, "href", "href");
   urlReflect(tagProtos.HTMLScriptElement, "src", "src");
+  // Script async/defer/noModule boolean reflection
+  // (api178.js mirrors in QuickJS).
+  if (tagProtos.HTMLScriptElement) {
+    ["async", "defer", "noModule"].forEach(function (prop) {
+      var attr = prop.toLowerCase();
+      defAccessor(tagProtos.HTMLScriptElement, prop,
+        function () {
+          var h = softHandle(this);
+          return h ? attrOf(h, attr) !== null : false;
+        },
+        function (v) {
+          var h = handleOf(this);
+          if (v) hNum(OP_SET_ATTRIBUTE, h, attr, "");
+          else hNum(OP_REMOVE_ATTRIBUTE, h, attr);
+        });
+    });
+  }
   urlReflect(tagProtos.HTMLIFrameElement, "src", "src");
   // form.action stays stage G's getter-only accessor
   // (api178 setter is a no-op in QuickJS, mirrored there).

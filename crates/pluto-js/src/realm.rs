@@ -676,7 +676,7 @@ impl TabRealm {
         let result = self.with_ctx(|ctx| {
             // The REPL is a classic-script console: sloppy, like
             // a browser's (see `sloppy_eval_options`).
-            let r: rquickjs::Result<Value> = ctx.eval_with_options(source, sloppy_eval_options());
+            let r: rquickjs::Result<Value> = ctx.eval_with_options(escape_nul_bytes(source).as_ref(), sloppy_eval_options());
             match r.catch(&ctx) {
                 Ok(value) => Ok(crate::bindings::format_console_arg(&ctx, &value)),
                 Err(caught) => Err(caught.to_string()),
@@ -701,6 +701,24 @@ impl TabRealm {
 /// and no Facebook JS ran at all — the 41 `requireLazy is not
 /// defined` errors in the Round 1 probe. Modules stay strict
 /// (that is the spec); only classic eval goes through here.
+
+/// Escape raw NUL bytes in script source as `\u0000`.
+/// rquickjs converts source through `CString`, which rejects
+/// interior NULs, but real bundles carry literal NULs inside
+/// string literals (X's entry chunk, painting-pages corpus
+/// 2026-12-19) and browsers run them. Inside a string/template/
+/// regex literal the escape yields the same NUL character;
+/// outside one, a raw NUL is a syntax error in browsers too,
+/// so escaping cannot turn valid code invalid. Borrows when
+/// the source is NUL-free (the overwhelmingly common case).
+pub(crate) fn escape_nul_bytes(source: &str) -> std::borrow::Cow<'_, str> {
+    if source.as_bytes().contains(&0) {
+        std::borrow::Cow::Owned(source.replace('\0', "\\u0000"))
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    }
+}
+
 fn sloppy_eval_options() -> EvalOptions {
     let mut opts = EvalOptions::default();
     opts.strict = false;
@@ -715,7 +733,7 @@ impl JsEngine for TabRealm {
                 self.arm_budget(self.script_budget);
                 let result = self.with_ctx(|ctx| {
                     let r: rquickjs::Result<Value> =
-                        ctx.eval_with_options(source, sloppy_eval_options());
+                        ctx.eval_with_options(escape_nul_bytes(source).as_ref(), sloppy_eval_options());
                     match r.catch(&ctx) {
                         Ok(value) => Ok(value_to_js(&ctx, value)),
                         Err(caught) => Err(caught.to_string()),
@@ -735,7 +753,7 @@ impl JsEngine for TabRealm {
             EvalKind::ClassicAwait => self.await_promise(|ctx| {
                 let mut opts = sloppy_eval_options();
                 opts.promise = true;
-                ctx.eval_with_options(source, opts)
+                ctx.eval_with_options(escape_nul_bytes(source).as_ref(), opts)
             }),
             EvalKind::Module => self.eval_module(filename, source),
         }
@@ -805,7 +823,8 @@ impl JsEngine for TabRealm {
             // `eval_raw`, so a NUL-bearing script errors instead
             // of truncating. Every raw value taken here is freed
             // on all paths below.
-            let src = match CString::new(source) {
+            let escaped = escape_nul_bytes(source);
+            let src = match CString::new(escaped.as_ref()) {
                 Ok(s) => s,
                 Err(_) => return Err("script source contains an interior NUL byte".to_string()),
             };
@@ -819,7 +838,7 @@ impl JsEngine for TabRealm {
                 qjs::JS_Eval(
                     ctx_ptr,
                     src.as_ptr(),
-                    source.len() as u64,
+                    escaped.len() as u64,
                     name.as_ptr(),
                     flags,
                 )
@@ -1147,7 +1166,7 @@ pub(crate) fn declare_module_with_meta<'js>(
     url: &str,
     source: &str,
 ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
-    let module = Module::declare(ctx, url, source)?;
+    let module = Module::declare(ctx, url, escape_nul_bytes(source).as_ref())?;
     set_import_meta_url(&module, url)?;
     Ok(module)
 }
@@ -1229,6 +1248,29 @@ mod tests {
             err.to_string().contains("__r1_bar is not defined"),
             "strict directive must still throw, got {err}"
         );
+    }
+
+    #[test]
+    fn nul_bearing_source_evaluates() {
+        // X's entry bundle carries a literal NUL inside a
+        // string; rquickjs CString conversion rejected the
+        // whole module (painting-pages corpus, 2026-12-19).
+        let (mut realm, _rx) = test_realm();
+        let v = realm
+            .eval(EvalKind::Classic, "'a\0b'.length", "nul.js")
+            .expect("classic NUL source evaluates");
+        assert!(matches!(v, JsValue::Number(n) if n == 3.0), "{v:?}");
+        realm
+            .eval(
+                EvalKind::Module,
+                "globalThis.__nul_len = 'x\0y'.length;",
+                "https://example.com/nul.mjs",
+            )
+            .expect("module NUL source evaluates");
+        let v = realm
+            .eval(EvalKind::Classic, "globalThis.__nul_len", "nul.js")
+            .expect("read back");
+        assert!(matches!(v, JsValue::Number(n) if n == 3.0), "{v:?}");
     }
 
     #[test]

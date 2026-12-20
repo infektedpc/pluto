@@ -961,6 +961,17 @@ fn to_lyon_path(path: &SvgPath) -> lyon::path::Path {
     use lyon::path::math::point;
     let mut b = lyon::path::Path::builder();
     let mut in_subpath = false;
+    // Current point / subpath start, for segments that arrive
+    // without an open subpath. SVG allows a path to continue
+    // after a closepath (the next segment starts at the closed
+    // subpath's initial point) and producers such as canvas
+    // Path2D transforms can emit a leading line/curve; lyon
+    // panics ("edge operation is made before begin()") on
+    // either, and that panic aborted the whole renderer on
+    // Wikipedia (painting-pages corpus, 2026-12-19). Begin
+    // implicitly at the current point instead.
+    let mut current = [0.0f32, 0.0];
+    let mut start = [0.0f32, 0.0];
     for seg in &path.segments {
         match *seg {
             PathSeg::MoveTo(p) => {
@@ -969,23 +980,46 @@ fn to_lyon_path(path: &SvgPath) -> lyon::path::Path {
                 }
                 b.begin(point(p[0], p[1]));
                 in_subpath = true;
+                current = p;
+                start = p;
             }
             PathSeg::LineTo(p) => {
+                if !in_subpath {
+                    b.begin(point(current[0], current[1]));
+                    in_subpath = true;
+                    start = current;
+                }
                 b.line_to(point(p[0], p[1]));
+                current = p;
             }
             PathSeg::QuadTo(c, p) => {
+                if !in_subpath {
+                    b.begin(point(current[0], current[1]));
+                    in_subpath = true;
+                    start = current;
+                }
                 b.quadratic_bezier_to(point(c[0], c[1]), point(p[0], p[1]));
+                current = p;
             }
             PathSeg::CubicTo(c1, c2, p) => {
+                if !in_subpath {
+                    b.begin(point(current[0], current[1]));
+                    in_subpath = true;
+                    start = current;
+                }
                 b.cubic_bezier_to(
                     point(c1[0], c1[1]),
                     point(c2[0], c2[1]),
                     point(p[0], p[1]),
                 );
+                current = p;
             }
             PathSeg::Close => {
-                b.close();
-                in_subpath = false;
+                if in_subpath {
+                    b.close();
+                    in_subpath = false;
+                }
+                current = start;
             }
         }
     }
@@ -1517,6 +1551,52 @@ mod tests {
         }
         assert!((min_y + 5.0).abs() < 0.01, "min_y {min_y}");
         assert!((max_y - 5.0).abs() < 0.01, "max_y {max_y}");
+    }
+
+    #[test]
+    fn tessellation_survives_segments_without_open_subpath() {
+        // Painting-pages corpus 2026-12-19: Wikipedia aborted
+        // the renderer in lyon ("edge operation is made before
+        // begin()"). Paths that continue after a closepath, or
+        // start with a line/curve, must tessellate, not panic.
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let after_close = SvgPath {
+            segments: vec![
+                PathSeg::MoveTo([0.0, 0.0]),
+                PathSeg::LineTo([10.0, 0.0]),
+                PathSeg::LineTo([10.0, 10.0]),
+                PathSeg::Close,
+                // No MoveTo: starts again at [0, 0] per SVG.
+                PathSeg::LineTo([20.0, 10.0]),
+                PathSeg::LineTo([20.0, 20.0]),
+                PathSeg::Close,
+                PathSeg::Close,
+            ],
+        };
+        let tris = tessellate_fill(&after_close, FillRule::NonZero, solid(red))
+            .expect("after-close segments tessellate");
+        assert!(!tris.is_empty());
+        let leading_line = SvgPath {
+            segments: vec![
+                PathSeg::LineTo([10.0, 0.0]),
+                PathSeg::QuadTo([15.0, 5.0], [10.0, 10.0]),
+                PathSeg::CubicTo([5.0, 15.0], [0.0, 10.0], [0.0, 0.0]),
+                PathSeg::Close,
+            ],
+        };
+        let tris = tessellate_fill(&leading_line, FillRule::NonZero, solid(red))
+            .expect("leading line/curve tessellates");
+        assert!(!tris.is_empty());
+        let stroke = tessellate_stroke(
+            &after_close,
+            2.0,
+            lyon::tessellation::LineCap::Butt,
+            lyon::tessellation::LineJoin::Miter,
+            4.0,
+            solid(red),
+        )
+        .expect("after-close stroke tessellates");
+        assert!(!stroke.is_empty());
     }
 
     #[test]
